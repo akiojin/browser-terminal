@@ -4,7 +4,8 @@
 //
 //   - macOS (tray-icon-macos.png) is a template image: 36x36 px
 //     (@2x for the 18x18 pt the Swift helper sets), RGB black
-//     everywhere and the glyph carried by the alpha channel only,
+//     everywhere and the artwork — the ">_" glyph inside a
+//     rounded-rectangle frame — carried by the alpha channel only,
 //     with anti-aliased (partial-alpha) edges. The helper marks it
 //     isTemplate = true; any colour in the RGB channels or a fully
 //     transparent image would break the menu bar appearance.
@@ -71,6 +72,19 @@ const assets = path.join(__dirname, "..", "assets");
   ok(opaque > 0, "macos icon: glyph has fully opaque pixels");
   ok(partial > 0, "macos icon: glyph edges are anti-aliased (partial alpha)");
   ok(transparent > 0, "macos icon: background is transparent");
+
+  // The rounded frame around the glyph: all four edge midpoints are
+  // opaque (the outline is present and unbroken), the corners are
+  // cut away (transparent, i.e. rounded rather than square), and
+  // the interior away from the glyph stays transparent (an outline,
+  // not a filled square).
+  const alpha = (x, y) => px[(y * width + x) * 4 + 3];
+  eq(alpha(18, 2), 255, "macos icon: frame top edge present");
+  eq(alpha(18, 33), 255, "macos icon: frame bottom edge present");
+  eq(alpha(2, 18), 255, "macos icon: frame left edge present");
+  eq(alpha(33, 18), 255, "macos icon: frame right edge present");
+  eq(alpha(2, 2), 0, "macos icon: frame corner is rounded (cut away)");
+  eq(alpha(18, 10), 0, "macos icon: frame interior is transparent (outline only)");
 }
 
 // --- colour icon + ICO stay colour ----------------------------------------------

@@ -279,8 +279,9 @@ why macOS does not use it. The token is never printed or logged
 by the tray.
 
 The tray icon follows each platform's convention. On macOS it is
-a *template image* (`assets/tray-icon-macos.png`): a black glyph
-in the alpha channel only, 36x36 px shown at 18x18 pt, which the
+a *template image* (`assets/tray-icon-macos.png`): the glyph in a
+rounded-rectangle frame (a tiny terminal window), black in the
+alpha channel only, 36x36 px shown at 18x18 pt, which the
 Swift helper marks `isTemplate = true` so the system renders it
 monochrome and inverts it for light/dark menu bars like other
 menu bar icons. Windows (`assets/tray-icon.ico`) and Linux

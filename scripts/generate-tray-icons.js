@@ -7,14 +7,16 @@
 //                               glyph) — used by systray2 on Linux.
 //   assets/tray-icon.ico        the same colour icon, PNG-compressed
 //                               ICO entry (Vista+) — Windows tray.
-//   assets/tray-icon-macos.png  macOS template image: black glyph
-//                               with alpha only, transparent
-//                               background, 36x36 px shown at
-//                               18x18 pt (@2x). The Swift helper
-//                               marks it isTemplate = true, so the
-//                               system renders it monochrome and
-//                               inverts it for light/dark menu bars,
-//                               like other macOS menu bar icons.
+//   assets/tray-icon-macos.png  macOS template image: the glyph in
+//                               a rounded-rectangle outline (like a
+//                               terminal window), black with alpha
+//                               only, transparent background, 36x36
+//                               px shown at 18x18 pt (@2x). The
+//                               Swift helper marks it isTemplate =
+//                               true, so the system renders it
+//                               monochrome and inverts it for
+//                               light/dark menu bars, like other
+//                               macOS menu bar icons.
 //
 //   node scripts/generate-tray-icons.js
 
@@ -131,22 +133,64 @@ function glyphMask(size, scale) {
   return mask;
 }
 
-// macOS template image: RGB stays black everywhere and the glyph
+// Coverage mask (0/1 per pixel) of a rounded-rectangle outline on
+// a hi x hi canvas — the frame around the glyph, drawn like a
+// terminal window's border. Geometry is in final-icon pixels and
+// scaled by the supersampling factor: the frame is inset 2 px from
+// the canvas edge, its line is 3 px wide (1.5 pt at display size,
+// heavy enough to survive the 18 pt menu bar slot) and its corners
+// have a 6 px radius. Distances are measured with the standard
+// rounded-box SDF at pixel centres.
+function frameMask(hi, ss) {
+  const inset = 2 * ss;
+  const line = 3 * ss;
+  const radius = 6 * ss;
+  const c = hi / 2;
+  const outerHalf = hi / 2 - inset;
+  const innerHalf = outerHalf - line;
+  const innerRadius = Math.max(radius - line, 0);
+  const dist = (x, y, half, r) => {
+    const qx = Math.abs(x - c) - (half - r);
+    const qy = Math.abs(y - c) - (half - r);
+    return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+  };
+  const mask = new Uint8Array(hi * hi);
+  for (let y = 0; y < hi; y++) {
+    for (let x = 0; x < hi; x++) {
+      const px = x + 0.5;
+      const py = y + 0.5;
+      if (dist(px, py, outerHalf, radius) <= 0 && dist(px, py, innerHalf, innerRadius) > 0) {
+        mask[y * hi + x] = 1;
+      }
+    }
+  }
+  return mask;
+}
+
+// macOS template image: RGB stays black everywhere and the artwork
 // lives in the alpha channel only; the system supplies the actual
-// colour (black on light menu bars, white on dark ones). Rendered
-// from a 4x supersampled mask so the edges come out anti-aliased
-// instead of blocky at menu bar size.
+// colour (black on light menu bars, white on dark ones). The
+// artwork is the ">_" glyph inside the rounded frame, so the icon
+// reads as a tiny terminal window instead of a bare glyph.
+// Rendered from a 4x supersampled mask so the edges come out
+// anti-aliased instead of blocky at menu bar size. The glyph scale
+// shrinks vs. the unframed icon so the glyph keeps clear padding
+// inside the frame (frame inner edge to glyph: 2 px at final size).
 function drawTemplateIcon(size) {
   const SS = 4;
   const hi = size * SS;
-  const scale = Math.max(1, Math.floor(hi / 13));
-  const mask = glyphMask(hi, scale);
+  const scale = Math.max(1, Math.floor(hi / 18));
+  const glyph = glyphMask(hi, scale);
+  const frame = frameMask(hi, SS);
   const px = Buffer.alloc(size * size * 4); // all zeroes: transparent black
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       let covered = 0;
       for (let dy = 0; dy < SS; dy++) {
-        for (let dx = 0; dx < SS; dx++) covered += mask[(y * SS + dy) * hi + (x * SS + dx)];
+        for (let dx = 0; dx < SS; dx++) {
+          const i = (y * SS + dy) * hi + (x * SS + dx);
+          if (glyph[i] || frame[i]) covered++;
+        }
       }
       const a = Math.round((covered / (SS * SS)) * 255);
       if (a > 0) px[(y * size + x) * 4 + 3] = a;
