@@ -1,0 +1,192 @@
+// Tests for src/tray-core.js: config reading, open-URL building, the
+// HTTP server probe, OS integration plans (autostart / start / stop /
+// open / clipboard) and the tray menu model. Everything runs against
+// temp dirs, fake dependency shims and a stub HTTP server — no GUI, no
+// real service manager, no real config is touched.
+const fs = require("fs");
+const http = require("http");
+const os = require("os");
+const path = require("path");
+
+const core = require("../src/tray-core");
+
+let failures = 0;
+function eq(actual, expected, name) {
+  if (actual === expected) console.log("PASS: " + name);
+  else { failures++; console.log("FAIL: " + name + "\n  expected: " + JSON.stringify(expected) + "\n  actual:   " + JSON.stringify(actual)); }
+}
+function ok(cond, name) { eq(!!cond, true, name); }
+function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.stringify(expected), name); }
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-"));
+
+// --- defaultConfigPath ------------------------------------------------------
+{
+  eq(core.defaultConfigPath("darwin", {}, "/Users/u"),
+     "/Users/u/Library/Application Support/browser-terminal/config.toml", "config path: darwin");
+  eq(core.defaultConfigPath("win32", { APPDATA: "C:\\Users\\u\\AppData\\Roaming" }, "C:\\Users\\u"),
+     path.join("C:\\Users\\u\\AppData\\Roaming", "browser-terminal", "config.toml"), "config path: win32 APPDATA");
+  eq(core.defaultConfigPath("linux", { XDG_CONFIG_HOME: "/xdg" }, "/home/u"),
+     "/xdg/browser-terminal/config.toml", "config path: linux XDG");
+  eq(core.defaultConfigPath("linux", {}, "/home/u"),
+     "/home/u/.config/browser-terminal/config.toml", "config path: linux default");
+}
+
+// --- readConfig ---------------------------------------------------------------
+{
+  const cfgPath = path.join(tmp, "config.toml");
+  eq(core.readConfig(cfgPath), null, "readConfig: missing file -> null");
+  fs.writeFileSync(cfgPath, 'port = 17337\ntoken = "test-token-123"\nbind = "127.0.0.1"\n');
+  const cfg = core.readConfig(cfgPath);
+  eq(cfg.port, 17337, "readConfig: port");
+  eq(cfg.token, "test-token-123", "readConfig: token");
+  eq(cfg.bind, "127.0.0.1", "readConfig: bind");
+  fs.writeFileSync(cfgPath, 'token = "only-token"\n');
+  const cfg2 = core.readConfig(cfgPath);
+  eq(cfg2.port, 17337, "readConfig: default port when omitted");
+  let threw = false;
+  fs.writeFileSync(cfgPath, 'token = ""\n');
+  try { core.readConfig(cfgPath); } catch (_) { threw = true; }
+  ok(threw, "readConfig: empty token throws");
+  threw = false;
+  fs.writeFileSync(cfgPath, "this is = = not toml [[[\n");
+  try { core.readConfig(cfgPath); } catch (_) { threw = true; }
+  ok(threw, "readConfig: invalid TOML throws");
+}
+
+// --- buildOpenUrl -------------------------------------------------------------
+{
+  eq(core.buildOpenUrl({ port: 17337, token: "abc", bind: "127.0.0.1" }),
+     "http://127.0.0.1:17337/?token=abc", "url: basic");
+  eq(core.buildOpenUrl({ port: 9999, token: "a b&c", bind: "0.0.0.0" }),
+     "http://127.0.0.1:9999/?token=a%20b%26c", "url: wildcard bind maps to 127.0.0.1, token encoded");
+}
+
+// --- open / clipboard commands --------------------------------------------------
+{
+  deepEq(core.openUrlCommand("darwin", "http://x"), ["open", "http://x"], "open cmd: darwin");
+  eq(core.openUrlCommand("win32", "http://x")[0], "rundll32", "open cmd: win32");
+  deepEq(core.openUrlCommand("linux", "http://x"), ["xdg-open", "http://x"], "open cmd: linux");
+  deepEq(core.clipboardCommand("darwin"), ["pbcopy"], "clipboard cmd: darwin");
+  deepEq(core.clipboardCommand("win32"), ["clip"], "clipboard cmd: win32");
+  eq(core.clipboardCommand("linux")[0], "xclip", "clipboard cmd: linux");
+}
+
+// --- Windows autostart plan -----------------------------------------------------
+{
+  const opts = { configPath: "C:\\Users\\u\\AppData\\Roaming\\browser-terminal\\config.toml",
+                 nodePath: "C:\\Program Files\\nodejs\\node.exe", serverPath: "C:\\bt\\src\\tray.js" };
+  const plan = core.windowsAutostartPlan(opts);
+  eq(plan.taskName, "browser-terminal", "win plan: task name");
+  ok(plan.vbsPath.endsWith("start-browser-terminal.vbs"), "win plan: vbs next to config");
+  ok(plan.vbsContents.includes("WScript.Shell"), "win vbs: shell object");
+  ok(plan.vbsContents.includes(", 0, False"), "win vbs: hidden window, no wait");
+  ok(plan.vbsContents.includes("node.exe") && plan.vbsContents.includes("tray.js"), "win vbs: runs node + script");
+  deepEq(plan.enableCommands[0].argv.slice(0, 3), ["schtasks", "/create", "/tn"], "win plan: create argv");
+  ok(plan.enableCommands[0].argv.includes("onlogon"), "win plan: onlogon trigger");
+  ok(plan.enableCommands[0].argv.includes("/f"), "win plan: /f makes re-enable idempotent");
+  deepEq(plan.disableCommands[0].argv.slice(0, 2), ["schtasks", "/delete"], "win plan: delete argv");
+}
+
+// --- Autostart plans & modes ----------------------------------------------------
+const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/server.js",
+                   workingDir: "/bt", configPath: "/cfg/config.toml" };
+{
+  const legacy = core.autostartPlan("darwin", planOpts);
+  eq(legacy.kind, "unit-file", "autostart plan: darwin kind");
+  ok(legacy.contents.includes("/bt/src/server.js"), "autostart plan: legacy runs server.js");
+  const tray = core.autostartPlan("darwin", { ...planOpts, programPath: "/bt/src/tray.js" });
+  ok(tray.contents.includes("/bt/src/tray.js"), "autostart plan: programPath runs tray.js");
+  eq(tray.filePath, legacy.filePath, "autostart plan: same plist path (no double registration)");
+
+  const deps = (files) => ({
+    existsSync: (p) => p in files,
+    readFileSync: (p) => files[p],
+    runQuery: () => 1,
+  });
+  eq(core.autostartMode("darwin", planOpts, deps({})), "off", "mode: no plist -> off");
+  eq(core.autostartMode("darwin", planOpts, deps({ [legacy.filePath]: "node /bt/src/server.js" })), "server", "mode: server plist -> server");
+  eq(core.autostartMode("darwin", planOpts, deps({ [legacy.filePath]: "node /bt/src/tray.js" })), "tray", "mode: tray plist -> tray");
+
+  const on = core.autostartSetCommands("darwin", { ...planOpts, programPath: "/bt/src/tray.js" }, true, "off");
+  ok(on.writeFile && on.writeFile.contents.includes("tray.js"), "set on from off: writes tray plist");
+  ok(on.commands.length > 0, "set on from off: loads the agent");
+  const convert = core.autostartSetCommands("darwin", { ...planOpts, programPath: "/bt/src/tray.js" }, true, "server");
+  ok(convert.writeFile && convert.writeFile.contents.includes("tray.js"), "set on from server: converts to tray");
+  const noopOn = core.autostartSetCommands("darwin", planOpts, true, "tray");
+  eq(noopOn.writeFile, null, "set on from tray: no-op");
+  eq(noopOn.commands.length, 0, "set on from tray: no commands");
+  const off = core.autostartSetCommands("darwin", planOpts, false, "tray");
+  eq(off.removeFile, legacy.filePath, "set off: removes plist");
+  ok(off.commands.length > 0, "set off: unloads the agent");
+  const noopOff = core.autostartSetCommands("darwin", planOpts, false, "off");
+  eq(noopOff.removeFile, null, "set off from off: no-op");
+
+  const winOn = core.autostartSetCommands("win32",
+    { configPath: "C:\\c\\config.toml", nodePath: "n", serverPath: "s", programPath: "C:\\bt\\src\\tray.js" }, true, "off");
+  ok(winOn.writeFile && winOn.writeFile.contents.includes("tray.js"), "win set on: vbs runs tray.js");
+  eq(winOn.commands[0].argv[1], "/create", "win set on: schtasks create");
+}
+
+// --- Server control plans ---------------------------------------------------------
+{
+  const base = { nodePath: "/n", serverPath: "/bt/src/server.js", configPath: "/cfg/config.toml",
+                 plistPath: "/Users/u/Library/LaunchAgents/com.browser-terminal.plist", port: 17337 };
+  const svcStart = core.serverControlPlan("darwin", "start", { ...base, serviceInstalled: true });
+  deepEq(svcStart.commands.map((c) => c.argv[1]), ["load", "start"], "control: darwin service start delegates to launchctl");
+  eq(svcStart.spawn, null, "control: darwin service start does not spawn");
+  const svcStop = core.serverControlPlan("darwin", "stop", { ...base, serviceInstalled: true });
+  deepEq(svcStop.commands[0].argv, ["launchctl", "stop", "com.browser-terminal"], "control: darwin service stop");
+  const directStart = core.serverControlPlan("darwin", "start", { ...base, serviceInstalled: false });
+  eq(directStart.commands.length, 0, "control: direct start has no commands");
+  deepEq(directStart.spawn.args, ["/bt/src/server.js"], "control: direct start spawns server.js");
+  eq(directStart.spawn.logPath, "/cfg/server.log", "control: direct start logs next to config");
+  const directStop = core.serverControlPlan("linux", "stop", { ...base, serviceInstalled: false });
+  deepEq(directStop.commands[0].argv, ["pkill", "-f", "src/server.js"], "control: direct stop is the documented pkill");
+  const linStart = core.serverControlPlan("linux", "start", { ...base, serviceInstalled: true });
+  deepEq(linStart.commands[0].argv, ["systemctl", "--user", "start", "browser-terminal.service"], "control: linux service start");
+  const winStart = core.serverControlPlan("win32", "start", { ...base, serviceInstalled: true });
+  deepEq(winStart.commands[0].argv, ["schtasks", "/run", "/tn", "browser-terminal"], "control: win service start runs the task");
+  const winStop = core.serverControlPlan("win32", "stop", { ...base, serviceInstalled: false });
+  eq(winStop.commands[0].argv[0], "powershell", "control: win direct stop via powershell");
+  ok(winStop.commands[0].argv.join(" ").includes("17337"), "control: win direct stop targets the port");
+}
+
+// --- Menu model -------------------------------------------------------------------
+{
+  const running = core.menuModel({ serverState: "running", port: 17337, autostart: true, hasConfig: true });
+  const byId = Object.fromEntries(running.map((i) => [i.id, i]));
+  eq(byId.status, undefined, "menu: no status line (state is carried by start/stop enablement)");
+  eq(byId.open.enabled, true, "menu: open enabled when running");
+  eq(byId.start.enabled, false, "menu: start disabled when running");
+  eq(byId.stop.enabled, true, "menu: stop enabled when running");
+  eq(byId.autostart.checked, true, "menu: autostart checked");
+  const stopped = core.menuModel({ serverState: "stopped", port: 17337, autostart: false, hasConfig: false });
+  const byId2 = Object.fromEntries(stopped.map((i) => [i.id, i]));
+  eq(byId2.start.enabled, true, "menu: start enabled when stopped");
+  eq(byId2.stop.enabled, false, "menu: stop disabled when stopped");
+  eq(byId2.open.enabled, false, "menu: open disabled when stopped");
+  eq(byId2["copy-token"].enabled, false, "menu: copy-token disabled without config");
+  eq(byId2.autostart.checked, false, "menu: autostart unchecked");
+  const unknown = core.menuModel({ serverState: "unknown", port: 17337, autostart: false, hasConfig: true });
+  const byId3 = Object.fromEntries(unknown.map((i) => [i.id, i]));
+  eq(byId3.start.enabled, true, "menu: start enabled when state unknown");
+  eq(byId3.stop.enabled, false, "menu: stop disabled when state unknown");
+}
+
+// --- probeServer against a stub HTTP server ----------------------------------------
+async function probeTests() {
+  const stub = http.createServer((req, res) => { res.writeHead(401); res.end("token required"); });
+  await new Promise((r) => stub.listen(0, "127.0.0.1", r));
+  const port = stub.address().port;
+  eq(await core.probeServer({ port }), "running", "probe: HTTP 401 response -> running");
+  await new Promise((r) => stub.close(r));
+  eq(await core.probeServer({ port, timeoutMs: 800 }), "stopped", "probe: refused connection -> stopped");
+}
+
+(async () => {
+  await probeTests();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  console.log(failures === 0 ? "\nALL TRAY-CORE TESTS PASSED" : "\n" + failures + " TRAY-CORE TEST(S) FAILED");
+  process.exit(failures === 0 ? 0 : 1);
+})();
