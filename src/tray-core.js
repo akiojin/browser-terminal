@@ -325,16 +325,16 @@ function serverControlPlan(platform, action, opts) {
 // The tray menu as data. The frontend renders these items and maps a
 // click back by `id`. state: { serverState: 'running'|'stopped'|
 // 'unknown', port, autostart: boolean, hasConfig: boolean }.
+//
+// There is deliberately no status line: the server state is carried
+// by Start/Stop enablement — exactly one of them is enabled at any
+// time (Start unless running, Stop only when running), so the
+// inapplicable action is greyed out instead of being a no-op the
+// user can pick (owner's call, 2026-12-01). Backends must honour
+// `enabled`; see BtTray.swift for the macOS auto-enable pitfall.
 function menuModel(state) {
   const running = state.serverState === 'running';
-  const statusTitle =
-    state.serverState === 'running'
-      ? `browser-terminal: running (port ${state.port})`
-      : state.serverState === 'stopped'
-        ? 'browser-terminal: stopped'
-        : 'browser-terminal: status unknown';
   return [
-    { id: 'status', title: statusTitle, enabled: false, checked: false },
     { id: 'open', title: 'Open in browser', enabled: running && state.hasConfig, checked: false },
     { id: 'copy-token', title: 'Copy token', enabled: state.hasConfig, checked: false },
     { id: 'start', title: 'Start server', enabled: !running, checked: false },

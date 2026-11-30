@@ -29,18 +29,18 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
   const model = core.menuModel({ serverState: "running", port: 17337, autostart: true, hasConfig: true });
   const entries = protocol.menuEntries(model);
   deepEq(entries.map((e) => (e.kind === "separator" ? "|" : e.id)),
-         ["status", "|", "open", "copy-token", "|", "start", "stop", "autostart", "|", "quit"],
+         ["open", "copy-token", "|", "start", "stop", "autostart", "|", "quit"],
          "entries: grouping and separators match the established layout");
-  const status = entries[0];
-  eq(status.title, "browser-terminal: running (port 17337)", "entries: status title carried through");
-  eq(status.enabled, false, "entries: status stays disabled");
+  ok(!entries.some((e) => e.id === "status"), "entries: no status line");
   const autostart = entries.find((e) => e.id === "autostart");
   eq(autostart.checked, true, "entries: autostart check state carried through");
   const open = entries.find((e) => e.id === "open");
   eq(open.enabled, true, "entries: open enabled while running with a config");
+  eq(entries.find((e) => e.id === "start").enabled, false, "entries: start disabled while running");
+  eq(entries.find((e) => e.id === "stop").enabled, true, "entries: stop enabled while running");
   // A partial model (unknown ids are skipped, never invented).
   deepEq(protocol.menuEntries([{ id: "quit", title: "Quit", enabled: true, checked: false }]).map((e) => e.id || "|"),
-         ["|", "|", "|", "quit"], "entries: missing ids are skipped, separators remain");
+         ["|", "|", "quit"], "entries: missing ids are skipped, separators remain");
 }
 
 // --- swiftMenuMessage / encodeLine / parseHelperLine ----------------------------
@@ -50,11 +50,17 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
   eq(msg.type, "menu", "swift menu: type");
   eq(msg.icon, "/repo/assets/tray-icon.png", "swift menu: icon path passed through");
   eq(msg.tooltip, "browser-terminal", "swift menu: tooltip");
-  deepEq(msg.items[1], { separator: true }, "swift menu: separator encoding");
-  deepEq(msg.items[0], { id: "status", title: "browser-terminal: stopped", checked: false, enabled: false },
+  deepEq(msg.items[2], { separator: true }, "swift menu: separator encoding");
+  deepEq(msg.items[0], { id: "open", title: "Open in browser", checked: false, enabled: false },
          "swift menu: item encoding");
+  ok(!msg.items.some((i) => i.id === "status"), "swift menu: no status line");
   const copy = msg.items.find((i) => i.id === "copy-token");
   eq(copy.enabled, false, "swift menu: disabled without a config");
+  // The start/stop enablement is the state signal now that the
+  // status line is gone, so pin it on the wire: stopped -> Start
+  // enabled, Stop disabled.
+  eq(msg.items.find((i) => i.id === "start").enabled, true, "swift menu: start enabled while stopped");
+  eq(msg.items.find((i) => i.id === "stop").enabled, false, "swift menu: stop disabled while stopped");
 
   const line = protocol.encodeLine(msg);
   ok(line.endsWith("\n") && !line.slice(0, -1).includes("\n"), "encodeLine: exactly one trailing newline");

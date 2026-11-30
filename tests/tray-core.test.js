@@ -156,7 +156,7 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
 {
   const running = core.menuModel({ serverState: "running", port: 17337, autostart: true, hasConfig: true });
   const byId = Object.fromEntries(running.map((i) => [i.id, i]));
-  ok(byId.status.title.includes("running") && byId.status.title.includes("17337"), "menu: status shows state + port");
+  eq(byId.status, undefined, "menu: no status line (state is carried by start/stop enablement)");
   eq(byId.open.enabled, true, "menu: open enabled when running");
   eq(byId.start.enabled, false, "menu: start disabled when running");
   eq(byId.stop.enabled, true, "menu: stop enabled when running");
@@ -164,9 +164,14 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   const stopped = core.menuModel({ serverState: "stopped", port: 17337, autostart: false, hasConfig: false });
   const byId2 = Object.fromEntries(stopped.map((i) => [i.id, i]));
   eq(byId2.start.enabled, true, "menu: start enabled when stopped");
+  eq(byId2.stop.enabled, false, "menu: stop disabled when stopped");
   eq(byId2.open.enabled, false, "menu: open disabled when stopped");
   eq(byId2["copy-token"].enabled, false, "menu: copy-token disabled without config");
   eq(byId2.autostart.checked, false, "menu: autostart unchecked");
+  const unknown = core.menuModel({ serverState: "unknown", port: 17337, autostart: false, hasConfig: true });
+  const byId3 = Object.fromEntries(unknown.map((i) => [i.id, i]));
+  eq(byId3.start.enabled, true, "menu: start enabled when state unknown");
+  eq(byId3.stop.enabled, false, "menu: stop disabled when state unknown");
 }
 
 // --- probeServer against a stub HTTP server ----------------------------------------

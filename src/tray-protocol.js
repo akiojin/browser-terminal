@@ -38,9 +38,9 @@ function backendForPlatform(platform) {
 
 // The established menu layout: the tray-core model items grouped
 // with separators between the groups. Backends render these entries
-// into their own wire format.
+// into their own wire format. No status group: the server state is
+// conveyed by Start/Stop enablement (see tray-core menuModel()).
 const MENU_GROUPS = [
-  ['status'],
   ['open', 'copy-token'],
   ['start', 'stop', 'autostart'],
   ['quit'],
