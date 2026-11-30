@@ -368,8 +368,10 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(helpers.shareFallbackAction(null), "download", "ui: unknown share error -> download");
 }
 
-// 25. UI helpers: the session error bar keeps the last creation failure
-// visible across the socket close and clears it on the next success.
+// 25. UI helpers: the session error bar shows a creation failure only
+// for attempts the user made, keeps it across the socket close, and
+// clears it on the next success. Automatic attempts (page-load restore,
+// backoff reconnects) never raise it.
 {
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
   const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
@@ -396,6 +398,16 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(text, "", "errbar: a successful session clears the error");
   eq(helpers.errorBarAfterEvent("", null), "", "errbar: null event keeps empty state");
   eq(helpers.errorBarAfterEvent("x", {}), "x", "errbar: typeless event keeps current text");
+
+  // Automatic attempts: an error must not raise the bar at all.
+  eq(helpers.errorBarAfterEvent("", { type: "error", message: "spawn shell failed: posix_spawnp failed." }, { alert: false }),
+     "", "errbar: automatic attempt error does not raise the bar");
+  eq(helpers.errorBarAfterEvent("x", { type: "error", message: "no such session" }, { alert: false }),
+     "x", "errbar: automatic attempt error leaves an existing bar untouched");
+  eq(helpers.errorBarAfterEvent("", { type: "error", message: "no such session" }, { alert: true }),
+     "Failed to start session: no such session", "errbar: user attempt error raises the bar");
+  eq(helpers.errorBarAfterEvent("x", { type: "session", id: "abcd1234", name: "shell-1", alive: true }, { alert: false }),
+     "", "errbar: a successful session clears the error even for automatic attempts");
 }
 
 // 26. Wide chars: overwriting or erasing either half erases the whole

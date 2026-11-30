@@ -1009,16 +1009,25 @@ function planOutFeed(pendingLen, blocks, cap, extend) {
   }
   return limit;
 }
-function errorBarAfterEvent(current, event) {
+function errorBarAfterEvent(current, event, opts) {
   // The error bar's next text. A server "error" event replaces the text;
   // a successful "session" event clears it; anything else (socket open /
-  // close / ...) leaves the last error visible. This is what keeps a
-  // session creation failure on screen after the socket drops, instead
-  // of it being overwritten by the plain "disconnected" status.
+  // close / ...) leaves the last error visible.
+  //
+  // Errors are only raised for attempts the user actually made (Attach /
+  // Reconnect clicks, or a page opened with session=new from the
+  // New session button). Automatic attempts — the page-load restore and
+  // the backoff reconnects — pass { alert: false }: just opening the
+  // page must not greet the user with a red banner for a failure they
+  // did not trigger. The disconnected status and the Reconnect button
+  // already say the session is down and offer the retry.
   const cur = current || "";
   if (!event || typeof event.type !== "string") return cur;
   if (event.type === "session") return "";
-  if (event.type === "error") return formatSessionError(event.message);
+  if (event.type === "error") {
+    if (opts && opts.alert === false) return cur;
+    return formatSessionError(event.message);
+  }
   return cur;
 }
 function perfOnFor(paramVal, storedVal) {
@@ -1653,13 +1662,26 @@ function setCwd(cwd) {
 const errbar = document.getElementById("errbar");
 const errtext = document.getElementById("errtext");
 let lastErrorText = "";
+// Whether failures of the current attempt may raise the error bar.
+// Armed by the user's own actions (Attach / Reconnect clicks, or a page
+// opened with session=new); the plain page-load restore and automatic
+// reconnects stay unarmed, so opening the page never opens with a stale
+// red banner. A successful session disarms it again.
+let errorAlertArmed = params.get("session") === "new";
+let errbarTimer = null;
+const ERROR_BAR_DISMISS_MS = 8000;
 function applyErrorBar(text) {
-  // Keep the last session error on screen until the next session starts
-  // (or the user dismisses it): the status line alone is overwritten by
-  // "disconnected" the moment the socket drops after a failed spawn.
+  // The bar is a transient notice, not a fixture: it clears on the next
+  // successful session (errorBarAfterEvent) and on its own after a few
+  // seconds. The failure stays discoverable in the status line, and the
+  // Reconnect button is the retry path.
   lastErrorText = text || "";
   errtext.textContent = lastErrorText;
   errbar.classList.toggle("show", !!lastErrorText);
+  if (errbarTimer) { clearTimeout(errbarTimer); errbarTimer = null; }
+  if (lastErrorText) {
+    errbarTimer = setTimeout(() => { errbarTimer = null; applyErrorBar(""); }, ERROR_BAR_DISMISS_MS);
+  }
 }
 document.getElementById("errdismiss").onclick = () => applyErrorBar("");
 let ws = null;
@@ -1742,6 +1764,7 @@ function connect() {
         const msg = JSON.parse(ev.data);
         if (msg.type === "session") {
           resetRecovery();
+          errorAlertArmed = false;
           sessionId = msg.id;
           setCwd(msg.cwd || "");
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
@@ -1762,7 +1785,7 @@ function connect() {
           setCwd(msg.cwd || "");
         } else if (msg.type === "error") {
           if (msg.code === "no_such_session" || msg.message === "no such session") deadSession = true;
-          applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
+          applyErrorBar(errorBarAfterEvent(lastErrorText, msg, { alert: errorAlertArmed }));
           setStatus("error: " + msg.message, false);
         }
         return;
@@ -2027,7 +2050,7 @@ async function refreshSessions() {
 setInterval(refreshSessions, 5000);
 document.getElementById("attach").onclick = () => {
   const sel = document.getElementById("sessions");
-  if (sel.value) { sessionId = sel.value; resetRecovery(); connect(); }
+  if (sel.value) { sessionId = sel.value; errorAlertArmed = true; resetRecovery(); connect(); }
 };
 document.getElementById("new").onclick = () => {
   window.open("/?token=" + encodeURIComponent(token) + "&session=new", "_blank");
@@ -2165,6 +2188,7 @@ document.getElementById("shot").onclick = (ev) => {
 document.getElementById("reconnect").onclick = () => {
   // Same recovery path as the automatic one: a dead id goes through the
   // list fallback instead of repeating the doomed connect.
+  errorAlertArmed = true;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   reconnectAttempts = 0;
   fallbackCount = 0;
