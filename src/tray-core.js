@@ -1,0 +1,365 @@
+// Tray / headless-controller core logic for browser-terminal.
+//
+// Everything in this module is pure or takes its effects as injected
+// dependencies, so it can be unit-tested without a GUI, a real server,
+// or the host OS service manager. src/tray.js (the systray frontend)
+// and the headless subcommands are thin wrappers over these functions.
+//
+// The token is read from the config file only to build the open-URL
+// and to copy it to the clipboard on explicit user action. It is never
+// logged, printed, or included in any plan this module returns.
+
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const { parse: parseToml } = require('smol-toml');
+const { LAUNCHD_LABEL, servicePlan } = require('./service-helper');
+
+const DEFAULT_PORT = 17337;
+const DEFAULT_BIND = '127.0.0.1';
+const WINDOWS_TASK_NAME = 'browser-terminal';
+const WINDOWS_VBS_NAME = 'start-browser-terminal.vbs';
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+// Mirror of server.js defaultConfigPath(), as a pure function so tests
+// can drive every platform branch from any host.
+function defaultConfigPath(platform, env, homeDir) {
+  let base;
+  if (platform === 'win32') {
+    base = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+  } else if (platform === 'darwin') {
+    base = path.join(homeDir, 'Library', 'Application Support');
+  } else {
+    base = env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
+  }
+  return path.join(base, 'browser-terminal', 'config.toml');
+}
+
+// Read { port, token, bind } from an existing config file. Returns null
+// when the file does not exist (server has never run, nothing to
+// control yet). Throws on unparseable TOML or an empty token, like the
+// server does. Read-only: never creates a config.
+function readConfig(configPath, fsImpl) {
+  const f = fsImpl || fs;
+  if (!f.existsSync(configPath)) return null;
+  let raw;
+  try {
+    raw = parseToml(f.readFileSync(configPath, 'utf8'));
+  } catch (e) {
+    throw new Error(`invalid TOML in ${configPath}: ${e.message}`);
+  }
+  const cfg = {
+    port: raw.port !== undefined ? Number(raw.port) : DEFAULT_PORT,
+    token: raw.token !== undefined ? String(raw.token) : '',
+    bind: raw.bind !== undefined ? String(raw.bind) : DEFAULT_BIND,
+  };
+  if (!cfg.token) throw new Error(`config has an empty token: ${configPath}`);
+  return cfg;
+}
+
+// The URL the tray's "Open in browser" hands to the OS opener. The bind
+// address is what the server listens on; for display purposes a
+// wildcard bind still means "this machine", so map it to 127.0.0.1.
+function buildOpenUrl(cfg) {
+  const host = cfg.bind && cfg.bind !== '0.0.0.0' && cfg.bind !== '::' ? cfg.bind : '127.0.0.1';
+  return `http://${host}:${cfg.port}/?token=${encodeURIComponent(cfg.token)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Server probe
+// ---------------------------------------------------------------------------
+
+// Probe the server over HTTP. Any HTTP response means the server is up
+// (the UI route answers 401 without a token, 200 with one); a refused
+// connection means it is down; anything else is 'unknown'.
+// Resolves to 'running' | 'stopped' | 'unknown'; never rejects.
+function probeServer(opts) {
+  const host = opts.host && opts.host !== '0.0.0.0' ? opts.host : '127.0.0.1';
+  const timeoutMs = opts.timeoutMs || 1500;
+  const request = (opts.httpImpl || http).request;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (!done) {
+        done = true;
+        resolve(v);
+      }
+    };
+    let req;
+    try {
+      req = request({ host, port: opts.port, path: '/', method: 'GET', timeout: timeoutMs }, (res) => {
+        res.resume();
+        finish('running');
+      });
+    } catch (_) {
+      finish('unknown');
+      return;
+    }
+    req.on('timeout', () => {
+      req.destroy();
+      finish('unknown');
+    });
+    req.on('error', (e) => {
+      finish(e && e.code === 'ECONNREFUSED' ? 'stopped' : 'unknown');
+    });
+    req.end();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// OS integration plans (pure data; callers execute them)
+// ---------------------------------------------------------------------------
+
+// Command that opens a URL in the default browser, as an argv array
+// (no shell, so the token in the URL is never shell-parsed).
+function openUrlCommand(platform, url) {
+  if (platform === 'darwin') return ['open', url];
+  if (platform === 'win32') return ['rundll32', 'url.dll,FileProtocolHandler', url];
+  return ['xdg-open', url];
+}
+
+// Command that reads clipboard text from stdin, as an argv array.
+function clipboardCommand(platform) {
+  if (platform === 'darwin') return ['pbcopy'];
+  if (platform === 'win32') return ['clip'];
+  return ['xclip', '-selection', 'clipboard'];
+}
+
+// --- Windows Task Scheduler autostart --------------------------------------
+
+// Hidden-start wrapper used by the scheduled task: Task Scheduler
+// cannot hide a console window by itself, so the task runs wscript.exe
+// on this VBS, which starts node with window style 0 (hidden). This
+// matches how browser-terminal is already run on Windows in practice.
+function windowsVbsContents(opts) {
+  const q = (p) => `"${String(p).replace(/"/g, '""')}"`;
+  const cmd = `${q(q(opts.nodePath))} ${q(q(opts.serverPath))}`;
+  return [
+    'Set sh = CreateObject("WScript.Shell")',
+    `sh.Run ${cmd}, 0, False`,
+    '',
+  ].join('\r\n');
+}
+
+// Where the VBS wrapper lives on Windows: the per-user config dir,
+// next to config.toml (always writable by the user).
+function windowsVbsPath(configPath) {
+  return path.join(path.dirname(configPath), WINDOWS_VBS_NAME);
+}
+
+// Task Scheduler plan for Windows autostart.
+// enable: write the VBS file, then (re)create the logon task (/F makes
+// re-enabling idempotent, so toggling never stacks tasks).
+// disable: delete the task and remove the VBS file.
+function windowsAutostartPlan(opts) {
+  const vbsPath = windowsVbsPath(opts.configPath);
+  return {
+    taskName: WINDOWS_TASK_NAME,
+    vbsPath,
+    vbsContents: windowsVbsContents(opts),
+    enableCommands: [
+      { argv: ['schtasks', '/create', '/tn', WINDOWS_TASK_NAME, '/tr', `wscript.exe "${vbsPath}"`, '/sc', 'onlogon', '/f'], allowFail: false },
+    ],
+    disableCommands: [
+      { argv: ['schtasks', '/delete', '/tn', WINDOWS_TASK_NAME, '/f'], allowFail: true },
+    ],
+    queryCommand: { argv: ['schtasks', '/query', '/tn', WINDOWS_TASK_NAME], allowFail: true },
+  };
+}
+
+// --- Autostart state --------------------------------------------------------
+
+// Is login autostart currently registered? macOS/Linux follow the
+// existing service helper's semantics (the unit file is present);
+// Windows asks Task Scheduler via the query command's exit code.
+// deps: { existsSync(path), runQuery(argv) -> exitCode }
+//
+// opts.programPath overrides which script the unit runs. The legacy
+// service registration runs src/server.js; the tray registers
+// src/tray.js (the tray then starts the server), so the toggle can
+// convert an existing server registration instead of stacking a
+// second one on the same unit file / task name.
+function autostartPlan(platform, opts) {
+  const o = opts.programPath ? { ...opts, serverPath: opts.programPath } : opts;
+  if (platform === 'win32') return { kind: 'schtasks', ...windowsAutostartPlan(o) };
+  const plan = servicePlan(platform, o);
+  if (!plan.supported) return { kind: 'unsupported', guidance: plan.guidance };
+  return { kind: 'unit-file', filePath: plan.filePath, contents: plan.contents,
+           loadCommands: plan.loadCommands, unloadCommands: plan.unloadCommands };
+}
+
+function autostartEnabled(platform, opts, deps) {
+  const plan = autostartPlan(platform, opts);
+  if (plan.kind === 'unit-file') return deps.existsSync(plan.filePath);
+  if (plan.kind === 'schtasks') return deps.runQuery(plan.queryCommand.argv) === 0;
+  return false;
+}
+
+// Which autostart registration is in place?
+//   'off'    — nothing registered
+//   'server' — the legacy registration that runs src/server.js directly
+//   'tray'   — the registration runs src/tray.js (which starts the
+//              server and shows the tray icon)
+// deps: { existsSync(path), readFileSync(path) -> string,
+//         runQuery(argv) -> exitCode }
+function autostartMode(platform, opts, deps) {
+  const plan = autostartPlan(platform, opts);
+  if (plan.kind === 'unit-file') {
+    if (!deps.existsSync(plan.filePath)) return 'off';
+    let contents = '';
+    try { contents = deps.readFileSync(plan.filePath); } catch (_) { /* unreadable: treat as server */ }
+    return contents.includes('tray.js') ? 'tray' : 'server';
+  }
+  if (plan.kind === 'schtasks') {
+    if (deps.runQuery(plan.queryCommand.argv) !== 0) return 'off';
+    let vbs = '';
+    try { vbs = deps.readFileSync(plan.vbsPath); } catch (_) { /* no wrapper: legacy/manual task */ }
+    return vbs.includes('tray.js') ? 'tray' : 'server';
+  }
+  return 'off';
+}
+
+// Commands + file writes/removals that turn autostart on or off.
+// `mode` is the current autostartMode(). Enabling converts a legacy
+// 'server' registration to the tray one (same unit file / task name,
+// so nothing is ever registered twice); enabling when already in
+// 'tray' mode, or disabling when 'off', is a no-op plan.
+// Returns { writeFile: {path, contents} | null, removeFile: path |
+// null, commands: [{argv, allowFail}] }.
+function autostartSetCommands(platform, opts, enable, mode) {
+  const noop = { writeFile: null, removeFile: null, commands: [] };
+  const plan = autostartPlan(platform, opts);
+  if (plan.kind === 'unit-file') {
+    if (enable) {
+      if (mode === 'tray') return noop;
+      return { writeFile: { path: plan.filePath, contents: plan.contents }, removeFile: null,
+               commands: plan.loadCommands.map((argv) => ({ argv, allowFail: false })) };
+    }
+    if (mode === 'off') return noop;
+    return { writeFile: null, removeFile: plan.filePath,
+             commands: plan.unloadCommands.map((argv) => ({ argv, allowFail: true })) };
+  }
+  if (plan.kind === 'schtasks') {
+    if (enable) {
+      if (mode === 'tray') return noop;
+      return { writeFile: { path: plan.vbsPath, contents: plan.vbsContents }, removeFile: null,
+               commands: plan.enableCommands };
+    }
+    if (mode === 'off') return noop;
+    return { writeFile: null, removeFile: plan.vbsPath, commands: plan.disableCommands };
+  }
+  return noop;
+}
+
+// --- Server start / stop ----------------------------------------------------
+
+// How to start and stop the server without ever double-starting:
+// - If the OS service / scheduled task is registered, delegate to it
+//   (launchctl / schtasks): the service manager owns the process.
+// - Otherwise start = spawn the server detached; stop = the documented
+//   process kill for the platform.
+// Returns { commands: [{argv, allowFail}], spawn: null | {command,
+// args, logPath} }.
+function serverControlPlan(platform, action, opts) {
+  const none = { commands: [], spawn: null };
+  if (action === 'start') {
+    if (platform === 'darwin' && opts.serviceInstalled) {
+      return { commands: [
+        { argv: ['launchctl', 'load', opts.plistPath], allowFail: true },
+        { argv: ['launchctl', 'start', LAUNCHD_LABEL], allowFail: false },
+      ], spawn: null };
+    }
+    if (platform === 'linux' && opts.serviceInstalled) {
+      return { commands: [
+        { argv: ['systemctl', '--user', 'start', 'browser-terminal.service'], allowFail: false },
+      ], spawn: null };
+    }
+    if (platform === 'win32' && opts.serviceInstalled) {
+      return { commands: [
+        { argv: ['schtasks', '/run', '/tn', WINDOWS_TASK_NAME], allowFail: false },
+      ], spawn: null };
+    }
+    return { commands: [], spawn: {
+      command: opts.nodePath,
+      args: [opts.serverPath],
+      logPath: path.join(path.dirname(opts.configPath), 'server.log'),
+    } };
+  }
+  if (action === 'stop') {
+    if (platform === 'darwin' && opts.serviceInstalled) {
+      return { commands: [
+        { argv: ['launchctl', 'stop', LAUNCHD_LABEL], allowFail: false },
+      ], spawn: null };
+    }
+    if (platform === 'linux' && opts.serviceInstalled) {
+      return { commands: [
+        { argv: ['systemctl', '--user', 'stop', 'browser-terminal.service'], allowFail: false },
+      ], spawn: null };
+    }
+    if (platform === 'win32' && opts.serviceInstalled) {
+      return { commands: [
+        { argv: ['schtasks', '/end', '/tn', WINDOWS_TASK_NAME], allowFail: true },
+      ], spawn: null };
+    }
+    if (platform === 'win32') {
+      const ps =
+        `Get-NetTCPConnection -LocalPort ${opts.port} -State Listen -ErrorAction SilentlyContinue | ` +
+        'Select-Object -ExpandProperty OwningProcess -Unique | ' +
+        'ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }';
+      return { commands: [{ argv: ['powershell', '-NoProfile', '-Command', ps], allowFail: true }], spawn: null };
+    }
+    return { commands: [{ argv: ['pkill', '-f', 'src/server.js'], allowFail: true }], spawn: null };
+  }
+  return none;
+}
+
+// ---------------------------------------------------------------------------
+// Menu model
+// ---------------------------------------------------------------------------
+
+// The tray menu as data. The frontend renders these items and maps a
+// click back by `id`. state: { serverState: 'running'|'stopped'|
+// 'unknown', port, autostart: boolean, hasConfig: boolean }.
+function menuModel(state) {
+  const running = state.serverState === 'running';
+  const statusTitle =
+    state.serverState === 'running'
+      ? `browser-terminal: running (port ${state.port})`
+      : state.serverState === 'stopped'
+        ? 'browser-terminal: stopped'
+        : 'browser-terminal: status unknown';
+  return [
+    { id: 'status', title: statusTitle, enabled: false, checked: false },
+    { id: 'open', title: 'Open in browser', enabled: running && state.hasConfig, checked: false },
+    { id: 'copy-token', title: 'Copy token', enabled: state.hasConfig, checked: false },
+    { id: 'start', title: 'Start server', enabled: !running, checked: false },
+    { id: 'stop', title: 'Stop server', enabled: running, checked: false },
+    { id: 'autostart', title: 'Start at login', enabled: true, checked: !!state.autostart },
+    { id: 'quit', title: 'Quit', enabled: true, checked: false },
+  ];
+}
+
+module.exports = {
+  DEFAULT_PORT,
+  WINDOWS_TASK_NAME,
+  defaultConfigPath,
+  readConfig,
+  buildOpenUrl,
+  probeServer,
+  openUrlCommand,
+  clipboardCommand,
+  windowsVbsContents,
+  windowsVbsPath,
+  windowsAutostartPlan,
+  autostartPlan,
+  autostartEnabled,
+  autostartMode,
+  autostartSetCommands,
+  serverControlPlan,
+  menuModel,
+};
