@@ -223,6 +223,50 @@ unit (`~/.config/systemd/user/browser-terminal.service`, enabled with
 `systemctl --user enable --now`). Windows is not automated — the
 command prints Task Scheduler guidance instead.
 
+#### 8. Tray app (macOS menu bar / Windows system tray)
+
+The tray app keeps browser-terminal visible and controllable while it
+resides in the background:
+
+```sh
+cd ~/tools/browser-terminal
+npm run tray            # tray icon; no argument = GUI mode
+```
+
+The menu shows whether the server is running (and on which port) and
+offers:
+
+- **Open in browser** — opens `http://127.0.0.1:17337/?token=<token>`
+  in the default browser, reading the token from the config file, so
+  no manual token entry is needed (also from a brand-new browser
+  window, where no earlier tab holds the token).
+- **Copy token** — copies the token to the clipboard.
+- **Start server / Stop server** — when the OS service registration
+  exists, these delegate to it (launchctl / Task Scheduler /
+  systemd); otherwise the tray starts the server detached itself
+  (logging to `server.log` next to the config file) and stops it
+  directly.
+- **Start at login** — registers the OS unit to run the *tray app* at
+  login (the tray then starts the server). This uses the same unit
+  file / task name as `npm run service`, so the two never register
+  twice; a legacy registration that runs the server directly is
+  converted to the tray one when you enable it from the tray.
+
+The same actions are available headless (no GUI), which is also how
+they are tested:
+
+```sh
+node src/tray.js status                 # state, without the token
+node src/tray.js open                   # open in the default browser
+node src/tray.js copy-token             # copy the token
+node src/tray.js start | stop           # start / stop the server
+node src/tray.js autostart [on|off]     # show / set login autostart
+```
+
+The tray is a thin frontend over `src/tray-core.js`; the GUI itself
+uses `systray2` (a single small library with prebuilt tray binaries —
+no Electron). The token is never printed or logged by the tray.
+
 ### Troubleshooting
 
 - **`pty spawn self-check FAILED: ... posix_spawnp failed.` in the
@@ -315,7 +359,9 @@ support, direct key input with IME composition and paste, token auth,
 optional agent API, audit log, the attached session's cwd in the UI
 header, an optional session idle timeout (`idle_timeout_minutes`), and
 OS service registration helpers for launchd / systemd
-(`npm run service -- install`).
+(`npm run service -- install`), and a tray app for the macOS menu bar
+/ Windows system tray (`npm run tray`) with server start/stop, login
+autostart toggle, token-URL browser open and token copy.
 
 Not yet (v2 candidates): mouse reporting in the UI, in-UI indicators
 for running state / sudo password wait.
