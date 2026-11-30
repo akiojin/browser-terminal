@@ -120,6 +120,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        // The Node side decides each item's enabled state (it is
+        // how the server state is conveyed: exactly one of Start /
+        // Stop is enabled). NSMenu auto-enables items by default,
+        // which silently overrides isEnabled for any item whose
+        // target responds to the action — with auto-enabling on,
+        // both Start and Stop looked selectable regardless of the
+        // state we sent. Opt out so the states we set are honoured.
+        menu.autoenablesItems = false
         let items = dict["items"] as? [[String: Any]] ?? []
         for entry in items {
             if (entry["separator"] as? Bool) == true {
