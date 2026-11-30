@@ -217,15 +217,88 @@ async function runHeadless(args) {
 
 // --- Tray GUI (systray2) ------------------------------------------------------
 
-function runGui() {
+// systray2 spawns its helper binary asynchronously: the SysTray
+// constructor returns with its process handle still null, and the
+// handle only appears once init() has resolved the binary path
+// (copying it to ~/.cache/node-systray when copyDir is on), chmod'ed
+// it and spawned it. Calling onExit()/onError() before that point
+// dereferences null — "Cannot read properties of null (reading
+// 'on')" — which is exactly how `npm run tray` used to die instantly
+// on every platform. sendAction() has the same problem via the
+// helper's stdin. So nothing may be registered or sent until
+// ready() resolves; this helper gates on that and, just as
+// importantly, turns a helper that fails to start (not executable,
+// wrong architecture, no GUI/display) into a diagnosable error
+// instead of a hang or an unhandled rejection: systray2 rejects
+// ready() on a spawn error but never settles it when the helper
+// simply exits first, so watch for the exit as well.
+function waitForReady(systray, timeoutMs) {
+  const limit = timeoutMs || 15000;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const bin = () => systray.binPath || 'unknown path';
+    const timer = setTimeout(() => {
+      done(reject, new Error(
+        `tray helper did not become ready within ${limit}ms (helper: ${bin()}). ` +
+        'It may have failed to start: no GUI/display available, not executable, or wrong architecture.'));
+    }, limit);
+    const poll = setInterval(() => {
+      const proc = systray.process;
+      if (proc && proc.exitCode !== null) {
+        done(reject, new Error(
+          `tray helper exited before becoming ready (exit code ${proc.exitCode}` +
+          `${proc.signalCode ? `, signal ${proc.signalCode}` : ''}; helper: ${bin()})`));
+      }
+    }, 50);
+    function done(fn, value) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(poll);
+      fn(value);
+    }
+    systray.ready().then(
+      () => done(resolve),
+      (e) => done(reject, new Error(
+        `tray helper failed to start (helper: ${bin()}): ${e && e.message ? e.message : e}`)),
+    );
+  });
+}
+
+// systray2 tries to chmod its helper binary with fs.chmod(path,
+// '+x'), which modern Node rejects (ERR_INVALID_ARG_VALUE) — and
+// systray2 swallows that error, so a helper that lost its execute
+// bit in the npm tarball (observed: mode 0660 in node_modules)
+// fails to spawn with EACCES. Do the chmod ourselves, on both the
+// package copy and the copyDir cache copy systray2 prefers, before
+// constructing SysTray. Best effort: anything still wrong surfaces
+// through waitForReady as a diagnosable error.
+function ensureHelperExecutable() {
+  if (process.platform === 'win32') return; // .exe needs no +x bit
+  const binName = process.platform === 'darwin' ? 'tray_darwin_release' : 'tray_linux_release';
+  let version = '';
+  try { version = require('systray2/package.json').version; } catch (_) { return; }
+  const candidates = [
+    path.join(os.homedir(), '.cache', 'node-systray', version, binName),
+    path.join(REPO_DIR, 'node_modules', 'systray2', 'traybin', binName),
+  ];
+  for (const p of candidates) {
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile() && (st.mode & 0o111) === 0) fs.chmodSync(p, 0o755);
+    } catch (_) { /* missing is fine: waitForReady reports it */ }
+  }
+}
+
+async function runGui() {
   let SysTray;
   try {
     SysTray = require('systray2').default;
   } catch (e) {
-    console.error('systray2 is not installed; run `npm install` first.');
-    console.error('The headless commands (status / open / start / stop / autostart) work without it.');
-    process.exit(1);
+    throw new Error('systray2 is not installed; run `npm install` first. ' +
+      'The headless commands (status / open / start / stop / autostart) work without it.');
   }
+  ensureHelperExecutable();
   const ctx = context(null);
   const iconFile = process.platform === 'win32' ? 'tray-icon.ico' : 'tray-icon.png';
   const icon = fs.readFileSync(path.join(REPO_DIR, 'assets', iconFile)).toString('base64');
@@ -259,19 +332,23 @@ function runGui() {
     };
   };
 
-  let systray;
+  const initialModel = core.menuModel({ serverState: 'unknown', port: core.DEFAULT_PORT, autostart: false, hasConfig: !!ctx.cfg });
+  lastModelJson = JSON.stringify(initialModel);
+  const systray = new SysTray({ menu: buildMenu(initialModel), debug: false, copyDir: true });
+
+  // Wait for the helper process to exist and report ready before
+  // registering handlers or sending menu updates (see waitForReady).
+  await waitForReady(systray);
+
   const refresh = async () => {
     const model = core.menuModel(await currentState(ctx));
     const json = JSON.stringify(model);
     if (json === lastModelJson) return;
     lastModelJson = json;
-    systray.sendAction({ type: 'update-menu', menu: buildMenu(model) });
+    await systray.sendAction({ type: 'update-menu', menu: buildMenu(model) });
   };
 
-  const initialModel = core.menuModel({ serverState: 'unknown', port: core.DEFAULT_PORT, autostart: false, hasConfig: !!ctx.cfg });
-  lastModelJson = JSON.stringify(initialModel);
-  systray = new SysTray({ menu: buildMenu(initialModel), debug: false, copyDir: true });
-
+  let timer = null;
   systray.onClick(async (action) => {
     const id = (action.item && (action.item.btId || action.item.$id)) || null;
     const item = currentItems.find((i) => i.btId === id) ||
@@ -285,7 +362,7 @@ function runGui() {
         case 'stop': await stopServer(ctx); break;
         case 'autostart': await setAutostart(ctx, currentMode(ctx) === 'off'); break;
         case 'quit':
-          clearInterval(timer);
+          if (timer) clearInterval(timer);
           await systray.kill(false);
           process.exit(0);
           break;
@@ -295,11 +372,12 @@ function runGui() {
       console.error(`tray action ${item.btId} failed: ${e.message}`);
     }
     lastModelJson = '';
-    await refresh();
+    await refresh().catch((e) => console.error(`tray refresh failed: ${e.message}`));
   });
 
   systray.onExit(() => process.exit(0));
-  const timer = setInterval(() => { refresh().catch(() => {}); }, 5000);
+  systray.onError((e) => console.error(`tray helper error: ${e.message}`));
+  timer = setInterval(() => { refresh().catch(() => {}); }, 5000);
   refresh().catch(() => {});
 
   // Started at login by the OS unit: bring the server up with the tray.
@@ -315,15 +393,18 @@ function runGui() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.command === 'gui') runGui();
+  if (args.command === 'gui') await runGui();
   else await runHeadless(args);
 }
 
 if (require.main === module) {
   main().catch((e) => {
-    console.error(e.message);
+    // Print the stack, not just the message: a bare
+    // "Cannot read properties of null" line cost a full round-trip
+    // to diagnose when the tray died at startup.
+    console.error(e && e.stack ? e.stack : e);
     process.exit(1);
   });
 }
 
-module.exports = { parseArgs, context };
+module.exports = { parseArgs, context, waitForReady, ensureHelperExecutable };
