@@ -14,7 +14,7 @@
   "private": true,
   "scripts": {
     "start": "node src/server.js",
-    "test": "node tests/term-core.test.js && node tests/server-hardening.test.js && node tests/session-features.test.js && node tests/tray-core.test.js && node tests/tray-gui-startup.test.js && node tests/tray-protocol.test.js",
+    "test": "node tests/term-core.test.js && node tests/server-hardening.test.js && node tests/session-features.test.js && node tests/tray-core.test.js && node tests/tray-gui-startup.test.js && node tests/tray-protocol.test.js && node tests/tray-icons.test.js",
     "test:ui": "node tests/term-core.test.js",
     "service": "node scripts/install-service.js",
     "tray": "node src/tray.js"

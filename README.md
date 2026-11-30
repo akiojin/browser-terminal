@@ -278,6 +278,23 @@ no Electron); its bundled darwin helper is x86_64-only, which is
 why macOS does not use it. The token is never printed or logged
 by the tray.
 
+The tray icon follows each platform's convention. On macOS it is
+a *template image* (`assets/tray-icon-macos.png`): a black glyph
+in the alpha channel only, 36x36 px shown at 18x18 pt, which the
+Swift helper marks `isTemplate = true` so the system renders it
+monochrome and inverts it for light/dark menu bars like other
+menu bar icons. Windows (`assets/tray-icon.ico`) and Linux
+(`assets/tray-icon.png`) keep the colour icon. All three are
+generated — do not edit them by hand:
+
+```sh
+node scripts/generate-tray-icons.js   # regenerate assets/tray-icon*
+```
+
+`tests/tray-icons.test.js` pins these properties (template =
+black + alpha only, colour icons stay colour), so a regeneration
+that breaks the convention fails the test suite.
+
 ### Troubleshooting
 
 - **`pty spawn self-check FAILED: ... posix_spawnp failed.` in the
