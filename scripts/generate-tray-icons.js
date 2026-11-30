@@ -1,0 +1,118 @@
+#!/usr/bin/env node
+// Generate the tray icons (assets/tray-icon.png / .ico) without any
+// image tooling: a dark square with a ">_" glyph, drawn from a tiny
+// bitmap and encoded as PNG by hand (zlib is in the Node stdlib).
+// The .ico embeds the same PNG (PNG-compressed icon entry, Vista+).
+//
+//   node scripts/generate-tray-icons.js
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+
+// --- CRC32 (PNG chunks) -----------------------------------------------------
+const crcTable = [];
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  crcTable[n] = c >>> 0;
+}
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function chunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([len, body, crc]);
+}
+
+function encodePng(width, height, rgba) {
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * (width * 4 + 1)] = 0; // filter: none
+    rgba.copy(raw, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+// --- Glyph ------------------------------------------------------------------
+// 5x7 bitmaps for ">" and "_".
+const GLYPHS = {
+  '>': ['11000', '01100', '00110', '00011', '00110', '01100', '11000'],
+  _: ['00000', '00000', '00000', '00000', '00000', '00000', '11111'],
+};
+
+function drawIcon(size) {
+  const px = Buffer.alloc(size * size * 4);
+  const bg = [30, 30, 30, 255];
+  const fg = [80, 230, 120, 255];
+  for (let i = 0; i < size * size; i++) px.set(bg, i * 4);
+  const text = '>_';
+  const glyphW = 5;
+  const glyphH = 7;
+  const gap = 1;
+  const totalW = text.length * glyphW + (text.length - 1) * gap;
+  const scale = Math.max(1, Math.floor(size / 16));
+  const x0 = Math.floor((size - totalW * scale) / 2);
+  const y0 = Math.floor((size - glyphH * scale) / 2);
+  [...text].forEach((ch, gi) => {
+    const rows = GLYPHS[ch];
+    for (let y = 0; y < glyphH; y++) {
+      for (let x = 0; x < glyphW; x++) {
+        if (rows[y][x] !== '1') continue;
+        for (let dy = 0; dy < scale; dy++) {
+          for (let dx = 0; dx < scale; dx++) {
+            const pxX = x0 + (gi * (glyphW + gap) + x) * scale + dx;
+            const pxY = y0 + y * scale + dy;
+            px.set(fg, (pxY * size + pxX) * 4);
+          }
+        }
+      }
+    }
+  });
+  return px;
+}
+
+function main() {
+  const size = 32;
+  const png = encodePng(size, size, drawIcon(size));
+  const assetsDir = path.join(__dirname, '..', 'assets');
+  fs.mkdirSync(assetsDir, { recursive: true });
+  fs.writeFileSync(path.join(assetsDir, 'tray-icon.png'), png);
+
+  // ICO: header + one PNG-compressed entry.
+  const header = Buffer.alloc(6 + 16);
+  header.writeUInt16LE(0, 0); // reserved
+  header.writeUInt16LE(1, 2); // type: icon
+  header.writeUInt16LE(1, 4); // image count
+  header[6] = size; // width
+  header[7] = size; // height
+  header[8] = 0; // palette colors
+  header[9] = 0; // reserved
+  header.writeUInt16LE(1, 10); // color planes
+  header.writeUInt16LE(32, 12); // bits per pixel
+  header.writeUInt32LE(png.length, 14);
+  header.writeUInt32LE(header.length, 18);
+  fs.writeFileSync(path.join(assetsDir, 'tray-icon.ico'), Buffer.concat([header, png]));
+
+  console.log(`wrote assets/tray-icon.png (${png.length} bytes) and assets/tray-icon.ico`);
+}
+
+main();
