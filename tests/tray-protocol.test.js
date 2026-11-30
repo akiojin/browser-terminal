@@ -32,6 +32,12 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
          ["open", "copy-token", "|", "start", "stop", "autostart", "|", "quit"],
          "entries: grouping and separators match the established layout");
   ok(!entries.some((e) => e.id === "status"), "entries: no status line");
+  ok(!entries.some((e) => e.id === "update"), "entries: no update item without an offer");
+  const offered = protocol.menuEntries(core.menuModel(
+    { serverState: "running", port: 17337, autostart: true, hasConfig: true, update: { version: "0.3.0" } }));
+  deepEq(offered.map((e) => (e.kind === "separator" ? "|" : e.id)),
+         ["open", "copy-token", "update", "|", "start", "stop", "autostart", "|", "quit"],
+         "entries: update item sits in the top group when offered");
   const autostart = entries.find((e) => e.id === "autostart");
   eq(autostart.checked, true, "entries: autostart check state carried through");
   const open = entries.find((e) => e.id === "open");

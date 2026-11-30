@@ -1,0 +1,181 @@
+// Tests for src/update-core.js: version comparison, GitHub Release
+// parsing, update settings + scheduling, persisted check state, the
+// swap plan, and the HTTP helpers (against a local stub server — no
+// real network, no real GitHub).
+const fs = require("fs");
+const http = require("http");
+const os = require("os");
+const path = require("path");
+
+const upd = require("../src/update-core");
+
+let failures = 0;
+function eq(actual, expected, name) {
+  if (actual === expected) console.log("PASS: " + name);
+  else { failures++; console.log("FAIL: " + name + "\n  expected: " + JSON.stringify(expected) + "\n  actual:   " + JSON.stringify(actual)); }
+}
+function ok(cond, name) { eq(!!cond, true, name); }
+function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.stringify(expected), name); }
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
+
+// --- versions -----------------------------------------------------------------
+{
+  deepEq(upd.parseVersion("v1.2.3"), [1, 2, 3], "version: v-prefixed tag");
+  deepEq(upd.parseVersion("1.2"), [1, 2, 0], "version: missing patch counts as 0");
+  deepEq(upd.parseVersion("0.10.0"), [0, 10, 0], "version: two-digit component");
+  eq(upd.parseVersion("latest"), null, "version: unparseable -> null");
+  eq(upd.parseVersion(42), null, "version: non-string -> null");
+  eq(upd.compareVersions("0.3.0", "0.2.0"), 1, "compare: newer");
+  eq(upd.compareVersions("0.2.0", "0.3.0"), -1, "compare: older");
+  eq(upd.compareVersions("v0.2.0", "0.2.0"), 0, "compare: equal ignoring v prefix");
+  eq(upd.compareVersions("1.0.0", "0.99.9"), 1, "compare: major dominates");
+  eq(upd.compareVersions("x", "0.2.0"), null, "compare: unparseable -> null");
+  eq(upd.isNewerVersion("0.3.0", "0.2.0"), true, "isNewer: true");
+  eq(upd.isNewerVersion("0.2.0", "0.2.0"), false, "isNewer: same is not newer");
+  eq(upd.isNewerVersion(null, "0.2.0"), false, "isNewer: null is not newer");
+}
+
+// --- release parsing ------------------------------------------------------------
+{
+  const release = {
+    tag_name: "v0.3.0",
+    assets: [
+      { name: "notes.txt", browser_download_url: "https://example.invalid/notes.txt", size: 10 },
+      {
+        name: "browser-terminal-v0.3.0.tar.gz",
+        browser_download_url: "https://example.invalid/browser-terminal-v0.3.0.tar.gz",
+        size: 12345,
+        digest: "sha256:" + "a".repeat(64),
+      },
+    ],
+  };
+  const info = upd.releaseInfo(release);
+  eq(info.version, "0.3.0", "release: version from tag");
+  eq(info.tagName, "v0.3.0", "release: tag carried through");
+  eq(info.codeAsset.name, "browser-terminal-v0.3.0.tar.gz", "release: bundle asset picked by name");
+  eq(info.codeAsset.size, 12345, "release: asset size");
+  eq(info.codeAsset.digest, "a".repeat(64), "release: sha256 digest extracted");
+  eq(upd.updateAvailability("0.2.0", info), "update", "availability: newer + asset -> update");
+  eq(upd.updateAvailability("0.3.0", info), "current", "availability: same -> current");
+  eq(upd.updateAvailability("0.4.0", info), "current", "availability: older release -> current");
+
+  const bare = upd.releaseInfo({ tag_name: "v0.3.0", assets: [] });
+  eq(bare.codeAsset, null, "release: no bundle asset -> null");
+  eq(upd.updateAvailability("0.2.0", bare), "no-asset", "availability: newer without asset -> no-asset");
+  eq(upd.releaseInfo({ tag_name: "nightly", assets: [] }), null, "release: unversioned tag -> null");
+  eq(upd.releaseInfo(null), null, "release: null -> null");
+  eq(upd.updateAvailability("0.2.0", null), "unknown", "availability: no info -> unknown");
+  eq(upd.codeBundleAssetName("0.3.0"), "browser-terminal-v0.3.0.tar.gz", "asset name convention");
+}
+
+// --- settings + scheduling -------------------------------------------------------
+{
+  deepEq(upd.updateSettings(null), { enabled: true, intervalMs: 24 * 3600 * 1000 }, "settings: defaults");
+  eq(upd.updateSettings({ update_check: false }).enabled, false, "settings: update_check=false disables");
+  eq(upd.updateSettings({ update_check: true }).enabled, true, "settings: explicit on");
+  eq(upd.updateSettings({ update_interval_hours: 6 }).intervalMs, 6 * 3600 * 1000, "settings: interval hours");
+  eq(upd.updateSettings({ update_interval_hours: 0 }).intervalMs, 24 * 3600 * 1000, "settings: 0 falls back to default");
+  eq(upd.updateSettings({ update_interval_hours: 0.5 }).intervalMs, 3600 * 1000, "settings: clamped to 1h minimum");
+
+  const on = { enabled: true, intervalMs: 3600 * 1000 };
+  eq(upd.shouldCheck(10000, 0, on), true, "schedule: never checked -> check");
+  eq(upd.shouldCheck(10000, 9000, on), false, "schedule: within interval -> wait");
+  eq(upd.shouldCheck(10000 + 3600 * 1000, 10000, on), true, "schedule: interval elapsed -> check");
+  eq(upd.shouldCheck(10000, 0, { enabled: false, intervalMs: 1 }), false, "schedule: disabled -> never");
+
+  const cfgPath = path.join(tmp, "config.toml");
+  deepEq(upd.loadUpdateSettings(cfgPath), upd.updateSettings(null), "settings: missing file -> defaults");
+  fs.writeFileSync(cfgPath, "port = 17337\nupdate_check = false\nupdate_interval_hours = 12\n");
+  deepEq(upd.loadUpdateSettings(cfgPath), { enabled: false, intervalMs: 12 * 3600 * 1000 }, "settings: read from config.toml");
+  fs.writeFileSync(cfgPath, "this is not = valid = toml =");
+  deepEq(upd.loadUpdateSettings(cfgPath), upd.updateSettings(null), "settings: broken TOML -> defaults, no throw");
+}
+
+// --- persisted state --------------------------------------------------------------
+{
+  deepEq(upd.parseUpdateState('{"lastCheckMs": 123, "latestVersion": "0.3.0"}'),
+         { lastCheckMs: 123, latestVersion: "0.3.0" }, "state: round trip");
+  deepEq(upd.parseUpdateState("not json"), { lastCheckMs: 0, latestVersion: null }, "state: garbage -> empty");
+  deepEq(upd.parseUpdateState('{"lastCheckMs": "x", "latestVersion": "soon"}'),
+         { lastCheckMs: 0, latestVersion: null }, "state: invalid fields dropped");
+  const cfgPath = path.join(tmp, "sub", "config.toml");
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  deepEq(upd.readUpdateState(cfgPath), { lastCheckMs: 0, latestVersion: null }, "state: missing file -> empty");
+  upd.writeUpdateState(cfgPath, { lastCheckMs: 7, latestVersion: "1.0.0" });
+  deepEq(upd.readUpdateState(cfgPath), { lastCheckMs: 7, latestVersion: "1.0.0" }, "state: write + read");
+  eq(upd.updateStatePath(cfgPath), path.join(tmp, "sub", "update-state.json"), "state: lives next to config.toml");
+}
+
+// --- swap plan ----------------------------------------------------------------------
+{
+  ok(upd.SWAP_ENTRIES.includes("src") && upd.SWAP_ENTRIES.includes("package.json"), "swap: core entries present");
+  ok(!upd.SWAP_ENTRIES.includes("node_modules"), "swap: node_modules not in the base set");
+  deepEq(upd.swapEntries(["src", "package.json", "node_modules", "junk"], false),
+         ["src", "package.json"], "swap: only present standard entries");
+  deepEq(upd.swapEntries(["src", "node_modules"], true),
+         ["src", "node_modules"], "swap: node_modules added when deps reinstalled");
+  deepEq(upd.swapEntries(["src"], true), ["src"], "swap: node_modules not invented");
+  eq(upd.bundleVersion('{"version":"0.3.0"}'), "0.3.0", "bundle: version read");
+  eq(upd.bundleVersion('{"version":"soon"}'), null, "bundle: unparseable version -> null");
+  eq(upd.bundleVersion("not json"), null, "bundle: invalid JSON -> null");
+  eq(upd.verifyDigest("ABC", "abc"), true, "digest: case-insensitive match");
+  eq(upd.verifyDigest("abc", "def"), false, "digest: mismatch");
+  eq(upd.verifyDigest("abc", null), true, "digest: no digest provided -> pass");
+  eq(upd.stagingDir("/repo"), path.join("/repo", ".update-staging"), "staging dir inside the install");
+  eq(upd.backupDir("/repo"), path.join("/repo", ".update-backup"), "backup dir inside the install");
+}
+
+// --- HTTP helpers against a stub server ----------------------------------------------
+async function httpTests() {
+  const releaseJson = JSON.stringify({
+    tag_name: "v9.9.9",
+    assets: [{ name: "browser-terminal-v9.9.9.tar.gz", browser_download_url: "http://127.0.0.1/bundle", size: 3 }],
+  });
+  const stub = http.createServer((req, res) => {
+    const pathname = new URL(req.url, "http://x").pathname;
+    if (pathname === "/latest") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(releaseJson); }
+    else if (pathname === "/redir") { res.writeHead(302, { Location: "/latest" }); res.end(); }
+    else if (pathname === "/bundle") { res.writeHead(200); res.end("abc"); }
+    else if (pathname === "/version") {
+      if (new URL(req.url, "http://x").searchParams.get("token") === "sekret") {
+        res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"name":"browser-terminal","version":"9.9.9"}');
+      } else { res.writeHead(401); res.end(); }
+    }
+    else if (pathname === "/boom") { res.writeHead(500); res.end(); }
+    else { res.writeHead(404); res.end(); }
+  });
+  await new Promise((r) => stub.listen(0, "127.0.0.1", r));
+  const port = stub.address().port;
+  const base = `http://127.0.0.1:${port}`;
+
+  const info = await upd.fetchLatestRelease({ url: `${base}/latest`, request: http.request });
+  eq(info.version, "9.9.9", "http: latest release fetched + parsed");
+  eq(info.codeAsset.url, "http://127.0.0.1/bundle", "http: asset url carried through");
+  const viaRedirect = await upd.fetchLatestRelease({ url: `${base}/redir`, request: http.request });
+  eq(viaRedirect.version, "9.9.9", "http: redirect followed");
+  eq(await upd.fetchLatestRelease({ url: `${base}/missing`, request: http.request }), null,
+     "http: 404 (no releases yet) -> null, not an error");
+  let threw = false;
+  try { await upd.fetchLatestRelease({ url: `${base}/boom`, request: http.request }); } catch (_) { threw = true; }
+  ok(threw, "http: 500 rejects");
+
+  const dest = path.join(tmp, "bundle.tar.gz");
+  const dl = await upd.downloadToFile(`${base}/bundle`, dest, { request: http.request });
+  eq(dl.bytes, 3, "download: byte count");
+  eq(fs.readFileSync(dest, "utf8"), "abc", "download: contents written");
+  eq(dl.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "download: sha256 of contents");
+  ok(upd.verifyDigest(dl.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "download: digest verifies");
+
+  eq(await upd.fetchServerVersion({ port, token: "sekret" }), "9.9.9", "server version: read from /version");
+  eq(await upd.fetchServerVersion({ port, token: "wrong" }), null, "server version: 401 -> null");
+  await new Promise((r) => stub.close(r));
+  eq(await upd.fetchServerVersion({ port, token: "sekret", timeoutMs: 500 }), null, "server version: unreachable -> null");
+}
+
+(async () => {
+  await httpTests();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures + " UPDATE-CORE TEST(S) FAILED");
+  process.exit(failures === 0 ? 0 : 1);
+})();

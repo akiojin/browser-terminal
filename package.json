@@ -14,10 +14,10 @@
   "private": true,
   "scripts": {
     "start": "node src/server.js",
-    "test": "node tests/term-core.test.js && node tests/server-hardening.test.js && node tests/session-features.test.js && node tests/tray-core.test.js && node tests/tray-gui-startup.test.js && node tests/tray-protocol.test.js && node tests/tray-icons.test.js",
+    "test": "node tests/term-core.test.js && node tests/server-hardening.test.js && node tests/session-features.test.js && node tests/tray-core.test.js && node tests/tray-gui-startup.test.js && node tests/tray-protocol.test.js && node tests/tray-icons.test.js && node tests/update-core.test.js",
     "test:ui": "node tests/term-core.test.js",
     "service": "node scripts/install-service.js",
     "tray": "node src/tray.js"
   },
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

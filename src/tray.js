@@ -8,6 +8,9 @@
 //   node src/tray.js copy-token   copy the token to the clipboard
 //   node src/tray.js start|stop   start / stop the server
 //   node src/tray.js autostart [on|off]  show or set login autostart
+//   node src/tray.js update       check GitHub Releases for a new version
+//   node src/tray.js update apply download + install it, restart the
+//                                 server, roll back if it does not come up
 //   (every command also accepts --config <path>)
 //
 // All logic lives in src/tray-core.js (unit-tested). This file only
@@ -33,6 +36,7 @@ const path = require('path');
 const { execFile, spawn, spawnSync } = require('child_process');
 const core = require('./tray-core');
 const protocol = require('./tray-protocol');
+const upd = require('./update-core');
 const { LAUNCHD_LABEL, servicePlan } = require('./service-helper');
 // Re-exported for tests/tray-gui-startup.test.js; the implementations
 // live with the systray2 backend they belong to.
@@ -41,6 +45,13 @@ const { waitForReady, ensureHelperExecutable } = require('./tray-systray');
 const REPO_DIR = path.join(__dirname, '..');
 const SERVER_PATH = path.join(__dirname, 'server.js');
 const TRAY_PATH = path.join(__dirname, 'tray.js');
+const CURRENT_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8')).version || '';
+  } catch (_) {
+    return '';
+  }
+})();
 
 function parseArgs(argv) {
   const out = { command: argv[0] || 'gui', configPath: null };
@@ -48,6 +59,7 @@ function parseArgs(argv) {
     if (argv[i] === '--config' && i + 1 < argv.length) out.configPath = argv[++i];
   }
   if (out.command === 'autostart') out.value = argv[1] === 'on' ? true : argv[1] === 'off' ? false : null;
+  if (out.command === 'update') out.value = argv[1] === 'apply' ? 'apply' : null;
   return out;
 }
 
@@ -181,6 +193,154 @@ function copyToken(ctx) {
   if (r.error || r.status !== 0) throw new Error(`failed to copy (${argv[0]} not available?)`);
 }
 
+// --- Updates (Issue #4) -------------------------------------------------------
+//
+// Detection is automatic (on the configured interval) and only ever
+// *offers*: the menu gains an "Update available" item. Applying is an
+// explicit action — the menu item or `tray.js update apply` — and
+// goes: download the release bundle → verify → stage → swap the code
+// (old code kept in .update-backup) → restart the server → confirm
+// the server reports the new version on /version. Any failure before
+// the swap leaves the install untouched; a failure after it rolls
+// the backup back in and restarts the old server.
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// One check against GitHub Releases. Persists the outcome (check
+// time + latest version) next to the config and resolves to
+// { availability, info }. Rejects on network/HTTP errors; callers
+// treat that as "no news", never as an update.
+async function checkLatest(ctx) {
+  const info = await upd.fetchLatestRelease({});
+  const availability = upd.updateAvailability(CURRENT_VERSION, info);
+  upd.writeUpdateState(ctx.configPath, {
+    lastCheckMs: Date.now(),
+    latestVersion: availability === 'update' || availability === 'no-asset' ? info.version : null,
+  });
+  return { availability, info };
+}
+
+function restoreFromBackup(entries) {
+  const backup = upd.backupDir(REPO_DIR);
+  for (const e of entries) {
+    try { fs.rmSync(path.join(REPO_DIR, e), { recursive: true, force: true }); } catch (_) { /* best effort */ }
+    try {
+      if (fs.existsSync(path.join(backup, e))) fs.renameSync(path.join(backup, e), path.join(REPO_DIR, e));
+    } catch (_) { /* best effort: the error that got us here is reported by the caller */ }
+  }
+}
+
+async function applyUpdate(ctx, log) {
+  const say = log || (() => {});
+  const { availability, info } = await checkLatest(ctx);
+  if (availability !== 'update') return { applied: false, availability, info };
+  say(`downloading ${info.codeAsset.name} (v${info.version})`);
+  const staging = upd.stagingDir(REPO_DIR);
+  const backup = upd.backupDir(REPO_DIR);
+  const extractDir = path.join(staging, 'extract');
+  fs.rmSync(staging, { recursive: true, force: true });
+  fs.mkdirSync(extractDir, { recursive: true });
+  const archive = path.join(staging, info.codeAsset.name);
+  const dl = await upd.downloadToFile(info.codeAsset.url, archive);
+  if (info.codeAsset.size && dl.bytes !== info.codeAsset.size) {
+    throw new Error(`download size mismatch for ${info.codeAsset.name}: got ${dl.bytes}, want ${info.codeAsset.size}`);
+  }
+  if (!upd.verifyDigest(dl.sha256, info.codeAsset.digest)) {
+    throw new Error(`checksum mismatch for ${info.codeAsset.name}; refusing to install`);
+  }
+  const tar = spawnSync('tar', ['-xzf', archive, '-C', extractDir], {
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  if (tar.error || tar.status !== 0) {
+    throw new Error(`failed to extract ${info.codeAsset.name}: ${tar.error ? tar.error.message : (tar.stderr || '').trim()}`);
+  }
+  const bundleVer = upd.bundleVersion(fs.readFileSync(path.join(extractDir, 'package.json'), 'utf8'));
+  if (bundleVer !== info.version) {
+    throw new Error(`bundle version ${bundleVer || '(unreadable)'} does not match the release v${info.version}; refusing to install`);
+  }
+  if (!fs.existsSync(path.join(extractDir, 'src', 'server.js')) || !fs.existsSync(path.join(extractDir, 'src', 'tray.js'))) {
+    throw new Error('bundle is missing src/server.js or src/tray.js; refusing to install');
+  }
+  // Dependencies: reinstall inside staging when the lockfile changed,
+  // so a failed install aborts before the live tree is touched. When
+  // the lockfile is unchanged the live node_modules already matches.
+  const readOrNull = (p) => {
+    try { return fs.readFileSync(p, 'utf8'); } catch (_) { return null; }
+  };
+  let includeNodeModules = false;
+  if (readOrNull(path.join(extractDir, 'package-lock.json')) !== readOrNull(path.join(REPO_DIR, 'package-lock.json'))) {
+    say('dependencies changed; running npm install for the new version');
+    const npm = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      ['install', '--omit=dev', '--no-audit', '--no-fund'],
+      { cwd: extractDir, encoding: 'utf8', shell: process.platform === 'win32' });
+    if (npm.error || npm.status !== 0) {
+      throw new Error('npm install for the new version failed; nothing was changed');
+    }
+    includeNodeModules = true;
+  }
+  const entries = upd.swapEntries(fs.readdirSync(extractDir), includeNodeModules);
+
+  const wasRunning = (await currentState(ctx)).serverState === 'running';
+  if (wasRunning) await stopServer(ctx);
+  fs.rmSync(backup, { recursive: true, force: true });
+  fs.mkdirSync(backup, { recursive: true });
+  try {
+    for (const e of entries) {
+      const live = path.join(REPO_DIR, e);
+      if (fs.existsSync(live)) {
+        fs.mkdirSync(path.dirname(path.join(backup, e)), { recursive: true });
+        fs.renameSync(live, path.join(backup, e));
+      }
+    }
+    for (const e of entries) {
+      const live = path.join(REPO_DIR, e);
+      fs.mkdirSync(path.dirname(live), { recursive: true });
+      fs.renameSync(path.join(extractDir, e), live);
+    }
+  } catch (e) {
+    restoreFromBackup(entries);
+    if (wasRunning) await startServer(ctx).catch(() => {});
+    throw new Error(`file swap failed (${e.message}); the previous version was restored`);
+  }
+  say(`v${info.version} installed; restarting the server`);
+  let confirmed = !wasRunning;
+  if (wasRunning) {
+    await startServer(ctx).catch(() => {});
+    for (let i = 0; i < 20 && !confirmed; i++) {
+      const v = await upd.fetchServerVersion({
+        host: ctx.cfg ? ctx.cfg.bind : undefined,
+        port: ctx.cfg ? ctx.cfg.port : core.DEFAULT_PORT,
+        token: ctx.cfg ? ctx.cfg.token : '',
+      });
+      if (v === info.version) confirmed = true;
+      else await sleep(500);
+    }
+  }
+  if (!confirmed) {
+    await stopServer(ctx).catch(() => {});
+    restoreFromBackup(entries);
+    if (wasRunning) await startServer(ctx).catch(() => {});
+    throw new Error(`the new server did not come up as v${info.version}; rolled back to v${CURRENT_VERSION}`);
+  }
+  fs.rmSync(staging, { recursive: true, force: true });
+  fs.rmSync(backup, { recursive: true, force: true });
+  upd.writeUpdateState(ctx.configPath, { lastCheckMs: Date.now(), latestVersion: null });
+  return { applied: true, version: info.version };
+}
+
+// Start a fresh tray process from the (possibly just-updated) code on
+// disk. The caller exits right after; the OS autostart units have no
+// KeepAlive, so nothing respawns the old process.
+function respawnTray() {
+  const child = spawn(process.execPath, [TRAY_PATH], {
+    detached: true,
+    stdio: 'ignore',
+    cwd: REPO_DIR,
+  });
+  child.unref();
+}
+
 // --- Headless subcommands ---------------------------------------------------
 
 async function runHeadless(args) {
@@ -190,8 +350,13 @@ async function runHeadless(args) {
     case 'status': {
       const s = await currentState(ctx);
       console.log(`config: ${ctx.configPath} (${ctx.cfg ? 'present' : 'not created yet'})`);
+      console.log(`version: v${CURRENT_VERSION}`);
       console.log(`server: ${s.serverState} (port ${s.port})`);
       console.log(`autostart: ${currentMode(ctx)}`);
+      const ust = upd.readUpdateState(ctx.configPath);
+      if (upd.isNewerVersion(ust.latestVersion, CURRENT_VERSION)) {
+        console.log(`update: v${ust.latestVersion} available (node src/tray.js update apply)`);
+      }
       return;
     }
     case 'open':
@@ -217,8 +382,32 @@ async function runHeadless(args) {
       console.log(`autostart: ${currentMode(ctx)}`);
       return;
     }
+    case 'update': {
+      if (args.value === 'apply') {
+        const r = await applyUpdate(ctx, (m) => console.log(m));
+        if (r.applied) {
+          console.log(`updated to v${r.version}; the server was restarted on the new version`);
+          console.log('note: a tray icon already running still uses the old code — quit and relaunch it to pick up the new tray');
+        } else if (r.availability === 'no-asset') {
+          console.log(`v${r.info.version} exists but its release has no installable bundle (${upd.codeBundleAssetName(r.info.version)})`);
+        } else if (r.availability === 'unknown' || !r.info) {
+          console.log('no releases are published yet — nothing to apply');
+        } else {
+          console.log(`already up to date (v${CURRENT_VERSION})`);
+        }
+        return;
+      }
+      const { availability, info } = await checkLatest(ctx);
+      console.log(`current: v${CURRENT_VERSION}`);
+      if (info) console.log(`latest release: v${info.version} (${info.tagName})`);
+      else console.log('latest release: (none published yet)');
+      if (availability === 'update') console.log('update available — run: node src/tray.js update apply');
+      else if (availability === 'no-asset') console.log('a newer release exists but has no installable bundle asset');
+      else if (availability === 'current') console.log('up to date');
+      return;
+    }
     default:
-      console.error(`unknown command: ${args.command} (want status | open | copy-token | start | stop | autostart | no argument for the tray)`);
+      console.error(`unknown command: ${args.command} (want status | open | copy-token | start | stop | autostart | update | no argument for the tray)`);
       process.exit(1);
   }
 }
@@ -247,17 +436,49 @@ async function runGui() {
   const ctx = context(null);
   const backend = createBackend();
 
+  // Update offers (Issue #4): seeded from the persisted last check so
+  // a known update is offered immediately, then kept fresh by the
+  // periodic check below. Detection never applies anything.
+  const persisted = upd.readUpdateState(ctx.configPath);
+  let updateAvailableVersion = upd.isNewerVersion(persisted.latestVersion, CURRENT_VERSION)
+    ? persisted.latestVersion
+    : null;
+  let updateApplying = false;
+  let checkBackoffUntil = 0;
+
   const initialModel = core.menuModel({ serverState: 'unknown', port: core.DEFAULT_PORT, autostart: false, hasConfig: !!ctx.cfg });
   let lastModelJson = JSON.stringify(initialModel);
   let timer = null;
+  let checkTimer = null;
   let quitting = false;
 
   const refresh = async () => {
-    const model = core.menuModel(await currentState(ctx));
+    const s = await currentState(ctx);
+    const model = core.menuModel({
+      ...s,
+      update: updateAvailableVersion ? { version: updateAvailableVersion, applying: updateApplying } : null,
+    });
     const json = JSON.stringify(model);
     if (json === lastModelJson) return;
     lastModelJson = json;
     await backend.setMenu(protocol.menuEntries(model));
+  };
+
+  const runScheduledCheck = async () => {
+    if (Date.now() < checkBackoffUntil) return;
+    const settings = upd.loadUpdateSettings(ctx.configPath);
+    const st = upd.readUpdateState(ctx.configPath);
+    if (!upd.shouldCheck(Date.now(), st.lastCheckMs, settings)) return;
+    try {
+      const { availability, info } = await checkLatest(ctx);
+      updateAvailableVersion = availability === 'update' ? info.version : null;
+      lastModelJson = '';
+      await refresh();
+    } catch (_) {
+      // Offline / GitHub unreachable: stay quiet and retry in an hour
+      // (in-memory only; the persisted cadence is untouched).
+      checkBackoffUntil = Date.now() + 60 * 60 * 1000;
+    }
   };
 
   backend.onClick(async (id) => {
@@ -268,9 +489,38 @@ async function runGui() {
         case 'start': await startServer(ctx); break;
         case 'stop': await stopServer(ctx); break;
         case 'autostart': await setAutostart(ctx, currentMode(ctx) === 'off'); break;
+        case 'update': {
+          if (updateApplying) break;
+          updateApplying = true;
+          lastModelJson = '';
+          await refresh();
+          try {
+            const r = await applyUpdate(ctx);
+            if (r.applied) {
+              // Restart the tray itself into the new code; the
+              // server was already restarted by applyUpdate.
+              quitting = true;
+              if (timer) clearInterval(timer);
+              if (checkTimer) clearInterval(checkTimer);
+              respawnTray();
+              await backend.quit();
+              process.exit(0);
+            }
+            if (r.availability === 'no-asset') {
+              console.error(`update: v${r.info.version} has no installable bundle`);
+            } else {
+              updateAvailableVersion = null; // already current after all
+            }
+          } catch (e) {
+            console.error(`update failed: ${e.message}`);
+          }
+          updateApplying = false;
+          break;
+        }
         case 'quit':
           quitting = true;
           if (timer) clearInterval(timer);
+          if (checkTimer) clearInterval(checkTimer);
           await backend.quit();
           process.exit(0);
           break;
@@ -287,7 +537,9 @@ async function runGui() {
   await backend.start(protocol.menuEntries(initialModel));
 
   timer = setInterval(() => { refresh().catch(() => {}); }, 5000);
+  checkTimer = setInterval(() => { runScheduledCheck().catch(() => {}); }, 60000);
   refresh().catch(() => {});
+  runScheduledCheck().catch(() => {});
 
   // Started at login by the OS unit: bring the server up with the tray.
   (async () => {
