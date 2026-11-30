@@ -263,9 +263,20 @@ node src/tray.js start | stop           # start / stop the server
 node src/tray.js autostart [on|off]     # show / set login autostart
 ```
 
-The tray is a thin frontend over `src/tray-core.js`; the GUI itself
-uses `systray2` (a single small library with prebuilt tray binaries —
-no Electron). The token is never printed or logged by the tray.
+The tray is a thin frontend over `src/tray-core.js`, with the GUI
+behind a swappable backend (`src/tray-protocol.js`). On macOS the
+backend is a small native menu bar helper written in Swift
+(`native/macos/BtTray.swift`, source in the repo), which Node drives
+over a JSON-lines protocol. Release distributions bundle a universal
+(arm64 + x86_64) build of it, produced by CI
+(`.github/workflows/tray-helper-macos.yml`); from a plain checkout
+the tray compiles the source locally with `swiftc` (part of the
+Xcode Command Line Tools) into `~/.cache/browser-terminal/` and
+reuses it until the source changes. Windows and Linux use
+`systray2` (a single small library with prebuilt tray binaries —
+no Electron); its bundled darwin helper is x86_64-only, which is
+why macOS does not use it. The token is never printed or logged
+by the tray.
 
 ### Troubleshooting
 
