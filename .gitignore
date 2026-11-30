@@ -4,3 +4,7 @@ node_modules/
 config.toml
 browser-terminal.toml
 .DS_Store
+
+# CI-built macOS tray helper (universal binary): shipped inside
+# release distributions at this path, never committed.
+native/macos/BtTray
