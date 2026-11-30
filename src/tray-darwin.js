@@ -158,7 +158,7 @@ function createDarwinBackend(opts) {
   const helperPath = resolveDarwinHelperPath(opts.repoDir, os.homedir());
   return new DarwinTrayBackend({
     helperPath,
-    iconPath: path.join(opts.repoDir, 'assets', 'tray-icon.png'),
+    iconPath: path.join(opts.repoDir, 'assets', 'tray-icon-macos.png'),
   });
 }
 

@@ -1,8 +1,20 @@
 #!/usr/bin/env node
-// Generate the tray icons (assets/tray-icon.png / .ico) without any
-// image tooling: a dark square with a ">_" glyph, drawn from a tiny
-// bitmap and encoded as PNG by hand (zlib is in the Node stdlib).
-// The .ico embeds the same PNG (PNG-compressed icon entry, Vista+).
+// Generate the tray icons without any image tooling: a ">_" glyph
+// drawn from a tiny bitmap and encoded as PNG by hand (zlib is in
+// the Node stdlib). Three outputs, one per platform convention:
+//
+//   assets/tray-icon.png        colour icon (dark square, green
+//                               glyph) — used by systray2 on Linux.
+//   assets/tray-icon.ico        the same colour icon, PNG-compressed
+//                               ICO entry (Vista+) — Windows tray.
+//   assets/tray-icon-macos.png  macOS template image: black glyph
+//                               with alpha only, transparent
+//                               background, 36x36 px shown at
+//                               18x18 pt (@2x). The Swift helper
+//                               marks it isTemplate = true, so the
+//                               system renders it monochrome and
+//                               inverts it for light/dark menu bars,
+//                               like other macOS menu bar icons.
 //
 //   node scripts/generate-tray-icons.js
 
@@ -90,11 +102,65 @@ function drawIcon(size) {
   return px;
 }
 
+// Coverage mask (0/1 per pixel) of the ">_" glyph on a size x size
+// canvas, shared by the template icon renderer.
+function glyphMask(size, scale) {
+  const mask = new Uint8Array(size * size);
+  const text = '>_';
+  const glyphW = 5;
+  const glyphH = 7;
+  const gap = 1;
+  const totalW = text.length * glyphW + (text.length - 1) * gap;
+  const x0 = Math.floor((size - totalW * scale) / 2);
+  const y0 = Math.floor((size - glyphH * scale) / 2);
+  [...text].forEach((ch, gi) => {
+    const rows = GLYPHS[ch];
+    for (let y = 0; y < glyphH; y++) {
+      for (let x = 0; x < glyphW; x++) {
+        if (rows[y][x] !== '1') continue;
+        for (let dy = 0; dy < scale; dy++) {
+          for (let dx = 0; dx < scale; dx++) {
+            const pxX = x0 + (gi * (glyphW + gap) + x) * scale + dx;
+            const pxY = y0 + y * scale + dy;
+            if (pxX >= 0 && pxX < size && pxY >= 0 && pxY < size) mask[pxY * size + pxX] = 1;
+          }
+        }
+      }
+    }
+  });
+  return mask;
+}
+
+// macOS template image: RGB stays black everywhere and the glyph
+// lives in the alpha channel only; the system supplies the actual
+// colour (black on light menu bars, white on dark ones). Rendered
+// from a 4x supersampled mask so the edges come out anti-aliased
+// instead of blocky at menu bar size.
+function drawTemplateIcon(size) {
+  const SS = 4;
+  const hi = size * SS;
+  const scale = Math.max(1, Math.floor(hi / 13));
+  const mask = glyphMask(hi, scale);
+  const px = Buffer.alloc(size * size * 4); // all zeroes: transparent black
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let covered = 0;
+      for (let dy = 0; dy < SS; dy++) {
+        for (let dx = 0; dx < SS; dx++) covered += mask[(y * SS + dy) * hi + (x * SS + dx)];
+      }
+      const a = Math.round((covered / (SS * SS)) * 255);
+      if (a > 0) px[(y * size + x) * 4 + 3] = a;
+    }
+  }
+  return px;
+}
+
 function main() {
-  const size = 32;
-  const png = encodePng(size, size, drawIcon(size));
   const assetsDir = path.join(__dirname, '..', 'assets');
   fs.mkdirSync(assetsDir, { recursive: true });
+
+  const size = 32;
+  const png = encodePng(size, size, drawIcon(size));
   fs.writeFileSync(path.join(assetsDir, 'tray-icon.png'), png);
 
   // ICO: header + one PNG-compressed entry.
@@ -112,7 +178,16 @@ function main() {
   header.writeUInt32LE(header.length, 18);
   fs.writeFileSync(path.join(assetsDir, 'tray-icon.ico'), Buffer.concat([header, png]));
 
-  console.log(`wrote assets/tray-icon.png (${png.length} bytes) and assets/tray-icon.ico`);
+  // macOS template image: 36x36 px, displayed at 18x18 pt (@2x) by
+  // the Swift helper.
+  const macSize = 36;
+  const macPng = encodePng(macSize, macSize, drawTemplateIcon(macSize));
+  fs.writeFileSync(path.join(assetsDir, 'tray-icon-macos.png'), macPng);
+
+  console.log(
+    `wrote assets/tray-icon.png (${png.length} bytes), assets/tray-icon.ico and ` +
+      `assets/tray-icon-macos.png (${macPng.length} bytes)`,
+  );
 }
 
 main();

@@ -107,7 +107,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             currentIconPath = iconPath
             if let image = NSImage(contentsOfFile: iconPath) {
                 image.size = NSSize(width: 18, height: 18)
-                image.isTemplate = false // the icon is drawn in colour
+                // Template image: the PNG is a black glyph in the
+                // alpha channel only, so the system renders it
+                // monochrome and inverts it for light/dark menu
+                // bars, like other macOS menu bar icons.
+                image.isTemplate = true
                 statusItem.button?.image = image
                 statusItem.button?.title = ""
             } else {
