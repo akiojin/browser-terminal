@@ -16,7 +16,7 @@
 //   nothing downloads or restarts on its own.
 // - Automatic checks can be turned off with `update_check = false`
 //   in config.toml; the interval is `update_interval_hours`
-//   (default 24). A manual check always runs.
+//   (default 1). A manual check always runs.
 
 'use strict';
 
@@ -29,7 +29,7 @@ const { parse: parseToml } = require('smol-toml');
 
 const GITHUB_REPO = 'akiojin/browser-terminal';
 const LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
-const DEFAULT_INTERVAL_HOURS = 24;
+const DEFAULT_INTERVAL_HOURS = 1;
 const MIN_INTERVAL_HOURS = 1;
 
 // Files/dirs an update replaces. Everything else in the install dir
@@ -149,7 +149,7 @@ function updateSettings(raw) {
 }
 
 // Read update settings from a config.toml file. A missing or
-// unparseable file yields the defaults (checks on, 24h).
+// unparseable file yields the defaults (checks on, 1h).
 function loadUpdateSettings(configPath, fsImpl) {
   const f = fsImpl || fs;
   try {

@@ -71,11 +71,11 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
 
 // --- settings + scheduling -------------------------------------------------------
 {
-  deepEq(upd.updateSettings(null), { enabled: true, intervalMs: 24 * 3600 * 1000 }, "settings: defaults");
+  deepEq(upd.updateSettings(null), { enabled: true, intervalMs: 1 * 3600 * 1000 }, "settings: defaults");
   eq(upd.updateSettings({ update_check: false }).enabled, false, "settings: update_check=false disables");
   eq(upd.updateSettings({ update_check: true }).enabled, true, "settings: explicit on");
   eq(upd.updateSettings({ update_interval_hours: 6 }).intervalMs, 6 * 3600 * 1000, "settings: interval hours");
-  eq(upd.updateSettings({ update_interval_hours: 0 }).intervalMs, 24 * 3600 * 1000, "settings: 0 falls back to default");
+  eq(upd.updateSettings({ update_interval_hours: 0 }).intervalMs, 1 * 3600 * 1000, "settings: 0 falls back to default");
   eq(upd.updateSettings({ update_interval_hours: 0.5 }).intervalMs, 3600 * 1000, "settings: clamped to 1h minimum");
 
   const on = { enabled: true, intervalMs: 3600 * 1000 };

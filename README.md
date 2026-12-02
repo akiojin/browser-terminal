@@ -205,7 +205,7 @@ Shell used per session:
 
 browser-terminal is versioned (`version` in `package.json`) and
 released through GitHub Releases. The tray app checks for a newer
-release (every 24 hours by default) and shows **Update available:
+release (every hour by default) and shows **Update available:
 vX.Y.Z** in its menu when there is one. Nothing is downloaded or
 restarted automatically — applying is always your click:
 
@@ -299,7 +299,7 @@ greyed out) and offers:
   twice; a legacy registration that runs the server directly is
   converted to the tray one when you enable it from the tray.
 - **Update available: vX.Y.Z** — appears only when the periodic
-  update check (GitHub Releases, every 24 hours by default) finds a
+  update check (GitHub Releases, every hour by default) finds a
   newer version. Picking it applies the update as described in
   "6. Update" above; while it runs the item reads **Updating…**.
 
@@ -405,7 +405,7 @@ scrollback_bytes = 262144 # raw scrollback kept per session
 # audit_log = "audit.log" # path (relative to the config dir)
 idle_timeout_minutes = 0  # close sessions with no input/output this long; 0 = never
 update_check = true       # tray checks GitHub Releases for new versions
-update_interval_hours = 24 # how often it checks (minimum 1)
+update_interval_hours = 1  # how often it checks (minimum 1)
 ```
 
 The UI header shows the attached session's current working directory
