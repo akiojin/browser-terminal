@@ -157,11 +157,17 @@ async function setAutostart(ctx, enable) {
   await applyPlan(plan);
 }
 
+function serverAgent(ctx) {
+  return core.detectServerLaunchAgent(process.platform,
+    { ...ctx.planOpts, uid: process.getuid ? process.getuid() : null }, modeDeps);
+}
+
 async function startServer(ctx) {
   const state = await currentState(ctx);
   if (state.serverState === 'running') return 'already running';
   const plan = core.serverControlPlan(process.platform, 'start', {
     ...ctx.planOpts,
+    serverAgent: serverAgent(ctx),
     serviceInstalled: currentMode(ctx) === 'server',
     plistPath: servicePlan(process.platform, ctx.planOpts).filePath,
     port: state.port,
@@ -186,6 +192,7 @@ async function stopServer(ctx) {
   if (state.serverState === 'stopped') return 'already stopped';
   const plan = core.serverControlPlan(process.platform, 'stop', {
     ...ctx.planOpts,
+    serverAgent: serverAgent(ctx),
     serviceInstalled: currentMode(ctx) === 'server',
     plistPath: servicePlan(process.platform, ctx.planOpts).filePath,
     port: state.port,
@@ -298,7 +305,21 @@ async function applyUpdate(ctx, log) {
   const entries = upd.swapEntries(fs.readdirSync(extractDir), includeNodeModules);
 
   const wasRunning = (await currentState(ctx)).serverState === 'running';
-  if (wasRunning) await stopServer(ctx);
+  if (wasRunning) {
+    await stopServer(ctx);
+    // The stop plan can silently fail to stop the server (Issue #11:
+    // a launchd-hosted server the pkill fallback cannot match). Never
+    // swap files under a server that is still running — abort before
+    // anything on disk has changed.
+    let stopped = false;
+    for (let i = 0; i < 20 && !stopped; i++) {
+      if ((await currentState(ctx)).serverState === 'stopped') stopped = true;
+      else await sleep(500);
+    }
+    if (!stopped) {
+      throw new Error('the running server could not be stopped; update aborted, nothing was changed');
+    }
+  }
   fs.rmSync(backup, { recursive: true, force: true });
   fs.mkdirSync(backup, { recursive: true });
   try {
