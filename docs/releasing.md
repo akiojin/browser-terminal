@@ -101,7 +101,7 @@ release procedure; automating it with GitHub Actions is a follow-up
 
 ```toml
 update_check = true          # automatic checks on/off (default true)
-update_interval_hours = 24   # check interval (default 24, minimum 1)
+update_interval_hours = 1    # check interval (default 1, minimum 1)
 ```
 
 A manual check (`node src/tray.js update`, or the tray's own first
