@@ -14,11 +14,12 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { execFileSync, execFile } = require('child_process');
+const { execFileSync, execFile, spawn } = require('child_process');
 const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
 const { parse: parseToml } = require('smol-toml');
 const { repairNodePtySpawnHelpers, probePtySpawn } = require('./spawn-helper');
+const { trayCompanionPlan } = require('./tray-core');
 const { createOsc7Tracker, readProcCwd, parseLsofCwd } = require('./cwd');
 const { idleTimeoutMs, isIdle, sweepIntervalMs } = require('./idle');
 const { trimScrollback } = require('./scrollback');
@@ -71,6 +72,7 @@ function loadOrCreateConfig(cfgPath) {
       token: raw.token !== undefined ? String(raw.token) : '',
       bind: raw.bind !== undefined ? String(raw.bind) : DEFAULT_BIND,
       api_enabled: raw.api_enabled === true,
+      tray_enabled: raw.tray_enabled !== undefined ? raw.tray_enabled === true : true,
       shell: raw.shell !== undefined ? String(raw.shell) : undefined,
       scrollback_bytes:
         raw.scrollback_bytes !== undefined ? Number(raw.scrollback_bytes) : DEFAULT_SCROLLBACK,
@@ -88,6 +90,7 @@ function loadOrCreateConfig(cfgPath) {
     token: generateToken(),
     bind: DEFAULT_BIND,
     api_enabled: false,
+    tray_enabled: true,
     shell: undefined,
     scrollback_bytes: DEFAULT_SCROLLBACK,
     audit_log: undefined,
@@ -98,6 +101,7 @@ function loadOrCreateConfig(cfgPath) {
     `token = "${cfg.token}"`,
     `bind = "${cfg.bind}"`,
     `api_enabled = ${cfg.api_enabled}`,
+    `tray_enabled = ${cfg.tray_enabled}`,
     `scrollback_bytes = ${cfg.scrollback_bytes}`,
     `idle_timeout_minutes = ${cfg.idle_timeout_minutes}`,
     '',
@@ -186,6 +190,7 @@ function stripAnsi(input) {
 
 let CONFIG;
 let CONFIG_DIR;
+let trayChild = null;
 const sessions = new Map();
 let sessionCounter = 0;
 let auditChain = Promise.resolve();
@@ -775,6 +780,75 @@ function handleWs(ws, req) {
 }
 
 // ---------------------------------------------------------------------------
+// Tray companion (Issue #8)
+// ---------------------------------------------------------------------------
+
+// The tray is part of the server's lifecycle, not a separate script
+// the operator has to remember to start: once the server is
+// listening, spawn src/tray.js as an owned child; when the server
+// stops, the tray is ended with it (signal handlers in main(), plus
+// the tray's own server probe as a backstop for a force-kill).
+// The decision (opt-outs, missing tray dependencies) is pure —
+// see trayCompanionPlan in src/tray-core.js.
+//
+// A tray that cannot start (no GUI session, helper build failure)
+// must never take the server down: failures are logged once and the
+// server keeps serving.
+function startTrayCompanion(cfgPath) {
+  const plan = trayCompanionPlan({
+    platform: process.platform,
+    nodePath: process.execPath,
+    trayPath: path.join(__dirname, 'tray.js'),
+    configPath: cfgPath,
+    trayEnabled: CONFIG.tray_enabled,
+    env: process.env,
+    modulePresent: (name) => {
+      try {
+        require.resolve(name);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+  });
+  if (plan.action === 'skip') {
+    console.log(`tray: not started (${plan.reason})`);
+    return;
+  }
+  let child;
+  try {
+    child = spawn(plan.command, plan.args, {
+      stdio: 'inherit',
+      env: Object.assign({}, process.env, plan.env),
+    });
+  } catch (e) {
+    console.error(`tray: failed to start (${e.message}); the server is unaffected`);
+    return;
+  }
+  trayChild = child;
+  child.on('error', (e) => {
+    console.error(`tray: failed to start (${e.message}); the server is unaffected`);
+  });
+  child.on('exit', (code, signal) => {
+    if (trayChild === child) trayChild = null;
+    console.log(
+      `tray: exited (${signal ? `signal ${signal}` : `code ${code}`}); the server keeps running`
+    );
+  });
+  console.log('tray: started with the server (it ends when the server stops)');
+}
+
+function stopTrayCompanion() {
+  if (trayChild) {
+    try {
+      trayChild.kill();
+    } catch (_) {
+      /* already gone */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -864,12 +938,25 @@ function main() {
     console.error(`failed to bind ${CONFIG.bind}:${CONFIG.port}: ${e.message}`);
     process.exit(1);
   });
+  // The tray ends with the server: forward the usual stop signals
+  // to the tray child, and catch plain exits as a backstop. (When
+  // the server is force-killed no handler runs; the owned tray then
+  // notices the server is gone via its probe and exits itself.)
+  process.on('exit', stopTrayCompanion);
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      stopTrayCompanion();
+      process.exit(0);
+    });
+  }
+
   server.listen(CONFIG.port, CONFIG.bind, () => {
     console.log(
       `browser-terminal v${VERSION} listening on http://${CONFIG.bind}:${CONFIG.port}/?token=${CONFIG.token}`
     );
     console.log(`config: ${cfgPath}`);
     if (CONFIG.api_enabled) console.log('agent API: enabled');
+    startTrayCompanion(cfgPath);
   });
 }
 

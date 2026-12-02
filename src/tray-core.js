@@ -319,6 +319,71 @@ function serverControlPlan(platform, action, opts) {
 }
 
 // ---------------------------------------------------------------------------
+// Server-owned tray (Issue #8)
+// ---------------------------------------------------------------------------
+
+// Modules the tray GUI needs at runtime, per platform. macOS renders
+// through the native Swift helper, so it needs none of the npm GUI
+// dependencies; Windows/Linux render through systray2, which is only
+// require()d when the GUI actually starts — a checkout updated with
+// `git pull` alone (no `npm install`) does not have it yet, and the
+// tray then dies with a require failure. The server checks this list
+// before spawning the tray so the failure becomes one diagnosable
+// log line naming the remedy instead.
+function trayRuntimeModules(platform) {
+  return platform === 'darwin' ? [] : ['systray2'];
+}
+
+// Decide how the server brings the tray up with itself. The tray is
+// no longer a separate script the operator must remember to start:
+// the server spawns it as an owned child (see the --owned flag in
+// src/tray.js) and ends it when the server stops.
+//
+// opts: { platform, nodePath, trayPath, configPath, trayEnabled,
+//         env, modulePresent(name) -> bool }
+// Returns { action: 'spawn', command, args, env } or
+//         { action: 'skip', reason }.
+function trayCompanionPlan(opts) {
+  if (opts.trayEnabled === false) {
+    return { action: 'skip', reason: 'tray_enabled = false in config' };
+  }
+  const env = opts.env || {};
+  if (env.BT_NO_TRAY && env.BT_NO_TRAY !== '0') {
+    return { action: 'skip', reason: 'BT_NO_TRAY is set' };
+  }
+  const missing = trayRuntimeModules(opts.platform).filter((m) => !opts.modulePresent(m));
+  if (missing.length > 0) {
+    return {
+      action: 'skip',
+      reason: `${missing.join(', ')} is not installed; run \`npm install\` to install the tray dependencies`,
+    };
+  }
+  const args = [opts.trayPath, '--owned'];
+  if (opts.configPath) args.push('--config', opts.configPath);
+  return { action: 'spawn', command: opts.nodePath, args, env: {} };
+}
+
+// Single-instance guard for the tray GUI. Whoever starts the tray
+// (the server, login autostart, or a manual `npm run tray`), only
+// the first instance shows the icon; later instances exit quietly.
+// lockPid is the PID parsed from the lock file (null when there is
+// no usable lock), isAlive(pid) probes a PID. A lock left behind by
+// a crashed tray has a dead PID and is taken over.
+function trayLockDecision(lockPid, ownPid, isAlive) {
+  if (lockPid && lockPid !== ownPid && isAlive(lockPid)) return 'busy';
+  return 'acquire';
+}
+
+// An owned tray (spawned by the server) lives and dies with the
+// server: when the server is confirmed stopped, the tray exits —
+// even if the server was force-killed and could not end the tray
+// itself. 'unknown' never exits: a probe hiccup must not kill the
+// icon while the server is actually up.
+function ownedTrayShouldExit(owned, serverState) {
+  return !!owned && serverState === 'stopped';
+}
+
+// ---------------------------------------------------------------------------
 // Menu model
 // ---------------------------------------------------------------------------
 
@@ -377,5 +442,9 @@ module.exports = {
   autostartMode,
   autostartSetCommands,
   serverControlPlan,
+  trayRuntimeModules,
+  trayCompanionPlan,
+  trayLockDecision,
+  ownedTrayShouldExit,
   menuModel,
 };

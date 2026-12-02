@@ -130,6 +130,12 @@ config: /home/you/.config/browser-terminal/config.toml
   automatic repair doing its job (see Troubleshooting) — not an error.
 - If the startup log says `pty spawn self-check FAILED`, sessions will not
   start. Go to Troubleshooting before anything else.
+- The server also starts the tray app (see [Tray app](#8-tray-app-macos-menu-bar--windows-system-tray)):
+  a `tray: started with the server` line follows the listening line, and
+  the tray ends when the server stops. A `tray: not started (...)` line
+  instead says why not (disabled in config, `BT_NO_TRAY` set, or the
+  tray's dependencies missing — run `npm install`). A tray that fails
+  to start never takes the server down.
 - To run it in the background instead: `nohup npm start > server.log 2>&1 &`
 
 Config file location (default):
@@ -192,7 +198,8 @@ Shell used per session:
 - Foreground: Ctrl+C in the terminal running `npm start`.
 - Background: end the `node src/server.js` process, e.g.
   `pkill -f "src/server.js"` (macOS / Linux).
-- Stopping the server ends all of its sessions.
+- Stopping the server ends all of its sessions, and the tray it
+  started ends with it.
 
 #### 6. Update
 
@@ -219,9 +226,16 @@ for maintainers is in [docs/releasing.md](docs/releasing.md).
 From a git checkout you can still update by hand instead:
 
 ```sh
-git -C ~/tools/browser-terminal pull
-cd ~/tools/browser-terminal && npm install
+cd ~/tools/browser-terminal
+npm run update
 ```
+
+This is `git pull` and `npm install` as a single command. The install
+step is part of the update, not an optional extra: new code can bring
+new dependencies (the tray's `systray2`, for example), and a checkout
+updated by pull alone leaves them missing — the tray then cannot
+start. (The server notices this at startup and logs the remedy:
+`tray: not started (systray2 is not installed; run \`npm install\` ...)`.)
 
 Then restart the server.
 
@@ -255,8 +269,19 @@ cd ~/tools/browser-terminal
 npm run tray            # tray icon; no argument = GUI mode
 ```
 
-The menu conveys whether the server is running through the
-Start/Stop items (the inapplicable one is greyed out) and offers:
+The tray is part of the server's lifecycle: `npm start` (or the OS
+service / login autostart running the server) brings the tray up with
+it, and the tray ends when the server stops — there is no separate
+tray process to remember to start. Running `npm run tray` by hand
+still works (a standalone tray starts the server itself when needed,
+e.g. at login). Either way there is only ever one icon: the first
+tray instance owns it and later instances exit quietly. To run the
+server without the tray, set `tray_enabled = false` in the config or
+`BT_NO_TRAY=1` in the server's environment.
+
+The menu shows whether the server is running (and on which port),
+conveys it through the Start/Stop items (the inapplicable one is
+greyed out) and offers:
 
 - **Open in browser** — opens `http://127.0.0.1:17337/?token=<token>`
   in the default browser, reading the token from the config file, so
@@ -372,6 +397,7 @@ port = 17337              # fixed port
 token = "..."             # generated on first run; keep secret
 bind = "127.0.0.1"        # v1: localhost only
 api_enabled = false       # enable the agent API
+tray_enabled = true       # start the tray app with the server (see Tray app)
 # shell = "/bin/zsh"      # optional shell override
                           # (Windows: absolute path, e.g.
                           #  "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
