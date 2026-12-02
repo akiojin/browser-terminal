@@ -265,9 +265,40 @@ function autostartSetCommands(platform, opts, enable, mode) {
 //   process kill for the platform.
 // Returns { commands: [{argv, allowFail}], spawn: null | {command,
 // args, logPath} }.
+// The Issue #8 server registration on macOS uses its own LaunchAgent
+// label (the server runs directly; the tray is its companion). It is
+// a separate plist from the tray-era LAUNCHD_LABEL registration, so
+// service detection has to look for it explicitly — otherwise the
+// control plans fall back to pkill, which cannot stop a launchd job
+// it cannot even match (Issue #11: pgrep -fl 'src/server.js' returns
+// nothing for the launchd-hosted server on the owner's Mac).
+const SERVER_LAUNCHD_LABEL = 'com.akiojin.browser-terminal';
+
+function serverLaunchAgentPath(homeDir) {
+  return path.join(homeDir, 'Library', 'LaunchAgents', `${SERVER_LAUNCHD_LABEL}.plist`);
+}
+
+// { label, uid } when the Issue #8 server LaunchAgent is installed,
+// else null. deps: { existsSync(path) }.
+function detectServerLaunchAgent(platform, opts, deps) {
+  if (platform !== 'darwin' || !opts.homeDir || !deps || !deps.existsSync) return null;
+  const plistPath = serverLaunchAgentPath(opts.homeDir);
+  if (!deps.existsSync(plistPath)) return null;
+  return { label: SERVER_LAUNCHD_LABEL, uid: opts.uid, plistPath };
+}
+
 function serverControlPlan(platform, action, opts) {
   const none = { commands: [], spawn: null };
   if (action === 'start') {
+    if (platform === 'darwin' && opts.serverAgent) {
+      // bootout (the stop plan) unloads the agent, so starting is
+      // bootstrap-then-kickstart; bootstrap is allowFail because the
+      // agent may still be loaded when start is called on its own.
+      return { commands: [
+        { argv: ['launchctl', 'bootstrap', `gui/${opts.serverAgent.uid}`, opts.serverAgent.plistPath], allowFail: true },
+        { argv: ['launchctl', 'kickstart', '-k', `gui/${opts.serverAgent.uid}/${opts.serverAgent.label}`], allowFail: false },
+      ], spawn: null };
+    }
     if (platform === 'darwin' && opts.serviceInstalled) {
       return { commands: [
         { argv: ['launchctl', 'load', opts.plistPath], allowFail: true },
@@ -291,6 +322,11 @@ function serverControlPlan(platform, action, opts) {
     } };
   }
   if (action === 'stop') {
+    if (platform === 'darwin' && opts.serverAgent) {
+      return { commands: [
+        { argv: ['launchctl', 'bootout', `gui/${opts.serverAgent.uid}/${opts.serverAgent.label}`], allowFail: true },
+      ], spawn: null };
+    }
     if (platform === 'darwin' && opts.serviceInstalled) {
       return { commands: [
         { argv: ['launchctl', 'stop', LAUNCHD_LABEL], allowFail: false },
@@ -313,7 +349,9 @@ function serverControlPlan(platform, action, opts) {
         'ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }';
       return { commands: [{ argv: ['powershell', '-NoProfile', '-Command', ps], allowFail: true }], spawn: null };
     }
-    return { commands: [{ argv: ['pkill', '-f', 'src/server.js'], allowFail: true }], spawn: null };
+    // Match the absolute server path: a bare 'src/server.js' pattern
+    // silently matched nothing on the owner's Mac (Issue #11).
+    return { commands: [{ argv: ['pkill', '-f', opts.serverPath], allowFail: true }], spawn: null };
   }
   return none;
 }
@@ -442,6 +480,9 @@ module.exports = {
   autostartMode,
   autostartSetCommands,
   serverControlPlan,
+  SERVER_LAUNCHD_LABEL,
+  serverLaunchAgentPath,
+  detectServerLaunchAgent,
   trayRuntimeModules,
   trayCompanionPlan,
   trayLockDecision,

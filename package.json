@@ -20,5 +20,5 @@
     "tray": "node src/tray.js",
     "update": "git pull && npm install"
   },
-  "version": "0.3.1"
+  "version": "0.3.2"
 }
