@@ -1,0 +1,448 @@
+// Update check / apply core for browser-terminal.
+//
+// The pure decisions (version comparison, release parsing, settings,
+// scheduling, the swap file set) live here so they can be unit-tested
+// without a network, a GUI, or a real install. src/tray.js executes:
+// it fetches the latest GitHub Release, downloads the code bundle,
+// swaps the files, restarts the server, and rolls everything back if
+// the new server does not come up on the new version.
+//
+// Update model (owner's call, 2026-11-30 / Issue #4):
+// - Versions live in package.json; releases are GitHub Releases with
+//   a tag "v<version>" and one code-bundle asset
+//   "browser-terminal-v<version>.tar.gz".
+// - The tray only *detects* and *offers*. Applying is always an
+//   explicit user action (tray menu item or `tray.js update apply`);
+//   nothing downloads or restarts on its own.
+// - Automatic checks can be turned off with `update_check = false`
+//   in config.toml; the interval is `update_interval_hours`
+//   (default 24). A manual check always runs.
+
+'use strict';
+
+const crypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const path = require('path');
+const { parse: parseToml } = require('smol-toml');
+
+const GITHUB_REPO = 'akiojin/browser-terminal';
+const LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const DEFAULT_INTERVAL_HOURS = 24;
+const MIN_INTERVAL_HOURS = 1;
+
+// Files/dirs an update replaces. Everything else in the install dir
+// (node_modules unless dependencies changed, .git, user files) is
+// left untouched. The bundle must contain at least src/server.js,
+// src/tray.js and package.json to be considered installable.
+const SWAP_ENTRIES = [
+  'src',
+  'assets',
+  'native',
+  'scripts',
+  'docs',
+  'package.json',
+  'package-lock.json',
+  'README.md',
+  'LICENSE',
+];
+const STAGING_DIR_NAME = '.update-staging';
+const BACKUP_DIR_NAME = '.update-backup';
+const STATE_FILE_NAME = 'update-state.json';
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+
+// "v1.2.3" / "1.2.3" -> [1, 2, 3]; anything else -> null. A missing
+// component counts as 0 ("1.2" -> [1, 2, 0]); pre-release suffixes are
+// stripped ("1.2.3-beta" -> [1, 2, 3]) — bt releases are plain.
+function parseVersion(value) {
+  if (typeof value !== 'string') return null;
+  const m = value.trim().replace(/^v/i, '').split('-')[0].match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2] || 0), Number(m[3] || 0)];
+}
+
+// -1 / 0 / 1, or null when either side is unparseable.
+function compareVersions(a, b) {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function isNewerVersion(latest, current) {
+  const c = compareVersions(latest, current);
+  return c !== null && c > 0;
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Release parsing
+// ---------------------------------------------------------------------------
+
+function codeBundleAssetName(version) {
+  return `browser-terminal-v${version}.tar.gz`;
+}
+
+// Normalize a GitHub "latest release" API object into
+// { tagName, version, codeAsset: { name, url, size, digest } | null }.
+// Returns null for anything that is not a usable release object.
+// `digest` is the hex part of the asset's "sha256:<hex>" digest, or
+// null when the API did not provide one.
+function releaseInfo(release) {
+  if (!release || typeof release !== 'object') return null;
+  const tagName = typeof release.tag_name === 'string' ? release.tag_name : '';
+  const versionParts = parseVersion(tagName);
+  if (!versionParts) return null;
+  const version = versionParts.join('.');
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const asset = assets.find((a) => a && a.name === codeBundleAssetName(version));
+  let codeAsset = null;
+  if (asset && typeof asset.browser_download_url === 'string') {
+    let digest = null;
+    if (typeof asset.digest === 'string') {
+      const dm = asset.digest.match(/^sha256:([0-9a-f]{64})$/i);
+      if (dm) digest = dm[1].toLowerCase();
+    }
+    codeAsset = {
+      name: asset.name,
+      url: asset.browser_download_url,
+      size: Number(asset.size) || 0,
+      digest,
+    };
+  }
+  return { tagName, version, codeAsset };
+}
+
+// 'update' (a newer, installable release exists) | 'current' (no
+// newer release) | 'no-asset' (newer release without a code bundle) |
+// 'unknown' (unparseable input).
+function updateAvailability(currentVersion, info) {
+  if (!info) return 'unknown';
+  const cmp = compareVersions(info.version, currentVersion);
+  if (cmp === null) return 'unknown';
+  if (cmp <= 0) return 'current';
+  return info.codeAsset ? 'update' : 'no-asset';
+}
+
+// ---------------------------------------------------------------------------
+// Settings (from config.toml) and check scheduling
+// ---------------------------------------------------------------------------
+
+// Update settings from a parsed config.toml object. Unknown / invalid
+// values fall back to the defaults; this never throws, because a
+// broken update setting must not break the tray.
+function updateSettings(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  let hours = Number(r.update_interval_hours);
+  if (!Number.isFinite(hours) || hours <= 0) hours = DEFAULT_INTERVAL_HOURS;
+  if (hours < MIN_INTERVAL_HOURS) hours = MIN_INTERVAL_HOURS;
+  return {
+    enabled: r.update_check !== false,
+    intervalMs: Math.round(hours * 60 * 60 * 1000),
+  };
+}
+
+// Read update settings from a config.toml file. A missing or
+// unparseable file yields the defaults (checks on, 24h).
+function loadUpdateSettings(configPath, fsImpl) {
+  const f = fsImpl || fs;
+  try {
+    if (!f.existsSync(configPath)) return updateSettings(null);
+    return updateSettings(parseToml(f.readFileSync(configPath, 'utf8')));
+  } catch (_) {
+    return updateSettings(null);
+  }
+}
+
+function shouldCheck(nowMs, lastCheckMs, settings) {
+  if (!settings || !settings.enabled) return false;
+  if (!lastCheckMs) return true;
+  return nowMs - lastCheckMs >= settings.intervalMs;
+}
+
+// ---------------------------------------------------------------------------
+// Persisted check state (next to config.toml)
+// ---------------------------------------------------------------------------
+
+function updateStatePath(configPath) {
+  return path.join(path.dirname(configPath), STATE_FILE_NAME);
+}
+
+// Validate persisted state JSON. Anything unexpected -> the empty
+// state { lastCheckMs: 0, latestVersion: null }.
+function parseUpdateState(text) {
+  const empty = { lastCheckMs: 0, latestVersion: null };
+  let obj;
+  try {
+    obj = JSON.parse(text);
+  } catch (_) {
+    return empty;
+  }
+  if (!obj || typeof obj !== 'object') return empty;
+  const lastCheckMs = Number(obj.lastCheckMs) || 0;
+  const latestVersion =
+    typeof obj.latestVersion === 'string' && parseVersion(obj.latestVersion) ? obj.latestVersion : null;
+  return { lastCheckMs, latestVersion };
+}
+
+function readUpdateState(configPath, fsImpl) {
+  const f = fsImpl || fs;
+  try {
+    return parseUpdateState(f.readFileSync(updateStatePath(configPath), 'utf8'));
+  } catch (_) {
+    return { lastCheckMs: 0, latestVersion: null };
+  }
+}
+
+function writeUpdateState(configPath, state, fsImpl) {
+  const f = fsImpl || fs;
+  f.writeFileSync(updateStatePath(configPath), JSON.stringify(state, null, 2) + '\n');
+}
+
+// ---------------------------------------------------------------------------
+// Apply planning
+// ---------------------------------------------------------------------------
+
+function stagingDir(repoDir) {
+  return path.join(repoDir, STAGING_DIR_NAME);
+}
+
+function backupDir(repoDir) {
+  return path.join(repoDir, BACKUP_DIR_NAME);
+}
+
+// Which entries to swap for this bundle: the standard set that the
+// bundle actually contains, plus node_modules when dependencies were
+// reinstalled in staging (includeNodeModules).
+function swapEntries(presentEntries, includeNodeModules) {
+  const present = new Set(presentEntries);
+  const entries = SWAP_ENTRIES.filter((e) => present.has(e));
+  if (includeNodeModules && present.has('node_modules')) entries.push('node_modules');
+  return entries;
+}
+
+// A downloaded bundle is installable when its package.json parses and
+// its version is exactly the target version.
+function bundleVersion(packageJsonText) {
+  try {
+    const pkg = JSON.parse(packageJsonText);
+    if (pkg && typeof pkg.version === 'string' && parseVersion(pkg.version)) return pkg.version;
+  } catch (_) {
+    /* fall through */
+  }
+  return null;
+}
+
+function verifyDigest(sha256Hex, digest) {
+  if (!digest) return true; // nothing to verify against
+  return typeof sha256Hex === 'string' && sha256Hex.toLowerCase() === digest.toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers (request impl injectable for tests)
+// ---------------------------------------------------------------------------
+
+function defaultRequest(url) {
+  return url.startsWith('https:') ? https.request : http.request;
+}
+
+// GET a URL, following redirects (max 5). Calls back with
+// { status, headers, body: Buffer }. opts.request overrides the
+// request implementation (tests pass http.request with a local URL).
+function getUrl(url, opts, cb) {
+  const o = opts || {};
+  const request = o.request || defaultRequest(url);
+  const redirects = o.redirects || 0;
+  let req;
+  try {
+    req = request(
+      url,
+      { method: 'GET', timeout: o.timeoutMs || 15000, headers: o.headers || {} },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          if (redirects >= 5) return cb(new Error(`too many redirects for ${url}`));
+          const next = new URL(res.headers.location, url).toString();
+          return getUrl(next, { ...o, redirects: redirects + 1, request: o.request || defaultRequest(next) }, cb);
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => cb(null, { status, headers: res.headers, body: Buffer.concat(chunks) }));
+        res.on('error', cb);
+      },
+    );
+  } catch (e) {
+    return cb(e);
+  }
+  req.on('timeout', () => req.destroy(new Error(`timeout fetching ${url}`)));
+  req.on('error', cb);
+  req.end();
+}
+
+function getJson(url, opts) {
+  return new Promise((resolve, reject) => {
+    getUrl(
+      url,
+      { ...(opts || {}), headers: { 'User-Agent': 'browser-terminal-update-check', Accept: 'application/vnd.github+json' } },
+      (err, res) => {
+        if (err) return reject(err);
+        if (res.status !== 200) return reject(new Error(`GET ${url} -> HTTP ${res.status}`));
+        try {
+          resolve(JSON.parse(res.body.toString('utf8')));
+        } catch (e) {
+          reject(new Error(`invalid JSON from ${url}: ${e.message}`));
+        }
+      },
+    );
+  });
+}
+
+// Fetch and normalize the latest release. Resolves to releaseInfo()
+// output, or null when the repository has no published release yet
+// (the API 404s /releases/latest in that case — a normal state, not
+// an error). Rejects on other network / HTTP / JSON errors.
+async function fetchLatestRelease(opts) {
+  const o = opts || {};
+  let json;
+  try {
+    json = await getJson(o.url || LATEST_RELEASE_URL, o);
+  } catch (e) {
+    if (/HTTP 404/.test(e.message)) return null;
+    throw e;
+  }
+  return releaseInfo(json);
+}
+
+// Stream a URL to a file, returning { bytes, sha256 }. Follows
+// redirects like getUrl. Used for the code bundle download.
+function downloadToFile(url, destPath, opts) {
+  const o = opts || {};
+  return new Promise((resolve, reject) => {
+    const request = o.request || defaultRequest(url);
+    const redirects = o.redirects || 0;
+    let req;
+    try {
+      req = request(url, { method: 'GET', timeout: o.timeoutMs || 60000 }, (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          if (redirects >= 5) return reject(new Error(`too many redirects for ${url}`));
+          const next = new URL(res.headers.location, url).toString();
+          return resolve(
+            downloadToFile(next, destPath, { ...o, redirects: redirects + 1, request: o.request || defaultRequest(next) }),
+          );
+        }
+        if (status !== 200) {
+          res.resume();
+          return reject(new Error(`GET ${url} -> HTTP ${status}`));
+        }
+        const hash = crypto.createHash('sha256');
+        let bytes = 0;
+        const out = fs.createWriteStream(destPath);
+        res.on('data', (c) => {
+          bytes += c.length;
+          hash.update(c);
+        });
+        res.pipe(out);
+        out.on('finish', () => resolve({ bytes, sha256: hash.digest('hex') }));
+        out.on('error', reject);
+        res.on('error', reject);
+      });
+    } catch (e) {
+      return reject(e);
+    }
+    req.on('timeout', () => req.destroy(new Error(`timeout downloading ${url}`)));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// The running server's version, from GET /version (token-authorized,
+// like /sessions). Resolves to the version string, or null when the
+// server is unreachable / unauthorized / an older build without the
+// endpoint. Never rejects.
+function fetchServerVersion(opts) {
+  const host = opts.host && opts.host !== '0.0.0.0' ? opts.host : '127.0.0.1';
+  const request = (opts.httpImpl || http).request;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (!done) {
+        done = true;
+        resolve(v);
+      }
+    };
+    let req;
+    try {
+      req = request(
+        {
+          host,
+          port: opts.port,
+          path: `/version?token=${encodeURIComponent(opts.token || '')}`,
+          method: 'GET',
+          timeout: opts.timeoutMs || 1500,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            if (res.statusCode !== 200) return finish(null);
+            try {
+              const obj = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              finish(obj && typeof obj.version === 'string' ? obj.version : null);
+            } catch (_) {
+              finish(null);
+            }
+          });
+          res.on('error', () => finish(null));
+        },
+      );
+    } catch (_) {
+      finish(null);
+      return;
+    }
+    req.on('timeout', () => {
+      req.destroy();
+      finish(null);
+    });
+    req.on('error', () => finish(null));
+    req.end();
+  });
+}
+
+module.exports = {
+  GITHUB_REPO,
+  LATEST_RELEASE_URL,
+  DEFAULT_INTERVAL_HOURS,
+  SWAP_ENTRIES,
+  STAGING_DIR_NAME,
+  BACKUP_DIR_NAME,
+  parseVersion,
+  compareVersions,
+  isNewerVersion,
+  codeBundleAssetName,
+  releaseInfo,
+  updateAvailability,
+  updateSettings,
+  loadUpdateSettings,
+  shouldCheck,
+  updateStatePath,
+  parseUpdateState,
+  readUpdateState,
+  writeUpdateState,
+  stagingDir,
+  backupDir,
+  swapEntries,
+  bundleVersion,
+  verifyDigest,
+  fetchLatestRelease,
+  downloadToFile,
+  fetchServerVersion,
+};

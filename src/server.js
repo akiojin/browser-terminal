@@ -468,6 +468,7 @@ ${perfField}<label>Token: <input type="password" name="token" size="48"></label>
 }
 
 let UI_HTML = '';
+let VERSION = '';
 
 // ---------------------------------------------------------------------------
 // HTTP handlers
@@ -528,6 +529,14 @@ async function handleHttp(req, res) {
   if (req.method === 'GET' && pathname === '/sessions') {
     if (!authorized(req.headers, queryToken)) return sendEmpty(res, 401);
     return sendJson(res, 200, listSessions());
+  }
+
+  // GET /version — the running build's version (UI-facing). The tray's
+  // update flow compares this against the code on disk to confirm an
+  // applied update actually took over.
+  if (req.method === 'GET' && pathname === '/version') {
+    if (!authorized(req.headers, queryToken)) return sendEmpty(res, 401);
+    return sendJson(res, 200, { name: 'browser-terminal', version: VERSION });
   }
 
   // DELETE /sessions/:id — kill a session (UI-facing)
@@ -874,6 +883,11 @@ function main() {
   }
 
   UI_HTML = fs.readFileSync(path.join(__dirname, 'ui.html'), 'utf8');
+  try {
+    VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || '';
+  } catch (_) {
+    VERSION = '';
+  }
 
   const server = http.createServer((req, res) => {
     handleHttp(req, res).catch(() => {
@@ -938,7 +952,7 @@ function main() {
 
   server.listen(CONFIG.port, CONFIG.bind, () => {
     console.log(
-      `browser-terminal listening on http://${CONFIG.bind}:${CONFIG.port}/?token=${CONFIG.token}`
+      `browser-terminal v${VERSION} listening on http://${CONFIG.bind}:${CONFIG.port}/?token=${CONFIG.token}`
     );
     console.log(`config: ${cfgPath}`);
     if (CONFIG.api_enabled) console.log('agent API: enabled');

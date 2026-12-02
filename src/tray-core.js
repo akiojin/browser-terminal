@@ -389,7 +389,8 @@ function ownedTrayShouldExit(owned, serverState) {
 
 // The tray menu as data. The frontend renders these items and maps a
 // click back by `id`. state: { serverState: 'running'|'stopped'|
-// 'unknown', port, autostart: boolean, hasConfig: boolean }.
+// 'unknown', port, autostart: boolean, hasConfig: boolean,
+// update?: { version: string, applying?: boolean } | null }.
 //
 // There is deliberately no status line: the server state is carried
 // by Start/Stop enablement — exactly one of them is enabled at any
@@ -397,16 +398,31 @@ function ownedTrayShouldExit(owned, serverState) {
 // inapplicable action is greyed out instead of being a no-op the
 // user can pick (owner's call, 2026-12-01). Backends must honour
 // `enabled`; see BtTray.swift for the macOS auto-enable pitfall.
+//
+// The update item exists only when the update check has found a
+// newer release (state.update). Clicking it applies the update —
+// detection alone never downloads or restarts anything (Issue #4).
 function menuModel(state) {
   const running = state.serverState === 'running';
-  return [
+  const items = [
     { id: 'open', title: 'Open in browser', enabled: running && state.hasConfig, checked: false },
     { id: 'copy-token', title: 'Copy token', enabled: state.hasConfig, checked: false },
+  ];
+  if (state.update && state.update.version) {
+    items.push({
+      id: 'update',
+      title: state.update.applying ? 'Updating…' : `Update available: v${state.update.version}`,
+      enabled: !state.update.applying,
+      checked: false,
+    });
+  }
+  items.push(
     { id: 'start', title: 'Start server', enabled: !running, checked: false },
     { id: 'stop', title: 'Stop server', enabled: running, checked: false },
     { id: 'autostart', title: 'Start at login', enabled: true, checked: !!state.autostart },
     { id: 'quit', title: 'Quit', enabled: true, checked: false },
-  ];
+  );
+  return items;
 }
 
 module.exports = {

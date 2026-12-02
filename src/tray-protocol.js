@@ -41,7 +41,7 @@ function backendForPlatform(platform) {
 // into their own wire format. No status group: the server state is
 // conveyed by Start/Stop enablement (see tray-core menuModel()).
 const MENU_GROUPS = [
-  ['open', 'copy-token'],
+  ['open', 'copy-token', 'update'],
   ['start', 'stop', 'autostart'],
   ['quit'],
 ];

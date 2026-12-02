@@ -172,6 +172,16 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   const byId3 = Object.fromEntries(unknown.map((i) => [i.id, i]));
   eq(byId3.start.enabled, true, "menu: start enabled when state unknown");
   eq(byId3.stop.enabled, false, "menu: stop disabled when state unknown");
+  eq(byId3.update, undefined, "menu: no update item without an update offer");
+
+  const offered = core.menuModel({ serverState: "running", port: 17337, autostart: false, hasConfig: true, update: { version: "0.3.0" } });
+  const byId4 = Object.fromEntries(offered.map((i) => [i.id, i]));
+  eq(byId4.update.title, "Update available: v0.3.0", "menu: update item names the version");
+  eq(byId4.update.enabled, true, "menu: update item enabled");
+  const applying = core.menuModel({ serverState: "running", port: 17337, autostart: false, hasConfig: true, update: { version: "0.3.0", applying: true } });
+  const byId5 = Object.fromEntries(applying.map((i) => [i.id, i]));
+  eq(byId5.update.title, "Updating…", "menu: update item shows progress while applying");
+  eq(byId5.update.enabled, false, "menu: update item disabled while applying");
 }
 
 // --- probeServer against a stub HTTP server ----------------------------------------

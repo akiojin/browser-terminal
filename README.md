@@ -203,6 +203,28 @@ Shell used per session:
 
 #### 6. Update
 
+browser-terminal is versioned (`version` in `package.json`) and
+released through GitHub Releases. The tray app checks for a newer
+release (every 24 hours by default) and shows **Update available:
+vX.Y.Z** in its menu when there is one. Nothing is downloaded or
+restarted automatically — applying is always your click:
+
+- From the tray menu: pick **Update available: vX.Y.Z**. The tray
+  downloads the release bundle, verifies it, swaps the code in,
+  restarts the server, and confirms the server reports the new
+  version on `GET /version`. If the new server does not come up, the
+  previous version is restored automatically. The tray then restarts
+  itself into the new code. Note: restarting the server ends any
+  open terminal sessions (they live in server memory).
+- Headless: `node src/tray.js update` checks, and
+  `node src/tray.js update apply` applies the same way.
+
+Automatic checks can be turned off in `config.toml`
+(`update_check = false`; see Configuration). The release procedure
+for maintainers is in [docs/releasing.md](docs/releasing.md).
+
+From a git checkout you can still update by hand instead:
+
 ```sh
 cd ~/tools/browser-terminal
 npm run update
@@ -257,8 +279,9 @@ tray instance owns it and later instances exit quietly. To run the
 server without the tray, set `tray_enabled = false` in the config or
 `BT_NO_TRAY=1` in the server's environment.
 
-The menu shows whether the server is running (and on which port) and
-offers:
+The menu shows whether the server is running (and on which port),
+conveys it through the Start/Stop items (the inapplicable one is
+greyed out) and offers:
 
 - **Open in browser** — opens `http://127.0.0.1:17337/?token=<token>`
   in the default browser, reading the token from the config file, so
@@ -275,16 +298,22 @@ offers:
   file / task name as `npm run service`, so the two never register
   twice; a legacy registration that runs the server directly is
   converted to the tray one when you enable it from the tray.
+- **Update available: vX.Y.Z** — appears only when the periodic
+  update check (GitHub Releases, every 24 hours by default) finds a
+  newer version. Picking it applies the update as described in
+  "6. Update" above; while it runs the item reads **Updating…**.
 
 The same actions are available headless (no GUI), which is also how
 they are tested:
 
 ```sh
-node src/tray.js status                 # state, without the token
+node src/tray.js status                 # state + version, without the token
 node src/tray.js open                   # open in the default browser
 node src/tray.js copy-token             # copy the token
 node src/tray.js start | stop           # start / stop the server
 node src/tray.js autostart [on|off]     # show / set login autostart
+node src/tray.js update                 # check for a newer release
+node src/tray.js update apply           # download + install it
 ```
 
 The tray is a thin frontend over `src/tray-core.js`, with the GUI
@@ -375,6 +404,8 @@ tray_enabled = true       # start the tray app with the server (see Tray app)
 scrollback_bytes = 262144 # raw scrollback kept per session
 # audit_log = "audit.log" # path (relative to the config dir)
 idle_timeout_minutes = 0  # close sessions with no input/output this long; 0 = never
+update_check = true       # tray checks GitHub Releases for new versions
+update_interval_hours = 24 # how often it checks (minimum 1)
 ```
 
 The UI header shows the attached session's current working directory
