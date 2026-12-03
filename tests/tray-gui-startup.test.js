@@ -444,8 +444,12 @@ async function rejectionOf(promise) {
   // Issue #50: the helper going away must not take the server
   // down. attachTrayGui wires the backend's exit to a tray.log
   // line (next to the config) plus ONE restart attempt; the app's
-  // quit path belongs to the Quit menu item only.
-  {
+  // quit path belongs to the Quit menu item only. Skipped on
+  // darwin, where the tray uses the Swift helper instead of
+  // systray2 (same convention as tray-cli's GUI suite).
+  if (process.platform === "darwin") {
+    console.log("SKIP: systray attach decoupling (systray2 stub does not apply to the darwin helper)");
+  } else {
     class FakeSysTray2 {
       constructor(opts) {
         this.menu = opts.menu;
