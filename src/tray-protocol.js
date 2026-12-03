@@ -61,6 +61,20 @@ function menuEntries(model) {
 }
 
 // ---------------------------------------------------------------------------
+// Tray icon assets
+// ---------------------------------------------------------------------------
+
+// Which committed icon asset a backend should show. When an update
+// is available the badge variant (orange disc + "!" on colour icons;
+// a solid disc with a knocked-out "!" on the macOS template) is
+// used so the update is visible without opening the menu.
+function trayIconFile(platform, updateAvailable) {
+  if (platform === 'darwin') return updateAvailable ? 'tray-icon-macos-update.png' : 'tray-icon-macos.png';
+  if (platform === 'win32') return updateAvailable ? 'tray-icon-update.ico' : 'tray-icon.ico';
+  return updateAvailable ? 'tray-icon-update.png' : 'tray-icon.png';
+}
+
+// ---------------------------------------------------------------------------
 // Darwin helper protocol (JSON lines)
 // ---------------------------------------------------------------------------
 
@@ -175,6 +189,7 @@ module.exports = {
   MENU_GROUPS,
   menuEntries,
   swiftMenuMessage,
+  trayIconFile,
   swiftExitMessage,
   encodeLine,
   parseHelperLine,

@@ -70,7 +70,9 @@ function resolveDarwinHelperPath(repoDir, homeDir) {
 class DarwinTrayBackend {
   constructor(opts) {
     this.helperPath = opts.helperPath;
+    this.repoDir = opts.repoDir || null;
     this.iconPath = opts.iconPath;
+    this.lastEntries = null;
     this.child = null;
     this.clickHandler = null;
     this.exitHandler = null;
@@ -138,8 +140,20 @@ class DarwinTrayBackend {
   }
 
   setMenu(entries) {
+    this.lastEntries = entries;
     if (!this.child || !this.child.stdin.writable) return;
     this.child.stdin.write(protocol.encodeLine(protocol.swiftMenuMessage(entries, this.iconPath)));
+  }
+
+  // Show (or clear) the update "!" badge on the tray icon: switch
+  // the icon asset and re-send the current menu so the helper
+  // re-renders the status item with the new image.
+  setUpdateBadge(available) {
+    if (!this.repoDir) return;
+    const next = path.join(this.repoDir, 'assets', protocol.trayIconFile('darwin', !!available));
+    if (next === this.iconPath) return;
+    this.iconPath = next;
+    if (this.lastEntries) this.setMenu(this.lastEntries);
   }
 
   async quit() {
@@ -158,7 +172,8 @@ function createDarwinBackend(opts) {
   const helperPath = resolveDarwinHelperPath(opts.repoDir, os.homedir());
   return new DarwinTrayBackend({
     helperPath,
-    iconPath: path.join(opts.repoDir, 'assets', 'tray-icon-macos.png'),
+    repoDir: opts.repoDir,
+    iconPath: path.join(opts.repoDir, 'assets', protocol.trayIconFile('darwin', false)),
   });
 }
 

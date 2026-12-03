@@ -620,6 +620,17 @@ async function attachTrayGui(opts) {
 
   const initialModel = core.menuModel({ serverState: control.state(), port: control.port() || core.DEFAULT_PORT, autostart: false, hasConfig: true });
   let lastModelJson = JSON.stringify(initialModel);
+  // The tray icon carries a "!" badge while an update is offered,
+  // so the user notices without opening the menu.
+  let badgeShown = null;
+  const syncBadge = async () => {
+    const want = !!updateAvailableVersion;
+    if (want === badgeShown) return;
+    badgeShown = want;
+    if (backend.setUpdateBadge) {
+      try { await backend.setUpdateBadge(want); } catch (_) { /* icon stays as-is */ }
+    }
+  };
   let timer = null;
   let checkTimer = null;
   let quitting = false;
@@ -641,9 +652,11 @@ async function attachTrayGui(opts) {
       update: updateAvailableVersion ? { version: updateAvailableVersion, applying: updateApplying } : null,
     });
     const json = JSON.stringify(model);
-    if (json === lastModelJson) return;
-    lastModelJson = json;
-    await backend.setMenu(protocol.menuEntries(model));
+    if (json !== lastModelJson) {
+      lastModelJson = json;
+      await backend.setMenu(protocol.menuEntries(model));
+    }
+    await syncBadge();
   };
 
   const runScheduledCheck = async () => {

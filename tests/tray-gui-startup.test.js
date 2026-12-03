@@ -224,6 +224,20 @@ async function rejectionOf(promise) {
       await backend.setMenu(entries);
       eq(fake.sent.length, 1, "systray backend: setMenu sends update-menu");
       eq(fake.sent[0].type, "update-menu", "systray backend: update-menu action type");
+      // Update badge: setUpdateBadge re-sends the menu with the
+      // badged icon asset; clearing it restores the base icon.
+      const baseIcon = fake.sent[0].menu.icon;
+      await backend.setUpdateBadge(true);
+      eq(fake.sent.length, 2, "systray backend: badge change re-sends the menu");
+      const badgeIcon = fs.readFileSync(path.join(__dirname, "..", "assets",
+        process.platform === "win32" ? "tray-icon-update.ico" : "tray-icon-update.png")).toString("base64");
+      eq(fake.sent[1].menu.icon, badgeIcon, "systray backend: badge menu carries the update icon");
+      ok(fake.sent[1].menu.icon !== baseIcon, "systray backend: badge icon differs from the base icon");
+      await backend.setUpdateBadge(true);
+      eq(fake.sent.length, 2, "systray backend: repeated badge set is a no-op");
+      await backend.setUpdateBadge(false);
+      eq(fake.sent.length, 3, "systray backend: badge clear re-sends the menu");
+      eq(fake.sent[2].menu.icon, baseIcon, "systray backend: badge clear restores the base icon");
       await backend.quit();
       eq(fake.killed, true, "systray backend: quit kills the helper");
 
@@ -236,6 +250,33 @@ async function rejectionOf(promise) {
       if (realCache) require.cache[systray2Path] = realCache;
       delete require.cache[require.resolve("../src/tray-systray")];
     }
+  }
+
+  // Darwin backend badge: setUpdateBadge switches the icon asset
+  // path and re-sends the current menu with it.
+  {
+    const { DarwinTrayBackend } = require("../src/tray-darwin");
+    const repoDir = path.join(__dirname, "..");
+    const backend = new DarwinTrayBackend({
+      helperPath: "/nonexistent/BtTray",
+      repoDir,
+      iconPath: path.join(repoDir, "assets", "tray-icon-macos.png"),
+    });
+    const sent = [];
+    backend.child = { stdin: { writable: true, write: (line) => sent.push(JSON.parse(line)) } };
+    const entries = [{ kind: "item", id: "quit", title: "Quit", checked: false, enabled: true }];
+    backend.setMenu(entries);
+    eq(sent.length, 1, "darwin backend: setMenu sends one menu message");
+    ok(sent[0].icon.endsWith("tray-icon-macos.png"), "darwin backend: base icon path sent");
+    backend.setUpdateBadge(true);
+    eq(sent.length, 2, "darwin backend: badge change re-sends the menu");
+    ok(sent[1].icon.endsWith("tray-icon-macos-update.png"), "darwin backend: badge icon path sent");
+    backend.setUpdateBadge(true);
+    eq(sent.length, 2, "darwin backend: repeated badge set is a no-op");
+    backend.setUpdateBadge(false);
+    eq(sent.length, 3, "darwin backend: badge clear re-sends the menu");
+    ok(sent[2].icon.endsWith("tray-icon-macos.png") && !sent[2].icon.endsWith("tray-icon-macos-update.png"),
+       "darwin backend: badge clear restores the base icon");
   }
 
   console.log(failures === 0 ? "\nALL TRAY-GUI-STARTUP TESTS PASSED" : "\n" + failures + " TRAY-GUI-STARTUP TEST(S) FAILED");

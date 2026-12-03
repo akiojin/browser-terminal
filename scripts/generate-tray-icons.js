@@ -167,6 +167,88 @@ function frameMask(hi, ss) {
   return mask;
 }
 
+// --- Update badge -------------------------------------------------------------
+// A filled disc in the top-right corner with a "!" — shown when an
+// update is available so the user notices without opening the menu.
+// Colour icons: orange disc, white bang. Template icons: the disc
+// is alpha and the bang is knocked OUT of it (template artwork is
+// alpha-only; a transparent bang inside a solid disc reads in both
+// light and dark menu bars).
+
+const BANG = ['0110', '0110', '0110', '0110', '0110', '0000', '0110']; // 4x7, 2-wide bar (reads even at menu-bar size)
+
+function badgeGeometry(size) {
+  // Disc centre/radius in final-icon pixels.
+  return { cx: size - Math.round(size * 0.24), cy: Math.round(size * 0.24), r: Math.round(size * 0.23) };
+}
+
+function drawColourBadge(px, size) {
+  const { cx, cy, r } = badgeGeometry(size);
+  const disc = [242, 140, 0, 255];
+  const bang = [255, 255, 255, 255];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (Math.hypot(x + 0.5 - cx, y + 0.5 - cy) <= r) px.set(disc, (y * size + x) * 4);
+    }
+  }
+  const scale = Math.max(1, Math.round(r / 5));
+  const bw = 4 * scale;
+  const bh = 7 * scale;
+  const x0 = cx - Math.floor(bw / 2);
+  const y0 = cy - Math.floor(bh / 2);
+  for (let gy = 0; gy < 7; gy++) {
+    for (let gx = 0; gx < 4; gx++) {
+      if (BANG[gy][gx] !== '1') continue;
+      for (let dy = 0; dy < scale; dy++) {
+        for (let dx = 0; dx < scale; dx++) {
+          const X = x0 + gx * scale + dx;
+          const Y = y0 + gy * scale + dy;
+          if (X >= 0 && X < size && Y >= 0 && Y < size) px.set(bang, (Y * size + X) * 4);
+        }
+      }
+    }
+  }
+  return px;
+}
+
+function drawIconWithBadge(size) {
+  return drawColourBadge(drawIcon(size), size);
+}
+
+// Badge masks at supersampled resolution: disc filled, bang empty.
+function badgeMasks(hi, ss) {
+  const size = hi / ss;
+  const { cx, cy, r } = badgeGeometry(size);
+  const disc = new Uint8Array(hi * hi);
+  const bang = new Uint8Array(hi * hi);
+  const CCx = cx * ss;
+  const CCy = cy * ss;
+  const RR = r * ss;
+  for (let y = 0; y < hi; y++) {
+    for (let x = 0; x < hi; x++) {
+      if (Math.hypot(x + 0.5 - CCx, y + 0.5 - CCy) <= RR) disc[y * hi + x] = 1;
+    }
+  }
+  const scale = Math.max(1, Math.round(RR / 5));
+  const bw = 4 * scale;
+  const bh = 7 * scale;
+  const x0 = Math.round(CCx - bw / 2);
+  const y0 = Math.round(CCy - bh / 2);
+  for (let gy = 0; gy < 7; gy++) {
+    for (let gx = 0; gx < 4; gx++) {
+      if (BANG[gy][gx] !== '1') continue;
+      for (let dy = 0; dy < scale; dy++) {
+        for (let dx = 0; dx < scale; dx++) {
+          const X = x0 + gx * scale + dx;
+          const Y = y0 + gy * scale + dy;
+          if (X >= 0 && X < hi && Y >= 0 && Y < hi) bang[Y * hi + X] = 1;
+        }
+      }
+    }
+  }
+  return { disc, bang };
+}
+
 // macOS template image: RGB stays black everywhere and the artwork
 // lives in the alpha channel only; the system supplies the actual
 // colour (black on light menu bars, white on dark ones). The
@@ -176,23 +258,26 @@ function frameMask(hi, ss) {
 // anti-aliased instead of blocky at menu bar size. The glyph scale
 // shrinks vs. the unframed icon so the glyph keeps clear padding
 // inside the frame (frame inner edge to glyph: 2 px at final size).
-function drawTemplateIcon(size) {
+function drawTemplateIcon(size, withBadge = false) {
   const SS = 4;
   const hi = size * SS;
   const scale = Math.max(1, Math.floor(hi / 18));
   const glyph = glyphMask(hi, scale);
   const frame = frameMask(hi, SS);
+  const badge = withBadge ? badgeMasks(hi, SS) : null;
   const px = Buffer.alloc(size * size * 4); // all zeroes: transparent black
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       let covered = 0;
+      let knocked = 0;
       for (let dy = 0; dy < SS; dy++) {
         for (let dx = 0; dx < SS; dx++) {
           const i = (y * SS + dy) * hi + (x * SS + dx);
-          if (glyph[i] || frame[i]) covered++;
+          if (badge && badge.bang[i]) { knocked++; continue; }
+          if (glyph[i] || frame[i] || (badge && badge.disc[i])) covered++;
         }
       }
-      const a = Math.round((covered / (SS * SS)) * 255);
+      const a = knocked === SS * SS ? 0 : Math.round((covered / (SS * SS)) * 255);
       if (a > 0) px[(y * size + x) * 4 + 3] = a;
     }
   }
@@ -222,15 +307,24 @@ function main() {
   header.writeUInt32LE(header.length, 18);
   fs.writeFileSync(path.join(assetsDir, 'tray-icon.ico'), Buffer.concat([header, png]));
 
+  // Update-badge variants (shown when an update is available).
+  const badgePng = encodePng(size, size, drawIconWithBadge(size));
+  fs.writeFileSync(path.join(assetsDir, 'tray-icon-update.png'), badgePng);
+  const badgeHeader = Buffer.from(header);
+  badgeHeader.writeUInt32LE(badgePng.length, 14);
+  fs.writeFileSync(path.join(assetsDir, 'tray-icon-update.ico'), Buffer.concat([badgeHeader, badgePng]));
+
   // macOS template image: 36x36 px, displayed at 18x18 pt (@2x) by
   // the Swift helper.
   const macSize = 36;
   const macPng = encodePng(macSize, macSize, drawTemplateIcon(macSize));
   fs.writeFileSync(path.join(assetsDir, 'tray-icon-macos.png'), macPng);
+  const macBadgePng = encodePng(macSize, macSize, drawTemplateIcon(macSize, true));
+  fs.writeFileSync(path.join(assetsDir, 'tray-icon-macos-update.png'), macBadgePng);
 
   console.log(
-    `wrote assets/tray-icon.png (${png.length} bytes), assets/tray-icon.ico and ` +
-      `assets/tray-icon-macos.png (${macPng.length} bytes)`,
+    `wrote assets/tray-icon.png (${png.length} bytes), assets/tray-icon.ico, ` +
+      `assets/tray-icon-macos.png (${macPng.length} bytes) and the -update badge variants`,
   );
 }
 

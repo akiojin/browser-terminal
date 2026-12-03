@@ -16,6 +16,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const protocol = require('./tray-protocol');
 
 // systray2 spawns its helper binary asynchronously: the SysTray
 // constructor returns with its process handle still null, and the
@@ -109,7 +110,7 @@ class SystrayBackend {
       .filter((e) => e.kind === 'item')
       .map((e) => ({ title: e.title, tooltip: '', checked: e.checked, enabled: e.enabled, btId: e.id }));
     const byId = new Map(this.currentItems.map((i) => [i.btId, i]));
-    const iconFile = process.platform === 'win32' ? 'tray-icon.ico' : 'tray-icon.png';
+    const iconFile = protocol.trayIconFile(process.platform, !!this.updateBadge);
     const icon = fs.readFileSync(path.join(this.repoDir, 'assets', iconFile)).toString('base64');
     return {
       icon,
@@ -146,8 +147,18 @@ class SystrayBackend {
   }
 
   async setMenu(entries) {
+    this.lastEntries = entries;
     if (!this.systray) return;
     await this.systray.sendAction({ type: 'update-menu', menu: this.buildMenu(entries) });
+  }
+
+  // Show (or clear) the update "!" badge: the icon is part of the
+  // menu payload, so re-send the current menu with the badge asset.
+  async setUpdateBadge(available) {
+    const next = !!available;
+    if (next === !!this.updateBadge) return;
+    this.updateBadge = next;
+    if (this.lastEntries) await this.setMenu(this.lastEntries);
   }
 
   async quit() {
