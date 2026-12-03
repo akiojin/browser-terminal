@@ -2014,18 +2014,25 @@ document.addEventListener("copy", () => {
   setTimeout(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }, 0);
 });
 // --- wheel forwarding -------------------------------------------------------
-// A mouse-reporting app repaints its whole viewport per wheel step, so
-// forwarding is paced: a gesture's first step goes out immediately
-// (planWheelSend borrows the line instead of waiting for a full line of
-// delta), each event sends at most WHEEL_EVENT_CAP steps, and whatever
-// backlog the cap leaves in the accumulator drains on a short timer —
-// the tail must not sit waiting for a future wheel event, or the app
-// keeps scrolling long after the gesture ended (and a stranded tail
-// makes the next gesture start with a jump).
+// A mouse-reporting app repaints its viewport as it consumes wheel
+// steps, so forwarding is paced — but the pacing must not become the
+// bottleneck: steps of one send go out as ONE write, so an app that
+// batches its input handling (Ink/Ratatui render loops) repaints per
+// batch, not per step. A gesture's first step goes out immediately
+// (planWheelSend borrows the line instead of waiting for a full line
+// of delta), each event sends at most WHEEL_EVENT_CAP steps, and
+// whatever backlog the cap leaves in the accumulator drains on a
+// short timer at WHEEL_DRAIN_CAP per tick (~750 steps/s: a hard
+// flick's backlog clears in tens of ms, not hundreds) — the tail
+// must not sit waiting for a future wheel event, or the app keeps
+// scrolling long after the gesture ended (and a stranded tail makes
+// the next gesture start with a jump). The earlier pacing (3/event,
+// 2 per 10ms) throttled delivery to ~200 steps/s and made TUI
+// scrolling feel heavy and laggy on the real machine.
 const WHEEL_GESTURE_IDLE_MS = 120; // gap that marks the start of a gesture
-const WHEEL_EVENT_CAP = 3;         // steps per wheel event
-const WHEEL_DRAIN_MS = 10;         // backlog drain interval
-const WHEEL_DRAIN_CAP = 2;         // steps per drain tick
+const WHEEL_EVENT_CAP = 8;         // steps per wheel event
+const WHEEL_DRAIN_MS = 8;          // backlog drain interval
+const WHEEL_DRAIN_CAP = 6;         // steps per drain tick
 let lastWheelAt = -Infinity;
 let wheelDrainTimer = null;
 let wheelCol = 1, wheelRow = 1;    // pointer cell of the last wheel event
