@@ -10,6 +10,25 @@
 //   quit()
 //
 // entries are the canonical form from tray-protocol.menuEntries().
+//
+// The helper's protocol, from its source (felixhao28/
+// systray-portable — the ground truth for what the bundled binary
+// does, Issue #50): menu items are created ONCE, from the
+// create-menu payload, and are never added, removed or updated
+// afterwards. Its update-menu handler applies only the menu
+// title/icon/tooltip — items in that payload are ignored. Item
+// state (title / checked / enabled / hidden) reaches the helper
+// exclusively through update-item actions, which it resolves by
+// the item's __id (systray2 defaults seq_id to -1, and the helper
+// then looks the __id up in the map it built at creation). Two
+// consequences drive this backend's design:
+//   - The item set is FIXED at creation. The update offer, which
+//     comes and goes with the hourly check, is created up front
+//     and merely hidden while no update is offered; every state
+//     change after that is diffed out as update-item actions.
+//   - The create menu must carry the REAL state (the helper
+//     applies checked/enabled at creation), so tray.js builds the
+//     initial model from live state, not a placeholder.
 
 'use strict';
 
@@ -95,10 +114,18 @@ function ensureHelperExecutable(repoDir) {
 class SystrayBackend {
   constructor(opts) {
     this.repoDir = opts.repoDir;
+    // Backend diagnostics (helper exit, dispatch failures, failed
+    // menu sends) go through this sink; tray.js wires it to
+    // tray.log next to the config. Defaults to stderr, where these
+    // lines have always gone.
+    this.log = opts.log || ((msg) => console.error(msg));
     this.systray = null;
     this.SysTray = null;
     this.currentItems = [];
     this.itemsById = new Map();
+    this.sentState = new Map();
+    this.sentIcon = null;
+    this.alive = false;
     this.clickHandler = null;
     this.exitHandler = null;
   }
@@ -106,29 +133,53 @@ class SystrayBackend {
   onClick(fn) { this.clickHandler = fn; }
   onExit(fn) { this.exitHandler = fn; }
 
+  // The entries with the item set completed for the helper's
+  // fixed-at-creation protocol (see the header): while no update
+  // is offered, a hidden placeholder stands in for the update
+  // item, leading the menu (its group renders first) so the
+  // layout — separators included — never changes shape.
+  normalizedEntries(entries) {
+    if (entries.some((e) => e.kind === 'item' && e.id === 'update')) return entries;
+    const placeholder = { kind: 'item', id: 'update', title: 'Update available', checked: false, enabled: false, hidden: true };
+    return [placeholder, { kind: 'separator' }, ...entries];
+  }
+
+  // The per-item state the helper should show, from entries:
+  // Map btId -> { title, checked, enabled, hidden }.
+  desiredState(entries) {
+    const desired = new Map();
+    for (const e of this.normalizedEntries(entries)) {
+      if (e.kind !== 'item') continue;
+      desired.set(e.id, {
+        title: e.title,
+        checked: !!e.checked,
+        enabled: !!e.enabled,
+        hidden: e.hidden === true,
+      });
+    }
+    return desired;
+  }
+
   buildMenu(entries) {
     // systray2 assigns each menu item an internal __id exactly
     // once — at SysTray construction, by mutating the item objects
-    // in the initial menu (addInternalId) — and its wire trimmer
-    // keys update-menu items by that __id so the native helper can
-    // match them to the menu items it already created and apply
-    // state changes. Brand-new objects on every render arrive
-    // without an __id, and a changed `checked` then silently never
-    // applies (Issue #40: Developer mode toggled, the menu never
-    // showed the checkmark). Keep ONE persistent object per item
-    // id and mutate it in place, so the __id survives every
-    // re-render.
-    this.currentItems = entries
+    // in the initial menu (addInternalId) — and the helper keys
+    // everything (clicks, update-item) by that __id. Keep ONE
+    // persistent object per item id and mutate it in place, so
+    // the __id survives every re-render (Issue #40).
+    const normalized = this.normalizedEntries(entries);
+    this.currentItems = normalized
       .filter((e) => e.kind === 'item')
       .map((e) => {
         let item = this.itemsById.get(e.id);
         if (!item) {
-          item = { title: e.title, tooltip: '', checked: e.checked, enabled: e.enabled, btId: e.id };
+          item = { title: e.title, tooltip: '', checked: e.checked, enabled: e.enabled, hidden: e.hidden === true, btId: e.id };
           this.itemsById.set(e.id, item);
         } else {
           item.title = e.title;
           item.checked = e.checked;
           item.enabled = e.enabled;
+          item.hidden = e.hidden === true;
         }
         return item;
       });
@@ -139,7 +190,7 @@ class SystrayBackend {
       icon,
       title: 'bt',
       tooltip: 'browser-terminal',
-      items: entries.map((e) => (e.kind === 'separator' ? this.SysTray.separator : byId.get(e.id))),
+      items: normalized.map((e) => (e.kind === 'separator' ? this.SysTray.separator : byId.get(e.id))),
     };
   }
 
@@ -151,28 +202,82 @@ class SystrayBackend {
         'The headless commands (status / open / start / stop / autostart) work without it.');
     }
     ensureHelperExecutable(this.repoDir);
-    const systray = new this.SysTray({ menu: this.buildMenu(entries), debug: false, copyDir: true });
+    const menu = this.buildMenu(entries);
+    const systray = new this.SysTray({ menu, debug: false, copyDir: true });
     this.systray = systray;
+    // The create menu IS the helper's item state (it applies
+    // checked / enabled / hidden as it creates each item): seed
+    // the diff baseline from it, so the first setMenu sends only
+    // real changes.
+    this.sentState = this.desiredState(entries);
+    this.sentIcon = menu.icon;
 
     // Wait for the helper process to exist and report ready before
     // registering handlers or sending menu updates (see waitForReady).
     await waitForReady(systray);
+    this.alive = true;
 
     systray.onClick(async (action) => {
-      if (!this.clickHandler) return;
-      const id = (action.item && (action.item.btId || action.item.$id)) || null;
-      const item = this.currentItems.find((i) => i.btId === id) ||
-        this.currentItems.find((i) => action.item && i.title === action.item.title);
-      if (item) await this.clickHandler(item.btId);
+      // Guarded: systray2 invokes this listener without awaiting
+      // it, so an exception escaping from here becomes an
+      // unhandled rejection and kills the whole app, server
+      // included (Issue #50). Route failures to the log instead.
+      try {
+        if (!this.clickHandler) return;
+        const id = (action.item && (action.item.btId || action.item.$id)) || null;
+        const item = this.currentItems.find((i) => i.btId === id) ||
+          this.currentItems.find((i) => action.item && i.title === action.item.title);
+        if (item) await this.clickHandler(item.btId);
+      } catch (e) {
+        this.log(`tray click dispatch failed: ${e && e.message ? e.message : e}`);
+      }
     });
-    systray.onExit(() => { if (this.exitHandler) this.exitHandler({}); });
-    systray.onError((e) => console.error(`tray helper error: ${e.message}`));
+    systray.onExit(() => {
+      this.alive = false;
+      this.log('tray helper exited');
+      if (this.exitHandler) this.exitHandler({});
+    });
+    systray.onError((e) => this.log(`tray helper error: ${e.message}`));
   }
 
   async setMenu(entries) {
     this.lastEntries = entries;
-    if (!this.systray) return;
-    await this.systray.sendAction({ type: 'update-menu', menu: this.buildMenu(entries) });
+    if (!this.systray || !this.alive) return;
+    const desired = this.desiredState(entries);
+    const menu = this.buildMenu(entries);
+    try {
+      // The icon (the update badge) is the one thing the helper's
+      // update-menu handler applies; the items in that payload
+      // are ignored, so it goes out only when the icon changed.
+      if (menu.icon !== this.sentIcon) {
+        await this.systray.sendAction({ type: 'update-menu', menu });
+        this.sentIcon = menu.icon;
+      }
+      // Item state travels as update-item actions, resolved by
+      // the helper through the item's __id (Issue #50). Only real
+      // changes are sent.
+      for (const [id, d] of desired) {
+        const s = this.sentState.get(id);
+        if (s && s.title === d.title && s.checked === d.checked && s.enabled === d.enabled && s.hidden === d.hidden) continue;
+        const item = this.itemsById.get(id);
+        if (!item) continue;
+        await this.systray.sendAction({ type: 'update-item', item });
+        if (d.hidden) {
+          // A hidden update-item only hides: the helper applies
+          // the remaining fields when the item is shown again, so
+          // keep them marked stale and let the show re-send them.
+          this.sentState.set(id, { ...(s || { title: null, checked: null, enabled: null }), hidden: true });
+        } else {
+          this.sentState.set(id, { ...d });
+        }
+      }
+    } catch (e) {
+      // A failed send almost always means the helper is gone; its
+      // exit event carries the news from here. Never propagate:
+      // a menu refresh must not be able to kill the app.
+      this.alive = false;
+      this.log(`tray menu update failed: ${e && e.message ? e.message : e}`);
+    }
   }
 
   // Show (or clear) the update "!" badge: the icon is part of the
@@ -185,7 +290,13 @@ class SystrayBackend {
   }
 
   async quit() {
-    if (this.systray) await this.systray.kill(false);
+    if (!this.systray || !this.alive) return;
+    // systray2's kill resolves on the helper's exit event; when
+    // the helper is already gone that event never comes again, so
+    // asking would hang the app's quit — there is nothing to kill.
+    try { await this.systray.kill(false); } catch (e) {
+      this.log(`tray helper quit failed: ${e && e.message ? e.message : e}`);
+    }
   }
 }
 

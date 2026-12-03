@@ -621,11 +621,24 @@ function acquireTrayLock(ctx) {
 //   backend.onExit(fn)       the tray helper went away
 //   backend.quit()           shut the helper down (Quit item)
 
-function createBackend() {
+// Append a tray diagnostic to tray.log next to the config (and
+// echo it to stderr, where these lines have always gone). The
+// tray must never take the server down with it (Issue #50), so
+// its failures need a durable record, not just a dying process's
+// last words. Best effort: logging never throws.
+function logTray(ctx, message) {
+  const line = `[${new Date().toISOString()}] ${message}`;
+  console.error(line);
+  try {
+    fs.appendFileSync(path.join(path.dirname(ctx.configPath), 'tray.log'), `${line}\n`);
+  } catch (_) { /* the stderr line already happened */ }
+}
+
+function createBackend(ctx) {
   if (protocol.backendForPlatform(process.platform) === 'darwin-swift') {
     return require('./tray-darwin').createDarwinBackend({ repoDir: REPO_DIR });
   }
-  return require('./tray-systray').createSystrayBackend({ repoDir: REPO_DIR });
+  return require('./tray-systray').createSystrayBackend({ repoDir: REPO_DIR, log: (m) => logTray(ctx, m) });
 }
 
 // The menu state when THIS process hosts the server core: the state
@@ -642,13 +655,15 @@ function guiState(ctx, control) {
 
 // Attach the tray GUI to a server control running in THIS process.
 // The tray and the server are one application: Quit stops the core
-// and ends the process; the helper going away does the same.
+// and ends the process. The helper going away does NOT (Issue
+// #50): it is logged to tray.log and the tray is restarted once;
+// the server keeps serving either way.
 // opts: { ctx, control, lock?, onQuit? } — onQuit runs after cleanup
 // (default: exit the process). Returns { attached, quit }.
 async function attachTrayGui(opts) {
   const { ctx, control } = opts;
   const onQuit = opts.onQuit || (() => process.exit(0));
-  const backend = createBackend();
+  let backend = null;
 
   const plan = core.trayStartupPlan({
     platform: process.platform,
@@ -674,7 +689,23 @@ async function attachTrayGui(opts) {
   let applyStartedAtMs = 0;
   let checkBackoffUntil = 0;
 
-  const initialModel = core.menuModel({ serverState: control.state(), port: control.port() || core.DEFAULT_PORT, autostart: false, hasConfig: true });
+  // The current menu model, from live state. The systray2 helper
+  // applies item state (checked / enabled) when it CREATES the
+  // items and can never add items afterwards (Issue #50), so the
+  // initial model must be the real one — the placeholder model
+  // this used to start from (autostart: false, no channel, no
+  // update offer) was frozen into the menu for the whole session.
+  const buildModel = () => core.menuModel({
+    ...guiState(ctx, control),
+    update: updateAvailableVersion
+      ? {
+          version: updateAvailableVersion,
+          applying: updateApplying,
+          blockedBySessions: control.activeSessions ? control.activeSessions() : 0,
+        }
+      : null,
+  });
+  const initialModel = buildModel();
   let lastModelJson = JSON.stringify(initialModel);
   // The tray icon carries a "!" badge while an update is offered,
   // so the user notices without opening the menu.
@@ -683,7 +714,7 @@ async function attachTrayGui(opts) {
     const want = !!updateAvailableVersion;
     if (want === badgeShown) return;
     badgeShown = want;
-    if (backend.setUpdateBadge) {
+    if (backend && backend.setUpdateBadge) {
       try { await backend.setUpdateBadge(want); } catch (_) { /* icon stays as-is */ }
     }
   };
@@ -697,7 +728,7 @@ async function attachTrayGui(opts) {
     if (timer) clearInterval(timer);
     if (checkTimer) clearInterval(checkTimer);
     try { await control.stop(); } catch (_) { /* already stopped */ }
-    try { await backend.quit(); } catch (_) { /* helper already gone */ }
+    if (backend) { try { await backend.quit(); } catch (_) { /* helper already gone */ } }
     if (opts.lock) { try { opts.lock.release(); } catch (_) { /* already released */ } }
     await onQuit();
   };
@@ -716,20 +747,11 @@ async function attachTrayGui(opts) {
         console.log(`update: apply finished: ${upd.formatUpdateResult(result)}`);
       }
     }
-    const model = core.menuModel({
-      ...guiState(ctx, control),
-      update: updateAvailableVersion
-        ? {
-            version: updateAvailableVersion,
-            applying: updateApplying,
-            blockedBySessions: control.activeSessions ? control.activeSessions() : 0,
-          }
-        : null,
-    });
+    const model = buildModel();
     const json = JSON.stringify(model);
     if (json !== lastModelJson) {
       lastModelJson = json;
-      await backend.setMenu(protocol.menuEntries(model));
+      if (backend) await backend.setMenu(protocol.menuEntries(model));
     }
     await syncBadge();
   };
@@ -751,7 +773,7 @@ async function attachTrayGui(opts) {
     }
   };
 
-  backend.onClick(async (id) => {
+  const dispatchClick = async (id) => {
     try {
       switch (id) {
         case 'open': openInBrowser(ctx); break;
@@ -777,7 +799,7 @@ async function attachTrayGui(opts) {
             const { availability, info } = await checkLatest(ctx);
             updateAvailableVersion = availability === 'update' ? info.version : null;
           } catch (e) {
-            console.error(`update check after channel change failed: ${e.message}`);
+            logTray(ctx, `update check after channel change failed: ${e.message}`);
           }
           break;
         }
@@ -795,7 +817,7 @@ async function attachTrayGui(opts) {
             const logPath = launchDetachedApply(ctx);
             console.log(`update: applying in the background; progress log: ${logPath}`);
           } catch (e) {
-            console.error(`update failed: ${e.message}`);
+            logTray(ctx, `update failed: ${e.message}`);
             updateApplying = false;
             applyStartedAtMs = 0;
           }
@@ -807,22 +829,50 @@ async function attachTrayGui(opts) {
         default: break;
       }
     } catch (e) {
-      console.error(`tray action ${id} failed: ${e.message}`);
+      logTray(ctx, `tray action ${id} failed: ${e.message}`);
     }
     lastModelJson = '';
-    await refresh().catch((e) => console.error(`tray refresh failed: ${e.message}`));
-  });
-  backend.onExit(() => { if (!quitting) quit().catch(() => {}); });
+    await refresh().catch((e) => logTray(ctx, `tray refresh failed: ${e.message}`));
+  };
+
+  // (Re)create the backend and attach it to the current model.
+  // The helper going away is NOT an app exit (Issue #50 — on
+  // Windows it took the server with it, twice on the owner's
+  // machine): it is logged to tray.log, and the tray is restarted
+  // ONCE; if that fails the app simply continues without a tray.
+  // A generation counter keeps a stale backend's exit from being
+  // mistaken for the current one's.
+  let backendGeneration = 0;
+  let trayRestarted = false;
+  const startBackend = async () => {
+    const b = createBackend(ctx);
+    backend = b;
+    const generation = ++backendGeneration;
+    b.onClick(dispatchClick);
+    b.onExit(() => {
+      if (quitting || generation !== backendGeneration) return;
+      logTray(ctx, 'tray: the helper exited; the server keeps running without the tray for now');
+      if (trayRestarted) return;
+      trayRestarted = true;
+      setTimeout(() => {
+        if (quitting) return;
+        startBackend()
+          .then(() => refresh().catch(() => {}))
+          .catch((e) => logTray(ctx, `tray: restart failed (${e.message}); continuing without the tray`));
+      }, 2000);
+    });
+    await b.start(protocol.menuEntries(buildModel()));
+  };
 
   try {
-    await backend.start(protocol.menuEntries(initialModel));
+    await startBackend();
   } catch (e) {
     console.error(`tray: failed to start (${e.message}); the server is unaffected`);
     return { attached: false, quit: async () => {} };
   }
   console.log('tray: started with the server (same process; Quit stops both)');
 
-  timer = setInterval(() => { refresh().catch(() => {}); }, 5000);
+  timer = setInterval(() => { refresh().catch((e) => logTray(ctx, `tray refresh failed: ${e.message}`)); }, 5000);
   checkTimer = setInterval(() => { runScheduledCheck().catch(() => {}); }, 60000);
   refresh().catch(() => {});
   runScheduledCheck().catch(() => {});

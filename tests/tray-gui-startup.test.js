@@ -211,36 +211,45 @@ async function rejectionOf(promise) {
       backend.onExit(() => { exits++; });
       await backend.start(entries);
       const fake = FakeSysTray2.last;
-      ok(fake && fake.menu.items.length === 3, "systray backend: menu built with separator mapped");
+      // The create menu also carries the hidden update placeholder
+      // and its separator (Issue #50: items can never be added
+      // later), so 3 entries become 5 menu rows.
+      ok(fake && fake.menu.items.length === 5, "systray backend: menu built with separator mapped");
       await fake.clickFn({ item: { btId: "open" } });
       deepEq(clicked, ["open"], "systray backend: click routed by btId");
       await fake.clickFn({ item: { title: "Quit" } });
       deepEq(clicked, ["open", "quit"], "systray backend: click routed by title fallback");
       await fake.clickFn({ item: { title: "No such item" } });
       eq(clicked.length, 2, "systray backend: unknown click item ignored");
-      fake.exitFn();
-      eq(exits, 1, "systray backend: helper exit forwarded");
-      fake.errorFn(new Error("helper grumbled")); // must not throw
+      // Issue #50: re-sending an unchanged menu sends nothing —
+      // item state travels as update-item diffs (below), and the
+      // helper's update-menu handler ignores items entirely.
       await backend.setMenu(entries);
-      eq(fake.sent.length, 1, "systray backend: setMenu sends update-menu");
-      eq(fake.sent[0].type, "update-menu", "systray backend: update-menu action type");
-      // Update badge: setUpdateBadge re-sends the menu with the
-      // badged icon asset; clearing it restores the base icon.
-      const baseIcon = fake.sent[0].menu.icon;
+      eq(fake.sent.length, 0, "systray backend: setMenu with no changes sends nothing (Issue #50)");
+      // Update badge: the badge is the menu icon, the one thing
+      // update-menu does apply — setUpdateBadge re-sends the menu
+      // with the badged icon asset; clearing it restores the base.
+      const baseIcon = backend.buildMenu(entries).icon;
       await backend.setUpdateBadge(true);
-      eq(fake.sent.length, 2, "systray backend: badge change re-sends the menu");
+      eq(fake.sent.length, 1, "systray backend: badge change re-sends the menu");
+      eq(fake.sent[0].type, "update-menu", "systray backend: badge re-send is an update-menu");
       const protocol = require("../src/tray-protocol");
       const badgeIcon = fs.readFileSync(path.join(__dirname, "..", "assets",
         protocol.trayIconFile(process.platform, true))).toString("base64");
-      eq(fake.sent[1].menu.icon, badgeIcon, "systray backend: badge menu carries the update icon");
-      ok(fake.sent[1].menu.icon !== baseIcon, "systray backend: badge icon differs from the base icon");
+      eq(fake.sent[0].menu.icon, badgeIcon, "systray backend: badge menu carries the update icon");
+      ok(fake.sent[0].menu.icon !== baseIcon, "systray backend: badge icon differs from the base icon");
       await backend.setUpdateBadge(true);
-      eq(fake.sent.length, 2, "systray backend: repeated badge set is a no-op");
+      eq(fake.sent.length, 1, "systray backend: repeated badge set is a no-op");
       await backend.setUpdateBadge(false);
-      eq(fake.sent.length, 3, "systray backend: badge clear re-sends the menu");
-      eq(fake.sent[2].menu.icon, baseIcon, "systray backend: badge clear restores the base icon");
+      eq(fake.sent.length, 2, "systray backend: badge clear re-sends the menu");
+      eq(fake.sent[1].menu.icon, baseIcon, "systray backend: badge clear restores the base icon");
       await backend.quit();
       eq(fake.killed, true, "systray backend: quit kills the helper");
+      // Exit / error forwarding, checked last: once the helper is
+      // gone the backend is dead, so nothing after this may send.
+      fake.exitFn();
+      eq(exits, 1, "systray backend: helper exit forwarded");
+      fake.errorFn(new Error("helper grumbled")); // must not throw
 
       // A click arriving before any handler is registered is dropped.
       const backend2 = createSystrayBackend({ repoDir: path.join(__dirname, "..") });
@@ -294,7 +303,9 @@ async function rejectionOf(promise) {
       await backend.start(entries1);
       const fake = FakeSysTray2.last;
       const firstItems = fake.menu.items.filter((i) => i.btId);
-      eq(firstItems.length, 3, "systray identity: initial menu carries the three items");
+      // The create menu additionally carries the hidden update
+      // placeholder (Issue #50), ahead of the three given items.
+      eq(firstItems.length, 4, "systray identity: initial menu carries the items plus the update placeholder");
       // What systray2's init does with the initial menu objects:
       firstItems.forEach((item, i) => { item.__id = i + 1; });
       const entries2 = [
@@ -309,17 +320,206 @@ async function rejectionOf(promise) {
          "systray identity: item objects are the same references across renders (Issue #40)");
       const channel2 = secondItems.find((i) => i.btId === "channel");
       eq(channel2.checked, true, "systray identity: re-render mutates checked in place");
-      eq(channel2.__id, 2, "systray identity: the __id systray2 assigned survives the re-render");
+      eq(channel2.__id, 3, "systray identity: the __id systray2 assigned survives the re-render");
       eq(secondItems.find((i) => i.btId === "open").enabled, false,
          "systray identity: re-render mutates enabled in place");
       await backend.setMenu(entries2);
-      const sentChannel = fake.sent[0].menu.items.find((i) => i.btId === "channel");
-      ok(sentChannel === channel2 && sentChannel.__id === 2 && sentChannel.checked === true,
-         "systray identity: update-menu payload carries the same object, __id and checked state");
+      // Issue #50: the changes leave as update-item actions, not
+      // an update-menu (whose items the helper ignores).
+      const itemSends = fake.sent.filter((a) => a.type === "update-item");
+      eq(itemSends.length, 2, "systray identity: setMenu sends the two changed items as update-item");
+      const sentChannel = itemSends.find((a) => a.item.btId === "channel");
+      ok(sentChannel && sentChannel.item === channel2 && sentChannel.item.__id === 3 && sentChannel.item.checked === true,
+         "systray identity: update-item carries the same object, __id and checked state");
       await backend.quit();
     } finally {
       if (realCache) require.cache[systray2Path] = realCache;
       delete require.cache[require.resolve("../src/tray-systray")];
+    }
+  }
+
+  // Issue #50: the systray2 helper (felixhao28/systray-portable,
+  // whose source is the protocol's ground truth) creates menu
+  // items ONCE from the create-menu payload; its update-menu
+  // handler applies only the menu title/icon/tooltip and never
+  // touches items. Item state (title / checked / enabled /
+  // hidden) reaches the helper exclusively through update-item
+  // actions, which it resolves by the item's __id — and items can
+  // never be added after creation. On Windows the tray therefore
+  // showed the create-menu state forever: no checkmarks (the
+  // create menu was built from a placeholder model), no update
+  // offer, no enablement changes. The backend now keeps the item
+  // set fixed (the update offer starts present but hidden) and
+  // diffs state out as update-item actions.
+  {
+    class FakeSysTray2 {
+      constructor(opts) {
+        this.menu = opts.menu;
+        this.process = { exitCode: null, signalCode: null };
+        this.binPath = "/fake/tray_helper_release";
+        this.sent = [];
+        this.killed = false;
+        FakeSysTray2.last = this;
+      }
+      ready() { return Promise.resolve(); }
+      onClick(fn) { this.clickFn = fn; }
+      onExit(fn) { this.exitFn = fn; }
+      onError(fn) { this.errorFn = fn; }
+      async sendAction(a) { this.sent.push(a); }
+      async kill() { this.killed = true; }
+    }
+    FakeSysTray2.separator = { separator: true };
+    const systray2Path = require.resolve("systray2");
+    const realCache = require.cache[systray2Path];
+    require.cache[systray2Path] = { exports: { default: FakeSysTray2 } };
+    delete require.cache[require.resolve("../src/tray-systray")];
+    const { createSystrayBackend } = require("../src/tray-systray");
+    try {
+      const logs = [];
+      const backend = createSystrayBackend({ repoDir: path.join(__dirname, ".."), log: (m) => logs.push(m) });
+      const entries1 = [
+        { kind: "item", id: "open", title: "Open in browser", checked: false, enabled: true },
+        { kind: "item", id: "copy-token", title: "Copy token", checked: false, enabled: true },
+        { kind: "separator" },
+        { kind: "item", id: "start", title: "Start server", checked: false, enabled: false },
+        { kind: "item", id: "stop", title: "Stop server", checked: false, enabled: true },
+        { kind: "separator" },
+        { kind: "item", id: "autostart", title: "Start at login", checked: true, enabled: true },
+        { kind: "item", id: "channel", title: "Developer mode", checked: false, enabled: true },
+        { kind: "separator" },
+        { kind: "item", id: "quit", title: "Quit", checked: false, enabled: true },
+      ];
+      await backend.start(entries1);
+      const fake = FakeSysTray2.last;
+      // systray2's addInternalId walks the create menu in order,
+      // separators included, numbering from 1.
+      fake.menu.items.forEach((item, i) => { item.__id = i + 1; });
+      const created = fake.menu.items.filter((i) => i.btId);
+      eq(created.length, 8, "systray50: create menu carries every item incl. the update placeholder");
+      const updItem = created.find((i) => i.btId === "update");
+      ok(updItem && updItem.hidden === true, "systray50: the update item starts hidden (items can never be added later)");
+      eq(fake.menu.items[0], updItem, "systray50: the update placeholder leads the menu (its group renders first)");
+      eq(created.find((i) => i.btId === "autostart").checked, true,
+         "systray50: create menu carries the real checked state (the helper applies it at creation)");
+
+      const entries2 = [
+        { kind: "item", id: "update", title: "Update to v9.9.9", checked: false, enabled: true },
+        { kind: "separator" },
+        ...entries1,
+      ];
+      await backend.setMenu(entries2);
+      const itemSends = fake.sent.filter((a) => a.type === "update-item");
+      const menuSends = fake.sent.filter((a) => a.type === "update-menu");
+      eq(menuSends.length, 0, "systray50: item changes never ride update-menu (the helper ignores items there)");
+      eq(itemSends.length, 1, "systray50: exactly the changed item (the update offer) is sent");
+      const updSend = itemSends.find((a) => a.item.btId === "update");
+      ok(updSend && updSend.item === updItem, "systray50: the appearing offer reuses the placeholder object");
+      ok(updSend && updSend.item.hidden === false && updSend.item.title === "Update to v9.9.9",
+         "systray50: the offer update-item unhides with its real title");
+      eq(updSend.item.__id, 1, "systray50: the offer keeps the __id systray2 assigned at creation");
+      // A checked flip on an existing item rides update-item too.
+      const entries3 = entries2.map((e) => (e.id === "channel" ? { ...e, checked: true } : e));
+      await backend.setMenu(entries3);
+      const chSend = fake.sent.filter((a) => a.type === "update-item").find((a) => a.item.btId === "channel");
+      ok(chSend && chSend.item.checked === true && chSend.item.__id === 10,
+         "systray50: a checked flip is sent as update-item with the item's __id");
+      // No changes -> nothing more is sent.
+      const sentBefore = fake.sent.length;
+      await backend.setMenu(entries3);
+      eq(fake.sent.length, sentBefore, "systray50: an unchanged menu sends nothing");
+
+      // Click dispatch: a throwing handler is caught and logged,
+      // never propagated — an unhandled rejection in this chain
+      // is what killed the whole app (server included) on Windows.
+      backend.onClick(async () => { throw new Error("toggle exploded"); });
+      await fake.clickFn({ item: { btId: "channel" } });
+      ok(logs.some((l) => /toggle exploded/.test(l)), "systray50: a throwing click handler is logged, not propagated");
+      await backend.quit();
+    } finally {
+      if (realCache) require.cache[systray2Path] = realCache;
+      delete require.cache[require.resolve("../src/tray-systray")];
+    }
+  }
+
+  // Issue #50: the helper going away must not take the server
+  // down. attachTrayGui wires the backend's exit to a tray.log
+  // line (next to the config) plus ONE restart attempt; the app's
+  // quit path belongs to the Quit menu item only. Skipped on
+  // darwin, where the tray uses the Swift helper instead of
+  // systray2 (same convention as tray-cli's GUI suite).
+  if (process.platform === "darwin") {
+    console.log("SKIP: systray attach decoupling (systray2 stub does not apply to the darwin helper)");
+  } else {
+    class FakeSysTray2 {
+      constructor(opts) {
+        this.menu = opts.menu;
+        this.process = { exitCode: null, signalCode: null };
+        this.binPath = "/fake/tray_helper_release";
+        this.sent = [];
+        this.killed = false;
+        FakeSysTray2.instances.push(this);
+        FakeSysTray2.last = this;
+      }
+      ready() { return Promise.resolve(); }
+      onClick(fn) { this.clickFn = fn; }
+      onExit(fn) { this.exitFn = fn; }
+      onError(fn) { this.errorFn = fn; }
+      async sendAction(a) { this.sent.push(a); }
+      async kill() { this.killed = true; }
+    }
+    FakeSysTray2.separator = { separator: true };
+    FakeSysTray2.instances = [];
+    const systray2Path = require.resolve("systray2");
+    const realCache = require.cache[systray2Path];
+    require.cache[systray2Path] = { exports: { default: FakeSysTray2 } };
+    delete require.cache[require.resolve("../src/tray-systray")];
+    delete require.cache[require.resolve("../src/tray")];
+    const { attachTrayGui, context } = require("../src/tray");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-exit-"));
+    try {
+      const cfgDir = path.join(tmp, "cfg");
+      fs.mkdirSync(cfgDir, { recursive: true });
+      const port = 20000 + Math.floor(Math.random() * 20000);
+      const cfgPath = path.join(cfgDir, "config.toml");
+      fs.writeFileSync(cfgPath, `port = ${port}\ntoken = "exit-test-token"\nbind = "127.0.0.1"\n`);
+      // The periodic update check must fail fast and locally, not
+      // reach GitHub from a unit test.
+      process.env.BT_RELEASES_URL = "http://127.0.0.1:1/releases";
+      let stops = 0;
+      let quits = 0;
+      const control = {
+        state: () => "running",
+        port: () => port,
+        activeSessions: () => 0,
+        start: async () => {},
+        stop: async () => { stops++; },
+      };
+      const { attached, quit } = await attachTrayGui({
+        ctx: context(cfgPath), control, onQuit: () => { quits++; },
+      });
+      eq(attached, true, "systray50: gui attaches against the fake helper");
+      const fake1 = FakeSysTray2.last;
+      fake1.exitFn(); // the helper dies, as it did on Windows
+      await new Promise((r) => setTimeout(r, 150));
+      eq(stops, 0, "systray50: helper exit does not stop the server");
+      eq(quits, 0, "systray50: helper exit does not quit the app");
+      const logText = fs.readFileSync(path.join(cfgDir, "tray.log"), "utf8");
+      ok(/tray helper exited/.test(logText), "systray50: helper exit is recorded in tray.log next to the config");
+      // One restart attempt: a fresh helper instance appears.
+      let fake2 = null;
+      for (let i = 0; i < 40 && !fake2; i++) {
+        if (FakeSysTray2.instances.length >= 2) fake2 = FakeSysTray2.last;
+        else await new Promise((r) => setTimeout(r, 150));
+      }
+      ok(fake2 && fake2 !== fake1, "systray50: the tray restarts once after the helper died");
+      await quit();
+      eq(quits, 1, "systray50: an explicit quit still ends the app");
+    } finally {
+      delete process.env.BT_RELEASES_URL;
+      if (realCache) require.cache[systray2Path] = realCache;
+      delete require.cache[require.resolve("../src/tray-systray")];
+      delete require.cache[require.resolve("../src/tray")];
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
 

@@ -289,6 +289,13 @@ the lock and later instances exit quietly. To run headless without
 the tray, set `tray_enabled = false` in the config or `BT_NO_TRAY=1`
 in the environment.
 
+The tray icon itself is drawn by a small native helper process. If
+that helper exits, the server is unaffected: the exit is recorded in
+`tray.log` next to the config file and the tray is restarted once;
+if the restart fails the app simply continues without a tray.
+Tray-side failures (a menu action or refresh that throws) are
+recorded in the same `tray.log` instead of taking the process down.
+
 The menu shows whether the server is running (and on which port),
 conveys it through the Start/Stop items (the inapplicable one is
 greyed out) and offers:
