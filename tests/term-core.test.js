@@ -470,7 +470,7 @@ function splitAfter(s, marker) { // [through marker, rest]
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
   const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   const helpers = new Function(html.slice(hBegin, hEnd) +
-    "\nreturn { pickRecoverySession, reconnectDelayMs };")();
+    "\nreturn { pickRecoverySession, reconnectDelayMs, sessionSelectValue };")();
   const list = [
     { id: "dead1", alive: true },
     { id: "live1", alive: true },
@@ -483,6 +483,13 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(helpers.pickRecoverySession([], "x"), null, "recovery: empty list -> null");
   eq(helpers.pickRecoverySession(null, "x"), null, "recovery: non-array list -> null");
   eq(helpers.pickRecoverySession(undefined, "x"), null, "recovery: missing list -> null");
+
+  eq(helpers.sessionSelectValue(list, "live1", "live2"), "live2", "select: user's pick survives a refresh");
+  eq(helpers.sessionSelectValue(list, "live1", "live1"), "live1", "select: pick == current stays");
+  eq(helpers.sessionSelectValue(list, "live1", "gone-away"), "live1", "select: vanished pick -> current session");
+  eq(helpers.sessionSelectValue(list, "nosuch", null), "dead1", "select: no pick/current -> first entry");
+  eq(helpers.sessionSelectValue([], "live1", "live2"), null, "select: empty list -> null");
+  eq(helpers.sessionSelectValue(null, "live1", "live2"), null, "select: non-array -> null");
 
   eq(helpers.reconnectDelayMs(0), 500, "recovery: backoff starts at 500ms");
   eq(helpers.reconnectDelayMs(1), 1000, "recovery: backoff doubles");
