@@ -222,6 +222,65 @@ function ok(cond, name) { eq(!!cond, true, name); }
   eq(replay.lineText(0), "", "trim: no TUI frame baked into the replayed main screen");
 }
 
+
+// --- scrollback trim: irregular scanner paths --------------------------------
+// Each case puts the sequence family *before* the cut window so the
+// scanner must walk it, then plain text the cut can land on.
+{
+  const B = (str) => Buffer.from(str, "utf8");
+  const withTail = (prefix, total = 300) => B(prefix + "x".repeat(total));
+
+  // DCS / SOS / PM / APC openers are consumed like OSC (to ST or BEL).
+  for (const opener of ["\x1bP", "\x1bX", "\x1b^", "\x1b_"]) {
+    const buf = withTail(opener + "payload\x1b\\");
+    eq(scrollbackCutOffset(buf, 100), buf.length - 100, "trim: " + JSON.stringify(opener) + " sequence is consumed, cut stays in ground text");
+  }
+  // Charset designation (ESC ( X / ESC ) X) consumes exactly one byte.
+  { const buf = withTail("\x1b(0\x1b)B"); eq(scrollbackCutOffset(buf, 100), buf.length - 100, "trim: charset sequences consumed"); }
+  // ESC # (DECDWL family) consumes exactly one byte.
+  eq(scrollbackCutOffset(withTail("\x1b#8"), 100), 203, "trim: ESC # sequence consumed");
+  // A second ESC restarts the escape instead of ending it.
+  eq(scrollbackCutOffset(withTail("\x1b\x1b[31m"), 100), 206, "trim: doubled ESC still parses the CSI");
+  // OSC aborted by ESC + a non-terminator byte falls back into OSC
+  // until the BEL; the cut must not land inside it.
+  eq(scrollbackCutOffset(withTail("\x1b]0;ti\x1bXtle\x07"), 100), 212, "trim: OSC with stray ESC inside is consumed to BEL");
+  // A CSI aborted by a fresh ESC: the new sequence wins.
+  eq(scrollbackCutOffset(withTail("\x1b[38;5\x1b[31m"), 100), 211, "trim: CSI aborted by ESC reparses cleanly");
+  // '>'-prefixed CSI and non-alt private modes do not touch alt state.
+  { const buf = withTail("\x1b[>4;1m\x1b[?25l\x1b[?47h\x1b[?47l");
+    eq(scrollbackCutOffset(buf, 100), buf.length - 100, "trim: prefixed CSI and 47-only alt enter/exit parse"); }
+  // RIS (ESC c) clears the alt screen: after it, a ground cut is fine
+  // even though an alt entry sequence appeared earlier.
+  const ris = B("\x1b[?1049h" + "f".repeat(150) + "\x1bc" + "y".repeat(150));
+  eq(scrollbackCutOffset(ris, 100), ris.length - 100, "trim: RIS resets alt state before the cut");
+
+  // A single unbroken CSI longer than the cap: no ground point exists,
+  // so the last-resort scan keeps a UTF-8 boundary at/after the target.
+  const longCsi = B("\x1b[" + "1".repeat(300));
+  eq(scrollbackCutOffset(longCsi, 100), 202, "trim: unbroken CSI falls back to the boundary scan");
+  // An unterminated OSC longer than the cap takes the same fallback.
+  const longOsc = B("ab\x1b]0;" + "t".repeat(300));
+  eq(scrollbackCutOffset(longOsc, 100), longOsc.length - 100, "trim: unterminated OSC falls back to the boundary scan");
+  // Nothing but UTF-8 continuation bytes at/after the target: the
+  // target itself is returned (no boundary to align to).
+  const cont = Buffer.concat([Buffer.from("a".repeat(10)), Buffer.alloc(300, 0x80)]);
+  eq(scrollbackCutOffset(cont, 100), 210, "trim: all-continuation tail returns the raw target");
+  // Null / empty buffers are tolerated.
+  eq(scrollbackCutOffset(null, 100), 0, "trim: null buffer -> 0");
+  eq(scrollbackCutOffset(Buffer.alloc(0), 100), 0, "trim: empty buffer -> 0");
+}
+
+// --- shell: powershell fallback when even the fallback is missing --------------
+{
+  const missing = resolveWindowsShellPath({
+    configShell: undefined,
+    where: () => null,
+    exists: () => false,
+    systemRoot: "C:\\Windows",
+  });
+  eq(missing, "powershell", "shell: no powershell anywhere -> bare name as last resort");
+}
+
 // --- Integration: real server ---------------------------------------------------
 async function integration() {
   if (process.platform === "win32") { console.log("SKIP: integration (posix only)"); return; }
@@ -377,7 +436,11 @@ async function integration() {
     ok(gone, "integration: idle session is closed by the timeout");
     ok(serverLog.includes("closing idle session"), "integration: idle close is logged");
   } finally {
-    child.kill("SIGKILL");
+    // SIGTERM so the server exits through its handler (and V8 can
+    // flush the child's coverage data when running under c8).
+    child.kill("SIGTERM");
+    await Promise.race([new Promise((r) => child.on("exit", r)), sleep(3000)]);
+    if (child.exitCode === null) child.kill("SIGKILL");
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
