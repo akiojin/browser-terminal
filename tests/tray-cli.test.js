@@ -127,6 +127,15 @@ async function headlessSuite() {
     eq(r.status, 1, "cli: copy-token without config exits 1");
     ok(r.stderr.includes("no config yet"), "cli: copy-token without config explains why");
 
+    // Everything below is Linux-environment-shaped: it assumes no
+    // opener/clipboard tool (macOS ships open/pbcopy), systemd user
+    // units for autostart, and the XDG default config location that
+    // the lifecycle and restart paths resolve under HOME.
+    if (process.platform !== "linux") {
+      console.log("SKIP: tray-cli environment blocks (Linux only)");
+      return;
+    }
+
     // open with a config: no browser in this environment -> failure
     // is reported, not swallowed.
     r = await runTray(REAL_TRAY, ["open", "--config", cfgPath], { home, timeout: 20000 });
@@ -523,7 +532,11 @@ async function guiSuite() {
     console.log("SKIP: tray-cli tests (posix only)");
   } else {
     await headlessSuite();
-    await updateSuite();
+    if (process.platform === "linux") {
+      await updateSuite();
+    } else {
+      console.log("SKIP: update E2E suite (Linux only: XDG config location + service control)");
+    }
     await guiSuite();
   }
   console.log(failures === 0 ? "\nALL TRAY-CLI TESTS PASSED" : "\n" + failures + " TRAY-CLI TEST(S) FAILED");
