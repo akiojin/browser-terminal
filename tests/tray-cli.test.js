@@ -537,7 +537,13 @@ async function guiSuite() {
     } else {
       console.log("SKIP: update E2E suite (Linux only: XDG config location + service control)");
     }
-    await guiSuite();
+    if (process.platform === "darwin") {
+      // The GUI suite stubs systray2; on darwin the tray uses the
+      // native Swift helper instead, so the stub never engages.
+      console.log("SKIP: gui suite (systray2 stub does not apply to the darwin helper)");
+    } else {
+      await guiSuite();
+    }
   }
   console.log(failures === 0 ? "\nALL TRAY-CLI TESTS PASSED" : "\n" + failures + " TRAY-CLI TEST(S) FAILED");
   process.exit(failures === 0 ? 0 : 1);

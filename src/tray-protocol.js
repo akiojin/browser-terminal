@@ -124,7 +124,7 @@ function darwinCacheDir(homeDir) {
 }
 
 function darwinCachedHelperPath(homeDir) {
-  return path.join(darwinCacheDir(homeDir), 'BtTray');
+  return path.posix.join(darwinCacheDir(homeDir), 'BtTray');
 }
 
 // Decide how to get a runnable helper, in order:
