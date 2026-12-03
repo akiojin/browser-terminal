@@ -493,8 +493,8 @@ async function guiSuite() {
       },
     });
     eq(r.status, 0, "gui: click tour exits 0 via Quit");
-    ok(fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes("update-menu"),
-       "gui: menu updates were pushed to the backend");
+    ok(fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes("update-item"),
+       "gui: menu updates were pushed to the backend (as update-item diffs, Issue #50)");
     ok(fs.readFileSync(cfgPath, "utf8").includes('update_channel = "rc"'),
        "gui: channel menu item switched the config to the rc channel");
     r = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
@@ -502,12 +502,36 @@ async function guiSuite() {
     r = await runTray(REAL_TRAY, ["autostart", "off", "--config", cfgPath], { home });
     eq(r.status, 0, "gui: autostart cleanup");
 
-    // Run B: the backend exiting on its own ends the tray process.
-    r = await runTrayGui(["--config", cfgPath], {
-      home,
-      env: { ...guiEnv, FAKE_TRAY_ACTIONS: JSON.stringify([{ at: 1500, exit: true }]) },
-    });
-    eq(r.status, 0, "gui: backend exit ends the tray with code 0");
+    // Run B (Issue #50): the backend helper exiting on its own
+    // must NOT end the app — on the owner's Windows machine the
+    // helper dying took the server down with it. The exit is
+    // recorded in tray.log next to the config, the server keeps
+    // answering, and SIGTERM still ends the app cleanly.
+    {
+      const preload = path.join(__dirname, "fixtures", "fake-systray-preload.cjs");
+      const child = spawn(process.execPath, ["--require", preload, REAL_TRAY, "--config", cfgPath], {
+        env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"),
+               ...guiEnv, FAKE_TRAY_ACTIONS: JSON.stringify([{ at: 1500, exit: true }]) },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let childStatus = null;
+      const closed = new Promise((res) => child.on("close", (s) => { childStatus = s; res(s); }));
+      const trayLogPath = path.join(cfgDir, "tray.log");
+      const port = Number((fs.readFileSync(cfgPath, "utf8").match(/port\s*=\s*(\d+)/) || [])[1]);
+      let logText = "";
+      for (let i = 0; i < 100 && !logText.includes("tray helper exited"); i++) {
+        await new Promise((res) => setTimeout(res, 200));
+        try { logText = fs.readFileSync(trayLogPath, "utf8"); } catch (_) { /* not yet */ }
+      }
+      ok(logText.includes("tray helper exited"), "gui: helper exit recorded in tray.log (Issue #50)");
+      ok(logText.includes("the server keeps running"), "gui: tray.log notes the server survives (Issue #50)");
+      eq(childStatus, null, "gui: the app is still running after the helper exit (Issue #50)");
+      let alive = false;
+      try { await fetch(`http://127.0.0.1:${port}/`); alive = true; } catch (_) { /* refused */ }
+      ok(alive, "gui: the server still answers after the helper exit (Issue #50)");
+      child.kill("SIGTERM");
+      eq(await closed, 0, "gui: SIGTERM still ends the app with code 0 after a helper exit");
+    }
     r = await runTray(REAL_TRAY, ["stop", "--config", cfgPath], { home });
     eq(r.status, 0, "gui: cleanup stop after backend-exit run");
 
