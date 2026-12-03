@@ -119,6 +119,44 @@ function ok(cond, name) { eq(!!cond, true, name); }
   }
 }
 
+// --- UI helpers: session tab title + option label (Issue #43) -------------------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const b = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const e = html.indexOf("/* === UI-HELPERS-END === */");
+  if (b < 0 || e < 0) { failures++; console.log("FAIL: UI-HELPERS markers not found (title)"); }
+  else {
+    const helpers = new Function(html.slice(b, e) +
+      "\nreturn { sessionTabTitle, sessionOptionLabel, cwdBaseName };")();
+    const { sessionTabTitle, sessionOptionLabel, cwdBaseName } = helpers;
+    // Named beats cwd; the distinguishing part always leads.
+    eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt" }),
+       "gwt work · shell-2", "title: user name leads");
+    eq(sessionTabTitle({ name: "shell-1", user_name: null, cwd: "/home/u/gwt" }),
+       "gwt · shell-1", "title: cwd folder leads when unnamed");
+    eq(sessionTabTitle({ name: "shell-1", user_name: "", cwd: "C:\\Users\\u\\proj" }),
+       "proj · shell-1", "title: windows cwd basename");
+    eq(sessionTabTitle({ name: "shell-1", user_name: null, cwd: "" }),
+       "browser-terminal — shell-1", "title: plain fallback without cwd");
+    eq(sessionTabTitle({ name: "shell-1", user_name: null, cwd: "/" }),
+       "browser-terminal — shell-1", "title: root cwd has no folder name");
+    eq(sessionTabTitle({ name: "shell-3", user_name: "  spaced  ", cwd: "/x" }),
+       "spaced · shell-3", "title: user name trimmed");
+    eq(sessionTabTitle(null), "browser-terminal — shell", "title: null session tolerated");
+    eq(cwdBaseName("/a/b/"), "b", "basename: trailing slash ignored");
+    eq(cwdBaseName(""), "", "basename: empty -> empty");
+
+    eq(sessionOptionLabel({ name: "shell-1", user_name: "gwt work", alive: true }),
+       "gwt work (shell-1)", "option: name with label in parens");
+    eq(sessionOptionLabel({ name: "shell-1", user_name: null, alive: true }),
+       "shell-1", "option: bare label when unnamed");
+    eq(sessionOptionLabel({ name: "shell-1", user_name: "x", alive: false }),
+       "x (shell-1) (exited)", "option: exited suffix kept");
+    ok(html.includes('id="rename"'), "ui: rename button present in header");
+    ok(html.includes('id="renameinput"'), "ui: rename input present in header");
+  }
+}
+
 // --- shell spawn arguments -----------------------------------------------------
 {
   eq(JSON.stringify(shellArgs("darwin")), JSON.stringify(["-l", "-i"]),

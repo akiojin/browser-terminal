@@ -65,6 +65,10 @@
            transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
   button:hover { background: var(--btn-hover); cursor: pointer; }
   button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #renameinput { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
+           border: 1px solid var(--accent); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
+           width: 220px; }
+  #renameinput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   select { appearance: none; -webkit-appearance: none; padding-right: 26px; max-width: 240px;
            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238a94a3' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");
            background-repeat: no-repeat; background-position: right 9px center; }
@@ -121,6 +125,8 @@
     <span id="dot" class="dot" role="img" aria-label="connecting" title="connecting"></span>
     <span id="chip" class="chip" hidden>exited</span>
     <select id="sessions" aria-label="session"></select>
+    <button id="rename" title="Give this session a name (shown in the tab title)">Rename</button>
+    <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name (empty clears)">
     <span class="grow"></span>
     <span id="cwd" title="Current directory of the attached session"></span>
     <button id="new">New<span class="opt"> session</span></button>
@@ -830,6 +836,36 @@ function formatSessionError(message) {
   // server. A blank message still says what happened, just without detail.
   const m = String(message == null ? "" : message).trim();
   return m ? "Failed to start session: " + m : "Failed to start session";
+}
+function cwdBaseName(cwd) {
+  // Last path segment of a cwd, for either separator style. "" when
+  // the cwd is empty or a bare root (nothing distinguishing to show).
+  const c = String(cwd == null ? "" : cwd).replace(/[\\/]+$/, "");
+  if (!c) return "";
+  const parts = c.split(/[\\/]/);
+  return parts[parts.length - 1] || "";
+}
+function sessionTabTitle(s) {
+  // Browser tab title for a session (Issue #43). Every tab used to
+  // read "browser-terminal — shell-N", indistinguishable in the tab
+  // bar, so the distinguishing part goes FIRST (tab bars truncate
+  // the tail): the user's name when set, else the cwd's folder name,
+  // else the plain product title. The shell-N label always follows.
+  const label = (s && s.name) || "shell";
+  const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
+  if (user) return user + " · " + label;
+  const base = cwdBaseName(s && s.cwd);
+  if (base) return base + " · " + label;
+  return "browser-terminal — " + label;
+}
+function sessionOptionLabel(s) {
+  // Session <select> entry text: the user name leads, with the
+  // shell-N label in parens so selector and tab titles agree; the
+  // exited suffix matches the header chip.
+  const label = (s && s.name) || "";
+  const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
+  const base = user ? user + " (" + label + ")" : label;
+  return base + (s && s.alive ? "" : " (exited)");
 }
 function sessionSelectValue(sessions, currentId, previousValue) {
   // Which option the session <select> shows after a list refresh.
@@ -1693,9 +1729,20 @@ function measure() {
 const dot = document.getElementById("dot");
 const chipEl = document.getElementById("chip");
 const cwdEl = document.getElementById("cwd");
+// The attached session's identity for the tab title (Issue #43):
+// label + user name + cwd, refreshed by the session hello, cwd
+// updates, renames and the session-list poll.
+let currentLabel = "";
+let currentUserName = null;
+let currentCwd = "";
+function updateTitle() {
+  document.title = sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd });
+}
 function setCwd(cwd) {
+  currentCwd = cwd || "";
   cwdEl.textContent = formatCwdLabel(cwd);
   cwdEl.title = cwd ? "Current directory: " + cwd : "";
+  updateTitle();
 }
 const errbar = document.getElementById("errbar");
 const errtext = document.getElementById("errtext");
@@ -1733,6 +1780,7 @@ function updateControlStates() {
     document.getElementById(id).disabled = !canInput;
   }
   document.getElementById("kill").disabled = !sessionId;
+  document.getElementById("rename").disabled = !sessionId;
 }
 function setStatus(text, on) {
   // The header shows the connection state as the dot's color only;
@@ -1748,12 +1796,15 @@ function setStatus(text, on) {
   updateControlStates();
 }
 // --- Reconnect / session recovery -------------------------------------------
-// Sessions live only in the server's memory, so a server restart (or an
-// idle-timeout destroy) makes the id in the URL stale. The recovery path:
-// retry the same id once (a transient network drop keeps the session),
-// then fall back to the session list — reattach to a live session, or
-// create a fresh one when none is alive. A server "no_such_session"
-// error short-circuits straight to the fallback.
+// A server restart used to make the id in the URL stale (sessions
+// lived only in memory); with session persistence (Issue #44) the id
+// usually survives a restart and the same attach simply works again.
+// The recovery path below still covers the cases where the id really
+// is gone (persistence off, the session was killed, an idle-timeout
+// destroy): retry the same id once (a transient network drop keeps
+// the session), then fall back to the session list — reattach to a
+// live session, or create a fresh one when none is alive. A server
+// "no_such_session" error short-circuits straight to the fallback.
 let reconnectTimer = null;
 let reconnectAttempts = 0; // consecutive failures, drives the backoff
 let sameIdTried = false;   // the current id already had its one retry
@@ -1824,7 +1875,10 @@ function connect() {
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
+          currentLabel = msg.name || "";
+          currentUserName = msg.user_name || null;
           setCwd(msg.cwd || "");
+          updateTitle();
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
           // Fresh attach: the server replays scrollback, so reset the grid
           // first to restore the screen exactly (no duplicated history).
@@ -1833,7 +1887,6 @@ function connect() {
           term.resetAll();
           viewOffset = 0;
           setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
-          document.title = "browser-terminal — " + msg.name;
           const p = new URLSearchParams(location.search);
           p.set("session", sessionId); p.delete("token");
           history.replaceState(null, "", location.pathname + "?" + p);
@@ -1841,6 +1894,13 @@ function connect() {
           requestRender();
         } else if (msg.type === "cwd") {
           setCwd(msg.cwd || "");
+        } else if (msg.type === "renamed") {
+          // Another tab renamed the attached session: follow it so
+          // this tab's title agrees (the list poll would catch up
+          // within seconds anyway).
+          currentUserName = msg.user_name || null;
+          updateTitle();
+          refreshSessions();
         } else if (msg.type === "error") {
           if (msg.code === "no_such_session" || msg.message === "no such session") deadSession = true;
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg, { alert: errorAlertArmed }));
@@ -2104,7 +2164,7 @@ async function refreshSessions() {
     for (const s of list) {
       const opt = document.createElement("option");
       opt.value = s.id;
-      opt.textContent = s.name + (s.alive ? "" : " (exited)");
+      opt.textContent = sessionOptionLabel(s);
       if (s.id === chosen) opt.selected = true;
       if (s.id === sessionId && s.alive) setCwd(s.cwd || "");
       sel.appendChild(opt);
@@ -2113,6 +2173,12 @@ async function refreshSessions() {
     if (cur) {
       currentAlive = !!cur.alive;
       chipEl.hidden = !!cur.alive || linkOn !== true;
+      // Keep the tab title in step with renames made elsewhere and
+      // with cwd drift the poll observes.
+      currentLabel = cur.name || currentLabel;
+      currentUserName = cur.user_name || null;
+      if (cur.cwd) currentCwd = cur.cwd;
+      updateTitle();
       updateControlStates();
     }
   } catch (e) {}
@@ -2132,6 +2198,56 @@ document.getElementById("sessions").addEventListener("change", (ev) => {
 document.getElementById("new").onclick = () => {
   window.open("/?token=" + encodeURIComponent(token) + "&session=new", "_blank");
 };
+
+// --- Session rename (Issue #43) ------------------------------------------------
+// The Rename button swaps the select for an inline input in the same
+// strip; Enter (or blur) commits through PATCH /sessions/:id, Esc
+// cancels. The server sanitizes, so the UI just sends the raw text.
+const renameBtn = document.getElementById("rename");
+const renameInput = document.getElementById("renameinput");
+const sessionSel = document.getElementById("sessions");
+let renaming = false;
+function beginRename() {
+  if (!sessionId || renaming) return;
+  renaming = true;
+  renameInput.value = currentUserName || "";
+  sessionSel.hidden = true;
+  renameBtn.hidden = true;
+  renameInput.hidden = false;
+  renameInput.focus();
+  renameInput.select();
+}
+async function endRename(commit) {
+  if (!renaming) return;
+  renaming = false;
+  const value = renameInput.value;
+  renameInput.hidden = true;
+  sessionSel.hidden = false;
+  renameBtn.hidden = false;
+  if (commit && sessionId) {
+    try {
+      const res = await fetch("/sessions/" + encodeURIComponent(sessionId) + "?token=" + encodeURIComponent(token), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: value }),
+      });
+      if (res.ok) {
+        const info = await res.json();
+        currentUserName = info.user_name || null;
+        updateTitle();
+        refreshSessions();
+      }
+    } catch (e) { /* the list poll reconciles the title either way */ }
+  }
+  ime.focus({ preventScroll: true });
+}
+renameBtn.onclick = beginRename;
+renameInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); endRename(true); }
+  else if (e.key === "Escape") { e.preventDefault(); endRename(false); }
+  e.stopPropagation();
+});
+renameInput.addEventListener("blur", () => { if (renaming) endRename(true); });
 
 // --- Controls -------------------------------------------------------------------
 document.getElementById("ctrlc").onclick = () => { sendInput("\x03"); ime.focus({ preventScroll: true }); };
