@@ -49,6 +49,7 @@
   #kill { color: var(--err-text); border-color: var(--err-border); }
   @media (max-width: 560px) {
     #cwd { display: none; }
+    #machine { display: none; }
     #new .opt { display: none; }
     #sessions { flex: 1; min-width: 0; max-width: none; }
   }
@@ -60,6 +61,9 @@
          font-size: 12px; color: var(--muted); max-width: 38ch; overflow: hidden;
          text-overflow: ellipsis; white-space: nowrap; }
   #cwd:empty { display: none; }
+  #machine { font-size: 12px; font-weight: 600; color: var(--muted); max-width: 24ch;
+             overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
+  #machine:empty { display: none; }
   button, select { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
            border: 1px solid var(--btn-border); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
            transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
@@ -124,6 +128,7 @@
   <div class="hrow">
     <span id="dot" class="dot" role="img" aria-label="connecting" title="connecting"></span>
     <span id="chip" class="chip" hidden>exited</span>
+    <span id="machine" title="This machine"></span>
     <select id="sessions" aria-label="session"></select>
     <button id="rename" title="Give this session a name (shown in the tab title)">Rename</button>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name (empty clears)">
@@ -892,18 +897,30 @@ function cwdBaseName(cwd) {
   const parts = c.split(/[\\/]/);
   return parts[parts.length - 1] || "";
 }
+function formatMachineLabel(machine) {
+  // Header text for the machine this server runs on (Issue #57): the
+  // configured machine_label, or the hostname the server resolved it
+  // to. Blank when the server reported none (older server), so the
+  // header simply omits it.
+  return typeof machine === "string" ? machine.trim() : "";
+}
 function sessionTabTitle(s) {
   // Browser tab title for a session (Issue #43). Every tab used to
   // read "browser-terminal — shell-N", indistinguishable in the tab
   // bar, so the distinguishing part goes FIRST (tab bars truncate
   // the tail): the user's name when set, else the cwd's folder name,
   // else the plain product title. The shell-N label always follows.
+  // With several machines in play the machine name leads even that
+  // (Issue #57): "shell-2" alone does not say whose shell it is. A
+  // blank/absent machine (older server) leaves the title unchanged.
   const label = (s && s.name) || "shell";
+  const machine = formatMachineLabel(s && s.machine);
+  const head = machine ? machine + " · " : "";
   const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
-  if (user) return user + " · " + label;
+  if (user) return head + user + " · " + label;
   const base = cwdBaseName(s && s.cwd);
-  if (base) return base + " · " + label;
-  return "browser-terminal — " + label;
+  if (base) return head + base + " · " + label;
+  return head + "browser-terminal — " + label;
 }
 function sessionOptionLabel(s) {
   // Session <select> entry text: the user name leads, with the
@@ -1806,14 +1823,22 @@ function measure() {
 const dot = document.getElementById("dot");
 const chipEl = document.getElementById("chip");
 const cwdEl = document.getElementById("cwd");
+const machineEl = document.getElementById("machine");
 // The attached session's identity for the tab title (Issue #43):
 // label + user name + cwd, refreshed by the session hello, cwd
-// updates, renames and the session-list poll.
+// updates, renames and the session-list poll. The machine identity
+// (Issue #57) comes with the same hello and is shown in the header.
 let currentLabel = "";
 let currentUserName = null;
 let currentCwd = "";
+let currentMachine = "";
 function updateTitle() {
-  document.title = sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd });
+  document.title = sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd, machine: currentMachine });
+}
+function setMachine(machine) {
+  currentMachine = typeof machine === "string" ? machine : "";
+  machineEl.textContent = formatMachineLabel(currentMachine);
+  machineEl.title = currentMachine ? "Machine: " + currentMachine : "";
 }
 function setCwd(cwd) {
   currentCwd = cwd || "";
@@ -1954,6 +1979,7 @@ function connect() {
           sessionId = msg.id;
           currentLabel = msg.name || "";
           currentUserName = msg.user_name || null;
+          setMachine(msg.machine);
           setCwd(msg.cwd || "");
           updateTitle();
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg));

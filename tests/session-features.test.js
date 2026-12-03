@@ -127,8 +127,8 @@ function ok(cond, name) { eq(!!cond, true, name); }
   if (b < 0 || e < 0) { failures++; console.log("FAIL: UI-HELPERS markers not found (title)"); }
   else {
     const helpers = new Function(html.slice(b, e) +
-      "\nreturn { sessionTabTitle, sessionOptionLabel, cwdBaseName };")();
-    const { sessionTabTitle, sessionOptionLabel, cwdBaseName } = helpers;
+      "\nreturn { sessionTabTitle, sessionOptionLabel, cwdBaseName, formatMachineLabel };")();
+    const { sessionTabTitle, sessionOptionLabel, cwdBaseName, formatMachineLabel } = helpers;
     // Named beats cwd; the distinguishing part always leads.
     eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt" }),
        "gwt work · shell-2", "title: user name leads");
@@ -143,6 +143,27 @@ function ok(cond, name) { eq(!!cond, true, name); }
     eq(sessionTabTitle({ name: "shell-3", user_name: "  spaced  ", cwd: "/x" }),
        "spaced · shell-3", "title: user name trimmed");
     eq(sessionTabTitle(null), "browser-terminal — shell", "title: null session tolerated");
+    // Machine identity leads everything (Issue #57): with several
+    // machines open at once, "shell-2" alone does not say whose shell
+    // it is. The machine name prefixes every form of the title.
+    eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: "7th" }),
+       "7th · gwt work · shell-2", "title: machine prefixes the user name form");
+    eq(sessionTabTitle({ name: "shell-1", user_name: null, cwd: "/home/u/gwt", machine: "WinPC" }),
+       "WinPC · gwt · shell-1", "title: machine prefixes the cwd folder form");
+    eq(sessionTabTitle({ name: "shell-1", user_name: null, cwd: "", machine: "7th" }),
+       "7th · browser-terminal — shell-1", "title: machine prefixes the plain fallback");
+    eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: "  7th  " }),
+       "7th · gwt work · shell-2", "title: machine name trimmed");
+    eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: "   " }),
+       "gwt work · shell-2", "title: blank machine adds no prefix");
+    eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: 42 }),
+       "gwt work · shell-2", "title: non-string machine ignored");
+    eq(formatMachineLabel("7th"), "7th", "machine label: plain value kept");
+    eq(formatMachineLabel("  WinPC "), "WinPC", "machine label: trimmed");
+    eq(formatMachineLabel(""), "", "machine label: empty -> blank");
+    eq(formatMachineLabel(null), "", "machine label: null -> blank");
+    eq(formatMachineLabel(undefined), "", "machine label: undefined -> blank");
+    ok(html.includes('id="machine"'), "ui: machine element present in header");
     eq(cwdBaseName("/a/b/"), "b", "basename: trailing slash ignored");
     eq(cwdBaseName(""), "", "basename: empty -> empty");
 
@@ -155,6 +176,32 @@ function ok(cond, name) { eq(!!cond, true, name); }
     ok(html.includes('id="rename"'), "ui: rename button present in header");
     ok(html.includes('id="renameinput"'), "ui: rename input present in header");
   }
+}
+
+// --- machine label: config parse + resolution (Issue #57) ----------------------
+{
+  const { loadOrCreateConfig, resolveMachineLabel } = require("../src/server");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-machine-"));
+  const writeCfg = (name, extra) => {
+    const p = path.join(tmp, name);
+    fs.writeFileSync(p, ["port = 17337", 'token = "unit-test-token"', extra || ""].join("\n") + "\n");
+    return p;
+  };
+  const labeled = loadOrCreateConfig(writeCfg("labeled.toml", 'machine_label = "my-rig"'));
+  eq(labeled.cfg.machine_label, "my-rig", "config: machine_label parsed");
+  const unlabeled = loadOrCreateConfig(writeCfg("plain.toml", ""));
+  eq(unlabeled.cfg.machine_label, undefined, "config: machine_label absent -> undefined");
+
+  eq(resolveMachineLabel({ machine_label: "test-box" }), "test-box", "machine: config label wins");
+  eq(resolveMachineLabel({ machine_label: "  padded  " }), "padded", "machine: label trimmed");
+  eq(resolveMachineLabel({ machine_label: "   " }), os.hostname(), "machine: blank label -> hostname");
+  eq(resolveMachineLabel({ machine_label: "" }), os.hostname(), "machine: empty label -> hostname");
+  eq(resolveMachineLabel({}), os.hostname(), "machine: no label -> hostname");
+  eq(resolveMachineLabel({ machine_label: 42 }), os.hostname(), "machine: non-string label -> hostname");
+  eq(resolveMachineLabel(null), os.hostname(), "machine: null config -> hostname");
+  eq(resolveMachineLabel(labeled.cfg), "my-rig", "machine: parsed config resolves to its label");
+  eq(resolveMachineLabel(unlabeled.cfg), os.hostname(), "machine: parsed config without label -> hostname");
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 // --- shell spawn arguments -----------------------------------------------------
