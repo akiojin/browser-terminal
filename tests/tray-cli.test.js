@@ -1,0 +1,531 @@
+// Tests for src/tray.js headless subcommands and the update flow.
+//
+// Headless commands run as child processes against a throwaway HOME
+// and config. The update flow runs against a *copied* install tree
+// (the apply swaps files in its own repo dir, so it must never point
+// at the real checkout) with BT_RELEASES_URL aimed at a local stub
+// releases server — no real network, no real GitHub.
+const fs = require("fs");
+const http = require("http");
+const os = require("os");
+const path = require("path");
+const crypto = require("crypto");
+const { spawn, spawnSync } = require("child_process");
+
+const REPO = path.join(__dirname, "..");
+const REAL_TRAY = path.join(REPO, "src", "tray.js");
+const CURRENT = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8")).version;
+
+let failures = 0;
+function eq(actual, expected, name) {
+  if (actual === expected) console.log("PASS: " + name);
+  else { failures++; console.log("FAIL: " + name + "\n  expected: " + JSON.stringify(expected) + "\n  actual:   " + JSON.stringify(actual)); }
+}
+function ok(cond, name) { eq(!!cond, true, name); }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, timeoutMs = 20000, step = 150) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = await fn();
+    if (v) return v;
+    await sleep(step);
+  }
+  return null;
+}
+function freePort() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+
+// Async on purpose: the stub releases server lives in this process,
+// so a blocking spawnSync would starve it and every update check
+// would run into its fetch timeout instead of answering.
+function runTray(trayPath, args, { home, env = {}, timeout = 30000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [trayPath, ...args], {
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch (_) {} }, timeout);
+    child.on("error", (error) => { clearTimeout(timer); resolve({ status: null, stdout, stderr, error }); });
+    child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr, error: null }); });
+  });
+}
+
+function writeConfig(dir, port, extra = "") {
+  fs.mkdirSync(dir, { recursive: true });
+  const cfgPath = path.join(dir, "config.toml");
+  fs.writeFileSync(cfgPath,
+    `port = ${port}\ntoken = "cli-test-token"\nbind = "127.0.0.1"\napi_enabled = false\ntray_enabled = false\nshell = "/bin/sh"\n${extra}`);
+  return cfgPath;
+}
+
+// ---------------------------------------------------------------------------
+// Part 1: headless subcommands against the real tray.js
+// ---------------------------------------------------------------------------
+async function headlessSuite() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-cli-"));
+  const home = path.join(tmp, "home");
+  fs.mkdirSync(home, { recursive: true });
+  // The config lives at the default path under the throwaway HOME:
+  // tray's start plan spawns the server without --config, so the
+  // server must find the same file at its default location.
+  const port = await freePort();
+  const cfgPath = writeConfig(path.join(home, ".config", "browser-terminal"), port);
+  const cfgDir = path.dirname(cfgPath);
+  try {
+    // status: no config yet
+    let r = await runTray(REAL_TRAY, ["status", "--config", path.join(tmp, "nope", "config.toml")], { home });
+    eq(r.status, 0, "cli: status without config exits 0");
+    ok(r.stdout.includes("not created yet"), "cli: status reports missing config");
+    ok(r.stdout.includes("server: stopped"), "cli: status reports stopped server");
+    ok(r.stdout.includes("autostart: off"), "cli: status reports autostart off");
+
+    // unknown command
+    r = await runTray(REAL_TRAY, ["bogus", "--config", cfgPath], { home });
+    eq(r.status, 1, "cli: unknown command exits 1");
+    ok(r.stderr.includes("unknown command: bogus"), "cli: unknown command is named on stderr");
+
+    // status: with config, plus persisted update state + result
+    r = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
+    eq(r.status, 0, "cli: status with config exits 0");
+    ok(r.stdout.includes("(present)"), "cli: status reports present config");
+    ok(r.stdout.includes(`version: v${CURRENT}`), "cli: status reports the running version");
+    ok(r.stdout.includes(`server: stopped (port ${port})`), "cli: status reports the configured port");
+    fs.writeFileSync(path.join(cfgDir, "update-state.json"),
+      JSON.stringify({ lastCheckMs: 1, latestVersion: "99.0.0" }));
+    fs.writeFileSync(path.join(cfgDir, "update-result.json"),
+      JSON.stringify({ at: "2026-01-01T00:00:00.000Z", fromVersion: "0.3.5", toVersion: "0.3.6", outcome: "updated", message: null }));
+    r = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
+    ok(r.stdout.includes("update: v99.0.0 available"), "cli: status surfaces a known update");
+    ok(r.stdout.includes("last update: v0.3.5 -> v0.3.6 succeeded"), "cli: status surfaces the last update result");
+    fs.rmSync(path.join(cfgDir, "update-state.json"));
+    fs.rmSync(path.join(cfgDir, "update-result.json"));
+
+    // status: corrupt config -> warning + unknown server state
+    const badDir = path.join(tmp, "badcfg");
+    fs.mkdirSync(badDir, { recursive: true });
+    const badCfg = path.join(badDir, "config.toml");
+    fs.writeFileSync(badCfg, "this is = = broken =\n");
+    r = await runTray(REAL_TRAY, ["status", "--config", badCfg], { home });
+    eq(r.status, 0, "cli: status with corrupt config still exits 0");
+    ok(r.stderr.includes("warning:"), "cli: corrupt config warns on stderr");
+    ok(r.stdout.includes("server: unknown"), "cli: corrupt config -> server state unknown");
+
+    // open / copy-token without a config
+    r = await runTray(REAL_TRAY, ["open", "--config", path.join(tmp, "nope.toml")], { home });
+    eq(r.status, 1, "cli: open without config exits 1");
+    ok(r.stderr.includes("no config yet"), "cli: open without config explains why");
+    r = await runTray(REAL_TRAY, ["copy-token", "--config", path.join(tmp, "nope.toml")], { home });
+    eq(r.status, 1, "cli: copy-token without config exits 1");
+    ok(r.stderr.includes("no config yet"), "cli: copy-token without config explains why");
+
+    // open with a config: no browser in this environment -> failure
+    // is reported, not swallowed.
+    r = await runTray(REAL_TRAY, ["open", "--config", cfgPath], { home, timeout: 20000 });
+    eq(r.status, 1, "cli: open with config but no browser exits 1");
+    ok(/failed to open the browser/.test(r.stderr), "cli: open failure names the opener");
+
+    // copy-token with a config: no clipboard tool installed here.
+    r = await runTray(REAL_TRAY, ["copy-token", "--config", cfgPath], { home });
+    eq(r.status, 1, "cli: copy-token without a clipboard tool exits 1");
+    ok(/failed to copy/.test(r.stderr), "cli: copy failure is named");
+
+    // autostart: query / off-noop / on writes the unit / off removes it
+    r = await runTray(REAL_TRAY, ["autostart", "--config", cfgPath], { home });
+    eq(r.stdout.trim(), "autostart: off", "cli: autostart query -> off");
+    r = await runTray(REAL_TRAY, ["autostart", "off", "--config", cfgPath], { home });
+    eq(r.status, 0, "cli: autostart off when off exits 0");
+    eq(r.stdout.trim(), "autostart: off", "cli: autostart off is a noop");
+    r = await runTray(REAL_TRAY, ["autostart", "on", "--config", cfgPath], { home });
+    const unitPath = path.join(home, ".config", "systemd", "user", "browser-terminal.service");
+    ok(fs.existsSync(unitPath), "cli: autostart on writes the systemd unit");
+    // systemctl has no user bus in this environment, so the load
+    // commands fail — but the plan execution up to them is the point.
+    ok(r.status === 0 || /systemctl/.test(r.stderr), "cli: autostart on runs the load plan");
+    if (fs.existsSync(unitPath)) {
+      r = await runTray(REAL_TRAY, ["autostart", "--config", cfgPath], { home });
+      eq(r.stdout.trim(), "autostart: tray", "cli: autostart query sees the tray unit");
+      r = await runTray(REAL_TRAY, ["autostart", "off", "--config", cfgPath], { home });
+      eq(r.status, 0, "cli: autostart off exits 0");
+      ok(!fs.existsSync(unitPath), "cli: autostart off removes the unit");
+    }
+
+    // start / stop lifecycle against the real server
+    r = await runTray(REAL_TRAY, ["stop", "--config", cfgPath], { home });
+    eq(r.stdout.trim(), "server already stopped", "cli: stop when stopped");
+    r = await runTray(REAL_TRAY, ["start", "--config", cfgPath], { home });
+    eq(r.stdout.trim(), "server started", "cli: start spawns the server");
+    const up = await waitFor(async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/version?token=cli-test-token`);
+        return res.status === 200 ? true : null;
+      } catch (_) { return null; }
+    }, 10000);
+    ok(up, "cli: started server answers /version");
+    r = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
+    ok(r.stdout.includes("server: running"), "cli: status sees the running server");
+    r = await runTray(REAL_TRAY, ["start", "--config", cfgPath], { home });
+    eq(r.stdout.trim(), "server already running", "cli: start when running");
+    r = await runTray(REAL_TRAY, ["stop", "--config", cfgPath], { home });
+    eq(r.stdout.trim(), "server stopped", "cli: stop kills the server");
+    const down = await waitFor(async () => {
+      try { await fetch(`http://127.0.0.1:${port}/version`); return null; } catch (_) { return true; }
+    }, 10000);
+    ok(down, "cli: stopped server no longer answers");
+    r = await runTray(REAL_TRAY, ["stop", "--config", cfgPath], { home });
+    eq(r.stdout.trim(), "server already stopped", "cli: stop again is a noop");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Part 2: update flow against a copied install + stub releases server
+// ---------------------------------------------------------------------------
+function makeBundle(dir, version, { brokenServer = false, omitTray = false } = {}) {
+  const bdir = fs.mkdtempSync(path.join(os.tmpdir(), "bt-bundle-"));
+  fs.mkdirSync(path.join(bdir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(bdir, "package.json"), JSON.stringify({ name: "browser-terminal", version }, null, 2));
+  fs.copyFileSync(path.join(REPO, "package-lock.json"), path.join(bdir, "package-lock.json"));
+  fs.writeFileSync(path.join(bdir, "README.md"), `bundle ${version}\n`);
+  fs.writeFileSync(path.join(bdir, "src", "server.js"),
+    brokenServer ? "throw new Error('broken bundle server');\n"
+                 : fs.readFileSync(path.join(REPO, "src", "server.js"), "utf8"));
+  if (!omitTray) fs.copyFileSync(path.join(REPO, "src", "tray.js"), path.join(bdir, "src", "tray.js"));
+  // The rest of src/ must come along or the swapped server cannot run.
+  for (const f of fs.readdirSync(path.join(REPO, "src"))) {
+    if (f === "server.js" || f === "tray.js") continue;
+    fs.copyFileSync(path.join(REPO, "src", f), path.join(bdir, "src", f));
+  }
+  const name = `browser-terminal-v${version}.tar.gz`;
+  const out = path.join(dir, name);
+  const r = spawnSync("tar", ["-czf", out, "-C", bdir, "src", "package.json", "package-lock.json", "README.md"],
+    { encoding: "utf8" });
+  if (r.status !== 0) throw new Error("tar failed: " + r.stderr);
+  fs.rmSync(bdir, { recursive: true, force: true });
+  const bytes = fs.readFileSync(out);
+  return { name, bytes, sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
+}
+
+async function updateSuite() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-e2e-"));
+  const home = path.join(tmp, "home");
+  fs.mkdirSync(home, { recursive: true });
+
+  // Copied install tree (version = CURRENT from the real package.json).
+  const install = path.join(tmp, "install");
+  fs.mkdirSync(install, { recursive: true });
+  fs.cpSync(path.join(REPO, "src"), path.join(install, "src"), { recursive: true });
+  for (const f of ["package.json", "package-lock.json", "README.md", "LICENSE"]) {
+    fs.copyFileSync(path.join(REPO, f), path.join(install, f));
+  }
+  fs.symlinkSync(path.join(REPO, "node_modules"), path.join(install, "node_modules"), "dir");
+  const copyTray = path.join(install, "src", "tray.js");
+  const installVersion = () => JSON.parse(fs.readFileSync(path.join(install, "package.json"), "utf8")).version;
+
+  const port = await freePort();
+  // Default config location under the throwaway HOME, for the same
+  // reason as in the headless suite (restart spawns read it there).
+  const cfgPath = writeConfig(path.join(home, ".config", "browser-terminal"), port);
+  const cfgDir = path.dirname(cfgPath);
+
+  // Stub releases server with a switchable "latest release".
+  const bundleDir = path.join(tmp, "bundles");
+  fs.mkdirSync(bundleDir, { recursive: true });
+  let latest = null; // { tag, bundle|null, digestOverride, sizeOverride }
+  const stub = http.createServer((req, res) => {
+    const pathname = new URL(req.url, "http://x").pathname;
+    if (pathname === "/latest") {
+      if (!latest) { res.writeHead(404); res.end(); return; }
+      const assets = [];
+      if (latest.bundle) {
+        assets.push({
+          name: latest.bundle.name,
+          browser_download_url: `http://127.0.0.1:${stub.address().port}/dl/${latest.bundle.name}`,
+          size: latest.sizeOverride !== undefined ? latest.sizeOverride : latest.bundle.bytes.length,
+          digest: "sha256:" + (latest.digestOverride || latest.bundle.sha256),
+        });
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ tag_name: `v${latest.tag}`, assets }));
+      return;
+    }
+    if (pathname.startsWith("/dl/")) {
+      const name = decodeURIComponent(pathname.slice(4));
+      const f = path.join(bundleDir, name);
+      if (fs.existsSync(f)) { res.writeHead(200); res.end(fs.readFileSync(f)); }
+      else { res.writeHead(404); res.end(); }
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((r) => stub.listen(0, "127.0.0.1", r));
+  const stubUrl = `http://127.0.0.1:${stub.address().port}/latest`;
+  const env = { BT_RELEASES_URL: stubUrl };
+  const runCopy = (args, extra = {}) => runTray(copyTray, [...args, "--config", cfgPath], { home, env, ...extra });
+
+  let serverChild = null;
+  const startCopyServer = async () => {
+    serverChild = spawn(process.execPath, [path.join(install, "src", "server.js"), "--config", cfgPath],
+      { env: { ...process.env, HOME: home, BT_NO_TRAY: "1" }, cwd: install, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    serverChild.stdout.on("data", (d) => { out += d; });
+    serverChild.stderr.on("data", (d) => { out += d; });
+    const up = await waitFor(() => out.includes("listening") || null, 10000);
+    if (!up) throw new Error("copy server did not start: " + out);
+  };
+  const serverVersion = async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/version?token=cli-test-token`);
+      if (res.status !== 200) return null;
+      return (await res.json()).version;
+    } catch (_) { return null; }
+  };
+
+  try {
+    // check: no releases at all (stub 404s)
+    let r = await runCopy(["update"]);
+    eq(r.status, 0, "update: check with no releases exits 0");
+    ok(r.stdout.includes("latest release: (none published yet)"), "update: no releases reported");
+
+    // check: release == current
+    const cur = makeBundle(bundleDir, CURRENT);
+    latest = { tag: CURRENT, bundle: cur };
+    r = await runCopy(["update"]);
+    ok(r.stdout.includes("up to date"), "update: same version -> up to date");
+    r = await runCopy(["update", "apply"]);
+    ok(r.stdout.includes(`already up to date (v${CURRENT})`), "update: apply when current is a noop");
+
+    // check: newer release without a bundle asset
+    latest = { tag: "9.9.8", bundle: null };
+    r = await runCopy(["update"]);
+    ok(r.stdout.includes("a newer release exists but has no installable bundle asset"),
+       "update: newer without asset reported");
+    r = await runCopy(["update", "apply"]);
+    ok(r.stdout.includes("exists but its release has no installable bundle"),
+       "update: apply with no asset explains and stops");
+
+    // check: newer release with a bundle
+    const b37 = makeBundle(bundleDir, "9.9.9");
+    latest = { tag: "9.9.9", bundle: b37 };
+    r = await runCopy(["update"]);
+    ok(r.stdout.includes("latest release: v9.9.9"), "update: newer release shown");
+    ok(r.stdout.includes("update available"), "update: update offered");
+
+    // apply (foreground): detaches a worker; poll for the outcome.
+    r = await runCopy(["update", "apply"]);
+    eq(r.status, 0, "update: foreground apply exits 0");
+    ok(r.stdout.includes("updating to v9.9.9 in the background"), "update: foreground apply detaches");
+    ok(r.stdout.includes("progress log:"), "update: foreground apply names the log");
+    const applied = await waitFor(() => (installVersion() === "9.9.9" ? true : null), 30000);
+    ok(applied, "update: detached worker swapped the install to 9.9.9");
+    const resultSeen = await waitFor(() => {
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(cfgDir, "update-result.json"), "utf8"));
+        return j.outcome === "updated" && j.toVersion === "9.9.9" ? j : null;
+      } catch (_) { return null; }
+    });
+    ok(resultSeen, "update: worker recorded the successful result");
+    ok(fs.readFileSync(path.join(cfgDir, "update.log"), "utf8").includes("updated to v9.9.9"),
+       "update: worker progress went to update.log");
+    r = await runCopy(["status"]);
+    ok(r.stdout.includes("last update: v0.3.6 -> v9.9.9 succeeded") || r.stdout.includes("-> v9.9.9 succeeded"),
+       "update: status shows the recorded result");
+
+    // apply (worker, server running): full stop -> swap -> restart ->
+    // version confirmation against the real (copied) server.
+    await startCopyServer();
+    eq(await serverVersion(), "9.9.9", "update: copy server runs 9.9.9 before apply");
+    const b40 = makeBundle(bundleDir, "9.9.10");
+    latest = { tag: "9.9.10", bundle: b40 };
+    r = await runCopy(["update", "apply", "--update-worker"], { timeout: 60000 });
+    eq(r.status, 0, "update: worker apply with running server exits 0");
+    ok(r.stdout.includes("v9.9.10 installed; restarting the server"), "update: worker reports the swap");
+    ok(r.stdout.includes("updated to v9.9.10"), "update: worker confirms the new version");
+    eq(installVersion(), "9.9.10", "update: install is now 9.9.10");
+    eq(await serverVersion(), "9.9.10", "update: restarted server reports 9.9.10");
+    serverChild = null; // the apply restarted it; find it via the port from here on
+
+    // digest mismatch: refused before anything changes.
+    const bBad = makeBundle(bundleDir, "9.9.11");
+    latest = { tag: "9.9.11", bundle: bBad, digestOverride: "0".repeat(64) };
+    r = await runCopy(["update", "apply", "--update-worker"], { timeout: 60000 });
+    eq(r.status, 1, "update: digest mismatch exits 1");
+    ok(r.stderr.includes("checksum mismatch"), "update: digest mismatch is named");
+    eq(installVersion(), "9.9.10", "update: digest mismatch changes nothing");
+    const failResult = JSON.parse(fs.readFileSync(path.join(cfgDir, "update-result.json"), "utf8"));
+    eq(failResult.outcome, "failed", "update: digest mismatch recorded as failed");
+    ok(failResult.message.includes("checksum mismatch"), "update: recorded failure carries the reason");
+
+    // size mismatch: refused even earlier.
+    latest = { tag: "9.9.11", bundle: bBad, sizeOverride: bBad.bytes.length + 10 };
+    r = await runCopy(["update", "apply", "--update-worker"], { timeout: 60000 });
+    eq(r.status, 1, "update: size mismatch exits 1");
+    ok(r.stderr.includes("download size mismatch"), "update: size mismatch is named");
+    eq(installVersion(), "9.9.10", "update: size mismatch changes nothing");
+
+    // bundle whose package.json disagrees with the tag.
+    const bWrong = makeBundle(bundleDir, "9.9.10"); // bundle says 9.9.10
+    latest = { tag: "9.9.12", bundle: { ...bWrong, name: "browser-terminal-v9.9.12.tar.gz" } };
+    fs.copyFileSync(path.join(bundleDir, bWrong.name), path.join(bundleDir, "browser-terminal-v9.9.12.tar.gz"));
+    latest.bundle.bytes = fs.readFileSync(path.join(bundleDir, "browser-terminal-v9.9.12.tar.gz"));
+    latest.bundle.sha256 = crypto.createHash("sha256").update(latest.bundle.bytes).digest("hex");
+    r = await runCopy(["update", "apply", "--update-worker"], { timeout: 60000 });
+    eq(r.status, 1, "update: bundle/tag version mismatch exits 1");
+    ok(r.stderr.includes("does not match the release"), "update: version mismatch is named");
+    eq(installVersion(), "9.9.10", "update: version mismatch changes nothing");
+
+    // bundle missing src/tray.js.
+    const bNoTray = makeBundle(bundleDir, "9.9.13", { omitTray: true });
+    latest = { tag: "9.9.13", bundle: bNoTray };
+    r = await runCopy(["update", "apply", "--update-worker"], { timeout: 60000 });
+    eq(r.status, 1, "update: bundle missing tray.js exits 1");
+    ok(r.stderr.includes("missing src/server.js or src/tray.js"), "update: missing entry is named");
+    eq(installVersion(), "9.9.10", "update: incomplete bundle changes nothing");
+
+    // rollback: the new server is broken, so the old one must return.
+    const bBroken = makeBundle(bundleDir, "9.9.14", { brokenServer: true });
+    latest = { tag: "9.9.14", bundle: bBroken };
+    r = await runCopy(["update", "apply", "--update-worker"], { timeout: 120000 });
+    eq(r.status, 1, "update: broken new server exits 1");
+    ok(r.stderr.includes("rolled back"), "update: rollback is reported");
+    eq(installVersion(), "9.9.10", "update: rollback restores the old install");
+    const backUp = await waitFor(async () => ((await serverVersion()) === "9.9.10" ? true : null), 15000);
+    ok(backUp, "update: old server is serving again after rollback");
+    const rbResult = JSON.parse(fs.readFileSync(path.join(cfgDir, "update-result.json"), "utf8"));
+    eq(rbResult.outcome, "failed", "update: rollback recorded as failed");
+
+    // check against a dead releases endpoint -> exit 1 (no news is
+    // only for the tray's background check; the CLI surfaces it).
+    r = await runTray(copyTray, ["update", "--config", cfgPath],
+      { home, env: { BT_RELEASES_URL: "http://127.0.0.1:1/latest" }, timeout: 30000 });
+    eq(r.status, 1, "update: unreachable releases endpoint exits 1");
+  } finally {
+    // Whatever server the applies left running must not outlive us.
+    spawnSync("pkill", ["-f", path.join(install, "src", "server.js")]);
+    if (serverChild) { try { serverChild.kill("SIGTERM"); } catch (_) {} }
+    stub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function runTrayGui(args, { home, env = {}, timeout = 45000 } = {}) {
+  return new Promise((resolve) => {
+    const preload = path.join(__dirname, "fixtures", "fake-systray-preload.cjs");
+    const child = spawn(process.execPath, ["--require", preload, REAL_TRAY, ...args], {
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch (_) {} }, timeout);
+    child.on("error", (error) => { clearTimeout(timer); resolve({ status: null, stdout, stderr, error }); });
+    child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr, error: null }); });
+  });
+}
+
+async function guiSuite() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-gui-"));
+  try {
+    const port = await freePort();
+    // The config must live at the default path for this HOME: the
+    // plain (non-service) start plan spawns the server without
+    // --config, so it reads the default config — the same reason
+    // the update suite further up uses the default path.
+    const cfgDir = path.join(home, ".config", "browser-terminal");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = path.join(cfgDir, "config.toml");
+    fs.writeFileSync(cfgPath, [
+      `port = ${port}`,
+      'token = "gui-token"',
+      'bind = "127.0.0.1"',
+      "api_enabled = false",
+      "tray_enabled = true",
+      'shell = "/bin/sh"',
+      "",
+    ].join("\n"));
+    const logPath = path.join(home, "tray-actions.log");
+    const guiEnv = {
+      FAKE_TRAY_LOG: logPath,
+      // The detached update worker spawned by the Update menu item
+      // must not reach the real GitHub API: a dead loopback port
+      // makes its check fail fast and be recorded as an error.
+      BT_RELEASES_URL: "http://127.0.0.1:1/releases",
+    };
+
+    // Run A: full click tour. The GUI auto-starts the stopped server
+    // on launch; the tour then exercises every menu action, an
+    // unknown action id, and finally Quit.
+    let r = await runTrayGui(["--config", cfgPath], {
+      home,
+      env: {
+        ...guiEnv,
+        FAKE_TRAY_ACTIONS: JSON.stringify([
+          { at: 2500, click: "start" },
+          { at: 4500, click: "stop" },
+          { at: 6000, click: "autostart" },
+          { at: 7000, click: "open" },
+          { at: 8000, click: "copy-token" },
+          { at: 9000, click: "update" },
+          { at: 10000, click: "bogus" },
+          { at: 11000, click: "quit" },
+        ]),
+      },
+    });
+    eq(r.status, 0, "gui: click tour exits 0 via Quit");
+    ok(fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes("update-menu"),
+       "gui: menu updates were pushed to the backend");
+    r = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
+    ok(r.stdout.includes("server: stopped"), "gui: Stop menu item stopped the auto-started server");
+    r = await runTray(REAL_TRAY, ["autostart", "off", "--config", cfgPath], { home });
+    eq(r.status, 0, "gui: autostart cleanup");
+
+    // Run B: the backend exiting on its own ends the tray process.
+    r = await runTrayGui(["--config", cfgPath], {
+      home,
+      env: { ...guiEnv, FAKE_TRAY_ACTIONS: JSON.stringify([{ at: 1500, exit: true }]) },
+    });
+    eq(r.status, 0, "gui: backend exit ends the tray with code 0");
+    r = await runTray(REAL_TRAY, ["stop", "--config", cfgPath], { home });
+    eq(r.status, 0, "gui: cleanup stop after backend-exit run");
+
+    // Run C: a tray.lock held by a live process blocks a second
+    // instance, which reports and exits 0.
+    fs.writeFileSync(path.join(cfgDir, "tray.lock"), String(process.pid));
+    r = await runTrayGui(["--config", cfgPath], { home, env: { ...guiEnv, FAKE_TRAY_ACTIONS: "[]" } });
+    eq(r.status, 0, "gui: lock-busy instance exits 0");
+    ok(r.stdout.includes("already running"), "gui: lock-busy instance explains itself");
+    fs.rmSync(path.join(cfgDir, "tray.lock"), { force: true });
+
+    // Run D: an owned tray with a stopped server exits immediately.
+    r = await runTray(REAL_TRAY, ["--owned", "--config", cfgPath], { home });
+    eq(r.status, 0, "gui: owned tray with stopped server exits 0");
+  } finally {
+    // The plain stop plan matches the server by path; make sure no
+    // server spawned from this repo outlives the suite.
+    try { spawnSync("pkill", ["-f", path.join(REPO, "src", "server.js")]); } catch (_) {}
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
+(async () => {
+  if (process.platform === "win32") {
+    console.log("SKIP: tray-cli tests (posix only)");
+  } else {
+    await headlessSuite();
+    await updateSuite();
+    await guiSuite();
+  }
+  console.log(failures === 0 ? "\nALL TRAY-CLI TESTS PASSED" : "\n" + failures + " TRAY-CLI TEST(S) FAILED");
+  process.exit(failures === 0 ? 0 : 1);
+})();

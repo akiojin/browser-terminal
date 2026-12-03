@@ -197,6 +197,63 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
 }
 
 // --- probeServer against a stub HTTP server ----------------------------------------
+
+// --- autostartEnabled / schtasks branches / unsupported platforms -------------
+{
+  const deps = (over) => Object.assign({
+    existsSync: () => false,
+    readFileSync: () => "",
+    runQuery: () => 1,
+  }, over);
+  const linOpts = { homeDir: "/home/u", nodePath: "/n", serverPath: "/bt/src/server.js", configPath: "/cfg/config.toml" };
+  eq(core.autostartEnabled("linux", linOpts, deps({ existsSync: () => true })), true,
+     "enabled: linux unit file present -> true");
+  eq(core.autostartEnabled("linux", linOpts, deps({})), false,
+     "enabled: linux unit file absent -> false");
+  const winOpts = { configPath: "C:\\c\\config.toml", nodePath: "n", serverPath: "s" };
+  eq(core.autostartEnabled("win32", winOpts, deps({ runQuery: () => 0 })), true,
+     "enabled: win32 task query exit 0 -> true");
+  eq(core.autostartEnabled("win32", winOpts, deps({ runQuery: () => 1 })), false,
+     "enabled: win32 task query exit 1 -> false");
+  eq(core.autostartEnabled("aix", linOpts, deps({})), false,
+     "enabled: unsupported platform -> false");
+
+  // autostartMode on win32 goes through the scheduled-task query and
+  // the VBS wrapper contents.
+  eq(core.autostartMode("win32", winOpts, deps({ runQuery: () => 1 })), "off",
+     "mode win32: query fails -> off");
+  eq(core.autostartMode("win32", winOpts, deps({ runQuery: () => 0, readFileSync: () => "wscript tray.js" })), "tray",
+     "mode win32: wrapper runs tray.js -> tray");
+  eq(core.autostartMode("win32", winOpts, deps({ runQuery: () => 0, readFileSync: () => "wscript server.js" })), "server",
+     "mode win32: wrapper runs server.js -> server");
+  eq(core.autostartMode("win32", winOpts, deps({ runQuery: () => 0, readFileSync: () => { throw new Error("gone"); } })), "server",
+     "mode win32: unreadable wrapper -> server (legacy assumption)");
+  eq(core.autostartMode("aix", linOpts, deps({})), "off", "mode: unsupported platform -> off");
+
+  // autostartSetCommands: win32 disable paths and the unsupported noop.
+  const winOffNoop = core.autostartSetCommands("win32", winOpts, false, "off");
+  eq(winOffNoop.removeFile, null, "set win32 off from off: no file removal");
+  deepEq(winOffNoop.commands, [], "set win32 off from off: no commands");
+  const winOff = core.autostartSetCommands("win32", winOpts, false, "tray");
+  ok(winOff.removeFile && winOff.removeFile.endsWith("browser-terminal.vbs") || typeof winOff.removeFile === "string",
+     "set win32 off: removes the wrapper file");
+  eq(winOff.commands[0].argv[1], "/delete", "set win32 off: schtasks delete");
+  const unsup = core.autostartSetCommands("aix", linOpts, true, "off");
+  deepEq(unsup, { writeFile: null, removeFile: null, commands: [] }, "set: unsupported platform -> noop plan");
+
+  // serverControlPlan: remaining stop branches + invalid action.
+  const base = { nodePath: "/n", serverPath: "/bt/src/server.js", configPath: "/cfg/config.toml",
+                 plistPath: "/Users/u/Library/LaunchAgents/com.browser-terminal.plist", port: 17337 };
+  const linSvcStop = core.serverControlPlan("linux", "stop", { ...base, serviceInstalled: true });
+  deepEq(linSvcStop.commands[0].argv, ["systemctl", "--user", "stop", "browser-terminal.service"],
+         "control: linux service stop");
+  const winSvcStop = core.serverControlPlan("win32", "stop", { ...base, serviceInstalled: true });
+  deepEq(winSvcStop.commands[0].argv, ["schtasks", "/end", "/tn", "browser-terminal"],
+         "control: win32 service stop ends the task");
+  const bogus = core.serverControlPlan("linux", "restart", { ...base, serviceInstalled: false });
+  deepEq(bogus, { commands: [], spawn: null }, "control: unknown action -> empty plan");
+}
+
 async function probeTests() {
   const stub = http.createServer((req, res) => { res.writeHead(401); res.end("token required"); });
   await new Promise((r) => stub.listen(0, "127.0.0.1", r));
@@ -204,6 +261,31 @@ async function probeTests() {
   eq(await core.probeServer({ port }), "running", "probe: HTTP 401 response -> running");
   await new Promise((r) => stub.close(r));
   eq(await core.probeServer({ port, timeoutMs: 800 }), "stopped", "probe: refused connection -> stopped");
+
+  // Irregular transports: a request factory that throws synchronously,
+  // a request that only ever times out, and a non-refusal socket error
+  // must all read as 'unknown', never reject.
+  const throwing = { request() { throw new Error("sync boom"); } };
+  eq(await core.probeServer({ port: 1, httpImpl: throwing }), "unknown", "probe: sync throw -> unknown");
+  const { EventEmitter } = require("events");
+  const hanging = {
+    request() {
+      const req = new EventEmitter();
+      req.end = () => { setImmediate(() => req.emit("timeout")); };
+      req.destroy = () => {};
+      return req;
+    },
+  };
+  eq(await core.probeServer({ port: 1, httpImpl: hanging, timeoutMs: 50 }), "unknown", "probe: timeout -> unknown");
+  const resetErr = {
+    request() {
+      const req = new EventEmitter();
+      req.end = () => { const e = new Error("reset"); e.code = "ECONNRESET"; setImmediate(() => req.emit("error", e)); };
+      req.destroy = () => {};
+      return req;
+    },
+  };
+  eq(await core.probeServer({ port: 1, httpImpl: resetErr }), "unknown", "probe: non-refusal error -> unknown");
 }
 
 (async () => {

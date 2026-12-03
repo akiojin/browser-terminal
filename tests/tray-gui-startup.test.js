@@ -32,6 +32,7 @@ function eq(actual, expected, name) {
   else { failures++; console.log("FAIL: " + name + "\n  expected: " + JSON.stringify(expected) + "\n  actual:   " + JSON.stringify(actual)); }
 }
 function ok(cond, name) { eq(!!cond, true, name); }
+function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.stringify(expected), name); }
 
 // A stand-in with the same startup contract as systray2's SysTray:
 // `process` is null until the async init finishes, and onExit throws
@@ -132,6 +133,76 @@ async function rejectionOf(promise) {
        "smoke: failure names the tray helper and prints a stack trace");
   } else {
     console.log("SKIP: smoke test (GUI/display available or Windows)");
+  }
+
+
+  // The systray backend's event wiring, against a fake systray2
+  // injected through the require cache: click routing by btId and by
+  // title fallback, exit/error forwarding, menu updates, quit.
+  {
+    class FakeSysTray2 {
+      constructor(opts) {
+        this.menu = opts.menu;
+        this.process = { exitCode: null, signalCode: null };
+        this.binPath = "/fake/tray_helper_release";
+        this.sent = [];
+        this.killed = false;
+        FakeSysTray2.last = this;
+      }
+      ready() { return Promise.resolve(); }
+      onClick(fn) { this.clickFn = fn; }
+      onExit(fn) { this.exitFn = fn; }
+      onError(fn) { this.errorFn = fn; }
+      async sendAction(a) { this.sent.push(a); }
+      async kill() { this.killed = true; }
+    }
+    FakeSysTray2.separator = { separator: true };
+    const systray2Path = require.resolve("systray2");
+    const realCache = require.cache[systray2Path];
+    require.cache[systray2Path] = { exports: { default: FakeSysTray2 } };
+    delete require.cache[require.resolve("../src/tray-systray")];
+    const { createSystrayBackend } = require("../src/tray-systray");
+    try {
+      const backend = createSystrayBackend({ repoDir: path.join(__dirname, "..") });
+      const entries = [
+        { kind: "item", id: "open", title: "Open terminal", checked: false, enabled: true },
+        { kind: "separator" },
+        { kind: "item", id: "quit", title: "Quit", checked: false, enabled: true },
+      ];
+      // setMenu / quit before start are no-ops, not crashes.
+      await backend.setMenu(entries);
+      await backend.quit();
+      const clicked = [];
+      backend.onClick(async (id) => { clicked.push(id); });
+      let exits = 0;
+      backend.onExit(() => { exits++; });
+      await backend.start(entries);
+      const fake = FakeSysTray2.last;
+      ok(fake && fake.menu.items.length === 3, "systray backend: menu built with separator mapped");
+      await fake.clickFn({ item: { btId: "open" } });
+      deepEq(clicked, ["open"], "systray backend: click routed by btId");
+      await fake.clickFn({ item: { title: "Quit" } });
+      deepEq(clicked, ["open", "quit"], "systray backend: click routed by title fallback");
+      await fake.clickFn({ item: { title: "No such item" } });
+      eq(clicked.length, 2, "systray backend: unknown click item ignored");
+      fake.exitFn();
+      eq(exits, 1, "systray backend: helper exit forwarded");
+      fake.errorFn(new Error("helper grumbled")); // must not throw
+      await backend.setMenu(entries);
+      eq(fake.sent.length, 1, "systray backend: setMenu sends update-menu");
+      eq(fake.sent[0].type, "update-menu", "systray backend: update-menu action type");
+      await backend.quit();
+      eq(fake.killed, true, "systray backend: quit kills the helper");
+
+      // A click arriving before any handler is registered is dropped.
+      const backend2 = createSystrayBackend({ repoDir: path.join(__dirname, "..") });
+      await backend2.start(entries);
+      await FakeSysTray2.last.clickFn({ item: { btId: "open" } });
+      ok(true, "systray backend: click without a handler is dropped quietly");
+    } finally {
+      if (realCache) require.cache[systray2Path] = realCache;
+      delete require.cache[require.resolve("../src/tray-systray")];
+    }
   }
 
   console.log(failures === 0 ? "\nALL TRAY-GUI-STARTUP TESTS PASSED" : "\n" + failures + " TRAY-GUI-STARTUP TEST(S) FAILED");

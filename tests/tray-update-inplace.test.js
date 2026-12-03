@@ -1,0 +1,261 @@
+"use strict";
+
+// In-place update tests for src/tray.js.
+//
+// The tray-cli update suite exercises applyUpdate end to end, but
+// against a *copied* install tree — necessary for behaviour tests,
+// yet it leaves the apply code in the real src/tray.js unexecuted.
+// This suite runs the real tray.js `update apply` (foreground and
+// detached worker) against this repository itself, with the
+// releases endpoint stubbed locally. Every file an apply can swap
+// is snapshotted first and restored after each case (verified with
+// git status), so the tree is left exactly as it was found.
+
+const fs = require("fs");
+const http = require("http");
+const os = require("os");
+const path = require("path");
+const crypto = require("crypto");
+const { spawn, spawnSync } = require("child_process");
+
+const REPO = path.join(__dirname, "..");
+const REAL_TRAY = path.join(REPO, "src", "tray.js");
+const CURRENT = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8")).version;
+const SWAPPABLE = ["src", "package.json", "package-lock.json", "README.md", "LICENSE"];
+
+let failures = 0;
+function ok(cond, label) {
+  if (cond) console.log("PASS:", label);
+  else { failures++; console.log("FAIL:", label); }
+}
+function eq(a, b, label) {
+  if (a === b) console.log("PASS:", label);
+  else { failures++; console.log("FAIL:", label, "\n  expected:", b, "\n  actual:  ", a); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = await fn();
+    if (v) return v;
+    await sleep(150);
+  }
+  return null;
+}
+function freePort() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+function runTray(args, { home, env = {}, timeout = 90000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [REAL_TRAY, ...args], {
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch (_) {} }, timeout);
+    child.on("error", (error) => { clearTimeout(timer); resolve({ status: null, stdout, stderr, error }); });
+    child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr, error: null }); });
+  });
+}
+
+function snapshot() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bt-inplace-snap-"));
+  for (const e of SWAPPABLE) {
+    const live = path.join(REPO, e);
+    if (fs.existsSync(live)) fs.cpSync(live, path.join(dir, e), { recursive: true });
+  }
+  return dir;
+}
+function restore(snap) {
+  for (const e of SWAPPABLE) {
+    const live = path.join(REPO, e);
+    const saved = path.join(snap, e);
+    fs.rmSync(live, { recursive: true, force: true });
+    if (fs.existsSync(saved)) fs.cpSync(saved, live, { recursive: true });
+  }
+  fs.rmSync(path.join(REPO, ".update-staging"), { recursive: true, force: true });
+  fs.rmSync(path.join(REPO, ".update-backup"), { recursive: true, force: true });
+}
+function repoVersion() {
+  return JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8")).version;
+}
+let baselinePorcelain = null;
+function treeClean() {
+  const r = spawnSync("git", ["status", "--porcelain", "--", ...SWAPPABLE], { cwd: REPO, encoding: "utf8" });
+  return r.status === 0 && r.stdout === baselinePorcelain;
+}
+function readResult(cfgDir) {
+  try { return JSON.parse(fs.readFileSync(path.join(cfgDir, "update-result.json"), "utf8")); }
+  catch (_) { return null; }
+}
+
+// Build a release bundle from this tree with a bumped version (and
+// optionally a broken server) and serve it from a loopback stub.
+function buildBundle(version, { brokenServer = false } = {}) {
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), "bt-inplace-bundle-"));
+  const root = path.join(stage, "root");
+  fs.mkdirSync(root);
+  fs.cpSync(path.join(REPO, "src"), path.join(root, "src"), { recursive: true });
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8"));
+  pkg.version = version;
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
+  for (const f of ["package-lock.json", "README.md", "LICENSE"]) {
+    const srcPath = path.join(REPO, f);
+    if (fs.existsSync(srcPath)) fs.copyFileSync(srcPath, path.join(root, f));
+  }
+  if (brokenServer) {
+    fs.writeFileSync(path.join(root, "src", "server.js"),
+      fs.readFileSync(path.join(root, "src", "server.js"), "utf8") + "\nthrow new Error('broken bundle');\n");
+  }
+  const name = `browser-terminal-v${version}.tar.gz`;
+  const file = path.join(stage, name);
+  // Normalize ownership: the tree's files carry group nogroup, and
+  // extracting entries owned by an unmapped gid fails on some
+  // mounts. A real release bundle is built from a fresh checkout
+  // with uniform ownership anyway.
+  const tar = spawnSync("tar", ["--owner=0", "--group=0", "--numeric-owner", "-czf", file, "-C", root, "."], { encoding: "utf8" });
+  if (tar.status !== 0) throw new Error("tar failed: " + tar.stderr);
+  const buf = fs.readFileSync(file);
+  return { name, buf, size: buf.length, sha: crypto.createHash("sha256").update(buf).digest("hex"), stage };
+}
+
+async function startStub() {
+  const state = { release: null, corruptDigest: false };
+  const server = http.createServer((req, res) => {
+    if (req.url === "/releases") {
+      if (!state.release) { res.writeHead(404); res.end(); return; }
+      const b = state.release;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        tag_name: `v${b.version}`,
+        assets: [{
+          name: b.name,
+          size: b.size,
+          digest: "sha256:" + (state.corruptDigest ? "0".repeat(64) : b.sha),
+          browser_download_url: `http://127.0.0.1:${server.address().port}/dl/${b.name}`,
+        }],
+      }));
+      return;
+    }
+    if (req.url && req.url.startsWith("/dl/") && state.release) {
+      res.writeHead(200, { "content-type": "application/gzip" });
+      res.end(state.release.buf);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { server, state, url: `http://127.0.0.1:${server.address().port}/releases` };
+}
+
+async function main() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "bt-inplace-home-"));
+  const snap = snapshot();
+  baselinePorcelain = spawnSync("git", ["status", "--porcelain", "--", ...SWAPPABLE], { cwd: REPO, encoding: "utf8" }).stdout;
+  const stub = await startStub();
+  try {
+    const port = await freePort();
+    const cfgDir = path.join(home, ".config", "browser-terminal");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = path.join(cfgDir, "config.toml");
+    fs.writeFileSync(cfgPath, [
+      `port = ${port}`,
+      'token = "inplace-token"',
+      'bind = "127.0.0.1"',
+      "api_enabled = false",
+      "tray_enabled = false",
+      'shell = "/bin/sh"',
+      "",
+    ].join("\n"));
+    const env = { BT_RELEASES_URL: stub.url };
+    const versionAt = async () => {
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/version?token=inplace-token`);
+        return (await r.json()).version;
+      } catch (_) { return null; }
+    };
+
+    // 1. Foreground apply, server stopped: the CLI only launches
+    // the detached worker (Issue #14), so poll for its outcome.
+    let b = buildBundle("9.9.20");
+    stub.state.release = { version: "9.9.20", ...b };
+    let r = await runTray(["update", "apply"], { home, env });
+    eq(r.status, 0, "inplace: foreground apply exits 0");
+    ok(r.stdout.includes("in the background"), "inplace: foreground apply detaches the worker");
+    const done1 = await waitFor(() => {
+      const res = readResult(cfgDir);
+      return repoVersion() === "9.9.20" && res && res.outcome === "updated" && res.toVersion === "9.9.20" ? res : null;
+    }, 30000);
+    ok(done1, "inplace: detached worker swapped the tree to 9.9.20");
+    restore(snap);
+    eq(repoVersion(), CURRENT, "inplace: snapshot restore brings the version back");
+    ok(treeClean(), "inplace: tree is clean after restore");
+
+    // 2. Detached worker apply with the server running: the server
+    // is stopped, swapped and restarted by the worker.
+    r = await runTray(["start"], { home });
+    eq(r.status, 0, "inplace: server start");
+    eq(await waitFor(versionAt, 10000), CURRENT, "inplace: server runs the current version");
+    b = buildBundle("9.9.21");
+    stub.state.release = { version: "9.9.21", ...b };
+    r = await runTray(["update", "apply", "--update-worker"], { home, env });
+    eq(r.status, 0, "inplace: worker apply exits 0");
+    const result = readResult(cfgDir);
+    eq(result && result.outcome, "updated", "inplace: worker recorded success");
+    eq(result && result.toVersion, "9.9.21", "inplace: worker recorded the new version");
+    eq(await waitFor(versionAt, 15000), "9.9.21", "inplace: restarted server reports 9.9.21");
+    r = await runTray(["stop"], { home });
+    eq(r.status, 0, "inplace: stop after worker apply");
+    restore(snap);
+    ok(treeClean(), "inplace: tree is clean after the worker case");
+
+    // 3. A bundle whose server cannot start rolls back.
+    r = await runTray(["start"], { home });
+    eq(r.status, 0, "inplace: server start (rollback case)");
+    eq(await waitFor(versionAt, 10000), CURRENT, "inplace: server runs again before rollback case");
+    b = buildBundle("9.9.22", { brokenServer: true });
+    stub.state.release = { version: "9.9.22", ...b };
+    r = await runTray(["update", "apply", "--update-worker"], { home, env });
+    eq(r.status, 1, "inplace: broken bundle apply exits 1");
+    const rb = readResult(cfgDir);
+    eq(rb && rb.outcome, "failed", "inplace: rollback recorded as failed");
+    eq(repoVersion(), CURRENT, "inplace: rollback restored the tree in place");
+    eq(await waitFor(versionAt, 15000), CURRENT, "inplace: server is back on the old version");
+    r = await runTray(["stop"], { home });
+    eq(r.status, 0, "inplace: stop after rollback");
+    restore(snap);
+    ok(treeClean(), "inplace: tree is clean after the rollback case");
+
+    // 4. Digest mismatch refuses before anything is touched.
+    b = buildBundle("9.9.23");
+    stub.state.release = { version: "9.9.23", ...b };
+    stub.state.corruptDigest = true;
+    r = await runTray(["update", "apply", "--update-worker"], { home, env });
+    eq(r.status, 1, "inplace: digest mismatch exits 1");
+    ok((r.stderr + r.stdout).includes("checksum mismatch"), "inplace: digest mismatch is named");
+    eq(repoVersion(), CURRENT, "inplace: digest mismatch left the tree untouched");
+    ok(treeClean(), "inplace: tree is clean after the digest case");
+  } finally {
+    try { spawnSync("pkill", ["-f", path.join(REPO, "src", "server.js")]); } catch (_) {}
+    restore(snap);
+    fs.rmSync(snap, { recursive: true, force: true });
+    stub.server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
+(async () => {
+  if (process.platform === "win32") {
+    console.log("SKIP: tray-update-inplace tests (posix only)");
+  } else {
+    await main();
+  }
+  console.log(failures === 0 ? "\nALL TRAY-UPDATE-INPLACE TESTS PASSED" : "\n" + failures + " TRAY-UPDATE-INPLACE TEST(S) FAILED");
+  process.exit(failures === 0 ? 0 : 1);
+})();

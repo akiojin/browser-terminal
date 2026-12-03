@@ -143,6 +143,9 @@ async function httpTests() {
       } else { res.writeHead(401); res.end(); }
     }
     else if (pathname === "/boom") { res.writeHead(500); res.end(); }
+    else if (pathname === "/badjson") { res.writeHead(200, { "Content-Type": "application/json" }); res.end("this is not json"); }
+    else if (pathname === "/dl-redir") { res.writeHead(302, { Location: "/bundle" }); res.end(); }
+    else if (pathname === "/loop") { res.writeHead(302, { Location: "/loop" }); res.end(); }
     else { res.writeHead(404); res.end(); }
   });
   await new Promise((r) => stub.listen(0, "127.0.0.1", r));
@@ -167,10 +170,62 @@ async function httpTests() {
   eq(dl.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "download: sha256 of contents");
   ok(upd.verifyDigest(dl.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "download: digest verifies");
 
+  // Irregular HTTP paths.
+  let badJsonThrew = false;
+  try { await upd.fetchLatestRelease({ url: `${base}/badjson`, request: http.request }); } catch (e) { badJsonThrew = /invalid JSON/.test(e.message); }
+  ok(badJsonThrew, "http irregular: 200 with invalid JSON rejects as invalid JSON");
+
+  const syncThrow = () => { throw new Error("sync request boom"); };
+  let syncThrew = false;
+  try { await upd.fetchLatestRelease({ url: `${base}/latest`, request: syncThrow }); } catch (e) { syncThrew = /sync request boom/.test(e.message); }
+  ok(syncThrew, "http irregular: synchronously throwing request impl propagates");
+
+  const dlRedir = path.join(tmp, "bundle2.tar.gz");
+  const dl2 = await upd.downloadToFile(`${base}/dl-redir`, dlRedir, { request: http.request });
+  eq(dl2.bytes, 3, "download irregular: redirect followed to the payload");
+  let loopThrew = false;
+  try { await upd.downloadToFile(`${base}/loop`, path.join(tmp, "loop.bin"), { request: http.request }); } catch (e) { loopThrew = /too many redirects/.test(e.message); }
+  ok(loopThrew, "download irregular: redirect loop rejected");
+  let nfThrew = false;
+  try { await upd.downloadToFile(`${base}/missing`, path.join(tmp, "nf.bin"), { request: http.request }); } catch (e) { nfThrew = /HTTP 404/.test(e.message); }
+  ok(nfThrew, "download irregular: 404 rejected with status");
+  let dlSyncThrew = false;
+  try { await upd.downloadToFile(`${base}/bundle`, path.join(tmp, "x.bin"), { request: syncThrow }); } catch (e) { dlSyncThrew = /sync request boom/.test(e.message); }
+  ok(dlSyncThrew, "download irregular: synchronously throwing request impl propagates");
+
   eq(await upd.fetchServerVersion({ port, token: "sekret" }), "9.9.9", "server version: read from /version");
   eq(await upd.fetchServerVersion({ port, token: "wrong" }), null, "server version: 401 -> null");
   await new Promise((r) => stub.close(r));
   eq(await upd.fetchServerVersion({ port, token: "sekret", timeoutMs: 500 }), null, "server version: unreachable -> null");
+
+  // Transport-level irregulars via a fake http impl: sync throw,
+  // timeout, a response stream error, and a non-JSON 200 body all
+  // resolve to null (fetchServerVersion never rejects).
+  const { EventEmitter } = require("events");
+  const fakeReq = (behave) => ({
+    request(opts, cb) {
+      const req = new EventEmitter();
+      req.end = () => setImmediate(() => behave(req, cb));
+      req.destroy = () => {};
+      return req;
+    },
+  });
+  eq(await upd.fetchServerVersion({ port: 1, token: "t", httpImpl: { request() { throw new Error("sync"); } } }),
+     null, "server version irregular: sync throw -> null");
+  eq(await upd.fetchServerVersion({ port: 1, token: "t", timeoutMs: 50, httpImpl: fakeReq((req) => req.emit("timeout")) }),
+     null, "server version irregular: timeout -> null");
+  eq(await upd.fetchServerVersion({ port: 1, token: "t", httpImpl: fakeReq((req, cb) => {
+       const res = new EventEmitter(); res.statusCode = 200;
+       cb(res); res.emit("error", new Error("stream died"));
+     }) }), null, "server version irregular: response error -> null");
+  eq(await upd.fetchServerVersion({ port: 1, token: "t", httpImpl: fakeReq((req, cb) => {
+       const res = new EventEmitter(); res.statusCode = 200;
+       cb(res); res.emit("data", Buffer.from("not json")); res.emit("end");
+     }) }), null, "server version irregular: non-JSON body -> null");
+  eq(await upd.fetchServerVersion({ port: 1, token: "t", httpImpl: fakeReq((req, cb) => {
+       const res = new EventEmitter(); res.statusCode = 200;
+       cb(res); res.emit("data", Buffer.from('{"version": 42}')); res.emit("end");
+     }) }), null, "server version irregular: non-string version -> null");
 }
 
 (async () => {

@@ -120,6 +120,55 @@ fs.writeFileSync(path.join(tmp, "prebuilds", "README.txt"), "not a platform dir"
   }
 }
 
+
+// 6. Irregular paths: a helper that vanishes between find and repair,
+// a probe process whose drain handlers throw, the /usr/bin/true
+// fallback, and a log-less repair entry point.
+{
+  // statSync succeeds while finding (1st call per path) but throws
+  // when repairSpawnHelpers stats again -> the helper is skipped, not
+  // counted, and nothing crashes.
+  const counts = new Map();
+  const flakyFs = Object.assign({}, fs, {
+    statSync(p, opts) {
+      const n = (counts.get(p) || 0) + 1;
+      counts.set(p, n);
+      if (n > 1) throw new Error("ENOENT: vanished");
+      return fs.statSync(p, opts);
+    },
+  });
+  fs.chmodSync(helperA, 0o644);
+  const res = repairSpawnHelpers(tmp, () => {}, flakyFs);
+  eq(res.repaired.length, 0, "irregular: helper vanishing mid-repair is skipped");
+  fs.chmodSync(helperA, 0o755);
+
+  // Drain handlers that throw must not fail the probe.
+  const throwingDrain = probePtySpawn({
+    platform: "linux",
+    file: "/bin/true",
+    spawn() { return { onData() { throw new Error("drain boom"); }, onExit() {} }; },
+  });
+  eq(throwingDrain.ok, true, "irregular: throwing onData handler -> probe still ok");
+
+  // A proc with no handlers at all is fine too.
+  const bare = probePtySpawn({ platform: "linux", file: "/bin/true", spawn() { return {}; } });
+  eq(bare.ok, true, "irregular: handler-less proc -> probe ok");
+
+  // /usr/bin/true is used when /bin/true is absent.
+  let probedFile = null;
+  const usrTrue = probePtySpawn({
+    platform: "linux",
+    fs: { existsSync: (p) => p === "/usr/bin/true" },
+    spawn(file) { probedFile = file; return { onData() {}, onExit() {} }; },
+  });
+  eq(usrTrue.ok, true, "irregular: /usr/bin/true fallback probes ok");
+  eq(probedFile, "/usr/bin/true", "irregular: /usr/bin/true fallback path chosen");
+
+  // The repair entry point tolerates a missing log callback.
+  const quiet = repairNodePtySpawnHelpers();
+  ok(typeof quiet.checked === "number", "irregular: repair without a logger does not throw");
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 
 console.log(failures === 0 ? "\nALL SERVER-HARDENING TESTS PASSED" : "\n" + failures + " SERVER-HARDENING TEST(S) FAILED");
