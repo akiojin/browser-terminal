@@ -126,7 +126,7 @@ function buildBundle(version, { brokenServer = false } = {}) {
 }
 
 async function startStub() {
-  const state = { release: null, corruptDigest: false };
+  const state = { release: null, corruptDigest: false, slowDlMs: 0 };
   const server = http.createServer((req, res) => {
     if (req.url === "/releases") {
       if (!state.release) { res.writeHead(404); res.end(); return; }
@@ -144,8 +144,10 @@ async function startStub() {
       return;
     }
     if (req.url && req.url.startsWith("/dl/") && state.release) {
-      res.writeHead(200, { "content-type": "application/gzip" });
-      res.end(state.release.buf);
+      const buf = state.release.buf;
+      const send = () => { res.writeHead(200, { "content-type": "application/gzip" }); res.end(buf); };
+      if (state.slowDlMs > 0) setTimeout(send, state.slowDlMs);
+      else send();
       return;
     }
     res.writeHead(404); res.end();
@@ -241,6 +243,50 @@ async function main() {
     ok((r.stderr + r.stdout).includes("checksum mismatch"), "inplace: digest mismatch is named");
     eq(repoVersion(), CURRENT, "inplace: digest mismatch left the tree untouched");
     ok(treeClean(), "inplace: tree is clean after the digest case");
+
+    // 5. Issue #48: while an apply is running, update-result.json
+    // already holds an in-progress record naming the phase — so a
+    // worker that vanishes mid-apply leaves a diagnosable trace —
+    // and `status` flags an in-progress record whose heartbeat
+    // went stale as a stalled apply instead of staying silent.
+    stub.state.corruptDigest = false;
+    b = buildBundle("9.9.24");
+    stub.state.release = { version: "9.9.24", ...b };
+    stub.state.slowDlMs = 3000;
+    fs.rmSync(path.join(cfgDir, "update-result.json"), { force: true });
+    const worker = spawn(process.execPath, [REAL_TRAY, "update", "apply", "--update-worker"], {
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const workerDone = new Promise((r) => worker.on("close", r));
+    const during = await waitFor(() => {
+      const res = readResult(cfgDir);
+      return res && res.outcome === "in-progress" ? res : null;
+    }, 10000);
+    ok(during, "inplace: an in-progress record exists while the apply runs (Issue #48)");
+    eq(during && during.toVersion, "9.9.24", "inplace: the in-progress record names the target version (Issue #48)");
+    ok(during && typeof during.phase === "string" && during.phase.length > 0, "inplace: the in-progress record names its phase (Issue #48)");
+    ok(during && typeof during.heartbeatAt === "string" && during.heartbeatAt.length > 0, "inplace: the in-progress record carries a heartbeat (Issue #48)");
+    eq(await workerDone, 0, "inplace: the slow-download apply still completes");
+    stub.state.slowDlMs = 0;
+    const doneSlow = readResult(cfgDir);
+    eq(doneSlow && doneSlow.outcome, "updated", "inplace: the terminal record replaces the in-progress one (Issue #48)");
+    restore(snap);
+    ok(treeClean(), "inplace: tree is clean after the in-progress case");
+
+    const stale = {
+      at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      heartbeatAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      fromVersion: CURRENT, toVersion: "9.9.25", outcome: "in-progress", phase: "downloading", message: null,
+    };
+    fs.writeFileSync(path.join(cfgDir, "update-result.json"), JSON.stringify(stale, null, 2) + "\n");
+    r = await runTray(["status"], { home, env });
+    ok(r.stdout.includes("stalled"), "inplace: status flags a stale in-progress apply as stalled (Issue #48)");
+    const fresh = { ...stale, at: new Date().toISOString(), heartbeatAt: new Date().toISOString() };
+    fs.writeFileSync(path.join(cfgDir, "update-result.json"), JSON.stringify(fresh, null, 2) + "\n");
+    r = await runTray(["status"], { home, env });
+    ok(r.stdout.includes("in progress") && !r.stdout.includes("stalled"), "inplace: status shows a fresh in-progress apply without calling it stalled (Issue #48)");
+    fs.rmSync(path.join(cfgDir, "update-result.json"), { force: true });
   } finally {
     try { spawnSync("pkill", ["-f", path.join(REPO, "src", "server.js")]); } catch (_) {}
     restore(snap);

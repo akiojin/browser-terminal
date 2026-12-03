@@ -26,9 +26,33 @@ const PERSIST_SCROLLBACK_BYTES = 256 * 1024;
 // User names land in tab titles, menus and logs; keep them short.
 const MAX_USER_NAME_LENGTH = 64;
 
+// The byte sequence that opens a restored session's replay. The
+// persisted scrollback can end in ANY parser state — a shell
+// killed while it was emitting leaves an unterminated string
+// sequence (PowerShell/PSReadLine emits an OSC title on every
+// prompt render), an open ?2026 synchronized frame, a scroll
+// region, or the alternate screen active — and anything appended
+// raw is parsed as part of that dangling construct, so the marker
+// below never rendered (Issue #53: present in the replay bytes,
+// invisible on screen). The prefix forces the parser back to the
+// ground state on the main screen before the marker text:
+//   BEL        terminates an OSC (and is eaten as the designator
+//              byte by a dangling charset sequence)
+//   ESC \ (ST) terminates DCS/SOS/PM/APC strings and aborts a
+//              dangling CSI or escape sequence
+//   ?2026l     closes a synchronized-output frame left open
+//   ?1049l     leaves the alt screen — the program that owned it
+//              ended with the old server, and the fresh shell (and
+//              this marker) live on the main screen
+//   DECSTBM    resets a scroll region the dead program set
+// Each is a no-op for a parser already in the ground state on the
+// main screen, so a clean tail is unaffected.
+const RESTORE_BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r';
+
 // Appended to a restored session's scrollback, styled like the
 // server's other bracketed notes ([process exited] etc.).
 const RESTORE_MARKER =
+  RESTORE_BOUNDARY +
   '\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n';
 
 // Normalize a user-supplied session name: trim, strip control
@@ -126,6 +150,7 @@ function storePath(configDir) {
 module.exports = {
   PERSIST_SCROLLBACK_BYTES,
   MAX_USER_NAME_LENGTH,
+  RESTORE_BOUNDARY,
   RESTORE_MARKER,
   sanitizeUserName,
   capPersistScrollback,

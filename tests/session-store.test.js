@@ -141,6 +141,19 @@ function ok(cond, name) { eq(!!cond, true, name); }
 {
   ok(RESTORE_MARKER.includes("session restored after restart"), "marker: names the restore");
   ok(RESTORE_MARKER.includes("previous shell and its programs ended"), "marker: honest about programs ending");
+  // Issue #53: the persisted scrollback can end mid-sequence — a
+  // shell killed while it was emitting leaves unterminated string
+  // sequences (OSC titles, DCS), an open ?2026 frame, or the alt
+  // screen active — and a marker appended raw is swallowed by the
+  // dangling sequence when the replay is parsed. The marker must
+  // therefore open by forcing the parser back to the ground state
+  // on the main screen BEFORE its text.
+  const textAt = RESTORE_MARKER.indexOf("session restored");
+  const head = RESTORE_MARKER.slice(0, textAt);
+  ok(head.startsWith("\x07\x1b\\"), "marker: opens with BEL + ST, terminating any dangling string sequence (Issue #53)");
+  ok(head.includes("\x1b[?2026l"), "marker: closes any open ?2026 synchronized frame (Issue #53)");
+  ok(head.includes("\x1b[?1049l"), "marker: leaves the alt screen the dead program owned (Issue #53)");
+  ok(head.includes("\x1b[r"), "marker: resets any scroll region the dead program set (Issue #53)");
 }
 
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);

@@ -287,13 +287,19 @@ function parseUpdateResult(text) {
   }
   if (!obj || typeof obj !== 'object') return null;
   if (typeof obj.at !== 'string' || typeof obj.outcome !== 'string') return null;
-  return {
+  const out = {
     at: obj.at,
     fromVersion: typeof obj.fromVersion === 'string' ? obj.fromVersion : null,
     toVersion: typeof obj.toVersion === 'string' ? obj.toVersion : null,
     outcome: obj.outcome,
-    message: typeof obj.message === 'string' ? obj.message : null,
   };
+  // Issue #48: in-progress records carry the phase the worker had
+  // reached and a heartbeat timestamp. Older records (written
+  // before phase records existed) parse to exactly the old shape.
+  if (typeof obj.phase === 'string') out.phase = obj.phase;
+  if (typeof obj.heartbeatAt === 'string') out.heartbeatAt = obj.heartbeatAt;
+  out.message = typeof obj.message === 'string' ? obj.message : null;
+  return out;
 }
 
 function readUpdateResult(configPath, fsImpl) {
@@ -311,11 +317,38 @@ function writeUpdateResult(configPath, result, fsImpl) {
   f.writeFileSync(updateResultPath(configPath), JSON.stringify(result, null, 2) + '\n');
 }
 
-function formatUpdateResult(result) {
+// An in-progress apply whose heartbeat is older than this is
+// reported as stalled: the phases are minutes at worst (a bundle
+// download, an npm install), so ten silent minutes mean the
+// worker is gone, not busy (Issue #48).
+const APPLY_STALE_MS = 10 * 60 * 1000;
+
+// Has this in-progress apply stopped reporting progress? The
+// worker rewrites update-result.json at every phase boundary
+// (heartbeatAt); the start time stands in for records written
+// before heartbeats existed. Terminal outcomes are never stalled.
+function applyStalled(result, nowMs, staleMs) {
+  if (!result || result.outcome !== 'in-progress') return false;
+  if (!Number.isFinite(nowMs)) return false;
+  const beat = Date.parse(result.heartbeatAt || result.at);
+  if (!Number.isFinite(beat)) return false;
+  return nowMs - beat > (Number.isFinite(staleMs) ? staleMs : APPLY_STALE_MS);
+}
+
+function formatUpdateResult(result, nowMs) {
   if (!result) return null;
   const when = result.at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC').replace(/Z$/, ' UTC');
   if (result.outcome === 'updated') {
     return `last update: v${result.fromVersion} -> v${result.toVersion} succeeded (${when})`;
+  }
+  if (result.outcome === 'in-progress') {
+    const phase = typeof result.phase === 'string' && result.phase ? ` in phase '${result.phase}'` : '';
+    const target = result.toVersion ? ` to v${result.toVersion}` : '';
+    if (applyStalled(result, nowMs)) {
+      return `last update: stalled${phase}${target} — no progress recorded for over ${Math.round(APPLY_STALE_MS / 60000)} minutes; ` +
+        `the apply worker appears to have exited (started ${when}). Check update.log, then retry the update`;
+    }
+    return `update in progress${phase}${target} (started ${when})`;
   }
   const detail = result.message ? `: ${result.message}` : '';
   return `last update: ${result.outcome}${detail} (${when})`;
@@ -330,6 +363,10 @@ function formatUpdateResult(result) {
 // the launcher and the worker.
 function applyOutcomeRecorded(result, startedAtMs) {
   if (!result || typeof result.at !== 'string') return false;
+  // Issue #48: in-progress phase records share the file with the
+  // terminal record; they are progress, not an outcome, and must
+  // not clear the tray's "Updating..." state.
+  if (result.outcome !== 'updated' && result.outcome !== 'failed') return false;
   const at = Date.parse(result.at);
   if (!Number.isFinite(at) || !Number.isFinite(startedAtMs)) return false;
   return at >= startedAtMs - 5000;
@@ -425,9 +462,16 @@ function getUrl(url, opts, cb) {
           return getUrl(next, { ...o, redirects: redirects + 1, request: o.request || defaultRequest(next) }, cb);
         }
         const chunks = [];
+        let settled = false;
+        const done = (e, v) => { if (!settled) { settled = true; cb(e, v); } };
         res.on('data', (c) => chunks.push(c));
-        res.on('end', () => cb(null, { status, headers: res.headers, body: Buffer.concat(chunks) }));
-        res.on('error', cb);
+        res.on('end', () => done(null, { status, headers: res.headers, body: Buffer.concat(chunks) }));
+        res.on('error', done);
+        // Issue #48: same mid-body hazard as downloadToFile — a
+        // response that closes without 'end' must settle the
+        // callback, not leave the caller pending forever.
+        res.on('aborted', () => done(new Error(`response aborted for ${url}`)));
+        res.on('close', () => done(new Error(`response closed before completion for ${url}`)));
       },
     );
   } catch (e) {
@@ -487,6 +531,14 @@ async function fetchLatestRelease(opts) {
 
 // Stream a URL to a file, returning { bytes, sha256 }. Follows
 // redirects like getUrl. Used for the code bundle download.
+//
+// Issue #48: a response that dies mid-body does not reliably emit
+// 'error' — on the win32 worker it emitted nothing at all, the
+// promise never settled, and once the dead socket's handles were
+// gone the event loop drained and the process exited silently
+// with no result recorded. 'aborted' and a premature 'close' now
+// reject explicitly, and the partial file is removed so a later
+// step can never mistake it for a complete download.
 function downloadToFile(url, destPath, opts) {
   const o = opts || {};
   return new Promise((resolve, reject) => {
@@ -510,15 +562,36 @@ function downloadToFile(url, destPath, opts) {
         }
         const hash = crypto.createHash('sha256');
         let bytes = 0;
+        let settled = false;
+        let resEnded = false;
         const out = fs.createWriteStream(destPath);
+        const fail = (e) => {
+          if (settled) return;
+          settled = true;
+          try { out.destroy(); } catch (_) { /* already gone */ }
+          try { fs.rmSync(destPath, { force: true }); } catch (_) { /* best effort */ }
+          reject(e);
+        };
         res.on('data', (c) => {
           bytes += c.length;
           hash.update(c);
         });
+        res.on('end', () => { resEnded = true; });
         res.pipe(out);
-        out.on('finish', () => resolve({ bytes, sha256: hash.digest('hex') }));
-        out.on('error', reject);
-        res.on('error', reject);
+        out.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          resolve({ bytes, sha256: hash.digest('hex') });
+        });
+        out.on('error', fail);
+        res.on('error', fail);
+        res.on('aborted', () => fail(new Error(`download aborted for ${url} (connection closed mid-body)`)));
+        res.on('close', () => {
+          // 'close' also follows a normal 'end' — and can precede
+          // the write stream's 'finish' — so only a close with no
+          // 'end' seen is a failure.
+          if (!resEnded) fail(new Error(`download closed before completion for ${url}`));
+        });
       });
     } catch (e) {
       return reject(e);
@@ -660,6 +733,8 @@ module.exports = {
   parseUpdateResult,
   readUpdateResult,
   applyOutcomeRecorded,
+  applyStalled,
+  APPLY_STALE_MS,
   writeUpdateResult,
   formatUpdateResult,
   parseUpdateState,
