@@ -269,15 +269,15 @@ cd ~/tools/browser-terminal
 npm run tray            # tray icon; no argument = GUI mode
 ```
 
-The tray is part of the server's lifecycle: `npm start` (or the OS
-service / login autostart running the server) brings the tray up with
-it, and the tray ends when the server stops — there is no separate
-tray process to remember to start. Running `npm run tray` by hand
-still works (a standalone tray starts the server itself when needed,
-e.g. at login). Either way there is only ever one icon: the first
-tray instance owns it and later instances exit quietly. To run the
-server without the tray, set `tray_enabled = false` in the config or
-`BT_NO_TRAY=1` in the server's environment.
+The tray and the server are one application in one process:
+`npm run tray` (or `npm start`, or the login autostart) starts the
+server core in-process and attaches the tray icon to it. Starting
+the app starts the server; **Quit stops the server and ends the
+app** — there is no separate server process that keeps running
+behind your back. There is only ever one instance: the first owns
+the lock and later instances exit quietly. To run headless without
+the tray, set `tray_enabled = false` in the config or `BT_NO_TRAY=1`
+in the environment.
 
 The menu shows whether the server is running (and on which port),
 conveys it through the Start/Stop items (the inapplicable one is
