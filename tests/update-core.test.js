@@ -237,9 +237,9 @@ async function httpTests() {
 
 // --- Apply result record (Issue #14) ---------------------------------------
 {
-  const cfg = "/cfg/config.toml";
-  eq(upd.updateResultPath(cfg), "/cfg/update-result.json", "result: path next to config");
-  eq(upd.updateLogPath(cfg), "/cfg/update.log", "result: log path next to config");
+  const cfg = path.join("/cfg", "config.toml");
+  eq(upd.updateResultPath(cfg), path.join("/cfg", "update-result.json"), "result: path next to config");
+  eq(upd.updateLogPath(cfg), path.join("/cfg", "update.log"), "result: log path next to config");
   const okResult = { at: "2026-12-03T02:16:00.000Z", fromVersion: "0.3.2", toVersion: "0.3.3", outcome: "updated", message: null };
   deepEq(upd.parseUpdateResult(JSON.stringify(okResult)), okResult, "result: parse round-trip");
   eq(upd.parseUpdateResult("not json"), null, "result: bad json -> null");
@@ -252,5 +252,5 @@ async function httpTests() {
   const fsImpl = { readFileSync: (p) => { if (!(p in mem)) throw new Error("nf"); return mem[p]; }, writeFileSync: (p, s) => { mem[p] = s; } };
   upd.writeUpdateResult(cfg, okResult, fsImpl);
   deepEq(upd.readUpdateResult(cfg, fsImpl), okResult, "result: write/read round-trip");
-  eq(upd.readUpdateResult("/none/config.toml", fsImpl), null, "result: missing file -> null");
+  eq(upd.readUpdateResult(path.join("/none", "config.toml"), fsImpl), null, "result: missing file -> null");
 }
