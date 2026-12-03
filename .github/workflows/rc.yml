@@ -1,0 +1,55 @@
+name: RC Release
+
+# Every push to develop (i.e. every merged feature) publishes a
+# release candidate: a prerelease tagged vX.Y.Z-rc.N, where X.Y.Z is
+# package.json's version and N counts up per version. Installed
+# copies never auto-detect RCs (the update check reads
+# /releases/latest, which only resolves to full releases), so an RC
+# is verified manually and promoted by merging develop to main and
+# tagging vX.Y.Z (see release.yml). Once the final vX.Y.Z tag
+# exists, develop pushes stop producing RCs for that version — bump
+# package.json on develop to start the next cycle.
+on:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: write
+
+jobs:
+  rc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Compute the RC tag
+        id: ver
+        shell: bash
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          if git rev-parse -q --verify "refs/tags/v$VER" >/dev/null; then
+            echo "v$VER is already released; bump package.json to start a new RC cycle" >&2
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          N=$(git tag -l "v$VER-rc.*" | wc -l)
+          echo "tag=v$VER-rc.$((N + 1))" >> "$GITHUB_OUTPUT"
+      - if: steps.ver.outputs.skip != 'true'
+        run: npm ci
+      - if: steps.ver.outputs.skip != 'true'
+        run: npm test
+      - if: steps.ver.outputs.skip != 'true'
+        run: node scripts/make-release-bundle.js
+      - if: steps.ver.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }}
+          files: dist/browser-terminal-*.tar.gz
+          generate_release_notes: true
+          prerelease: true

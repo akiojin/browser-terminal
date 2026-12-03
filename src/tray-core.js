@@ -29,15 +29,19 @@ const WINDOWS_VBS_NAME = 'start-browser-terminal.vbs';
 // Mirror of server.js defaultConfigPath(), as a pure function so tests
 // can drive every platform branch from any host.
 function defaultConfigPath(platform, env, homeDir) {
+  // Joined with the TARGET platform's separators, not the host's:
+  // this is a pure function precisely so any host can compute any
+  // platform's path (the tests drive every branch from one machine).
   let base;
   if (platform === 'win32') {
-    base = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+    base = env.APPDATA || path.win32.join(homeDir, 'AppData', 'Roaming');
+    return path.win32.join(base, 'browser-terminal', 'config.toml');
   } else if (platform === 'darwin') {
-    base = path.join(homeDir, 'Library', 'Application Support');
+    base = path.posix.join(homeDir, 'Library', 'Application Support');
   } else {
-    base = env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
+    base = env.XDG_CONFIG_HOME || path.posix.join(homeDir, '.config');
   }
-  return path.join(base, 'browser-terminal', 'config.toml');
+  return path.posix.join(base, 'browser-terminal', 'config.toml');
 }
 
 // Read { port, token, bind } from an existing config file. Returns null
@@ -149,7 +153,7 @@ function windowsVbsContents(opts) {
 // Where the VBS wrapper lives on Windows: the per-user config dir,
 // next to config.toml (always writable by the user).
 function windowsVbsPath(configPath) {
-  return path.join(path.dirname(configPath), WINDOWS_VBS_NAME);
+  return path.win32.join(path.win32.dirname(configPath), WINDOWS_VBS_NAME);
 }
 
 // Task Scheduler plan for Windows autostart.
@@ -275,7 +279,7 @@ function autostartSetCommands(platform, opts, enable, mode) {
 const SERVER_LAUNCHD_LABEL = 'com.akiojin.browser-terminal';
 
 function serverLaunchAgentPath(homeDir) {
-  return path.join(homeDir, 'Library', 'LaunchAgents', `${SERVER_LAUNCHD_LABEL}.plist`);
+  return path.posix.join(homeDir, 'Library', 'LaunchAgents', `${SERVER_LAUNCHD_LABEL}.plist`);
 }
 
 // { label, uid } when the Issue #8 server LaunchAgent is installed,
@@ -318,7 +322,7 @@ function serverControlPlan(platform, action, opts) {
     return { commands: [], spawn: {
       command: opts.nodePath,
       args: [opts.serverPath],
-      logPath: path.join(path.dirname(opts.configPath), 'server.log'),
+      logPath: path.posix.join(path.posix.dirname(opts.configPath), 'server.log'),
     } };
   }
   if (action === 'stop') {

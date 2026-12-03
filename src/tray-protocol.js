@@ -112,19 +112,19 @@ function parseHelperLine(line) {
 // committed to git. The cache lives outside the checkout, like
 // systray2's ~/.cache copy.
 function darwinBundledHelperPath(repoDir) {
-  return path.join(repoDir, 'native', 'macos', 'BtTray');
+  return path.posix.join(repoDir, 'native', 'macos', 'BtTray');
 }
 
 function darwinHelperSourcePath(repoDir) {
-  return path.join(repoDir, 'native', 'macos', 'BtTray.swift');
+  return path.posix.join(repoDir, 'native', 'macos', 'BtTray.swift');
 }
 
 function darwinCacheDir(homeDir) {
-  return path.join(homeDir, '.cache', 'browser-terminal');
+  return path.posix.join(homeDir, '.cache', 'browser-terminal');
 }
 
 function darwinCachedHelperPath(homeDir) {
-  return path.join(darwinCacheDir(homeDir), 'BtTray');
+  return path.posix.join(darwinCacheDir(homeDir), 'BtTray');
 }
 
 // Decide how to get a runnable helper, in order:

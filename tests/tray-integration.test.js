@@ -208,10 +208,10 @@ async function smokeTests() {
 }
 
 (async () => {
-  if (process.platform !== "win32" && !process.env.DISPLAY) {
+  if (process.platform === "linux" && !process.env.DISPLAY) {
     await smokeTests();
   } else {
-    console.log("SKIP: server smoke tests (Windows or a display is available)");
+    console.log("SKIP: server smoke tests (Linux headless only; macOS/Windows tray startup differs)");
   }
   console.log(failures === 0 ? "\nALL TRAY-INTEGRATION TESTS PASSED" : "\n" + failures + " TRAY-INTEGRATION TEST(S) FAILED");
   process.exit(failures === 0 ? 0 : 1);

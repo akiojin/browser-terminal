@@ -251,8 +251,13 @@ async function main() {
 }
 
 (async () => {
-  if (process.platform === "win32") {
-    console.log("SKIP: tray-update-inplace tests (posix only)");
+  if (process.platform !== "linux") {
+    // The suite drives the apply through the XDG default config
+    // location and the direct-spawn restart plan; on darwin the
+    // config lives under Library/Application Support and the restart
+    // goes through launchd. The macOS apply path is verified on the
+    // real machine (Issue #14, 7th).
+    console.log("SKIP: tray-update-inplace tests (Linux only)");
   } else {
     await main();
   }
