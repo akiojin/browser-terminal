@@ -161,6 +161,46 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   eq(winOn.commands[0].argv[1], "/create", "win set on: schtasks create");
 }
 
+// --- VBS wrapper encoding (Issue #49) -------------------------------------------
+// wscript decodes a .vbs file as the system ANSI code page unless a
+// BOM says otherwise, so a wrapper written as BOM-less UTF-8 garbles
+// every non-ASCII character in the install path: node cannot find
+// the script and dies instantly, while the start that wrote the
+// wrapper reports success. The plans must mark the wrapper write
+// as UTF-16LE, and the bytes derived from the plan must carry the
+// FF FE BOM and decode back to exactly the generated contents.
+{
+  const jpOpts = { configPath: "C:\\Users\\太郎\\AppData\\Roaming\\browser-terminal\\config.toml",
+                   nodePath: "C:\\Program Files\\nodejs\\node.exe",
+                   serverPath: "C:\\Users\\太郎\\tools\\browser-terminal\\src\\tray.js" };
+  const contents = core.windowsVbsContents(jpOpts);
+  ok(contents.split("\r\n")[1].includes("太郎"), "vbs49: contents keep the non-ASCII path");
+
+  const on = core.autostartSetCommands("win32", jpOpts, true, "off");
+  eq(on.writeFile.encoding, "utf16le", "vbs49: autostart writeFile is marked utf16le");
+  const bytes = core.planFileBytes(on.writeFile);
+  eq(bytes[0], 0xff, "vbs49: autostart bytes start with the BOM (FF)");
+  eq(bytes[1], 0xfe, "vbs49: autostart bytes start with the BOM (FE)");
+  eq(bytes.subarray(2).toString("utf16le"), contents, "vbs49: autostart bytes decode back to the exact contents");
+  ok(bytes.subarray(2).toString("utf16le").split("\r\n")[1].startsWith('sh.Run """'),
+     "vbs49: decoded wrapper keeps the single-literal Run line");
+
+  const start = core.serverControlPlan("win32", "start",
+    { ...jpOpts, trayPath: jpOpts.serverPath, port: 17337, serviceInstalled: false });
+  eq(start.spawn.writeFile.encoding, "utf16le", "vbs49: start-plan writeFile is marked utf16le");
+  const startBytes = core.planFileBytes(start.spawn.writeFile);
+  eq(startBytes[0], 0xff, "vbs49: start-plan bytes start with the BOM (FF)");
+  eq(startBytes[1], 0xfe, "vbs49: start-plan bytes start with the BOM (FE)");
+  eq(startBytes.subarray(2).toString("utf16le"), start.spawn.writeFile.contents,
+     "vbs49: start-plan bytes decode back to the exact contents");
+
+  // Text plans (plist / systemd unit) stay plain UTF-8 with no BOM.
+  const unit = core.autostartSetCommands("darwin", planOpts, true, "off");
+  ok(unit.writeFile.encoding !== "utf16le", "vbs49: unit-file writeFile is not utf16le");
+  const unitBytes = core.planFileBytes(unit.writeFile);
+  eq(unitBytes.toString("utf8"), unit.writeFile.contents, "vbs49: unit-file bytes are the plain contents");
+}
+
 // --- Server control plans ---------------------------------------------------------
 {
   const base = { nodePath: "/n", serverPath: "/bt/src/server.js", configPath: "/cfg/config.toml",
@@ -396,8 +436,32 @@ async function probeTests() {
   eq(await core.probeServer({ port: 1, httpImpl: resetErr }), "unknown", "probe: non-refusal error -> unknown");
 }
 
+// `tray.js start` verifies the port answers before claiming the
+// server started (Issue #49): waitForServer polls the probe within
+// a budget and reports whether the server actually came up.
+async function waitTests() {
+  const mkDeps = (states) => {
+    let t = 0;
+    let i = 0;
+    return {
+      probe: async () => states[Math.min(i++, states.length - 1)],
+      sleep: async (ms) => { t += ms; },
+      now: () => t,
+    };
+  };
+  eq(await core.waitForServer({ port: 1, timeoutMs: 1000, intervalMs: 100 }, mkDeps(["running"])), true,
+     "wait49: already running -> true");
+  eq(await core.waitForServer({ port: 1, timeoutMs: 1000, intervalMs: 100 }, mkDeps(["stopped", "stopped", "running"])), true,
+     "wait49: comes up within the budget -> true");
+  eq(await core.waitForServer({ port: 1, timeoutMs: 1000, intervalMs: 100 }, mkDeps(["stopped"])), false,
+     "wait49: never comes up -> false");
+  eq(await core.waitForServer({ port: 1, timeoutMs: 1000, intervalMs: 100 }, mkDeps(["unknown"])), false,
+     "wait49: unknown is not up -> false");
+}
+
 (async () => {
   await probeTests();
+  await waitTests();
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(failures === 0 ? "\nALL TRAY-CORE TESTS PASSED" : "\n" + failures + " TRAY-CORE TEST(S) FAILED");
   process.exit(failures === 0 ? 0 : 1);
