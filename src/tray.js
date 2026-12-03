@@ -691,6 +691,13 @@ async function attachTrayGui(opts) {
           const now = upd.loadUpdateSettings(ctx.configPath).channel;
           const next = upd.setUpdateChannel(ctx.configPath, now === 'rc' ? 'stable' : 'rc');
           console.log(`developer mode ${next === 'rc' ? 'on' : 'off'} (update channel: ${next})`);
+          // Flip the checkmark NOW, before the network re-check:
+          // awaiting the check first made the click look like it
+          // did nothing until the fetch finished (owner report,
+          // 2026-12-03). The post-switch refresh below re-renders
+          // again once the offer is known.
+          lastModelJson = '';
+          await refresh();
           try {
             const { availability, info } = await checkLatest(ctx);
             updateAvailableVersion = availability === 'update' ? info.version : null;
