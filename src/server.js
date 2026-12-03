@@ -81,6 +81,7 @@ function loadOrCreateConfig(cfgPath) {
       api_enabled: raw.api_enabled === true,
       tray_enabled: raw.tray_enabled !== undefined ? raw.tray_enabled === true : true,
       persist_sessions: raw.persist_sessions !== undefined ? raw.persist_sessions === true : true,
+      machine_label: raw.machine_label !== undefined ? String(raw.machine_label) : undefined,
       shell: raw.shell !== undefined ? String(raw.shell) : undefined,
       scrollback_bytes:
         raw.scrollback_bytes !== undefined ? Number(raw.scrollback_bytes) : DEFAULT_SCROLLBACK,
@@ -100,6 +101,7 @@ function loadOrCreateConfig(cfgPath) {
     api_enabled: false,
     tray_enabled: true,
     persist_sessions: true,
+    machine_label: undefined,
     shell: undefined,
     scrollback_bytes: DEFAULT_SCROLLBACK,
     audit_log: undefined,
@@ -124,6 +126,20 @@ function loadOrCreateConfig(cfgPath) {
   }
   console.error(`created config at ${cfgPath}`);
   return { cfg, dir: path.dirname(cfgPath) };
+}
+
+// The name this machine goes by in tab titles and the UI header
+// (Issue #57): the config's machine_label when set to something
+// non-blank, else the OS hostname. With browser-terminal open on
+// several machines at once, "shell-2" alone does not say whose
+// shell a tab is showing.
+function resolveMachineLabel(cfg) {
+  const raw = cfg && typeof cfg.machine_label === 'string' ? cfg.machine_label.trim() : '';
+  return raw || os.hostname();
+}
+
+function machineLabel() {
+  return resolveMachineLabel(CONFIG);
 }
 
 // ---------------------------------------------------------------------------
@@ -915,6 +931,7 @@ function handleWs(ws, req) {
       id: session.id,
       name: session.name,
       user_name: session.userName || null,
+      machine: machineLabel(),
       alive: session.alive,
       restored: session.restoredReplay === true,
       cwd: currentCwd(session),
@@ -1230,4 +1247,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startServerCore, createServerControl, loadOrCreateConfig };
+module.exports = { startServerCore, createServerControl, loadOrCreateConfig, resolveMachineLabel };

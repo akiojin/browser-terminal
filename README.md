@@ -440,6 +440,9 @@ tray_enabled = true       # start the tray app with the server (see Tray app)
                           #  "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 scrollback_bytes = 262144 # raw scrollback kept per session
 persist_sessions = true   # restore sessions after a server restart (see below)
+# machine_label = "7th"   # name shown first in tab titles and in the
+                          # header, so tabs from several machines stay
+                          # tellable apart (default: the OS hostname)
 # audit_log = "audit.log" # path (relative to the config dir)
 idle_timeout_minutes = 0  # close sessions with no input/output this long; 0 = never
 update_check = true       # tray checks GitHub Releases for new versions
@@ -463,7 +466,10 @@ is stored server-side (`user_name` in the session list), leads the
 session selector entry — `name (shell-1)` — and leads the browser
 tab title: `name · shell-1`. Unnamed sessions title their tabs with
 the current folder name instead, so tabs stay tellable apart either
-way.
+way. The machine name (`machine_label`, or the hostname when unset)
+leads even that — `7th · name · shell-1` — and is also shown in the
+header, so with browser-terminal open on several machines at once a
+tab always says whose shell it is.
 
 With `persist_sessions = true` (the default), the server mirrors the
 session list — ids, labels, user names, working directories and a

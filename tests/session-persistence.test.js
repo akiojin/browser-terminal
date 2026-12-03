@@ -36,7 +36,7 @@ async function waitFor(fn, timeoutMs = 10000, step = 100) {
 }
 
 // One config dir, reused across server generations.
-async function makeConfigDir({ persist = true } = {}) {
+async function makeConfigDir({ persist = true, machineLabel } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-persist-"));
   const port = await freePort();
   const token = "persist-token";
@@ -50,6 +50,7 @@ async function makeConfigDir({ persist = true } = {}) {
     `shell = "/bin/sh"`,
   ];
   if (!persist) lines.push("persist_sessions = false");
+  if (machineLabel !== undefined) lines.push(`machine_label = "${machineLabel}"`);
   fs.writeFileSync(cfgPath, lines.join("\n") + "\n");
   return { tmp, port, token, cfgPath, storePath: path.join(tmp, "sessions.json") };
 }
@@ -688,6 +689,36 @@ const t = setInterval(() => {
   }
 }
 
+// --- Machine label in the session hello (Issue #57) ------------------------------
+async function machineLabelSuite() {
+  // Configured label: the hello carries it verbatim.
+  {
+    const d = await makeConfigDir({ machineLabel: "test-box" });
+    const h = await startWithConfig(d);
+    try {
+      const c = await wsConnect(d, "token=" + d.token + "&session=new");
+      eq(c.sessionMsg.machine, "test-box", "machine: hello carries the configured machine_label");
+      c.ws.close();
+    } finally {
+      await stopChild(h);
+      fs.rmSync(d.tmp, { recursive: true, force: true });
+    }
+  }
+  // No label configured: the hello falls back to the OS hostname.
+  {
+    const d = await makeConfigDir();
+    const h = await startWithConfig(d);
+    try {
+      const c = await wsConnect(d, "token=" + d.token + "&session=new");
+      eq(c.sessionMsg.machine, os.hostname(), "machine: hello defaults to the hostname");
+      c.ws.close();
+    } finally {
+      await stopChild(h);
+      fs.rmSync(d.tmp, { recursive: true, force: true });
+    }
+  }
+}
+
 (async () => {
   // These suites spawn real POSIX shells (/bin/sh) in a child server —
   // same convention as the other integration suites (server-api,
@@ -699,6 +730,7 @@ const t = setInterval(() => {
     return;
   }
   await renameSuite();
+  await machineLabelSuite();
   await persistenceSuite();
   await exitedSuite();
   await danglingTailSuite();
