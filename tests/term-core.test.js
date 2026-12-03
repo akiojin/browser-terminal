@@ -484,9 +484,10 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(helpers.pickRecoverySession(null, "x"), null, "recovery: non-array list -> null");
   eq(helpers.pickRecoverySession(undefined, "x"), null, "recovery: missing list -> null");
 
-  eq(helpers.sessionSelectValue(list, "live1", "live2"), "live2", "select: user's pick survives a refresh");
+  eq(helpers.sessionSelectValue(list, "live1", "live2"), "live1", "select: current session wins over a stale value (instant switch)");
   eq(helpers.sessionSelectValue(list, "live1", "live1"), "live1", "select: pick == current stays");
   eq(helpers.sessionSelectValue(list, "live1", "gone-away"), "live1", "select: vanished pick -> current session");
+  eq(helpers.sessionSelectValue(list, "nosuch", "live2"), "live2", "select: current not listed yet -> previous value bridges");
   eq(helpers.sessionSelectValue(list, "nosuch", null), "dead1", "select: no pick/current -> first entry");
   eq(helpers.sessionSelectValue([], "live1", "live2"), null, "select: empty list -> null");
   eq(helpers.sessionSelectValue(null, "live1", "live2"), null, "select: non-array -> null");
