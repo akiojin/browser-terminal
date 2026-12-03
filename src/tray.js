@@ -236,8 +236,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // treat that as "no news", never as an update.
 async function checkLatest(ctx) {
   // BT_RELEASES_URL overrides the releases endpoint (mirrors and
-  // tests); fetchLatestRelease already accepts a url option.
-  const info = await upd.fetchLatestRelease(process.env.BT_RELEASES_URL ? { url: process.env.BT_RELEASES_URL } : {});
+  // tests); fetchLatestRelease accepts url / listUrl options.
+  // The channel comes from config: update_channel = "rc" opts this
+  // install into release candidates; anything else is stable-only.
+  const settings = upd.loadUpdateSettings(ctx.configPath);
+  const override = process.env.BT_RELEASES_URL;
+  const info = await upd.fetchLatestRelease({
+    channel: settings.channel,
+    ...(override ? { url: override, listUrl: override } : {}),
+  });
   const availability = upd.updateAvailability(CURRENT_VERSION, info);
   upd.writeUpdateState(ctx.configPath, {
     lastCheckMs: Date.now(),

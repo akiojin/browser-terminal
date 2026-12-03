@@ -29,6 +29,7 @@ const { parse: parseToml } = require('smol-toml');
 
 const GITHUB_REPO = 'akiojin/browser-terminal';
 const LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const RELEASES_LIST_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`;
 const DEFAULT_INTERVAL_HOURS = 1;
 const MIN_INTERVAL_HOURS = 1;
 
@@ -65,7 +66,20 @@ function parseVersion(value) {
   return [Number(m[1]), Number(m[2] || 0), Number(m[3] || 0)];
 }
 
-// -1 / 0 / 1, or null when either side is unparseable.
+// The RC number of a version string: N for "X.Y.Z-rc.N", 0 for any
+// other prerelease suffix, null for a final release (or unparseable
+// input). bt only publishes rc.N prereleases.
+function rcNumber(value) {
+  if (typeof value !== 'string') return null;
+  const m = value.trim().replace(/^v/i, '').match(/^\d+(?:\.\d+){0,2}-(.+)$/);
+  if (!m) return null;
+  const rc = m[1].match(/^rc\.(\d+)$/);
+  return rc ? Number(rc[1]) : 0;
+}
+
+// -1 / 0 / 1, or null when either side is unparseable. Numeric parts
+// decide first; on a tie, a final release beats its RCs and RCs order
+// by N ("0.3.8-rc.2" > "0.3.8-rc.1", "0.3.8" > "0.3.8-rc.9").
 function compareVersions(a, b) {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
@@ -73,6 +87,12 @@ function compareVersions(a, b) {
   for (let i = 0; i < 3; i++) {
     if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
   }
+  const ra = rcNumber(a);
+  const rb = rcNumber(b);
+  if (ra === null && rb === null) return 0;
+  if (ra === null) return 1; // a is final, b is an RC
+  if (rb === null) return -1;
+  if (ra !== rb) return ra < rb ? -1 : 1;
   return 0;
 }
 
@@ -99,7 +119,8 @@ function releaseInfo(release) {
   const tagName = typeof release.tag_name === 'string' ? release.tag_name : '';
   const versionParts = parseVersion(tagName);
   if (!versionParts) return null;
-  const version = versionParts.join('.');
+  const rc = rcNumber(tagName);
+  const version = versionParts.join('.') + (rc !== null ? `-rc.${rc}` : '');
   const assets = Array.isArray(release.assets) ? release.assets : [];
   const asset = assets.find((a) => a && a.name === codeBundleAssetName(version));
   let codeAsset = null;
@@ -116,7 +137,7 @@ function releaseInfo(release) {
       digest,
     };
   }
-  return { tagName, version, codeAsset };
+  return { tagName, version, prerelease: rc !== null || release.prerelease === true, codeAsset };
 }
 
 // 'update' (a newer, installable release exists) | 'current' (no
@@ -145,6 +166,9 @@ function updateSettings(raw) {
   return {
     enabled: r.update_check !== false,
     intervalMs: Math.round(hours * 60 * 60 * 1000),
+    // 'stable' (default): only full releases are offered. 'rc': the
+    // newest release overall, RCs included, is offered.
+    channel: r.update_channel === 'rc' ? 'rc' : 'stable',
   };
 }
 
@@ -376,12 +400,25 @@ async function fetchLatestRelease(opts) {
   const o = opts || {};
   let json;
   try {
-    json = await getJson(o.url || LATEST_RELEASE_URL, o);
+    json = await getJson(o.channel === 'rc' ? (o.listUrl || RELEASES_LIST_URL) : (o.url || LATEST_RELEASE_URL), o);
   } catch (e) {
     if (/HTTP 404/.test(e.message)) return null;
     throw e;
   }
-  return releaseInfo(json);
+  if (o.channel !== 'rc') return releaseInfo(json);
+  // RC channel: the list endpoint returns releases newest-first, but
+  // pick by version comparison so ordering quirks and a final release
+  // interleaved with RCs both resolve to the true newest. Drafts are
+  // never offered.
+  if (!Array.isArray(json)) return null;
+  let best = null;
+  for (const rel of json) {
+    if (!rel || rel.draft) continue;
+    const info = releaseInfo(rel);
+    if (!info) continue;
+    if (!best || compareVersions(info.version, best.version) > 0) best = info;
+  }
+  return best;
 }
 
 // Stream a URL to a file, returning { bytes, sha256 }. Follows
@@ -513,6 +550,7 @@ module.exports = {
   bundleVersion,
   verifyDigest,
   fetchLatestRelease,
+  rcNumber,
   downloadToFile,
   fetchServerVersion,
 };

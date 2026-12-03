@@ -43,8 +43,16 @@ jobs:
         run: npm ci
       - if: steps.ver.outputs.skip != 'true'
         run: npm test
+      # Stamp the full RC version into the bundle (CI checkout only,
+      # never committed): an installed RC reports "X.Y.Z-rc.N" as its
+      # version, so the update check can order RCs and offer the final
+      # release as the promotion when it lands.
       - if: steps.ver.outputs.skip != 'true'
-        run: node scripts/make-release-bundle.js
+        run: npm version --no-git-tag-version "${TAG#v}"
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+      - if: steps.ver.outputs.skip != 'true'
+        run: node scripts/make-release-bundle.js --allow-dirty
       - if: steps.ver.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
         with:
