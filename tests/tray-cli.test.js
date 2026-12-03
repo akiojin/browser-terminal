@@ -519,13 +519,24 @@ async function guiSuite() {
     ok(r.stdout.includes("already running"), "gui: lock-busy instance explains itself");
     fs.rmSync(path.join(cfgDir, "tray.lock"), { force: true });
 
-    // Run D: an owned tray with a stopped server exits immediately.
-    r = await runTray(REAL_TRAY, ["--owned", "--config", cfgPath], { home });
-    eq(r.status, 0, "gui: owned tray with stopped server exits 0");
+    // Run D: Quit stops the server too (the tray IS the server —
+    // one process, one lifecycle). The app starts its core on
+    // launch; a Quit click must end the process AND the server.
+    r = await runTrayGui(["--config", cfgPath], {
+      home,
+      env: {
+        ...guiEnv,
+        FAKE_TRAY_ACTIONS: JSON.stringify([{ at: 4000, click: "quit" }]),
+      },
+    });
+    eq(r.status, 0, "gui: Quit ends the app process");
+    const afterQuit = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
+    ok(afterQuit.stdout.includes("server: stopped"), "gui: Quit stopped the server with the tray");
   } finally {
     // The plain stop plan matches the server by path; make sure no
     // server spawned from this repo outlives the suite.
     try { spawnSync("pkill", ["-f", path.join(REPO, "src", "server.js")]); } catch (_) {}
+    try { spawnSync("pkill", ["-f", path.join(REPO, "src", "tray.js")]); } catch (_) {}
     fs.rmSync(home, { recursive: true, force: true });
   }
 }

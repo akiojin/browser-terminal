@@ -17,8 +17,8 @@
 //    rejecting with a diagnosable error (helper path + reason) when
 //    the helper fails to spawn, exits before ready, or never readies.
 // Plus a child-process smoke test: on a machine without a GUI the
-// real `node src/tray.js` must fail with that diagnosable error and
-// a stack trace, never with the bare null message.
+// real `node src/tray.js` app must keep serving with one diagnosable
+// tray-failure log line, never with the bare null message.
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -115,26 +115,59 @@ async function rejectionOf(promise) {
     eq(threw, null, "ensureHelperExecutable: best-effort, never throws");
   }
 
-  // Child-process smoke test of the real entry point. Only meaningful
-  // where no GUI is available: with a display the tray would start
-  // and keep running. There, startup must fail diagnosably.
+  // Child-process smoke test of the real entry point. The app is
+  // one process: on a machine without a GUI the tray attach fails
+  // with a diagnosable log line, but the app keeps SERVING (the
+  // server core is in-process) and exits 0 on SIGTERM.
   if (!process.env.DISPLAY && process.platform === "linux") {
+    const http = require("http");
+    const { spawn } = require("child_process");
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-smoke-"));
-    const r = spawnSync(process.execPath, [path.join(__dirname, "..", "src", "tray.js")], {
+    const cfgDir = path.join(tmp, ".config", "browser-terminal");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    fs.writeFileSync(path.join(cfgDir, "config.toml"),
+      `port = ${port}\ntoken = "smoke-token"\nbind = "127.0.0.1"\n`);
+    const child = spawn(process.execPath, [path.join(__dirname, "..", "src", "tray.js")], {
       env: { ...process.env, HOME: tmp, XDG_CONFIG_HOME: path.join(tmp, ".config") },
-      encoding: "utf8",
-      timeout: 30000,
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    fs.rmSync(tmp, { recursive: true, force: true });
-    eq(r.status, 1, "smoke: headless `node src/tray.js` exits 1");
-    ok(!/Cannot read properties of null/.test(r.stderr || ""),
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { out += d; });
+    const exited = new Promise((r) => child.on("exit", (code, signal) => r({ code, signal })));
+    let status = null;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      status = await new Promise((resolve) => {
+        const req = http.request({ host: "127.0.0.1", port, path: "/", timeout: 2000 }, (res) => {
+          res.resume(); res.on("end", () => resolve(res.statusCode));
+        });
+        req.on("error", () => resolve(null));
+        req.on("timeout", () => { req.destroy(); resolve(null); });
+        req.end();
+      });
+      if (status !== null) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    eq(status, 401, "smoke: headless `node src/tray.js` starts the app and serves (401 without token)");
+    // The tray attach runs after the core is listening; wait for its
+    // outcome line before asserting on it.
+    const trayDeadline = Date.now() + 15000;
+    while (!out.includes("tray:") && Date.now() < trayDeadline) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    ok(/tray: (started with the server|failed to start|not started)/.test(out),
+       "smoke: the headless tray outcome is one diagnosable log line, not a crash");
+    ok(!/Cannot read properties of null/.test(out),
        "smoke: the null-dereference crash does not come back");
-    ok(/tray helper/.test(r.stderr || "") && /\n\s+at\s/.test(r.stderr || ""),
-       "smoke: failure names the tray helper and prints a stack trace");
+    child.kill("SIGTERM");
+    const res = await Promise.race([exited, new Promise((r) => setTimeout(() => r(null), 10000))]);
+    ok(res !== null && res.code === 0, "smoke: the app exits 0 on SIGTERM (Quit semantics: everything stops)");
+    fs.rmSync(tmp, { recursive: true, force: true });
   } else {
     console.log("SKIP: smoke test (Linux headless only)");
   }
-
 
   // The systray backend's event wiring, against a fake systray2
   // injected through the require cache: click routing by btId and by

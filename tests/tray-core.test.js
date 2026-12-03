@@ -139,10 +139,14 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   deepEq(svcStop.commands[0].argv, ["launchctl", "stop", "com.browser-terminal"], "control: darwin service stop");
   const directStart = core.serverControlPlan("darwin", "start", { ...base, serviceInstalled: false });
   eq(directStart.commands.length, 0, "control: direct start has no commands");
-  deepEq(directStart.spawn.args, ["/bt/src/server.js"], "control: direct start spawns server.js");
+  deepEq(directStart.spawn.args, ["/bt/src/server.js", "--config", "/cfg/config.toml"], "control: direct start spawns the app entry with the config path");
+  const appStart = core.serverControlPlan("linux", "start", { ...base, trayPath: "/bt/src/tray.js", serviceInstalled: false });
+  deepEq(appStart.spawn.args, ["/bt/src/tray.js", "--config", "/cfg/config.toml"], "control: direct start spawns tray.js (the app) when trayPath is given");
   eq(directStart.spawn.logPath, "/cfg/server.log", "control: direct start logs next to config");
   const directStop = core.serverControlPlan("linux", "stop", { ...base, serviceInstalled: false });
-  deepEq(directStop.commands[0].argv, ["pkill", "-f", "/bt/src/server.js"], "control: direct stop pkills the absolute server path");
+  deepEq(directStop.commands[0].argv, ["pkill", "-f", "/bt/src/server\\.js( --config .*)?$"], "control: direct stop pkills the app path, anchored so the stop CLI itself never matches");
+  const appStop = core.serverControlPlan("linux", "stop", { ...base, trayPath: "/bt/src/tray.js", serviceInstalled: false });
+  deepEq(appStop.commands[0].argv, ["pkill", "-f", "(/bt/src/tray\\.js|/bt/src/server\\.js)( --config .*)?$"], "control: direct stop targets the app AND a headless server, anchored");
   const agent = { label: "com.akiojin.browser-terminal", uid: 501, plistPath: "/Users/u/Library/LaunchAgents/com.akiojin.browser-terminal.plist" };
   const agentStop = core.serverControlPlan("darwin", "stop", { ...base, serviceInstalled: false, serverAgent: agent });
   deepEq(agentStop.commands[0].argv, ["launchctl", "bootout", "gui/501/com.akiojin.browser-terminal"], "control: darwin server-agent stop boots out the agent");

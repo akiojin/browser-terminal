@@ -1,25 +1,27 @@
 #!/usr/bin/env node
-// browser-terminal tray app + headless controller.
+// browser-terminal: the application. The tray and the server are
+// ONE process — this app hosts the terminal server core in-process
+// (src/server.js exports it) and shows the tray icon as its face.
+// Starting the app starts the server; Quit stops the server and
+// ends the app. There is no separate server process to manage.
 //
-//   node src/tray.js              tray icon (macOS menu bar / Windows
-//                                 system tray)
+//   node src/tray.js              the app (server + tray icon)
 //   node src/tray.js status       print state (never prints the token)
 //   node src/tray.js open         open the UI in the default browser
 //   node src/tray.js copy-token   copy the token to the clipboard
-//   node src/tray.js start|stop   start / stop the server
+//   node src/tray.js start|stop   start / stop the app
 //   node src/tray.js autostart [on|off]  show or set login autostart
 //   node src/tray.js update       check GitHub Releases for a new version
 //   node src/tray.js update apply download + install it, restart the
-//                                 server, roll back if it does not come up
+//                                 app, roll back if it does not come up
 //   (every command also accepts --config <path>)
 //
-// Since Issue #8 the server starts this tray itself (src/server.js
-// spawns it with --owned): the tray then lives and dies with the
-// server and never starts a server of its own. Running it by hand
-// still works as before. Either way the GUI is single-instance: a
-// lock file next to the config (tray.lock) makes later instances
-// exit quietly, so the server starting while a login-autostart tray
-// is already up (or vice versa) never shows two icons.
+// `node src/server.js` runs the same server core headless-first and
+// attaches the same tray in-process when enabled; it remains as the
+// entry older autostart units point at. The app is single-instance:
+// a lock file next to the config (tray.lock) makes later instances
+// exit quietly, so a login autostart and a manual start never show
+// two icons or fight over the port.
 //
 // All logic lives in src/tray-core.js (unit-tested). This file only
 // executes the plans the core returns. The GUI rendering sits behind
@@ -30,11 +32,11 @@
 // The token is used to build the open-URL and the clipboard contents
 // on explicit user action only; it is never printed or logged.
 //
-// Autostart model: enabling autostart from here registers the OS unit
-// (LaunchAgent / systemd / Task Scheduler) to run THIS tray app at
-// login; the tray then starts the server. A legacy registration that
-// runs src/server.js directly is detected and converted, never
-// duplicated (same unit file / task name).
+// Autostart model: enabling autostart from here registers the OS
+// unit (LaunchAgent / systemd / Task Scheduler) to run THIS app at
+// login. A legacy registration that runs src/server.js directly is
+// detected and converted, never duplicated (same unit file / task
+// name).
 
 'use strict';
 
@@ -46,6 +48,7 @@ const core = require('./tray-core');
 const protocol = require('./tray-protocol');
 const upd = require('./update-core');
 const { LAUNCHD_LABEL, servicePlan } = require('./service-helper');
+const serverCore = require('./server');
 // Re-exported for tests/tray-gui-startup.test.js; the implementations
 // live with the systray2 backend they belong to.
 const { waitForReady, ensureHelperExecutable } = require('./tray-systray');
@@ -93,6 +96,7 @@ function context(configPath) {
     homeDir: os.homedir(),
     nodePath: process.execPath,
     serverPath: SERVER_PATH,
+    trayPath: TRAY_PATH,
     workingDir: REPO_DIR,
     configPath: cfgPath,
     programPath: TRAY_PATH,
@@ -552,9 +556,9 @@ function acquireTrayLock(ctx) {
 // --- Tray GUI -----------------------------------------------------------------
 
 // The GUI is a thin controller over a swappable backend (see
-// src/tray-protocol.js): it owns the state polling, the action
-// dispatch and the start-server-at-login behaviour; the backend owns
-// the platform's tray rendering and reports clicks back by item id.
+// src/tray-protocol.js): it owns the state polling and the action
+// dispatch; the backend owns the platform's tray rendering and
+// reports clicks back by item id.
 //
 //   backend.start(entries)   show the tray; resolves once it is up
 //   backend.setMenu(entries) re-render after a state change
@@ -569,28 +573,40 @@ function createBackend() {
   return require('./tray-systray').createSystrayBackend({ repoDir: REPO_DIR });
 }
 
-async function runGui(args) {
-  const ctx = context(args.configPath);
+// The menu state when THIS process hosts the server core: the state
+// is read from the in-process control, not probed over HTTP.
+function guiState(ctx, control) {
+  return {
+    serverState: control.state(),
+    port: control.port() || (ctx.cfg ? ctx.cfg.port : core.DEFAULT_PORT),
+    autostart: currentMode(ctx) !== 'off',
+    hasConfig: true,
+    channel: upd.loadUpdateSettings(ctx.configPath).channel,
+  };
+}
 
-  // One icon per machine, whoever started the tray first (server,
-  // login autostart, or a manual run). Later instances exit quietly.
-  const lock = acquireTrayLock(ctx);
-  if (!lock) {
-    console.log('another browser-terminal tray is already running; this instance exits');
-    return;
-  }
-
-  // Owned by the server (Issue #8): if the server is already gone,
-  // there is nothing to show an icon for.
-  if (args.owned) {
-    const s = await currentState(ctx);
-    if (core.ownedTrayShouldExit(true, s.serverState)) {
-      lock.release();
-      return;
-    }
-  }
-
+// Attach the tray GUI to a server control running in THIS process.
+// The tray and the server are one application: Quit stops the core
+// and ends the process; the helper going away does the same.
+// opts: { ctx, control, lock?, onQuit? } — onQuit runs after cleanup
+// (default: exit the process). Returns { attached, quit }.
+async function attachTrayGui(opts) {
+  const { ctx, control } = opts;
+  const onQuit = opts.onQuit || (() => process.exit(0));
   const backend = createBackend();
+
+  const plan = core.trayStartupPlan({
+    platform: process.platform,
+    trayEnabled: true,
+    env: process.env,
+    modulePresent: (name) => {
+      try { require.resolve(name); return true; } catch (_) { return false; }
+    },
+  });
+  if (plan.action === 'skip') {
+    console.log(`tray: not started (${plan.reason})`);
+    return { attached: false, quit: async () => {} };
+  }
 
   // Update offers (Issue #4): seeded from the persisted last check so
   // a known update is offered immediately, then kept fresh by the
@@ -602,7 +618,7 @@ async function runGui(args) {
   let updateApplying = false;
   let checkBackoffUntil = 0;
 
-  const initialModel = core.menuModel({ serverState: 'unknown', port: core.DEFAULT_PORT, autostart: false, hasConfig: !!ctx.cfg });
+  const initialModel = core.menuModel({ serverState: control.state(), port: control.port() || core.DEFAULT_PORT, autostart: false, hasConfig: true });
   let lastModelJson = JSON.stringify(initialModel);
   let timer = null;
   let checkTimer = null;
@@ -613,20 +629,15 @@ async function runGui(args) {
     quitting = true;
     if (timer) clearInterval(timer);
     if (checkTimer) clearInterval(checkTimer);
+    try { await control.stop(); } catch (_) { /* already stopped */ }
     try { await backend.quit(); } catch (_) { /* helper already gone */ }
-    process.exit(0);
+    if (opts.lock) { try { opts.lock.release(); } catch (_) { /* already released */ } }
+    await onQuit();
   };
 
   const refresh = async () => {
-    const state = await currentState(ctx);
-    // Owned by the server: the tray ends when the server does, even
-    // when the server was force-killed and could not end us itself.
-    if (args.owned && core.ownedTrayShouldExit(true, state.serverState)) {
-      await quit();
-      return;
-    }
     const model = core.menuModel({
-      ...state,
+      ...guiState(ctx, control),
       update: updateAvailableVersion ? { version: updateAvailableVersion, applying: updateApplying } : null,
     });
     const json = JSON.stringify(model);
@@ -657,8 +668,8 @@ async function runGui(args) {
       switch (id) {
         case 'open': openInBrowser(ctx); break;
         case 'copy-token': copyToken(ctx); break;
-        case 'start': await startServer(ctx); break;
-        case 'stop': await stopServer(ctx); break;
+        case 'start': await control.start(); break;
+        case 'stop': await control.stop(); break;
         case 'autostart': await setAutostart(ctx, currentMode(ctx) === 'off'); break;
         case 'channel': {
           // Toggle stable <-> rc, persist just that config line,
@@ -681,10 +692,10 @@ async function runGui(args) {
           lastModelJson = '';
           await refresh();
           try {
-            // Detached (Issue #14): this tray is owned by the server
-            // being restarted and may not survive it. The worker
-            // applies the update and records the result; the
-            // restarted server spawns a fresh tray on the new code.
+            // Detached (Issue #14): the worker stops this very
+            // process to swap the files, so the apply must not run
+            // inside it. The worker records the result; the
+            // restarted app shows it via `tray.js status`.
             const logPath = launchDetachedApply(ctx);
             console.log(`update: applying in the background; progress log: ${logPath}`);
           } catch (e) {
@@ -695,7 +706,7 @@ async function runGui(args) {
         }
         case 'quit':
           await quit();
-          break;
+          return;
         default: break;
       }
     } catch (e) {
@@ -704,28 +715,73 @@ async function runGui(args) {
     lastModelJson = '';
     await refresh().catch((e) => console.error(`tray refresh failed: ${e.message}`));
   });
-  backend.onExit(() => { if (!quitting) process.exit(0); });
+  backend.onExit(() => { if (!quitting) quit().catch(() => {}); });
 
-  await backend.start(protocol.menuEntries(initialModel));
+  try {
+    await backend.start(protocol.menuEntries(initialModel));
+  } catch (e) {
+    console.error(`tray: failed to start (${e.message}); the server is unaffected`);
+    return { attached: false, quit: async () => {} };
+  }
+  console.log('tray: started with the server (same process; Quit stops both)');
 
   timer = setInterval(() => { refresh().catch(() => {}); }, 5000);
   checkTimer = setInterval(() => { runScheduledCheck().catch(() => {}); }, 60000);
   refresh().catch(() => {});
   runScheduledCheck().catch(() => {});
 
-  // Started at login by the OS unit: bring the server up with the tray.
-  // An owned tray skips this — its server is the process that
-  // spawned it, and it is already running (or we exited above).
-  if (!args.owned) {
-    (async () => {
-      const s = await currentState(ctx);
-      if (s.serverState === 'stopped') {
-        try { await startServer(ctx); } catch (e) { console.error(`auto-start failed: ${e.message}`); }
-        lastModelJson = '';
-        await refresh();
-      }
-    })();
+  return { attached: true, quit };
+}
+
+// The application entry: host the server core in this process and
+// attach the tray GUI to it. One process, one lifecycle — starting
+// the app starts the server, Quit ends both.
+async function runGui(args) {
+  const ctx = context(args.configPath);
+
+  // One app instance per machine: a second launch (login autostart
+  // racing a manual start) exits quietly instead of fighting over
+  // the port and the icon.
+  const lock = acquireTrayLock(ctx);
+  if (!lock) {
+    console.log('another browser-terminal tray is already running; this instance exits');
+    return;
   }
+
+  const control = serverCore.createServerControl(ctx.configPath);
+
+  // Something already serving (a legacy standalone server, or an app
+  // instance the lock did not cover): do not start a second core.
+  const probe = ctx.cfgError
+    ? 'unknown'
+    : await core.probeServer({ host: ctx.cfg ? ctx.cfg.bind : undefined, port: ctx.cfg ? ctx.cfg.port : core.DEFAULT_PORT });
+  if (probe === 'running') {
+    console.log('a browser-terminal server is already running; this instance exits');
+    lock.release();
+    return;
+  }
+
+  try {
+    await control.start();
+  } catch (e) {
+    console.error(e.message);
+    lock.release();
+    process.exitCode = 1;
+    return;
+  }
+
+  let exiting = false;
+  const shutdown = async () => {
+    if (exiting) return;
+    exiting = true;
+    try { await control.stop(); } catch (_) { /* already stopped */ }
+    lock.release();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  await attachTrayGui({ ctx, control, lock });
 }
 
 async function main() {
@@ -744,4 +800,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseArgs, context, waitForReady, ensureHelperExecutable };
+module.exports = { parseArgs, context, waitForReady, ensureHelperExecutable, attachTrayGui, acquireTrayLock };

@@ -319,9 +319,13 @@ function serverControlPlan(platform, action, opts) {
         { argv: ['schtasks', '/run', '/tn', WINDOWS_TASK_NAME], allowFail: false },
       ], spawn: null };
     }
+    // Spawn the app with the caller's config path: a bare spawn
+    // silently fell back to the default config (Issue #24).
+    const spawnArgs = [opts.trayPath || opts.serverPath];
+    if (opts.configPath) spawnArgs.push('--config', opts.configPath);
     return { commands: [], spawn: {
       command: opts.nodePath,
-      args: [opts.serverPath],
+      args: spawnArgs,
       logPath: path.posix.join(path.posix.dirname(opts.configPath), 'server.log'),
     } };
   }
@@ -353,15 +357,28 @@ function serverControlPlan(platform, action, opts) {
         'ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }';
       return { commands: [{ argv: ['powershell', '-NoProfile', '-Command', ps], allowFail: true }], spawn: null };
     }
-    // Match the absolute server path: a bare 'src/server.js' pattern
-    // silently matched nothing on the owner's Mac (Issue #11).
-    return { commands: [{ argv: ['pkill', '-f', opts.serverPath], allowFail: true }], spawn: null };
+    // Match the absolute app path: a bare relative pattern silently
+    // matched nothing on the owner's Mac (Issue #11). The app
+    // process is tray.js — it hosts the server in-process. The
+    // pattern is anchored to the end of the command line (allowing
+    // only a trailing --config) so the pattern can never match the
+    // tray.js CLI process running this very stop (its command line
+    // continues with 'stop ...'), nor the update worker ('update
+    // apply --update-worker ...') stopping the app mid-apply.
+    // The serving process may be the app (tray.js) or a headless
+    // server.js; both are stopped. Alternation in one ERE pattern.
+    const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const targets = [opts.trayPath, opts.serverPath].filter(Boolean).map(esc);
+    const pattern = targets.length > 1
+      ? `(${targets.join('|')})( --config .*)?$`
+      : `${targets[0]}( --config .*)?$`;
+    return { commands: [{ argv: ['pkill', '-f', pattern], allowFail: true }], spawn: null };
   }
   return none;
 }
 
 // ---------------------------------------------------------------------------
-// Server-owned tray (Issue #8)
+// In-process tray startup (Issue #8, unified app process)
 // ---------------------------------------------------------------------------
 
 // Modules the tray GUI needs at runtime, per platform. macOS renders
@@ -369,23 +386,21 @@ function serverControlPlan(platform, action, opts) {
 // dependencies; Windows/Linux render through systray2, which is only
 // require()d when the GUI actually starts — a checkout updated with
 // `git pull` alone (no `npm install`) does not have it yet, and the
-// tray then dies with a require failure. The server checks this list
-// before spawning the tray so the failure becomes one diagnosable
+// tray then dies with a require failure. The app checks this list
+// before attaching the tray so the failure becomes one diagnosable
 // log line naming the remedy instead.
 function trayRuntimeModules(platform) {
   return platform === 'darwin' ? [] : ['systray2'];
 }
 
-// Decide how the server brings the tray up with itself. The tray is
-// no longer a separate script the operator must remember to start:
-// the server spawns it as an owned child (see the --owned flag in
-// src/tray.js) and ends it when the server stops.
+// Decide whether the application attaches its tray GUI in-process.
+// The tray is not a separate process: the app process hosts the
+// server core and, unless opted out, the tray icon in the same
+// process (Quit then ends everything, as users expect).
 //
-// opts: { platform, nodePath, trayPath, configPath, trayEnabled,
-//         env, modulePresent(name) -> bool }
-// Returns { action: 'spawn', command, args, env } or
-//         { action: 'skip', reason }.
-function trayCompanionPlan(opts) {
+// opts: { platform, trayEnabled, env, modulePresent(name) -> bool }
+// Returns { action: 'start' } or { action: 'skip', reason }.
+function trayStartupPlan(opts) {
   if (opts.trayEnabled === false) {
     return { action: 'skip', reason: 'tray_enabled = false in config' };
   }
@@ -400,9 +415,7 @@ function trayCompanionPlan(opts) {
       reason: `${missing.join(', ')} is not installed; run \`npm install\` to install the tray dependencies`,
     };
   }
-  const args = [opts.trayPath, '--owned'];
-  if (opts.configPath) args.push('--config', opts.configPath);
-  return { action: 'spawn', command: opts.nodePath, args, env: {} };
+  return { action: 'start' };
 }
 
 // Single-instance guard for the tray GUI. Whoever starts the tray
@@ -414,15 +427,6 @@ function trayCompanionPlan(opts) {
 function trayLockDecision(lockPid, ownPid, isAlive) {
   if (lockPid && lockPid !== ownPid && isAlive(lockPid)) return 'busy';
   return 'acquire';
-}
-
-// An owned tray (spawned by the server) lives and dies with the
-// server: when the server is confirmed stopped, the tray exits —
-// even if the server was force-killed and could not end the tray
-// itself. 'unknown' never exits: a probe hiccup must not kill the
-// icon while the server is actually up.
-function ownedTrayShouldExit(owned, serverState) {
-  return !!owned && serverState === 'stopped';
 }
 
 // ---------------------------------------------------------------------------
@@ -489,8 +493,7 @@ module.exports = {
   serverLaunchAgentPath,
   detectServerLaunchAgent,
   trayRuntimeModules,
-  trayCompanionPlan,
+  trayStartupPlan,
   trayLockDecision,
-  ownedTrayShouldExit,
   menuModel,
 };

@@ -30,44 +30,38 @@ function eq(actual, expected, name) {
 function ok(cond, name) { eq(!!cond, true, name); }
 function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.stringify(expected), name); }
 
-// --- trayCompanionPlan ---------------------------------------------------------
+// --- trayStartupPlan -------------------------------------------------------------
 {
   const base = {
-    nodePath: "/n",
-    trayPath: "/bt/src/tray.js",
-    configPath: "/cfg/config.toml",
     trayEnabled: true,
     env: {},
     modulePresent: () => true,
   };
-  const spawnPlan = core.trayCompanionPlan({ ...base, platform: "linux" });
-  eq(spawnPlan.action, "spawn", "plan: enabled + deps present -> spawn");
-  eq(spawnPlan.command, "/n", "plan: spawn runs node");
-  deepEq(spawnPlan.args, ["/bt/src/tray.js", "--owned", "--config", "/cfg/config.toml"],
-         "plan: spawn args are tray.js --owned --config <path>");
+  const startPlan = core.trayStartupPlan({ ...base, platform: "linux" });
+  eq(startPlan.action, "start", "plan: enabled + deps present -> start (in-process)");
 
-  const darwin = core.trayCompanionPlan({ ...base, platform: "darwin", modulePresent: () => false });
-  eq(darwin.action, "spawn", "plan: darwin needs no npm GUI dependency (Swift helper)");
+  const darwin = core.trayStartupPlan({ ...base, platform: "darwin", modulePresent: () => false });
+  eq(darwin.action, "start", "plan: darwin needs no npm GUI dependency (Swift helper)");
 
-  const disabled = core.trayCompanionPlan({ ...base, platform: "linux", trayEnabled: false });
+  const disabled = core.trayStartupPlan({ ...base, platform: "linux", trayEnabled: false });
   eq(disabled.action, "skip", "plan: tray_enabled = false -> skip");
   ok(/tray_enabled = false/.test(disabled.reason), "plan: disabled reason names the config key");
 
-  const envOff = core.trayCompanionPlan({ ...base, platform: "linux", env: { BT_NO_TRAY: "1" } });
+  const envOff = core.trayStartupPlan({ ...base, platform: "linux", env: { BT_NO_TRAY: "1" } });
   eq(envOff.action, "skip", "plan: BT_NO_TRAY=1 -> skip");
   ok(/BT_NO_TRAY/.test(envOff.reason), "plan: env reason names the variable");
-  const envZero = core.trayCompanionPlan({ ...base, platform: "linux", env: { BT_NO_TRAY: "0" } });
-  eq(envZero.action, "spawn", "plan: BT_NO_TRAY=0 does not opt out");
+  const envZero = core.trayStartupPlan({ ...base, platform: "linux", env: { BT_NO_TRAY: "0" } });
+  eq(envZero.action, "start", "plan: BT_NO_TRAY=0 does not opt out");
 
   // The Windows failure from Issue #8: code pulled, npm install
   // never run, systray2 missing. The plan must skip with a reason
-  // that names the remedy instead of spawning a tray that dies on
+  // that names the remedy instead of attaching a tray that dies on
   // require.
-  const missing = core.trayCompanionPlan({ ...base, platform: "win32", modulePresent: () => false });
+  const missing = core.trayStartupPlan({ ...base, platform: "win32", modulePresent: () => false });
   eq(missing.action, "skip", "plan: win32 without systray2 -> skip");
   ok(/systray2 is not installed/.test(missing.reason) && /npm install/.test(missing.reason),
      "plan: missing-dependency reason names systray2 and `npm install`");
-  const missingLinux = core.trayCompanionPlan({ ...base, platform: "linux", modulePresent: (m) => m !== "systray2" });
+  const missingLinux = core.trayStartupPlan({ ...base, platform: "linux", modulePresent: (m) => m !== "systray2" });
   eq(missingLinux.action, "skip", "plan: linux without systray2 -> skip");
 }
 
@@ -78,14 +72,6 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
   eq(core.trayLockDecision(4242, 100, alive), "busy", "lock: live other PID -> busy");
   eq(core.trayLockDecision(9999, 100, alive), "acquire", "lock: dead PID (stale lock) -> acquire");
   eq(core.trayLockDecision(100, 100, alive), "acquire", "lock: own PID -> acquire");
-}
-
-// --- ownedTrayShouldExit -----------------------------------------------------------
-{
-  eq(core.ownedTrayShouldExit(true, "stopped"), true, "owned exit: owned + stopped -> exit");
-  eq(core.ownedTrayShouldExit(true, "running"), false, "owned exit: owned + running -> stay");
-  eq(core.ownedTrayShouldExit(true, "unknown"), false, "owned exit: owned + unknown -> stay (probe hiccup)");
-  eq(core.ownedTrayShouldExit(false, "stopped"), false, "owned exit: standalone tray stays when server stops");
 }
 
 // --- parseArgs ---------------------------------------------------------------------
@@ -192,12 +178,13 @@ async function smokeTests() {
     ok(res !== null, "smoke: server exits on SIGTERM (BT_NO_TRAY)");
   }
 
-  // Tray enabled (the default): the server starts the tray, and the
-  // tray's failure without a GUI session must not affect the server.
+  // Tray enabled (the default): the app attaches the tray in the
+  // same process, and the tray's failure without a GUI session must
+  // not affect the server.
   {
     const s = await startServer();
-    ok(s.output().includes("tray: started with the server"),
-       "smoke: enabled tray is started with the server");
+    ok(s.output().includes("tray: started with the server") || s.output().includes("tray: failed to start"),
+       "smoke: the in-process tray attempt is logged (headless helper failure is fine)");
     eq(await getStatus(s.port), 401, "smoke: server serves with tray enabled");
     await new Promise((r) => setTimeout(r, 3000));
     eq(s.child.exitCode, null, "smoke: server still alive after the headless tray failure");

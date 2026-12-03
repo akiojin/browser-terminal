@@ -19,7 +19,6 @@ const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
 const { parse: parseToml } = require('smol-toml');
 const { repairNodePtySpawnHelpers, probePtySpawn } = require('./spawn-helper');
-const { trayCompanionPlan } = require('./tray-core');
 const { createOsc7Tracker, readProcCwd, parseLsofCwd } = require('./cwd');
 const { idleTimeoutMs, isIdle, sweepIntervalMs } = require('./idle');
 const { trimScrollback } = require('./scrollback');
@@ -190,7 +189,7 @@ function stripAnsi(input) {
 
 let CONFIG;
 let CONFIG_DIR;
-let trayChild = null;
+let sweeperTimer = null;
 const sessions = new Map();
 let sessionCounter = 0;
 let auditChain = Promise.resolve();
@@ -780,86 +779,15 @@ function handleWs(ws, req) {
 }
 
 // ---------------------------------------------------------------------------
-// Tray companion (Issue #8)
-// ---------------------------------------------------------------------------
-
-// The tray is part of the server's lifecycle, not a separate script
-// the operator has to remember to start: once the server is
-// listening, spawn src/tray.js as an owned child; when the server
-// stops, the tray is ended with it (signal handlers in main(), plus
-// the tray's own server probe as a backstop for a force-kill).
-// The decision (opt-outs, missing tray dependencies) is pure —
-// see trayCompanionPlan in src/tray-core.js.
-//
-// A tray that cannot start (no GUI session, helper build failure)
-// must never take the server down: failures are logged once and the
-// server keeps serving.
-function startTrayCompanion(cfgPath) {
-  const plan = trayCompanionPlan({
-    platform: process.platform,
-    nodePath: process.execPath,
-    trayPath: path.join(__dirname, 'tray.js'),
-    configPath: cfgPath,
-    trayEnabled: CONFIG.tray_enabled,
-    env: process.env,
-    modulePresent: (name) => {
-      try {
-        require.resolve(name);
-        return true;
-      } catch (_) {
-        return false;
-      }
-    },
-  });
-  if (plan.action === 'skip') {
-    console.log(`tray: not started (${plan.reason})`);
-    return;
-  }
-  let child;
-  try {
-    child = spawn(plan.command, plan.args, {
-      stdio: 'inherit',
-      env: Object.assign({}, process.env, plan.env),
-    });
-  } catch (e) {
-    console.error(`tray: failed to start (${e.message}); the server is unaffected`);
-    return;
-  }
-  trayChild = child;
-  child.on('error', (e) => {
-    console.error(`tray: failed to start (${e.message}); the server is unaffected`);
-  });
-  child.on('exit', (code, signal) => {
-    if (trayChild === child) trayChild = null;
-    console.log(
-      `tray: exited (${signal ? `signal ${signal}` : `code ${code}`}); the server keeps running`
-    );
-  });
-  console.log('tray: started with the server (it ends when the server stops)');
-}
-
-function stopTrayCompanion() {
-  if (trayChild) {
-    try {
-      trayChild.kill();
-    } catch (_) {
-      /* already gone */
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
-function main() {
-  const cfgPath = configPathFromArgs() || defaultConfigPath();
+async function startServerCore(cfgPath) {
   let loaded;
   try {
     loaded = loadOrCreateConfig(cfgPath);
   } catch (e) {
-    console.error(`failed to load config ${cfgPath}: ${e.message}`);
-    process.exit(1);
+    throw new Error(`failed to load config ${cfgPath}: ${e.message}`);
   }
   CONFIG = loaded.cfg;
   CONFIG_DIR = loaded.dir;
@@ -922,7 +850,7 @@ function main() {
   const idleMs = idleTimeoutMs(CONFIG.idle_timeout_minutes);
   if (idleMs > 0) {
     console.log(`session idle timeout: ${CONFIG.idle_timeout_minutes} minute(s)`);
-    const sweeper = setInterval(() => {
+    sweeperTimer = setInterval(() => {
       const now = Date.now();
       for (const s of Array.from(sessions.values())) {
         if (s.alive && isIdle(s.lastActivityAt, now, idleMs)) {
@@ -931,33 +859,134 @@ function main() {
         }
       }
     }, sweepIntervalMs(idleMs));
-    sweeper.unref();
+    sweeperTimer.unref();
   }
 
-  server.on('error', (e) => {
-    console.error(`failed to bind ${CONFIG.bind}:${CONFIG.port}: ${e.message}`);
-    process.exit(1);
-  });
-  // The tray ends with the server: forward the usual stop signals
-  // to the tray child, and catch plain exits as a backstop. (When
-  // the server is force-killed no handler runs; the owned tray then
-  // notices the server is gone via its probe and exits itself.)
-  process.on('exit', stopTrayCompanion);
-  for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.on(sig, () => {
-      stopTrayCompanion();
-      process.exit(0);
+  let listening = false;
+  await new Promise((resolve, reject) => {
+    server.once('error', (e) => {
+      reject(new Error(`failed to bind ${CONFIG.bind}:${CONFIG.port}: ${e.message}`));
     });
+    server.listen(CONFIG.port, CONFIG.bind, () => {
+      listening = true;
+      console.log(
+        `browser-terminal v${VERSION} listening on http://${CONFIG.bind}:${CONFIG.port}/?token=<redacted>`
+      );
+      console.log(`config: ${cfgPath}`);
+      if (CONFIG.api_enabled) console.log('agent API: enabled');
+      resolve();
+    });
+  });
+
+  let closed = false;
+  return {
+    configPath: cfgPath,
+    cfg: CONFIG,
+    port: CONFIG.port,
+    version: VERSION,
+    state: () => (listening && !closed ? 'running' : 'stopped'),
+    async close() {
+      if (closed) return;
+      closed = true;
+      listening = false;
+      if (sweeperTimer) { clearInterval(sweeperTimer); sweeperTimer = null; }
+      for (const s of Array.from(sessions.values())) destroySession(s, 'server stopped');
+      sessions.clear();
+      for (const client of wss.clients) { try { client.terminate(); } catch (_) { /* gone */ } }
+      await new Promise((resolve) => {
+        try { wss.close(() => resolve()); } catch (_) { resolve(); }
+      });
+      // Force-close any lingering keep-alive sockets: close()
+      // alone waits for them, and a stop that hangs is a stop that
+      // did not happen (Quit must end the app).
+      try { if (server.closeAllConnections) server.closeAllConnections(); } catch (_) { /* older Node */ }
+      await new Promise((resolve) => {
+        try { server.close(() => resolve()); } catch (_) { resolve(); }
+      });
+    },
+  };
+}
+
+// A start/stop control over one in-process server core, for the app
+// host (src/tray.js). start() is idempotent while running; stop()
+// closes the core so the host can start it again later.
+function createServerControl(configPath) {
+  let handle = null;
+  return {
+    configPath,
+    state: () => (handle ? handle.state() : 'stopped'),
+    port: () => (handle ? handle.port : null),
+    cfg: () => (handle ? handle.cfg : null),
+    async start() {
+      if (handle && handle.state() === 'running') return handle;
+      handle = await startServerCore(configPath);
+      return handle;
+    },
+    async stop() {
+      if (!handle) return;
+      const h = handle;
+      handle = null;
+      await h.close();
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// main: the application. The tray is not a companion process any
+// more — this process IS the server, and (unless disabled) the tray
+// GUI is attached in-process by src/tray.js. Running tray.js
+// directly is the same application; server.js remains as the entry
+// existing autostart units point at.
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const cfgPath = configPathFromArgs() || defaultConfigPath();
+  const control = createServerControl(cfgPath);
+  let handle;
+  try {
+    handle = await control.start();
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
   }
 
-  server.listen(CONFIG.port, CONFIG.bind, () => {
-    console.log(
-      `browser-terminal v${VERSION} listening on http://${CONFIG.bind}:${CONFIG.port}/?token=${CONFIG.token}`
-    );
-    console.log(`config: ${cfgPath}`);
-    if (CONFIG.api_enabled) console.log('agent API: enabled');
-    startTrayCompanion(cfgPath);
+  let trayGui = null;
+  if (handle.cfg.tray_enabled) {
+    try {
+      const tray = require('./tray');
+      const ctx = tray.context(cfgPath);
+      const lock = tray.acquireTrayLock(ctx);
+      if (lock) {
+        trayGui = await tray.attachTrayGui({ ctx, control, lock });
+        if (!trayGui || !trayGui.attached) {
+          lock.release();
+          trayGui = null;
+        }
+      }
+    } catch (e) {
+      console.error(`tray: failed to start (${e.message}); the server is unaffected`);
+    }
+  } else {
+    console.log('tray: not started (tray_enabled = false in config)');
+  }
+
+  let exiting = false;
+  const shutdown = async (code) => {
+    if (exiting) return;
+    exiting = true;
+    try { if (trayGui) await trayGui.quit(); } catch (_) { /* helper already gone */ }
+    try { await control.stop(); } catch (_) { /* already stopped */ }
+    process.exit(code);
+  };
+  process.on('SIGINT', () => shutdown(0));
+  process.on('SIGTERM', () => shutdown(0));
+}
+
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e && e.stack ? e.stack : e);
+    process.exit(1);
   });
 }
 
-main();
+module.exports = { startServerCore, createServerControl, loadOrCreateConfig };
