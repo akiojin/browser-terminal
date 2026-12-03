@@ -16,6 +16,10 @@ const {
   parseSessions,
   saveStore,
   loadStore,
+  loadStoreDetailed,
+  loadStoreRecovered,
+  backupPath,
+  quarantineStore,
 } = require("../src/session-store");
 
 let failures = 0;
@@ -179,6 +183,110 @@ function ok(cond, name) { eq(!!cond, true, name); }
     "suffix: LF-terminated tail gets the plain marker (Issue #59)");
   eq(restoreSuffix(Buffer.alloc(0)).toString("utf8"), RESTORE_MARKER,
     "suffix: empty scrollback gets the plain marker (Issue #59)");
+}
+
+// --- load failure preservation + backup recovery (Issue #61) ----------------------
+// loadStore used to collapse every failure (missing, unreadable,
+// corrupt) into null, restoreSessions then started empty in silence,
+// and the first save overwrote the original file — a failed load WAS
+// the data loss. The recovered load must (a) report WHY the load
+// failed, (b) move an existing-but-unusable file aside BEFORE any
+// save can replace it, and (c) fall back to the previous generation
+// (sessions.json.bak) that saveStore now keeps.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-store61-"));
+  const file = path.join(tmp, "sessions.json");
+  const rec = (id, name) => ({
+    id, name, userName: null, cwd: "/home/u", created_at: "t0",
+    alive: true, scrollback: Buffer.from("bytes-" + id, "utf8"),
+  });
+
+  // loadStoreDetailed keeps the failure modes apart.
+  eq(loadStoreDetailed(file).error.kind, "missing", "detailed: missing file -> kind missing");
+  eq(loadStoreDetailed(file).records, null, "detailed: missing file -> no records");
+  const good = [rec("good0001", "shell-1")];
+  saveStore(file, good);
+  const okLoad = loadStoreDetailed(file);
+  eq(okLoad.error, null, "detailed: healthy file -> no error");
+  eq(okLoad.records.length, 1, "detailed: healthy file -> records");
+  fs.writeFileSync(file, "{ torn json");
+  eq(loadStoreDetailed(file).error.kind, "parse", "detailed: torn JSON -> kind parse");
+  const denied = { ...fs, readFileSync(p, enc) {
+    if (String(p) === file) { const e = new Error("permission denied"); e.code = "EACCES"; throw e; }
+    return fs.readFileSync(p, enc);
+  } };
+  eq(loadStoreDetailed(file, denied).error.kind, "read", "detailed: read exception -> kind read");
+
+  // saveStore keeps the previous generation as .bak.
+  fs.rmSync(file, { force: true });
+  saveStore(file, [rec("gen1aaaa", "shell-1")]);
+  ok(!fs.existsSync(backupPath(file)), "backup: no .bak before a second generation exists");
+  saveStore(file, [rec("gen2bbbb", "shell-1")]);
+  const bakRecords = loadStore(backupPath(file));
+  eq(bakRecords.length, 1, "backup: .bak holds one record");
+  eq(bakRecords[0].id, "gen1aaaa", "backup: .bak is the previous generation");
+  eq(loadStore(file)[0].id, "gen2bbbb", "backup: main is the new generation");
+
+  // Healthy main: recovered load uses it and touches nothing.
+  const healthy = loadStoreRecovered(file);
+  eq(healthy.source, "main", "recovered: healthy main -> source main");
+  eq(healthy.records[0].id, "gen2bbbb", "recovered: healthy main -> its records");
+  eq(healthy.failure, null, "recovered: healthy main -> no failure");
+  eq(fs.readdirSync(tmp).filter((n) => n.includes(".corrupt-")).length, 0,
+    "recovered: healthy main -> nothing quarantined");
+
+  // Corrupt main + healthy .bak: main is quarantined byte-for-byte
+  // BEFORE recovery, and the backup's records are what comes back.
+  const corruptBytes = Buffer.from('{"version":1,"sessions":[{"id":"lost', "utf8");
+  fs.writeFileSync(file, corruptBytes);
+  const fromBak = loadStoreRecovered(file);
+  eq(fromBak.source, "backup", "recovered: corrupt main -> source backup");
+  eq(fromBak.records.length, 1, "recovered: corrupt main -> backup records returned");
+  eq(fromBak.records[0].id, "gen1aaaa", "recovered: corrupt main -> backup generation restored");
+  eq(fromBak.failure.kind, "parse", "recovered: corrupt main -> failure kind reported");
+  ok(!fs.existsSync(file), "recovered: corrupt main moved out of the save path");
+  const q1 = fs.readdirSync(tmp).filter((n) => n.startsWith("sessions.json.corrupt-"));
+  eq(q1.length, 1, "recovered: exactly one quarantine file");
+  ok(fs.readFileSync(path.join(tmp, q1[0])).equals(corruptBytes),
+    "recovered: quarantine preserves the original bytes exactly");
+  eq(path.join(tmp, q1[0]), fromBak.quarantinedTo, "recovered: quarantine path reported");
+
+  // Read exception (not just bad content) quarantines the same way.
+  const deniedBytes = serializeSessions([rec("denied01", "shell-1")]);
+  fs.writeFileSync(file, deniedBytes);
+  const deniedOut = loadStoreRecovered(file, denied);
+  eq(deniedOut.failure.kind, "read", "recovered: read exception -> failure kind read");
+  ok(deniedOut.quarantinedTo && fs.readFileSync(deniedOut.quarantinedTo, "utf8") === deniedBytes,
+    "recovered: read exception -> original bytes quarantined intact");
+
+  // Corrupt main and NO usable backup: still quarantined, no records.
+  const junkBytes = Buffer.from("total junk, not a store", "utf8");
+  fs.writeFileSync(file, junkBytes);
+  fs.rmSync(backupPath(file), { force: true });
+  const noBak = loadStoreRecovered(file);
+  eq(noBak.records, null, "recovered: corrupt main, no backup -> no records");
+  eq(noBak.source, "none", "recovered: corrupt main, no backup -> source none");
+  ok(noBak.quarantinedTo && fs.readFileSync(noBak.quarantinedTo).equals(junkBytes),
+    "recovered: corrupt main, no backup -> bytes still preserved");
+
+  // Missing main + healthy .bak (a crash mid-rotation): the backup
+  // is used and nothing is quarantined (there is nothing to preserve).
+  saveStore(file, [rec("onlybak1", "shell-1")]);
+  saveStore(file, [rec("onlybak2", "shell-1")]); // .bak now holds onlybak1
+  fs.rmSync(file);
+  const bakOnly = loadStoreRecovered(file);
+  eq(bakOnly.source, "backup", "recovered: missing main -> backup used");
+  eq(bakOnly.records[0].id, "onlybak1", "recovered: missing main -> backup records");
+  eq(bakOnly.quarantinedTo, null, "recovered: missing main -> nothing quarantined");
+
+  // quarantineStore names its destination and reports failures.
+  fs.writeFileSync(file, "x");
+  const dest = quarantineStore(file, fs, new Date("2026-12-04T03:05:06.789Z"));
+  ok(dest.endsWith("sessions.json.corrupt-2026-12-04T03-05-06-789Z"),
+    "quarantine: timestamped sibling name");
+  eq(quarantineStore(file), null, "quarantine: missing source -> null, no throw");
+
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);

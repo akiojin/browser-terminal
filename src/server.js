@@ -26,7 +26,7 @@ const {
   sanitizeUserName,
   capPersistScrollback,
   saveStore,
-  loadStore,
+  loadStoreRecovered,
   storePath,
   restoreSuffix,
 } = require('./session-store');
@@ -597,15 +597,45 @@ function renameSession(session, value) {
 // record keeps its id, label, user name and cwd; its scrollback is
 // replayed with the restore marker appended, and a fresh shell is
 // spawned — the old shell and its programs ended with the old server.
+//
+// The outcome is ALWAYS recorded in the audit log (Issue #61): the
+// console disappears with a detached start (Start-Process / VBS on
+// Windows), so the persistent log is the only place a failed or
+// partial restore can be diagnosed from after the fact. A store that
+// exists but cannot be loaded is quarantined by loadStoreRecovered
+// before any save can overwrite it, and the previous generation
+// (sessions.json.bak) is restored in its place.
 function restoreSessions() {
   if (!persistenceEnabled()) return;
-  let records = null;
-  try {
-    records = loadStore(storePath(CONFIG_DIR));
-  } catch (e) {
-    console.error(`session persistence: load failed: ${e.message}`);
+  const file = storePath(CONFIG_DIR);
+  const outcome = loadStoreRecovered(file);
+  const logOutcome = (line) => {
+    console.log(line);
+    audit('server', 'server', line);
+  };
+  if (outcome.failure && outcome.failure.kind !== 'missing') {
+    const reason = `session persistence: could not load sessions.json (${outcome.failure.kind}: ${outcome.failure.message})`;
+    if (outcome.quarantinedTo) {
+      const line = `${reason}; original preserved at ${path.basename(outcome.quarantinedTo)}`;
+      console.error(line);
+      audit('server', 'server', line);
+    } else {
+      const line = `${reason}; WARNING: the original file could not be preserved`;
+      console.error(line);
+      audit('server', 'server', line);
+    }
   }
-  if (!records || records.length === 0) return;
+  const records = outcome.records;
+  if (!records || records.length === 0) {
+    if (outcome.failure && outcome.failure.kind === 'missing') {
+      logOutcome('session persistence: no saved sessions to restore');
+    } else if (outcome.source === 'backup') {
+      logOutcome('session persistence: restored 0 session(s) from sessions.json.bak');
+    } else {
+      logOutcome('session persistence: restored 0 session(s)');
+    }
+    return;
+  }
   restoring = true;
   let restoredCount = 0;
   for (const r of records) {
@@ -620,11 +650,16 @@ function restoreSessions() {
       });
       restoredCount++;
     } catch (e) {
-      console.error(`session persistence: could not restore ${r.name} (${r.id}): ${e.message}`);
+      const line = `session persistence: could not restore ${r.name} (${r.id}): ${e.message}`;
+      console.error(line);
+      audit('server', 'server', line);
     }
   }
   restoring = false;
-  if (restoredCount > 0) console.log(`restored ${restoredCount} session(s) from ${storePath(CONFIG_DIR)}`);
+  logOutcome(
+    `session persistence: restored ${restoredCount} session(s)` +
+      (outcome.source === 'backup' ? ' from sessions.json.bak' : ` from ${file}`)
+  );
 }
 
 function listSessions() {
