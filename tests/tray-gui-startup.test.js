@@ -229,8 +229,9 @@ async function rejectionOf(promise) {
       const baseIcon = fake.sent[0].menu.icon;
       await backend.setUpdateBadge(true);
       eq(fake.sent.length, 2, "systray backend: badge change re-sends the menu");
+      const protocol = require("../src/tray-protocol");
       const badgeIcon = fs.readFileSync(path.join(__dirname, "..", "assets",
-        process.platform === "win32" ? "tray-icon-update.ico" : "tray-icon-update.png")).toString("base64");
+        protocol.trayIconFile(process.platform, true))).toString("base64");
       eq(fake.sent[1].menu.icon, badgeIcon, "systray backend: badge menu carries the update icon");
       ok(fake.sent[1].menu.icon !== baseIcon, "systray backend: badge icon differs from the base icon");
       await backend.setUpdateBadge(true);
