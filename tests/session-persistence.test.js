@@ -321,6 +321,92 @@ async function toggleAndCorruptSuite() {
   fs.rmSync(d2.tmp, { recursive: true, force: true });
 }
 
+// --- Corrupt store preservation + backup recovery (Issue #61) ------------------------
+// A store that exists but cannot be loaded must survive the restart:
+// the original bytes are quarantined BEFORE the first save can
+// replace them, the previous generation (.bak) is restored instead,
+// and the outcome is written to the persistent audit log — the only
+// record a detached Windows start leaves behind.
+async function corruptPreserveSuite() {
+  // 1) Corrupt main, no backup: quarantined intact, server starts
+  //    fresh, and creating a session does not destroy the evidence.
+  const d = await makeConfigDir();
+  const corruptBytes = Buffer.from('{"version":1,"sessions":[{"id":"deadbeef","name":"shell-1","scrollback":"QUJD', "utf8");
+  fs.writeFileSync(d.storePath, corruptBytes);
+  {
+    const h = await startWithConfig(d);
+    ok(h.output().includes("listening"), "preserve: server starts despite a corrupt store");
+    const list = await listSessions(d);
+    eq(list.length, 0, "preserve: no backup -> starts fresh");
+    const q = fs.readdirSync(d.tmp).filter((n) => n.startsWith("sessions.json.corrupt-"));
+    eq(q.length, 1, "preserve: corrupt store quarantined at startup");
+    ok(fs.readFileSync(path.join(d.tmp, q[0])).equals(corruptBytes),
+      "preserve: quarantine holds the original bytes");
+    const c = await wsConnect(d, "token=" + d.token + "&session=new");
+    ok(!!c.sessionMsg, "preserve: session created after quarantine");
+    const saved = await waitFor(() => {
+      try {
+        const j = JSON.parse(fs.readFileSync(d.storePath, "utf8"));
+        return j.sessions && j.sessions.length === 1 ? j : null;
+      } catch (_) { return null; }
+    });
+    ok(!!saved, "preserve: new state saved to a fresh sessions.json");
+    ok(fs.readFileSync(path.join(d.tmp, q[0])).equals(corruptBytes),
+      "preserve: original bytes still intact after the first save (Issue #61)");
+    const auditText = await waitFor(() => {
+      try {
+        const t = fs.readFileSync(path.join(d.tmp, "audit.log"), "utf8");
+        return t.includes("session persistence") ? t : null;
+      } catch (_) { return null; }
+    });
+    ok(!!auditText, "preserve: restore outcome written to audit.log");
+    ok(auditText && auditText.includes("corrupt-"), "preserve: audit.log names the quarantine file");
+    c.ws.close();
+    await stopChild(h);
+  }
+  fs.rmSync(d.tmp, { recursive: true, force: true });
+
+  // 2) Corrupt main WITH a healthy previous generation: the backup
+  //    generation is restored, the corrupt bytes are quarantined.
+  const d2 = await makeConfigDir();
+  let gen1Id;
+  {
+    const h = await startWithConfig(d2);
+    const c = await wsConnect(d2, "token=" + d2.token + "&session=new");
+    gen1Id = c.sessionMsg.id;
+    sendInput(c, "echo BT_BAK_61\r");
+    await waitFor(async () => {
+      const res = await req(d2, "GET", `/api/transcript?session=${gen1Id}`, { token: d2.token });
+      const j = await res.json();
+      return j.text && j.text.includes("BT_BAK_61") ? j : null;
+    });
+    c.ws.close();
+    await stopChild(h);
+    ok(fs.existsSync(d2.storePath + ".bak"), "preserve: generation 1 left a .bak behind");
+  }
+  const junk = Buffer.from("junk written over the store by something else", "utf8");
+  fs.writeFileSync(d2.storePath, junk);
+  {
+    const h = await startWithConfig(d2);
+    const list = await listSessions(d2);
+    eq(list.length, 1, "preserve: backup generation restored when main is corrupt");
+    eq(list[0] && list[0].id, gen1Id, "preserve: restored session keeps its id");
+    const q = fs.readdirSync(d2.tmp).filter((n) => n.startsWith("sessions.json.corrupt-"));
+    eq(q.length, 1, "preserve: corrupt main quarantined on the backup path too");
+    ok(fs.readFileSync(path.join(d2.tmp, q[0])).equals(junk),
+      "preserve: overwritten bytes preserved in quarantine");
+    const auditText = await waitFor(() => {
+      try {
+        const t = fs.readFileSync(path.join(d2.tmp, "audit.log"), "utf8");
+        return t.includes("sessions.json.bak") ? t : null;
+      } catch (_) { return null; }
+    });
+    ok(!!auditText, "preserve: audit.log records the backup restore");
+    await stopChild(h);
+  }
+  fs.rmSync(d2.tmp, { recursive: true, force: true });
+}
+
 // --- Restore marker after a dangling stream tail (Issue #53) -------------------------
 // The persisted scrollback can end mid-sequence: a shell that was
 // emitting an OSC title when the old server stopped leaves the
@@ -851,6 +937,7 @@ setTimeout(() => process.exit(0), 15000);
   await markerClearSuite();
   await markerOwnLineSuite();
   await toggleAndCorruptSuite();
+  await corruptPreserveSuite();
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => {

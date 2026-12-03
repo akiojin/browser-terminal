@@ -485,6 +485,15 @@ in memory, as before. Note the honest limit: a program that was
 running inside a shell does not survive the server's restart — what
 persists is the workspace around it.
 
+The store protects itself against a bad load (Issue #61): every save
+keeps the previous generation as `sessions.json.bak`, and if
+`sessions.json` exists but cannot be read or parsed at startup, the
+original file is first moved aside to
+`sessions.json.corrupt-<timestamp>` — never overwritten — and the
+backup generation is restored instead. Every startup records the
+restore outcome (how many sessions, or why none) in `audit.log` in
+the config directory.
+
 ## Agent API (when `api_enabled = true`)
 
 All endpoints require the token.

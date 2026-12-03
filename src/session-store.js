@@ -13,6 +13,13 @@
 // appends the restore suffix (restoreSuffix: the boundary reset
 // and marker) to the replayed scrollback so the user can
 // see exactly where the old shell ended.
+//
+// The load side is defensive in a second way (Issue #61): a store
+// that exists but cannot be read or parsed is quarantined aside
+// BEFORE any save can overwrite it, and every save keeps the
+// previous generation as sessions.json.bak for the next start to
+// fall back to. A failed load must never be the moment the data
+// is lost.
 'use strict';
 
 const fs = require('fs');
@@ -141,25 +148,124 @@ function parseSessions(text) {
   return out;
 }
 
+// Where saveStore keeps the previous generation of the store.
+function backupPath(filePath) {
+  return `${filePath}.bak`;
+}
+
 // Atomic write: serialize to a sibling tmp file, then rename over the
-// target, so a crash mid-write never leaves a torn sessions.json.
+// target, so a crash mid-write never leaves a torn sessions.json. The
+// generation being replaced is first rotated to sessions.json.bak
+// (Issue #61): if the next start cannot read the new file, the
+// previous generation is still on disk to restore from. Rotation is
+// best-effort — a failed backup must never block the save itself.
 function saveStore(filePath, records, fsImpl) {
   const f = fsImpl || fs;
   const tmp = `${filePath}.tmp`;
   f.writeFileSync(tmp, serializeSessions(records), { mode: 0o600 });
-  f.renameSync(tmp, filePath);
+  try {
+    if (f.existsSync(filePath)) f.renameSync(filePath, backupPath(filePath));
+  } catch (_) {
+    /* best effort: keep saving */
+  }
+  try {
+    f.renameSync(tmp, filePath);
+  } catch (e) {
+    // The swap failed after the original was rotated away: put the
+    // backup back so the store is not lost with this save.
+    try {
+      if (!f.existsSync(filePath) && f.existsSync(backupPath(filePath))) {
+        f.renameSync(backupPath(filePath), filePath);
+      }
+    } catch (_) {
+      /* nothing more to do */
+    }
+    throw e;
+  }
 }
 
-// Load and parse the store; null when the file is missing or corrupt.
-function loadStore(filePath, fsImpl) {
+// Load and parse the store, keeping the failure mode: loadStore used
+// to collapse "missing", "unreadable" and "corrupt" into one null,
+// and a caller that cannot tell them apart starts empty and lets the
+// first save overwrite whatever was there (Issue #61 — that collapse
+// IS the data-loss path). Returns { records, error } where error is
+// null on success, else { kind: 'missing' | 'read' | 'parse',
+// message }.
+function loadStoreDetailed(filePath, fsImpl) {
   const f = fsImpl || fs;
   let text;
   try {
     text = f.readFileSync(filePath, 'utf8');
+  } catch (e) {
+    return {
+      records: null,
+      error: {
+        kind: e && e.code === 'ENOENT' ? 'missing' : 'read',
+        message: e && e.message ? e.message : String(e),
+      },
+    };
+  }
+  const records = parseSessions(text);
+  if (records === null) {
+    return {
+      records: null,
+      error: { kind: 'parse', message: 'not valid session data (corrupt JSON or unexpected shape)' },
+    };
+  }
+  return { records, error: null };
+}
+
+// Load and parse the store; null when the file is missing or corrupt.
+function loadStore(filePath, fsImpl) {
+  const loaded = loadStoreDetailed(filePath, fsImpl);
+  return loaded.error ? null : loaded.records;
+}
+
+// Move an existing-but-unusable store file aside, to a timestamped
+// sibling, so no later save can overwrite it (Issue #61). Returns the
+// quarantine path, or null when the move failed (or there was nothing
+// to move). `now` is injectable for tests.
+function quarantineStore(filePath, fsImpl, now) {
+  const f = fsImpl || fs;
+  const stamp = (now || new Date()).toISOString().replace(/[:.]/g, '-');
+  const dest = `${filePath}.corrupt-${stamp}`;
+  try {
+    f.renameSync(filePath, dest);
+    return dest;
   } catch (_) {
     return null;
   }
-  return parseSessions(text);
+}
+
+// The startup load (Issue #61): read the store, and when that fails
+// for any reason other than "not there", PRESERVE the original bytes
+// (quarantine before returning, hence before any save can run) and
+// fall back to the previous generation in sessions.json.bak. A crash
+// between saveStore's rotation steps can also leave only the .bak
+// behind, so a missing main file tries the backup too. Returns
+// { records, source, failure, quarantinedTo } — records is null when
+// nothing usable exists; source is 'main' | 'backup' | 'none';
+// failure is the main file's load error (or null); quarantinedTo is
+// where the unusable main file was moved (or null).
+function loadStoreRecovered(filePath, fsImpl) {
+  const f = fsImpl || fs;
+  const main = loadStoreDetailed(filePath, f);
+  if (!main.error) {
+    return { records: main.records, source: 'main', failure: null, quarantinedTo: null };
+  }
+  if (main.error.kind === 'missing') {
+    const bak = loadStoreDetailed(backupPath(filePath), f);
+    if (!bak.error) {
+      return { records: bak.records, source: 'backup', failure: main.error, quarantinedTo: null };
+    }
+    return { records: null, source: 'none', failure: main.error, quarantinedTo: null };
+  }
+  const quarantinedTo = quarantineStore(filePath, f);
+  const bak = loadStoreDetailed(backupPath(filePath), f);
+  if (!bak.error) {
+    return { records: bak.records, source: 'backup', failure: main.error, quarantinedTo };
+  }
+  return { records: null, source: 'none', failure: main.error, quarantinedTo };
 }
 
 // Where the store lives: the config dir, next to config.toml.
@@ -179,5 +285,9 @@ module.exports = {
   parseSessions,
   saveStore,
   loadStore,
+  loadStoreDetailed,
+  loadStoreRecovered,
+  backupPath,
+  quarantineStore,
   storePath,
 };
