@@ -29,15 +29,15 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
   const model = core.menuModel({ serverState: "running", port: 17337, autostart: true, hasConfig: true });
   const entries = protocol.menuEntries(model);
   deepEq(entries.map((e) => (e.kind === "separator" ? "|" : e.id)),
-         ["open", "copy-token", "|", "start", "stop", "autostart", "channel", "|", "quit"],
-         "entries: grouping and separators match the established layout");
+         ["open", "copy-token", "|", "start", "stop", "|", "autostart", "channel", "|", "quit"],
+         "entries: grouping and separators match the layout (no leading separator without an update)");
   ok(!entries.some((e) => e.id === "status"), "entries: no status line");
   ok(!entries.some((e) => e.id === "update"), "entries: no update item without an offer");
   const offered = protocol.menuEntries(core.menuModel(
     { serverState: "running", port: 17337, autostart: true, hasConfig: true, update: { version: "0.3.0" } }));
   deepEq(offered.map((e) => (e.kind === "separator" ? "|" : e.id)),
-         ["open", "copy-token", "update", "|", "start", "stop", "autostart", "channel", "|", "quit"],
-         "entries: update item sits in the top group when offered");
+         ["update", "|", "open", "copy-token", "|", "start", "stop", "|", "autostart", "channel", "|", "quit"],
+         "entries: the update offer leads the menu when present (it is what the icon badge points at)");
   const autostart = entries.find((e) => e.id === "autostart");
   eq(autostart.checked, true, "entries: autostart check state carried through");
   const open = entries.find((e) => e.id === "open");
@@ -46,7 +46,7 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
   eq(entries.find((e) => e.id === "stop").enabled, true, "entries: stop enabled while running");
   // A partial model (unknown ids are skipped, never invented).
   deepEq(protocol.menuEntries([{ id: "quit", title: "Quit", enabled: true, checked: false }]).map((e) => e.id || "|"),
-         ["|", "|", "quit"], "entries: missing ids are skipped, separators remain");
+         ["quit"], "entries: missing ids are skipped and no stray separators are left behind");
 }
 
 // --- swiftMenuMessage / encodeLine / parseHelperLine ----------------------------

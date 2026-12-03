@@ -40,23 +40,35 @@ function backendForPlatform(platform) {
 // with separators between the groups. Backends render these entries
 // into their own wire format. No status group: the server state is
 // conveyed by Start/Stop enablement (see tray-core menuModel()).
+// Menu order, top to bottom: the update offer first (it is what
+// the icon badge points at, so the click should land on it),
+// then the everyday actions, the server controls, the settings
+// toggles, and Quit last (the macOS convention).
 const MENU_GROUPS = [
-  ['open', 'copy-token', 'update'],
-  ['start', 'stop', 'autostart', 'channel'],
+  ['update'],
+  ['open', 'copy-token'],
+  ['start', 'stop'],
+  ['autostart', 'channel'],
   ['quit'],
 ];
 
 function menuEntries(model) {
   const byId = new Map(model.map((m) => [m.id, m]));
   const entries = [];
-  MENU_GROUPS.forEach((group, groupIndex) => {
-    if (groupIndex > 0) entries.push({ kind: 'separator' });
+  for (const group of MENU_GROUPS) {
+    const groupEntries = [];
     for (const id of group) {
       const m = byId.get(id);
       if (!m) continue;
-      entries.push({ kind: 'item', id: m.id, title: m.title, checked: !!m.checked, enabled: !!m.enabled });
+      groupEntries.push({ kind: 'item', id: m.id, title: m.title, checked: !!m.checked, enabled: !!m.enabled });
     }
-  });
+    // A separator only between two groups that both render items:
+    // an absent group (e.g. no update offered) must not leave a
+    // stray separator at the top or doubled separators.
+    if (groupEntries.length === 0) continue;
+    if (entries.length > 0) entries.push({ kind: 'separator' });
+    entries.push(...groupEntries);
+  }
   return entries;
 }
 
