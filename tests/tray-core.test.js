@@ -260,7 +260,15 @@ async function probeTests() {
   const port = stub.address().port;
   eq(await core.probeServer({ port }), "running", "probe: HTTP 401 response -> running");
   await new Promise((r) => stub.close(r));
-  eq(await core.probeServer({ port, timeoutMs: 800 }), "stopped", "probe: refused connection -> stopped");
+  // The listener is closed, but a single probe can still race the
+  // teardown on some Node/OS combinations; poll briefly for 'stopped'.
+  let afterClose = "";
+  for (let i = 0; i < 10; i++) {
+    afterClose = await core.probeServer({ port, timeoutMs: 800 });
+    if (afterClose === "stopped") break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  eq(afterClose, "stopped", "probe: refused connection -> stopped");
 
   // Irregular transports: a request factory that throws synchronously,
   // a request that only ever times out, and a non-refusal socket error

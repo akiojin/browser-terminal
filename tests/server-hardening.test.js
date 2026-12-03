@@ -49,7 +49,11 @@ fs.writeFileSync(path.join(tmp, "prebuilds", "README.txt"), "not a platform dir"
 }
 
 // 2. repairSpawnHelpers adds exec bits only where missing, and logs repairs.
-{
+// POSIX-only: Windows has no exec bits (Node reports synthetic modes and
+// chmod does not change them), so the mode assertions cannot hold there.
+if (process.platform === "win32") {
+  console.log("SKIP: repair mode tests (POSIX only)");
+} else {
   const logs = [];
   const res = repairSpawnHelpers(tmp, (m) => logs.push(m));
   eq(res.checked, 3, "repair: checked counts all helpers");

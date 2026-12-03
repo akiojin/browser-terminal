@@ -1,9 +1,15 @@
 name: Release
 
-# Tag a version (vX.Y.Z, matching package.json) and push the tag; the
-# bundle is built and attached to a new GitHub Release. This mirrors
-# the manual release steps used up to v0.3.7 (bundle built on Linux;
-# macOS installs compile the tray helper from source with swiftc).
+# Tag a version and push the tag; the bundle is built and attached to
+# a new GitHub Release. This mirrors the manual release steps used up
+# to v0.3.7 (bundle built on Linux; macOS installs compile the tray
+# helper from source with swiftc).
+#
+# Release candidates: tag vX.Y.Z-rc.N (from develop) to publish a
+# prerelease for verification. Installed copies never auto-detect an
+# RC — the update check reads /releases/latest, which only resolves
+# to full releases — so an RC is installed manually, verified, and
+# only then promoted: merge develop to main and tag vX.Y.Z.
 on:
   push:
     tags: ["v*"]
@@ -24,7 +30,8 @@ jobs:
         shell: bash
         run: |
           PKG="v$(node -p "require('./package.json').version")"
-          if [ "$PKG" != "$GITHUB_REF_NAME" ]; then
+          TAG="${GITHUB_REF_NAME%-rc.*}"
+          if [ "$PKG" != "$TAG" ]; then
             echo "tag $GITHUB_REF_NAME does not match package.json $PKG" >&2
             exit 1
           fi
@@ -35,3 +42,4 @@ jobs:
         with:
           files: dist/browser-terminal-*.tar.gz
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-rc.') }}

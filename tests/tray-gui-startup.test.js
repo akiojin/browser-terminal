@@ -118,7 +118,7 @@ async function rejectionOf(promise) {
   // Child-process smoke test of the real entry point. Only meaningful
   // where no GUI is available: with a display the tray would start
   // and keep running. There, startup must fail diagnosably.
-  if (!process.env.DISPLAY && process.platform !== "win32") {
+  if (!process.env.DISPLAY && process.platform === "linux") {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-smoke-"));
     const r = spawnSync(process.execPath, [path.join(__dirname, "..", "src", "tray.js")], {
       env: { ...process.env, HOME: tmp, XDG_CONFIG_HOME: path.join(tmp, ".config") },
@@ -132,7 +132,7 @@ async function rejectionOf(promise) {
     ok(/tray helper/.test(r.stderr || "") && /\n\s+at\s/.test(r.stderr || ""),
        "smoke: failure names the tray helper and prints a stack trace");
   } else {
-    console.log("SKIP: smoke test (GUI/display available or Windows)");
+    console.log("SKIP: smoke test (Linux headless only)");
   }
 
 
