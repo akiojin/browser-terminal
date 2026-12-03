@@ -197,6 +197,20 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   const offered = core.menuModel({ serverState: "running", port: 17337, autostart: false, hasConfig: true, update: { version: "0.3.0" } });
   const byId4 = Object.fromEntries(offered.map((i) => [i.id, i]));
   eq(byId4.update.title, "Update available: v0.3.0", "menu: update item names the version");
+  // Session guard: live sessions disable the update item and say why.
+  const guarded = core.menuModel({ serverState: "running", port: 17337, autostart: false, hasConfig: true,
+    update: { version: "0.3.0", blockedBySessions: 2 } });
+  const g = Object.fromEntries(guarded.map((i) => [i.id, i]));
+  eq(g.update.enabled, false, "menu guard: update disabled while sessions are live");
+  eq(g.update.title, "Update available: v0.3.0 (end 2 sessions first)", "menu guard: title says what must happen first");
+  const guarded1 = core.menuModel({ serverState: "running", port: 17337, autostart: false, hasConfig: true,
+    update: { version: "0.3.0", blockedBySessions: 1 } });
+  eq(Object.fromEntries(guarded1.map((i) => [i.id, i])).update.title,
+     "Update available: v0.3.0 (end 1 session first)", "menu guard: singular wording for one session");
+  const unguarded = core.menuModel({ serverState: "running", port: 17337, autostart: false, hasConfig: true,
+    update: { version: "0.3.0", blockedBySessions: 0 } });
+  eq(Object.fromEntries(unguarded.map((i) => [i.id, i])).update.enabled, true,
+     "menu guard: update enabled with no live sessions");
   eq(byId4.update.enabled, true, "menu: update item enabled");
   const applying = core.menuModel({ serverState: "running", port: 17337, autostart: false, hasConfig: true, update: { version: "0.3.0", applying: true } });
   const byId5 = Object.fromEntries(applying.map((i) => [i.id, i]));

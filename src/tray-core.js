@@ -455,10 +455,18 @@ function menuModel(state) {
     { id: 'copy-token', title: 'Copy token', enabled: state.hasConfig, checked: false },
   ];
   if (state.update && state.update.version) {
+    // Session guard: applying stops the app, which destroys every
+    // session. While sessions with live processes exist, the item
+    // is shown but disabled, saying what must happen first.
+    const blocked = state.update.blockedBySessions || 0;
     items.push({
       id: 'update',
-      title: state.update.applying ? 'Updating…' : `Update available: v${state.update.version}`,
-      enabled: !state.update.applying,
+      title: state.update.applying
+        ? 'Updating…'
+        : blocked > 0
+          ? `Update available: v${state.update.version} (end ${blocked} session${blocked === 1 ? '' : 's'} first)`
+          : `Update available: v${state.update.version}`,
+      enabled: !state.update.applying && blocked === 0,
       checked: false,
     });
   }

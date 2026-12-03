@@ -321,6 +321,22 @@ async function applyUpdate(ctx, log) {
 
   const wasRunning = (await currentState(ctx)).serverState === 'running';
   if (wasRunning) {
+    // Session guard (second line of defence after the tray menu):
+    // stopping the app destroys every session, including work in
+    // progress (an agent CLI, a long build). Ask the running server
+    // how many sessions are live and refuse to proceed while any
+    // exist — or when the count cannot be established at all.
+    const active = await upd.fetchActiveSessionCount({
+      host: ctx.cfg ? ctx.cfg.bind : undefined,
+      port: ctx.cfg ? ctx.cfg.port : core.DEFAULT_PORT,
+      token: ctx.cfg ? ctx.cfg.token : '',
+    });
+    if (active === null) {
+      throw new Error('could not check for running sessions; update aborted, nothing was changed');
+    }
+    if (active > 0) {
+      throw new Error(`update aborted: ${active} session${active === 1 ? ' is' : 's are'} still running; end them and retry — nothing was changed`);
+    }
     await stopServer(ctx);
     // The stop plan can silently fail to stop the server (Issue #11:
     // a launchd-hosted server the pkill fallback cannot match). Never
@@ -663,7 +679,13 @@ async function attachTrayGui(opts) {
     }
     const model = core.menuModel({
       ...guiState(ctx, control),
-      update: updateAvailableVersion ? { version: updateAvailableVersion, applying: updateApplying } : null,
+      update: updateAvailableVersion
+        ? {
+            version: updateAvailableVersion,
+            applying: updateApplying,
+            blockedBySessions: control.activeSessions ? control.activeSessions() : 0,
+          }
+        : null,
     });
     const json = JSON.stringify(model);
     if (json !== lastModelJson) {
