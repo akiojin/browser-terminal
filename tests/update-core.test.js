@@ -300,7 +300,25 @@ async function httpTests() {
 (async () => {
   await httpTests();
   fs.rmSync(tmp, { recursive: true, force: true });
-  console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures + " UPDATE-CORE TEST(S) FAILED");
+  // --- applyOutcomeRecorded (Issue #32) ---------------------------------------------
+{
+  const started = Date.parse("2026-12-03T09:00:00.000Z");
+  eq(upd.applyOutcomeRecorded(null, started), false, "applyOutcome: no result yet");
+  eq(upd.applyOutcomeRecorded({ at: "2026-12-03T08:59:00.000Z", outcome: "failed" }, started), false,
+     "applyOutcome: an older result is not this apply's outcome");
+  eq(upd.applyOutcomeRecorded({ at: "2026-12-03T09:00:30.000Z", outcome: "failed" }, started), true,
+     "applyOutcome: a failure recorded after launch counts");
+  eq(upd.applyOutcomeRecorded({ at: "2026-12-03T09:01:00.000Z", outcome: "updated" }, started), true,
+     "applyOutcome: a success recorded after launch counts");
+  eq(upd.applyOutcomeRecorded({ at: "2026-12-03T08:59:57.000Z", outcome: "failed" }, started), true,
+     "applyOutcome: small clock skew before launch is tolerated");
+  eq(upd.applyOutcomeRecorded({ at: "not-a-date", outcome: "failed" }, started), false,
+     "applyOutcome: unparseable timestamp ignored");
+  eq(upd.applyOutcomeRecorded({ outcome: "failed" }, started), false,
+     "applyOutcome: missing timestamp ignored");
+}
+
+console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures + " UPDATE-CORE TEST(S) FAILED");
   process.exit(failures === 0 ? 0 : 1);
 })();
 

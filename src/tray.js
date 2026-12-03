@@ -616,6 +616,7 @@ async function attachTrayGui(opts) {
     ? persisted.latestVersion
     : null;
   let updateApplying = false;
+  let applyStartedAtMs = 0;
   let checkBackoffUntil = 0;
 
   const initialModel = core.menuModel({ serverState: control.state(), port: control.port() || core.DEFAULT_PORT, autostart: false, hasConfig: true });
@@ -647,6 +648,19 @@ async function attachTrayGui(opts) {
   };
 
   const refresh = async () => {
+    // Issue #32: a detached apply that fails BEFORE stopping this
+    // process (e.g. npm install) leaves the menu on "Updating..."
+    // forever, because nothing here learns the outcome. The worker
+    // persists it in update-result.json — watch for a result at or
+    // after the apply this process launched and clear the flag.
+    if (updateApplying && applyStartedAtMs) {
+      const result = upd.readUpdateResult(ctx.configPath);
+      if (upd.applyOutcomeRecorded(result, applyStartedAtMs)) {
+        updateApplying = false;
+        applyStartedAtMs = 0;
+        console.log(`update: apply finished: ${upd.formatUpdateResult(result)}`);
+      }
+    }
     const model = core.menuModel({
       ...guiState(ctx, control),
       update: updateAvailableVersion ? { version: updateAvailableVersion, applying: updateApplying } : null,
@@ -702,6 +716,7 @@ async function attachTrayGui(opts) {
         case 'update': {
           if (updateApplying) break;
           updateApplying = true;
+          applyStartedAtMs = Date.now();
           lastModelJson = '';
           await refresh();
           try {
@@ -714,6 +729,7 @@ async function attachTrayGui(opts) {
           } catch (e) {
             console.error(`update failed: ${e.message}`);
             updateApplying = false;
+            applyStartedAtMs = 0;
           }
           break;
         }
