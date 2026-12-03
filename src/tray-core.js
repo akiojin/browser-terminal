@@ -466,7 +466,7 @@ function menuModel(state) {
     { id: 'start', title: 'Start server', enabled: !running, checked: false },
     { id: 'stop', title: 'Stop server', enabled: running, checked: false },
     { id: 'autostart', title: 'Start at login', enabled: true, checked: !!state.autostart },
-    { id: 'channel', title: 'Release candidates (RC)', enabled: true, checked: state.channel === 'rc' },
+    { id: 'channel', title: 'Developer mode', enabled: true, checked: state.channel === 'rc' },
     { id: 'quit', title: 'Quit', enabled: true, checked: false },
   );
   return items;
