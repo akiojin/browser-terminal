@@ -21,6 +21,7 @@
     --accent-ink: #08111d;
     --ok: #3fb950;
     --danger: #f85149;
+    --warn: #d29922;
     --err-bg: #2d1418;
     --err-border: #5c232a;
     --err-text: #ffb8bd;
@@ -30,14 +31,31 @@
            "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", sans-serif;
          background: var(--bg); color: var(--text); display: flex; flex-direction: column;
          height: 100vh; height: 100dvh; }
-  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  header { display: flex; flex-direction: column; gap: 8px;
            padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
            font-size: 13px; color: var(--muted); }
+  .hrow { display: flex; gap: 8px; align-items: center; min-height: 30px; }
+  .hrow + .hrow { border-top: 1px solid var(--border); padding-top: 8px; }
+  .chip { font-size: 11px; padding: 1px 7px; border-radius: 999px;
+          border: 1px solid var(--warn, #d29922); color: var(--warn, #d29922); white-space: nowrap; }
+  .chip[hidden] { display: none; }
+  .keys { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+          -webkit-mask-image: linear-gradient(to right, #000 92%, transparent);
+          mask-image: linear-gradient(to right, #000 92%, transparent); }
+  .keys::-webkit-scrollbar { display: none; }
+  .keys button { flex: none; }
+  button:disabled { opacity: 0.38; cursor: default; }
+  button:disabled:hover { background: var(--btn-bg); }
+  #kill { color: var(--err-text); border-color: var(--err-border); }
+  @media (max-width: 560px) {
+    #cwd { display: none; }
+    #new .opt { display: none; }
+    #sessions { flex: 1; min-width: 0; max-width: none; }
+  }
   header .dot { width: 9px; height: 9px; border-radius: 50%; background: #6e7787; display: inline-block;
                 flex: none; box-shadow: 0 0 0 3px rgba(138, 148, 163, 0.14); }
   header .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.16); }
   header .dot.off { background: var(--danger); box-shadow: 0 0 0 3px rgba(248, 81, 73, 0.16); }
-  #status { color: var(--text); font-weight: 500; }
   #cwd { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
          font-size: 12px; color: var(--muted); max-width: 38ch; overflow: hidden;
          text-overflow: ellipsis; white-space: nowrap; }
@@ -91,29 +109,33 @@
   #errdismiss { background: transparent; border: 0; color: var(--err-text);
                 padding: 0 0.2em; font-size: 14px; line-height: 1; }
   #errdismiss:hover { background: transparent; color: #fff; }
+  #errreconnect { margin-left: auto; flex: none; background: #4a2126; color: var(--err-text);
+                  border: 1px solid var(--err-border); }
+  #errreconnect:hover { background: #5c2a30; }
   .grow { flex: 1; }
 </style>
 </head>
 <body>
 <header>
-  <span id="dot" class="dot"></span>
-  <span id="status">connecting…</span>
-  <span>session:</span>
-  <select id="sessions"></select>
-  <button id="attach">Attach</button>
-  <button id="new">New session</button>
-  <span id="cwd" title="Current directory of the attached session"></span>
-  <span class="grow"></span>
-  <button id="ctrlc" title="Send Ctrl-C">Ctrl-C</button>
-  <button id="ctrld" title="Send Ctrl-D (EOF)">Ctrl-D</button>
-  <button id="clear">Clear</button>
-  <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
-  <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
-  <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
-  <button id="reconnect">Reconnect</button>
-  <button id="kill">Kill session</button>
+  <div class="hrow">
+    <span id="dot" class="dot" role="img" aria-label="connecting" title="connecting"></span>
+    <span id="chip" class="chip" hidden>exited</span>
+    <select id="sessions" aria-label="session"></select>
+    <span class="grow"></span>
+    <span id="cwd" title="Current directory of the attached session"></span>
+    <button id="new">New<span class="opt"> session</span></button>
+  </div>
+  <div class="hrow keys">
+    <button id="ctrlc" title="Send Ctrl-C">Ctrl-C</button>
+    <button id="ctrld" title="Send Ctrl-D (EOF)">Ctrl-D</button>
+    <button id="clear">Clear</button>
+    <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
+    <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
+    <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
+    <button id="kill">Kill session</button>
+  </div>
 </header>
-<div id="errbar" role="alert"><span id="errtext"></span><button id="errdismiss" title="Dismiss">×</button></div>
+<div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
 <div id="termwrap">
   <div id="term"></div>
   <div id="sbthumb"></div>
@@ -811,16 +833,17 @@ function formatSessionError(message) {
 }
 function sessionSelectValue(sessions, currentId, previousValue) {
   // Which option the session <select> shows after a list refresh.
-  // The 5s poll rebuilds the options; without this, a selection the
-  // user just made (a different shell they are about to Attach to)
-  // was silently reset to the attached session, and Attach connected
-  // to the session they were already on (Issue #15). Preserve the
-  // user's pick while it still exists; otherwise show the attached
-  // session, else the first entry.
+  // Selecting a shell now switches to it immediately (no Attach step),
+  // so the select always mirrors the attached session: the current
+  // session wins. The previous value is only a bridge for the moment
+  // before the first attach lands (currentId not in the list yet);
+  // the first entry is the last resort. (Before the instant switch,
+  // the user's pending pick had to survive refreshes — Issue #15;
+  // that state no longer exists.)
   if (!Array.isArray(sessions) || sessions.length === 0) return null;
   const has = (id) => !!id && sessions.some((s) => s && s.id === id);
-  if (has(previousValue)) return previousValue;
   if (has(currentId)) return currentId;
+  if (has(previousValue)) return previousValue;
   const first = sessions.find((s) => s && s.id);
   return first ? first.id : null;
 }
@@ -1668,7 +1691,7 @@ function measure() {
 
 // --- WebSocket --------------------------------------------------------------
 const dot = document.getElementById("dot");
-const statusEl = document.getElementById("status");
+const chipEl = document.getElementById("chip");
 const cwdEl = document.getElementById("cwd");
 function setCwd(cwd) {
   cwdEl.textContent = formatCwdLabel(cwd);
@@ -1700,9 +1723,29 @@ function applyErrorBar(text) {
 }
 document.getElementById("errdismiss").onclick = () => applyErrorBar("");
 let ws = null;
+let linkOn = null;        // last setStatus state: true on, false off, null busy
+let currentAlive = false; // the attached session's shell is still running
+function updateControlStates() {
+  // Input-sending controls are meaningless on a dead or disconnected
+  // session; disable them instead of letting clicks go nowhere.
+  const canInput = linkOn === true && currentAlive;
+  for (const id of ["ctrlc", "ctrld", "paste"]) {
+    document.getElementById(id).disabled = !canInput;
+  }
+  document.getElementById("kill").disabled = !sessionId;
+}
 function setStatus(text, on) {
-  statusEl.textContent = text;
+  // The header shows the connection state as the dot's color only;
+  // the full text survives as the dot's tooltip / accessible label,
+  // and an exited shell gets its chip next to the select.
   dot.className = "dot " + (on === true ? "on" : on === false ? "off" : "");
+  dot.title = text || "";
+  dot.setAttribute("aria-label", text || "");
+  linkOn = on;
+  const exited = on === true && /\(exited\)/.test(text || "");
+  currentAlive = on === true && !exited;
+  chipEl.hidden = !exited;
+  updateControlStates();
 }
 // --- Reconnect / session recovery -------------------------------------------
 // Sessions live only in the server's memory, so a server restart (or an
@@ -2059,16 +2102,26 @@ async function refreshSessions() {
       if (s.id === sessionId && s.alive) setCwd(s.cwd || "");
       sel.appendChild(opt);
     }
+    const cur = list.find((s) => s && s.id === sessionId);
+    if (cur) {
+      currentAlive = !!cur.alive;
+      chipEl.hidden = !!cur.alive || linkOn !== true;
+      updateControlStates();
+    }
   } catch (e) {}
 }
 // Poll the session list so the cwd label follows `cd` in the shell even
 // when the shell does not emit OSC 7 (the server reads the cwd from the
 // OS in that case).
 setInterval(refreshSessions, 5000);
-document.getElementById("attach").onclick = () => {
-  const sel = document.getElementById("sessions");
-  if (sel.value) { sessionId = sel.value; errorAlertArmed = true; resetRecovery(); connect(); }
-};
+document.getElementById("sessions").addEventListener("change", (ev) => {
+  // Selecting a shell switches to it immediately; there is no
+  // separate Attach step.
+  const id = ev.target.value;
+  if (id && id !== sessionId) {
+    sessionId = id; errorAlertArmed = true; resetRecovery(); connect();
+  }
+});
 document.getElementById("new").onclick = () => {
   window.open("/?token=" + encodeURIComponent(token) + "&session=new", "_blank");
 };
@@ -2202,7 +2255,7 @@ document.getElementById("shot").onclick = (ev) => {
   }, "image/png");
   ime.focus({ preventScroll: true });
 };
-document.getElementById("reconnect").onclick = () => {
+document.getElementById("errreconnect").onclick = () => {
   // Same recovery path as the automatic one: a dead id goes through the
   // list fallback instead of repeating the doomed connect.
   errorAlertArmed = true;
