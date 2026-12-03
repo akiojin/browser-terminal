@@ -135,5 +135,15 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
   ok(/not found/.test(nothing.message), "plan: missing-helper error says what was looked for");
 }
 
+// --- trayIconFile ------------------------------------------------------------------
+{
+  eq(protocol.trayIconFile("darwin", false), "tray-icon-macos.png", "icon: darwin base");
+  eq(protocol.trayIconFile("darwin", true), "tray-icon-macos-update.png", "icon: darwin badge variant");
+  eq(protocol.trayIconFile("win32", false), "tray-icon.ico", "icon: win32 base");
+  eq(protocol.trayIconFile("win32", true), "tray-icon-update.ico", "icon: win32 badge variant");
+  eq(protocol.trayIconFile("linux", false), "tray-icon.png", "icon: linux base");
+  eq(protocol.trayIconFile("linux", true), "tray-icon-update.png", "icon: linux badge variant");
+}
+
 console.log(failures === 0 ? "\nALL TRAY-PROTOCOL TESTS PASSED" : "\n" + failures + " TRAY-PROTOCOL TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

@@ -108,5 +108,52 @@ const assets = path.join(__dirname, "..", "assets");
     "ico: embeds the colour PNG");
 }
 
+// --- update-badge variants ---------------------------------------------------------
+{
+  // macOS template badge: same template rules (RGB black, alpha
+  // artwork), plus a solid disc in the top-right with the "!"
+  // knocked out of it (transparent pixels inside the disc area).
+  const base = decodePng(path.join(assets, "tray-icon-macos.png"));
+  const badged = decodePng(path.join(assets, "tray-icon-macos-update.png"));
+  eq(badged.width, 36, "macos badge icon: 36 px wide");
+  let nonBlack = 0;
+  for (let i = 0; i < badged.px.length; i += 4) {
+    if (badged.px[i] !== 0 || badged.px[i + 1] !== 0 || badged.px[i + 2] !== 0) nonBlack++;
+  }
+  eq(nonBlack, 0, "macos badge icon: RGB is black everywhere (template image)");
+  const aB = (x, y) => badged.px[(y * badged.width + x) * 4 + 3];
+  const aBase = (x, y) => base.px[(y * base.width + x) * 4 + 3];
+  // Badge centre is around (27, 9) at 36 px: the disc's left part is
+  // solid there while the base icon is transparent at that spot.
+  ok(aB(23, 9) === 255 && aBase(23, 9) === 0, "macos badge icon: solid disc appears in the top-right");
+  // The knocked-out bang: some pixel inside the disc is transparent
+  // in the badged icon.
+  let hole = 0;
+  for (let y = 4; y <= 14; y++) for (let x = 24; x <= 30; x++) if (aB(x, y) === 0) hole++;
+  ok(hole > 0, "macos badge icon: the bang is knocked out of the disc");
+
+  // Colour badge: opaque, with orange disc pixels the base lacks.
+  const cBase = decodePng(path.join(assets, "tray-icon.png"));
+  const cBadged = decodePng(path.join(assets, "tray-icon-update.png"));
+  eq(cBadged.width, 32, "colour badge icon: 32 px wide");
+  const isOrange = (px, i) => px[i] > 200 && px[i + 1] >= 80 && px[i + 1] <= 180 && px[i + 2] < 80 && px[i + 3] === 255;
+  let orangeBase = 0;
+  let orangeBadged = 0;
+  let whiteBang = 0;
+  for (let i = 0; i < cBase.px.length; i += 4) if (isOrange(cBase.px, i)) orangeBase++;
+  for (let i = 0; i < cBadged.px.length; i += 4) {
+    if (isOrange(cBadged.px, i)) orangeBadged++;
+    if (cBadged.px[i] === 255 && cBadged.px[i + 1] === 255 && cBadged.px[i + 2] === 255) whiteBang++;
+  }
+  eq(orangeBase, 0, "colour icon: base has no orange (badge colour is unique)");
+  ok(orangeBadged > 20, "colour badge icon: orange disc present");
+  ok(whiteBang > 0, "colour badge icon: white bang present");
+
+  const ico = fs.readFileSync(path.join(assets, "tray-icon-update.ico"));
+  eq(ico.readUInt16LE(2), 1, "badge ico: type is icon");
+  eq(ico.subarray(ico.readUInt32LE(18)).equals(fs.readFileSync(path.join(assets, "tray-icon-update.png"))), true,
+    "badge ico: embeds the badged colour PNG");
+}
+
 console.log(failures === 0 ? "\nALL TRAY-ICON TESTS PASSED" : "\n" + failures + " TRAY-ICON TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
