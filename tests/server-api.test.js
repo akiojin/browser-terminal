@@ -272,15 +272,17 @@ async function mainSuite() {
     });
     ok(families, "api: transcript strips OSC-ST, charset and ESC-char sequences");
 
-    // cwd follows the shell (Linux /proc readback).
+    // cwd follows the shell (Linux /proc readback; macOS lsof, where
+    // /tmp resolves to /private/tmp).
+    const expectedCwd = process.platform === "darwin" ? "/private/tmp" : "/tmp";
     await req(s, "POST", "/api/exec", { body: { token: s.token, session: sid, command: "cd /tmp" } });
     const cwdSeen = await waitFor(async () => {
       const r = await req(s, "GET", "/sessions", { token: s.token });
       const list = await r.json();
       const mine = list.find((x) => x.id === sid);
-      return mine && mine.cwd === "/tmp" ? mine : null;
+      return mine && mine.cwd === expectedCwd ? mine : null;
     });
-    ok(cwdSeen, "sessions: cwd follows cd via /proc");
+    ok(cwdSeen, "sessions: cwd follows cd via OS readback");
 
     // OSC 7 in the output updates the cwd and notifies WS clients.
     // (On Linux the /sessions list shows the /proc cwd, which wins on
@@ -374,10 +376,12 @@ async function mainSuite() {
     c1.ws.send("echo audit-me-now\r");
     ok(await waitFor(() => c1.output.includes("audit-me-now") || null), "ws: line for audit produced output");
 
-    // Backspace edits the pending line before it is audited: the
-    // shell (and the audit log) see "aZ", not "abc".
-    c1.ws.send("abc\x7f\x7fZ\r");
-    ok(await waitFor(() => c1.output.includes("aZ") || null), "ws: backspace-edited line reaches the shell");
+    // Backspace edits the pending line before it runs: typed as
+    // "echo abc<DEL><DEL>Z", the executed command is "echo aZ" and its
+    // stdout is the clean "aZ" on any shell (the raw echo-back of the
+    // editing itself is line-editor specific, so assert on stdout).
+    c1.ws.send("echo abc\x7f\x7fZ\r");
+    ok(await waitFor(() => c1.output.includes("\naZ") || c1.output.includes("aZ\r") || null), "ws: backspace-edited line reaches the shell");
 
     // An abruptly terminated client exercises the server-side
     // error/close cleanup without disturbing other sessions.

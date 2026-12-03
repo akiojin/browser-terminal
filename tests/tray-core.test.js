@@ -25,7 +25,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-"));
   eq(core.defaultConfigPath("darwin", {}, "/Users/u"),
      "/Users/u/Library/Application Support/browser-terminal/config.toml", "config path: darwin");
   eq(core.defaultConfigPath("win32", { APPDATA: "C:\\Users\\u\\AppData\\Roaming" }, "C:\\Users\\u"),
-     path.join("C:\\Users\\u\\AppData\\Roaming", "browser-terminal", "config.toml"), "config path: win32 APPDATA");
+     path.win32.join("C:\\Users\\u\\AppData\\Roaming", "browser-terminal", "config.toml"), "config path: win32 APPDATA");
   eq(core.defaultConfigPath("linux", { XDG_CONFIG_HOME: "/xdg" }, "/home/u"),
      "/xdg/browser-terminal/config.toml", "config path: linux XDG");
   eq(core.defaultConfigPath("linux", {}, "/home/u"),
