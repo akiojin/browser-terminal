@@ -34,6 +34,16 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
   eq(upd.isNewerVersion("0.3.0", "0.2.0"), true, "isNewer: true");
   eq(upd.isNewerVersion("0.2.0", "0.2.0"), false, "isNewer: same is not newer");
   eq(upd.isNewerVersion(null, "0.2.0"), false, "isNewer: null is not newer");
+
+  // Prerelease (RC) ordering: rc.N sorts below its final, above the
+  // previous final, and by N among RCs of the same version.
+  eq(upd.compareVersions("0.3.8-rc.2", "0.3.8-rc.1"), 1, "compare rc: higher N is newer");
+  eq(upd.compareVersions("0.3.8-rc.1", "0.3.8-rc.2"), -1, "compare rc: lower N is older");
+  eq(upd.compareVersions("0.3.8-rc.1", "0.3.8-rc.1"), 0, "compare rc: same RC is equal");
+  eq(upd.compareVersions("0.3.8", "0.3.8-rc.9"), 1, "compare rc: final beats any RC");
+  eq(upd.compareVersions("0.3.8-rc.1", "0.3.7"), 1, "compare rc: RC beats previous final");
+  eq(upd.compareVersions("0.3.8-rc.1", "0.3.8"), -1, "compare rc: RC is below its final");
+  eq(upd.isNewerVersion("0.3.8-rc.1", "0.3.8"), false, "isNewer rc: RC is not newer than its final");
 }
 
 // --- release parsing ------------------------------------------------------------
@@ -56,6 +66,22 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
   eq(info.codeAsset.name, "browser-terminal-v0.3.0.tar.gz", "release: bundle asset picked by name");
   eq(info.codeAsset.size, 12345, "release: asset size");
   eq(info.codeAsset.digest, "a".repeat(64), "release: sha256 digest extracted");
+  const rcInfo = upd.releaseInfo({
+    tag_name: "v0.3.8-rc.2",
+    prerelease: true,
+    assets: [{
+      name: "browser-terminal-v0.3.8-rc.2.tar.gz",
+      browser_download_url: "https://example.invalid/browser-terminal-v0.3.8-rc.2.tar.gz",
+      size: 999,
+    }],
+  });
+  eq(rcInfo.version, "0.3.8-rc.2", "release rc: version keeps the rc suffix");
+  eq(rcInfo.prerelease, true, "release rc: prerelease flagged");
+  eq(rcInfo.codeAsset.name, "browser-terminal-v0.3.8-rc.2.tar.gz", "release rc: bundle asset picked by full version name");
+  eq(info.prerelease, false, "release: final is not a prerelease");
+  eq(upd.updateAvailability("0.3.8-rc.1", rcInfo), "update", "availability rc: newer RC -> update");
+  eq(upd.updateAvailability("0.3.8-rc.2", upd.releaseInfo({ tag_name: "v0.3.8", assets: release.assets.map(a => ({ ...a, name: "browser-terminal-v0.3.8.tar.gz" })) })), "update", "availability rc: final after RC -> update (promotion)");
+
   eq(upd.updateAvailability("0.2.0", info), "update", "availability: newer + asset -> update");
   eq(upd.updateAvailability("0.3.0", info), "current", "availability: same -> current");
   eq(upd.updateAvailability("0.4.0", info), "current", "availability: older release -> current");
@@ -71,7 +97,10 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
 
 // --- settings + scheduling -------------------------------------------------------
 {
-  deepEq(upd.updateSettings(null), { enabled: true, intervalMs: 1 * 3600 * 1000 }, "settings: defaults");
+  deepEq(upd.updateSettings(null), { enabled: true, intervalMs: 1 * 3600 * 1000, channel: "stable" }, "settings: defaults");
+  eq(upd.updateSettings({ update_channel: "rc" }).channel, "rc", "settings: update_channel=rc opts into RCs");
+  eq(upd.updateSettings({ update_channel: "stable" }).channel, "stable", "settings: explicit stable");
+  eq(upd.updateSettings({ update_channel: "beta" }).channel, "stable", "settings: unknown channel falls back to stable");
   eq(upd.updateSettings({ update_check: false }).enabled, false, "settings: update_check=false disables");
   eq(upd.updateSettings({ update_check: true }).enabled, true, "settings: explicit on");
   eq(upd.updateSettings({ update_interval_hours: 6 }).intervalMs, 6 * 3600 * 1000, "settings: interval hours");
@@ -87,7 +116,9 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
   const cfgPath = path.join(tmp, "config.toml");
   deepEq(upd.loadUpdateSettings(cfgPath), upd.updateSettings(null), "settings: missing file -> defaults");
   fs.writeFileSync(cfgPath, "port = 17337\nupdate_check = false\nupdate_interval_hours = 12\n");
-  deepEq(upd.loadUpdateSettings(cfgPath), { enabled: false, intervalMs: 12 * 3600 * 1000 }, "settings: read from config.toml");
+  deepEq(upd.loadUpdateSettings(cfgPath), { enabled: false, intervalMs: 12 * 3600 * 1000, channel: "stable" }, "settings: read from config.toml");
+  fs.writeFileSync(cfgPath, 'update_channel = "rc"\n');
+  eq(upd.loadUpdateSettings(cfgPath).channel, "rc", "settings: channel read from config.toml");
   fs.writeFileSync(cfgPath, "this is not = valid = toml =");
   deepEq(upd.loadUpdateSettings(cfgPath), upd.updateSettings(null), "settings: broken TOML -> defaults, no throw");
 }
@@ -142,6 +173,15 @@ async function httpTests() {
         res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"name":"browser-terminal","version":"9.9.9"}');
       } else { res.writeHead(401); res.end(); }
     }
+    else if (pathname === "/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([
+        { tag_name: "v0.3.9-rc.1", prerelease: true, draft: true, assets: [{ name: "browser-terminal-v0.3.9-rc.1.tar.gz", browser_download_url: "http://127.0.0.1/bundle", size: 3 }] },
+        { tag_name: "v0.3.8-rc.1", prerelease: true, assets: [{ name: "browser-terminal-v0.3.8-rc.1.tar.gz", browser_download_url: "http://127.0.0.1/bundle", size: 3 }] },
+        { tag_name: "v0.3.8-rc.2", prerelease: true, assets: [{ name: "browser-terminal-v0.3.8-rc.2.tar.gz", browser_download_url: "http://127.0.0.1/bundle", size: 3 }] },
+        { tag_name: "v0.3.7", prerelease: false, assets: [{ name: "browser-terminal-v0.3.7.tar.gz", browser_download_url: "http://127.0.0.1/bundle", size: 3 }] },
+      ]));
+    }
     else if (pathname === "/boom") { res.writeHead(500); res.end(); }
     else if (pathname === "/badjson") { res.writeHead(200, { "Content-Type": "application/json" }); res.end("this is not json"); }
     else if (pathname === "/dl-redir") { res.writeHead(302, { Location: "/bundle" }); res.end(); }
@@ -159,6 +199,14 @@ async function httpTests() {
   eq(viaRedirect.version, "9.9.9", "http: redirect followed");
   eq(await upd.fetchLatestRelease({ url: `${base}/missing`, request: http.request }), null,
      "http: 404 (no releases yet) -> null, not an error");
+
+  // RC channel: the list endpoint, newest version wins regardless of
+  // list order, drafts are excluded even when newer.
+  const rcPicked = await upd.fetchLatestRelease({ channel: "rc", listUrl: `${base}/list`, request: http.request });
+  eq(rcPicked.version, "0.3.8-rc.2", "http rc: newest non-draft release picked from the list");
+  eq(rcPicked.prerelease, true, "http rc: picked release is the RC");
+  eq(await upd.fetchLatestRelease({ channel: "rc", listUrl: `${base}/missing`, request: http.request }), null,
+     "http rc: 404 on the list -> null, not an error");
   let threw = false;
   try { await upd.fetchLatestRelease({ url: `${base}/boom`, request: http.request }); } catch (_) { threw = true; }
   ok(threw, "http: 500 rejects");

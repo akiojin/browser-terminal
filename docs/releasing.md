@@ -2,9 +2,27 @@
 
 Releases are the update channel for installed copies (Issue #4). The
 tray checks GitHub Releases, offers a newer version in its menu, and
-applies it only when the user picks it. This document is the manual
-release procedure; automating it with GitHub Actions is a follow-up
-(the workflow scope for pushing workflow files is handled separately).
+applies it only when the user picks it. Releases are automated with GitHub Actions (see below); the manual
+procedure further down is the fallback.
+
+## Branch layout and release flow (Git Flow, light)
+
+- `main` — released code only. `develop` — integration branch and
+  the repository default; it always carries the *next* version in
+  `package.json`. Work happens on `feature/*` branches into develop.
+- Every push to develop publishes a **release candidate**: the
+  RC workflow tags `v<version>-rc.N` (N counting up per version) and
+  attaches the bundle to a prerelease. The bundle is stamped with
+  the full RC version, so an installed RC reports e.g. `0.3.8-rc.1`.
+- Installed copies on the default `stable` channel never see RCs
+  (the update check reads `/releases/latest`). An install opts into
+  RCs with `update_channel = "rc"` in config.toml; its checks then
+  consider the newest release overall, RCs included, and the final
+  release is offered as the promotion over its RCs.
+- Promotion: merge develop into main and tag `v<version>`; the
+  release workflow publishes the full release. Once the final tag
+  exists, RC publishing for that version stops until `package.json`
+  on develop is bumped.
 
 ## Versioning
 
@@ -102,6 +120,7 @@ release procedure; automating it with GitHub Actions is a follow-up
 ```toml
 update_check = true          # automatic checks on/off (default true)
 update_interval_hours = 1    # check interval (default 1, minimum 1)
+update_channel = "stable"    # "rc" also offers release candidates
 ```
 
 A manual check (`node src/tray.js update`, or the tray's own first

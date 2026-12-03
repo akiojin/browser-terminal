@@ -406,6 +406,8 @@ scrollback_bytes = 262144 # raw scrollback kept per session
 idle_timeout_minutes = 0  # close sessions with no input/output this long; 0 = never
 update_check = true       # tray checks GitHub Releases for new versions
 update_interval_hours = 1  # how often it checks (minimum 1)
+update_channel = "stable"  # "stable" (default): full releases only;
+                           # "rc": release candidates are offered too
 ```
 
 The UI header shows the attached session's current working directory
