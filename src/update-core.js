@@ -294,6 +294,20 @@ function formatUpdateResult(result) {
   return `last update: ${result.outcome}${detail} (${when})`;
 }
 
+// Has a detached apply that started at startedAtMs reached its
+// recorded outcome? The worker persists update-result.json when it
+// finishes (success OR failure); the tray watches for a result at
+// or after the apply it launched so a failure that happens before
+// the app is stopped still clears the menu's "Updating..." state
+// (Issue #32). A small skew tolerates clock granularity between
+// the launcher and the worker.
+function applyOutcomeRecorded(result, startedAtMs) {
+  if (!result || typeof result.at !== 'string') return false;
+  const at = Date.parse(result.at);
+  if (!Number.isFinite(at) || !Number.isFinite(startedAtMs)) return false;
+  return at >= startedAtMs - 5000;
+}
+
 function readUpdateState(configPath, fsImpl) {
   const f = fsImpl || fs;
   try {
@@ -563,6 +577,7 @@ module.exports = {
   updateLogPath,
   parseUpdateResult,
   readUpdateResult,
+  applyOutcomeRecorded,
   writeUpdateResult,
   formatUpdateResult,
   parseUpdateState,
