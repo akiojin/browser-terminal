@@ -690,7 +690,7 @@ async function attachTrayGui(opts) {
           // reflects the new channel without waiting for the timer.
           const now = upd.loadUpdateSettings(ctx.configPath).channel;
           const next = upd.setUpdateChannel(ctx.configPath, now === 'rc' ? 'stable' : 'rc');
-          console.log(`update channel: ${next}`);
+          console.log(`developer mode ${next === 'rc' ? 'on' : 'off'} (update channel: ${next})`);
           try {
             const { availability, info } = await checkLatest(ctx);
             updateAvailableVersion = availability === 'update' ? info.version : null;

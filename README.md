@@ -406,7 +406,9 @@ scrollback_bytes = 262144 # raw scrollback kept per session
 idle_timeout_minutes = 0  # close sessions with no input/output this long; 0 = never
 update_check = true       # tray checks GitHub Releases for new versions
 update_interval_hours = 1  # how often it checks (minimum 1)
-update_channel = "stable"  # "stable" (default): full releases only;
+update_channel = "stable"  # "stable" (default): full releases only.
+  # The tray's "Developer mode" toggle flips this between "stable"
+  # and "rc": developer mode on = release candidates are offered too.
                            # "rc": release candidates are offered too
 ```
 
