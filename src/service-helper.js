@@ -78,13 +78,13 @@ WantedBy=default.target
 // guidance } — commands are argv arrays, run in order.
 function servicePlan(platform, opts) {
   if (platform === 'darwin') {
-    const filePath = path.join(opts.homeDir, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
+    const filePath = path.posix.join(opts.homeDir, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
     return {
       supported: true,
       filePath,
       contents: launchAgentPlist({
         ...opts,
-        logPath: path.join(opts.homeDir, 'Library', 'Logs', 'browser-terminal.log'),
+        logPath: path.posix.join(opts.homeDir, 'Library', 'Logs', 'browser-terminal.log'),
       }),
       loadCommands: [['launchctl', 'unload', filePath], ['launchctl', 'load', filePath]],
       unloadCommands: [['launchctl', 'unload', filePath]],
@@ -92,7 +92,7 @@ function servicePlan(platform, opts) {
     };
   }
   if (platform === 'linux') {
-    const filePath = path.join(opts.homeDir, '.config', 'systemd', 'user', SYSTEMD_UNIT_NAME);
+    const filePath = path.posix.join(opts.homeDir, '.config', 'systemd', 'user', SYSTEMD_UNIT_NAME);
     return {
       supported: true,
       filePath,
