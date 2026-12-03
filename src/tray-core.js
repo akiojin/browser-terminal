@@ -21,6 +21,11 @@ const DEFAULT_PORT = 17337;
 const DEFAULT_BIND = '127.0.0.1';
 const WINDOWS_TASK_NAME = 'browser-terminal';
 const WINDOWS_VBS_NAME = 'start-browser-terminal.vbs';
+// Per-user registry autostart (Issue #38): the fallback when Task
+// Scheduler refuses schtasks /create. The value the fallback writes
+// launches the same VBS wrapper as the task does.
+const WINDOWS_RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+const WINDOWS_RUN_VALUE_NAME = WINDOWS_TASK_NAME;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -140,12 +145,25 @@ function clipboardCommand(platform) {
 // cannot hide a console window by itself, so the task runs wscript.exe
 // on this VBS, which starts node with window style 0 (hidden). This
 // matches how browser-terminal is already run on Windows in practice.
+//
+// The Run argument is built as ONE VBScript string literal whose
+// value is the full command line (each path double-quoted inside
+// it). The previous generator quoted each path as its own literal,
+// producing two adjacent string literals — a VBScript syntax error
+// that made wscript die instantly, so the wrapper never launched
+// anything (Issue #39). opts.args appends extra arguments (the
+// start plan passes --config <path>, Issue #24): flags stay bare,
+// values that are paths or contain whitespace are quoted.
 function windowsVbsContents(opts) {
-  const q = (p) => `"${String(p).replace(/"/g, '""')}"`;
-  const cmd = `${q(q(opts.nodePath))} ${q(q(opts.serverPath))}`;
+  const qArg = (a) => {
+    const s = String(a);
+    return s === '' || /[\s"\\]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+  };
+  const cmdline = [`"${opts.nodePath}"`, `"${opts.serverPath}"`, ...(opts.args || []).map(qArg)].join(' ');
+  const literal = `"${cmdline.replace(/"/g, '""')}"`;
   return [
     'Set sh = CreateObject("WScript.Shell")',
-    `sh.Run ${cmd}, 0, False`,
+    `sh.Run ${literal}, 0, False`,
     '',
   ].join('\r\n');
 }
@@ -158,21 +176,33 @@ function windowsVbsPath(configPath) {
 
 // Task Scheduler plan for Windows autostart.
 // enable: write the VBS file, then (re)create the logon task (/F makes
-// re-enabling idempotent, so toggling never stacks tasks).
-// disable: delete the task and remove the VBS file.
+// re-enabling idempotent, so toggling never stacks tasks). Where
+// schtasks /create is refused — observed on a real machine: "Access
+// is denied" for the user's own logon task — the create command
+// carries a fallback that registers the per-user Run key instead
+// (Issue #38): same wrapper, no elevation needed.
+// disable: delete the task, delete the Run value, remove the VBS.
+// Detection asks both registrations (queryCommand / runQueryCommand).
 function windowsAutostartPlan(opts) {
   const vbsPath = windowsVbsPath(opts.configPath);
   return {
     taskName: WINDOWS_TASK_NAME,
     vbsPath,
     vbsContents: windowsVbsContents(opts),
+    runKeyPath: WINDOWS_RUN_KEY,
+    runValueName: WINDOWS_RUN_VALUE_NAME,
     enableCommands: [
-      { argv: ['schtasks', '/create', '/tn', WINDOWS_TASK_NAME, '/tr', `wscript.exe "${vbsPath}"`, '/sc', 'onlogon', '/f'], allowFail: false },
+      { argv: ['schtasks', '/create', '/tn', WINDOWS_TASK_NAME, '/tr', `wscript.exe "${vbsPath}"`, '/sc', 'onlogon', '/f'], allowFail: false,
+        fallbackCommands: [
+          { argv: ['reg', 'add', WINDOWS_RUN_KEY, '/v', WINDOWS_RUN_VALUE_NAME, '/t', 'REG_SZ', '/d', `wscript.exe "${vbsPath}"`, '/f'], allowFail: false },
+        ] },
     ],
     disableCommands: [
       { argv: ['schtasks', '/delete', '/tn', WINDOWS_TASK_NAME, '/f'], allowFail: true },
+      { argv: ['reg', 'delete', WINDOWS_RUN_KEY, '/v', WINDOWS_RUN_VALUE_NAME, '/f'], allowFail: true },
     ],
     queryCommand: { argv: ['schtasks', '/query', '/tn', WINDOWS_TASK_NAME], allowFail: true },
+    runQueryCommand: { argv: ['reg', 'query', WINDOWS_RUN_KEY, '/v', WINDOWS_RUN_VALUE_NAME], allowFail: true },
   };
 }
 
@@ -180,7 +210,8 @@ function windowsAutostartPlan(opts) {
 
 // Is login autostart currently registered? macOS/Linux follow the
 // existing service helper's semantics (the unit file is present);
-// Windows asks Task Scheduler via the query command's exit code.
+// Windows asks Task Scheduler and the Run key via the query
+// commands' exit codes.
 // deps: { existsSync(path), runQuery(argv) -> exitCode }
 //
 // opts.programPath overrides which script the unit runs. The legacy
@@ -200,7 +231,12 @@ function autostartPlan(platform, opts) {
 function autostartEnabled(platform, opts, deps) {
   const plan = autostartPlan(platform, opts);
   if (plan.kind === 'unit-file') return deps.existsSync(plan.filePath);
-  if (plan.kind === 'schtasks') return deps.runQuery(plan.queryCommand.argv) === 0;
+  if (plan.kind === 'schtasks') {
+    // Windows registers through the scheduled task OR the Run-key
+    // fallback (Issue #38); either one means autostart is on.
+    return deps.runQuery(plan.queryCommand.argv) === 0 ||
+           deps.runQuery(plan.runQueryCommand.argv) === 0;
+  }
   return false;
 }
 
@@ -220,7 +256,17 @@ function autostartMode(platform, opts, deps) {
     return contents.includes('tray.js') ? 'tray' : 'server';
   }
   if (plan.kind === 'schtasks') {
-    if (deps.runQuery(plan.queryCommand.argv) !== 0) return 'off';
+    const taskRegistered = deps.runQuery(plan.queryCommand.argv) === 0;
+    const runRegistered = deps.runQuery(plan.runQueryCommand.argv) === 0;
+    if (!taskRegistered && !runRegistered) return 'off';
+    if (!taskRegistered) {
+      // Run-key-only registration (Issue #38): autostart is on, but
+      // there is no scheduled task for Start/Stop to delegate to —
+      // report 'tray', never 'server', so server control takes the
+      // direct detached route instead of running schtasks /run|/end
+      // against a task that does not exist.
+      return 'tray';
+    }
     let vbs = '';
     try { vbs = deps.readFileSync(plan.vbsPath); } catch (_) { /* no wrapper: legacy/manual task */ }
     return vbs.includes('tray.js') ? 'tray' : 'server';
@@ -268,7 +314,9 @@ function autostartSetCommands(platform, opts, enable, mode) {
 // - Otherwise start = spawn the server detached; stop = the documented
 //   process kill for the platform.
 // Returns { commands: [{argv, allowFail}], spawn: null | {command,
-// args, logPath} }.
+// args, logPath, writeFile?} } — spawn.writeFile ({path, contents})
+// is written by the caller before spawning (the Windows VBS start,
+// Issue #37).
 // The Issue #8 server registration on macOS uses its own LaunchAgent
 // label (the server runs directly; the tray is its companion). It is
 // a separate plist from the tray-era LAUNCHD_LABEL registration, so
@@ -318,6 +366,29 @@ function serverControlPlan(platform, action, opts) {
       return { commands: [
         { argv: ['schtasks', '/run', '/tn', WINDOWS_TASK_NAME], allowFail: false },
       ], spawn: null };
+    }
+    if (platform === 'win32' && opts.configPath) {
+      // Issue #37: a node process spawned from a terminal stays
+      // attached to that terminal's console on Windows, so closing
+      // the terminal kills the app. Start through the VBS wrapper
+      // instead — wscript.exe runs it hidden and console-less, the
+      // same launcher the login autostart uses. The plan carries a
+      // writeFile for the wrapper (the autostart file, next to the
+      // config) so the start never depends on a stale copy; the
+      // wrapper is written with this call's app entry and --config
+      // (Issue #24), so rewriting the autostart copy changes
+      // nothing about what autostart launches.
+      const vbsPath = windowsVbsPath(opts.configPath);
+      return { commands: [], spawn: {
+        command: 'wscript.exe',
+        args: [vbsPath],
+        writeFile: { path: vbsPath, contents: windowsVbsContents({
+          ...opts,
+          serverPath: opts.trayPath || opts.serverPath,
+          args: ['--config', opts.configPath],
+        }) },
+        logPath: path.win32.join(path.win32.dirname(opts.configPath), 'server.log'),
+      } };
     }
     // Spawn the app with the caller's config path: a bare spawn
     // silently fell back to the default config (Issue #24).
@@ -483,6 +554,8 @@ function menuModel(state) {
 module.exports = {
   DEFAULT_PORT,
   WINDOWS_TASK_NAME,
+  WINDOWS_RUN_KEY,
+  WINDOWS_RUN_VALUE_NAME,
   defaultConfigPath,
   readConfig,
   buildOpenUrl,

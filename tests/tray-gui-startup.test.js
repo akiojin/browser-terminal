@@ -253,6 +253,76 @@ async function rejectionOf(promise) {
     }
   }
 
+  // Issue #40: systray2 assigns each menu item an internal __id
+  // once, at SysTray construction, by mutating the item objects in
+  // the initial menu — and keys update-menu items by that __id so
+  // the native helper can match them and apply state changes. The
+  // backend must therefore keep ONE persistent object per item id
+  // across renders (mutated in place); fresh objects per render
+  // arrive without an __id and `checked` silently never applies.
+  {
+    class FakeSysTray2 {
+      constructor(opts) {
+        this.menu = opts.menu;
+        this.process = { exitCode: null, signalCode: null };
+        this.binPath = "/fake/tray_helper_release";
+        this.sent = [];
+        this.killed = false;
+        FakeSysTray2.last = this;
+      }
+      ready() { return Promise.resolve(); }
+      onClick(fn) { this.clickFn = fn; }
+      onExit(fn) { this.exitFn = fn; }
+      onError(fn) { this.errorFn = fn; }
+      async sendAction(a) { this.sent.push(a); }
+      async kill() { this.killed = true; }
+    }
+    FakeSysTray2.separator = { separator: true };
+    const systray2Path = require.resolve("systray2");
+    const realCache = require.cache[systray2Path];
+    require.cache[systray2Path] = { exports: { default: FakeSysTray2 } };
+    delete require.cache[require.resolve("../src/tray-systray")];
+    const { createSystrayBackend } = require("../src/tray-systray");
+    try {
+      const backend = createSystrayBackend({ repoDir: path.join(__dirname, "..") });
+      const entries1 = [
+        { kind: "item", id: "open", title: "Open in browser", checked: false, enabled: true },
+        { kind: "separator" },
+        { kind: "item", id: "channel", title: "Developer mode", checked: false, enabled: true },
+        { kind: "item", id: "quit", title: "Quit", checked: false, enabled: true },
+      ];
+      await backend.start(entries1);
+      const fake = FakeSysTray2.last;
+      const firstItems = fake.menu.items.filter((i) => i.btId);
+      eq(firstItems.length, 3, "systray identity: initial menu carries the three items");
+      // What systray2's init does with the initial menu objects:
+      firstItems.forEach((item, i) => { item.__id = i + 1; });
+      const entries2 = [
+        { kind: "item", id: "open", title: "Open in browser", checked: false, enabled: false },
+        { kind: "separator" },
+        { kind: "item", id: "channel", title: "Developer mode", checked: true, enabled: true },
+        { kind: "item", id: "quit", title: "Quit", checked: false, enabled: true },
+      ];
+      const menu2 = backend.buildMenu(entries2);
+      const secondItems = menu2.items.filter((i) => i.btId);
+      ok(secondItems.every((item, i) => item === firstItems[i]),
+         "systray identity: item objects are the same references across renders (Issue #40)");
+      const channel2 = secondItems.find((i) => i.btId === "channel");
+      eq(channel2.checked, true, "systray identity: re-render mutates checked in place");
+      eq(channel2.__id, 2, "systray identity: the __id systray2 assigned survives the re-render");
+      eq(secondItems.find((i) => i.btId === "open").enabled, false,
+         "systray identity: re-render mutates enabled in place");
+      await backend.setMenu(entries2);
+      const sentChannel = fake.sent[0].menu.items.find((i) => i.btId === "channel");
+      ok(sentChannel === channel2 && sentChannel.__id === 2 && sentChannel.checked === true,
+         "systray identity: update-menu payload carries the same object, __id and checked state");
+      await backend.quit();
+    } finally {
+      if (realCache) require.cache[systray2Path] = realCache;
+      delete require.cache[require.resolve("../src/tray-systray")];
+    }
+  }
+
   // Darwin backend badge: setUpdateBadge switches the icon asset
   // path and re-sends the current menu with it.
   {

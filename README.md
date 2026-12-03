@@ -257,7 +257,9 @@ LaunchAgent (`~/Library/LaunchAgents/com.browser-terminal.plist`,
 logs to `~/Library/Logs/browser-terminal.log`); on Linux a systemd user
 unit (`~/.config/systemd/user/browser-terminal.service`, enabled with
 `systemctl --user enable --now`). Windows is not automated — the
-command prints Task Scheduler guidance instead.
+command prints Task Scheduler guidance instead. On Windows, use the
+tray's **Start at login** (next section) instead: that route *is*
+automated there.
 
 #### 8. Tray app (macOS menu bar / Windows system tray)
 
@@ -292,12 +294,29 @@ greyed out) and offers:
   exists, these delegate to it (launchctl / Task Scheduler /
   systemd); otherwise the tray starts the server detached itself
   (logging to `server.log` next to the config file) and stops it
-  directly.
+  directly. On Windows the detached start goes through the VBS
+  launcher described below (`wscript.exe`, hidden): a node process
+  spawned from a terminal stays attached to that terminal's
+  console, so starting via the launcher is what keeps the app
+  alive after the terminal is closed.
 - **Start at login** — registers the OS unit to run the *tray app* at
-  login (the tray then starts the server). This uses the same unit
-  file / task name as `npm run service`, so the two never register
-  twice; a legacy registration that runs the server directly is
-  converted to the tray one when you enable it from the tray.
+  login (the tray then starts the server). On macOS / Linux this
+  uses the same unit file as `npm run service`, so the two never
+  register twice; a legacy registration that runs the server
+  directly is converted to the tray one when you enable it from
+  the tray. On Windows it creates a Task Scheduler logon task
+  named `browser-terminal` whose action runs a small VBS launcher
+  (`start-browser-terminal.vbs`, written next to the config file)
+  through `wscript.exe` — Task Scheduler cannot hide a console
+  window by itself, and the launcher starts node hidden and
+  console-less. If creating the task is refused (some machines
+  deny `schtasks /create` by policy), it falls back to the
+  per-user registry Run key
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value
+  `browser-terminal`) launching the same wrapper; either
+  registration counts as on, turning it off removes both, and a
+  Run-key-only registration is never treated as a service —
+  Start/Stop use the direct detached start described above.
 - **Update available: vX.Y.Z** — appears only when the periodic
   update check (GitHub Releases, every hour by default) finds a
   newer version. Picking it applies the update as described in

@@ -131,18 +131,38 @@ async function currentState(ctx) {
   };
 }
 
+function execCommand(argv) {
+  return new Promise((resolve, reject) => {
+    execFile(argv[0], argv.slice(1), (err) => {
+      if (err) reject(new Error(`${argv.join(' ')} failed: ${err.message}`));
+      else resolve();
+    });
+  });
+}
+
+// Execute plan commands in order. A command that fails rejects
+// unless its entry is allowFail — or carries fallbackCommands,
+// which are executed instead and only surface the failure when
+// they fail too (Windows autostart: schtasks /create is refused on
+// some machines, so the plan falls back to the Run key, Issue #38).
 function runCommands(commands) {
   return commands.reduce(
     (p, c) =>
-      p.then(
-        () =>
-          new Promise((resolve, reject) => {
-            execFile(c.argv[0], c.argv.slice(1), (err) => {
-              if (err && !c.allowFail) reject(new Error(`${c.argv.join(' ')} failed: ${err.message}`));
-              else resolve();
-            });
-          }),
-      ),
+      p.then(async () => {
+        try {
+          await execCommand(c.argv);
+        } catch (e) {
+          if (c.fallbackCommands && c.fallbackCommands.length > 0) {
+            try {
+              await runCommands(c.fallbackCommands);
+              return;
+            } catch (fbErr) {
+              throw new Error(`${e.message}; fallback failed too: ${fbErr.message}`);
+            }
+          }
+          if (!c.allowFail) throw e;
+        }
+      }),
     Promise.resolve(),
   );
 }
@@ -180,6 +200,13 @@ async function startServer(ctx) {
   });
   await runCommands(plan.commands);
   if (plan.spawn) {
+    // A spawn plan can carry a file to (re)write first — the
+    // Windows start writes its VBS launcher (Issue #37) so the
+    // spawn never runs a stale wrapper.
+    if (plan.spawn.writeFile) {
+      fs.mkdirSync(path.dirname(plan.spawn.writeFile.path), { recursive: true });
+      fs.writeFileSync(plan.spawn.writeFile.path, plan.spawn.writeFile.contents);
+    }
     fs.mkdirSync(path.dirname(plan.spawn.logPath), { recursive: true });
     const fd = fs.openSync(plan.spawn.logPath, 'a');
     const child = spawn(plan.spawn.command, plan.spawn.args, {
@@ -858,4 +885,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseArgs, context, waitForReady, ensureHelperExecutable, attachTrayGui, acquireTrayLock };
+module.exports = { parseArgs, context, runCommands, waitForReady, ensureHelperExecutable, attachTrayGui, acquireTrayLock };

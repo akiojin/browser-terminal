@@ -115,9 +115,10 @@ function servicePlan(platform, opts) {
     loadCommands: [],
     unloadCommands: [],
     guidance:
-      'Windows service registration is not automated. Use Task Scheduler ' +
-      '("At log on" trigger) with the action: node src/server.js from the ' +
-      'browser-terminal directory, or run the server with `npm start`.',
+      'Windows service registration is not automated here. Use the tray\'s ' +
+      '"Start at login" instead (node src/tray.js autostart on): it registers ' +
+      'a Task Scheduler logon task — or, where task creation is refused, the ' +
+      'per-user Run key — launching the app through a hidden VBS wrapper.',
   };
 }
 
