@@ -28,7 +28,7 @@ const {
   saveStore,
   loadStore,
   storePath,
-  RESTORE_MARKER,
+  restoreSuffix,
 } = require('./session-store');
 const { shellArgs, resolveWindowsShellPath } = require('./shell');
 
@@ -407,8 +407,11 @@ function createSession(name, opts) {
   if (restored && restored.scrollback && restored.scrollback.length > 0) {
     // Replay the persisted history, then mark where the old shell
     // ended: what follows the marker is the fresh shell's output.
-    const marker = Buffer.from(RESTORE_MARKER, 'utf8');
-    session.scrollback = capPersistScrollback(Buffer.concat([restored.scrollback, marker]));
+    // restoreSuffix completes a half-typed final line first when
+    // the persisted stream ends mid-line (Issue #59).
+    session.scrollback = capPersistScrollback(
+      Buffer.concat([restored.scrollback, restoreSuffix(restored.scrollback)])
+    );
     // A live restored session's marker sits at the end of the
     // replay, on the client's grid — where the fresh shell's
     // ConPTY resize repaint (Windows) overwrites it before the

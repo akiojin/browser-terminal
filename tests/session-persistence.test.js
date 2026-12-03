@@ -719,6 +719,119 @@ async function machineLabelSuite() {
   }
 }
 
+// --- Restore marker starts on its own line (Issue #59) ------------------------------
+// A snapshot can catch the shell mid-echo: the persisted stream
+// ends on a half-typed input line, with no trailing newline. The
+// restore marker opens with the boundary reset, which homes the
+// cursor, so without help the marker is written over that line's
+// row and its leftover tail stays glued behind the marker text
+// (observed on the real machine, rc.16:
+// "--- session restored ... ended ---6.ps1'Stop-Transcript'").
+// The assembly must insert a CRLF BEFORE the boundary when the
+// saved stream does not end in a newline — and must NOT add one
+// when it does (no extra blank line). Both fixtures drive the real
+// server: an emitter process writes exact bytes into the session
+// and stays in the foreground, so the persisted tail is exact.
+async function markerOwnLineSuite() {
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
+  const end = html.indexOf("/* === TERM-CORE-END === */");
+  const TermCore = new Function(html.slice(begin, end) + "\nreturn TermCore;")();
+
+  const emitSrc = `
+const fs = require("fs");
+process.stdout.write(fs.readFileSync(process.argv[2]));
+setInterval(() => {}, 1000);
+setTimeout(() => process.exit(0), 15000);
+`;
+
+  async function era1(d, streamFile, sentinel) {
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, "token=" + d.token + "&session=new");
+    const id = c.sessionMsg.id;
+    sendInput(c, `${process.execPath} emit.js ${streamFile}\r`);
+    const heard = await waitFor(async () => {
+      const res = await req(d, "GET", `/api/transcript?session=${id}`, { token: d.token });
+      const j = await res.json();
+      return j.text && j.text.includes(sentinel) ? j : null;
+    });
+    ok(!!heard, `ownline: era-1 stream reached the transcript (${sentinel})`);
+    await sleep(1200); // let the debounce save land
+    c.ws.close();
+    await stopChild(h);
+    const stored = JSON.parse(fs.readFileSync(d.storePath, "utf8"));
+    return { id, raw: Buffer.from(stored.sessions[0].scrollback, "base64").toString("utf8") };
+  }
+
+  // Fixture A: the saved stream ends mid-line (input echo cut off).
+  {
+    const d = await makeConfigDir();
+    fs.writeFileSync(path.join(d.tmp, "emit.js"), emitSrc);
+    const partial = "PS C:\\Users\\test> Add-Content update-rc16.ps1 'Stop-Transcr";
+    // The emitter writes bare \n, like a real program; the PTY's
+    // ONLCR turns it into \r\n on the wire.
+    fs.writeFileSync(path.join(d.tmp, "streamA.bin"),
+      Buffer.from("BT_MIDLINE_HEAD\n" + partial, "utf8"));
+    const { id, raw } = await era1(d, "streamA.bin", "Stop-Transcr");
+    ok(raw.endsWith(partial), "ownline: persisted stream ends on the half-typed line (Issue #59)");
+    ok(raw.charCodeAt(raw.length - 1) !== 0x0a, "ownline: persisted tail is not newline-terminated (Issue #59)");
+
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=${id}`);
+    const replayed = await waitFor(() => (c.output.includes("session restored after restart") ? c.output : null), 5000);
+    ok(!!replayed, "ownline: marker present in the raw replay (Issue #59)");
+    // The assembly-level guarantee: a CRLF sits between the saved
+    // tail and the boundary reset (BEL + ST open the boundary).
+    ok(c.output.includes(partial + "\r\n\x07\x1b\\"),
+      "ownline: CRLF inserted before the boundary for a mid-line tail (Issue #59)");
+    // And it renders as its own line: the marker line holds nothing
+    // else, and the half-typed line survives on a line of its own.
+    const t = new TermCore(120, 24);
+    t.feed(c.output);
+    const lines = (t.scrollbackText() + "\n" + t.screenText()).split("\n");
+    const markerLine = lines.find((l) => l.includes("session restored after restart"));
+    ok(!!markerLine, "ownline: marker renders (Issue #59)");
+    eq(markerLine && markerLine.trim(),
+      "--- session restored after restart; the previous shell and its programs ended ---",
+      "ownline: marker is a line of its own, nothing glued to it (Issue #59)");
+    ok(!lines.some((l) => l.includes("session restored") && l.includes("Stop-Transcr")),
+      "ownline: no line glues the marker to the input tail (Issue #59)");
+    ok(lines.some((l) => l.includes("Stop-Transcr") && !l.includes("session restored")),
+      "ownline: the half-typed line survives on its own line (Issue #59)");
+    c.ws.close();
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+
+  // Fixture B: the saved stream ends with a newline — the assembly
+  // must add nothing, so no extra blank line appears.
+  {
+    const d = await makeConfigDir();
+    fs.writeFileSync(path.join(d.tmp, "emit.js"), emitSrc);
+    fs.writeFileSync(path.join(d.tmp, "streamB.bin"),
+      Buffer.from("BT_CLEAN_HEAD\nBT_CLEAN_TAIL\n", "utf8"));
+    const { id, raw } = await era1(d, "streamB.bin", "BT_CLEAN_TAIL");
+    ok(raw.endsWith("BT_CLEAN_TAIL\r\n"), "ownline: persisted stream ends with a newline (Issue #59)");
+
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=${id}`);
+    const replayed = await waitFor(() => (c.output.includes("session restored after restart") ? c.output : null), 5000);
+    ok(!!replayed, "ownline: marker present in the raw replay for a clean tail (Issue #59)");
+    ok(c.output.includes("BT_CLEAN_TAIL\r\n\x07\x1b\\"),
+      "ownline: boundary follows the saved newline directly (Issue #59)");
+    ok(!c.output.includes("BT_CLEAN_TAIL\r\n\r\n\x07"),
+      "ownline: no extra CRLF inserted for a newline-terminated tail (Issue #59)");
+    const t = new TermCore(120, 24);
+    t.feed(c.output);
+    const rendered = t.scrollbackText() + "\n" + t.screenText();
+    ok(rendered.includes("session restored after restart"),
+      "ownline: marker renders for a clean tail (Issue #59)");
+    c.ws.close();
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+}
+
 (async () => {
   // These suites spawn real POSIX shells (/bin/sh) in a child server —
   // same convention as the other integration suites (server-api,
@@ -736,6 +849,7 @@ async function machineLabelSuite() {
   await danglingTailSuite();
   await repaintSuite();
   await markerClearSuite();
+  await markerOwnLineSuite();
   await toggleAndCorruptSuite();
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);

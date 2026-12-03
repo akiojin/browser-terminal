@@ -9,6 +9,7 @@ const {
   PERSIST_SCROLLBACK_BYTES,
   MAX_USER_NAME_LENGTH,
   RESTORE_MARKER,
+  restoreSuffix,
   sanitizeUserName,
   capPersistScrollback,
   serializeSessions,
@@ -154,6 +155,30 @@ function ok(cond, name) { eq(!!cond, true, name); }
   ok(head.includes("\x1b[?2026l"), "marker: closes any open ?2026 synchronized frame (Issue #53)");
   ok(head.includes("\x1b[?1049l"), "marker: leaves the alt screen the dead program owned (Issue #53)");
   ok(head.includes("\x1b[r"), "marker: resets any scroll region the dead program set (Issue #53)");
+}
+
+// --- restore suffix (Issue #59) -----------------------------------------------------
+// The replay is assembled as persisted scrollback + restoreSuffix().
+// RESTORE_MARKER opens with the boundary reset, which homes the
+// cursor — so the marker's own leading CRLF never finishes a line
+// the old shell left half-echoed, and the marker lands on that
+// line's row instead of at a line head. When the persisted stream
+// ends mid-line, a CRLF must be inserted BEFORE the boundary (while
+// the parser is still in the old stream's state) to complete the
+// dangling line first. A stream already ending in a newline gets
+// the plain marker: no extra blank line.
+{
+  const midLine = Buffer.from("PS C:\\> Add-Content update-rc16.ps1 'Stop-Transcr", "utf8");
+  eq(restoreSuffix(midLine).toString("utf8"), "\r\n" + RESTORE_MARKER,
+    "suffix: mid-line tail gains a CRLF before the boundary (Issue #59)");
+  const crlf = Buffer.from("echo done\r\n", "utf8");
+  eq(restoreSuffix(crlf).toString("utf8"), RESTORE_MARKER,
+    "suffix: CRLF-terminated tail gets the plain marker, no blank line (Issue #59)");
+  const bareLf = Buffer.from("echo done\n", "utf8");
+  eq(restoreSuffix(bareLf).toString("utf8"), RESTORE_MARKER,
+    "suffix: LF-terminated tail gets the plain marker (Issue #59)");
+  eq(restoreSuffix(Buffer.alloc(0)).toString("utf8"), RESTORE_MARKER,
+    "suffix: empty scrollback gets the plain marker (Issue #59)");
 }
 
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);

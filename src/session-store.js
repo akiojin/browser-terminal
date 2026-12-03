@@ -10,7 +10,8 @@
 // What persists is the workspace — which sessions existed, what the
 // user named them, where they were, and what they had printed. On
 // restore the server spawns a FRESH shell in the recorded cwd and
-// appends RESTORE_MARKER to the replayed scrollback so the user can
+// appends the restore suffix (restoreSuffix: the boundary reset
+// and marker) to the replayed scrollback so the user can
 // see exactly where the old shell ended.
 'use strict';
 
@@ -54,6 +55,25 @@ const RESTORE_BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r';
 const RESTORE_MARKER =
   RESTORE_BOUNDARY +
   '\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n';
+
+// The bytes appended after a restored session's persisted
+// scrollback when the replay is assembled. A snapshot can catch
+// the shell mid-echo, so the persisted stream may end on a
+// half-typed input line with no trailing newline. RESTORE_MARKER
+// opens with the boundary reset, which homes the cursor — the
+// marker's own leading CRLF therefore never finishes the dangling
+// line, and the marker is written over that line's row, its
+// leftover tail glued behind the marker text (Issue #59, observed
+// on the real machine as "--- ... ended ---6.ps1'Stop-Transcript'").
+// A CRLF inserted BEFORE the boundary is still processed in the
+// old stream's state and completes the dangling line first, so
+// the marker starts at a line head. A stream already ending in a
+// newline gets the plain marker — no extra blank line.
+function restoreSuffix(scrollback) {
+  const n = scrollback ? scrollback.length : 0;
+  const midLine = n > 0 && scrollback[n - 1] !== 0x0a; // '\n'
+  return Buffer.from((midLine ? '\r\n' : '') + RESTORE_MARKER, 'utf8');
+}
 
 // Normalize a user-supplied session name: trim, strip control
 // characters (they would corrupt titles and the audit log), cap the
@@ -152,6 +172,7 @@ module.exports = {
   MAX_USER_NAME_LENGTH,
   RESTORE_BOUNDARY,
   RESTORE_MARKER,
+  restoreSuffix,
   sanitizeUserName,
   capPersistScrollback,
   serializeSessions,
