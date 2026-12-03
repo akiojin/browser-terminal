@@ -809,6 +809,21 @@ function formatSessionError(message) {
   const m = String(message == null ? "" : message).trim();
   return m ? "Failed to start session: " + m : "Failed to start session";
 }
+function sessionSelectValue(sessions, currentId, previousValue) {
+  // Which option the session <select> shows after a list refresh.
+  // The 5s poll rebuilds the options; without this, a selection the
+  // user just made (a different shell they are about to Attach to)
+  // was silently reset to the attached session, and Attach connected
+  // to the session they were already on (Issue #15). Preserve the
+  // user's pick while it still exists; otherwise show the attached
+  // session, else the first entry.
+  if (!Array.isArray(sessions) || sessions.length === 0) return null;
+  const has = (id) => !!id && sessions.some((s) => s && s.id === id);
+  if (has(previousValue)) return previousValue;
+  if (has(currentId)) return currentId;
+  const first = sessions.find((s) => s && s.id);
+  return first ? first.id : null;
+}
 function pickRecoverySession(sessions, excludeId) {
   // Fallback target after the attached session turned out to be gone:
   // the first live session other than the dead one, or null (the caller
@@ -2034,12 +2049,14 @@ async function refreshSessions() {
     if (!res.ok) return;
     const list = await res.json();
     const sel = document.getElementById("sessions");
+    const chosen = sessionSelectValue(list, sessionId, sel.value);
     sel.innerHTML = "";
     for (const s of list) {
       const opt = document.createElement("option");
       opt.value = s.id;
       opt.textContent = s.name + (s.alive ? "" : " (exited)");
-      if (s.id === sessionId) { opt.selected = true; if (s.alive) setCwd(s.cwd || ""); }
+      if (s.id === chosen) opt.selected = true;
+      if (s.id === sessionId && s.alive) setCwd(s.cwd || "");
       sel.appendChild(opt);
     }
   } catch (e) {}
