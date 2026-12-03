@@ -991,5 +991,59 @@ function splitAfter(s, marker) { // [through marker, rest]
   }
 }
 
+// 38. Issue #53 (recurrence): a restored session's replay ends with
+// the history tail and the restore marker ON THE GRID. When the tab
+// attaches it reports its real size, and on Windows the fresh
+// shell's ConPTY answers the resize with a full-viewport repaint of
+// its own screen (a prompt and blanks) — overwriting whatever the
+// replay left on the grid. (The persisted bytes were complete all
+// along; the loss is render-side.) The client therefore seals the
+// replay into scrollback — sealScrollback, driven by the server's
+// replay_end message — before any live output lands. These tests
+// pin both halves: an unsealed replay really does lose its tail to
+// a repaint (the bug), and a sealed replay survives it.
+{
+  const { RESTORE_MARKER } = require("../src/session-store");
+  const repaint = (rows, prompt) => {
+    let s = "\x1b[?25l\x1b[H";
+    for (let r = 0; r < rows; r++) {
+      if (r === 0) s += prompt;
+      s += "\x1b[K";
+      if (r < rows - 1) s += "\r\n";
+    }
+    return s + "\x1b[1;1H\x1b[?25h";
+  };
+  const history = [];
+  for (let i = 0; i < 60; i++) history.push(`history line ${i}\r\n`);
+  const replay = history.join("") + "FINAL_CMD_OUTPUT\r\n" + RESTORE_MARKER + "fresh prompt> ";
+
+  // The bug, pinned: without the seal, the repaint erases the tail.
+  {
+    const t = new TermCore(80, 24);
+    t.feed(replay);
+    t.feed(repaint(24, "fresh prompt> "));
+    const all = t.scrollbackText() + "\n" + t.screenText();
+    ok(!all.includes("session restored after restart"), "repaint erases the unsealed restore marker (Issue #53 bug)");
+    ok(!all.includes("FINAL_CMD_OUTPUT"), "repaint erases the unsealed history tail (Issue #53 bug)");
+    ok(all.includes("history line 0"), "repaint leaves already-scrolled-back history intact (Issue #53)");
+  }
+  // The fix: seal first; the repaint then only touches the grid.
+  {
+    const t = new TermCore(80, 24);
+    t.feed(replay);
+    eq(typeof t.sealScrollback, "function", "TermCore exposes sealScrollback (Issue #53)");
+    if (typeof t.sealScrollback === "function") {
+      t.sealScrollback();
+      eq(t.screenText().trim(), "", "seal leaves a blank grid (Issue #53)");
+      ok(t.scrollbackText().includes("session restored after restart"), "seal moves the marker into scrollback (Issue #53)");
+      t.feed(repaint(24, "fresh prompt> "));
+      const all = t.scrollbackText() + "\n" + t.screenText();
+      ok(all.includes("session restored after restart"), "sealed marker survives the ConPTY repaint (Issue #53)");
+      ok(all.includes("FINAL_CMD_OUTPUT"), "sealed history tail survives the ConPTY repaint (Issue #53)");
+      ok(t.screenText().includes("fresh prompt>"), "repaint draws the live screen after the seal (Issue #53)");
+    }
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
