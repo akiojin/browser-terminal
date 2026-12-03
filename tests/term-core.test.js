@@ -947,5 +947,49 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(helpers.perfOnFor("0", "1"), true, "perf on: a non-\"1\" param does not clear the latch");
 }
 
+// 37. Issue #53: the restore marker must survive a replay whose
+// saved stream ends mid-sequence. A shell killed while emitting
+// leaves the persisted scrollback ending inside an unterminated
+// string sequence (PowerShell/PSReadLine sets an OSC title on
+// every prompt render; DCS likewise), an open ?2026 frame, or the
+// alt screen — and the marker bytes appended raw are parsed as
+// part of that dangling construct, so the line never renders.
+// RESTORE_MARKER opens with a boundary reset (BEL + ST, ?2026
+// close, alt-screen exit, scroll-region reset); these feeds pin
+// that the marker line is VISIBLE after each dangling state.
+{
+  const { RESTORE_MARKER } = require("../src/session-store");
+  const dangling = {
+    "unterminated OSC title": "PS> echo hi\r\nhi\r\nPS> \x1b]0;title from the dead shell",
+    "unterminated OSC 7": "PS> \x1b]7;file://host/Users/x",
+    "unterminated DCS": "PS> \x1bPz$rgpayload",
+    "open ?2026 frame": "PS> \x1b[?2026hpartial prompt paint",
+    "scroll region left set": "PS> \x1b[5;20rregion content",
+  };
+  for (const [name, tail] of Object.entries(dangling)) {
+    const t = new TermCore(80, 24);
+    t.feed(tail);
+    t.feed(RESTORE_MARKER);
+    t.feed("fresh prompt> ");
+    const all = t.scrollbackText() + "\n" + t.screenText();
+    ok(all.includes("session restored after restart"), `restore marker visible after ${name} (Issue #53)`);
+    ok(all.includes("fresh prompt>"), `fresh shell output visible after ${name} (Issue #53)`);
+  }
+  // Alt screen left active by the dead program: the marker (and
+  // the fresh shell) belong on the MAIN screen — painted into the
+  // alt grid they vanish the moment anything leaves the alt
+  // screen, taking the whole restored boundary with them.
+  {
+    const t = new TermCore(80, 24);
+    t.feed("main screen line\r\n\x1b[?1049halt screen content");
+    t.feed(RESTORE_MARKER);
+    t.feed("fresh prompt> ");
+    t.feed("\x1b[?1049l"); // a later full-screen app enters and leaves alt
+    const all = t.scrollbackText() + "\n" + t.screenText();
+    ok(all.includes("session restored after restart"), "restore marker survives a later alt exit (Issue #53)");
+    ok(all.includes("main screen line"), "restore returns to the main screen (Issue #53)");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

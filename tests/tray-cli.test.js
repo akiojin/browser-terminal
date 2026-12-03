@@ -518,6 +518,24 @@ async function guiSuite() {
        "gui: menu updates were pushed to the backend (as update-item diffs, Issue #50)");
     ok(fs.readFileSync(cfgPath, "utf8").includes('update_channel = "rc"'),
        "gui: channel menu item switched the config to the rc channel");
+    // Issue #50 (rc.14): tray.log must exist from a HEALTHY start —
+    // rc.13 logged only failures, so on the owner's machine "no
+    // tray.log" could not distinguish "nothing was logged" from
+    // "logging itself is broken". The startup line proves the
+    // file and its path, and every click of the tour left its
+    // synchronous bracket (received -> action start -> done); the
+    // scripted bogus click is recorded as unresolved, never
+    // dispatched.
+    {
+      const guiTrayLog = fs.readFileSync(path.join(cfgDir, "tray.log"), "utf8");
+      ok(guiTrayLog.includes("tray: gui attached"), "gui: tray.log carries the startup line (Issue #50)");
+      ok(guiTrayLog.includes("tray click received") && guiTrayLog.includes("btId=channel"),
+         "gui: clicks are recorded in tray.log before dispatch (Issue #50)");
+      ok(guiTrayLog.includes("tray action start: channel") && guiTrayLog.includes("tray action done: channel"),
+         "gui: dispatch is bracketed in tray.log (Issue #50)");
+      ok(guiTrayLog.includes("unresolved") && !guiTrayLog.includes("tray action start: bogus"),
+         "gui: the bogus click was recorded as unresolved, not dispatched (Issue #50)");
+    }
     r = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
     ok(r.stdout.includes("server: stopped"), "gui: Stop menu item stopped the auto-started server");
     r = await runTray(REAL_TRAY, ["autostart", "off", "--config", cfgPath], { home });

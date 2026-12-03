@@ -307,10 +307,12 @@ function restoreFromBackup(entries) {
   }
 }
 
-async function applyUpdate(ctx, log) {
+async function applyUpdate(ctx, log, recordPhase) {
   const say = log || (() => {});
+  const phase = recordPhase || (() => {});
   const { availability, info } = await checkLatest(ctx);
   if (availability !== 'update') return { applied: false, availability, info };
+  phase('downloading', info.version);
   say(`downloading ${info.codeAsset.name} (v${info.version})`);
   const staging = upd.stagingDir(REPO_DIR);
   const backup = upd.backupDir(REPO_DIR);
@@ -319,6 +321,7 @@ async function applyUpdate(ctx, log) {
   fs.mkdirSync(extractDir, { recursive: true });
   const archive = path.join(staging, info.codeAsset.name);
   const dl = await upd.downloadToFile(info.codeAsset.url, archive);
+  phase('verifying', info.version);
   if (info.codeAsset.size && dl.bytes !== info.codeAsset.size) {
     throw new Error(`download size mismatch for ${info.codeAsset.name}: got ${dl.bytes}, want ${info.codeAsset.size}`);
   }
@@ -347,6 +350,7 @@ async function applyUpdate(ctx, log) {
   };
   let includeNodeModules = false;
   if (readOrNull(path.join(extractDir, 'package-lock.json')) !== readOrNull(path.join(REPO_DIR, 'package-lock.json'))) {
+    phase('installing-dependencies', info.version);
     say('dependencies changed; running npm install for the new version');
     const npm = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
       ['install', '--omit=dev', '--no-audit', '--no-fund'],
@@ -360,6 +364,7 @@ async function applyUpdate(ctx, log) {
 
   const wasRunning = (await currentState(ctx)).serverState === 'running';
   if (wasRunning) {
+    phase('stopping-server', info.version);
     // Session guard (second line of defence after the tray menu):
     // stopping the app destroys every session, including work in
     // progress (an agent CLI, a long build). Ask the running server
@@ -390,6 +395,7 @@ async function applyUpdate(ctx, log) {
       throw new Error('the running server could not be stopped; update aborted, nothing was changed');
     }
   }
+  phase('swapping', info.version);
   fs.rmSync(backup, { recursive: true, force: true });
   fs.mkdirSync(backup, { recursive: true });
   try {
@@ -410,6 +416,7 @@ async function applyUpdate(ctx, log) {
     if (wasRunning) await startServer(ctx).catch(() => {});
     throw new Error(`file swap failed (${e.message}); the previous version was restored`);
   }
+  phase('restarting', info.version);
   say(`v${info.version} installed; restarting the server`);
   let confirmed = !wasRunning;
   if (wasRunning) {
@@ -439,10 +446,38 @@ async function applyUpdate(ctx, log) {
 // Run the apply and persist its outcome (Issue #14): the caller's
 // terminal may not survive the server restart, so the result must be
 // readable afterwards via status.
+//
+// Issue #48: the outcome used to be written only at the very end,
+// so a worker that vanished mid-apply (its download promise never
+// settled and the process exited with the event loop drained)
+// left NO record at all — status showed nothing and the log just
+// stopped. The apply now writes an in-progress record BEFORE it
+// starts and rewrites it at every phase boundary (synchronously,
+// via writeUpdateResult): whatever happens to the worker, the
+// file shows the phase it reached and when it last reported, and
+// status flags a record whose heartbeat went stale as a stalled
+// apply. The terminal record (updated / failed) replaces it.
 async function applyUpdateRecorded(ctx, log) {
   const fromVersion = CURRENT_VERSION;
+  const startedAt = new Date().toISOString();
+  let targetVersion = null;
+  const recordPhase = (phaseName, toVersion) => {
+    if (toVersion) targetVersion = toVersion;
+    try {
+      upd.writeUpdateResult(ctx.configPath, {
+        at: startedAt,
+        fromVersion,
+        toVersion: targetVersion,
+        outcome: 'in-progress',
+        phase: phaseName,
+        heartbeatAt: new Date().toISOString(),
+        message: null,
+      });
+    } catch (_) { /* progress records are best effort; the apply goes on */ }
+  };
+  recordPhase('starting');
   try {
-    const r = await applyUpdate(ctx, log);
+    const r = await applyUpdate(ctx, log, recordPhase);
     if (r.applied) {
       upd.writeUpdateResult(ctx.configPath, {
         at: new Date().toISOString(), fromVersion, toVersion: r.version, outcome: 'updated', message: null,
@@ -497,7 +532,7 @@ async function runHeadless(args) {
       if (upd.isNewerVersion(ust.latestVersion, CURRENT_VERSION, upd.loadUpdateSettings(ctx.configPath).channel)) {
         console.log(`update: v${ust.latestVersion} available (node src/tray.js update apply)`);
       }
-      const resultLine = upd.formatUpdateResult(upd.readUpdateResult(ctx.configPath));
+      const resultLine = upd.formatUpdateResult(upd.readUpdateResult(ctx.configPath), Date.now());
       if (resultLine) console.log(resultLine);
       return;
     }
@@ -566,7 +601,7 @@ async function runHeadless(args) {
       if (availability === 'update') console.log('update available — run: node src/tray.js update apply');
       else if (availability === 'no-asset') console.log('a newer release exists but has no installable bundle asset');
       else if (availability === 'current') console.log('up to date');
-      const resultLine = upd.formatUpdateResult(upd.readUpdateResult(ctx.configPath));
+      const resultLine = upd.formatUpdateResult(upd.readUpdateResult(ctx.configPath), Date.now());
       if (resultLine) console.log(resultLine);
       return;
     }
@@ -625,12 +660,20 @@ function acquireTrayLock(ctx) {
 // echo it to stderr, where these lines have always gone). The
 // tray must never take the server down with it (Issue #50), so
 // its failures need a durable record, not just a dying process's
-// last words. Best effort: logging never throws.
+// last words. Logging NEVER throws — not even when stderr is a
+// broken handle in the windowless Windows launch, where a
+// throwing console.error inside a click handler's catch would
+// escape as an unhandled rejection and kill the app (the rc.14
+// audit of the rc.13 click death).
+function trayLogPath(ctx) {
+  return path.join(path.dirname(ctx.configPath), 'tray.log');
+}
+
 function logTray(ctx, message) {
   const line = `[${new Date().toISOString()}] ${message}`;
-  console.error(line);
+  try { console.error(line); } catch (_) { /* the file line below still happens */ }
   try {
-    fs.appendFileSync(path.join(path.dirname(ctx.configPath), 'tray.log'), `${line}\n`);
+    fs.appendFileSync(trayLogPath(ctx), `${line}\n`);
   } catch (_) { /* the stderr line already happened */ }
 }
 
@@ -774,6 +817,13 @@ async function attachTrayGui(opts) {
   };
 
   const dispatchClick = async (id) => {
+    // Bracket every action in tray.log (Issue #50, rc.14): the
+    // backend already recorded the raw click; "start" with no
+    // matching "done" localizes a death to inside the action —
+    // and for Quit, start-with-no-done plus a gone process is
+    // exactly what a genuine Quit looks like, which is what makes
+    // a misroute distinguishable from one.
+    logTray(ctx, `tray action start: ${id}`);
     try {
       switch (id) {
         case 'open': openInBrowser(ctx); break;
@@ -833,6 +883,7 @@ async function attachTrayGui(opts) {
     }
     lastModelJson = '';
     await refresh().catch((e) => logTray(ctx, `tray refresh failed: ${e.message}`));
+    logTray(ctx, `tray action done: ${id}`);
   };
 
   // (Re)create the backend and attach it to the current model.
@@ -871,6 +922,14 @@ async function attachTrayGui(opts) {
     return { attached: false, quit: async () => {} };
   }
   console.log('tray: started with the server (same process; Quit stops both)');
+  // Prove the diagnostic log itself on every healthy start (Issue
+  // #50, rc.14): rc.13 wrote tray.log only on failures, so when
+  // the owner's Windows tray died on a click and NO tray.log
+  // existed anywhere, "nothing was logged" and "logging is
+  // broken" were indistinguishable. This line's presence in the
+  // file — at a path this line names — settles which world the
+  // next incident happens in before it happens.
+  logTray(ctx, `tray: gui attached (tray log: ${trayLogPath(ctx)})`);
 
   timer = setInterval(() => { refresh().catch((e) => logTray(ctx, `tray refresh failed: ${e.message}`)); }, 5000);
   checkTimer = setInterval(() => { runScheduledCheck().catch(() => {}); }, 60000);

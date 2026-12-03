@@ -218,18 +218,52 @@ class SystrayBackend {
     this.alive = true;
 
     systray.onClick(async (action) => {
+      // Evidence FIRST, synchronously, before any dispatch (Issue
+      // #50, rc.14): on the owner's Windows machine the rc.13 build
+      // still died on a toggle click leaving no tray.log at all,
+      // and every rc.13 log point sat behind code the death may
+      // never reach — systray2's own line handler (an unguarded
+      // JSON.parse and an Object.assign over its id map) runs
+      // BEFORE this listener and can kill the process outright.
+      // This line brackets the death: click-received with no
+      // dispatch after it means the process died inside systray2
+      // or in the resolution below; the raw identifiers are logged
+      // verbatim so a misroute is visible as-is. The sink
+      // (logTray) appends synchronously and never throws.
+      const rawItem = (action && action.item) || null;
+      const rawId = (rawItem && (rawItem.btId || rawItem.$id)) || null;
+      const rawSysId = action && action.__id !== undefined ? action.__id : '(none)';
+      const rawTitle = rawItem && typeof rawItem.title === 'string' ? rawItem.title : '(none)';
+      try {
+        this.log(`tray click received: btId=${rawId || '(none)'} __id=${rawSysId} title=${rawTitle}`);
+      } catch (_) { /* evidence is best effort; dispatch goes on */
+      }
       // Guarded: systray2 invokes this listener without awaiting
       // it, so an exception escaping from here becomes an
       // unhandled rejection and kills the whole app, server
       // included (Issue #50). Route failures to the log instead.
       try {
         if (!this.clickHandler) return;
-        const id = (action.item && (action.item.btId || action.item.$id)) || null;
-        const item = this.currentItems.find((i) => i.btId === id) ||
-          this.currentItems.find((i) => action.item && i.title === action.item.title);
-        if (item) await this.clickHandler(item.btId);
+        // Resolution is STRICTLY by btId (Issue #50 audit): in the
+        // real flow systray2 merges the helper's echo into the
+        // item object it created from our menu — btId included —
+        // so a genuine click always carries it. There is no title
+        // fallback: titles repeat and drift with state, and a
+        // title match could route a click to the wrong action —
+        // the only process-ending one being Quit. An unresolvable
+        // click is logged and ignored.
+        const item = rawId ? this.currentItems.find((i) => i.btId === rawId) : undefined;
+        if (!item) {
+          try {
+            this.log(`tray click unresolved: btId=${rawId || '(none)'} __id=${rawSysId} title=${rawTitle}; ignored`);
+          } catch (_) { /* best effort */ }
+          return;
+        }
+        await this.clickHandler(item.btId);
       } catch (e) {
-        this.log(`tray click dispatch failed: ${e && e.message ? e.message : e}`);
+        try {
+          this.log(`tray click dispatch failed: ${e && e.message ? e.message : e}`);
+        } catch (_) { /* the sink is non-throwing; this is belt and braces */ }
       }
     });
     systray.onExit(() => {
@@ -294,6 +328,10 @@ class SystrayBackend {
     // systray2's kill resolves on the helper's exit event; when
     // the helper is already gone that event never comes again, so
     // asking would hang the app's quit — there is nothing to kill.
+    // The argument must stay `false` (Issue #50 audit): kill's
+    // exitNode parameter defaults to TRUE, and with it systray2
+    // registers a process.exit(0) on the helper's exit — the
+    // whole app would end the moment the helper goes away.
     try { await this.systray.kill(false); } catch (e) {
       this.log(`tray helper quit failed: ${e && e.message ? e.message : e}`);
     }

@@ -170,8 +170,8 @@ async function rejectionOf(promise) {
   }
 
   // The systray backend's event wiring, against a fake systray2
-  // injected through the require cache: click routing by btId and by
-  // title fallback, exit/error forwarding, menu updates, quit.
+  // injected through the require cache: click routing strictly by
+  // btId, exit/error forwarding, menu updates, quit.
   {
     class FakeSysTray2 {
       constructor(opts) {
@@ -217,10 +217,19 @@ async function rejectionOf(promise) {
       ok(fake && fake.menu.items.length === 5, "systray backend: menu built with separator mapped");
       await fake.clickFn({ item: { btId: "open" } });
       deepEq(clicked, ["open"], "systray backend: click routed by btId");
+      // Issue #50 (rc.14 audit): there is deliberately NO title
+      // fallback any more. systray2's own click dispatch merges
+      // the helper's echo into the item object it created at menu
+      // build time — the very object this backend gave it, btId
+      // included — so a real click always carries its btId. A
+      // click that arrives without one is unresolvable, and
+      // resolving it by title could route it to the WRONG action
+      // (the only process-ending one is Quit). It is logged and
+      // ignored instead.
       await fake.clickFn({ item: { title: "Quit" } });
-      deepEq(clicked, ["open", "quit"], "systray backend: click routed by title fallback");
+      deepEq(clicked, ["open"], "systray backend: a title-only click is NOT routed (no title fallback, Issue #50)");
       await fake.clickFn({ item: { title: "No such item" } });
-      eq(clicked.length, 2, "systray backend: unknown click item ignored");
+      eq(clicked.length, 1, "systray backend: unknown click item ignored");
       // Issue #50: re-sending an unchanged menu sends nothing —
       // item state travels as update-item diffs (below), and the
       // helper's update-menu handler ignores items entirely.
@@ -548,6 +557,80 @@ async function rejectionOf(promise) {
     eq(sent.length, 3, "darwin backend: badge clear re-sends the menu");
     ok(sent[2].icon.endsWith("tray-icon-macos.png") && !sent[2].icon.endsWith("tray-icon-macos-update.png"),
        "darwin backend: badge clear restores the base icon");
+  }
+
+  // Issue #50, rc.14 round: on the owner's Windows machine the
+  // rc.13 build STILL died on a toggle click — no settings change,
+  // and no tray.log at all, even though rc.13 logged helper exits
+  // and dispatch failures there. Two consequences pinned here:
+  // (1) every click is recorded SYNCHRONOUSLY at the listener's
+  // entry (before any dispatch), so the next real-machine death
+  // leaves a bracket — click-received with no dispatch line means
+  // the death is inside systray2's own line handling, before this
+  // listener runs; click + dispatch-start with no done line means
+  // it is inside the action. (2) quit() must call systray2's
+  // kill with exitNode=false: its default (true) registers a
+  // process.exit(0) on helper exit, which would end the whole app
+  // the first time the helper goes away after a Quit.
+  {
+    class FakeSysTray2 {
+      constructor(opts) {
+        this.menu = opts.menu;
+        this.process = { exitCode: null, signalCode: null };
+        this.binPath = "/fake/tray_helper_release";
+        this.sent = [];
+        this.killArgs = null;
+        FakeSysTray2.last = this;
+      }
+      ready() { return Promise.resolve(); }
+      onClick(fn) { this.clickFn = fn; }
+      onExit(fn) { this.exitFn = fn; }
+      onError(fn) { this.errorFn = fn; }
+      async sendAction(a) { this.sent.push(a); }
+      async kill(...args) { this.killArgs = args; }
+    }
+    FakeSysTray2.separator = { separator: true };
+    const systray2Path = require.resolve("systray2");
+    const realCache = require.cache[systray2Path];
+    require.cache[systray2Path] = { exports: { default: FakeSysTray2 } };
+    delete require.cache[require.resolve("../src/tray-systray")];
+    const { createSystrayBackend } = require("../src/tray-systray");
+    try {
+      const lines = [];
+      const backend = createSystrayBackend({ repoDir: path.join(__dirname, ".."), log: (m) => lines.push(m) });
+      const entries = [
+        { kind: "item", id: "channel", title: "Developer mode", checked: true, enabled: true },
+        { kind: "item", id: "quit", title: "Quit", checked: false, enabled: true },
+      ];
+      const seen = [];
+      backend.onClick(async (id) => {
+        // The evidence line must already exist when dispatch runs.
+        seen.push({ id, evidenceFirst: lines.length > 0 && /tray click received/.test(lines[lines.length - 1]) });
+      });
+      backend.onExit(() => {});
+      await backend.start(entries);
+      const fake = FakeSysTray2.last;
+      await fake.clickFn({ __id: 7, item: { btId: "channel", title: "Developer mode" } });
+      deepEq(seen, [{ id: "channel", evidenceFirst: true }],
+             "systray evidence: the click is logged synchronously before dispatch (Issue #50)");
+      ok(lines.some((l) => l.includes("btId=channel")), "systray evidence: the click line names the item (Issue #50)");
+      // An unresolvable click (no btId — e.g. a title-only echo) is
+      // logged as unresolved and never dispatched.
+      await fake.clickFn({ __id: 9, item: { title: "Quit" } });
+      eq(seen.length, 1, "systray evidence: a title-only click is not dispatched (Issue #50)");
+      ok(lines.some((l) => l.includes("unresolved")), "systray evidence: the unresolved click is recorded (Issue #50)");
+      // A throwing handler is contained and logged, never an
+      // unhandled rejection (systray2 does not await the listener).
+      backend.onClick(async () => { throw new Error("handler boom"); });
+      await fake.clickFn({ item: { btId: "channel" } });
+      ok(lines.some((l) => l.includes("dispatch failed") && l.includes("handler boom")),
+         "systray evidence: a throwing handler is logged, not fatal (Issue #50)");
+      await backend.quit();
+      deepEq(fake.killArgs, [false], "systray evidence: quit passes exitNode=false to systray2 kill (Issue #50)");
+    } finally {
+      if (realCache) require.cache[systray2Path] = realCache;
+      delete require.cache[require.resolve("../src/tray-systray")];
+    }
   }
 
   console.log(failures === 0 ? "\nALL TRAY-GUI-STARTUP TESTS PASSED" : "\n" + failures + " TRAY-GUI-STARTUP TEST(S) FAILED");

@@ -257,6 +257,13 @@ async function httpTests() {
     else if (pathname === "/badjson") { res.writeHead(200, { "Content-Type": "application/json" }); res.end("this is not json"); }
     else if (pathname === "/dl-redir") { res.writeHead(302, { Location: "/bundle" }); res.end(); }
     else if (pathname === "/loop") { res.writeHead(302, { Location: "/loop" }); res.end(); }
+    else if (pathname === "/abort") {
+      // Issue #48: promise a 100-byte body, send 3 bytes, then drop
+      // the socket — the response aborts mid-body with no 'end' and
+      // (on this path) no 'error' either.
+      res.writeHead(200, { "Content-Length": 100 });
+      res.write("abc", () => { res.socket.destroy(); });
+    }
     else { res.writeHead(404); res.end(); }
   });
   await new Promise((r) => stub.listen(0, "127.0.0.1", r));
@@ -311,6 +318,22 @@ async function httpTests() {
   let dlSyncThrew = false;
   try { await upd.downloadToFile(`${base}/bundle`, path.join(tmp, "x.bin"), { request: syncThrow }); } catch (e) { dlSyncThrew = /sync request boom/.test(e.message); }
   ok(dlSyncThrew, "download irregular: synchronously throwing request impl propagates");
+
+  // Issue #48: a response that aborts mid-body must SETTLE the
+  // download (reject), never leave the promise pending — a pending
+  // promise with no live handles lets the detached worker's event
+  // loop drain and the process vanish without a result. The race
+  // turns "never settles" into a test failure instead of a hang.
+  {
+    const settled = await Promise.race([
+      upd.downloadToFile(`${base}/abort`, path.join(tmp, "abort.bin"), { request: http.request })
+        .then(() => ({ how: "resolved" }), (e) => ({ how: "rejected", message: e.message })),
+      new Promise((r) => setTimeout(() => r({ how: "pending" }), 3000)),
+    ]);
+    eq(settled.how, "rejected", "download irregular: mid-body abort rejects instead of hanging (Issue #48)");
+    ok(/abort|closed|ended/i.test(settled.message || ""), "download irregular: abort rejection names the cause (Issue #48)");
+    ok(!fs.existsSync(path.join(tmp, "abort.bin")), "download irregular: the partial file is removed after an abort (Issue #48)");
+  }
 
   eq(await upd.fetchServerVersion({ port, token: "sekret" }), "9.9.9", "server version: read from /version");
   eq(await upd.fetchServerVersion({ port, token: "wrong" }), null, "server version: 401 -> null");
@@ -368,6 +391,11 @@ async function httpTests() {
      "applyOutcome: unparseable timestamp ignored");
   eq(upd.applyOutcomeRecorded({ outcome: "failed" }, started), false,
      "applyOutcome: missing timestamp ignored");
+  // Issue #48: the worker now writes in-progress records at each
+  // phase boundary; those must NOT clear the tray's "Updating..."
+  // state — only a terminal outcome does.
+  eq(upd.applyOutcomeRecorded({ at: "2026-12-03T09:00:30.000Z", outcome: "in-progress", phase: "downloading" }, started), false,
+     "applyOutcome: an in-progress record is not an outcome (Issue #48)");
 }
 
 console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures + " UPDATE-CORE TEST(S) FAILED");
@@ -387,6 +415,28 @@ console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures 
   const failResult = { at: "2026-12-03T02:16:00.000Z", fromVersion: "0.3.2", toVersion: null, outcome: "failed", message: "boom" };
   ok(upd.formatUpdateResult(failResult).includes("failed: boom"), "result: format failed includes message");
   eq(upd.formatUpdateResult(null), null, "result: format null -> null");
+
+  // Issue #48: in-progress records (phase + heartbeat) written at
+  // each phase boundary, so a worker that vanishes mid-apply still
+  // leaves a diagnosable trace and status can call it stalled.
+  const progResult = {
+    at: "2026-12-03T09:00:00.000Z", fromVersion: "0.3.2", toVersion: "0.3.3",
+    outcome: "in-progress", phase: "downloading", heartbeatAt: "2026-12-03T09:00:20.000Z", message: null,
+  };
+  deepEq(upd.parseUpdateResult(JSON.stringify(progResult)), progResult, "result: in-progress record round-trips (Issue #48)");
+  deepEq(upd.parseUpdateResult(JSON.stringify(okResult)), okResult, "result: records without phase/heartbeat keep the old shape (Issue #48)");
+  ok(upd.formatUpdateResult(progResult).includes("in progress"), "result: format in-progress names the state (Issue #48)");
+  ok(upd.formatUpdateResult(progResult).includes("downloading"), "result: format in-progress names the phase (Issue #48)");
+  const justNow = Date.parse("2026-12-03T09:00:30.000Z");
+  eq(upd.applyStalled(progResult, justNow), false, "stalled: a fresh heartbeat is not stalled (Issue #48)");
+  eq(upd.applyStalled(progResult, justNow + 11 * 60 * 1000), true, "stalled: no heartbeat for >10min is stalled (Issue #48)");
+  eq(upd.applyStalled(okResult, justNow + 60 * 60 * 1000), false, "stalled: a terminal outcome is never stalled (Issue #48)");
+  eq(upd.applyStalled(null, justNow), false, "stalled: no record -> not stalled (Issue #48)");
+  const noHeartbeat = { ...progResult };
+  delete noHeartbeat.heartbeatAt;
+  eq(upd.applyStalled(noHeartbeat, justNow + 11 * 60 * 1000), true, "stalled: heartbeat falls back to the start time (Issue #48)");
+  ok(upd.formatUpdateResult(progResult, justNow + 11 * 60 * 1000).includes("stalled"), "result: format flags a stalled apply when now is given (Issue #48)");
+  ok(!upd.formatUpdateResult(progResult).includes("stalled"), "result: format without now never claims stalled (Issue #48)");
   const mem = {};
   const fsImpl = { readFileSync: (p) => { if (!(p in mem)) throw new Error("nf"); return mem[p]; }, writeFileSync: (p, s) => { mem[p] = s; } };
   upd.writeUpdateResult(cfg, okResult, fsImpl);

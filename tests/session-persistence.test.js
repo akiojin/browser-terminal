@@ -312,6 +312,65 @@ async function toggleAndCorruptSuite() {
   fs.rmSync(d2.tmp, { recursive: true, force: true });
 }
 
+// --- Restore marker after a dangling stream tail (Issue #53) -------------------------
+// The persisted scrollback can end mid-sequence: a shell that was
+// emitting an OSC title when the old server stopped leaves the
+// stream inside an unterminated string sequence, and the fresh
+// shell's prompt (plain text) is swallowed into it as well. The
+// restore marker appended after such a tail must still RENDER for
+// a client that attaches after the restart — being present in the
+// raw replay bytes is not enough if the parser eats it.
+async function danglingTailSuite() {
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
+  const end = html.indexOf("/* === TERM-CORE-END === */");
+  const TermCore = new Function(html.slice(begin, end) + "\nreturn TermCore;")();
+
+  const d = await makeConfigDir();
+  let id;
+  {
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=new`);
+    id = c.sessionMsg.id;
+    sendInput(c, "echo BT_DANGLING_53\r");
+    const heard = await waitFor(async () => {
+      const res = await req(d, "GET", `/api/transcript?session=${id}`, { token: d.token });
+      const j = await res.json();
+      return j.text && j.text.includes("BT_DANGLING_53") ? j : null;
+    });
+    ok(!!heard, "dangling: shell output reached the transcript");
+    // Emit an OSC title sequence and never terminate it: the byte
+    // stream the server persists now ends inside the sequence.
+    sendInput(c, "printf '\\033]0;bt dangling title'\r");
+    // The printf produces no transcript text; give the output a
+    // moment to land in the scrollback before the stop snapshot.
+    await sleep(1200);
+    c.ws.close();
+    await stopChild(h);
+    const stored = JSON.parse(fs.readFileSync(d.storePath, "utf8"));
+    const raw = Buffer.from(stored.sessions[0].scrollback, "base64").toString("utf8");
+    ok(raw.includes("\x1b]0;bt dangling title"), "dangling: persisted stream ends inside the OSC");
+    ok(!raw.includes("session restored after restart"), "dangling: no marker in the pre-restart stream");
+  }
+  {
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=${id}`);
+    const replayed = await waitFor(() => (c.output.includes("BT_DANGLING_53") ? c.output : null), 5000);
+    ok(!!replayed, "dangling: scrollback replayed on attach");
+    ok(c.output.includes("session restored after restart"), "dangling: marker present in the raw replay");
+    // The acceptance that matters: rendered by the real terminal
+    // core, the marker line is visible at the end of the restored
+    // history — not swallowed by the dangling OSC.
+    const t = new TermCore(80, 24);
+    t.feed(c.output);
+    const rendered = t.scrollbackText() + "\n" + t.screenText();
+    ok(rendered.includes("session restored after restart"), "dangling: marker line renders for a late client (Issue #53)");
+    c.ws.close();
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+}
+
 (async () => {
   // These suites spawn real POSIX shells (/bin/sh) in a child server —
   // same convention as the other integration suites (server-api,
@@ -325,6 +384,7 @@ async function toggleAndCorruptSuite() {
   await renameSuite();
   await persistenceSuite();
   await exitedSuite();
+  await danglingTailSuite();
   await toggleAndCorruptSuite();
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
