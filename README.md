@@ -13,6 +13,12 @@ directly. Humans can of course use it as a plain browser terminal too.
 - Multiple independent sessions: one browser tab = one terminal session.
   Sessions live on the server side, so closing a tab does not kill the shell;
   reopen the page and reattach, with the scrollback replayed.
+- Sessions can be named (the **Rename** button in the header): the name
+  leads the browser tab title — `name · shell-N` — so tabs stay
+  distinguishable; unnamed sessions lead with their current folder name.
+- Sessions persist across server restarts: names, working directories
+  and scrollback are restored from `sessions.json` in the config dir,
+  with a fresh shell per session (see "Session persistence" below).
 - Output is rendered as DOM text (not a canvas). ANSI colors are supported,
   and the text itself stays in the DOM so it can be selected, searched and
   read reliably.
@@ -198,8 +204,9 @@ Shell used per session:
 - Foreground: Ctrl+C in the terminal running `npm start`.
 - Background: end the `node src/server.js` process, e.g.
   `pkill -f "src/server.js"` (macOS / Linux).
-- Stopping the server ends all of its sessions, and the tray it
-  started ends with it.
+- Stopping the server ends the sessions' shells (and any programs
+  running in them). The sessions themselves are restored on the next
+  start — see "Session persistence" below.
 
 #### 6. Update
 
@@ -214,8 +221,9 @@ restarted automatically — applying is always your click:
   restarts the server, and confirms the server reports the new
   version on `GET /version`. If the new server does not come up, the
   previous version is restored automatically. The tray then restarts
-  itself into the new code. Note: restarting the server ends any
-  open terminal sessions (they live in server memory).
+  itself into the new code. Note: restarting the server ends the
+  shells and any programs running in them; the sessions (names, cwd,
+  scrollback) are restored by the new server.
 - Headless: `node src/tray.js update` checks, and
   `node src/tray.js update apply` applies the same way.
 
@@ -421,6 +429,7 @@ tray_enabled = true       # start the tray app with the server (see Tray app)
                           # (Windows: absolute path, e.g.
                           #  "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 scrollback_bytes = 262144 # raw scrollback kept per session
+persist_sessions = true   # restore sessions after a server restart (see below)
 # audit_log = "audit.log" # path (relative to the config dir)
 idle_timeout_minutes = 0  # close sessions with no input/output this long; 0 = never
 update_check = true       # tray checks GitHub Releases for new versions
@@ -435,6 +444,30 @@ The UI header shows the attached session's current working directory
 (`cwd: ...`), and the session list endpoints report it as `cwd`. The
 server reads it from the OS (Linux `/proc`, macOS `lsof`) and from
 OSC 7 sequences when the shell emits them.
+
+### Session names and persistence
+
+The **Rename** button in the header gives the attached session a
+user name (at most 64 characters; an empty name clears it). The name
+is stored server-side (`user_name` in the session list), leads the
+session selector entry — `name (shell-1)` — and leads the browser
+tab title: `name · shell-1`. Unnamed sessions title their tabs with
+the current folder name instead, so tabs stay tellable apart either
+way.
+
+With `persist_sessions = true` (the default), the server mirrors the
+session list — ids, labels, user names, working directories and a
+tail of each scrollback (up to 256 KB) — to `sessions.json` in the
+config directory. On startup it restores those sessions: same ids
+and names, scrollback replayed with the marker line
+`--- session restored after restart; the previous shell and its programs ended ---`,
+and a **fresh shell** spawned in the recorded directory. A session
+whose shell had already exited restores as an exited entry (history
+only). Killing a session removes it from the persisted state, so it
+stays gone. Set `persist_sessions = false` to keep sessions purely
+in memory, as before. Note the honest limit: a program that was
+running inside a shell does not survive the server's restart — what
+persists is the workspace around it.
 
 ## Agent API (when `api_enabled = true`)
 

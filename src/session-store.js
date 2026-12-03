@@ -1,0 +1,137 @@
+// Session persistence (Issue #44) and session user names (Issue #43).
+//
+// Sessions used to live only in the server's memory, so every restart
+// — most painfully an update apply — wiped names, working directories
+// and scrollback. This module is the on-disk half of the fix: it
+// serializes session records to a JSON file in the config dir and
+// reads them back defensively.
+//
+// Honest scope: a running program cannot survive its server process.
+// What persists is the workspace — which sessions existed, what the
+// user named them, where they were, and what they had printed. On
+// restore the server spawns a FRESH shell in the recorded cwd and
+// appends RESTORE_MARKER to the replayed scrollback so the user can
+// see exactly where the old shell ended.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { trimScrollback } = require('./scrollback');
+
+// How much of a session's scrollback is written to disk. Matches the
+// default in-memory scrollback cap; the tail is kept (see
+// scrollback.js for why the cut point matters).
+const PERSIST_SCROLLBACK_BYTES = 256 * 1024;
+
+// User names land in tab titles, menus and logs; keep them short.
+const MAX_USER_NAME_LENGTH = 64;
+
+// Appended to a restored session's scrollback, styled like the
+// server's other bracketed notes ([process exited] etc.).
+const RESTORE_MARKER =
+  '\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n';
+
+// Normalize a user-supplied session name: trim, strip control
+// characters (they would corrupt titles and the audit log), cap the
+// length. Anything unusable becomes null ("no name").
+function sanitizeUserName(value) {
+  if (typeof value !== 'string') return null;
+  const clean = Array.from(value.replace(/\p{Cc}/gu, '').trim());
+  if (clean.length === 0) return null;
+  return clean.slice(0, MAX_USER_NAME_LENGTH).join('');
+}
+
+// The tail of `buf` that may be persisted: at most
+// PERSIST_SCROLLBACK_BYTES, cut where a VT parser would be in the
+// ground state so the restore replays cleanly.
+function capPersistScrollback(buf) {
+  if (!buf || buf.length <= PERSIST_SCROLLBACK_BYTES) return buf || Buffer.alloc(0);
+  return trimScrollback(buf, PERSIST_SCROLLBACK_BYTES);
+}
+
+// Records in memory: { id, name, userName, cwd, created_at, alive,
+// scrollback: Buffer }. On disk the scrollback is base64 and the user
+// name is snake_case, matching the wire format of the session list.
+function serializeSessions(records) {
+  const sessions = (records || []).map((r) => ({
+    id: r.id,
+    name: r.name,
+    user_name: r.userName || null,
+    cwd: r.cwd || null,
+    created_at: r.created_at || null,
+    alive: r.alive !== false,
+    scrollback: capPersistScrollback(r.scrollback).toString('base64'),
+  }));
+  return JSON.stringify({ version: 1, sessions }, null, 2) + '\n';
+}
+
+// Parse a persisted file's text. Returns an array of records, or null
+// when the file as a whole is unusable (corrupt JSON, wrong shape) —
+// the caller then starts fresh. Individual malformed records are
+// dropped rather than sinking the rest, and every field is
+// re-validated: the file is user-writable, so treat it as untrusted.
+function parseSessions(text) {
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch (_) {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.sessions)) return null;
+  const out = [];
+  for (const r of raw.sessions) {
+    if (!r || typeof r !== 'object') continue;
+    if (typeof r.id !== 'string' || r.id.length === 0) continue;
+    if (typeof r.name !== 'string' || r.name.length === 0) continue;
+    if (typeof r.scrollback !== 'string') continue;
+    out.push({
+      id: r.id,
+      name: r.name,
+      userName: sanitizeUserName(r.user_name),
+      cwd: typeof r.cwd === 'string' && r.cwd.length > 0 ? r.cwd : null,
+      created_at: typeof r.created_at === 'string' ? r.created_at : null,
+      alive: r.alive !== false,
+      scrollback: capPersistScrollback(Buffer.from(r.scrollback, 'base64')),
+    });
+  }
+  return out;
+}
+
+// Atomic write: serialize to a sibling tmp file, then rename over the
+// target, so a crash mid-write never leaves a torn sessions.json.
+function saveStore(filePath, records, fsImpl) {
+  const f = fsImpl || fs;
+  const tmp = `${filePath}.tmp`;
+  f.writeFileSync(tmp, serializeSessions(records), { mode: 0o600 });
+  f.renameSync(tmp, filePath);
+}
+
+// Load and parse the store; null when the file is missing or corrupt.
+function loadStore(filePath, fsImpl) {
+  const f = fsImpl || fs;
+  let text;
+  try {
+    text = f.readFileSync(filePath, 'utf8');
+  } catch (_) {
+    return null;
+  }
+  return parseSessions(text);
+}
+
+// Where the store lives: the config dir, next to config.toml.
+function storePath(configDir) {
+  return path.join(configDir, 'sessions.json');
+}
+
+module.exports = {
+  PERSIST_SCROLLBACK_BYTES,
+  MAX_USER_NAME_LENGTH,
+  RESTORE_MARKER,
+  sanitizeUserName,
+  capPersistScrollback,
+  serializeSessions,
+  parseSessions,
+  saveStore,
+  loadStore,
+  storePath,
+};

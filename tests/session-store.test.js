@@ -1,0 +1,147 @@
+// Unit tests for src/session-store.js: the on-disk persistence of
+// sessions (Issue #44) and the user-name sanitizing shared with the
+// rename endpoint (Issue #43).
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const {
+  PERSIST_SCROLLBACK_BYTES,
+  MAX_USER_NAME_LENGTH,
+  RESTORE_MARKER,
+  sanitizeUserName,
+  capPersistScrollback,
+  serializeSessions,
+  parseSessions,
+  saveStore,
+  loadStore,
+} = require("../src/session-store");
+
+let failures = 0;
+function eq(actual, expected, name) {
+  if (actual === expected) console.log("PASS: " + name);
+  else { failures++; console.log("FAIL: " + name + "\n  expected: " + JSON.stringify(expected) + "\n  actual:   " + JSON.stringify(actual)); }
+}
+function ok(cond, name) { eq(!!cond, true, name); }
+
+// --- sanitizeUserName ---------------------------------------------------------
+{
+  eq(sanitizeUserName("  my shell  "), "my shell", "name: trimmed");
+  eq(sanitizeUserName(""), null, "name: empty -> null");
+  eq(sanitizeUserName("   "), null, "name: blank -> null");
+  eq(sanitizeUserName(null), null, "name: null -> null");
+  eq(sanitizeUserName(undefined), null, "name: undefined -> null");
+  eq(sanitizeUserName(42), null, "name: non-string -> null");
+  eq(sanitizeUserName("x".repeat(200)).length, MAX_USER_NAME_LENGTH, "name: capped at max length");
+  eq(sanitizeUserName("a\x07b\x1b[31mc"), "ab[31mc", "name: control chars stripped (escapes cannot form)");
+  eq(sanitizeUserName("日本語 セッション"), "日本語 セッション", "name: unicode kept");
+}
+
+// --- capPersistScrollback -------------------------------------------------------
+{
+  const small = Buffer.from("hello\r\n", "utf8");
+  eq(capPersistScrollback(small).toString("utf8"), "hello\r\n", "cap: small buffer untouched");
+  const big = Buffer.alloc(PERSIST_SCROLLBACK_BYTES + 5000, 0x61); // 'a' * n
+  const capped = capPersistScrollback(big);
+  ok(capped.length <= PERSIST_SCROLLBACK_BYTES, "cap: oversized buffer trimmed to the cap");
+  ok(capped.length > PERSIST_SCROLLBACK_BYTES - 100, "cap: keeps (nearly) a full cap of tail");
+}
+
+// --- serialize / parse round-trip ----------------------------------------------
+{
+  const records = [
+    {
+      id: "abcd1234", name: "shell-1", userName: "gwt work", cwd: "/home/u/gwt",
+      created_at: "2026-12-03T00:00:00.000+09:00", alive: true,
+      scrollback: Buffer.from("line one\r\nline two\r\n", "utf8"),
+    },
+    {
+      id: "efgh5678", name: "shell-2", userName: null, cwd: "/home/u",
+      created_at: "2026-12-03T01:00:00.000+09:00", alive: false,
+      scrollback: Buffer.alloc(0),
+    },
+  ];
+  const text = serializeSessions(records);
+  eq(typeof text, "string", "serialize: returns a string");
+  const back = parseSessions(text);
+  eq(back.length, 2, "round-trip: both records survive");
+  eq(back[0].id, "abcd1234", "round-trip: id");
+  eq(back[0].name, "shell-1", "round-trip: label");
+  eq(back[0].userName, "gwt work", "round-trip: user name");
+  eq(back[0].cwd, "/home/u/gwt", "round-trip: cwd");
+  eq(back[0].created_at, "2026-12-03T00:00:00.000+09:00", "round-trip: created_at");
+  eq(back[0].alive, true, "round-trip: alive");
+  eq(back[0].scrollback.toString("utf8"), "line one\r\nline two\r\n", "round-trip: scrollback bytes");
+  eq(back[1].userName, null, "round-trip: null user name");
+  eq(back[1].alive, false, "round-trip: exited stays exited");
+  eq(back[1].scrollback.length, 0, "round-trip: empty scrollback");
+}
+
+// --- parseSessions: corrupt / hostile input --------------------------------------
+{
+  eq(parseSessions("not json {"), null, "parse: corrupt JSON -> null");
+  eq(parseSessions(""), null, "parse: empty -> null");
+  eq(parseSessions("[]"), null, "parse: bare array -> null");
+  eq(parseSessions("{}"), null, "parse: no sessions field -> null");
+  eq(parseSessions('{"sessions": "nope"}'), null, "parse: sessions not an array -> null");
+  const mixed = parseSessions(JSON.stringify({
+    version: 1,
+    sessions: [
+      { id: "ok123456", name: "shell-1", user_name: "  padded  ", cwd: "/tmp", created_at: "t", alive: true, scrollback: Buffer.from("hi").toString("base64") },
+      { name: "shell-2" },                       // no id -> dropped
+      { id: "noname99" },                        // no label -> dropped
+      { id: "badb64!!", name: "shell-3", scrollback: 42 }, // bad scrollback -> dropped
+      null,
+      "junk",
+    ],
+  }));
+  eq(mixed.length, 1, "parse: only the well-formed record survives");
+  eq(mixed[0].userName, "padded", "parse: persisted names are re-sanitized");
+  eq(mixed[0].scrollback.toString("utf8"), "hi", "parse: base64 scrollback decoded");
+  // A record without cwd/alive still parses, with defaults.
+  const sparse = parseSessions(JSON.stringify({
+    version: 1,
+    sessions: [{ id: "sparse01", name: "shell-9", scrollback: "" }],
+  }));
+  eq(sparse.length, 1, "parse: sparse record kept");
+  eq(sparse[0].cwd, null, "parse: missing cwd -> null");
+  eq(sparse[0].alive, true, "parse: missing alive -> true");
+}
+
+// --- saveStore / loadStore --------------------------------------------------------
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-store-"));
+  const file = path.join(tmp, "sessions.json");
+  eq(loadStore(file), null, "load: missing file -> null");
+
+  const records = [{
+    id: "zz999999", name: "shell-1", userName: "keep me", cwd: "/home/u",
+    created_at: "t0", alive: true, scrollback: Buffer.from("saved bytes", "utf8"),
+  }];
+  saveStore(file, records);
+  ok(fs.existsSync(file), "save: file exists after save");
+  ok(!fs.existsSync(file + ".tmp"), "save: no tmp file left behind");
+  const loaded = loadStore(file);
+  eq(loaded.length, 1, "load: one record");
+  eq(loaded[0].userName, "keep me", "load: user name survives the disk round-trip");
+  eq(loaded[0].scrollback.toString("utf8"), "saved bytes", "load: scrollback survives");
+
+  // Overwrite with an empty set (e.g. every session was killed).
+  saveStore(file, []);
+  eq(loadStore(file).length, 0, "save: empty set overwrites cleanly");
+
+  // A corrupt file on disk loads as null, never throws.
+  fs.writeFileSync(file, "{corrupt");
+  eq(loadStore(file), null, "load: corrupt file -> null");
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// --- restore marker -----------------------------------------------------------------
+{
+  ok(RESTORE_MARKER.includes("session restored after restart"), "marker: names the restore");
+  ok(RESTORE_MARKER.includes("previous shell and its programs ended"), "marker: honest about programs ending");
+}
+
+console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
+process.exit(failures === 0 ? 0 : 1);

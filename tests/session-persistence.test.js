@@ -1,0 +1,325 @@
+// Integration tests for session user names (Issue #43) and session
+// persistence across restarts (Issue #44): the real server as a child
+// process, restarted against the same config dir, exercised over HTTP
+// and WebSocket.
+const fs = require("fs");
+const http = require("http");
+const os = require("os");
+const path = require("path");
+const { spawn } = require("child_process");
+const WebSocket = require("ws");
+
+let failures = 0;
+function eq(actual, expected, name) {
+  if (actual === expected) console.log("PASS: " + name);
+  else { failures++; console.log("FAIL: " + name + "\n  expected: " + JSON.stringify(expected) + "\n  actual:   " + JSON.stringify(actual)); }
+}
+function ok(cond, name) { eq(!!cond, true, name); }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function freePort() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+
+async function waitFor(fn, timeoutMs = 10000, step = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = await fn();
+    if (v) return v;
+    await sleep(step);
+  }
+  return null;
+}
+
+// One config dir, reused across server generations.
+async function makeConfigDir({ persist = true } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-persist-"));
+  const port = await freePort();
+  const token = "persist-token";
+  const cfgPath = path.join(tmp, "config.toml");
+  const lines = [
+    `port = ${port}`,
+    `token = "${token}"`,
+    `bind = "127.0.0.1"`,
+    `api_enabled = true`,
+    `tray_enabled = false`,
+    `shell = "/bin/sh"`,
+  ];
+  if (!persist) lines.push("persist_sessions = false");
+  fs.writeFileSync(cfgPath, lines.join("\n") + "\n");
+  return { tmp, port, token, cfgPath, storePath: path.join(tmp, "sessions.json") };
+}
+
+async function startWithConfig(d) {
+  const env = { ...process.env, HOME: d.tmp, BT_NO_TRAY: "1" };
+  delete env.DISPLAY;
+  const child = spawn(process.execPath,
+    [path.join(__dirname, "..", "src", "server.js"), "--config", d.cfgPath],
+    { env, cwd: d.tmp, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.on("data", (x) => { out += x; });
+  child.stderr.on("data", (x) => { out += x; });
+  const exited = new Promise((r) => child.on("exit", (code, signal) => r({ code, signal })));
+  const deadline = Date.now() + 15000;
+  while (!out.includes("listening") && child.exitCode === null && Date.now() < deadline) {
+    await sleep(50);
+  }
+  return { child, exited, output: () => out };
+}
+
+async function stopChild(h) {
+  // SIGTERM: the server exits through its shutdown handler, which is
+  // what takes the final persistence snapshot.
+  try { h.child.kill("SIGTERM"); } catch (_) {}
+  const done = await Promise.race([h.exited, sleep(4000)]);
+  if (!done) {
+    try { h.child.kill("SIGKILL"); } catch (_) {}
+    await Promise.race([h.exited, sleep(2000)]);
+  }
+}
+
+function req(d, method, p, { token, body } = {}) {
+  return fetch(`http://127.0.0.1:${d.port}${p}`, {
+    method,
+    headers: {
+      ...(token !== undefined ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body !== undefined ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+  });
+}
+
+function wsConnect(d, query) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${d.port}/ws?${query}`);
+    const client = { ws, messages: [], output: "", closed: false, sessionMsg: null };
+    ws.on("message", (data, isBinary) => {
+      if (isBinary) { client.output += data.toString("utf8"); return; }
+      let msg = null;
+      try { msg = JSON.parse(data.toString("utf8")); } catch (_) {}
+      if (msg) {
+        client.messages.push(msg);
+        if (msg.type === "session") client.sessionMsg = msg;
+      }
+    });
+    ws.on("close", () => { client.closed = true; });
+    ws.on("error", () => {});
+    const deadline = setTimeout(() => reject(new Error("ws connect timeout")), 10000);
+    const iv = setInterval(() => {
+      if (client.sessionMsg || client.messages.some((m) => m.type === "error")) {
+        clearTimeout(deadline); clearInterval(iv); resolve(client);
+      }
+      if (client.closed) { clearTimeout(deadline); clearInterval(iv); resolve(client); }
+    }, 20);
+  });
+}
+
+function sendInput(client, data) {
+  client.ws.send(JSON.stringify({ type: "input", data }));
+}
+
+async function listSessions(d) {
+  const res = await req(d, "GET", "/sessions", { token: d.token });
+  return res.json();
+}
+
+// --- Rename API (Issue #43) ------------------------------------------------------
+async function renameSuite() {
+  const d = await makeConfigDir();
+  const h = await startWithConfig(d);
+  try {
+    ok(h.output().includes("listening"), "rename: server listening");
+    const c = await wsConnect(d, `token=${d.token}&session=new`);
+    const id = c.sessionMsg.id;
+    eq(c.sessionMsg.user_name, null, "rename: hello starts unnamed");
+    eq(c.sessionMsg.name, "shell-1", "rename: hello carries the shell label");
+
+    let res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: { name: "  gwt work  " } });
+    eq(res.status, 200, "rename: PATCH -> 200");
+    let info = await res.json();
+    eq(info.user_name, "gwt work", "rename: name trimmed and stored");
+    eq(info.name, "shell-1", "rename: label unchanged");
+
+    const list = await listSessions(d);
+    eq(list[0].user_name, "gwt work", "rename: list shows the user name");
+
+    // A fresh attach sees the name in the hello.
+    const c2 = await wsConnect(d, `token=${d.token}&session=${id}`);
+    eq(c2.sessionMsg.user_name, "gwt work", "rename: reattach hello carries the name");
+    c2.ws.close();
+
+    // Cap + clear.
+    res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: { name: "n".repeat(200) } });
+    info = await res.json();
+    eq(info.user_name.length, 64, "rename: name capped at 64 chars");
+    res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: { name: "" } });
+    info = await res.json();
+    eq(info.user_name, null, "rename: empty name clears to null");
+    res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: { name: null } });
+    eq(res.status, 200, "rename: null name accepted (clears)");
+
+    // Irregular inputs.
+    res = await req(d, "PATCH", "/sessions/deadbeef", { token: d.token, body: { name: "x" } });
+    eq(res.status, 404, "rename: unknown id -> 404");
+    res = await req(d, "PATCH", `/sessions/${id}`, { body: { name: "x" } });
+    eq(res.status, 401, "rename: no token -> 401");
+    res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: { name: 42 } });
+    eq(res.status, 400, "rename: non-string name -> 400");
+    res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: "{not json" });
+    eq(res.status, 400, "rename: malformed JSON -> 400");
+    res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: [1, 2] });
+    eq(res.status, 400, "rename: array body -> 400");
+
+    c.ws.close();
+  } finally {
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+}
+
+// --- Persistence across restarts (Issue #44) --------------------------------------
+async function persistenceSuite() {
+  const d = await makeConfigDir();
+  let id;
+  // Generation 1: create, produce output, rename, stop.
+  {
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=new`);
+    id = c.sessionMsg.id;
+    sendInput(c, "echo BT_PERSIST_MARKER_12345\r");
+    const heard = await waitFor(async () => {
+      const res = await req(d, "GET", `/api/transcript?session=${id}`, { token: d.token });
+      const j = await res.json();
+      return j.text && j.text.includes("BT_PERSIST_MARKER_12345") ? j : null;
+    });
+    ok(!!heard, "persist: shell output reached the transcript");
+    const res = await req(d, "PATCH", `/sessions/${id}`, { token: d.token, body: { name: "persisted name" } });
+    eq(res.status, 200, "persist: rename before restart ok");
+    c.ws.close();
+    await stopChild(h);
+    ok(fs.existsSync(d.storePath), "persist: sessions.json written on shutdown");
+    const stored = JSON.parse(fs.readFileSync(d.storePath, "utf8"));
+    eq(stored.sessions.length, 1, "persist: one record stored");
+    eq(stored.sessions[0].id, id, "persist: stored id matches");
+    eq(stored.sessions[0].user_name, "persisted name", "persist: stored user name");
+  }
+  // Generation 2: the session is back — same id, name, history, fresh shell.
+  {
+    const h = await startWithConfig(d);
+    ok(h.output().includes("restored 1 session(s)"), "persist: restore logged");
+    const list = await listSessions(d);
+    eq(list.length, 1, "persist: session restored in the list");
+    eq(list[0].id, id, "persist: same id after restart");
+    eq(list[0].user_name, "persisted name", "persist: user name restored");
+    eq(list[0].alive, true, "persist: fresh shell is alive");
+
+    const c = await wsConnect(d, `token=${d.token}&session=${id}`);
+    eq(c.sessionMsg.user_name, "persisted name", "persist: hello carries restored name");
+    const replayed = await waitFor(() => (c.output.includes("BT_PERSIST_MARKER_12345") ? c.output : null), 5000);
+    ok(!!replayed, "persist: scrollback replayed on attach");
+    ok(c.output.includes("session restored after restart"), "persist: restore marker replayed");
+
+    // The restored shell actually works.
+    sendInput(c, "echo BT_AFTER_RESTORE_678\r");
+    const heard = await waitFor(async () => {
+      const res = await req(d, "GET", `/api/transcript?session=${id}`, { token: d.token });
+      const j = await res.json();
+      return j.text && j.text.includes("BT_AFTER_RESTORE_678") ? j : null;
+    });
+    ok(!!heard, "persist: restored shell executes commands");
+
+    // Kill it: no resurrection in generation 3.
+    const res = await req(d, "DELETE", `/sessions/${id}`, { token: d.token });
+    eq(res.status, 200, "persist: kill ok");
+    c.ws.close();
+    await stopChild(h);
+  }
+  // Generation 3: killed stays killed.
+  {
+    const h = await startWithConfig(d);
+    const list = await listSessions(d);
+    eq(list.length, 0, "persist: killed session is not resurrected");
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+}
+
+// --- Exited sessions restore as exited ---------------------------------------------
+async function exitedSuite() {
+  const d = await makeConfigDir();
+  let id;
+  {
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=new`);
+    id = c.sessionMsg.id;
+    sendInput(c, "echo BT_EXITED_42\r");
+    await waitFor(async () => {
+      const res = await req(d, "GET", `/api/transcript?session=${id}`, { token: d.token });
+      const j = await res.json();
+      return j.text && j.text.includes("BT_EXITED_42") ? j : null;
+    });
+    sendInput(c, "exit\r");
+    const gone = await waitFor(async () => {
+      const list = await listSessions(d);
+      return list.length === 1 && list[0].alive === false ? list : null;
+    });
+    ok(!!gone, "exited: shell exit recorded before restart");
+    c.ws.close();
+    await stopChild(h);
+  }
+  {
+    const h = await startWithConfig(d);
+    const list = await listSessions(d);
+    eq(list.length, 1, "exited: entry restored");
+    eq(list[0].alive, false, "exited: restores as exited (no live shell)");
+    const c = await wsConnect(d, `token=${d.token}&session=${id}`);
+    const replayed = await waitFor(() => (c.output.includes("BT_EXITED_42") ? c.output : null), 5000);
+    ok(!!replayed, "exited: scrollback still replayed");
+    c.ws.close();
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+}
+
+// --- Toggle off + corrupt file -------------------------------------------------------
+async function toggleAndCorruptSuite() {
+  // persist_sessions = false: nothing is written, nothing restored.
+  const d = await makeConfigDir({ persist: false });
+  {
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=new`);
+    ok(!!c.sessionMsg, "toggle: session created with persistence off");
+    c.ws.close();
+    await stopChild(h);
+    ok(!fs.existsSync(d.storePath), "toggle: no sessions.json when disabled");
+  }
+  fs.rmSync(d.tmp, { recursive: true, force: true });
+
+  // A corrupt sessions.json must not prevent startup.
+  const d2 = await makeConfigDir();
+  fs.writeFileSync(d2.storePath, "{ this is not json");
+  {
+    const h = await startWithConfig(d2);
+    ok(h.output().includes("listening"), "corrupt: server starts despite a corrupt store");
+    const list = await listSessions(d2);
+    eq(list.length, 0, "corrupt: starts fresh with no sessions");
+    await stopChild(h);
+  }
+  fs.rmSync(d2.tmp, { recursive: true, force: true });
+}
+
+(async () => {
+  await renameSuite();
+  await persistenceSuite();
+  await exitedSuite();
+  await toggleAndCorruptSuite();
+  console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
+  process.exit(failures === 0 ? 0 : 1);
+})().catch((e) => {
+  console.error("SUITE ERROR:", e && e.stack ? e.stack : e);
+  process.exit(1);
+});

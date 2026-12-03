@@ -22,6 +22,14 @@ const { repairNodePtySpawnHelpers, probePtySpawn } = require('./spawn-helper');
 const { createOsc7Tracker, readProcCwd, parseLsofCwd } = require('./cwd');
 const { idleTimeoutMs, isIdle, sweepIntervalMs } = require('./idle');
 const { trimScrollback } = require('./scrollback');
+const {
+  sanitizeUserName,
+  capPersistScrollback,
+  saveStore,
+  loadStore,
+  storePath,
+  RESTORE_MARKER,
+} = require('./session-store');
 const { shellArgs, resolveWindowsShellPath } = require('./shell');
 
 // ---------------------------------------------------------------------------
@@ -72,6 +80,7 @@ function loadOrCreateConfig(cfgPath) {
       bind: raw.bind !== undefined ? String(raw.bind) : DEFAULT_BIND,
       api_enabled: raw.api_enabled === true,
       tray_enabled: raw.tray_enabled !== undefined ? raw.tray_enabled === true : true,
+      persist_sessions: raw.persist_sessions !== undefined ? raw.persist_sessions === true : true,
       shell: raw.shell !== undefined ? String(raw.shell) : undefined,
       scrollback_bytes:
         raw.scrollback_bytes !== undefined ? Number(raw.scrollback_bytes) : DEFAULT_SCROLLBACK,
@@ -90,6 +99,7 @@ function loadOrCreateConfig(cfgPath) {
     bind: DEFAULT_BIND,
     api_enabled: false,
     tray_enabled: true,
+    persist_sessions: true,
     shell: undefined,
     scrollback_bytes: DEFAULT_SCROLLBACK,
     audit_log: undefined,
@@ -101,6 +111,7 @@ function loadOrCreateConfig(cfgPath) {
     `bind = "${cfg.bind}"`,
     `api_enabled = ${cfg.api_enabled}`,
     `tray_enabled = ${cfg.tray_enabled}`,
+    `persist_sessions = ${cfg.persist_sessions}`,
     `scrollback_bytes = ${cfg.scrollback_bytes}`,
     `idle_timeout_minutes = ${cfg.idle_timeout_minutes}`,
     '',
@@ -216,6 +227,56 @@ function audit(sessionName, via, line) {
 }
 
 // ---------------------------------------------------------------------------
+// Session persistence (Issue #44)
+// ---------------------------------------------------------------------------
+// When persist_sessions is on (the default), the session list — ids,
+// labels, user names, cwds and scrollback tails — is mirrored to
+// sessions.json in the config dir so a restart restores the workspace.
+// Saves happen immediately on structural changes (create, rename,
+// kill, exit), debounced on output and cwd drift. During shutdown the
+// final snapshot is taken BEFORE the sessions are destroyed, and the
+// destroys themselves must not overwrite it with an empty list.
+
+let persistTimer = null;
+let shuttingDown = false;
+let restoring = false;
+
+function persistenceEnabled() {
+  return !!(CONFIG && CONFIG_DIR && CONFIG.persist_sessions !== false);
+}
+
+function sessionRecords() {
+  return Array.from(sessions.values()).map((s) => ({
+    id: s.id,
+    name: s.name,
+    userName: s.userName || null,
+    cwd: currentCwd(s),
+    created_at: s.created_at,
+    alive: s.alive,
+    scrollback: s.scrollback,
+  }));
+}
+
+function persistNow() {
+  if (!persistenceEnabled() || restoring) return;
+  try {
+    saveStore(storePath(CONFIG_DIR), sessionRecords());
+  } catch (e) {
+    console.error(`session persistence: save failed: ${e.message}`);
+  }
+}
+
+function schedulePersist() {
+  if (!persistenceEnabled() || restoring) return;
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistNow();
+  }, 1000);
+  if (persistTimer.unref) persistTimer.unref();
+}
+
+// ---------------------------------------------------------------------------
 // Shell selection
 // ---------------------------------------------------------------------------
 
@@ -258,32 +319,61 @@ function shellCommand() {
 // Sessions
 // ---------------------------------------------------------------------------
 
-function createSession(name) {
+function createSession(name, opts) {
+  const o = opts || {};
+  const restored = o.restored || null; // { scrollback: Buffer, wasAlive: bool }
   sessionCounter += 1;
   const sessionName = name || `shell-${sessionCounter}`;
-  const id = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+  // A restored label like shell-7 must not be reissued to a later
+  // session, or two tabs would share a label.
+  const labelMatch = /^shell-(\d+)$/.exec(sessionName);
+  if (labelMatch) sessionCounter = Math.max(sessionCounter, Number(labelMatch[1]));
+  const id = o.id || crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+  const startCwd = o.cwd || os.homedir();
   const { file, args } = shellCommand();
 
-  let proc;
-  try {
-    proc = pty.spawn(file, args, {
-      name: 'xterm-256color',
-      cols: 80,
-      rows: 24,
-      cwd: os.homedir(),
-      env: Object.assign({}, process.env, { TERM: 'xterm-256color' }),
-    });
-  } catch (e) {
-    throw new Error(`spawn shell failed: ${e.message}`);
+  let proc = null;
+  let alive = false;
+  if (!restored || restored.wasAlive) {
+    try {
+      proc = pty.spawn(file, args, {
+        name: 'xterm-256color',
+        cols: 80,
+        rows: 24,
+        cwd: startCwd,
+        env: Object.assign({}, process.env, { TERM: 'xterm-256color' }),
+      });
+      alive = true;
+    } catch (e) {
+      if (!restored) throw new Error(`spawn shell failed: ${e.message}`);
+      // A restored session whose cwd vanished gets one retry in the
+      // home dir; if that fails too it restores as an exited entry
+      // rather than sinking the whole restore.
+      if (startCwd !== os.homedir()) {
+        try {
+          proc = pty.spawn(file, args, {
+            name: 'xterm-256color',
+            cols: 80,
+            rows: 24,
+            cwd: os.homedir(),
+            env: Object.assign({}, process.env, { TERM: 'xterm-256color' }),
+          });
+          alive = true;
+        } catch (_) {
+          proc = null;
+        }
+      }
+    }
   }
 
   const session = {
     id,
     name: sessionName,
-    created_at: nowRfc3339(),
-    alive: true,
+    userName: o.userName !== undefined ? sanitizeUserName(o.userName) : null,
+    created_at: o.created_at || nowRfc3339(),
+    alive,
     proc,
-    cwd: os.homedir(),
+    cwd: startCwd,
     cwdCheckedAt: 0,
     lastActivityAt: Date.now(),
     osc7: createOsc7Tracker(),
@@ -296,51 +386,69 @@ function createSession(name) {
     sockets: new Set(), // attached WebSocket objects (closed on destroy)
   };
 
-  const cap = CONFIG.scrollback_bytes;
-  proc.onData((data) => {
-    session.lastActivityAt = Date.now();
-    const oscCwd = session.osc7.feed(data);
-    if (oscCwd) setSessionCwd(session, oscCwd);
-    const chunk = Buffer.from(data, 'utf8');
-    let sb = Buffer.concat([session.scrollback, chunk]);
-    if (sb.length > cap) sb = trimScrollback(sb, cap);
-    session.scrollback = sb;
-
-    const plain = stripAnsi(data);
+  if (restored && restored.scrollback && restored.scrollback.length > 0) {
+    // Replay the persisted history, then mark where the old shell
+    // ended: what follows the marker is the fresh shell's output.
+    const marker = Buffer.from(RESTORE_MARKER, 'utf8');
+    session.scrollback = capPersistScrollback(Buffer.concat([restored.scrollback, marker]));
+    const plain = stripAnsi(session.scrollback.toString('utf8'));
     if (plain.length > 0) {
-      session.seq += 1;
-      session.transcript.push({ seq: session.seq, text: plain });
-      session.transcriptBytes += Buffer.byteLength(plain, 'utf8');
-      // Keep at most ~4x scrollback of plain text.
-      while (session.transcriptBytes > cap * 4 && session.transcript.length > 1) {
-        const old = session.transcript.shift();
-        session.transcriptBytes -= Buffer.byteLength(old.text, 'utf8');
-      }
+      session.seq = 1;
+      session.transcript.push({ seq: 1, text: plain });
+      session.transcriptBytes = Buffer.byteLength(plain, 'utf8');
     }
+  }
 
-    for (const send of Array.from(session.clients)) {
-      try {
-        send(chunk);
-      } catch (_) {
-        session.clients.delete(send);
-      }
-    }
-  });
+  const cap = CONFIG.scrollback_bytes;
+  if (proc) {
+    proc.onData((data) => {
+      session.lastActivityAt = Date.now();
+      const oscCwd = session.osc7.feed(data);
+      if (oscCwd) setSessionCwd(session, oscCwd);
+      const chunk = Buffer.from(data, 'utf8');
+      let sb = Buffer.concat([session.scrollback, chunk]);
+      if (sb.length > cap) sb = trimScrollback(sb, cap);
+      session.scrollback = sb;
 
-  proc.onExit(() => {
-    session.alive = false;
-    const note = Buffer.from('\r\n\x1b[33m[process exited]\x1b[0m\r\n', 'utf8');
-    session.scrollback = Buffer.concat([session.scrollback, note]);
-    for (const send of Array.from(session.clients)) {
-      try {
-        send(note);
-      } catch (_) {
-        /* ignore */
+      const plain = stripAnsi(data);
+      if (plain.length > 0) {
+        session.seq += 1;
+        session.transcript.push({ seq: session.seq, text: plain });
+        session.transcriptBytes += Buffer.byteLength(plain, 'utf8');
+        // Keep at most ~4x scrollback of plain text.
+        while (session.transcriptBytes > cap * 4 && session.transcript.length > 1) {
+          const old = session.transcript.shift();
+          session.transcriptBytes -= Buffer.byteLength(old.text, 'utf8');
+        }
       }
-    }
-  });
+
+      for (const send of Array.from(session.clients)) {
+        try {
+          send(chunk);
+        } catch (_) {
+          session.clients.delete(send);
+        }
+      }
+      schedulePersist();
+    });
+
+    proc.onExit(() => {
+      session.alive = false;
+      const note = Buffer.from('\r\n\x1b[33m[process exited]\x1b[0m\r\n', 'utf8');
+      session.scrollback = Buffer.concat([session.scrollback, note]);
+      for (const send of Array.from(session.clients)) {
+        try {
+          send(note);
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      persistNow();
+    });
+  }
 
   sessions.set(id, session);
+  if (!restored) persistNow();
   return session;
 }
 
@@ -348,6 +456,7 @@ function createSession(name) {
 function setSessionCwd(session, cwd) {
   if (!cwd || cwd === session.cwd) return;
   session.cwd = cwd;
+  schedulePersist();
   const msg = JSON.stringify({ type: 'cwd', cwd });
   for (const send of Array.from(session.controlClients)) {
     try {
@@ -390,6 +499,10 @@ function currentCwd(session) {
 function destroySession(session, reason) {
   sessions.delete(session.id);
   session.alive = false;
+  // A killed session must not come back at the next start. During
+  // shutdown the final snapshot is already saved (see close()), and
+  // these destroys must not overwrite it.
+  if (!shuttingDown) persistNow();
   if (reason) {
     const note = Buffer.from(`\r\n\x1b[33m[session closed: ${reason}]\x1b[0m\r\n`, 'utf8');
     session.scrollback = Buffer.concat([session.scrollback, note]);
@@ -421,7 +534,64 @@ function destroySession(session, reason) {
 }
 
 function sessionInfo(s) {
-  return { id: s.id, name: s.name, created_at: s.created_at, alive: s.alive, cwd: currentCwd(s) };
+  return {
+    id: s.id,
+    name: s.name,
+    user_name: s.userName || null,
+    created_at: s.created_at,
+    alive: s.alive,
+    cwd: currentCwd(s),
+  };
+}
+
+// Set (or clear, with an empty value) a session's user name and tell
+// attached UI clients so their tab titles follow immediately.
+function renameSession(session, value) {
+  session.userName = sanitizeUserName(value);
+  const msg = JSON.stringify({ type: 'renamed', user_name: session.userName });
+  for (const send of Array.from(session.controlClients)) {
+    try {
+      send(msg);
+    } catch (_) {
+      session.controlClients.delete(send);
+    }
+  }
+  persistNow();
+  return session;
+}
+
+// Recreate the sessions a previous run persisted (Issue #44). Each
+// record keeps its id, label, user name and cwd; its scrollback is
+// replayed with the restore marker appended, and a fresh shell is
+// spawned — the old shell and its programs ended with the old server.
+function restoreSessions() {
+  if (!persistenceEnabled()) return;
+  let records = null;
+  try {
+    records = loadStore(storePath(CONFIG_DIR));
+  } catch (e) {
+    console.error(`session persistence: load failed: ${e.message}`);
+  }
+  if (!records || records.length === 0) return;
+  restoring = true;
+  let restoredCount = 0;
+  for (const r of records) {
+    if (sessions.has(r.id)) continue;
+    try {
+      createSession(r.name, {
+        id: r.id,
+        userName: r.userName,
+        cwd: r.cwd || undefined,
+        created_at: r.created_at || undefined,
+        restored: { scrollback: r.scrollback, wasAlive: r.alive },
+      });
+      restoredCount++;
+    } catch (e) {
+      console.error(`session persistence: could not restore ${r.name} (${r.id}): ${e.message}`);
+    }
+  }
+  restoring = false;
+  if (restoredCount > 0) console.log(`restored ${restoredCount} session(s) from ${storePath(CONFIG_DIR)}`);
 }
 
 function listSessions() {
@@ -549,6 +719,29 @@ async function handleHttp(req, res) {
     return sendJson(res, 200, { ok: true });
   }
 
+  // PATCH /sessions/:id — rename a session (UI-facing). The body is
+  // { name: string | null }; the name is sanitized server-side (trim,
+  // control chars stripped, 64-char cap) and an empty name clears it.
+  const patchMatch = pathname.match(/^\/sessions\/([^/]+)$/);
+  if (req.method === 'PATCH' && patchMatch) {
+    if (!authorized(req.headers, queryToken)) return sendEmpty(res, 401);
+    const id = decodeURIComponent(patchMatch[1]);
+    const session = sessions.get(id);
+    if (!session) return sendEmpty(res, 404);
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (_) {
+      return sendEmpty(res, 400);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return sendEmpty(res, 400);
+    if (body.name !== undefined && body.name !== null && typeof body.name !== 'string') {
+      return sendEmpty(res, 400);
+    }
+    renameSession(session, body.name === undefined ? null : body.name);
+    return sendJson(res, 200, sessionInfo(session));
+  }
+
   // POST /perf — client perf snapshots (the UI sends these only with
   // ?perf=1). Each snapshot is appended as one JSON line to perf.log in
   // the server's working directory, stamped with the server's clock.
@@ -594,6 +787,7 @@ async function handleHttp(req, res) {
       return sendJson(res, 200, {
         id: s.id,
         name: s.name,
+        user_name: s.userName || null,
         created_at: s.created_at,
         alive: true,
         cwd: s.cwd,
@@ -706,6 +900,7 @@ function handleWs(ws, req) {
       type: 'session',
       id: session.id,
       name: session.name,
+      user_name: session.userName || null,
       alive: session.alive,
       cwd: currentCwd(session),
     })
@@ -791,6 +986,9 @@ async function startServerCore(cfgPath) {
   }
   CONFIG = loaded.cfg;
   CONFIG_DIR = loaded.dir;
+  // A previous core in this process may have closed (tray stop/start);
+  // its shutdown flag must not leak into this run.
+  shuttingDown = false;
 
   // node-pty's prebuilt spawn-helper can land without execute bits
   // (npm install artifact); every session spawn then fails with
@@ -816,6 +1014,10 @@ async function startServerCore(cfgPath) {
   } catch (_) {
     VERSION = '';
   }
+
+  // Bring back the workspace the previous run persisted (Issue #44)
+  // before the first client can attach.
+  restoreSessions();
 
   const server = http.createServer((req, res) => {
     handleHttp(req, res).catch(() => {
@@ -896,6 +1098,12 @@ async function startServerCore(cfgPath) {
       if (closed) return;
       closed = true;
       listening = false;
+      // Final persistence snapshot BEFORE the sessions are destroyed,
+      // so a restart restores them; the destroys below are flagged so
+      // they do not overwrite it with an empty list.
+      shuttingDown = true;
+      persistNow();
+      if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
       if (sweeperTimer) { clearInterval(sweeperTimer); sweeperTimer = null; }
       for (const s of Array.from(sessions.values())) destroySession(s, 'server stopped');
       sessions.clear();
