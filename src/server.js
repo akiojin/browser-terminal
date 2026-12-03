@@ -885,6 +885,13 @@ async function startServerCore(cfgPath) {
     port: CONFIG.port,
     version: VERSION,
     state: () => (listening && !closed ? 'running' : 'stopped'),
+    // Sessions with a live process: work the user would lose if the
+    // app stopped now. The update guard reads this.
+    activeSessions: () => {
+      let n = 0;
+      for (const s of sessions.values()) if (s.alive) n++;
+      return n;
+    },
     async close() {
       if (closed) return;
       closed = true;
@@ -915,6 +922,7 @@ function createServerControl(configPath) {
   return {
     configPath,
     state: () => (handle ? handle.state() : 'stopped'),
+    activeSessions: () => (handle ? handle.activeSessions() : 0),
     port: () => (handle ? handle.port : null),
     cfg: () => (handle ? handle.cfg : null),
     async start() {

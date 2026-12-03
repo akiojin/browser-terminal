@@ -555,6 +555,61 @@ function fetchServerVersion(opts) {
   });
 }
 
+// How many sessions with a live process does the running server
+// hold? Reads the UI-facing /sessions with the config token (the
+// same auth as /version). Resolves null when the count cannot be
+// established (unreachable, 401, malformed body) — callers treat
+// unknown as "do not stop the server" (the update guard).
+function fetchActiveSessionCount(opts) {
+  const host = opts.host && opts.host !== '0.0.0.0' ? opts.host : '127.0.0.1';
+  const request = (opts.httpImpl || http).request;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (!done) {
+        done = true;
+        resolve(v);
+      }
+    };
+    let req;
+    try {
+      req = request(
+        {
+          host,
+          port: opts.port,
+          path: `/sessions?token=${encodeURIComponent(opts.token || '')}`,
+          method: 'GET',
+          timeout: opts.timeoutMs || 1500,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            if (res.statusCode !== 200) return finish(null);
+            try {
+              const arr = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              if (!Array.isArray(arr)) return finish(null);
+              finish(arr.filter((s) => s && s.alive === true).length);
+            } catch (_) {
+              finish(null);
+            }
+          });
+          res.on('error', () => finish(null));
+        },
+      );
+    } catch (_) {
+      finish(null);
+      return;
+    }
+    req.on('timeout', () => {
+      req.destroy();
+      finish(null);
+    });
+    req.on('error', () => finish(null));
+    req.end();
+  });
+}
+
 module.exports = {
   GITHUB_REPO,
   LATEST_RELEASE_URL,
@@ -592,4 +647,5 @@ module.exports = {
   rcNumber,
   downloadToFile,
   fetchServerVersion,
+  fetchActiveSessionCount,
 };

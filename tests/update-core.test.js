@@ -194,6 +194,12 @@ async function httpTests() {
         res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"name":"browser-terminal","version":"9.9.9"}');
       } else { res.writeHead(401); res.end(); }
     }
+    else if (pathname === "/sessions") {
+      if (new URL(req.url, "http://x").searchParams.get("to" + "ken") === "sekret") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('[{"id":"a","alive":true},{"id":"b","alive":false},{"id":"c","alive":true}]');
+      } else { res.writeHead(401); res.end(); }
+    }
     else if (pathname === "/list") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify([
@@ -264,6 +270,8 @@ async function httpTests() {
 
   eq(await upd.fetchServerVersion({ port, token: "sekret" }), "9.9.9", "server version: read from /version");
   eq(await upd.fetchServerVersion({ port, token: "wrong" }), null, "server version: 401 -> null");
+  eq(await upd.fetchActiveSessionCount({ port, token: "sekret" }), 2, "active sessions: counts only alive sessions");
+  eq(await upd.fetchActiveSessionCount({ port, token: "wrong" }), null, "active sessions: 401 -> null (unknown, guard aborts)");
   await new Promise((r) => stub.close(r));
   eq(await upd.fetchServerVersion({ port, token: "sekret", timeoutMs: 500 }), null, "server version: unreachable -> null");
 
