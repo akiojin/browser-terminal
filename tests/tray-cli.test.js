@@ -191,6 +191,27 @@ async function headlessSuite() {
     ok(down, "cli: stopped server no longer answers");
     r = await runTray(REAL_TRAY, ["stop", "--config", cfgPath], { home });
     eq(r.stdout.trim(), "server already stopped", "cli: stop again is a noop");
+
+    // Issue #49: a start whose server never answers must not claim
+    // success (the garbled-VBS start on Windows printed "started"
+    // while nothing ran). Occupy the port with a dumb TCP listener
+    // that drops connections without speaking HTTP: the probe never
+    // reads 'running', the spawned app dies on EADDRINUSE, and the
+    // start must report the non-response instead.
+    {
+      const net = require("net");
+      const busyPort = await freePort();
+      const busyCfg = writeConfig(path.join(tmp, "busy"), busyPort);
+      const dummy = net.createServer((s) => s.destroy());
+      await new Promise((res) => dummy.listen(busyPort, "127.0.0.1", res));
+      try {
+        r = await runTray(REAL_TRAY, ["start", "--config", busyCfg], { home });
+        eq(r.stdout.trim(), "server started but not responding",
+           "cli: start that never answers says so (Issue #49)");
+      } finally {
+        dummy.close();
+      }
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

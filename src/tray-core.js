@@ -120,6 +120,28 @@ function probeServer(opts) {
   });
 }
 
+// Poll the probe until the server answers or the budget runs out.
+// A launcher returning success only means the OS accepted the
+// spawn — the started process can still die instantly (Issue #49's
+// garbled VBS did exactly that), so `tray.js start` verifies with
+// this before claiming the server started. Resolves true when the
+// server came up, false when the budget expired; never rejects.
+// deps ({ probe, sleep, now }) are injectable for tests.
+async function waitForServer(opts, deps) {
+  const d = deps || {};
+  const probe = d.probe || probeServer;
+  const sleep = d.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const now = d.now || Date.now;
+  const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : 5000;
+  const intervalMs = opts.intervalMs !== undefined ? opts.intervalMs : 200;
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    if ((await probe(opts)) === 'running') return true;
+    if (now() >= deadline) return false;
+    await sleep(intervalMs);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // OS integration plans (pure data; callers execute them)
 // ---------------------------------------------------------------------------
@@ -154,6 +176,13 @@ function clipboardCommand(platform) {
 // anything (Issue #39). opts.args appends extra arguments (the
 // start plan passes --config <path>, Issue #24): flags stay bare,
 // values that are paths or contain whitespace are quoted.
+//
+// The file itself must be written as UTF-16LE with a BOM (the
+// plans mark the write accordingly, and planFileBytes produces
+// those bytes): wscript decodes a .vbs as the system ANSI code
+// page unless a BOM says otherwise, so BOM-less UTF-8 garbles any
+// non-ASCII path and node dies before anything can report it
+// (Issue #49).
 function windowsVbsContents(opts) {
   const qArg = (a) => {
     const s = String(a);
@@ -279,8 +308,8 @@ function autostartMode(platform, opts, deps) {
 // 'server' registration to the tray one (same unit file / task name,
 // so nothing is ever registered twice); enabling when already in
 // 'tray' mode, or disabling when 'off', is a no-op plan.
-// Returns { writeFile: {path, contents} | null, removeFile: path |
-// null, commands: [{argv, allowFail}] }.
+// Returns { writeFile: {path, contents, encoding?} | null,
+// removeFile: path | null, commands: [{argv, allowFail}] }.
 function autostartSetCommands(platform, opts, enable, mode) {
   const noop = { writeFile: null, removeFile: null, commands: [] };
   const plan = autostartPlan(platform, opts);
@@ -297,13 +326,26 @@ function autostartSetCommands(platform, opts, enable, mode) {
   if (plan.kind === 'schtasks') {
     if (enable) {
       if (mode === 'tray') return noop;
-      return { writeFile: { path: plan.vbsPath, contents: plan.vbsContents }, removeFile: null,
+      return { writeFile: { path: plan.vbsPath, contents: plan.vbsContents, encoding: 'utf16le' }, removeFile: null,
                commands: plan.enableCommands };
     }
     if (mode === 'off') return noop;
     return { writeFile: null, removeFile: plan.vbsPath, commands: plan.disableCommands };
   }
   return noop;
+}
+
+// The bytes a plan's writeFile ({ path, contents, encoding? })
+// lands on disk as. Plain text plans are UTF-8; a write marked
+// 'utf16le' (the Windows VBS wrapper, Issue #49) is UTF-16LE
+// preceded by its FF FE BOM, the only form wscript decodes
+// correctly regardless of the install path's characters.
+function planFileBytes(writeFile) {
+  const contents = String(writeFile.contents);
+  if (writeFile.encoding === 'utf16le') {
+    return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(contents, 'utf16le')]);
+  }
+  return Buffer.from(contents, 'utf8');
 }
 
 // --- Server start / stop ----------------------------------------------------
@@ -382,7 +424,7 @@ function serverControlPlan(platform, action, opts) {
       return { commands: [], spawn: {
         command: 'wscript.exe',
         args: [vbsPath],
-        writeFile: { path: vbsPath, contents: windowsVbsContents({
+        writeFile: { path: vbsPath, encoding: 'utf16le', contents: windowsVbsContents({
           ...opts,
           serverPath: opts.trayPath || opts.serverPath,
           args: ['--config', opts.configPath],
@@ -560,6 +602,8 @@ module.exports = {
   readConfig,
   buildOpenUrl,
   probeServer,
+  waitForServer,
+  planFileBytes,
   openUrlCommand,
   clipboardCommand,
   windowsVbsContents,

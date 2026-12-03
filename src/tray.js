@@ -167,10 +167,17 @@ function runCommands(commands) {
   );
 }
 
+// Write a plan's file with the bytes its declared encoding
+// requires (planFileBytes: the VBS wrapper is UTF-16LE with a BOM,
+// Issue #49; everything else is plain UTF-8).
+function writePlanFile(writeFile) {
+  fs.mkdirSync(path.dirname(writeFile.path), { recursive: true });
+  fs.writeFileSync(writeFile.path, core.planFileBytes(writeFile));
+}
+
 async function applyPlan(plan) {
   if (plan.writeFile) {
-    fs.mkdirSync(path.dirname(plan.writeFile.path), { recursive: true });
-    fs.writeFileSync(plan.writeFile.path, plan.writeFile.contents);
+    writePlanFile(plan.writeFile);
   }
   await runCommands(plan.commands);
   if (plan.removeFile) {
@@ -204,8 +211,7 @@ async function startServer(ctx) {
     // Windows start writes its VBS launcher (Issue #37) so the
     // spawn never runs a stale wrapper.
     if (plan.spawn.writeFile) {
-      fs.mkdirSync(path.dirname(plan.spawn.writeFile.path), { recursive: true });
-      fs.writeFileSync(plan.spawn.writeFile.path, plan.spawn.writeFile.contents);
+      writePlanFile(plan.spawn.writeFile);
     }
     fs.mkdirSync(path.dirname(plan.spawn.logPath), { recursive: true });
     const fd = fs.openSync(plan.spawn.logPath, 'a');
@@ -217,7 +223,13 @@ async function startServer(ctx) {
     child.unref();
     fs.closeSync(fd);
   }
-  return 'started';
+  // The plan ran, but that only means the OS accepted the launch:
+  // the started process can still die instantly (Issue #49's
+  // garbled VBS did, while this printed "started"). Verify the
+  // port answers before claiming the start, and say so when it
+  // does not — the log next to the config has the details.
+  const up = await core.waitForServer({ host: ctx.cfg ? ctx.cfg.bind : undefined, port: state.port });
+  return up ? 'started' : 'started but not responding';
 }
 
 async function stopServer(ctx) {

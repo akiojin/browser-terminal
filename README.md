@@ -317,7 +317,10 @@ greyed out) and offers:
   (`start-browser-terminal.vbs`, written next to the config file)
   through `wscript.exe` — Task Scheduler cannot hide a console
   window by itself, and the launcher starts node hidden and
-  console-less. If creating the task is refused (some machines
+  console-less. The wrapper file is written as UTF-16LE with a
+  BOM — wscript decodes a BOM-less script as the system ANSI code
+  page, which would garble an install path containing non-ASCII
+  characters. If creating the task is refused (some machines
   deny `schtasks /create` by policy), it falls back to the
   per-user registry Run key
   (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value
@@ -337,7 +340,7 @@ they are tested:
 node src/tray.js status                 # state + version, without the token
 node src/tray.js open                   # open in the default browser
 node src/tray.js copy-token             # copy the token
-node src/tray.js start | stop           # start / stop the server
+node src/tray.js start | stop           # start (verifies the port answers) / stop the server
 node src/tray.js autostart [on|off]     # show / set login autostart
 node src/tray.js update                 # check for a newer release
 node src/tray.js update apply           # download + install it
