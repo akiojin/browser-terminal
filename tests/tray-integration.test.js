@@ -90,19 +90,21 @@ function deepEq(actual, expected, name) { eq(JSON.stringify(actual), JSON.string
 
 // --- parseArgs ---------------------------------------------------------------------
 {
-  deepEq(parseArgs([]), { command: "gui", configPath: null, owned: false, value: null },
+  deepEq(parseArgs([]), { command: "gui", configPath: null, owned: false, value: null, updateWorker: false },
          "args: no arguments -> gui");
   deepEq(parseArgs(["--owned", "--config", "/c.toml"]),
-         { command: "gui", configPath: "/c.toml", owned: true, value: null },
+         { command: "gui", configPath: "/c.toml", owned: true, value: null, updateWorker: false },
          "args: the server's spawn line -> gui, owned, config");
   deepEq(parseArgs(["--config", "/c.toml"]),
-         { command: "gui", configPath: "/c.toml", owned: false, value: null },
+         { command: "gui", configPath: "/c.toml", owned: false, value: null, updateWorker: false },
          "args: flags-only invocation -> gui with config (was parsed as a command before)");
   eq(parseArgs(["status"]).command, "status", "args: headless command");
   eq(parseArgs(["status", "--config", "/c.toml"]).configPath, "/c.toml", "args: trailing --config");
   eq(parseArgs(["autostart", "on"]).value, true, "args: autostart on");
   eq(parseArgs(["autostart", "off"]).value, false, "args: autostart off");
   eq(parseArgs(["autostart"]).value, null, "args: autostart without value -> query");
+  eq(parseArgs(["update", "apply", "--update-worker"]).updateWorker, true, "args: update worker flag");
+  eq(parseArgs(["update", "apply"]).updateWorker, false, "args: plain apply is not the worker");
   eq(parseArgs(["autostart", "on", "--config", "/c.toml"]).configPath, "/c.toml",
      "args: autostart with config");
 }

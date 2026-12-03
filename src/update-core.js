@@ -191,6 +191,62 @@ function parseUpdateState(text) {
   return { lastCheckMs, latestVersion };
 }
 
+// --- Apply result record ---------------------------------------------------
+// The apply runs detached (Issue #14) and its terminal may be gone by
+// the time it finishes, so the outcome is persisted next to the config
+// and surfaced by `tray.js status` / `tray.js update`.
+
+function updateResultPath(configPath) {
+  return path.join(path.dirname(configPath), 'update-result.json');
+}
+
+function updateLogPath(configPath) {
+  return path.join(path.dirname(configPath), 'update.log');
+}
+
+function parseUpdateResult(text) {
+  let obj;
+  try {
+    obj = JSON.parse(text);
+  } catch (_) {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  if (typeof obj.at !== 'string' || typeof obj.outcome !== 'string') return null;
+  return {
+    at: obj.at,
+    fromVersion: typeof obj.fromVersion === 'string' ? obj.fromVersion : null,
+    toVersion: typeof obj.toVersion === 'string' ? obj.toVersion : null,
+    outcome: obj.outcome,
+    message: typeof obj.message === 'string' ? obj.message : null,
+  };
+}
+
+function readUpdateResult(configPath, fsImpl) {
+  const f = fsImpl || fs;
+  try {
+    return parseUpdateResult(f.readFileSync(updateResultPath(configPath), 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeUpdateResult(configPath, result, fsImpl) {
+  const f = fsImpl || fs;
+  ensureParentDir(f, updateResultPath(configPath));
+  f.writeFileSync(updateResultPath(configPath), JSON.stringify(result, null, 2) + '\n');
+}
+
+function formatUpdateResult(result) {
+  if (!result) return null;
+  const when = result.at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC').replace(/Z$/, ' UTC');
+  if (result.outcome === 'updated') {
+    return `last update: v${result.fromVersion} -> v${result.toVersion} succeeded (${when})`;
+  }
+  const detail = result.message ? `: ${result.message}` : '';
+  return `last update: ${result.outcome}${detail} (${when})`;
+}
+
 function readUpdateState(configPath, fsImpl) {
   const f = fsImpl || fs;
   try {
@@ -200,8 +256,16 @@ function readUpdateState(configPath, fsImpl) {
   }
 }
 
+function ensureParentDir(f, filePath) {
+  // A fresh install may not have a config directory yet (found by the
+  // Issue #14 smoke test: checkLatest crashed writing state before
+  // the config was ever created).
+  if (typeof f.mkdirSync === 'function') f.mkdirSync(path.dirname(filePath), { recursive: true });
+}
+
 function writeUpdateState(configPath, state, fsImpl) {
   const f = fsImpl || fs;
+  ensureParentDir(f, updateStatePath(configPath));
   f.writeFileSync(updateStatePath(configPath), JSON.stringify(state, null, 2) + '\n');
 }
 
@@ -434,6 +498,12 @@ module.exports = {
   loadUpdateSettings,
   shouldCheck,
   updateStatePath,
+  updateResultPath,
+  updateLogPath,
+  parseUpdateResult,
+  readUpdateResult,
+  writeUpdateResult,
+  formatUpdateResult,
   parseUpdateState,
   readUpdateState,
   writeUpdateState,

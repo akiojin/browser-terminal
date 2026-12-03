@@ -66,11 +66,12 @@ const CURRENT_VERSION = (() => {
 // collect the bare words separately: the first is the command, and
 // for autostart the second is its on/off value.
 function parseArgs(argv) {
-  const out = { command: 'gui', configPath: null, owned: false, value: null };
+  const out = { command: 'gui', configPath: null, owned: false, value: null, updateWorker: false };
   const bare = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--config' && i + 1 < argv.length) out.configPath = argv[++i];
     else if (argv[i] === '--owned') out.owned = true;
+    else if (argv[i] === '--update-worker') out.updateWorker = true;
     else bare.push(argv[i]);
   }
   if (bare.length > 0) out.command = bare[0];
@@ -366,16 +367,49 @@ async function applyUpdate(ctx, log) {
   return { applied: true, version: info.version };
 }
 
-// Start a fresh tray process from the (possibly just-updated) code on
-// disk. The caller exits right after; the OS autostart units have no
-// KeepAlive, so nothing respawns the old process.
-function respawnTray() {
-  const child = spawn(process.execPath, [TRAY_PATH], {
-    detached: true,
-    stdio: 'ignore',
-    cwd: REPO_DIR,
-  });
-  child.unref();
+// Run the apply and persist its outcome (Issue #14): the caller's
+// terminal may not survive the server restart, so the result must be
+// readable afterwards via status.
+async function applyUpdateRecorded(ctx, log) {
+  const fromVersion = CURRENT_VERSION;
+  try {
+    const r = await applyUpdate(ctx, log);
+    if (r.applied) {
+      upd.writeUpdateResult(ctx.configPath, {
+        at: new Date().toISOString(), fromVersion, toVersion: r.version, outcome: 'updated', message: null,
+      });
+    }
+    return r;
+  } catch (e) {
+    try {
+      upd.writeUpdateResult(ctx.configPath, {
+        at: new Date().toISOString(), fromVersion, toVersion: null, outcome: 'failed', message: e.message,
+      });
+    } catch (_) { /* the original error matters more */ }
+    throw e;
+  }
+}
+
+// Launch the apply as a detached worker and return its log path.
+// Issue #14: an apply running inside a bt session (or in the
+// server-owned tray) is killed when the server stops — the old
+// process group gets SIGHUP with its PTY — leaving the server down
+// with nobody left to restart it. A detached worker has no
+// controlling terminal and survives the stop/start cycle.
+function launchDetachedApply(ctx) {
+  const dir = path.dirname(ctx.configPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const logPath = upd.updateLogPath(ctx.configPath);
+  const fd = fs.openSync(logPath, 'a');
+  try {
+    const child = spawn(process.execPath,
+      [TRAY_PATH, 'update', 'apply', '--update-worker', '--config', ctx.configPath],
+      { detached: true, stdio: ['ignore', fd, fd], cwd: REPO_DIR });
+    child.unref();
+  } finally {
+    fs.closeSync(fd);
+  }
+  return logPath;
 }
 
 // --- Headless subcommands ---------------------------------------------------
@@ -394,6 +428,8 @@ async function runHeadless(args) {
       if (upd.isNewerVersion(ust.latestVersion, CURRENT_VERSION)) {
         console.log(`update: v${ust.latestVersion} available (node src/tray.js update apply)`);
       }
+      const resultLine = upd.formatUpdateResult(upd.readUpdateResult(ctx.configPath));
+      if (resultLine) console.log(resultLine);
       return;
     }
     case 'open':
@@ -421,7 +457,27 @@ async function runHeadless(args) {
     }
     case 'update': {
       if (args.value === 'apply') {
-        const r = await applyUpdate(ctx, (m) => console.log(m));
+        if (!args.updateWorker) {
+          // Detach (Issue #14): this terminal belongs to the server
+          // being restarted, so the apply itself must not run here.
+          const { availability, info } = await checkLatest(ctx);
+          if (availability !== 'update') {
+            if (availability === 'no-asset') {
+              console.log(`v${info.version} exists but its release has no installable bundle (${upd.codeBundleAssetName(info.version)})`);
+            } else if (availability === 'unknown' || !info) {
+              console.log('no releases are published yet — nothing to apply');
+            } else {
+              console.log(`already up to date (v${CURRENT_VERSION})`);
+            }
+            return;
+          }
+          const logPath = launchDetachedApply(ctx);
+          console.log(`updating to v${info.version} in the background (detached, so it survives the server restart)`);
+          console.log(`progress log: ${logPath}`);
+          console.log('the result is recorded — check with: node src/tray.js status');
+          return;
+        }
+        const r = await applyUpdateRecorded(ctx, (m) => console.log(m));
         if (r.applied) {
           console.log(`updated to v${r.version}; the server was restarted on the new version`);
           console.log('note: a tray icon already running still uses the old code — quit and relaunch it to pick up the new tray');
@@ -441,6 +497,8 @@ async function runHeadless(args) {
       if (availability === 'update') console.log('update available — run: node src/tray.js update apply');
       else if (availability === 'no-asset') console.log('a newer release exists but has no installable bundle asset');
       else if (availability === 'current') console.log('up to date');
+      const resultLine = upd.formatUpdateResult(upd.readUpdateResult(ctx.configPath));
+      if (resultLine) console.log(resultLine);
       return;
     }
     default:
@@ -598,26 +656,16 @@ async function runGui(args) {
           lastModelJson = '';
           await refresh();
           try {
-            const r = await applyUpdate(ctx);
-            if (r.applied) {
-              // Restart the tray itself into the new code; the
-              // server was already restarted by applyUpdate.
-              quitting = true;
-              if (timer) clearInterval(timer);
-              if (checkTimer) clearInterval(checkTimer);
-              respawnTray();
-              await backend.quit();
-              process.exit(0);
-            }
-            if (r.availability === 'no-asset') {
-              console.error(`update: v${r.info.version} has no installable bundle`);
-            } else {
-              updateAvailableVersion = null; // already current after all
-            }
+            // Detached (Issue #14): this tray is owned by the server
+            // being restarted and may not survive it. The worker
+            // applies the update and records the result; the
+            // restarted server spawns a fresh tray on the new code.
+            const logPath = launchDetachedApply(ctx);
+            console.log(`update: applying in the background; progress log: ${logPath}`);
           } catch (e) {
             console.error(`update failed: ${e.message}`);
+            updateApplying = false;
           }
-          updateApplying = false;
           break;
         }
         case 'quit':
