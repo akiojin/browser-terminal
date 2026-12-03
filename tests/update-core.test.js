@@ -179,3 +179,23 @@ async function httpTests() {
   console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures + " UPDATE-CORE TEST(S) FAILED");
   process.exit(failures === 0 ? 0 : 1);
 })();
+
+// --- Apply result record (Issue #14) ---------------------------------------
+{
+  const cfg = "/cfg/config.toml";
+  eq(upd.updateResultPath(cfg), "/cfg/update-result.json", "result: path next to config");
+  eq(upd.updateLogPath(cfg), "/cfg/update.log", "result: log path next to config");
+  const okResult = { at: "2026-12-03T02:16:00.000Z", fromVersion: "0.3.2", toVersion: "0.3.3", outcome: "updated", message: null };
+  deepEq(upd.parseUpdateResult(JSON.stringify(okResult)), okResult, "result: parse round-trip");
+  eq(upd.parseUpdateResult("not json"), null, "result: bad json -> null");
+  eq(upd.parseUpdateResult(JSON.stringify({ at: 1 })), null, "result: missing fields -> null");
+  ok(upd.formatUpdateResult(okResult).includes("v0.3.2 -> v0.3.3 succeeded"), "result: format updated");
+  const failResult = { at: "2026-12-03T02:16:00.000Z", fromVersion: "0.3.2", toVersion: null, outcome: "failed", message: "boom" };
+  ok(upd.formatUpdateResult(failResult).includes("failed: boom"), "result: format failed includes message");
+  eq(upd.formatUpdateResult(null), null, "result: format null -> null");
+  const mem = {};
+  const fsImpl = { readFileSync: (p) => { if (!(p in mem)) throw new Error("nf"); return mem[p]; }, writeFileSync: (p, s) => { mem[p] = s; } };
+  upd.writeUpdateResult(cfg, okResult, fsImpl);
+  deepEq(upd.readUpdateResult(cfg, fsImpl), okResult, "result: write/read round-trip");
+  eq(upd.readUpdateResult("/none/config.toml", fsImpl), null, "result: missing file -> null");
+}
