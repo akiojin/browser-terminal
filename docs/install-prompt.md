@@ -68,6 +68,7 @@ AI エージェント（Claude Code、Codex など）に下のプロンプトを
 - `node src/tray.js status` の `version:` は「ディスク上のコード」の版数（package.json の値）。
 - 稼働中サーバー自身の版数は `GET http://127.0.0.1:17337/version`（要 token。疎通確認と同じ Authorization ヘッダー）で読み、`{"name":"browser-terminal","version":"..."}` の version がそれ。
 - git のタグをチェックアウトした導入では、タグ名が v0.4.0-rc.7 のような RC でも package.json は基準版（例：0.4.0）のままで、status には `v0.4.0` と出る。これは正常（RC のサフィックスはリリースバンドル側にだけ刻まれる）。「ディスク版数＝タグの基準版」かつ「/version の版数＝同じ」であれば、そのタグのコードが動いていると判断する。
+- なお、RC チャンネル購読中（手順 8 の Developer mode）は、この基準版表示のままでも、同じ基準版の新しい RC（例：0.4.0 表示で 0.4.0-rc.9）がトレイ／`update apply` の更新として提供されるのが現行仕様（基準版チェックアウトはその版の RC サイクルの途中とみなす）。同基準版の RC があるはずなのに「up to date」と出る場合は、導入側の版がこの扱いより古い可能性があるので、手順 9 で最新のタグへ上げてから再確認する。
 - 確認：status の version と /version の version が一致すること（基準版への読み替え込み）。一致しなければ「古いプロセスが残っている」状態なので、`node src/tray.js stop` → `node src/tray.js start` で入れ替えてから再確認する。
 
 ## 7. ログイン時の自動起動

@@ -95,6 +95,50 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
   eq(upd.codeBundleAssetName("0.3.0"), "browser-terminal-v0.3.0.tar.gz", "asset name convention");
 }
 
+// --- availability: RC-channel same-base catch-up (Issue #45) --------------------
+// A git-tag checkout's package.json carries the BASE version ("0.4.0"
+// for the v0.4.0-rc.7 tag; the -rc.N suffix is stamped only into
+// release bundles). Plain semver orders 0.4.0-rc.9 BELOW 0.4.0, so an
+// RC-channel install on a base checkout could never update within the
+// same base version. On the rc channel (and only there), a same-base
+// RC of a plain-final current version counts as an update.
+{
+  const mkRc = (v) => upd.releaseInfo({
+    tag_name: "v" + v,
+    prerelease: true,
+    assets: [{
+      name: "browser-terminal-v" + v + ".tar.gz",
+      browser_download_url: "https://example.invalid/browser-terminal-v" + v + ".tar.gz",
+      size: 1,
+    }],
+  });
+  const rc9 = mkRc("0.4.0-rc.9");
+  const rc3 = mkRc("0.4.0-rc.3");
+  const oldRc = mkRc("0.3.9-rc.1");
+  const rc9Bare = upd.releaseInfo({ tag_name: "v0.4.0-rc.9", prerelease: true, assets: [] });
+
+  // The bug case: base checkout on the rc channel.
+  eq(upd.updateAvailability("0.4.0", rc9, "rc"), "update", "catch-up: base current + same-base RC on rc channel -> update");
+  eq(upd.updateAvailability("0.4.0", rc9Bare, "rc"), "no-asset", "catch-up: same-base RC without asset on rc channel -> no-asset");
+  // Channel gating: stable / unspecified channel keeps plain semver.
+  eq(upd.updateAvailability("0.4.0", rc9, "stable"), "current", "catch-up: stable channel -> current");
+  eq(upd.updateAvailability("0.4.0", rc9), "current", "catch-up: no channel -> current");
+  // Semver ordering otherwise intact on the rc channel.
+  eq(upd.updateAvailability("0.4.0-rc.3", rc9, "rc"), "update", "catch-up: older RC -> newer RC still update");
+  eq(upd.updateAvailability("0.4.0", oldRc, "rc"), "current", "catch-up: RC of an older base -> current");
+  eq(upd.updateAvailability("0.4.0-rc.9", rc3, "rc"), "current", "catch-up: newer RC -> older RC stays current (no downgrade)");
+  eq(upd.updateAvailability("0.4.0-rc.9", rc9, "rc"), "current", "catch-up: same RC -> current");
+
+  // isNewerVersion (persisted-state consumers: status line, tray
+  // badge seeding) follows the same channel-aware rule.
+  eq(upd.isNewerVersion("0.4.0-rc.9", "0.4.0", "rc"), true, "catch-up isNewer: same-base RC over base on rc channel");
+  eq(upd.isNewerVersion("0.4.0-rc.9", "0.4.0"), false, "catch-up isNewer: no channel -> false");
+  eq(upd.isNewerVersion("0.4.0-rc.9", "0.4.0", "stable"), false, "catch-up isNewer: stable channel -> false");
+  eq(upd.isNewerVersion("0.3.9-rc.1", "0.4.0", "rc"), false, "catch-up isNewer: older-base RC -> false");
+  eq(upd.isNewerVersion("0.4.0-rc.3", "0.4.0-rc.9", "rc"), false, "catch-up isNewer: downgrade -> false");
+  eq(upd.isNewerVersion("0.4.0", "0.4.0-rc.9", "rc"), true, "catch-up isNewer: final over its RC still true");
+}
+
 // --- settings + scheduling -------------------------------------------------------
 {
   deepEq(upd.updateSettings(null), { enabled: true, intervalMs: 1 * 3600 * 1000, channel: "stable" }, "settings: defaults");

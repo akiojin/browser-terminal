@@ -96,9 +96,32 @@ function compareVersions(a, b) {
   return 0;
 }
 
-function isNewerVersion(latest, current) {
+function isNewerVersion(latest, current, channel) {
   const c = compareVersions(latest, current);
-  return c !== null && c > 0;
+  if (c !== null && c > 0) return true;
+  // RC-channel catch-up (Issue #45): on the rc channel, a same-base
+  // RC still counts as newer than a plain-final current version.
+  return channel === 'rc' && isSameBaseRcCatchUp(current, latest);
+}
+
+// Issue #45: a git-tag checkout's package.json carries the BASE
+// version ("0.4.0" for the v0.4.0-rc.7 tag — the -rc.N suffix is
+// stamped only into release bundles), and plain semver orders
+// 0.4.0-rc.9 BELOW 0.4.0, so an RC-channel install on a base checkout
+// could never update within the same base version. The user opted
+// into RCs, and a base checkout is effectively pre-RC for that cycle,
+// so on the rc channel a prerelease candidate of the SAME base as a
+// plain-final current version counts as an update. Everything else
+// keeps plain semver: a different base, a current version that is
+// itself an RC (downgrade protection), and the stable channel are
+// all unaffected.
+function isSameBaseRcCatchUp(currentVersion, candidateVersion) {
+  if (rcNumber(currentVersion) !== null) return false; // current is a prerelease itself
+  if (rcNumber(candidateVersion) === null) return false; // candidate is a final release
+  const cur = parseVersion(currentVersion);
+  const cand = parseVersion(candidateVersion);
+  if (!cur || !cand) return false;
+  return cur[0] === cand[0] && cur[1] === cand[1] && cur[2] === cand[2];
 }
 
 // ---------------------------------------------------------------------------
@@ -142,12 +165,16 @@ function releaseInfo(release) {
 
 // 'update' (a newer, installable release exists) | 'current' (no
 // newer release) | 'no-asset' (newer release without a code bundle) |
-// 'unknown' (unparseable input).
-function updateAvailability(currentVersion, info) {
+// 'unknown' (unparseable input). `channel` is the install's update
+// channel ('rc' | 'stable'); it only matters for the Issue #45
+// same-base RC catch-up, which never fires on the stable channel.
+function updateAvailability(currentVersion, info, channel) {
   if (!info) return 'unknown';
   const cmp = compareVersions(info.version, currentVersion);
   if (cmp === null) return 'unknown';
-  if (cmp <= 0) return 'current';
+  if (cmp <= 0 && !(channel === 'rc' && isSameBaseRcCatchUp(currentVersion, info.version))) {
+    return 'current';
+  }
   return info.codeAsset ? 'update' : 'no-asset';
 }
 

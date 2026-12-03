@@ -277,7 +277,7 @@ async function checkLatest(ctx) {
     channel: settings.channel,
     ...(override ? { url: override, listUrl: override } : {}),
   });
-  const availability = upd.updateAvailability(CURRENT_VERSION, info);
+  const availability = upd.updateAvailability(CURRENT_VERSION, info, settings.channel);
   upd.writeUpdateState(ctx.configPath, {
     lastCheckMs: Date.now(),
     latestVersion: availability === 'update' || availability === 'no-asset' ? info.version : null,
@@ -482,7 +482,7 @@ async function runHeadless(args) {
       console.log(`server: ${s.serverState} (port ${s.port})`);
       console.log(`autostart: ${currentMode(ctx)}`);
       const ust = upd.readUpdateState(ctx.configPath);
-      if (upd.isNewerVersion(ust.latestVersion, CURRENT_VERSION)) {
+      if (upd.isNewerVersion(ust.latestVersion, CURRENT_VERSION, upd.loadUpdateSettings(ctx.configPath).channel)) {
         console.log(`update: v${ust.latestVersion} available (node src/tray.js update apply)`);
       }
       const resultLine = upd.formatUpdateResult(upd.readUpdateResult(ctx.configPath));
@@ -655,7 +655,7 @@ async function attachTrayGui(opts) {
   // a known update is offered immediately, then kept fresh by the
   // periodic check below. Detection never applies anything.
   const persisted = upd.readUpdateState(ctx.configPath);
-  let updateAvailableVersion = upd.isNewerVersion(persisted.latestVersion, CURRENT_VERSION)
+  let updateAvailableVersion = upd.isNewerVersion(persisted.latestVersion, CURRENT_VERSION, upd.loadUpdateSettings(ctx.configPath).channel)
     ? persisted.latestVersion
     : null;
   let updateApplying = false;
