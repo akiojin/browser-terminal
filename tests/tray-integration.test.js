@@ -20,7 +20,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 
 const core = require("../src/tray-core");
-const { parseArgs } = require("../src/tray");
+const { parseArgs, runCommands } = require("../src/tray");
 
 let failures = 0;
 function eq(actual, expected, name) {
@@ -194,7 +194,36 @@ async function smokeTests() {
   }
 }
 
+// Plan-command execution with fallbacks (Issue #38): a command
+// whose plan entry carries fallbackCommands runs them when it
+// fails, and the failure only surfaces when the fallback fails
+// too. Exercised with node itself as the command so it behaves the
+// same on every platform.
+async function runCommandsTests() {
+  eq(typeof runCommands, "function", "runCommands: exported for the plan executor tests");
+  if (typeof runCommands !== "function") return;
+  const fails = [process.execPath, "-e", "process.exit(3)"];
+  const works = [process.execPath, "-e", "process.exit(0)"];
+  await runCommands([{ argv: works, allowFail: false }]);
+  ok(true, "runCommands: a succeeding command resolves");
+  await runCommands([{ argv: fails, allowFail: false, fallbackCommands: [{ argv: works, allowFail: false }] }]);
+  ok(true, "runCommands: fallback runs when the command fails, and its success resolves");
+  let threw = null;
+  try {
+    await runCommands([{ argv: fails, allowFail: false, fallbackCommands: [{ argv: fails, allowFail: false }] }]);
+  } catch (e) { threw = e; }
+  ok(threw && /fallback/i.test(threw.message), "runCommands: command + fallback failing rejects, naming both");
+  threw = null;
+  try {
+    await runCommands([{ argv: fails, allowFail: false }]);
+  } catch (e) { threw = e; }
+  ok(threw && /failed/.test(threw.message), "runCommands: a failing command without fallback rejects (allowFail false)");
+  await runCommands([{ argv: fails, allowFail: true }]);
+  ok(true, "runCommands: a failing command with allowFail true is swallowed");
+}
+
 (async () => {
+  await runCommandsTests();
   if (process.platform === "linux" && !process.env.DISPLAY) {
     await smokeTests();
   } else {

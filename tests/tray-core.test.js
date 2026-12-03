@@ -82,10 +82,43 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-tray-"));
   ok(plan.vbsContents.includes("WScript.Shell"), "win vbs: shell object");
   ok(plan.vbsContents.includes(", 0, False"), "win vbs: hidden window, no wait");
   ok(plan.vbsContents.includes("node.exe") && plan.vbsContents.includes("tray.js"), "win vbs: runs node + script");
+  // Issue #39: the Run argument must be ONE VBScript string literal
+  // whose value is the full command line. The old generator quoted
+  // each path separately, producing two adjacent literals — a
+  // VBScript syntax error that made wscript die instantly, so login
+  // autostart never worked on Windows.
+  eq(core.windowsVbsContents(opts).split("\r\n")[1],
+     'sh.Run """C:\\Program Files\\nodejs\\node.exe"" ""C:\\bt\\src\\tray.js""", 0, False',
+     "win vbs: Run argument is a single string literal (Issue #39)");
+  // Extra args (the start plan passes --config, Issue #24): flags
+  // stay bare, values with spaces are quoted, all inside the same
+  // single literal.
+  eq(core.windowsVbsContents({ ...opts, args: ["--config", "C:\\Users\\u\\My Config\\config.toml"] }).split("\r\n")[1],
+     'sh.Run """C:\\Program Files\\nodejs\\node.exe"" ""C:\\bt\\src\\tray.js"" --config ""C:\\Users\\u\\My Config\\config.toml""", 0, False',
+     "win vbs: extra args join the same single literal");
   deepEq(plan.enableCommands[0].argv.slice(0, 3), ["schtasks", "/create", "/tn"], "win plan: create argv");
   ok(plan.enableCommands[0].argv.includes("onlogon"), "win plan: onlogon trigger");
   ok(plan.enableCommands[0].argv.includes("/f"), "win plan: /f makes re-enable idempotent");
   deepEq(plan.disableCommands[0].argv.slice(0, 2), ["schtasks", "/delete"], "win plan: delete argv");
+  // Issue #38: where schtasks /create is refused, enabling falls
+  // back to the per-user Run key (no elevation needed), and
+  // disabling removes both registrations.
+  eq(plan.runKeyPath, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "win plan: run key path");
+  eq(plan.runValueName, "browser-terminal", "win plan: run value name");
+  const fb = plan.enableCommands[0].fallbackCommands || [];
+  eq(fb.length, 1, "win plan: enable carries one fallback command");
+  if (fb.length === 1) {
+    deepEq(fb[0].argv, ["reg", "add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        "/v", "browser-terminal", "/t", "REG_SZ",
+                        "/d", `wscript.exe "${plan.vbsPath}"`, "/f"],
+           "win plan: fallback registers the Run value launching the same wrapper");
+    eq(fb[0].allowFail, false, "win plan: the fallback itself must succeed");
+  }
+  deepEq((plan.runQueryCommand || {}).argv, ["reg", "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "browser-terminal"],
+         "win plan: run-key query argv");
+  const regDelete = plan.disableCommands.find((c) => c.argv[0] === "reg");
+  ok(regDelete && regDelete.argv[1] === "delete" && regDelete.allowFail === true,
+     "win plan: disable removes the Run value too (allowFail: it may not exist)");
 }
 
 // --- Autostart plans & modes ----------------------------------------------------
@@ -163,6 +196,30 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   deepEq(linStart.commands[0].argv, ["systemctl", "--user", "start", "browser-terminal.service"], "control: linux service start");
   const winStart = core.serverControlPlan("win32", "start", { ...base, serviceInstalled: true });
   deepEq(winStart.commands[0].argv, ["schtasks", "/run", "/tn", "browser-terminal"], "control: win service start runs the task");
+  // Issue #37: with no task registered, a plain node spawn stays
+  // attached to the caller's console on Windows — closing the
+  // terminal kills the app. The direct start must go through the
+  // VBS wrapper (wscript: hidden, console-less), written fresh by
+  // the plan so it can never be a stale copy.
+  const winCfg = "C:\\Users\\u\\AppData\\Roaming\\browser-terminal\\config.toml";
+  const winVbs = "C:\\Users\\u\\AppData\\Roaming\\browser-terminal\\start-browser-terminal.vbs";
+  const winDirect = core.serverControlPlan("win32", "start",
+    { nodePath: "C:\\Program Files\\nodejs\\node.exe", serverPath: "C:\\bt\\src\\server.js",
+      trayPath: "C:\\bt\\src\\tray.js", configPath: winCfg, port: 17337, serviceInstalled: false });
+  deepEq(winDirect.commands, [], "control: win32 direct start has no commands");
+  eq(winDirect.spawn.command, "wscript.exe", "control: win32 direct start launches via wscript (Issue #37)");
+  deepEq(winDirect.spawn.args, [winVbs], "control: win32 direct start runs the VBS wrapper");
+  const wf = winDirect.spawn.writeFile || { path: null, contents: "" };
+  ok(winDirect.spawn.writeFile && wf.path === winVbs,
+     "control: win32 direct start writes the wrapper it runs");
+  ok(wf.contents.includes("tray.js"),
+     "control: win32 wrapper runs the app entry (tray.js)");
+  ok(wf.contents.includes("--config") && wf.contents.includes("config.toml"),
+     "control: win32 wrapper keeps the caller's config path (Issue #24)");
+  eq(wf.contents.split("\r\n")[1],
+     'sh.Run """C:\\Program Files\\nodejs\\node.exe"" ""C:\\bt\\src\\tray.js"" --config ""C:\\Users\\u\\AppData\\Roaming\\browser-terminal\\config.toml""", 0, False',
+     "control: win32 wrapper is the fixed single-literal form (Issue #39)");
+  ok(winDirect.spawn.logPath.endsWith("server.log"), "control: win32 direct start logs next to config");
   const winStop = core.serverControlPlan("win32", "stop", { ...base, serviceInstalled: false });
   eq(winStop.commands[0].argv[0], "powershell", "control: win direct stop via powershell");
   ok(winStop.commands[0].argv.join(" ").includes("17337"), "control: win direct stop targets the port");
@@ -223,6 +280,12 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
      "enabled: win32 task query exit 0 -> true");
   eq(core.autostartEnabled("win32", winOpts, deps({ runQuery: () => 1 })), false,
      "enabled: win32 task query exit 1 -> false");
+  // Issue #38: the Run-key registration counts as enabled too.
+  const byTool = (task, reg) => deps({ runQuery: (argv) => (argv[0] === "reg" ? reg : task) });
+  eq(core.autostartEnabled("win32", winOpts, byTool(1, 0)), true,
+     "enabled: win32 run-key query exit 0 (no task) -> true");
+  eq(core.autostartEnabled("win32", winOpts, byTool(1, 1)), false,
+     "enabled: win32 neither task nor run key -> false");
   eq(core.autostartEnabled("aix", linOpts, deps({})), false,
      "enabled: unsupported platform -> false");
 
@@ -236,6 +299,16 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
      "mode win32: wrapper runs server.js -> server");
   eq(core.autostartMode("win32", winOpts, deps({ runQuery: () => 0, readFileSync: () => { throw new Error("gone"); } })), "server",
      "mode win32: unreadable wrapper -> server (legacy assumption)");
+  // Issue #38: a Run-key-only registration is ON but is not a
+  // controllable service — mode must never read 'server' for it, or
+  // Start/Stop would delegate to a scheduled task that does not
+  // exist.
+  eq(core.autostartMode("win32", winOpts, byTool(1, 0)), "tray",
+     "mode win32: run key only (wrapper unread) -> tray, not off/server");
+  eq(core.autostartMode("win32", winOpts, { ...byTool(1, 0), readFileSync: () => "wscript server.js" }), "tray",
+     "mode win32: run key only + server wrapper -> still tray (no task to delegate to)");
+  eq(core.autostartMode("win32", winOpts, { ...byTool(0, 0), readFileSync: () => "wscript server.js" }), "server",
+     "mode win32: task present + server wrapper -> server (run key changes nothing)");
   eq(core.autostartMode("aix", linOpts, deps({})), "off", "mode: unsupported platform -> off");
 
   // autostartSetCommands: win32 disable paths and the unsupported noop.
@@ -246,6 +319,11 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   ok(winOff.removeFile && winOff.removeFile.endsWith("browser-terminal.vbs") || typeof winOff.removeFile === "string",
      "set win32 off: removes the wrapper file");
   eq(winOff.commands[0].argv[1], "/delete", "set win32 off: schtasks delete");
+  ok(winOff.commands.some((c) => c.argv[0] === "reg" && c.argv[1] === "delete"),
+     "set win32 off: run value deleted too (Issue #38)");
+  const winOnFb = core.autostartSetCommands("win32", winOpts, true, "off");
+  ok(winOnFb.commands[0].fallbackCommands && winOnFb.commands[0].fallbackCommands[0].argv[0] === "reg",
+     "set win32 on: create carries the run-key fallback (Issue #38)");
   const unsup = core.autostartSetCommands("aix", linOpts, true, "off");
   deepEq(unsup, { writeFile: null, removeFile: null, commands: [] }, "set: unsupported platform -> noop plan");
 

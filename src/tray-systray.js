@@ -98,6 +98,7 @@ class SystrayBackend {
     this.systray = null;
     this.SysTray = null;
     this.currentItems = [];
+    this.itemsById = new Map();
     this.clickHandler = null;
     this.exitHandler = null;
   }
@@ -106,9 +107,31 @@ class SystrayBackend {
   onExit(fn) { this.exitHandler = fn; }
 
   buildMenu(entries) {
+    // systray2 assigns each menu item an internal __id exactly
+    // once — at SysTray construction, by mutating the item objects
+    // in the initial menu (addInternalId) — and its wire trimmer
+    // keys update-menu items by that __id so the native helper can
+    // match them to the menu items it already created and apply
+    // state changes. Brand-new objects on every render arrive
+    // without an __id, and a changed `checked` then silently never
+    // applies (Issue #40: Developer mode toggled, the menu never
+    // showed the checkmark). Keep ONE persistent object per item
+    // id and mutate it in place, so the __id survives every
+    // re-render.
     this.currentItems = entries
       .filter((e) => e.kind === 'item')
-      .map((e) => ({ title: e.title, tooltip: '', checked: e.checked, enabled: e.enabled, btId: e.id }));
+      .map((e) => {
+        let item = this.itemsById.get(e.id);
+        if (!item) {
+          item = { title: e.title, tooltip: '', checked: e.checked, enabled: e.enabled, btId: e.id };
+          this.itemsById.set(e.id, item);
+        } else {
+          item.title = e.title;
+          item.checked = e.checked;
+          item.enabled = e.enabled;
+        }
+        return item;
+      });
     const byId = new Map(this.currentItems.map((i) => [i.btId, i]));
     const iconFile = protocol.trayIconFile(process.platform, !!this.updateBadge);
     const icon = fs.readFileSync(path.join(this.repoDir, 'assets', iconFile)).toString('base64');
