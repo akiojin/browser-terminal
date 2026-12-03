@@ -313,6 +313,15 @@ async function toggleAndCorruptSuite() {
 }
 
 (async () => {
+  // These suites spawn real POSIX shells (/bin/sh) in a child server —
+  // same convention as the other integration suites (server-api,
+  // session-features): POSIX only. The store unit tests in
+  // session-store.test.js cover the cross-platform logic.
+  if (process.platform === "win32") {
+    console.log("SKIP: session persistence integration (posix only)");
+    console.log("\nALL PASS");
+    return;
+  }
   await renameSuite();
   await persistenceSuite();
   await exitedSuite();
