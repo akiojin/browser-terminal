@@ -486,6 +486,7 @@ async function guiSuite() {
           { at: 7000, click: "open" },
           { at: 8000, click: "copy-token" },
           { at: 9000, click: "update" },
+          { at: 9500, click: "channel" },
           { at: 10000, click: "bogus" },
           { at: 11000, click: "quit" },
         ]),
@@ -494,6 +495,8 @@ async function guiSuite() {
     eq(r.status, 0, "gui: click tour exits 0 via Quit");
     ok(fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes("update-menu"),
        "gui: menu updates were pushed to the backend");
+    ok(fs.readFileSync(cfgPath, "utf8").includes('update_channel = "rc"'),
+       "gui: channel menu item switched the config to the rc channel");
     r = await runTray(REAL_TRAY, ["status", "--config", cfgPath], { home });
     ok(r.stdout.includes("server: stopped"), "gui: Stop menu item stopped the auto-started server");
     r = await runTray(REAL_TRAY, ["autostart", "off", "--config", cfgPath], { home });

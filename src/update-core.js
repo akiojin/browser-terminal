@@ -172,6 +172,29 @@ function updateSettings(raw) {
   };
 }
 
+// Persist the update channel in config.toml, rewriting only the
+// update_channel line: an existing line is replaced in place, a
+// missing one is appended, a missing file is created with just the
+// line. Every other line (comments included) is preserved byte for
+// byte — the tray's channel toggle must never mangle a hand-edited
+// config. Returns the normalized channel ('rc' | 'stable').
+function setUpdateChannel(configPath, channel, fsImpl) {
+  const f = fsImpl || fs;
+  const next = channel === 'rc' ? 'rc' : 'stable';
+  let text = '';
+  try { text = f.readFileSync(configPath, 'utf8'); } catch (_) { /* created below */ }
+  const line = `update_channel = "${next}"`;
+  if (/^\s*update_channel\s*=.*$/m.test(text)) {
+    text = text.replace(/^\s*update_channel\s*=.*$/m, line);
+  } else {
+    if (text && !text.endsWith('\n')) text += '\n';
+    text += line + '\n';
+  }
+  ensureParentDir(f, configPath);
+  f.writeFileSync(configPath, text);
+  return next;
+}
+
 // Read update settings from a config.toml file. A missing or
 // unparseable file yields the defaults (checks on, 1h).
 function loadUpdateSettings(configPath, fsImpl) {
@@ -532,6 +555,7 @@ module.exports = {
   releaseInfo,
   updateAvailability,
   updateSettings,
+  setUpdateChannel,
   loadUpdateSettings,
   shouldCheck,
   updateStatePath,

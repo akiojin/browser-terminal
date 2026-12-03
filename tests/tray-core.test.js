@@ -173,6 +173,10 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   eq(byId.start.enabled, false, "menu: start disabled when running");
   eq(byId.stop.enabled, true, "menu: stop enabled when running");
   eq(byId.autostart.checked, true, "menu: autostart checked");
+  eq(byId.channel.checked, false, "menu: channel defaults to stable (unchecked)");
+  eq(byId.channel.enabled, true, "menu: channel toggle is always enabled");
+  const rcModel = core.menuModel({ serverState: "running", port: 17337, autostart: true, hasConfig: true, channel: "rc" });
+  eq(Object.fromEntries(rcModel.map((i) => [i.id, i])).channel.checked, true, "menu: channel checked on the rc channel");
   const stopped = core.menuModel({ serverState: "stopped", port: 17337, autostart: false, hasConfig: false });
   const byId2 = Object.fromEntries(stopped.map((i) => [i.id, i]));
   eq(byId2.start.enabled, true, "menu: start enabled when stopped");
