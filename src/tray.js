@@ -123,6 +123,7 @@ async function currentState(ctx) {
     port,
     autostart: currentMode(ctx) !== 'off',
     hasConfig: !!ctx.cfg,
+    channel: upd.loadUpdateSettings(ctx.configPath).channel,
   };
 }
 
@@ -659,6 +660,21 @@ async function runGui(args) {
         case 'start': await startServer(ctx); break;
         case 'stop': await stopServer(ctx); break;
         case 'autostart': await setAutostart(ctx, currentMode(ctx) === 'off'); break;
+        case 'channel': {
+          // Toggle stable <-> rc, persist just that config line,
+          // then re-check immediately so the update offer (if any)
+          // reflects the new channel without waiting for the timer.
+          const now = upd.loadUpdateSettings(ctx.configPath).channel;
+          const next = upd.setUpdateChannel(ctx.configPath, now === 'rc' ? 'stable' : 'rc');
+          console.log(`update channel: ${next}`);
+          try {
+            const { availability, info } = await checkLatest(ctx);
+            updateAvailableVersion = availability === 'update' ? info.version : null;
+          } catch (e) {
+            console.error(`update check after channel change failed: ${e.message}`);
+          }
+          break;
+        }
         case 'update': {
           if (updateApplying) break;
           updateApplying = true;

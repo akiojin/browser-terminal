@@ -42,7 +42,7 @@ function backendForPlatform(platform) {
 // conveyed by Start/Stop enablement (see tray-core menuModel()).
 const MENU_GROUPS = [
   ['open', 'copy-token', 'update'],
-  ['start', 'stop', 'autostart'],
+  ['start', 'stop', 'autostart', 'channel'],
   ['quit'],
 ];
 

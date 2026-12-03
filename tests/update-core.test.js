@@ -119,6 +119,27 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-update-"));
   deepEq(upd.loadUpdateSettings(cfgPath), { enabled: false, intervalMs: 12 * 3600 * 1000, channel: "stable" }, "settings: read from config.toml");
   fs.writeFileSync(cfgPath, 'update_channel = "rc"\n');
   eq(upd.loadUpdateSettings(cfgPath).channel, "rc", "settings: channel read from config.toml");
+
+  // setUpdateChannel: surgical rewrite of just the channel line.
+  const mem2 = {};
+  const fsMem = {
+    readFileSync: (pp) => { if (!(pp in mem2)) throw new Error("nf"); return mem2[pp]; },
+    writeFileSync: (pp, s) => { mem2[pp] = s; },
+  };
+  const cfgMem = "/cfg/config.toml";
+  mem2[cfgMem] = 'port = 17337\n# a comment\nupdate_channel = "stable"\ntoken = "x"\n';
+  eq(upd.setUpdateChannel(cfgMem, "rc", fsMem), "rc", "channel write: returns the new channel");
+  eq(mem2[cfgMem], 'port = 17337\n# a comment\nupdate_channel = "rc"\ntoken = "x"\n',
+     "channel write: replaces only the channel line, everything else untouched");
+  eq(upd.setUpdateChannel(cfgMem, "stable", fsMem), "stable", "channel write: toggles back to stable");
+  ok(mem2[cfgMem].includes('update_channel = "stable"'), "channel write: stable line written");
+  mem2[cfgMem] = "port = 17337";
+  upd.setUpdateChannel(cfgMem, "rc", fsMem);
+  eq(mem2[cfgMem], 'port = 17337\nupdate_channel = "rc"\n', "channel write: appends the line when missing (and terminates the last line)");
+  delete mem2[cfgMem];
+  upd.setUpdateChannel(cfgMem, "rc", fsMem);
+  eq(mem2[cfgMem], 'update_channel = "rc"\n', "channel write: creates the file when missing");
+  eq(upd.setUpdateChannel(cfgMem, "bogus", fsMem), "stable", "channel write: unknown value normalizes to stable");
   fs.writeFileSync(cfgPath, "this is not = valid = toml =");
   deepEq(upd.loadUpdateSettings(cfgPath), upd.updateSettings(null), "settings: broken TOML -> defaults, no throw");
 }
