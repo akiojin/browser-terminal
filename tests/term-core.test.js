@@ -1045,5 +1045,170 @@ function splitAfter(s, marker) { // [through marker, rest]
   }
 }
 
+// 39. Issue #53 (third round): a restore marker ALSO dies mid-feed,
+// before replay_end. The real machine's saved stream — read directly
+// from sessions.json (2026-12-04) — has the shape:
+//   …history tail → boundary reset + marker → ESC[2J → pwsh prompt…
+// The [2J is the fresh shell's startup clear, captured into the
+// stream at the PREVIOUS restore. When a later client replays that
+// stream, the clear is processed in the middle of the feed and
+// erases the grid in place: the screenful then on the grid — the
+// history tail and the previous restore's marker — vanishes without
+// ever reaching scrollback. rc.15's seal cannot help: it runs at
+// replay_end, after the clear already fired. The fix is a replay
+// guard in TermCore: while a restored session's replay is fed
+// (bracketed by in-order queue actions), a full clear first copies
+// the grid's content into scrollback. These tests drive the stream
+// through the real client queue path — SyncScan + planOutFeed + the
+// flush loop's action/take/feed order — with the chunks interleaved
+// exactly as the page enqueues them (guard on at the session hello,
+// guard off right after the replay chunk, seal at replay_end).
+{
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const { SyncScan, planOutFeed } = new Function(html.slice(hBegin, hEnd) +
+    "\nreturn { SyncScan, planOutFeed };")();
+  const { RESTORE_MARKER } = require("../src/session-store");
+  const FEED_CAP = 64 * 1024, FEED_EXT = 64 * 1024;
+
+  // A synchronous mirror of flushOutput's core loop: action chunks
+  // run in stream order; text is scanned, planned and fed in slices.
+  function driveQueue(t, chunks) {
+    const scan = new SyncScan();
+    const queue = [];
+    let len = 0;
+    for (const c of chunks) {
+      if (typeof c === "string") { queue.push(c); len += c.length; scan.scan(c); }
+      else queue.push(c);
+    }
+    const take = (n) => {
+      let s = "";
+      while (n > 0 && queue.length && typeof queue[0] === "string") {
+        const h = queue[0];
+        if (h.length <= n) { s += h; n -= h.length; queue.shift(); }
+        else { s += h.slice(0, n); queue[0] = h.slice(n); n = 0; }
+      }
+      len -= s.length;
+      return s;
+    };
+    for (;;) {
+      while (queue.length && typeof queue[0] !== "string") {
+        const a = queue.shift();
+        if (a && typeof a.action === "function") a.action();
+      }
+      if (!len) break;
+      let n = planOutFeed(len, scan.blocks, FEED_CAP, FEED_EXT);
+      if (n <= 0) n = Math.min(len, FEED_CAP); // flushOutput's hold-timeout fallback
+      const s = take(n);
+      scan.consume(s.length);
+      t.feed(s);
+      if (!len && !queue.length) break;
+    }
+  }
+
+  // The real stream shape at 80x24: PS-flavored history (an OSC
+  // title per prompt), era-1 final commands, the previous restore's
+  // marker, the fresh shell's startup clear + prompt + new commands,
+  // and the current restore's marker at the tail (the server appends
+  // it to the replay).
+  const era1 = [];
+  for (let i = 0; i < 40; i++)
+    era1.push(`\x1b]0;powershell\x07PS C:\\Users\\test> echo line-${i}\r\nline-${i} output\r\n`);
+  era1.push("PS C:\\Users\\test> echo PREV_FINAL\r\nPREV_FINAL_CMD\r\nPS C:\\Users\\test> ");
+  // Era 2 (the shell started by the previous restore): its startup
+  // clear, then enough commands that its final ones sit at the
+  // bottom of the grid — the geometry the real machine had. (The
+  // tail marker's own boundary reset homes the cursor, DECSTBM
+  // style, and its text lands on the grid's top rows; the two era-2
+  // lines under it are not asserted on.)
+  const era2 = [];
+  era2.push("\x1b[2J\x1b[HPS C:\\Users\\test> echo POST\r\nPOST_RESTORE_CMD\r\n");
+  for (let i = 0; i < 4; i++)
+    era2.push(`PS C:\\Users\\test> echo post-${i}\r\npost-${i} output\r\n`);
+  era2.push("PS C:\\Users\\test> echo POST_FINAL\r\nPOST_FINAL_CMD\r\nPS C:\\Users\\test> ");
+  const stream = era1.join("") + RESTORE_MARKER + era2.join("") + RESTORE_MARKER;
+  const markerCount = (s) => s.split("session restored after restart").length - 1;
+  const repaint = (rows, prompt) => {
+    let s = "\x1b[?25l\x1b[H";
+    for (let r = 0; r < rows; r++) {
+      if (r === 0) s += prompt;
+      s += "\x1b[K";
+      if (r < rows - 1) s += "\r\n";
+    }
+    return s + "\x1b[1;1H\x1b[?25h";
+  };
+  // Split the replay at awkward points — inside the first marker's
+  // text, inside the [2J itself — the way a sliced flush could.
+  const cut1 = stream.indexOf("session restored") + 3;
+  const cut2 = stream.indexOf("\x1b[2J") + 2;
+  const chunks = [stream.slice(0, cut1), stream.slice(cut1, cut2), stream.slice(cut2)];
+
+  // The bug, pinned (rc.15 behavior: seal only, no guard): the
+  // mid-feed clear erases the first marker and the history tail;
+  // only the tail marker survives, via the seal.
+  {
+    const t = new TermCore(80, 24);
+    driveQueue(t, [...chunks, { action: () => t.sealScrollback() }]);
+    const all = t.scrollbackText() + "\n" + t.screenText();
+    eq(markerCount(all), 1, "unguarded replay keeps only the tail marker (Issue #53 bug)");
+    ok(!all.includes("PREV_FINAL_CMD"), "unguarded replay loses the history tail to the mid-feed clear (Issue #53 bug)");
+    ok(all.includes("POST_FINAL_CMD"), "unguarded replay keeps the new shell's tail via the seal");
+  }
+
+  // The fix: guard bracketed around the replay, seal at replay_end.
+  {
+    const t = new TermCore(80, 24);
+    driveQueue(t, [
+      { action: () => { t.replayGuard = true; } },
+      ...chunks,
+      { action: () => { t.replayGuard = false; } },
+      { action: () => t.sealScrollback() },
+    ]);
+    let all = t.scrollbackText() + "\n" + t.screenText();
+    eq(markerCount(all), 2, "guarded replay keeps both restore markers (Issue #53)");
+    ok(t.scrollbackText().includes("session restored after restart"),
+       "guard moves the first marker into scrollback at the clear (Issue #53)");
+    ok(all.includes("PREV_FINAL_CMD"), "guarded replay keeps the history tail (Issue #53)");
+    ok(all.includes("POST_FINAL_CMD"), "guarded replay keeps the post-clear tail (Issue #53)");
+    // …and the ConPTY repaint after the attach changes nothing.
+    t.feed(repaint(24, "PS C:\\Users\\test> "));
+    all = t.scrollbackText() + "\n" + t.screenText();
+    eq(markerCount(all), 2, "guarded + sealed replay survives the repaint (Issue #53)");
+    ok(all.includes("PREV_FINAL_CMD"), "history tail survives the repaint (Issue #53)");
+  }
+
+  // Guard semantics at the TermCore level.
+  {
+    const t = new TermCore(40, 5);
+    t.feed("one\r\ntwo\r\nthree");
+    t.replayGuard = true;
+    t.feed("\x1b[2J\x1b[Hnew");
+    ok(t.scrollbackText().includes("one") && t.scrollbackText().includes("three"),
+       "guard: a full clear preserves the grid into scrollback");
+    eq(t.lineText(0), "new", "guard: the clear still blanks the grid");
+    t.replayGuard = false;
+    t.feed("\r\nfour");
+    t.feed("\x1b[2J\x1b[Hgone");
+    ok(!t.scrollbackText().includes("four") && !t.screenText().includes("four"),
+       "guard off: a full clear erases as before");
+    // Partial clears are not guarded: ED 0 erases in place.
+    const t2 = new TermCore(40, 5);
+    t2.feed("alpha\r\nbeta");
+    t2.replayGuard = true;
+    t2.feed("\x1b[H\x1b[J");
+    eq(t2.scrollbackText(), "", "guard: a partial clear (ED 0) does not preserve");
+    // Alt-screen content is never preserved into scrollback.
+    const t3 = new TermCore(40, 5);
+    t3.feed("main line\r\n");
+    t3.replayGuard = true;
+    t3.feed("\x1b[?1049hALT CONTENT\x1b[2J\x1b[?1049l");
+    ok(!t3.scrollbackText().includes("ALT CONTENT"), "guard: alt-screen content is not preserved");
+    ok(t3.screenText().includes("main line"), "guard: leaving alt restores the main screen");
+    // resetAll drops the guard (a fresh attach starts unguarded).
+    t3.resetAll();
+    eq(t3.replayGuard, false, "resetAll clears the replay guard");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

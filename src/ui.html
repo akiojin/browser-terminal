@@ -264,6 +264,7 @@ class TermCore {
     this.lastCellRow = null;     // row array holding lastCell
     this.lastChar = null;
     this.sbAdded = 0;            // lines pushed to scrollback since last read
+    this.replayGuard = false;    // a restored replay is being fed: full clears preserve first
   }
 
   blankRow() {
@@ -449,6 +450,24 @@ class TermCore {
     this.scrollTop = 0; this.scrollBottom = this.rows - 1;
   }
 
+  preserveGrid() { // copy the grid's content rows into scrollback
+    // While a restored session's replay is fed (replayGuard), the
+    // saved stream can hold a destructive full clear in its middle:
+    // the fresh shell's startup ESC[2J was captured right behind the
+    // previous restore's marker, and ahead of it the history tail.
+    // Erasing in place would vaporize that screenful — marker
+    // included — before it ever reaches scrollback, and the
+    // replay_end seal comes too late to save it (Issue #53, third
+    // round). So a guarded full clear first copies the grid's
+    // content rows into scrollback; the clear then blanks the grid
+    // as usual. Rows are copied, not moved (sealScrollback moves
+    // them): the grid rows stay in place and are about to be erased
+    // in place, so the scrollback copy must not alias them.
+    let last = -1;
+    for (let y = 0; y < this.rows; y++) if (this.rowText(this.grid[y]) !== "") last = y;
+    for (let y = 0; y <= last; y++) this.pushScrollback(this.grid[y].slice());
+  }
+
   // --- printing -------------------------------------------------------------
   printChar(ch, cp) {
     const width = tcCharWidth(cp);
@@ -596,7 +615,14 @@ class TermCore {
           for (let y = this.cy + 1; y < this.rows; y++) this.eraseCells(y, 0, this.cols - 1); }
         else if (mode === 1) { this.eraseCells(this.cy, 0, this.cx);
           for (let y = 0; y < this.cy; y++) this.eraseCells(y, 0, this.cols - 1); }
-        else if (mode === 2) { for (let y = 0; y < this.rows; y++) this.eraseCells(y, 0, this.cols - 1); }
+        else if (mode === 2) {
+          // A guarded replay (restored session) preserves the grid
+          // before a full clear erases it: the clear may be the
+          // previous shell's startup clear sitting mid-stream,
+          // right behind a restore marker (Issue #53).
+          if (this.replayGuard && !this.altActive) this.preserveGrid();
+          for (let y = 0; y < this.rows; y++) this.eraseCells(y, 0, this.cols - 1);
+        }
         else if (mode === 3) { this.scrollback = []; }
         break;
       }
@@ -1633,6 +1659,7 @@ const OUT_HOLD_MS = 100;            // a ?2026 close missing this long is fed an
 const outScan = new SyncScan();
 let outChunks = [];      // decoded output strings not yet fed, in receive order
 let outLen = 0;          // total chars waiting in outChunks
+let replayGuardArmed = false; // the next output chunk is a restored session's replay
 let outRaf = null;       // pending flush rAF handle
 let outTimer = null;     // pending flush fallback / hold timer handle
 let outHoldSince = 0;    // when the queue head started waiting for a ?2026 close
@@ -1653,6 +1680,15 @@ function enqueueAction(fn) {
   // unaffected, and takeOut stops at an action boundary.
   outChunks.push({ action: fn });
   kickOutFlush();
+}
+function closeReplayGuard() {
+  // The first output chunk after a restored session's hello is its
+  // replay (the server sends it before any live output on this
+  // socket): bracket the replay guard shut right behind it, in
+  // stream order, so live output is fed unguarded.
+  if (!replayGuardArmed) return;
+  replayGuardArmed = false;
+  enqueueAction(() => { term.replayGuard = false; });
 }
 function kickOutFlush() {
   if (outRaf !== null) return;
@@ -1926,6 +1962,19 @@ function connect() {
           // Queued output from the previous screen goes with it.
           resetOutputQueue();
           term.resetAll();
+          // A restored session's replay carries a restore marker
+          // mid-stream, with the previous shell's startup clear
+          // (ESC[2J) right behind it: fed unguarded, the clear erases
+          // the history tail and the marker from the grid before
+          // they reach scrollback (Issue #53). Guard the replay:
+          // the flag goes on via a queue action (stream order — the
+          // replay bytes are only queued, not yet fed) and off right
+          // behind the replay chunk (closeReplayGuard).
+          replayGuardArmed = false;
+          if (msg.restored) {
+            replayGuardArmed = true;
+            enqueueAction(() => { term.replayGuard = true; });
+          }
           viewOffset = 0;
           setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
           const p = new URLSearchParams(location.search);
@@ -1959,8 +2008,10 @@ function connect() {
         return;
       } catch (e) { /* not JSON: render as terminal output */ }
       enqueueOutput(ev.data);
+      closeReplayGuard();
     } else {
       enqueueOutput(decoder.decode(new Uint8Array(ev.data), { stream: true }));
+      closeReplayGuard();
     }
   };
 }

@@ -503,6 +503,191 @@ const t = setInterval(() => {
   }
 }
 
+// --- Restore marker vs the fresh shell's startup clear (Issue #53, third round) ---
+// The real machine's sessions.json (read directly, 2026-12-04)
+// proved the save side complete — markers and every command ARE in
+// the persisted stream. Its shape is the problem:
+//   …history → boundary reset + marker → ESC[2J → fresh prompt…
+// The [2J is the fresh shell's startup clear, captured into the
+// stream at the PREVIOUS restore. A later replay feeds it mid-stream
+// and TermCore erases the grid in place, vaporizing the screenful
+// that holds the history tail and the previous marker — before the
+// replay_end seal (rc.15) can run. This suite builds that exact
+// shape with real server bytes across two hard-killed generations:
+// era 1 runs PS-flavored history, era 2 (the restored shell) starts
+// with a startup clear and runs more commands, era 3 attaches and
+// its replay — driven through the client's queue path with the
+// replay guard bracketed around it — must keep both markers and
+// both eras' final commands.
+async function markerClearSuite() {
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const tcBegin = html.indexOf("/* === TERM-CORE-BEGIN === */");
+  const tcEnd = html.indexOf("/* === TERM-CORE-END === */");
+  const TermCore = new Function(html.slice(tcBegin, tcEnd) + "\nreturn TermCore;")();
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const { SyncScan, planOutFeed } = new Function(html.slice(hBegin, hEnd) +
+    "\nreturn { SyncScan, planOutFeed };")();
+
+  // The client's flush loop, mirrored synchronously (as in
+  // term-core §39): actions in stream order, text scanned / planned
+  // / fed in slices.
+  function driveQueue(t, chunks) {
+    const scan = new SyncScan();
+    const queue = [];
+    let len = 0;
+    for (const c of chunks) {
+      if (typeof c === "string") { queue.push(c); len += c.length; scan.scan(c); }
+      else queue.push(c);
+    }
+    const take = (n) => {
+      let s = "";
+      while (n > 0 && queue.length && typeof queue[0] === "string") {
+        const h = queue[0];
+        if (h.length <= n) { s += h; n -= h.length; queue.shift(); }
+        else { s += h.slice(0, n); queue[0] = h.slice(n); n = 0; }
+      }
+      len -= s.length;
+      return s;
+    };
+    for (;;) {
+      while (queue.length && typeof queue[0] !== "string") {
+        const a = queue.shift();
+        if (a && typeof a.action === "function") a.action();
+      }
+      if (!len) break;
+      let n = planOutFeed(len, scan.blocks, 64 * 1024, 64 * 1024);
+      if (n <= 0) n = Math.min(len, 64 * 1024);
+      const s = take(n);
+      scan.consume(s.length);
+      t.feed(s);
+      if (!len && !queue.length) break;
+    }
+  }
+  const markerCount = (s) => s.split("session restored after restart").length - 1;
+
+  const d = await makeConfigDir();
+  const era1 = [];
+  for (let i = 0; i < 40; i++)
+    era1.push(`\x1b]0;powershell\x07PS C:\\Users\\test> echo line-${i}\r\nline-${i} output\r\n`);
+  era1.push("PS C:\\Users\\test> echo PREV_FINAL\r\nPREV_FINAL_CMD\r\nPS C:\\Users\\test> ");
+  const era2 = [];
+  era2.push("\x1b[2J\x1b[HPS C:\\Users\\test> echo POST\r\nPOST_RESTORE_CMD\r\n");
+  for (let i = 0; i < 4; i++)
+    era2.push(`PS C:\\Users\\test> echo post-${i}\r\npost-${i} output\r\n`);
+  era2.push("PS C:\\Users\\test> echo POST_FINAL\r\nPOST_FINAL_CMD\r\nPS C:\\Users\\test> ");
+  fs.writeFileSync(path.join(d.tmp, "era1.bin"), Buffer.from(era1.join(""), "utf8"));
+  fs.writeFileSync(path.join(d.tmp, "era2.bin"), Buffer.from(era2.join(""), "utf8"));
+  fs.writeFileSync(path.join(d.tmp, "emit.js"), `
+const fs = require("fs");
+const buf = fs.readFileSync(process.argv[2]);
+let i = 0;
+const t = setInterval(() => {
+  const slice = buf.subarray(i, i + 8192);
+  i += slice.length;
+  process.stdout.write(slice);
+  if (i >= buf.length) clearInterval(t);
+}, 20);
+`);
+  const heardFrom = async (id, needle) => waitFor(async () => {
+    const res = await req(d, "GET", `/api/transcript?session=${id}`, { token: d.token });
+    const j = await res.json();
+    return j.text && j.text.includes(needle) ? j : null;
+  }, 30000);
+
+  let id;
+  { // Era 1: a fresh session runs the PS-flavored history.
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=new`);
+    id = c.sessionMsg.id;
+    ok(!c.sessionMsg.restored, "clear: a fresh session's hello is not marked restored");
+    sendInput(c, `${process.execPath} emit.js era1.bin\r`);
+    ok(!!(await heardFrom(id, "PREV_FINAL_CMD")), "clear: era-1 final command reached the transcript");
+    await sleep(1800); // debounce save
+    c.ws.close();
+    await hardStopChild(h);
+  }
+  { // Era 2: the restored shell starts with a startup clear.
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=${id}`);
+    eq(c.sessionMsg.restored, true, "clear: a restored session's hello marks the replay restored (Issue #53)");
+    const sealed = await waitFor(() => c.messages.some((m) => m.type === "replay_end") || null, 5000);
+    ok(!!sealed, "clear: first attach of the restore still gets replay_end");
+    sendInput(c, `${process.execPath} emit.js era2.bin\r`);
+    ok(!!(await heardFrom(id, "POST_FINAL_CMD")), "clear: era-2 final command reached the transcript");
+    await sleep(1800);
+    c.ws.close();
+    await hardStopChild(h);
+    // The persisted stream now has the real machine's shape: a
+    // restore marker with the fresh shell's startup clear behind it.
+    const stored = JSON.parse(fs.readFileSync(d.storePath, "utf8"));
+    const raw = Buffer.from(stored.sessions[0].scrollback, "base64").toString("utf8");
+    const mIdx = raw.indexOf("session restored after restart");
+    ok(mIdx >= 0, "clear: persisted stream holds the era-1 restore marker");
+    ok(raw.indexOf("\x1b[2J", mIdx) > mIdx, "clear: persisted stream holds a startup clear behind the marker");
+    ok(raw.includes("POST_FINAL_CMD"), "clear: persisted stream holds era-2's final command");
+  }
+  { // Era 3: attach and drive the real replay through the queue.
+    const h = await startWithConfig(d);
+    const events = await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${d.port}/ws?token=${d.token}&session=${id}`);
+      const ev = [];
+      ws.on("message", (data, isBinary) => {
+        if (isBinary) { ev.push({ kind: "bin", text: data.toString("utf8") }); return; }
+        try { ev.push({ kind: "msg", msg: JSON.parse(data.toString("utf8")) }); } catch (_) {}
+      });
+      ws.on("error", () => {});
+      const deadline = setTimeout(() => { ws.close(); resolve(ev); }, 6000);
+      const iv = setInterval(() => {
+        if (ev.some((e) => e.kind === "bin")) {
+          clearTimeout(deadline); clearInterval(iv);
+          setTimeout(() => { ws.close(); resolve(ev); }, 300);
+        }
+      }, 25);
+    });
+    const hello = events.find((e) => e.kind === "msg" && e.msg.type === "session");
+    ok(!!hello, "clear: era-3 attach got a session hello");
+    eq(hello && hello.msg.restored, true, "clear: later attaches also mark the replay restored (Issue #53)");
+    const replay = events.filter((e) => e.kind === "bin").map((e) => e.text).join("");
+    eq(markerCount(replay), 2, "clear: the era-3 replay carries both restore markers");
+
+    // rc.15 behavior on the real bytes (seal only): the mid-stream
+    // clear takes the first marker and era 1's tail with it.
+    {
+      const t = new TermCore(80, 24);
+      driveQueue(t, [replay, { action: () => t.sealScrollback() }]);
+      const all = t.scrollbackText() + "\n" + t.screenText();
+      eq(markerCount(all), 1, "clear: unguarded real replay keeps only the tail marker (Issue #53 bug)");
+      ok(!all.includes("PREV_FINAL_CMD"), "clear: unguarded real replay loses era 1's tail (Issue #53 bug)");
+    }
+    // The fix: guard bracketed around the replay, seal at the end,
+    // then the ConPTY repaint — everything survives.
+    {
+      const t = new TermCore(80, 24);
+      driveQueue(t, [
+        { action: () => { t.replayGuard = true; } },
+        replay,
+        { action: () => { t.replayGuard = false; } },
+        { action: () => t.sealScrollback() },
+      ]);
+      let rp = "\x1b[?25l\x1b[H";
+      for (let r = 0; r < 24; r++) {
+        if (r === 0) rp += "PS C:\\Users\\test> ";
+        rp += "\x1b[K";
+        if (r < 23) rp += "\r\n";
+      }
+      rp += "\x1b[1;17H\x1b[?25h";
+      t.feed(rp);
+      const all = t.scrollbackText() + "\n" + t.screenText();
+      eq(markerCount(all), 2, "clear: guarded real replay keeps both markers (Issue #53)");
+      ok(all.includes("PREV_FINAL_CMD"), "clear: guarded real replay keeps era 1's tail (Issue #53)");
+      ok(all.includes("POST_FINAL_CMD"), "clear: guarded real replay keeps era 2's tail (Issue #53)");
+    }
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+}
+
 (async () => {
   // These suites spawn real POSIX shells (/bin/sh) in a child server —
   // same convention as the other integration suites (server-api,
@@ -518,6 +703,7 @@ const t = setInterval(() => {
   await exitedSuite();
   await danglingTailSuite();
   await repaintSuite();
+  await markerClearSuite();
   await toggleAndCorruptSuite();
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);

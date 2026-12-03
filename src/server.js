@@ -385,6 +385,7 @@ function createSession(name, opts) {
     controlClients: new Set(), // WebSocket JSON control senders (cwd updates)
     sockets: new Set(), // attached WebSocket objects (closed on destroy)
     restoredPendingSeal: false, // restored with a marker; first attach seals it
+    restoredReplay: false, // created from a persisted record: the replay carries a marker
   };
 
   if (restored && restored.scrollback && restored.scrollback.length > 0) {
@@ -400,6 +401,10 @@ function createSession(name, opts) {
     // sessions have no live console and nothing repaints them, so
     // they keep the plain screen view.
     if (session.alive) session.restoredPendingSeal = true;
+    // Every attach of this session replays the marker (and, behind
+    // an earlier marker, the previous shell's startup clear), so the
+    // hello tells the client to guard the replay feed (Issue #53).
+    session.restoredReplay = true;
     const plain = stripAnsi(session.scrollback.toString('utf8'));
     if (plain.length > 0) {
       session.seq = 1;
@@ -911,6 +916,7 @@ function handleWs(ws, req) {
       name: session.name,
       user_name: session.userName || null,
       alive: session.alive,
+      restored: session.restoredReplay === true,
       cwd: currentCwd(session),
     })
   );
