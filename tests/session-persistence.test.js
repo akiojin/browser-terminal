@@ -82,6 +82,14 @@ async function stopChild(h) {
   }
 }
 
+async function hardStopChild(h) {
+  // SIGKILL: no shutdown handler, no final snapshot — the store is
+  // whatever the debounce saves last wrote. This is the Windows
+  // update path (Stop-Process -Force via the tray stop plan).
+  try { h.child.kill("SIGKILL"); } catch (_) {}
+  await Promise.race([h.exited, sleep(3000)]);
+}
+
 function req(d, method, p, { token, body } = {}) {
   return fetch(`http://127.0.0.1:${d.port}${p}`, {
     method,
@@ -371,6 +379,130 @@ async function danglingTailSuite() {
   }
 }
 
+// --- Restore marker vs the ConPTY resize repaint (Issue #53, recurrence) ------------
+// PR #54 proved the marker RENDERS when a late client feeds the
+// replay — but on the real Windows machine it still never appeared.
+// The missing ingredients: the persisted history exceeds the 256KB
+// cap, the stop is a hard kill (Stop-Process -Force: debounce saves
+// only), and after the restart the attaching tab resizes the fresh
+// shell's PTY from its 80x24 spawn size to the tab's real size.
+// ConPTY answers a resize with a full-viewport repaint of the
+// console's own screen, which overwrites whatever the replay left
+// ON THE GRID — the history tail and the marker — while everything
+// already in the client's scrollback survives. The fix: the server
+// follows the replay of a restored session with a replay_end
+// control message, and the client seals the replay into scrollback
+// before live output (the repaint) lands. This suite pins the
+// server half (hard-kill snapshot completeness + replay_end) and
+// the client behavior end to end at the TermCore level.
+async function repaintSuite() {
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
+  const end = html.indexOf("/* === TERM-CORE-END === */");
+  const TermCore = new Function(html.slice(begin, end) + "\nreturn TermCore;")();
+
+  const d = await makeConfigDir();
+  // A PS-flavored stream past the persist cap: an OSC title per
+  // prompt block, sentinel lines, then the final commands.
+  const blocks = [];
+  for (let i = 0; i < 3200; i++) {
+    blocks.push(`\x1b]0;powershell\x07line ${i} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n`);
+  }
+  blocks.push("echo FINAL_CMD_A\r\nFINAL_CMD_A\r\n");
+  blocks.push("echo FINAL_CMD_B\r\nFINAL_CMD_B\r\n");
+  blocks.push("PS C:\\Users\\test> ");
+  fs.writeFileSync(path.join(d.tmp, "stream.bin"), Buffer.from(blocks.join(""), "utf8"));
+  fs.writeFileSync(path.join(d.tmp, "emit.js"), `
+const fs = require("fs");
+const buf = fs.readFileSync(process.argv[2]);
+let i = 0;
+const t = setInterval(() => {
+  const slice = buf.subarray(i, i + 8192);
+  i += slice.length;
+  process.stdout.write(slice);
+  if (i >= buf.length) clearInterval(t);
+}, 20);
+`);
+  let id;
+  {
+    const h = await startWithConfig(d);
+    const c = await wsConnect(d, `token=${d.token}&session=new`);
+    id = c.sessionMsg.id;
+    sendInput(c, `${process.execPath} emit.js stream.bin\r`);
+    const heard = await waitFor(async () => {
+      const res = await req(d, "GET", `/api/transcript?session=${id}`, { token: d.token });
+      const j = await res.json();
+      return j.text && j.text.includes("FINAL_CMD_B") ? j : null;
+    }, 30000);
+    ok(!!heard, "repaint: final commands reached the transcript");
+    await sleep(1800); // let the 1s debounce save land
+    c.ws.close();
+    await hardStopChild(h);
+    const stored = JSON.parse(fs.readFileSync(d.storePath, "utf8"));
+    const raw = Buffer.from(stored.sessions[0].scrollback, "base64").toString("utf8");
+    ok(raw.includes("FINAL_CMD_B"), "repaint: hard-kill snapshot keeps the final output (debounce save)");
+    ok(raw.length > 200 * 1024, "repaint: persisted scrollback is at the cap scale");
+  }
+  {
+    const h = await startWithConfig(d);
+    // Attach with an event-recording client: the replay_end control
+    // message must arrive, after the binary replay.
+    const events = await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${d.port}/ws?token=${d.token}&session=${id}`);
+      const ev = [];
+      ws.on("message", (data, isBinary) => {
+        if (isBinary) { ev.push({ kind: "bin", text: data.toString("utf8") }); return; }
+        try { ev.push({ kind: "msg", msg: JSON.parse(data.toString("utf8")) }); } catch (_) {}
+      });
+      ws.on("error", () => {});
+      const deadline = setTimeout(() => { ws.close(); resolve(ev); }, 6000);
+      const iv = setInterval(() => {
+        if (ev.some((e) => e.kind === "msg" && e.msg.type === "replay_end")) {
+          clearTimeout(deadline); clearInterval(iv);
+          setTimeout(() => { ws.close(); resolve(ev); }, 300);
+        }
+      }, 25);
+    });
+    const binIdx = events.findIndex((e) => e.kind === "bin");
+    const endIdx = events.findIndex((e) => e.kind === "msg" && e.msg.type === "replay_end");
+    ok(binIdx >= 0, "repaint: replay binary sent on attach");
+    ok(endIdx > binIdx, "repaint: replay_end follows the replay (Issue #53)");
+    const endMsg = endIdx >= 0 ? events[endIdx].msg : {};
+    eq(endMsg.restored, true, "repaint: replay_end marks the session restored");
+    const replay = events.filter((e) => e.kind === "bin").map((e) => e.text).join("");
+    ok(replay.includes("session restored after restart"), "repaint: marker present in the raw replay");
+
+    // The client behavior, end to end at the TermCore level: feed
+    // the replay, seal on replay_end, then the ConPTY repaint of
+    // the fresh console (prompt + blanks over the whole viewport).
+    const t = new TermCore(120, 40);
+    t.feed(replay);
+    eq(typeof t.sealScrollback, "function", "repaint: TermCore exposes sealScrollback");
+    if (typeof t.sealScrollback === "function") {
+      t.sealScrollback();
+      let rp = "\x1b[?25l\x1b[H";
+      for (let r = 0; r < 40; r++) {
+        if (r === 0) rp += "PS C:\\Users\\test> ";
+        rp += "\x1b[K";
+        if (r < 39) rp += "\r\n";
+      }
+      rp += "\x1b[1;17H\x1b[?25h";
+      t.feed(rp);
+      const rendered = t.scrollbackText() + "\n" + t.screenText();
+      ok(rendered.includes("session restored after restart"), "repaint: marker visible after seal + repaint (Issue #53)");
+      ok(rendered.includes("FINAL_CMD_B"), "repaint: history tail visible after seal + repaint (Issue #53)");
+    }
+
+    // A fresh (non-restored) session gets no replay_end.
+    const c2 = await wsConnect(d, `token=${d.token}&session=new`);
+    await sleep(400);
+    ok(!c2.messages.some((m) => m.type === "replay_end"), "repaint: no replay_end for a fresh session");
+    c2.ws.close();
+    await stopChild(h);
+    fs.rmSync(d.tmp, { recursive: true, force: true });
+  }
+}
+
 (async () => {
   // These suites spawn real POSIX shells (/bin/sh) in a child server —
   // same convention as the other integration suites (server-api,
@@ -385,6 +517,7 @@ async function danglingTailSuite() {
   await persistenceSuite();
   await exitedSuite();
   await danglingTailSuite();
+  await repaintSuite();
   await toggleAndCorruptSuite();
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);

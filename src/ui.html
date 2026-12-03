@@ -428,6 +428,27 @@ class TermCore {
     this.cx = 0; this.cy = 0; this.wrapPending = false;
   }
 
+  sealScrollback() { // move the grid's content into scrollback
+    // A restored session's replay ends with the history tail and
+    // the restore marker ON THE GRID. On Windows the fresh shell's
+    // ConPTY answers the attaching tab's resize with a
+    // full-viewport repaint of its own screen, overwriting
+    // whatever the replay left on the grid — the tail and the
+    // marker vanished while older, already-scrolled-back history
+    // survived (Issue #53). Sealing moves every content row into
+    // the scrollback, which a repaint cannot touch, and leaves a
+    // blank grid (cursor at the bottom, as after a scroll) for the
+    // live console to draw its own screen onto.
+    if (this.altActive) this.setAltScreen(false, false);
+    let last = -1;
+    for (let y = 0; y < this.rows; y++) if (this.rowText(this.grid[y]) !== "") last = y;
+    for (let y = 0; y <= last; y++) this.pushScrollback(this.grid[y]);
+    this.grid = this.blankGrid();
+    this.cx = 0; this.cy = this.rows - 1;
+    this.wrapPending = false;
+    this.scrollTop = 0; this.scrollBottom = this.rows - 1;
+  }
+
   // --- printing -------------------------------------------------------------
   printChar(ch, cp) {
     const width = tcCharWidth(cp);
@@ -1623,6 +1644,16 @@ function enqueueOutput(text) {
   outScan.scan(text);
   kickOutFlush();
 }
+function enqueueAction(fn) {
+  // A non-text chunk that runs in stream order during the flush.
+  // The restore seal uses it: the action must land exactly between
+  // the replay and any live output that follows, so it cannot be
+  // done on message receipt (the replay may still be queued).
+  // Actions carry no text: outLen and the SyncScan positions are
+  // unaffected, and takeOut stops at an action boundary.
+  outChunks.push({ action: fn });
+  kickOutFlush();
+}
 function kickOutFlush() {
   if (outRaf !== null) return;
   if (outTimer !== null) { clearTimeout(outTimer); outTimer = null; }
@@ -1646,6 +1677,7 @@ function takeOut(n) {
   let s = "";
   while (n > 0 && outChunks.length) {
     const head = outChunks[0];
+    if (typeof head !== "string") break; // action chunk: stream boundary
     if (head.length <= n) { s += head; n -= head.length; outChunks.shift(); }
     else { s += head.slice(0, n); outChunks[0] = head.slice(n); n = 0; }
   }
@@ -1655,12 +1687,20 @@ function takeOut(n) {
 function flushOutput() {
   if (outRaf !== null) { cancelAnimationFrame(outRaf); outRaf = null; }
   if (outTimer !== null) { clearTimeout(outTimer); outTimer = null; }
-  if (!outLen) { outHoldSince = 0; return; }
+  if (!outChunks.length) { outHoldSince = 0; return; }
   const closedBefore = term.syncClosed;
   const tickStart = performance.now();
   let fed = 0;
   try {
     for (;;) {
+      // In-order action chunks run exactly where they sit in the
+      // stream: after every byte before them has been fed, before
+      // any byte after them.
+      while (outChunks.length && typeof outChunks[0] !== "string") {
+        const a = outChunks.shift();
+        if (a && typeof a.action === "function") a.action();
+      }
+      if (!outLen) break;
       let n = planOutFeed(outLen, outScan.blocks, OUT_FEED_CAP, OUT_FRAME_EXTEND);
       if (n <= 0) {
         // The queue head is an unfinished ?2026 frame: wait for its
@@ -1675,15 +1715,16 @@ function flushOutput() {
         outHoldSince = 0;
       }
       const s = takeOut(n);
-      outScan.consume(n);
+      outScan.consume(s.length);
       term.feed(s);
       if (perfAgg) perfAgg.noteFeed(s.length, utf8ByteLength(s));
-      fed += n;
-      if (!outLen) break;
+      fed += s.length;
+      if (!outLen && !outChunks.length) break;
       // Base case is one slice per tick; while a big backlog remains,
       // keep slicing inside the budget so a replay or burst catches up
-      // within a few frames instead of one cap per frame.
-      if (outLen < OUT_CATCHUP_MIN) break;
+      // within a few frames instead of one cap per frame. A pending
+      // action chunk keeps the loop going so it runs in this tick.
+      if (outLen < OUT_CATCHUP_MIN && !outChunks.some((c) => typeof c !== "string")) break;
       if (performance.now() - tickStart >= OUT_BUDGET_MS) break;
     }
     outFlushFailures = 0;
@@ -1695,7 +1736,7 @@ function flushOutput() {
     if (outFlushFailures >= 5) { resetOutputQueue(); outFlushFailures = 0; }
   }
   if (fed > 0) afterTermFeed(closedBefore);
-  if (outLen > 0) {
+  if (outChunks.length > 0) {
     if (fed > 0) kickOutFlush();
     else outTimer = setTimeout(flushOutput, Math.max(0, OUT_HOLD_MS - (performance.now() - outHoldSince)));
   }
@@ -1892,6 +1933,15 @@ function connect() {
           history.replaceState(null, "", location.pathname + "?" + p);
           refreshSessions();
           requestRender();
+        } else if (msg.type === "replay_end") {
+          // The server follows a restored session's replay with
+          // this. Seal the replay into scrollback (in stream
+          // order, via the output queue) before live output lands:
+          // on Windows the fresh shell's ConPTY answers the attach
+          // resize with a full-viewport repaint that would
+          // otherwise overwrite the history tail and the restore
+          // marker sitting on the grid (Issue #53).
+          if (msg.restored) enqueueAction(() => { term.sealScrollback(); requestRender(); });
         } else if (msg.type === "cwd") {
           setCwd(msg.cwd || "");
         } else if (msg.type === "renamed") {

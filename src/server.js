@@ -384,6 +384,7 @@ function createSession(name, opts) {
     clients: new Set(), // WebSocket binary senders attached to this session
     controlClients: new Set(), // WebSocket JSON control senders (cwd updates)
     sockets: new Set(), // attached WebSocket objects (closed on destroy)
+    restoredPendingSeal: false, // restored with a marker; first attach seals it
   };
 
   if (restored && restored.scrollback && restored.scrollback.length > 0) {
@@ -391,6 +392,14 @@ function createSession(name, opts) {
     // ended: what follows the marker is the fresh shell's output.
     const marker = Buffer.from(RESTORE_MARKER, 'utf8');
     session.scrollback = capPersistScrollback(Buffer.concat([restored.scrollback, marker]));
+    // A live restored session's marker sits at the end of the
+    // replay, on the client's grid — where the fresh shell's
+    // ConPTY resize repaint (Windows) overwrites it before the
+    // user ever sees it (Issue #53). The first attach is told to
+    // seal the replay into its scrollback (see handleWs). Exited
+    // sessions have no live console and nothing repaints them, so
+    // they keep the plain screen view.
+    if (session.alive) session.restoredPendingSeal = true;
     const plain = stripAnsi(session.scrollback.toString('utf8'));
     if (plain.length > 0) {
       session.seq = 1;
@@ -909,6 +918,16 @@ function handleWs(ws, req) {
   // Replay scrollback so a reattached tab restores its screen.
   if (session.scrollback.length > 0) {
     ws.send(session.scrollback, { binary: true });
+    if (session.restoredPendingSeal) {
+      // First attach since the restore: the replay is complete.
+      // The client seals it into its scrollback before any live
+      // output lands — on Windows the fresh shell's ConPTY answers
+      // the attach resize with a full-viewport repaint that would
+      // otherwise erase the history tail and the restore marker
+      // from the grid (Issue #53).
+      session.restoredPendingSeal = false;
+      ws.send(JSON.stringify({ type: 'replay_end', restored: true }));
+    }
   }
 
   const send = (chunk) => {
