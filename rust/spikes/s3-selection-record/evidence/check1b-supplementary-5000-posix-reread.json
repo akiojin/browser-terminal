@@ -1,0 +1,11 @@
+{
+  "check": "check1b-supplementary-5000-posix-reread",
+  "verdict": "PASS",
+  "flips": 5000,
+  "flip_wall_ms": 11390,
+  "writer": "flips=5000 ok=5000 failed=0 retries_total=0 max_retries_one_write=0 rename=posix",
+  "reader": "reads=201056 state_a_b=107546 state_c_a=93510 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0 notfound_rereads=0 reads_recovered_by_reread=0",
+  "final_state": "a/b",
+  "leftover_temp_files": 0,
+  "anomalies_first_50": null
+}

@@ -251,6 +251,7 @@ function Invoke-Check4([string]$name, [int]$holdMs) {
 $sfx = if ($Tag) { '-' + $Tag } else { '' }
 if ($Checks -contains '1') { Invoke-Check1 ('check1' + $sfx) 200; Invoke-Check1 ('check1b-supplementary-5000' + $sfx) 5000 }
 if ($Checks -contains '1c') { Invoke-Check1 ('check1c-supplementary-50000' + $sfx) 50000 }
+if ($Checks -contains '1d') { Invoke-Check1 ('check1d-supplementary-200000' + $sfx) 200000 }
 if ($Checks -contains '2') { Invoke-Check2 }
 if ($Checks -contains '2b') { Invoke-Check2b }
 if ($Checks -contains '3') { Invoke-Check3 }

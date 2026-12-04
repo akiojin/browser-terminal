@@ -307,3 +307,89 @@ kills exercise the code before and after the rename call, which is shared.
 
 320 lines, std only (285 before this addendum). This is over the ~300-line
 budget by the POSIX rename path (35 lines).
+
+---
+
+# Addendum 2 — POSIX rename + re-read of "file not found", checks 1, 1b, 1c rerun
+
+- Date: 2026-12-04, same machine. Evidence: `evidence/*-posix-reread.json`,
+  `evidence/check1d-posix-reread-readloop-anomalies.log`.
+- Change: `read` gained an opt-in re-read, selected by `SELREC_REREAD=1`: on
+  "file not found" it waits 2, 5, 10 ms (3 re-reads, 17 ms in total) and
+  reads again before returning `no-record`. `readloop` now also reports
+  `notfound_rereads` (re-reads performed) and `reads_recovered_by_reread`
+  (reads that hit not-found and then got a record). Default behaviour is
+  unchanged; the rename is `SELREC_RENAME=posix` as in the first addendum.
+- Each run ran once.
+
+## Results
+
+| check | flips | writes ok | writer retries | reads | torn/malformed | **no-record** | re-reads performed | reads recovered |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 200 | 200 | 0 | 21,712 | 0 | 0 | 0 | 0 |
+| 1b (supplementary) | 5,000 | 5,000 | 0 | 201,056 | 0 | 0 | 0 | 0 |
+| 1c (supplementary) | 50,000 | 50,000 | 0 | 1,854,848 | 0 | 0 | 0 | 0 |
+| 1d (supplementary, added) | 200,000 | 200,000 | 0 | 7,283,360 | 0 | **1** | 9 | 3 |
+
+| check | verdict | note |
+|---|---|---|
+| 1 | PASS | the not-found window did not occur, so the re-read never ran |
+| 1b | PASS | same |
+| 1c | PASS | same |
+| 1d | **FAIL** | 4 not-found episodes: 3 recovered by the re-read, 1 still `no-record` after all 3 re-reads |
+
+Checks 1, 1b and 1c pass but say nothing about the re-read: it was never
+triggered. Check 1d (200,000 flips, 435 s) was added to make the window
+occur. It is the only run in this addendum that exercises the change.
+
+## What 1d shows
+
+- The not-found window is real and repeatable under POSIX rename: 4 episodes
+  in 7.28 M reads / 200,000 flips here, plus the one in the first addendum
+  (5 episodes in about 11.5 M reads / 510,400 flips across all POSIX runs).
+  MoveFileEx: none in 5.47 M reads.
+- **A 17 ms re-read is not enough.** 9 re-reads were performed over 4
+  episodes: three reads recovered (6 re-reads between them) and one read
+  stayed not-found through all three re-reads and surfaced as `no-record`
+  (`read=6735105 no-record retries=0`).
+- So the simple picture "an instantaneous gap inside the rename" is wrong, or
+  at least incomplete. Either one gap can outlast 17 ms, or — with a writer
+  renaming every ~2 ms, as here — successive re-reads can each land in a new
+  gap. This run cannot tell the two apart; the mechanism is still not
+  investigated.
+- Never torn, never malformed, in any mode.
+
+## Where this leaves the commit procedure
+
+| procedure | reader sees a bad/missing record | commit starved by shared opens |
+|---|---|---|
+| MoveFileEx (brief) | never (5.47 M reads) | yes: 151 retries / 200 flips, 3 failed / 5000 |
+| POSIX rename | `no-record`, 1 in ~2 M reads | never (510,400 flips, 0 retries) |
+| POSIX rename + 17 ms re-read | still 1 `no-record` in 7.28 M reads (3 of 4 episodes recovered) | never |
+
+No tested procedure is clean on both sides. The stress here is far beyond
+production (the product commits once per update, the launcher reads once per
+start, and they would have to coincide within milliseconds), but the claim
+"a reader always gets the old or the new record" is **not proven for POSIX
+rename**, with or without this re-read.
+
+Options from here, none tested:
+
+- A longer / differently shaped re-read window for not-found. The 17 ms
+  figure was this spike's guess; 1d shows it is too short under continuous
+  flipping, and does not show what would be enough.
+- Find the mechanism first (which call returns not-found, and for how long
+  after a single rename), by testing one rename against many readers instead
+  of a continuous flip. That would say whether the gap is bounded.
+- Stay with MoveFileEx and solve starvation on the writer side instead
+  (longer commit cap; keep every reader's open time minimal), accepting that
+  an open handle delays a commit but never shows a reader a missing record.
+
+## Run notes
+
+- A first attempt at the long run used 300,000 flips; it was stopped by hand
+  a few seconds in because it would have exceeded the 10-minute limit for a
+  background command. It produced no evidence file and is not counted. No
+  process from it was left running. The 200,000-flip run replaced it.
+- Rust size is now 335 lines (std only): 285 for the brief, 35 for the POSIX
+  rename, 15 for the re-read and its counters. Over the ~300-line budget.

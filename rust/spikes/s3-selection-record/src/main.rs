@@ -31,6 +31,10 @@ const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 /// the first 8 (1300 ms in total). After the cap the error is surfaced.
 const BACKOFF_MS: [u64; 10] = [20, 40, 80, 160, 250, 250, 250, 250, 250, 250];
 const READ_RETRIES: usize = 8;
+/// With SELREC_REREAD=1, `read` re-reads a "file not found" after these waits
+/// (17 ms in total) before concluding there is no record.
+const NOTFOUND_REREAD_MS: [u64; 3] = [2, 5, 10];
+static NOTFOUND_REREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn transient(code: Option<i32>) -> bool {
     matches!(code, Some(5 | 32 | 33))
@@ -91,9 +95,16 @@ fn parse(bytes: &[u8]) -> Result<Record, ReadErr> {
 /// Read and parse the record; returns the result and the retries used.
 fn read_record(dir: &Path) -> (Result<Record, ReadErr>, usize) {
     let mut retries = 0;
+    let mut rereads = 0;
+    let reread = std::env::var("SELREC_REREAD").as_deref() == Ok("1");
     loop {
         match fs::read(dir.join("selection")) {
             Ok(bytes) => return (parse(&bytes), retries),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && reread && rereads < NOTFOUND_REREAD_MS.len() => {
+                sleep(Duration::from_millis(NOTFOUND_REREAD_MS[rereads]));
+                rereads += 1;
+                NOTFOUND_REREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Err(ReadErr::NoRecord), retries),
             Err(e) if transient(e.raw_os_error()) && retries < READ_RETRIES => {
                 sleep(Duration::from_millis(BACKOFF_MS[retries]));
@@ -289,10 +300,12 @@ fn main() {
         }
         "readloop" => {
             let stop = PathBuf::from(arg(3));
-            let (mut total, mut ab, mut ca, mut other_valid) = (0u64, 0u64, 0u64, 0u64);
+            let (mut total, mut ab, mut ca, mut other_valid, mut recovered) = (0u64, 0u64, 0u64, 0u64, 0u64);
             let (mut no_record, mut malformed, mut io, mut retries, mut retried_reads) = (0u64, 0u64, 0u64, 0u64, 0u64);
             while total % 16 != 0 || !stop.exists() {
+                let nf_before = NOTFOUND_REREADS.load(std::sync::atomic::Ordering::Relaxed);
                 let (res, r) = read_record(&dir);
+                recovered += (res.is_ok() && NOTFOUND_REREADS.load(std::sync::atomic::Ordering::Relaxed) > nf_before) as u64;
                 total += 1;
                 retries += r as u64;
                 retried_reads += (r > 0) as u64;
@@ -312,7 +325,9 @@ fn main() {
             }
             println!(
                 "reads={total} state_a_b={ab} state_c_a={ca} other_valid={other_valid} no_record={no_record} \
-                 malformed={malformed} io_error={io} retries_total={retries} reads_with_retry={retried_reads}"
+                 malformed={malformed} io_error={io} retries_total={retries} reads_with_retry={retried_reads} \
+                 notfound_rereads={} reads_recovered_by_reread={recovered}",
+                NOTFOUND_REREADS.load(std::sync::atomic::Ordering::Relaxed)
             );
         }
         _ => usage(),
