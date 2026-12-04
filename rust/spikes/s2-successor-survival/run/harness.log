@@ -1,0 +1,137 @@
+t=1796382060374 run=r1 phase=run-begin harness_pid=15084 ps=7.6.9
+t=1796382060445 cell=r1.injob-direct-exit phase=begin
+t=1796382061304 cell=r1.injob-direct-exit phase=pred-started pred_pid=46112
+t=1796382061779 cell=r1.injob-direct-exit phase=first-heartbeat successor_pid=0 first_hb=0
+t=1796382066714 cell=r1.injob-direct-exit phase=death note="pred exited on its own"
+t=1796382081820 cell=r1.injob-direct-exit phase=end verdict=FAIL answered=0/15 hb_after_death=8 hb_max_gap_ms=2001 hb_tail_ms=94
+t=1796382081831 cell=r1.injob-direct-kill phase=begin
+t=1796382125166 run=r2 phase=run-begin harness_pid=5596 ps=7.6.9
+t=1796382125223 cell=r2.injob-direct-exit phase=begin
+t=1796382126002 cell=r2.injob-direct-exit phase=pred-started pred_pid=12788
+t=1796382126048 cell=r2.injob-direct-exit phase=first-heartbeat successor_pid=20640 first_hb=1796382126025
+t=1796382131067 cell=r2.injob-direct-exit phase=death note="pred exited on its own"
+t=1796382146093 cell=r2.injob-direct-exit phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=42
+t=1796382146102 cell=r2.injob-direct-kill phase=begin
+t=1796382146845 cell=r2.injob-direct-kill phase=pred-started pred_pid=4664
+t=1796382147058 cell=r2.injob-direct-kill phase=first-heartbeat successor_pid=16904 first_hb=1796382146889
+t=1796382151900 cell=r2.injob-direct-kill phase=death note="Stop-Process -Force"
+t=1796382166927 cell=r2.injob-direct-kill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2001 hb_tail_ms=27
+t=1796382166937 cell=r2.injob-direct-treekill phase=begin
+t=1796382167657 cell=r2.injob-direct-treekill phase=pred-started pred_pid=3744
+t=1796382167879 cell=r2.injob-direct-treekill phase=first-heartbeat successor_pid=11804 first_hb=1796382167698
+t=1796382173008 cell=r2.injob-direct-treekill phase=death note="taskkill /T /F exit=0"
+t=1796382188761 cell=r2.injob-direct-treekill phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=2001 hb_tail_ms=17051
+t=1796382188773 cell=r2.injob-relay-exit phase=begin
+t=1796382189528 cell=r2.injob-relay-exit phase=pred-started pred_pid=5896
+t=1796382189753 cell=r2.injob-relay-exit phase=first-heartbeat successor_pid=3156 first_hb=1796382189651
+t=1796382194628 cell=r2.injob-relay-exit phase=death note="pred exited on its own"
+t=1796382209645 cell=r2.injob-relay-exit phase=end verdict=PASS answered=15/15 hb_after_death=7 hb_max_gap_ms=2002 hb_tail_ms=1977
+t=1796382209655 cell=r2.injob-relay-kill phase=begin
+t=1796382210378 cell=r2.injob-relay-kill phase=pred-started pred_pid=43948
+t=1796382210599 cell=r2.injob-relay-kill phase=first-heartbeat successor_pid=18372 first_hb=1796382210429
+t=1796382215431 cell=r2.injob-relay-kill phase=death note="Stop-Process -Force"
+t=1796382230454 cell=r2.injob-relay-kill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2003 hb_tail_ms=8
+t=1796382230481 cell=r2.injob-relay-treekill phase=begin
+t=1796382231211 cell=r2.injob-relay-treekill phase=pred-started pred_pid=44208
+t=1796382231432 cell=r2.injob-relay-treekill phase=first-heartbeat successor_pid=42312 first_hb=1796382231262
+t=1796382236569 cell=r2.injob-relay-treekill phase=death note="taskkill /T /F exit=0"
+t=1796382251607 cell=r2.injob-relay-treekill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=330
+t=1796382251616 cell=r2.injob-breakaway-exit phase=begin
+t=1796382252340 cell=r2.injob-breakaway-exit phase=pred-started pred_pid=48256
+t=1796382252565 cell=r2.injob-breakaway-exit phase=first-heartbeat successor_pid=32484 first_hb=1796382252383
+t=1796382257439 cell=r2.injob-breakaway-exit phase=death note="pred exited on its own"
+t=1796382272465 cell=r2.injob-breakaway-exit phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2004 hb_tail_ms=63
+t=1796382272474 cell=r2.injob-breakaway-kill phase=begin
+t=1796382273207 cell=r2.injob-breakaway-kill phase=pred-started pred_pid=42224
+t=1796382273430 cell=r2.injob-breakaway-kill phase=first-heartbeat successor_pid=34212 first_hb=1796382273250
+t=1796382278252 cell=r2.injob-breakaway-kill phase=death note="Stop-Process -Force"
+t=1796382293289 cell=r2.injob-breakaway-kill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2003 hb_tail_ms=21
+t=1796382293299 cell=r2.injob-breakaway-treekill phase=begin
+t=1796382294025 cell=r2.injob-breakaway-treekill phase=pred-started pred_pid=25996
+t=1796382294247 cell=r2.injob-breakaway-treekill phase=first-heartbeat successor_pid=28128 first_hb=1796382294068
+t=1796382299396 cell=r2.injob-breakaway-treekill phase=death note="taskkill /T /F exit=0"
+t=1796382315114 cell=r2.injob-breakaway-treekill phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=2001 hb_tail_ms=17040
+t=1796382315125 cell=r2.detached-direct-exit phase=begin
+t=1796382317066 cell=r2.detached-direct-exit phase=pred-started pred_pid=6280
+t=1796382317290 cell=r2.detached-direct-exit phase=first-heartbeat successor_pid=29596 first_hb=1796382317118
+t=1796382322192 cell=r2.detached-direct-exit phase=death note="pred exited on its own"
+t=1796382337256 cell=r2.detached-direct-exit phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=104
+t=1796382337269 cell=r2.detached-direct-kill phase=begin
+t=1796382339206 cell=r2.detached-direct-kill phase=pred-started pred_pid=44000
+t=1796382339439 cell=r2.detached-direct-kill phase=first-heartbeat successor_pid=30900 first_hb=1796382339263
+t=1796382344282 cell=r2.detached-direct-kill phase=death note="Stop-Process -Force"
+t=1796382359317 cell=r2.detached-direct-kill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=34
+t=1796382359327 cell=r2.detached-direct-treekill phase=begin
+t=1796382361256 cell=r2.detached-direct-treekill phase=pred-started pred_pid=47040
+t=1796382361485 cell=r2.detached-direct-treekill phase=first-heartbeat successor_pid=42040 first_hb=1796382361300
+t=1796382366608 cell=r2.detached-direct-treekill phase=death note="taskkill /T /F exit=0"
+t=1796382382331 cell=r2.detached-direct-treekill phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=2001 hb_tail_ms=17024
+t=1796382382341 cell=r2.detached-relay-exit phase=begin
+t=1796382384239 cell=r2.detached-relay-exit phase=pred-started pred_pid=46680
+t=1796382384466 cell=r2.detached-relay-exit phase=first-heartbeat successor_pid=24560 first_hb=1796382384329
+t=1796382389402 cell=r2.detached-relay-exit phase=death note="pred exited on its own"
+t=1796382404434 cell=r2.detached-relay-exit phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=87
+t=1796382404444 cell=r2.detached-relay-kill phase=begin
+t=1796382406375 cell=r2.detached-relay-kill phase=pred-started pred_pid=41996
+t=1796382406598 cell=r2.detached-relay-kill phase=first-heartbeat successor_pid=8852 first_hb=1796382406433
+t=1796382411448 cell=r2.detached-relay-kill phase=death note="Stop-Process -Force"
+t=1796382426467 cell=r2.detached-relay-kill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=17
+t=1796382426477 cell=r2.detached-relay-treekill phase=begin
+t=1796382428406 cell=r2.detached-relay-treekill phase=pred-started pred_pid=23292
+t=1796382428636 cell=r2.detached-relay-treekill phase=first-heartbeat successor_pid=42360 first_hb=1796382428470
+t=1796382433811 cell=r2.detached-relay-treekill phase=death note="taskkill /T /F exit=0"
+t=1796382448835 cell=r2.detached-relay-treekill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=349
+t=1796382448845 cell=r2.detached-breakaway-exit phase=begin
+t=1796382450762 cell=r2.detached-breakaway-exit phase=pred-started pred_pid=2088
+t=1796382450994 cell=r2.detached-breakaway-exit phase=first-heartbeat successor_pid=40612 first_hb=1796382450791
+t=1796382455798 cell=r2.detached-breakaway-exit phase=death note="pred exited on its own"
+t=1796382470817 cell=r2.detached-breakaway-exit phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=9
+t=1796382470828 cell=r2.detached-breakaway-kill phase=begin
+t=1796382472726 cell=r2.detached-breakaway-kill phase=pred-started pred_pid=33164
+t=1796382472947 cell=r2.detached-breakaway-kill phase=first-heartbeat successor_pid=30552 first_hb=1796382472801
+t=1796382477802 cell=r2.detached-breakaway-kill phase=death note="Stop-Process -Force"
+t=1796382492833 cell=r2.detached-breakaway-kill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=17
+t=1796382492844 cell=r2.detached-breakaway-treekill phase=begin
+t=1796382494756 cell=r2.detached-breakaway-treekill phase=pred-started pred_pid=46680
+t=1796382494977 cell=r2.detached-breakaway-treekill phase=first-heartbeat successor_pid=26404 first_hb=1796382494792
+t=1796382500094 cell=r2.detached-breakaway-treekill phase=death note="taskkill /T /F exit=0"
+t=1796382515825 cell=r2.detached-breakaway-treekill phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=2001 hb_tail_ms=17025
+t=1796382515836 run=r2 phase=run-end
+t=1796383010745 run=r3 phase=run-begin harness_pid=15728 ps=7.6.9
+t=1796383010796 cell=r3.ownjob-direct-jobclose phase=begin
+t=1796383011584 cell=r3.ownjob-direct-jobclose phase=pred-started pred_pid=47696 job_flags=0x2000 harness_isprocessinjob=True
+t=1796383011639 cell=r3.ownjob-direct-jobclose phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796383011669 cell=r3.ownjob-direct-jobclose phase=first-heartbeat successor_pid=25264 first_hb=1796383011615
+t=1796383016635 cell=r3.ownjob-direct-jobclose phase=death note="CloseHandle(job)=True pred_alive_before=True"
+t=1796383032409 cell=r3.ownjob-direct-jobclose phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=2001 hb_tail_ms=16750
+t=1796383032419 cell=r3.ownjob-direct-treekill phase=begin
+t=1796383033147 cell=r3.ownjob-direct-treekill phase=pred-started pred_pid=39816 job_flags=0x2000 harness_isprocessinjob=True
+t=1796383033271 cell=r3.ownjob-direct-treekill phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796383033285 cell=r3.ownjob-direct-treekill phase=first-heartbeat successor_pid=11356 first_hb=1796383033189
+t=1796383038584 cell=r3.ownjob-direct-treekill phase=death note="taskkill /T /F exit=0 pred_alive_before=True (job handle kept open)"
+t=1796383054326 cell=r3.ownjob-direct-treekill phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=2001 hb_tail_ms=17110
+t=1796383054336 cell=r3.ownjob-relay-jobclose phase=begin
+t=1796383055064 cell=r3.ownjob-relay-jobclose phase=pred-started pred_pid=23152 job_flags=0x2000 harness_isprocessinjob=True
+t=1796383055102 cell=r3.ownjob-relay-jobclose phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796383055336 cell=r3.ownjob-relay-jobclose phase=first-heartbeat successor_pid=43712 first_hb=1796383055122
+t=1796383060142 cell=r3.ownjob-relay-jobclose phase=death note="CloseHandle(job)=True pred_alive_before=True"
+t=1796383075876 cell=r3.ownjob-relay-jobclose phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=2001 hb_tail_ms=16742
+t=1796383075885 cell=r3.ownjob-relay-treekill phase=begin
+t=1796383076614 cell=r3.ownjob-relay-treekill phase=pred-started pred_pid=40740 job_flags=0x2000 harness_isprocessinjob=True
+t=1796383076740 cell=r3.ownjob-relay-treekill phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796383076753 cell=r3.ownjob-relay-treekill phase=first-heartbeat successor_pid=38276 first_hb=1796383076667
+t=1796383082006 cell=r3.ownjob-relay-treekill phase=death note="taskkill /T /F exit=0 pred_alive_before=True (job handle kept open)"
+t=1796383097032 cell=r3.ownjob-relay-treekill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=340
+t=1796383097046 cell=r3.ownjob-breakaway-jobclose phase=begin
+t=1796383097795 cell=r3.ownjob-breakaway-jobclose phase=pred-started pred_pid=11400 job_flags=0x2000 harness_isprocessinjob=True
+t=1796383097834 cell=r3.ownjob-breakaway-jobclose phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796383107888 cell=r3.ownjob-breakaway-jobclose phase=first-heartbeat successor_pid= first_hb=
+t=1796383108132 cell=r3.ownjob-breakaway-jobclose phase=death note="CloseHandle(job)=True pred_alive_before=True"
+t=1796383123863 cell=r3.ownjob-breakaway-jobclose phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=0 hb_tail_ms=-1
+t=1796383123875 cell=r3.ownjob-breakaway-treekill phase=begin
+t=1796383124595 cell=r3.ownjob-breakaway-treekill phase=pred-started pred_pid=17028 job_flags=0x2000 harness_isprocessinjob=True
+t=1796383124724 cell=r3.ownjob-breakaway-treekill phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796383134915 cell=r3.ownjob-breakaway-treekill phase=first-heartbeat successor_pid= first_hb=
+t=1796383135474 cell=r3.ownjob-breakaway-treekill phase=death note="taskkill /T /F exit=0 pred_alive_before=True (job handle kept open)"
+t=1796383151210 cell=r3.ownjob-breakaway-treekill phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=0 hb_tail_ms=-1
+t=1796383151220 run=r3 phase=run-end

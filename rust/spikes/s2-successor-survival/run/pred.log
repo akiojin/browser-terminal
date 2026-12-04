@@ -1,0 +1,57 @@
+t=1796382061291 cell=r1.injob-direct-exit phase=plan method=direct mode=exit target=successor.exe creation_flags=0x0 pid=46112 ppid=15084 creation=134408556612752082 in_job=false job_limit_flags=-
+t=1796382061623 cell=r1.injob-direct-exit phase=result status=spawned child_pid=14240
+t=1796382066624 cell=r1.injob-direct-exit phase=exit
+t=1796382125987 cell=r2.injob-direct-exit phase=plan method=direct mode=exit target=successor.exe creation_flags=0x0 pid=12788 ppid=5596 creation=134408557259779952 in_job=false job_limit_flags=-
+t=1796382126006 cell=r2.injob-direct-exit phase=result status=spawned child_pid=20640
+t=1796382131006 cell=r2.injob-direct-exit phase=exit
+t=1796382146848 cell=r2.injob-direct-kill phase=plan method=direct mode=wait target=successor.exe creation_flags=0x0 pid=4664 ppid=5596 creation=134408557468372784 in_job=false job_limit_flags=-
+t=1796382146867 cell=r2.injob-direct-kill phase=result status=spawned child_pid=16904
+t=1796382167660 cell=r2.injob-direct-treekill phase=plan method=direct mode=wait target=successor.exe creation_flags=0x0 pid=3744 ppid=5596 creation=134408557676513765 in_job=false job_limit_flags=-
+t=1796382167679 cell=r2.injob-direct-treekill phase=result status=spawned child_pid=11804
+t=1796382189531 cell=r2.injob-relay-exit phase=plan method=relay mode=exit target=relay.exe creation_flags=0x0 pid=5896 ppid=5596 creation=134408557895214973 in_job=false job_limit_flags=-
+t=1796382189598 cell=r2.injob-relay-exit phase=result status=spawned child_pid=32748
+t=1796382194599 cell=r2.injob-relay-exit phase=exit
+t=1796382210380 cell=r2.injob-relay-kill phase=plan method=relay mode=wait target=relay.exe creation_flags=0x0 pid=43948 ppid=5596 creation=134408558103720299 in_job=false job_limit_flags=-
+t=1796382210400 cell=r2.injob-relay-kill phase=result status=spawned child_pid=5288
+t=1796382231214 cell=r2.injob-relay-treekill phase=plan method=relay mode=wait target=relay.exe creation_flags=0x0 pid=44208 ppid=5596 creation=134408558312027478 in_job=false job_limit_flags=-
+t=1796382231232 cell=r2.injob-relay-treekill phase=result status=spawned child_pid=48384
+t=1796382252342 cell=r2.injob-breakaway-exit phase=plan method=breakaway mode=exit target=successor.exe creation_flags=0x1000000 pid=48256 ppid=5596 creation=134408558523336568 in_job=false job_limit_flags=-
+t=1796382252362 cell=r2.injob-breakaway-exit phase=result status=spawned child_pid=32484
+t=1796382257363 cell=r2.injob-breakaway-exit phase=exit
+t=1796382273210 cell=r2.injob-breakaway-kill phase=plan method=breakaway mode=wait target=successor.exe creation_flags=0x1000000 pid=42224 ppid=5596 creation=134408558732013151 in_job=false job_limit_flags=-
+t=1796382273229 cell=r2.injob-breakaway-kill phase=result status=spawned child_pid=34212
+t=1796382294028 cell=r2.injob-breakaway-treekill phase=plan method=breakaway mode=wait target=successor.exe creation_flags=0x1000000 pid=25996 ppid=5596 creation=134408558940194491 in_job=false job_limit_flags=-
+t=1796382294047 cell=r2.injob-breakaway-treekill phase=result status=spawned child_pid=28128
+t=1796382317078 cell=r2.detached-direct-exit phase=plan method=direct mode=exit target=successor.exe creation_flags=0x0 pid=6280 ppid=35764 creation=134408559169062427 in_job=false job_limit_flags=-
+t=1796382317098 cell=r2.detached-direct-exit phase=result status=spawned child_pid=29596
+t=1796382322099 cell=r2.detached-direct-exit phase=exit
+t=1796382339224 cell=r2.detached-direct-kill phase=plan method=direct mode=wait target=successor.exe creation_flags=0x0 pid=44000 ppid=35764 creation=134408559390526365 in_job=false job_limit_flags=-
+t=1796382339242 cell=r2.detached-direct-kill phase=result status=spawned child_pid=30900
+t=1796382361260 cell=r2.detached-direct-treekill phase=plan method=direct mode=wait target=successor.exe creation_flags=0x0 pid=47040 ppid=35764 creation=134408559610993954 in_job=false job_limit_flags=-
+t=1796382361279 cell=r2.detached-direct-treekill phase=result status=spawned child_pid=42040
+t=1796382384278 cell=r2.detached-relay-exit phase=plan method=relay mode=exit target=relay.exe creation_flags=0x0 pid=46680 ppid=35764 creation=134408559840849071 in_job=false job_limit_flags=-
+t=1796382384298 cell=r2.detached-relay-exit phase=result status=spawned child_pid=32424
+t=1796382389299 cell=r2.detached-relay-exit phase=exit
+t=1796382406382 cell=r2.detached-relay-kill phase=plan method=relay mode=wait target=relay.exe creation_flags=0x0 pid=41996 ppid=35764 creation=134408560062161782 in_job=false job_limit_flags=-
+t=1796382406403 cell=r2.detached-relay-kill phase=result status=spawned child_pid=40780
+t=1796382428418 cell=r2.detached-relay-treekill phase=plan method=relay mode=wait target=relay.exe creation_flags=0x0 pid=23292 ppid=35764 creation=134408560282508189 in_job=false job_limit_flags=-
+t=1796382428437 cell=r2.detached-relay-treekill phase=result status=spawned child_pid=23976
+t=1796382450752 cell=r2.detached-breakaway-exit phase=plan method=breakaway mode=exit target=successor.exe creation_flags=0x1000000 pid=2088 ppid=35764 creation=134408560506021288 in_job=false job_limit_flags=-
+t=1796382450772 cell=r2.detached-breakaway-exit phase=result status=spawned child_pid=40612
+t=1796382455773 cell=r2.detached-breakaway-exit phase=exit
+t=1796382472762 cell=r2.detached-breakaway-kill phase=plan method=breakaway mode=wait target=successor.exe creation_flags=0x1000000 pid=33164 ppid=35764 creation=134408560725716327 in_job=false job_limit_flags=-
+t=1796382472781 cell=r2.detached-breakaway-kill phase=result status=spawned child_pid=30552
+t=1796382494755 cell=r2.detached-breakaway-treekill phase=plan method=breakaway mode=wait target=successor.exe creation_flags=0x1000000 pid=46680 ppid=35764 creation=134408560946031857 in_job=false job_limit_flags=-
+t=1796382494773 cell=r2.detached-breakaway-treekill phase=result status=spawned child_pid=26404
+t=1796383011571 cell=r3.ownjob-direct-jobclose phase=plan method=direct mode=wait target=successor.exe creation_flags=0x0 pid=47696 ppid=15728 creation=134408566115590129 in_job=true job_limit_flags=0x2000
+t=1796383011591 cell=r3.ownjob-direct-jobclose phase=result status=spawned child_pid=25264
+t=1796383033149 cell=r3.ownjob-direct-treekill phase=plan method=direct mode=wait target=successor.exe creation_flags=0x0 pid=39816 ppid=15728 creation=134408566331394430 in_job=true job_limit_flags=0x2000
+t=1796383033169 cell=r3.ownjob-direct-treekill phase=result status=spawned child_pid=11356
+t=1796383055066 cell=r3.ownjob-relay-jobclose phase=plan method=relay mode=wait target=relay.exe creation_flags=0x0 pid=23152 ppid=15728 creation=134408566550560235 in_job=true job_limit_flags=0x2000
+t=1796383055089 cell=r3.ownjob-relay-jobclose phase=result status=spawned child_pid=30044
+t=1796383076616 cell=r3.ownjob-relay-treekill phase=plan method=relay mode=wait target=relay.exe creation_flags=0x0 pid=40740 ppid=15728 creation=134408566766072716 in_job=true job_limit_flags=0x2000
+t=1796383076636 cell=r3.ownjob-relay-treekill phase=result status=spawned child_pid=48332
+t=1796383097796 cell=r3.ownjob-breakaway-jobclose phase=plan method=breakaway mode=wait target=successor.exe creation_flags=0x1000000 pid=11400 ppid=15728 creation=134408566977674058 in_job=true job_limit_flags=0x2000
+t=1796383097815 cell=r3.ownjob-breakaway-jobclose phase=result status=error os_error=5 kind=PermissionDenied
+t=1796383124598 cell=r3.ownjob-breakaway-treekill phase=plan method=breakaway mode=wait target=successor.exe creation_flags=0x1000000 pid=17028 ppid=15728 creation=134408567245888869 in_job=true job_limit_flags=0x2000
+t=1796383124612 cell=r3.ownjob-breakaway-treekill phase=result status=error os_error=5 kind=PermissionDenied

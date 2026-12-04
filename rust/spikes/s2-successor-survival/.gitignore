@@ -1,3 +1,5 @@
 target/
 run/*.exe
 claude-task-output.txt
+# The repo root ignores *.log; this spike's run logs are its evidence.
+!run/*.log

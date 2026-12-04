@@ -1,0 +1,8 @@
+t=1796382189631 cell=r2.injob-relay-exit pid=32748 ppid=5896 creation=134408557895898827 in_job=false job_limit_flags=- status=spawned child_pid=3156
+t=1796382210410 cell=r2.injob-relay-kill pid=5288 ppid=43948 creation=134408558103954734 in_job=false job_limit_flags=- status=spawned child_pid=18372
+t=1796382231242 cell=r2.injob-relay-treekill pid=48384 ppid=44208 creation=134408558312281438 in_job=false job_limit_flags=- status=spawned child_pid=42312
+t=1796382384309 cell=r2.detached-relay-exit pid=32424 ppid=46680 creation=134408559842942792 in_job=false job_limit_flags=- status=spawned child_pid=24560
+t=1796382406413 cell=r2.detached-relay-kill pid=40780 ppid=41996 creation=134408560063980377 in_job=false job_limit_flags=- status=spawned child_pid=8852
+t=1796382428448 cell=r2.detached-relay-treekill pid=23976 ppid=23292 creation=134408560284329340 in_job=false job_limit_flags=- status=spawned child_pid=42360
+t=1796383055102 cell=r3.ownjob-relay-jobclose pid=30044 ppid=23152 creation=134408566550840002 in_job=true job_limit_flags=0x2000 status=spawned child_pid=43712
+t=1796383076646 cell=r3.ownjob-relay-treekill pid=48332 ppid=40740 creation=134408566766318746 in_job=true job_limit_flags=0x2000 status=spawned child_pid=38276
