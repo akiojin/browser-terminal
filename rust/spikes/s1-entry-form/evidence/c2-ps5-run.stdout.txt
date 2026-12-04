@@ -1,0 +1,12 @@
+PowerShell 5.1.26100.9711
+[ps5 a] stdout and stderr, not redirected:
+child-stdout-line
+[ps5 b] LASTEXITCODE=42
+[ps5 a2] stdout and stderr captured separately by the caller:
+[ps5 b2] LASTEXITCODE=42
+[ps5 c] piped stdin:
+child-stdout-line
+child-stdin-echo:piped-text-from-ps5
+[ps5 c] LASTEXITCODE=42
+[ps5 d] stdout redirected to a file by the caller:
+[ps5 d] LASTEXITCODE=42

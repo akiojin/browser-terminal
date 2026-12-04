@@ -1,0 +1,3 @@
+2026-12-04T10:13:58Z epoch=1796379238 pid=43352 mode=stub argc=1 args=["--stub"] utf16=[002D 002D 0073 0074 0075 0062] console_hwnd=0x0 console_visible=0
+2026-12-04T10:15:02Z epoch=1796379302 pid=41492 mode=stub-target argc=1 args=["日本語 テスト"] utf16=[65E5 672C 8A9E 0020 30C6 30B9 30C8] console_hwnd=0x0 console_visible=0
+2026-12-04T10:15:02Z epoch=1796379302 pid=44552 mode=stub-target argc=1 args=["日本語 テスト"] utf16=[65E5 672C 8A9E 0020 30C6 30B9 30C8] console_hwnd=0x0 console_visible=0

@@ -1,0 +1,19 @@
+[package]
+name = "s1-entry-form"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone throwaway spike: keep it out of any parent workspace.
+[workspace]
+
+[[bin]]
+name = "bt-console"
+path = "src/bin/bt-console.rs"
+
+[[bin]]
+name = "bt-gui"
+path = "src/bin/bt-gui.rs"
+
+[profile.release]
+panic = "abort"

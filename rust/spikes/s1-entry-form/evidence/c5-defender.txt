@@ -1,0 +1,8 @@
+AMServiceEnabled=True RealTimeProtectionEnabled=True AntivirusEnabled=True SignatureVersion=1.463.595.0
+Get-MpThreatDetection total entries: 0
+entries referencing the spike exes or directory: 0
+entries in the last 2 hours: 0
+exclusion paths covering this dir: 0 (total exclusion paths: 1)
+bt-console.exe present size=252928 signature=NotSigned
+bt-gui.exe present size=223232 signature=NotSigned
+stub-target.exe present size=252928 signature=NotSigned

@@ -1,0 +1,11 @@
+stub pid=43352 alive before cleanup: True
+heartbeats from pid 43352: count=66 span_seconds=650 max_gap_seconds=10
+first: 2026-12-04T10:13:58Z epoch=1796379238 pid=43352
+last:  2026-12-04T10:24:48Z epoch=1796379888 pid=43352
+survived >= 600 s: True
+stub-args.log lines for pid 43352: 1
+  2026-12-04T10:13:58Z epoch=1796379238 pid=43352 mode=stub argc=1 args=["--stub"] utf16=[002D 002D 0073 0074 0075 0062] console_hwnd=0x0 console_visible=0
+started with exactly --stub: True
+Run value 'bt-spike-s1' still present after removal: False
+stub pid=43352 running after stop: False
+spike processes from layout still running: 0

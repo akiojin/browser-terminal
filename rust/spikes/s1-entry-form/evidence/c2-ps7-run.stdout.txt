@@ -1,0 +1,12 @@
+PowerShell 7.6.9
+[ps7 a] stdout and stderr, not redirected:
+child-stdout-line
+[ps7 b] LASTEXITCODE=42
+[ps7 a2] stdout and stderr captured separately by the caller:
+[ps7 b2] LASTEXITCODE=42
+[ps7 c] piped stdin:
+child-stdout-line
+child-stdin-echo:piped-text-from-ps7
+[ps7 c] LASTEXITCODE=42
+[ps7 d] stdout redirected to a file by the caller:
+[ps7 d] LASTEXITCODE=42

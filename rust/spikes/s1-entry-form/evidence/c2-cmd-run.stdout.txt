@@ -1,0 +1,11 @@
+[cmd a] stdout and stderr, not redirected:
+child-stdout-line
+[cmd b] ERRORLEVEL=42
+[cmd a2] stdout and stderr captured separately by the caller:
+[cmd b2] ERRORLEVEL=42
+[cmd c] piped stdin:
+child-stdout-line
+child-stdin-echo:piped-text-from-cmd
+[cmd c] ERRORLEVEL=42
+[cmd d] stdout redirected to a file by the caller:
+[cmd d] ERRORLEVEL=42

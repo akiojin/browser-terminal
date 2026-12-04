@@ -1,0 +1,3 @@
+target/
+layout/*.exe
+claude-task-output.txt

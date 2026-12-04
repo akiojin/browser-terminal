@@ -1,0 +1,7 @@
+mode: bt-console with its Ctrl-C handler (default)
+bt-console pid=48044 running=True; child powershell.exe pid=32220
+AttachConsole=True GenerateConsoleCtrlEvent(CTRL_C_EVENT)=True
+bt-console did NOT exit within 10 s
+child did NOT exit within 10 s
+entry.log lines written by bt-console pid 48044:
+  2026-12-04T10:15:09Z epoch=1796379309 pid=48044 relay-start argc=7 args=["--", "powershell.exe", "-NoProfile", "-Command", "Start-Sleep", "-Seconds", "300"] utf16=[002D 002D | 0070 006F 0077 0065 0072 0073 0068 0065 006C 006C 002E 0065 0078 0065 | 002D 004E 006F 0050 0072 006F 0066 0069 006C 0065 | 002D 0043 006F 006D 006D 0061 006E 0064 | 0053 0074 0061 0072 0074 002D 0053 006C 0065 0065 0070 | 002D 0053 0065 0063 006F 006E 0064 0073 | 0033 0030 0030]

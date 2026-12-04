@@ -1,0 +1,9 @@
+mode: bt-console with its Ctrl-C handler (default)
+reset inherited Ctrl-C ignore flag: True
+bt-console pid=24024 running=True; child powershell.exe pid=42116
+AttachConsole=True GenerateConsoleCtrlEvent(CTRL_C_EVENT)=True
+bt-console exited within 57 ms, exit code 1 (0x00000001)
+child exited, exit code 1 (0x00000001)
+entry.log lines written by bt-console pid 24024:
+  2026-12-04T10:16:18Z epoch=1796379378 pid=24024 relay-start argc=7 args=["--", "powershell.exe", "-NoProfile", "-Command", "Start-Sleep", "-Seconds", "300"] utf16=[002D 002D | 0070 006F 0077 0065 0072 0073 0068 0065 006C 006C 002E 0065 0078 0065 | 002D 004E 006F 0050 0072 006F 0066 0069 006C 0065 | 002D 0043 006F 006D 006D 0061 006E 0064 | 0053 0074 0061 0072 0074 002D 0053 006C 0065 0065 0070 | 002D 0053 0065 0063 006F 006E 0064 0073 | 0033 0030 0030]
+  2026-12-04T10:16:23Z epoch=1796379383 pid=24024 child-exit code=1 (0x00000001)

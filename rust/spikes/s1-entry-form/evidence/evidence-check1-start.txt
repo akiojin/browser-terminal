@@ -1,0 +1,12 @@
+pre-existing bt-console/bt-gui processes: 0
+Run value 'bt-spike-s1' registered. Value length: 99 chars; equals quoted layout bt-gui.exe path: True
+bt-gui pid=39440 exited_within_5s=True exit_code=0 wait_ms=196
+stub pid=43352 ppid=39440 created=2026-12-04T10:13:58.1336370Z
+stub exe is in layout: True
+stub command line ends with: bt-console.exe" --stub
+bt-gui still running: False
+top-level windows owned by bt-gui/stub pids: 0
+stub MainWindowHandle: 0
+child processes of stub (console hosts): 1
+  conhost.exe pid=26084 args='0x4' windows=0 
+state saved; stub left running for the 10-minute survival check
