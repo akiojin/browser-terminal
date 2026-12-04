@@ -1,0 +1,171 @@
+{
+  "check": "check2",
+  "verdict": "PASS",
+  "bad": 0,
+  "cells": [
+    {
+      "replacing": "bt",
+      "killed_at": "before-rename",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L1 btw.exe=L1",
+      "bt_launch": "ok, launcher_version=L1",
+      "btw_launch": "ok, launcher_version=L1",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=bt begin expect=L2",
+        "entry=bt sibling btw launches, launcher_version=L1",
+        "entry=bt paused at before-rename"
+      ]
+    },
+    {
+      "replacing": "bt",
+      "killed_at": "after-rename",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe.old=L1 btw.exe=L1",
+      "bt_launch": "not started, os_error=2",
+      "btw_launch": "ok, launcher_version=L1",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=bt begin expect=L2",
+        "entry=bt sibling btw launches, launcher_version=L1",
+        "entry=bt renamed to .old",
+        "entry=bt paused at after-rename"
+      ]
+    },
+    {
+      "replacing": "bt",
+      "killed_at": "mid-copy",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=partial-L2(119040/238080 bytes) bt.exe.old=L1 btw.exe=L1",
+      "bt_launch": "not started, os_error=193",
+      "btw_launch": "ok, launcher_version=L1",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=bt begin expect=L2",
+        "entry=bt sibling btw launches, launcher_version=L1",
+        "entry=bt renamed to .old",
+        "entry=bt paused at mid-copy"
+      ]
+    },
+    {
+      "replacing": "bt",
+      "killed_at": "after-copy",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L2 bt.exe.old=L1 btw.exe=L1",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L1",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=bt begin expect=L2",
+        "entry=bt sibling btw launches, launcher_version=L1",
+        "entry=bt renamed to .old",
+        "entry=bt copied 238080 bytes into place",
+        "entry=bt paused at after-copy"
+      ]
+    },
+    {
+      "replacing": "bt",
+      "killed_at": "after-verify",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L2 bt.exe.old=L1 btw.exe=L1",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L1",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=bt begin expect=L2",
+        "entry=bt sibling btw launches, launcher_version=L1",
+        "entry=bt renamed to .old",
+        "entry=bt copied 238080 bytes into place",
+        "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+        "entry=bt paused at after-verify"
+      ]
+    },
+    {
+      "replacing": "btw",
+      "killed_at": "before-rename",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L1 btw.exe=L1",
+      "bt_launch": "ok, launcher_version=L1",
+      "btw_launch": "ok, launcher_version=L1",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=btw begin expect=L2",
+        "entry=btw sibling bt launches, launcher_version=L1",
+        "entry=btw paused at before-rename"
+      ]
+    },
+    {
+      "replacing": "btw",
+      "killed_at": "after-rename",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L1 btw.exe.old=L1",
+      "bt_launch": "ok, launcher_version=L1",
+      "btw_launch": "not started, os_error=2",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=btw begin expect=L2",
+        "entry=btw sibling bt launches, launcher_version=L1",
+        "entry=btw renamed to .old",
+        "entry=btw paused at after-rename"
+      ]
+    },
+    {
+      "replacing": "btw",
+      "killed_at": "mid-copy",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L1 btw.exe=partial-L2(119040/238080 bytes) btw.exe.old=L1",
+      "bt_launch": "ok, launcher_version=L1",
+      "btw_launch": "not started, os_error=193",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=btw begin expect=L2",
+        "entry=btw sibling bt launches, launcher_version=L1",
+        "entry=btw renamed to .old",
+        "entry=btw paused at mid-copy"
+      ]
+    },
+    {
+      "replacing": "btw",
+      "killed_at": "after-copy",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L1 btw.exe=L2 btw.exe.old=L1",
+      "bt_launch": "ok, launcher_version=L1",
+      "btw_launch": "ok, launcher_version=L2",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=btw begin expect=L2",
+        "entry=btw sibling bt launches, launcher_version=L1",
+        "entry=btw renamed to .old",
+        "entry=btw copied 238080 bytes into place",
+        "entry=btw paused at after-copy"
+      ]
+    },
+    {
+      "replacing": "btw",
+      "killed_at": "after-verify",
+      "script_was_paused_and_alive": true,
+      "files": "bt.exe=L1 btw.exe=L2 btw.exe.old=L1",
+      "bt_launch": "ok, launcher_version=L1",
+      "btw_launch": "ok, launcher_version=L2",
+      "at_least_one_entry_works": true,
+      "ok": true,
+      "replace_log": [
+        "entry=btw begin expect=L2",
+        "entry=btw sibling bt launches, launcher_version=L1",
+        "entry=btw renamed to .old",
+        "entry=btw copied 238080 bytes into place",
+        "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+        "entry=btw paused at after-verify"
+      ]
+    }
+  ]
+}

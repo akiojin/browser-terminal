@@ -1,0 +1,151 @@
+{
+  "check": "check3",
+  "verdict": "PASS",
+  "bad_specified_cases": 0,
+  "cases": [
+    {
+      "broken_entry": "bt",
+      "truncation": "half",
+      "bytes": "119040/238080",
+      "specified_case": true,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "btw",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391784286 entry=btw.exe version=L1 pid=49464 phase=start",
+        "t=1796391784330 entry=btw.exe version=L1 pid=49464 phase=spawned product_pid=31464"
+      ],
+      "product_log": "t=1796391784353 pid=31464 launcher_version=L1 args=--tag tag-3b750a1df9e6"
+    },
+    {
+      "broken_entry": "bt",
+      "truncation": "zero-bytes",
+      "bytes": "0/238080",
+      "specified_case": false,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "btw",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391784529 entry=btw.exe version=L1 pid=41632 phase=start",
+        "t=1796391784572 entry=btw.exe version=L1 pid=41632 phase=spawned product_pid=34536"
+      ],
+      "product_log": "t=1796391784594 pid=34536 launcher_version=L1 args=--tag tag-25b753f9da1b"
+    },
+    {
+      "broken_entry": "bt",
+      "truncation": "first-1024-bytes",
+      "bytes": "1024/238080",
+      "specified_case": false,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "btw",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391784723 entry=btw.exe version=L1 pid=39136 phase=start",
+        "t=1796391784765 entry=btw.exe version=L1 pid=39136 phase=spawned product_pid=14484"
+      ],
+      "product_log": "t=1796391784789 pid=14484 launcher_version=L1 args=--tag tag-b0a57824b347"
+    },
+    {
+      "broken_entry": "bt",
+      "truncation": "all-but-last-4096",
+      "bytes": "233984/238080",
+      "specified_case": false,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "btw",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391784961 entry=btw.exe version=L1 pid=22268 phase=start",
+        "t=1796391785004 entry=btw.exe version=L1 pid=22268 phase=spawned product_pid=48820"
+      ],
+      "product_log": "t=1796391785027 pid=48820 launcher_version=L1 args=--tag tag-ce217de3699b"
+    },
+    {
+      "broken_entry": "btw",
+      "truncation": "half",
+      "bytes": "119040/238080",
+      "specified_case": true,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "bt",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391785185 entry=bt.exe version=L1 pid=49264 phase=start",
+        "t=1796391785239 entry=bt.exe version=L1 pid=49264 phase=product-exited code=0"
+      ],
+      "product_log": "t=1796391785237 pid=49492 launcher_version=L1 args=--tag tag-2932f7e3a3e8"
+    },
+    {
+      "broken_entry": "btw",
+      "truncation": "zero-bytes",
+      "bytes": "0/238080",
+      "specified_case": false,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "bt",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391785364 entry=bt.exe version=L1 pid=19504 phase=start",
+        "t=1796391785415 entry=bt.exe version=L1 pid=19504 phase=product-exited code=0"
+      ],
+      "product_log": "t=1796391785413 pid=37468 launcher_version=L1 args=--tag tag-df264cd75c0f"
+    },
+    {
+      "broken_entry": "btw",
+      "truncation": "first-1024-bytes",
+      "bytes": "1024/238080",
+      "specified_case": false,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "bt",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391785561 entry=bt.exe version=L1 pid=49648 phase=start",
+        "t=1796391785611 entry=bt.exe version=L1 pid=49648 phase=product-exited code=0"
+      ],
+      "product_log": "t=1796391785610 pid=49440 launcher_version=L1 args=--tag tag-8ff2d98fed71"
+    },
+    {
+      "broken_entry": "btw",
+      "truncation": "all-but-last-4096",
+      "bytes": "233984/238080",
+      "specified_case": false,
+      "broken_launch": "not started, os_error=193",
+      "broken_os_error": 193,
+      "broken_hung": false,
+      "product_started_by_broken": false,
+      "sibling": "bt",
+      "sibling_launch": "ok, launcher_version=L1",
+      "ok": true,
+      "entry_log": [
+        "t=1796391785799 entry=bt.exe version=L1 pid=51040 phase=start",
+        "t=1796391785854 entry=bt.exe version=L1 pid=51040 phase=product-exited code=0"
+      ],
+      "product_log": "t=1796391785853 pid=49568 launcher_version=L1 args=--tag tag-7eff7b474079"
+    }
+  ]
+}

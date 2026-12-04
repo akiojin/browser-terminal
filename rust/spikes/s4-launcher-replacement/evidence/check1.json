@@ -1,0 +1,62 @@
+{
+  "check": "check1",
+  "verdict": "PASS",
+  "running_entry": {
+    "pid": 33884,
+    "still_running_after_replacement": true,
+    "exit_code": 7,
+    "expected_exit_code": 7,
+    "stdout": "product ok",
+    "product_line": "t=1796391746887 pid=45824 launcher_version=L1 args=--tag c1-running --sleep 10 --exit 7"
+  },
+  "replacement_while_running": {
+    "exit": 3,
+    "output": [
+      "entry=bt begin expect=L2",
+      "entry=bt sibling btw launches, launcher_version=L1",
+      "entry=bt renamed to .old",
+      "entry=bt copied 238080 bytes into place",
+      "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+      "entry=bt replaced, but could not remove .old: UnauthorizedAccessException hresult=0x80070005"
+    ]
+  },
+  "files_while_old_entry_still_running": "bt.exe=L2 bt.exe.old=L1 btw.exe=L1",
+  "fresh_launch_while_old_entry_still_running": "ok, launcher_version=L2",
+  "second_run_after_old_entry_exited": {
+    "exit": 0,
+    "output": [
+      "entry=bt begin expect=L2",
+      "entry=bt sibling btw launches, launcher_version=L1",
+      "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+      "entry=bt recovery: new build is in place and launches; rolling forward",
+      "entry=bt done (rolled forward)"
+    ]
+  },
+  "fresh_launch_afterwards": "ok, launcher_version=L2",
+  "files_at_end": "bt.exe=L2 btw.exe=L1",
+  "entry_log": [
+    "t=1796391746837 entry=bt.exe version=L1 pid=33884 phase=start",
+    "t=1796391747968 entry=btw.exe version=L1 pid=47652 phase=start",
+    "t=1796391747974 entry=btw.exe version=L1 pid=47652 phase=spawned product_pid=49756",
+    "t=1796391748236 entry=bt.exe version=L2 pid=49220 phase=start",
+    "t=1796391748247 entry=bt.exe version=L2 pid=49220 phase=product-exited code=0",
+    "t=1796391748498 entry=bt.exe version=L2 pid=6336 phase=start",
+    "t=1796391748510 entry=bt.exe version=L2 pid=6336 phase=product-exited code=0",
+    "t=1796391756889 entry=bt.exe version=L1 pid=33884 phase=product-exited code=7",
+    "t=1796391758008 entry=btw.exe version=L1 pid=43044 phase=start",
+    "t=1796391758014 entry=btw.exe version=L1 pid=43044 phase=spawned product_pid=40740",
+    "t=1796391758127 entry=bt.exe version=L2 pid=41444 phase=start",
+    "t=1796391758141 entry=bt.exe version=L2 pid=41444 phase=product-exited code=0",
+    "t=1796391758300 entry=bt.exe version=L2 pid=45732 phase=start",
+    "t=1796391758311 entry=bt.exe version=L2 pid=45732 phase=product-exited code=0"
+  ],
+  "product_log": [
+    "t=1796391746887 pid=45824 launcher_version=L1 args=--tag c1-running --sleep 10 --exit 7",
+    "t=1796391747994 pid=49756 launcher_version=L1 args=--tag tag-97be71188d6b",
+    "t=1796391748246 pid=49672 launcher_version=L2 args=--tag tag-b3f6ba3cc3af",
+    "t=1796391748509 pid=49328 launcher_version=L2 args=--tag tag-272877ebeb3b",
+    "t=1796391758035 pid=40740 launcher_version=L1 args=--tag tag-d66220b81189",
+    "t=1796391758139 pid=42228 launcher_version=L2 args=--tag tag-319426382fb8",
+    "t=1796391758310 pid=28964 launcher_version=L2 args=--tag tag-e91440afe01a"
+  ]
+}

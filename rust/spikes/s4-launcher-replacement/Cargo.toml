@@ -1,0 +1,23 @@
+[package]
+name = "s4-launcher-replacement"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone throwaway spike: keep it out of any parent workspace.
+[workspace]
+
+[[bin]]
+name = "bt"
+path = "src/bin/bt.rs"
+
+[[bin]]
+name = "btw"
+path = "src/bin/btw.rs"
+
+[[bin]]
+name = "product-stub"
+path = "src/bin/product_stub.rs"
+
+[profile.release]
+panic = "abort"

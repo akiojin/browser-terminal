@@ -1,0 +1,401 @@
+{
+  "check": "check4",
+  "verdict": "PASS",
+  "bad": 0,
+  "cells": [
+    {
+      "interrupted_entry": "bt",
+      "killed_at": "before-rename",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L1 btw.exe=L1",
+      "sibling_first_attempt": {
+        "entry": "btw",
+        "exit": 0,
+        "files_after": "bt.exe=L1 btw.exe=L2",
+        "last_line": "entry=btw done"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L2",
+          "entry=bt renamed to .old",
+          "entry=bt copied 238080 bytes into place",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt done"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "btw",
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L2",
+          "entry=btw already at the new build; nothing to do"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "bt",
+      "killed_at": "after-rename",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe.old=L1 btw.exe=L1",
+      "sibling_first_attempt": {
+        "entry": "btw",
+        "exit": 1,
+        "files_after": "bt.exe.old=L1 btw.exe=L1",
+        "last_line": "entry=btw refused: bt.exe.old exists; finish replacing bt first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L1",
+          "entry=bt recovery: file in place is missing, partial or not launching; restoring .old",
+          "entry=bt renamed to .old",
+          "entry=bt copied 238080 bytes into place",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt done"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "btw",
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L2",
+          "entry=btw renamed to .old",
+          "entry=btw copied 238080 bytes into place",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "bt",
+      "killed_at": "mid-copy",
+      "specified_case": true,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=partial-L2(119040/238080 bytes) bt.exe.old=L1 btw.exe=L1",
+      "sibling_first_attempt": {
+        "entry": "btw",
+        "exit": 1,
+        "files_after": "bt.exe=partial-L2(119040/238080 bytes) bt.exe.old=L1 btw.exe=L1",
+        "last_line": "entry=btw refused: bt.exe.old exists; finish replacing bt first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L1",
+          "entry=bt recovery: file in place is missing, partial or not launching; restoring .old",
+          "entry=bt renamed to .old",
+          "entry=bt copied 238080 bytes into place",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt done"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "btw",
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L2",
+          "entry=btw renamed to .old",
+          "entry=btw copied 238080 bytes into place",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "bt",
+      "killed_at": "after-copy",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L2 bt.exe.old=L1 btw.exe=L1",
+      "sibling_first_attempt": {
+        "entry": "btw",
+        "exit": 1,
+        "files_after": "bt.exe=L2 bt.exe.old=L1 btw.exe=L1",
+        "last_line": "entry=btw refused: bt.exe.old exists; finish replacing bt first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L1",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt recovery: new build is in place and launches; rolling forward",
+          "entry=bt done (rolled forward)"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "btw",
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L2",
+          "entry=btw renamed to .old",
+          "entry=btw copied 238080 bytes into place",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "bt",
+      "killed_at": "after-verify",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L2 bt.exe.old=L1 btw.exe=L1",
+      "sibling_first_attempt": {
+        "entry": "btw",
+        "exit": 1,
+        "files_after": "bt.exe=L2 bt.exe.old=L1 btw.exe=L1",
+        "last_line": "entry=btw refused: bt.exe.old exists; finish replacing bt first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L1",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt recovery: new build is in place and launches; rolling forward",
+          "entry=bt done (rolled forward)"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "btw",
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L2",
+          "entry=btw renamed to .old",
+          "entry=btw copied 238080 bytes into place",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "btw",
+      "killed_at": "before-rename",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L1 btw.exe=L1",
+      "sibling_first_attempt": {
+        "entry": "bt",
+        "exit": 0,
+        "files_after": "bt.exe=L2 btw.exe=L1",
+        "last_line": "entry=bt done"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L2",
+          "entry=btw renamed to .old",
+          "entry=btw copied 238080 bytes into place",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw done"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "bt",
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L2",
+          "entry=bt already at the new build; nothing to do"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "btw",
+      "killed_at": "after-rename",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L1 btw.exe.old=L1",
+      "sibling_first_attempt": {
+        "entry": "bt",
+        "exit": 1,
+        "files_after": "bt.exe=L1 btw.exe.old=L1",
+        "last_line": "entry=bt refused: btw.exe.old exists; finish replacing btw first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L1",
+          "entry=btw recovery: file in place is missing, partial or not launching; restoring .old",
+          "entry=btw renamed to .old",
+          "entry=btw copied 238080 bytes into place",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw done"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "bt",
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L2",
+          "entry=bt renamed to .old",
+          "entry=bt copied 238080 bytes into place",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "btw",
+      "killed_at": "mid-copy",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L1 btw.exe=partial-L2(119040/238080 bytes) btw.exe.old=L1",
+      "sibling_first_attempt": {
+        "entry": "bt",
+        "exit": 1,
+        "files_after": "bt.exe=L1 btw.exe=partial-L2(119040/238080 bytes) btw.exe.old=L1",
+        "last_line": "entry=bt refused: btw.exe.old exists; finish replacing btw first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L1",
+          "entry=btw recovery: file in place is missing, partial or not launching; restoring .old",
+          "entry=btw renamed to .old",
+          "entry=btw copied 238080 bytes into place",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw done"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "bt",
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L2",
+          "entry=bt renamed to .old",
+          "entry=bt copied 238080 bytes into place",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "btw",
+      "killed_at": "after-copy",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L1 btw.exe=L2 btw.exe.old=L1",
+      "sibling_first_attempt": {
+        "entry": "bt",
+        "exit": 1,
+        "files_after": "bt.exe=L1 btw.exe=L2 btw.exe.old=L1",
+        "last_line": "entry=bt refused: btw.exe.old exists; finish replacing btw first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L1",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw recovery: new build is in place and launches; rolling forward",
+          "entry=btw done (rolled forward)"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "bt",
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L2",
+          "entry=bt renamed to .old",
+          "entry=bt copied 238080 bytes into place",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    },
+    {
+      "interrupted_entry": "btw",
+      "killed_at": "after-verify",
+      "specified_case": false,
+      "script_was_paused_and_alive": true,
+      "files_after_kill": "bt.exe=L1 btw.exe=L2 btw.exe.old=L1",
+      "sibling_first_attempt": {
+        "entry": "bt",
+        "exit": 1,
+        "files_after": "bt.exe=L1 btw.exe=L2 btw.exe.old=L1",
+        "last_line": "entry=bt refused: btw.exe.old exists; finish replacing btw first"
+      },
+      "rerun_interrupted_entry": {
+        "exit": 0,
+        "output": [
+          "entry=btw begin expect=L2",
+          "entry=btw sibling bt launches, launcher_version=L1",
+          "entry=btw verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=btw recovery: new build is in place and launches; rolling forward",
+          "entry=btw done (rolled forward)"
+        ]
+      },
+      "then_other_entry": {
+        "entry": "bt",
+        "exit": 0,
+        "output": [
+          "entry=bt begin expect=L2",
+          "entry=bt sibling btw launches, launcher_version=L2",
+          "entry=bt renamed to .old",
+          "entry=bt copied 238080 bytes into place",
+          "entry=bt verify started=True os_error= exit=0 launcher_version=L2 good=True",
+          "entry=bt done"
+        ]
+      },
+      "files_at_end": "bt.exe=L2 btw.exe=L2",
+      "bt_launch": "ok, launcher_version=L2",
+      "btw_launch": "ok, launcher_version=L2",
+      "converged": true
+    }
+  ]
+}

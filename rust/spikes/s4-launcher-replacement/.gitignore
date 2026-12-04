@@ -1,0 +1,6 @@
+target/
+work/
+v1/
+v2/
+# The repo root ignores *.log; this spike's evidence must be tracked.
+!evidence/*.log
