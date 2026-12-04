@@ -1,0 +1,164 @@
+{
+  "check": "check3",
+  "verdict": "PASS",
+  "bad": 0,
+  "cases_with_reason_confirmed_missing": [
+    "confirmed-dir-deleted"
+  ],
+  "cases": [
+    {
+      "case": "normal",
+      "record_bytes_hex": "61 0a 62 0a",
+      "slots_present": "abc",
+      "read": "a/b",
+      "read_expected": "a/b",
+      "decide": "boot confirmed a",
+      "decide_expected": "boot confirmed a",
+      "decide_exit": 0,
+      "ok": true
+    },
+    {
+      "case": "confirmed-dir-deleted",
+      "record_bytes_hex": "61 0a 62 0a",
+      "slots_present": "bc",
+      "read": "a/b",
+      "read_expected": "a/b",
+      "decide": "boot previous b reason=confirmed-missing",
+      "decide_expected": "boot previous b reason=confirmed-missing",
+      "decide_exit": 0,
+      "ok": true
+    },
+    {
+      "case": "previous-dir-deleted",
+      "record_bytes_hex": "61 0a 62 0a",
+      "slots_present": "ac",
+      "read": "a/b",
+      "read_expected": "a/b",
+      "decide": "boot confirmed a",
+      "decide_expected": "boot confirmed a",
+      "decide_exit": 0,
+      "ok": true
+    },
+    {
+      "case": "both-dirs-deleted",
+      "record_bytes_hex": "61 0a 62 0a",
+      "slots_present": "c",
+      "read": "a/b",
+      "read_expected": "a/b",
+      "decide": "error confirmed-and-previous-missing",
+      "decide_expected": "error confirmed-and-previous-missing",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "no-second-line",
+      "record_bytes_hex": "61 0a",
+      "slots_present": "abc",
+      "read": "a/none",
+      "read_expected": "a/none",
+      "decide": "boot confirmed a",
+      "decide_expected": "boot confirmed a",
+      "decide_exit": 0,
+      "ok": true
+    },
+    {
+      "case": "previous-dash",
+      "record_bytes_hex": "61 0a 2d 0a",
+      "slots_present": "abc",
+      "read": "a/none",
+      "read_expected": "a/none",
+      "decide": "boot confirmed a",
+      "decide_expected": "boot confirmed a",
+      "decide_exit": 0,
+      "ok": true
+    },
+    {
+      "case": "no-previous-confirmed-gone",
+      "record_bytes_hex": "61 0a 2d 0a",
+      "slots_present": "bc",
+      "read": "a/none",
+      "read_expected": "a/none",
+      "decide": "error confirmed-missing-no-previous",
+      "decide_expected": "error confirmed-missing-no-previous",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "unknown-confirmed-slot",
+      "record_bytes_hex": "78 0a 62 0a",
+      "slots_present": "abc",
+      "read": "malformed:unknown-slot",
+      "read_expected": "malformed:unknown-slot",
+      "decide": "error malformed:unknown-slot",
+      "decide_expected": "error malformed:unknown-slot",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "unknown-previous-slot",
+      "record_bytes_hex": "61 0a 7a 0a",
+      "slots_present": "abc",
+      "read": "malformed:unknown-slot",
+      "read_expected": "malformed:unknown-slot",
+      "decide": "error malformed:unknown-slot",
+      "decide_expected": "error malformed:unknown-slot",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "confirmed-equals-previous",
+      "record_bytes_hex": "61 0a 61 0a",
+      "slots_present": "abc",
+      "read": "malformed:confirmed-equals-previous",
+      "read_expected": "malformed:confirmed-equals-previous",
+      "decide": "error malformed:confirmed-equals-previous",
+      "decide_expected": "error malformed:confirmed-equals-previous",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "non-utf8-garbage",
+      "record_bytes_hex": "ff fe 80 0a",
+      "slots_present": "abc",
+      "read": "malformed:non-utf8",
+      "read_expected": "malformed:non-utf8",
+      "decide": "error malformed:non-utf8",
+      "decide_expected": "error malformed:non-utf8",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "empty-file",
+      "record_bytes_hex": "",
+      "slots_present": "abc",
+      "read": "malformed:unknown-slot",
+      "read_expected": "malformed:unknown-slot",
+      "decide": "error malformed:unknown-slot",
+      "decide_expected": "error malformed:unknown-slot",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "extra-third-line",
+      "record_bytes_hex": "61 0a 62 0a 61 0a",
+      "slots_present": "abc",
+      "read": "malformed:extra-lines",
+      "read_expected": "malformed:extra-lines",
+      "decide": "error malformed:extra-lines",
+      "decide_expected": "error malformed:extra-lines",
+      "decide_exit": 1,
+      "ok": true
+    },
+    {
+      "case": "missing-file",
+      "record_bytes_hex": "(no file)",
+      "slots_present": "abc",
+      "read": "no-record",
+      "read_expected": "no-record",
+      "decide": "error no-record",
+      "decide_expected": "error no-record",
+      "decide_exit": 1,
+      "ok": true
+    }
+  ]
+}

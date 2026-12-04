@@ -1,0 +1,11 @@
+{
+  "check": "check1",
+  "verdict": "PASS",
+  "flips": 200,
+  "flip_wall_ms": 6907,
+  "writer": "flips=200 ok=200 failed=0 retries_total=151 max_retries_one_write=6",
+  "reader": "reads=167248 state_a_b=108727 state_c_a=58521 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0",
+  "final_state": "a/b",
+  "leftover_temp_files": 0,
+  "anomalies_first_50": null
+}

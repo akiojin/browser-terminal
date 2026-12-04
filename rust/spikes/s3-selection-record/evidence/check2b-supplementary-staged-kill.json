@@ -1,0 +1,103 @@
+{
+  "check": "check2b-supplementary-staged-kill",
+  "verdict": "PASS",
+  "bad": 0,
+  "cells": [
+    {
+      "before": "no-record",
+      "stage": "staged-empty",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "selection.tmp.50680:0B",
+      "read_after": "no-record",
+      "expected": "no-record",
+      "outcome": "no-record (no write has succeeded yet)",
+      "temp_left_behind": "selection.tmp.50680:0B",
+      "decide_after_no_slot_dirs": "error no-record"
+    },
+    {
+      "before": "no-record",
+      "stage": "staged-written",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "selection.tmp.43312:0B",
+      "read_after": "no-record",
+      "expected": "no-record",
+      "outcome": "no-record (no write has succeeded yet)",
+      "temp_left_behind": "selection.tmp.43312:4B",
+      "decide_after_no_slot_dirs": "error no-record"
+    },
+    {
+      "before": "no-record",
+      "stage": "staged-flushed",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "selection.tmp.50268:4B",
+      "read_after": "no-record",
+      "expected": "no-record",
+      "outcome": "no-record (no write has succeeded yet)",
+      "temp_left_behind": "selection.tmp.50268:4B",
+      "decide_after_no_slot_dirs": "error no-record"
+    },
+    {
+      "before": "no-record",
+      "stage": "renamed",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "",
+      "read_after": "c/a",
+      "expected": "c/a",
+      "outcome": "new",
+      "temp_left_behind": "",
+      "decide_after_no_slot_dirs": "error confirmed-and-previous-missing"
+    },
+    {
+      "before": "a/b",
+      "stage": "staged-empty",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "selection.tmp.27196:0B",
+      "read_after": "a/b",
+      "expected": "a/b",
+      "outcome": "old",
+      "temp_left_behind": "selection.tmp.27196:0B",
+      "decide_after_no_slot_dirs": "error confirmed-and-previous-missing"
+    },
+    {
+      "before": "a/b",
+      "stage": "staged-written",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "selection.tmp.49724:0B",
+      "read_after": "a/b",
+      "expected": "a/b",
+      "outcome": "old",
+      "temp_left_behind": "selection.tmp.49724:4B",
+      "decide_after_no_slot_dirs": "error confirmed-and-previous-missing"
+    },
+    {
+      "before": "a/b",
+      "stage": "staged-flushed",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "selection.tmp.40612:4B",
+      "read_after": "a/b",
+      "expected": "a/b",
+      "outcome": "old",
+      "temp_left_behind": "selection.tmp.40612:4B",
+      "decide_after_no_slot_dirs": "error confirmed-and-previous-missing"
+    },
+    {
+      "before": "a/b",
+      "stage": "renamed",
+      "paused_and_alive_at_kill": true,
+      "writer_exit": -1,
+      "temp_at_kill": "",
+      "read_after": "c/a",
+      "expected": "c/a",
+      "outcome": "new",
+      "temp_left_behind": "",
+      "decide_after_no_slot_dirs": "error confirmed-and-previous-missing"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "check": "check1b-supplementary-5000",
+  "verdict": "FAIL",
+  "flips": 5000,
+  "flip_wall_ms": 252420,
+  "writer": "flips=5000 ok=4997 failed=3 retries_total=4364 max_retries_one_write=9",
+  "reader": "reads=5299152 state_a_b=2797077 state_c_a=2502075 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0",
+  "final_state": "a/b",
+  "leftover_temp_files": 0,
+  "anomalies_first_50": null
+}

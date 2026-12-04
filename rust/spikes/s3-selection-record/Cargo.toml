@@ -1,0 +1,15 @@
+[package]
+name = "s3-selection-record"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone throwaway spike: keep it out of any parent workspace.
+[workspace]
+
+[[bin]]
+name = "selrec"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
