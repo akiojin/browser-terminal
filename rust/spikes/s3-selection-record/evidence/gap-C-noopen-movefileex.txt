@@ -1,0 +1,26 @@
+run=C-noopen-movefileex rename=movefileex seconds=480 pace_ms=0 observers: open=0 attr=4 dir=4
+writer: renames=111402 failed=77577 rename_us p50=2374 p99=3758 p99.9=4828 max=43965 qpc_freq=10000000
+observer totals:
+S attr calls=2629056 episodes=1 open_at_stop=false
+S attr calls=2630272 episodes=1 open_at_stop=false
+S attr calls=2626688 episodes=1 open_at_stop=false
+S attr calls=2629696 episodes=1 open_at_stop=false
+S dir calls=1997568 episodes=0 open_at_stop=false
+S dir calls=1995712 episodes=1 open_at_stop=false
+S dir calls=1996608 episodes=1 open_at_stop=false
+S dir calls=1996416 episodes=0 open_at_stop=false
+episodes=6
+episodes correlated with rename calls:
+kind=attr stage=attr code_first=2 code_last=2 failures=52 fail_span_us=6866 uncertain_span_us=7753 renames_during_fail=1 renames_during_uncertain=1 inside-one-rename rename_us=9619 fail_began_us_after_rename_start=1655 rename_ended_us_after_last_fail=1097
+kind=attr stage=attr code_first=2 code_last=2 failures=48 fail_span_us=6751 uncertain_span_us=7885 renames_during_fail=1 renames_during_uncertain=1 inside-one-rename rename_us=9619 fail_began_us_after_rename_start=1669 rename_ended_us_after_last_fail=1198
+kind=attr stage=attr code_first=2 code_last=2 failures=47 fail_span_us=6639 uncertain_span_us=7652 renames_during_fail=1 renames_during_uncertain=1 inside-one-rename rename_us=9619 fail_began_us_after_rename_start=2001 rename_ended_us_after_last_fail=977
+kind=attr stage=attr code_first=2 code_last=2 failures=46 fail_span_us=6428 uncertain_span_us=7441 renames_during_fail=1 renames_during_uncertain=1 inside-one-rename rename_us=9619 fail_began_us_after_rename_start=1985 rename_ended_us_after_last_fail=1204
+kind=dir stage=dir code_first=2 code_last=2 failures=1 fail_span_us=6917 uncertain_span_us=7250 renames_during_fail=1 renames_during_uncertain=1 inside-one-rename rename_us=9619 fail_began_us_after_rename_start=2010 rename_ended_us_after_last_fail=691
+kind=dir stage=dir code_first=2 code_last=2 failures=1 fail_span_us=7289 uncertain_span_us=7618 renames_during_fail=1 renames_during_uncertain=1 inside-one-rename rename_us=9619 fail_began_us_after_rename_start=1630 rename_ended_us_after_last_fail=699
+raw episode lines (E kind stage code_first code_last failures last_ok_end first_fail_start last_fail_end first_ok_end; QPC ticks):
+E attr attr 2 2 52 2850682832900 2850682832901 2850682901569 2850682910431
+E attr attr 2 2 48 2850682833044 2850682833044 2850682900557 2850682911894
+E attr attr 2 2 47 2850682836366 2850682836367 2850682902764 2850682912890
+E attr attr 2 2 46 2850682836204 2850682836205 2850682900493 2850682910623
+E dir dir 2 2 1 2850682836450 2850682836450 2850682905628 2850682908952
+E dir dir 2 2 1 2850682832653 2850682832654 2850682905546 2850682908837

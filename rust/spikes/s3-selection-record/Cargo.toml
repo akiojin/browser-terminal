@@ -11,5 +11,9 @@ publish = false
 name = "selrec"
 path = "src/main.rs"
 
+[[bin]]
+name = "gapprobe"
+path = "src/gapprobe.rs"
+
 [profile.release]
 panic = "abort"

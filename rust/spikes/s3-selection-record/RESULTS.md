@@ -5,6 +5,12 @@
 - Binary: `selrec.exe` (`src/main.rs`), harness `run-checks.ps1`, helper `hold.ps1`
 - Evidence: `evidence/*.json`, `evidence/check1b-selrec-error.log`
 
+> **Read addendum 3 first if you only read one part.** It identifies the
+> mechanism behind the "file not found" window and corrects two statements
+> made earlier in this file: the window is **not** specific to the POSIX
+> rename (MoveFileEx has it too), and "MoveFileEx never shows a reader a
+> missing record" was an artefact of having sampled only ~5,200 renames.
+
 ## Verdicts
 
 | check | verdict | one-line result |
@@ -363,7 +369,7 @@ occur. It is the only run in this addendum that exercises the change.
 
 | procedure | reader sees a bad/missing record | commit starved by shared opens |
 |---|---|---|
-| MoveFileEx (brief) | never (5.47 M reads) | yes: 151 retries / 200 flips, 3 failed / 5000 |
+| MoveFileEx (brief) | never (5.47 M reads) — **superseded by addendum 3: only 5,197 renames were sampled; the window exists here too** | yes: 151 retries / 200 flips, 3 failed / 5000 |
 | POSIX rename | `no-record`, 1 in ~2 M reads | never (510,400 flips, 0 retries) |
 | POSIX rename + 17 ms re-read | still 1 `no-record` in 7.28 M reads (3 of 4 episodes recovered) | never |
 
@@ -393,3 +399,136 @@ Options from here, none tested:
   process from it was left running. The 200,000-flip run replaced it.
 - Rust size is now 335 lines (std only): 285 for the brief, 35 for the POSIX
   rename, 15 for the re-read and its counters. Over the ~300-line budget.
+
+---
+
+# Addendum 3 — mechanism of the "file not found" window
+
+- Date: 2026-12-04, same machine (NTFS, Defender real-time protection on).
+- Tool: `gapprobe.exe` (`src/gapprobe.rs`, 232 lines, std only, separate from
+  `selrec`), harness `run-gapprobe.ps1`. Evidence: `evidence/gap-*.txt`
+  (writer summary, per-observer totals, every episode matched against the
+  writer's rename calls, and the raw timestamps).
+- Method. A writer flips `selection` continuously (same temp + flush + rename
+  as `selrec`) and logs the start and end of **every rename call**. Observer
+  processes look at `selection` in a tight loop, each in one of three ways,
+  and log every run of consecutive failures as one episode with its OS error
+  and timestamps. All timestamps are raw QueryPerformanceCounter ticks, so
+  they compare across processes.
+  - `open`: open + read + validate the content (what `selrec read` does)
+  - `attr`: `GetFileAttributesW` (no handle kept)
+  - `dir`: `FindFirstFileW` on the name — a directory lookup that never opens
+    the file
+
+## Runs
+
+| run | rename | observers | renames (ok) | renames that showed a gap | episodes seen |
+|---|---|---|---|---|---|
+| A | POSIX | 8 open, 4 attr, 4 dir | 104,384 | 5 | 73 |
+| B | POSIX | 4 attr, 4 dir (nobody opens the file) | 108,263 | 1 | 6 |
+| C | MoveFileEx | 4 attr, 4 dir | 33,825 (of 111,402 attempts) | 1 | 6 |
+
+480 s each, each run once. B and C ran at the same time in separate
+directories on the same volume.
+
+## Findings (measured)
+
+1. **Every missing-name interval lies inside one rename call.** All 85
+   episodes are fully contained in a single rename call of the writer. None
+   began before a rename started, none outlasted its return, none spanned two
+   renames, none occurred while no rename was in progress.
+2. **The name itself is absent from the directory.** All three ways of
+   looking fail together, with ERROR_FILE_NOT_FOUND (2), during the same
+   renames — including `dir`, which never opens the file. For `open`, the
+   failing stage is always the open; no read ever failed and no content was
+   ever wrong. So this is not an open/handle race.
+3. **It does not need anyone to have the file open.** Run B has no opener and
+   still shows it.
+4. **It is not specific to the POSIX rename.** Run C shows the same thing
+   with `MoveFileEx(REPLACE_EXISTING | WRITE_THROUGH)`: one successful rename
+   during which 6 of 8 observers saw the name missing for 6.4–7.3 ms.
+5. **Shape of one gap.** The name disappears 0.7–2.3 ms after the rename call
+   starts and is back 0.6–3.5 ms before the call returns. Observed gap
+   lengths: 2.1–9.2 ms. The affected renames took 6.0–10.5 ms; a normal
+   rename takes 2.4–2.8 ms (p50). (Addendum 2's read that stayed not-found
+   through a 17 ms re-read shows the tail is longer than what these runs
+   caught.)
+6. **It is rare, and tied to a stall rather than to rename speed alone.**
+   7 gap renames in 246,472 successful renames (about 1 in 35,000). Most slow
+   renames show no gap: A had 69 renames over 5 ms and 5 gaps; its slowest
+   (583 ms) had none. But at the instant of B's gap the unrelated writer of
+   run C was also inside a slow rename (10.4 ms), and at C's gap run B's
+   writer was too (8.4 ms): both checked cases coincide with something that
+   stalls renames across the volume for several ms.
+7. **A blocked lookup comes back "not found".** Each `dir` episode is a
+   single call that took 3–9 ms and then returned not-found, while `attr` and
+   `open` failed fast, hundreds of times, over the same interval.
+8. Side result: in run C, 77,577 of 111,402 `MoveFileEx` calls failed with
+   ACCESS_DENIED (5) although no observer opens the file — attribute and
+   directory polling alone is enough to refuse the replace. This widens
+   design finding 1: it is not only open handles that starve `MoveFileEx`.
+
+## Mechanism
+
+What the measurements establish: a replacing rename on NTFS is not atomic
+for name lookups. Inside the rename call there is a state in which the
+target name is in the directory for neither the old file nor the new one.
+Normally that state is too short for a tight-loop observer to catch (no
+hit in roughly 35,000 renames by up to 16 observers); when the renaming
+thread is held up at that point, the state stays visible for milliseconds
+to every lookup in the system.
+
+Inference, not measured: the rename is carried out as "remove the old
+entry, then insert the new entry", and the hold-up is a volume-level wait
+(log or metadata flush, or a filter driver such as real-time AV). Which of
+these it is cannot be seen from user mode and was not investigated; Defender
+was on throughout and no run was made with it off.
+
+## Corrections to earlier parts of this file
+
+- Addendum 1 called the window a property of the POSIX rename. It is a
+  property of replace-by-rename; `MoveFileEx` has it too (finding 4).
+- "MoveFileEx: none in 5.47 M reads" was true but meaningless as evidence.
+  Those reads covered only 5,197 successful renames (because the reader kept
+  blocking the writer), against a rate of about 1 gap per 35,000 renames.
+  The number that matters is renames, not reads.
+- Check 1 as written (200 flips) cannot detect this at all, in either mode.
+
+## Consequences for the design
+
+1. **"A reader always gets the old or the new record" does not hold on
+   NTFS for a record replaced by rename, with either API.** What holds is
+   weaker: a reader gets the old record, the new record, or "not found" —
+   and "not found" only while a commit is in progress. Never torn, never
+   malformed (over 22 million validated reads across all runs).
+2. **The launcher must not treat one "not found" as "no record".** It has to
+   re-read for longer than a rename can take. The gap is bounded by the
+   rename call, and the rename call is not hard-bounded (583 ms seen once,
+   without a gap). The 17 ms re-read of addendum 2 was too short by
+   construction. Reusing the existing read cap (8 retries, 1300 ms) for "not
+   found" would cover everything observed here by two orders of magnitude; a
+   genuinely missing record would then cost 1.3 s before the error, on a path
+   that ends in an error anyway. Not run.
+3. **Choice of rename API is now a separate question from the gap.** Both
+   have the gap. POSIX rename never starved (0 retries in 650,000+ renames);
+   `MoveFileEx` is refused by any concurrent open and even by attribute
+   polling. On these measurements POSIX rename plus the long re-read is the
+   better commit; durability of the POSIX path (no WRITE_THROUGH) is still
+   untested.
+4. **If "never not-found" is required**, replace-by-rename cannot deliver it;
+   the record would need a scheme that never removes the name (not designed
+   or tested here).
+5. BT-008 FR-6 ("after a kill at any stage the reader gets the old or the
+   new record") is unaffected for kills — check 2b stands. The new case is a
+   *concurrent* read during a live commit, which FR-6 does not mention.
+
+## Limits
+
+- One machine, one volume, NTFS, Defender on. Nothing here says how other
+  filesystems, other AV products or 7th behave.
+- 7 gap renames in total; rates and durations are small-sample.
+- B and C ran concurrently and loaded each other; that is also what made
+  the cross-run coincidence in finding 6 visible. A ran alone.
+- Continuous flipping only. A run with one rename at a time (paced) was not
+  made: at 1 gap per ~35,000 renames it would need hours.
+- The kernel-side cause is inferred, not observed.
