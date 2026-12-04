@@ -17,7 +17,7 @@
 //! are not inherited (`bInheritHandles = FALSE`), and nothing here relies on
 //! a Job Object existing or not existing around the server.
 
-use super::{EventSink, Pty, PtyBackend, PtyEvent, SpawnSpec};
+use super::{EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec};
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -80,6 +80,11 @@ impl Process {
     fn handle(&self) -> HANDLE {
         self.0 as HANDLE
     }
+
+    /// End the process. Harmless when it has already exited.
+    fn terminate(&self) {
+        unsafe { TerminateProcess(self.handle(), 1) };
+    }
 }
 
 impl Drop for Process {
@@ -114,7 +119,14 @@ impl Pty for ConPty {
     }
 
     fn kill(&mut self) {
-        unsafe { TerminateProcess(self.process.handle(), 1) };
+        self.process.terminate();
+    }
+
+    fn kill_handle(&self) -> KillHandle {
+        // Shares the process handle, so it stays valid for as long as the
+        // handle is held, and needs nothing else of the PTY.
+        let process = self.process.clone();
+        Arc::new(move || process.terminate())
     }
 
     fn pid(&self) -> u32 {
@@ -452,7 +464,8 @@ mod tests {
             }
         }
         pty.resize(100, 30).unwrap();
-        pty.kill();
+        // Through the detached handle, as the coordinator kills.
+        (pty.kill_handle())();
         let (_, after_exit) = read_to_exit(&rx, Duration::from_secs(20));
         assert_eq!(after_exit, 0);
         // The console is closed once the shell is gone: resize now fails

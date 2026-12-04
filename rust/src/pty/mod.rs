@@ -10,7 +10,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::Arc;
 
 #[cfg(windows)]
 pub mod conpty;
@@ -45,8 +45,14 @@ pub trait Pty: Send {
     fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()>;
     /// Forcibly end the program this PTY started.
     fn kill(&mut self);
+    /// The same kill as a detached handle: callable from any thread, at any
+    /// time, without access to the PTY itself and without blocking — in
+    /// particular while a `write` on the PTY is stuck.
+    fn kill_handle(&self) -> KillHandle;
     fn pid(&self) -> u32;
 }
+
+pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
 
 pub trait PtyBackend: Send + Sync {
     fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>>;
@@ -83,21 +89,24 @@ pub enum PtyOp {
     Kill,
 }
 
-/// Owns a [`Pty`] on a dedicated thread and feeds it operations in order.
-/// Sending never blocks the caller. Dropping the worker ends the thread,
-/// which drops the PTY.
+/// Owns a [`Pty`] on a dedicated thread and feeds it writes and resizes in
+/// order. Sending never blocks the caller. Dropping the worker ends the
+/// thread, which drops the PTY.
+///
+/// Killing does NOT go through that queue: a write to a shell that stopped
+/// reading can block the worker indefinitely, and a kill queued behind it
+/// would never run. [`PtyWorker::kill`] acts at once, from the caller.
 pub struct PtyWorker {
     tx: mpsc::Sender<PtyOp>,
-    /// One message per executed `Kill`.
-    killed: mpsc::Receiver<()>,
+    kill: KillHandle,
     pid: u32,
 }
 
 impl PtyWorker {
     pub fn start(mut pty: Box<dyn Pty>) -> Self {
         let pid = pty.pid();
+        let kill = pty.kill_handle();
         let (tx, rx) = mpsc::channel::<PtyOp>();
-        let (killed_tx, killed) = mpsc::channel::<()>();
         std::thread::Builder::new()
             .name(format!("pty-worker-{pid}"))
             .spawn(move || {
@@ -108,22 +117,18 @@ impl PtyWorker {
                         // it the same way).
                         PtyOp::Write(data) => drop(pty.write(&data)),
                         PtyOp::Resize(cols, rows) => drop(pty.resize(cols, rows)),
-                        PtyOp::Kill => {
-                            pty.kill();
-                            let _ = killed_tx.send(());
-                        }
+                        PtyOp::Kill => pty.kill(),
                     }
                 }
             })
             .expect("spawn pty worker thread");
-        PtyWorker { tx, killed, pid }
+        PtyWorker { tx, kill, pid }
     }
 
-    /// Wait until a `Kill` sent earlier has been carried out. Returns
-    /// `false` when it had not within `timeout` (a worker stuck in a
-    /// blocking write, for instance). Blocks the caller.
-    pub fn wait_killed(&self, timeout: Duration) -> bool {
-        self.killed.recv_timeout(timeout).is_ok()
+    /// End the shell now. Does not wait for queued writes and does not
+    /// block; the shell has been told to die when this returns.
+    pub fn kill(&self) {
+        (self.kill)();
     }
 
     pub fn send(&self, op: PtyOp) {
@@ -228,6 +233,60 @@ pub fn shell_command(config_shell: Option<&str>) -> ShellCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A PTY whose shell has stopped reading: every write blocks until the
+    /// test lets it go.
+    struct StuckPty {
+        entered_write: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+        killed: Arc<AtomicBool>,
+    }
+
+    impl Pty for StuckPty {
+        fn write(&mut self, _data: &[u8]) -> io::Result<()> {
+            let _ = self.entered_write.send(());
+            let _ = self.release.lock().unwrap().recv();
+            Ok(())
+        }
+        fn resize(&mut self, _cols: u16, _rows: u16) -> io::Result<()> {
+            Ok(())
+        }
+        fn kill(&mut self) {
+            self.killed.store(true, Ordering::SeqCst);
+        }
+        fn kill_handle(&self) -> KillHandle {
+            let killed = self.killed.clone();
+            Arc::new(move || killed.store(true, Ordering::SeqCst))
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    #[test]
+    fn kill_is_not_held_up_by_a_blocked_write() {
+        let (entered_write, entered) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let killed = Arc::new(AtomicBool::new(false));
+        let worker = PtyWorker::start(Box::new(StuckPty {
+            entered_write,
+            release: Arc::new(Mutex::new(release_rx)),
+            killed: killed.clone(),
+        }));
+        worker.send(PtyOp::Write(b"into a full pipe".to_vec()));
+        entered.recv_timeout(Duration::from_secs(5)).expect("the worker is inside the blocked write");
+        // More work piles up behind the stuck write.
+        worker.send(PtyOp::Write(b"queued".to_vec()));
+
+        let started = Instant::now();
+        worker.kill();
+        assert!(killed.load(Ordering::SeqCst), "the kill ran although the worker is stuck");
+        assert!(started.elapsed() < Duration::from_secs(1), "kill returned at once");
+        drop(release_tx); // let the worker thread finish
+    }
 
     #[test]
     fn config_shell_wins_as_is() {

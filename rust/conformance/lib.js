@@ -239,30 +239,78 @@ async function runChecks(checks, ctx, log) {
   return results;
 }
 
-// Judge the Issue #73 line (UTF-8 bytes from a native program) once the
-// check has the line that was actually printed and the console OUTPUT code
-// page the session reported. The Rust server sets UTF-8 itself and must
-// always print the text. The Node server does not: it prints correctly
-// only if something else (a PowerShell profile, a UTF-8 system) made the
-// code page 65001, and garbles otherwise — that garbling, and only that,
-// is the known issue.
-function judgeIssue73(kind, codePage, printed, expected) {
-  const ok = printed === expected;
+// Issue #73: UTF-8 bytes printed by a native program (`cmd /c type jp.txt`)
+// are decoded with the console OUTPUT code page. The Rust server sets that
+// to UTF-8 itself and must always print the text. The Node server does
+// not: it prints correctly only if something else (a PowerShell profile, a
+// UTF-8 system) made the code page 65001, and garbles otherwise.
+//
+// `exec(command, tag, after)` runs `command` in the session, then prints
+// the marker `<tag>:<$LASTEXITCODE>`, then runs `after`; it returns
+// { printed, exit } — the last non-empty line before the marker and the
+// exit code — or throws when the marker never shows (a plain FAIL).
+//
+// The garbled line counts as the KNOWN issue only when everything else is
+// ruled out by the check itself:
+//   - the session reported a code page other than 65001 (the precondition),
+//   - `type` exited 0 (the file was read; an error message is not mojibake),
+//   - the line is not the expected text and is not plain ASCII,
+//   - the control: the very same command in the very same session, with
+//     only the console output encoding switched to UTF-8, exits 0 and
+//     prints the expected text. The code page is then the sole cause.
+// Anything else is a plain FAIL.
+const TYPE_JP = 'cmd /d /c type jp.txt';
+
+function markerCommand(command, tag, after) {
+  // The tag is split so the echoed command line never contains the marker.
+  return `${command}; echo ('${tag[0]}'+'${tag.slice(1)}:'+$LASTEXITCODE)${after ? `; ${after}` : ''}`;
+}
+
+// From the lines seen since the command was sent: the marker's exit code
+// and the last non-empty line before it. null while the marker is missing.
+function readMarked(lines, tag) {
+  const re = new RegExp(`^${tag}:(-?\\d*)$`);
+  const at = lines.findIndex((l) => re.test(l));
+  if (at < 0) return null;
+  const exit = re.exec(lines[at])[1];
+  return { printed: lines.slice(0, at).filter((l) => l !== '').pop(), exit: exit === '' ? null : Number(exit) };
+}
+
+async function checkIssue73(kind, exec, expected) {
+  const cpLine = (await exec("echo ('CP='+[Console]::OutputEncoding.CodePage)", 'A73')).printed;
+  const m = /^CP=(\d+)$/.exec(cpLine || '');
+  assert(m, `the session did not report its console output code page (got ${JSON.stringify(cpLine)})`);
+  const codePage = Number(m[1]);
+
+  const { printed, exit } = await exec(TYPE_JP, 'E73');
   if (kind !== 'node') {
     assertEq(codePage, 65001, 'console output code page of the session');
+    assertEq(exit, 0, 'exit code of `type`');
     assertEq(printed, expected, 'the printed line');
     return `printed: ${printed} (code page ${codePage})`;
   }
+  assertEq(exit, 0, 'exit code of `type` (the file must have been read)');
   if (codePage === 65001) {
     assertEq(printed, expected, 'the printed line (session already at code page 65001)');
     return `printed: ${printed} (code page 65001 without the server's help — #73 not reproducible here)`;
   }
-  if (ok) throw new UnexpectedPass(`printed correctly at code page ${codePage}: #73 no longer reproduces`);
-  throw new KnownIssue(`#73 at code page ${codePage}: expected "${expected}", got "${printed}"`);
+  if (printed === expected) {
+    throw new UnexpectedPass(`printed correctly at code page ${codePage}: #73 no longer reproduces`);
+  }
+  assert(printed !== undefined && /[^\x00-\x7f]/.test(printed),
+    `not a garbled line: ${JSON.stringify(printed)}`);
+  // The control. The encoding is put back afterwards.
+  const control = await exec(
+    `$e73=[Console]::OutputEncoding; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); ${TYPE_JP}`,
+    'C73', '[Console]::OutputEncoding=$e73');
+  assertEq(control.exit, 0, 'control: exit code of `type` with UTF-8 console output');
+  assertEq(control.printed, expected, 'control: the line printed with UTF-8 console output');
+  throw new KnownIssue(`#73 at code page ${codePage}: expected "${expected}", got "${printed}" ` +
+    '(exit 0; the same command prints the text once the console output encoding is UTF-8)');
 }
 
 module.exports = {
   REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY,
   sleep, startServer, stopServer, request, wsOpen, stripAnsi,
-  assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, judgeIssue73,
+  assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

@@ -15,9 +15,11 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
+            // Exactly two hex digits. (`from_str_radix` alone would also
+            // take a sign: "%+1" must not decode.)
             let hex = bytes.get(i + 1..i + 3)?;
-            let hex = std::str::from_utf8(hex).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let digit = |b: u8| (b as char).to_digit(16);
+            out.push((digit(hex[0])? * 16 + digit(hex[1])?) as u8);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -106,6 +108,12 @@ mod tests {
         assert_eq!(parse_osc7_payload("http://localhost/tmp", false), None);
         assert_eq!(parse_osc7_payload("file://nohostslash", false), None);
         assert_eq!(parse_osc7_payload("file:///bad%zzescape", false), None);
+        // A sign is not a hex digit, and an escape needs both digits.
+        assert_eq!(percent_decode("%+1"), None);
+        assert_eq!(percent_decode("%-1"), None);
+        assert_eq!(percent_decode("%4"), None);
+        assert_eq!(percent_decode("%"), None);
+        assert_eq!(percent_decode("%4a%4A").as_deref(), Some("JJ"));
         assert_eq!(parse_osc7_payload("file:///%E6%97%A5%E6%9C%AC", false).as_deref(), Some("/日本"));
     }
 

@@ -240,6 +240,9 @@ async fn ws_upgrade(
     upgrade.on_upgrade(move |socket| serve_socket(socket, coordinator, target))
 }
 
+/// How long the closing frame may take before the socket is just dropped.
+const CLOSE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What one client text frame means (`ws.on('message')` in the Node server).
 #[derive(Debug, PartialEq)]
 enum ClientFrame {
@@ -294,6 +297,9 @@ fn parse_text_frame(text: &str) -> ClientFrame {
 async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: AttachTarget) {
     let (tx, mut outbound) = client_channel();
     let overflow = outbound.overflow_signal();
+    // Set when the client was dropped for its backlog: it is not reading,
+    // so nothing more is sent to it — not even a close frame.
+    let mut stalled = false;
     // The coordinator queues hello / replay / replay_end (or the error and
     // the close) on `tx` before it answers, so they are the first things
     // this loop forwards, in that order.
@@ -302,7 +308,7 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
         tokio::select! {
             // The coordinator gave up on this client: its backlog passed
             // the limit (a reader that stopped reading). Drop it.
-            _ = overflow.raised() => break,
+            _ = overflow.raised() => { stalled = true; break }
             out = outbound.recv() => {
                 let message = match out {
                     Some(Outbound::Text(text)) => Message::Text(text.into()),
@@ -313,7 +319,7 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
                 // signal is what ends it, so it must be watched here too.
                 let sent = tokio::select! {
                     sent = socket.send(message) => sent.is_ok(),
-                    _ = overflow.raised() => false,
+                    _ = overflow.raised() => { stalled = true; false }
                 };
                 if !sent {
                     break;
@@ -343,7 +349,12 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
     if let Some(attached) = attached {
         coordinator.detach(attached.session, attached.client);
     }
-    let _ = socket.send(Message::Close(None)).await;
+    // Say goodbye, but never wait on it for long: a peer that stopped
+    // reading must not keep this task, its queue and its socket alive.
+    // Dropping the socket closes the connection either way.
+    if !stalled {
+        let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, socket.send(Message::Close(None))).await;
+    }
 }
 
 #[cfg(test)]
@@ -409,6 +420,7 @@ mod tests {
         assert_eq!(session_path_id("/sessions/a=b").as_deref(), Some("a=b"));
         assert_eq!(session_path_id("/sessions/%E6%97%A5").as_deref(), Some("日"));
         assert_eq!(session_path_id("/sessions/bad%zz"), None);
+        assert_eq!(session_path_id("/sessions/a%+1"), None);
         assert_eq!(session_path_id("/sessions/"), None);
         assert_eq!(session_path_id("/sessions/a/b"), None);
         assert_eq!(session_path_id("/sessions"), None);
