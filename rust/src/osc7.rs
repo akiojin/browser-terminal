@@ -1,0 +1,145 @@
+//! OSC 7 working-directory tracking — a port of the tracker in `src/cwd.js`.
+//! On Windows this is the only cwd source the Node server has: the cwd stays
+//! at the spawn directory unless the shell reports `ESC ] 7 ; file://…`.
+
+const OPEN: &[u8] = b"\x1b]7;";
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `decodeURIComponent`: `None` for a malformed escape or invalid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse one OSC 7 payload (`file://host/path`, without the introducer and
+/// the terminator). Returns the decoded path, or `None` for anything that is
+/// not a local file URL.
+pub fn parse_osc7_payload(payload: &str, windows: bool) -> Option<String> {
+    let rest = payload.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !host.is_empty() && host != "localhost" {
+        return None;
+    }
+    let mut path = percent_decode(&rest[slash..])?;
+    let b = path.as_bytes();
+    if windows && b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        path.remove(0);
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+/// Stateful tracker: feed it raw PTY output chunks; it returns the new cwd
+/// whenever a complete OSC 7 sequence arrives, and buffers a sequence that
+/// is split across chunks.
+#[derive(Default)]
+pub struct Osc7Tracker {
+    buf: Vec<u8>,
+}
+
+impl Osc7Tracker {
+    pub fn feed(&mut self, chunk: &[u8]) -> Option<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut found = None;
+        loop {
+            let Some(start) = find(&self.buf, OPEN) else {
+                // Keep a tail that could be the start of a split escape.
+                let keep: &[u8] = if self.buf.ends_with(b"\x1b]") {
+                    b"\x1b]"
+                } else if self.buf.ends_with(b"\x1b") {
+                    b"\x1b"
+                } else {
+                    b""
+                };
+                self.buf = keep.to_vec();
+                break;
+            };
+            let rest = &self.buf[start + OPEN.len()..];
+            let bel = find(rest, b"\x07");
+            let st = find(rest, b"\x1b\\");
+            let (end, term_len) = match (bel, st) {
+                (Some(bel), st) if st.is_none_or(|st| bel < st) => (bel, 1),
+                (_, Some(st)) => (st, 2),
+                _ => {
+                    // Incomplete sequence: wait for more data, but do not
+                    // let a runaway buffer grow without bound.
+                    self.buf.drain(..start);
+                    if self.buf.len() > 8192 {
+                        self.buf.clear();
+                    }
+                    break;
+                }
+            };
+            if let Some(cwd) = std::str::from_utf8(&rest[..end]).ok().and_then(|p| parse_osc7_payload(p, cfg!(windows))) {
+                found = Some(cwd);
+            }
+            self.buf = rest[end + term_len..].to_vec();
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_parsing() {
+        assert_eq!(parse_osc7_payload("file:///home/u/dir", false).as_deref(), Some("/home/u/dir"));
+        assert_eq!(parse_osc7_payload("file://localhost/tmp/a%20b", false).as_deref(), Some("/tmp/a b"));
+        assert_eq!(parse_osc7_payload("file:///C:/Users/me", true).as_deref(), Some("C:/Users/me"));
+        assert_eq!(parse_osc7_payload("file:///C:/Users/me", false).as_deref(), Some("/C:/Users/me"));
+        assert_eq!(parse_osc7_payload("file://otherhost/tmp", false), None);
+        assert_eq!(parse_osc7_payload("http://localhost/tmp", false), None);
+        assert_eq!(parse_osc7_payload("file://nohostslash", false), None);
+        assert_eq!(parse_osc7_payload("file:///bad%zzescape", false), None);
+        assert_eq!(parse_osc7_payload("file:///%E6%97%A5%E6%9C%AC", false).as_deref(), Some("/日本"));
+    }
+
+    #[test]
+    fn tracker_finds_sequences_with_either_terminator() {
+        let mut t = Osc7Tracker::default();
+        assert_eq!(t.feed(b"out\x1b]7;file:///a\x07more").as_deref(), Some("/a"));
+        assert_eq!(t.feed(b"\x1b]7;file:///b\x1b\\").as_deref(), Some("/b"));
+        assert_eq!(t.feed(b"plain output"), None);
+    }
+
+    #[test]
+    fn tracker_joins_a_sequence_split_across_chunks() {
+        let mut t = Osc7Tracker::default();
+        assert_eq!(t.feed(b"x\x1b"), None);
+        assert_eq!(t.feed(b"]7;file:///sp"), None);
+        assert_eq!(t.feed(b"lit\x07").as_deref(), Some("/split"));
+    }
+
+    #[test]
+    fn the_last_of_several_sequences_wins() {
+        let mut t = Osc7Tracker::default();
+        assert_eq!(t.feed(b"\x1b]7;file:///one\x07\x1b]7;file:///two\x07").as_deref(), Some("/two"));
+    }
+
+    #[test]
+    fn a_runaway_unterminated_sequence_is_dropped() {
+        let mut t = Osc7Tracker::default();
+        assert_eq!(t.feed(b"\x1b]7;file:///"), None);
+        assert_eq!(t.feed(&vec![b'a'; 9000]), None);
+        // The stale opener is gone: this terminator closes nothing.
+        assert_eq!(t.feed(b"\x07"), None);
+    }
+}
