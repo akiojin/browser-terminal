@@ -1,0 +1,11 @@
+{
+  "check": "check1b-supplementary-5000-posix",
+  "verdict": "FAIL",
+  "flips": 5000,
+  "flip_wall_ms": 10327,
+  "writer": "flips=5000 ok=5000 failed=0 retries_total=0 max_retries_one_write=0 rename=posix",
+  "reader": "reads=186432 state_a_b=99961 state_c_a=86470 other_valid=0 no_record=1 malformed=0 io_error=0 retries_total=0 reads_with_retry=0",
+  "final_state": "a/b",
+  "leftover_temp_files": 0,
+  "anomalies_first_50": "t=1796385776530 read=168492 no-record retries=0"
+}

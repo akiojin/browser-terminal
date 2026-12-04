@@ -205,3 +205,105 @@ Helper holds `selection` open with `FileShare.None`; `write c a` starts
 ## Rust size
 
 285 lines, std only, one binary (`src/main.rs`).
+
+---
+
+# Addendum — POSIX-semantics rename, checks 1, 1b and 4 rerun
+
+- Date: 2026-12-04, same machine. Evidence: `evidence/*-posix.json`,
+  `evidence/check1b-posix-readloop-anomalies.log`,
+  `evidence/check4-posix-selrec-error.log`.
+- Change: `selrec` gained a second rename path, selected by the environment
+  variable `SELREC_RENAME=posix`. It opens the temp file with DELETE access
+  and calls `SetFileInformationByHandle(FileRenameInfoEx)` with
+  `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS`.
+  Everything else is unchanged: same temp file, same flush, same retry policy
+  (10 retries / 1800 ms on error 5, 32, 33), same `read`. The default
+  (`MoveFileEx`) path is untouched and its results above stand.
+- Each rerun ran once. The harness is the same, with `-Tag posix`.
+
+## Results side by side
+
+Writer (commit) side:
+
+| check | rename | writes ok | failed | retries total | worst single write | wall time |
+|---|---|---|---|---|---|---|
+| 1 (200 flips) | MoveFileEx | 200 / 200 | 0 | 151 | 6 retries (800 ms) | 6.9 s |
+| 1 (200 flips) | **POSIX** | 200 / 200 | 0 | **0** | 0 | 0.37 s |
+| 1b (5000 flips) | MoveFileEx | 4997 / 5000 | 3 | 4364 | cap reached | 252 s |
+| 1b (5000 flips) | **POSIX** | 5000 / 5000 | **0** | **0** | 0 | 10.3 s |
+| 1c (50,000 flips, new) | **POSIX** | 50,000 / 50,000 | 0 | 0 | 0 | 113 s |
+
+Reader side:
+
+| check | rename | reads | `a/b` | `c/a` | torn/malformed | **no-record** | io errors |
+|---|---|---|---|---|---|---|---|
+| 1 | MoveFileEx | 167,248 | 108,727 | 58,521 | 0 | 0 | 0 |
+| 1 | POSIX | 21,712 | 18,677 | 3,035 | 0 | 0 | 0 |
+| 1b | MoveFileEx | 5,299,152 | 2,797,077 | 2,502,075 | 0 | 0 | 0 |
+| 1b | POSIX | 186,432 | 99,961 | 86,470 | 0 | **1** | 0 |
+| 1c | POSIX | 1,910,368 | 961,694 | 948,674 | 0 | 0 | 0 |
+
+(The POSIX runs have fewer reads because they finish much sooner.)
+
+Contention with an exclusive holder (check 4):
+
+| check | rename | what happened | retries | wall time | OS error | record afterwards |
+|---|---|---|---|---|---|---|
+| 4 (5 s hold) | MoveFileEx | failed after the cap, recorded | 10 / 10 | 1823 ms | 5 | `a/b`, intact |
+| 4 (5 s hold) | POSIX | failed after the cap, recorded | 10 / 10 | 1823 ms | 32 | `a/b`, intact |
+| 4b (1 s hold) | MoveFileEx | succeeded after release | 7 | 1072 ms | - | `c/a` |
+| 4b (1 s hold) | POSIX | succeeded after release | 7 | 1070 ms | - | `c/a` |
+
+## Verdicts for the POSIX reruns
+
+| check | verdict | note |
+|---|---|---|
+| 1 | PASS | 0 writer retries; every read complete |
+| 1b (supplementary) | **FAIL** | all 5000 writes ok, but **one read returned `no-record`** |
+| 1c (supplementary, added) | PASS | 50,000 flips, 1.91 M reads, nothing anomalous |
+| 4 | PASS | same outcome as MoveFileEx; error code 32 instead of 5 |
+| 4b (supplementary) | PASS | same as MoveFileEx |
+
+## What this shows
+
+1. **POSIX rename removes the reader-blocks-writer problem** (design finding
+   1). With a tight-loop reader holding the file open, no commit needed a
+   retry in 55,200 flips; the same load cost MoveFileEx 151 retries in 200
+   flips and 3 failed commits in 5000.
+2. **It does not help against an exclusive (no-share) holder.** Check 4 is
+   unchanged apart from the error code (SHARING_VIOLATION 32 instead of
+   ACCESS_DENIED 5). The retry cap and the "commit failed, old record
+   intact" path are still needed.
+3. **It is not perfectly atomic for readers: one `no-record` was observed.**
+   In check 1b a single read out of 186,432 got "file not found"
+   (`read=168492 no-record retries=0`) while the record existed before and
+   after. Across all POSIX runs that is 1 in 2,118,512 reads / 55,200 flips;
+   the 50,000-flip run added to look for it did not reproduce it. MoveFileEx
+   showed none in 5.47 M reads. The mechanism was not investigated; it is
+   reported as observed, once.
+   - No read was ever torn or malformed in either mode.
+   - Why it matters: `decide` turns `no-record` into `error no-record`, so a
+     launcher that reads at that instant would refuse to start even though a
+     valid record exists. `read` currently retries only errors 5/32/33 and
+     treats not-found as final.
+   - Option, not tested: let the launcher re-read a "not found" a few times
+     over a short window before concluding there is no record (a genuinely
+     missing record stays missing; BT-001 FR-6 already allows a short retry
+     for transient read failures).
+4. **Trade-off as measured:** MoveFileEx never shows a reader anything but a
+   complete record but lets any open handle starve the commit; POSIX rename
+   never starves on shared opens but showed a rare not-found window. With the
+   re-read in 3, POSIX rename looks like the better fit for the commit —
+   that combination is the next thing to verify, it was not run here.
+
+Not covered: durability. `MoveFileEx` was called with WRITE_THROUGH; the
+POSIX path has no equivalent flag and no directory flush was added, so
+behaviour on power loss may differ and was not tested (BT-008 FR-16 item 4).
+Check 2 / 2b / 3 were not rerun in POSIX mode (not requested); 2b's staged
+kills exercise the code before and after the rename call, which is shared.
+
+## Rust size (updated)
+
+320 lines, std only (285 before this addendum). This is over the ~300-line
+budget by the POSIX rename path (35 lines).

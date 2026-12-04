@@ -11,6 +11,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[link(name = "kernel32")]
 extern "system" {
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    fn SetFileInformationByHandle(h: *mut std::ffi::c_void, class: i32, info: *mut std::ffi::c_void, len: u32) -> i32;
 }
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
@@ -101,6 +104,31 @@ fn read_record(dir: &Path) -> (Result<Record, ReadErr>, usize) {
     }
 }
 
+/// Alternative rename, chosen with SELREC_RENAME=posix: FileRenameInfoEx (22)
+/// with REPLACE_IF_EXISTS (0x1) | POSIX_SEMANTICS (0x2) on a DELETE handle to
+/// the temp file. FILE_RENAME_INFO: Flags@0, RootDirectory@8 (null),
+/// FileNameLength@16 (bytes), FileName@20. Returns the OS error on failure.
+fn rename_posix(tmp: &Path, target: &Path) -> Result<(), Option<i32>> {
+    let f = OpenOptions::new().access_mode(0x0001_0000).share_mode(7).open(tmp).map_err(|e| e.raw_os_error())?;
+    let full = std::path::absolute(target).map_err(|e| e.raw_os_error())?;
+    let name: Vec<u16> = full.as_os_str().encode_wide().collect();
+    let mut buf = vec![0u64; (20 + name.len() * 2 + 2) / 8 + 1];
+    let p = buf.as_mut_ptr() as *mut u8;
+    unsafe {
+        *(p as *mut u32) = 0x1 | 0x2;
+        *(p.add(16) as *mut u32) = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr() as *const u8, p.add(20), name.len() * 2);
+        if SetFileInformationByHandle(f.as_raw_handle() as *mut _, 22, p as *mut _, (buf.len() * 8) as u32) != 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error().raw_os_error())
+    }
+}
+
+fn posix_mode() -> bool {
+    std::env::var("SELREC_RENAME").as_deref() == Ok("posix")
+}
+
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(Some(0)).collect()
 }
@@ -132,12 +160,18 @@ fn write_record(dir: &Path, rec: Record) -> Result<usize, String> {
     let started = Instant::now();
     let mut retries = 0;
     loop {
-        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-        if ok != 0 {
+        let res = if posix_mode() {
+            rename_posix(&tmp, &target)
+        } else if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().raw_os_error())
+        };
+        if res.is_ok() {
             pause_at(dir, "renamed");
             return Ok(retries);
         }
-        let code = std::io::Error::last_os_error().raw_os_error();
+        let code = res.err().flatten();
         if transient(code) && retries < BACKOFF_MS.len() {
             sleep(Duration::from_millis(BACKOFF_MS[retries]));
             retries += 1;
@@ -212,7 +246,7 @@ fn main() {
                 usage();
             }
             match write_record(&dir, Record { confirmed, previous }) {
-                Ok(retries) => println!("written retries={retries}"),
+                Ok(retries) => println!("written retries={retries} rename={}", if posix_mode() { "posix" } else { "movefileex" }),
                 Err(line) => {
                     eprintln!("error write-failed {line}");
                     std::process::exit(1);
@@ -250,7 +284,8 @@ fn main() {
                     Err(_) => failed += 1,
                 }
             }
-            println!("flips={n} ok={ok} failed={failed} retries_total={retries} max_retries_one_write={max_retries}");
+            let mode = if posix_mode() { "posix" } else { "movefileex" };
+            println!("flips={n} ok={ok} failed={failed} retries_total={retries} max_retries_one_write={max_retries} rename={mode}");
         }
         "readloop" => {
             let stop = PathBuf::from(arg(3));

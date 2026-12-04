@@ -1,0 +1,17 @@
+{
+  "check": "check4b-supplementary-1000-posix",
+  "verdict": "PASS",
+  "hold_ms": 1000,
+  "outcome": "write succeeded after the hold was released",
+  "state_before": "a/b",
+  "state_after_hold_released": "c/a",
+  "write_started_ms_after_hold_began": 683,
+  "write_wall_ms": 1070,
+  "write_exit": 0,
+  "write_output": "written retries=7 rename=posix",
+  "error_log": null,
+  "holder_still_holding_after_write": true,
+  "read_during_hold": "c/a",
+  "read_during_hold_wall_ms": 11,
+  "leftover_temp_files": 0
+}

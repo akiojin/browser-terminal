@@ -1,7 +1,9 @@
 # S3 spike harness: runs checks 1-4 against target\release\selrec.exe and
 # writes evidence\check*.json / *.txt. Scratch directories live under work\.
 # Only processes started here are ever stopped, by their exact pid.
-param([string[]]$Checks = @('1', '2', '3', '4'))
+# -Tag names a variant run (e.g. 'posix' with $env:SELREC_RENAME='posix'): it is
+# appended to the evidence and work names so earlier evidence is not overwritten.
+param([string[]]$Checks = @('1', '2', '3', '4'), [string]$Tag = '')
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $exe = Join-Path $root 'target\release\selrec.exe'
@@ -246,8 +248,10 @@ function Invoke-Check4([string]$name, [int]$holdMs) {
     Write-Host ($name + ' ' + $res.verdict + ' | ' + $outcome + ' | wall_ms=' + ($t1 - $t0) + ' | ' + $w.text + ' | during-hold read=' + $duringRead + ' | after=' + $after)
 }
 
-if ($Checks -contains '1') { Invoke-Check1 'check1' 200; Invoke-Check1 'check1b-supplementary-5000' 5000 }
+$sfx = if ($Tag) { '-' + $Tag } else { '' }
+if ($Checks -contains '1') { Invoke-Check1 ('check1' + $sfx) 200; Invoke-Check1 ('check1b-supplementary-5000' + $sfx) 5000 }
+if ($Checks -contains '1c') { Invoke-Check1 ('check1c-supplementary-50000' + $sfx) 50000 }
 if ($Checks -contains '2') { Invoke-Check2 }
 if ($Checks -contains '2b') { Invoke-Check2b }
 if ($Checks -contains '3') { Invoke-Check3 }
-if ($Checks -contains '4') { Invoke-Check4 'check4' 5000; Invoke-Check4 'check4b-supplementary-1000' 1000 }
+if ($Checks -contains '4') { Invoke-Check4 ('check4' + $sfx) 5000; Invoke-Check4 ('check4b-supplementary-1000' + $sfx) 1000 }

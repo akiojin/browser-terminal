@@ -1,0 +1,17 @@
+{
+  "check": "check4-posix",
+  "verdict": "PASS",
+  "hold_ms": 5000,
+  "outcome": "write failed with a recorded error after the cap",
+  "state_before": "a/b",
+  "state_after_hold_released": "a/b",
+  "write_started_ms_after_hold_began": 661,
+  "write_wall_ms": 1823,
+  "write_exit": 1,
+  "write_output": "error write-failed t=1796385780442 pid=6776 op=write want=c/a rename os_error=32 retries=10 waited_ms=1809",
+  "error_log": "t=1796385780442 pid=6776 op=write want=c/a rename os_error=32 retries=10 waited_ms=1809",
+  "holder_still_holding_after_write": true,
+  "read_during_hold": "io:os_error=32",
+  "read_during_hold_wall_ms": 1313,
+  "leftover_temp_files": 0
+}
