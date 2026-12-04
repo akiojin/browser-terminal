@@ -1,0 +1,66 @@
+[?9001h[?1004h[?25l[2J[m[HPowerShell 7.6.9
+]0;C:\Program Files\PowerShell\7\pwsh.exe[?25hPS C:\Users\AkioJinsenji秦泉寺章夫\Workspace\browser-terminal\spikes\rust\spikes\s5-conpty-bytes> [?25l[91m[3;17H> [93mSet-PSReadLineOption [90m-PredictionSource [37mNone; [92mfunction [37mprompt {[m [36m'PS> [97m[2m[3m' }[m[3;17H> [93mSet-PSReadLineOption [90m-PredictionSource [37mNone; [92mfunction [37mprompt {[m [36m'PS> ' [37m}
+[?25h[mPS> [?25l[93mchcp
+[?25h[m現在のコード ページ: 932
+PS> [?25l[93mchcp [97m932
+[?25h[m現在のコード ページ: 932
+PS> [?25l[9;3H> [93m.\target\release\jp-print.exe [37mstd A932
+[?25h[m[[JPA932:日本語 テスト]] ocp=932 icp=932
+PS> [?25l[11;3H> [93m.\target\release\jp-print.exe [37mraw B932
+[?25h[m[[JPB932:譌･譛ｬ隱・繝・せ繝・] ocp=932 icp=932
+PS> [?25l[93mchcp [97m65001
+[?25h[?25l[m[HActive code page: 65001[K
+PS>[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[2;5H[?25h[?25l[2;3H> [93m.\target\release\jp-print.exe [37mstd A65001
+[?25h[m[[JPA65001:日本語 テスト]] ocp=932 icp=65001
+PS> [?25l[4;3H> [93m.\target\release\jp-print.exe [37mraw B6500[m[93m[4;5H.\target\release\jp-print.exe [37mraw B65001[m
+[[JPB65001:譌･譛ｬ隱・繝・せ繝・] ocp=932 icp=65001
+[?25hPS> [?25l[93mchcp [97m65001 [37m> [92m$null[37m; [93m.\target\release\jp-print.exe [37mraw C65001
+[?25h[m[[JPC65001:日本語 テスト]] ocp=65001 icp=65001
+PS> [?25l[93mchcp [97m932 [37m> [92m$null[37m; [93m.\target\release\jp-print.exe [37mraw C[?25h[?25l[m[H[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[H[?25h[[JPC932:譌･譛ｬ隱・繝・せ繝・] ocp=932 icp=932
+PS> [?25l[92mexit
+[?25h[?9001l[?1004l[m

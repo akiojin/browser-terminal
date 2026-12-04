@@ -1,0 +1,68 @@
+{
+  "harness": "pty-node",
+  "session": "session-main.txt",
+  "facts": "node-pty 1.1.0 on node v24.11.0, default options (as the Node product spawns it)",
+  "shell_pid": 46148,
+  "bytes": 2204,
+  "sha256": "989ea42671da3d2ad16d09fdafbcde712b039e242ac5db197107ce68e7f9fb30",
+  "chunks": 28,
+  "steps": [
+    {
+      "name": "start",
+      "action": "spawn",
+      "t_ms": 69,
+      "offset": 0
+    },
+    {
+      "name": "setup",
+      "action": "type",
+      "t_ms": 5081,
+      "offset": 202
+    },
+    {
+      "name": "step1-ascii",
+      "action": "type",
+      "t_ms": 6582,
+      "offset": 470
+    },
+    {
+      "name": "step2-japanese",
+      "action": "type",
+      "t_ms": 8083,
+      "offset": 656
+    },
+    {
+      "name": "step3-escapes",
+      "action": "type",
+      "t_ms": 9583,
+      "offset": 1179
+    },
+    {
+      "name": "step4-resize",
+      "action": "resize",
+      "t_ms": 11598,
+      "offset": 1606
+    },
+    {
+      "name": "step4-width",
+      "action": "type",
+      "t_ms": 13103,
+      "offset": 1967
+    },
+    {
+      "name": "step5-exit",
+      "action": "type",
+      "t_ms": 14615,
+      "offset": 2181
+    }
+  ],
+  "cursor_position_requests_seen": [],
+  "cursor_position_requests_answered": 0,
+  "write_errors": [],
+  "exit_code": 0,
+  "killed_by_harness": false,
+  "exit_detected_ms": 15650,
+  "offset_at_exit": 2204,
+  "bytes_after_exit": 0,
+  "note": "node-pty closes the pseudoconsole itself; the exit event is the only end-of-stream signal it exposes"
+}

@@ -1,0 +1,33 @@
+{
+  "harness": "pty-portable",
+  "session": "session-main.txt",
+  "facts": "portable-pty 0.9.0, native_pty_system(); creation flags are the crate's own (see RESULTS.md)",
+  "shell_pid": 37552,
+  "bytes": 162,
+  "sha256": "32f73fc587988845220036765ddea3a69f3eb3018ad7c8f2870f3d65b1cf7064",
+  "chunks": 3,
+  "steps": [
+    {"name":"start","action":"spawn","t_ms":22,"offset":0},
+    {"name":"setup","action":"type","t_ms":5031,"offset":4},
+    {"name":"step1-ascii","action":"type","t_ms":6541,"offset":4},
+    {"name":"step2-japanese","action":"type","t_ms":8041,"offset":4},
+    {"name":"step3-escapes","action":"type","t_ms":9549,"offset":4},
+    {"name":"step4-resize","action":"resize","t_ms":11559,"offset":4},
+    {"name":"step4-width","action":"type","t_ms":13068,"offset":4},
+    {"name":"step5-exit","action":"type","t_ms":14573,"offset":4}
+  ],
+  "cursor_position_requests_seen": [{"t_ms":43,"offset":0}],
+  "cursor_position_requests_answered": 0,
+  "write_errors": [],
+  "exit_code": null,
+  "killed_by_harness": true,
+  "exit_detected_ms": 24582,
+  "offset_at_exit": 4,
+  "stream_ended_by_itself_ms": null,
+  "close_called_ms": 27585,
+  "offset_at_close": 4,
+  "eof_ms": 27589,
+  "bytes_after_exit": 158,
+  "bytes_after_close": 158,
+  "read_error": null
+}

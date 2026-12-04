@@ -1,0 +1,9 @@
+# S5 fixed session. name|delay_after_ms|action|payload
+start|5000|spawn|80x24
+setup|1500|type|Set-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }
+step1-ascii|1500|type|1..3 | ForEach-Object { "line $_ plain ASCII" }
+step2-japanese|1500|type|Write-Output ([string][char]0x65E5 + [char]0x672C + [char]0x8A9E + ' ' + [char]0x30C6 + [char]0x30B9 + [char]0x30C8)
+step3-escapes|2000|type|& ([scriptblock]::Create((Get-Content -Raw .\draw.ps1)))
+step4-resize|1500|resize|120x30
+step4-width|1500|type|"width=$($Host.UI.RawUI.WindowSize.Width) height=$($Host.UI.RawUI.WindowSize.Height)"
+step5-exit|0|type|exit

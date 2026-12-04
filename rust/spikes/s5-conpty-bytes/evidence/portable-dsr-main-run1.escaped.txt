@@ -1,0 +1,90 @@
+capture=portable-dsr-main-run1 bytes=2212 sha256=aea27795179b140d8a4477eadeea5c16252f3145f1138847a1f4300edb9950b4
+facts=portable-pty 0.9.0, native_pty_system(); creation flags are the crate's own (see RESULTS.md)
+
+--- step start offsets 0..193 (193 bytes)
+\e[6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+PS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+
+--- step setup offsets 193..471 (278 bytes)
+\e[?25l\e[91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[97m\e[2m\e[3m 'PS> ' }\r\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n
+\e[?25h\e[mPS> 
+
+--- step step1-ascii offsets 471..657 (186 bytes)
+\e[?25l\e[5;3H> \e[97m1\e[90m..\e[97m3 \e[37m| \e[93mForEach-Object \e[37m{ \e[36m"line \e[92m$_ \e[36mplain ASCII" \e[37m}\r\n
+\e[?25h\e[mline 1 plain ASCII\r\n
+line 2 plain ASCII\r\n
+line 3 plain ASCII\r\n
+PS> 
+
+--- step step2-japanese offsets 657..1168 (511 bytes)
+\e[?25l\e[93mW\e[?25h\e[?25l\e[m\e[91m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char\e[m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0x30C8\e[37m)\r\n
+\e[?25h\e[m\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88\r\n
+PS> 
+
+--- step step3-escapes offsets 1168..1595 (427 bytes)
+\e[?25l\e[12;3H> \e[37m& ([scriptblock]::Create((\e[93mGet-Content \e[90m-Raw \e[37m.\\draw.ps1)))\r\n
+\e[?25h\e[m\e[2J\e[?25l\e[H\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\e[K\r\n
+\xe2\x94\x82\e[7m inverse \e[27m         \xe2\x94\x82\e[K\r\n
+\xe2\x94\x82  REPAINTEDnt      \xe2\x94\x82\e[K\r\n
+\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\e[6;1H\e[?25hPS> 
+
+--- step step4-resize offsets 1595..1956 (361 bytes)
+\e[?25l\e[8;30;120t\e[H\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\e[K\r\n
+\xe2\x94\x82\e[7m inverse \e[27m         \xe2\x94\x82\e[K\r\n
+\xe2\x94\x82  REPAINTEDnt      \xe2\x94\x82\e[K\r\n
+\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98\e[K\r\n
+\e[K\r\n
+PS>\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\e[6;5H\e[?25h
+
+--- step step4-width offsets 1956..2170 (214 bytes)
+\e[?25l\e[91m\e[6;3H> \e[36m"\e[?25h\e[?25l\e[m\e[6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Height)\e[36m"\e[m\r\n
+width=120 height=30\r\n
+PS> \e[?25h
+
+--- step step5-exit offsets 2170..2212 (42 bytes)
+\e[?25l\e[92mexit\r\n
+\e[?25h\e[?9001l\e[?1004l\e[m

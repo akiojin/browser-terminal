@@ -1,0 +1,28 @@
+[package]
+name = "s5-conpty-bytes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone throwaway spike: keep it out of any parent workspace.
+[workspace]
+
+[lib]
+name = "s5"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pty-portable"
+path = "src/bin/pty_portable.rs"
+
+[[bin]]
+name = "pty-direct"
+path = "src/bin/pty_direct.rs"
+
+[[bin]]
+name = "jp-print"
+path = "src/bin/jp_print.rs"
+
+[dependencies]
+portable-pty = "=0.9.0"
+sha2 = "0.10"

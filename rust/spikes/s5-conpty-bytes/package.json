@@ -1,0 +1,9 @@
+{
+  "name": "s5-conpty-bytes",
+  "version": "0.0.0",
+  "private": true,
+  "description": "S5 spike: node-pty reference harness (same version as the Node product's lockfile)",
+  "dependencies": {
+    "node-pty": "1.1.0"
+  }
+}

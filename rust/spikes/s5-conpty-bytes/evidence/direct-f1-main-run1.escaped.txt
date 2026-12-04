@@ -1,0 +1,49 @@
+capture=direct-f1-main-run1 bytes=162 sha256=32f73fc587988845220036765ddea3a69f3eb3018ad7c8f2870f3d65b1cf7064
+facts=direct kernel32 CreatePseudoConsole, dwFlags=0x1; STARTF_USESTDHANDLES with invalid std handles; bInheritHandles=FALSE
+
+--- step start offsets 0..4 (4 bytes)
+\e[6n
+
+--- step setup offsets 4..4 (0 bytes)
+
+--- step step1-ascii offsets 4..4 (0 bytes)
+
+--- step step2-japanese offsets 4..4 (0 bytes)
+
+--- step step3-escapes offsets 4..4 (0 bytes)
+
+--- step step4-resize offsets 4..4 (0 bytes)
+
+--- step step4-width offsets 4..4 (0 bytes)
+
+--- step step5-exit offsets 4..162 (158 bytes)
+\e[?9001h\e[?1004h\e[?25l\e[?9001l\e[?1004l\e[2J\e[m\e[H\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\r\n
+\e[H\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25h

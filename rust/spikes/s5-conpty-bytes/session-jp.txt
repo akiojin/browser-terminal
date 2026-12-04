@@ -1,0 +1,13 @@
+# S5 native-exe Japanese case (Issue #73). name|delay_after_ms|action|payload
+start|5000|spawn|80x24
+setup|1500|type|Set-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }
+cp-initial|1500|type|chcp
+chcp-932|1500|type|chcp 932
+jp-932-std|1500|type|.\target\release\jp-print.exe std A932
+jp-932-raw|1500|type|.\target\release\jp-print.exe raw B932
+chcp-65001|1500|type|chcp 65001
+jp-65001-std|1500|type|.\target\release\jp-print.exe std A65001
+jp-65001-raw|1500|type|.\target\release\jp-print.exe raw B65001
+sameline-65001-raw|1500|type|chcp 65001 > $null; .\target\release\jp-print.exe raw C65001
+sameline-932-raw|1500|type|chcp 932 > $null; .\target\release\jp-print.exe raw C932
+exit|0|type|exit

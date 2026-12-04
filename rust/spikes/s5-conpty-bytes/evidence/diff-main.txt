@@ -1,0 +1,367 @@
+=== direct-main-run1 (2221 bytes) vs direct-main-run2 (2274 bytes): DIFFERENT
+  step start: identical (202 bytes)
+  step setup: DIFFERENT (384 vs 250 bytes); common prefix 119, common suffix 0
+    A direct-main-run1 @321 len 265: 39 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 ...
+      91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS ...
+    B direct-main-run2 @321 len 131: 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 20 7b 1b 5b ...
+      3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[mPS> 
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (292 vs 534 bytes); common prefix 30, common suffix 262
+    A direct-main-run1 @802 len 0: 
+      
+    B direct-main-run2 @668 len 242: 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 37 32 43 20 1b 5b 39 30 6d 2b ...
+      1m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0x30C\e[?25h\e[?25l\e[m\e ...
+  step step3-escapes: DIFFERENT (427 vs 519 bytes); common prefix 8, common suffix 419
+    A direct-main-run1 @1072 len 0: 
+      
+    B direct-main-run2 @1180 len 92: 39 31 6d 1b 5b 31 32 3b 33 48 3e 20 1b 5b 33 37 6d 26 20 28 5b 73 63 72 69 70 74 62 6c 6f 63 6b 5d 3a 3a 43 72 65 61 74 65 28 28 1b 5b 39 33 6d 47 65 74 2d 43 6f 6e 74 65 6e 74 20 1b 5b 39 30 6d 2d 52 61 77 20 1b 5b 33 37 6d 2e 5c 64 72 61 77 2e 70 73 31 29 29 1b 5b 6d 1b 5b
+      91m\e[12;3H> \e[37m& ([scriptblock]::Create((\e[93mGet-Content \e[90m-Raw \e[37m.\\draw.ps1))\e[m\e[
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (327 vs 180 bytes); common prefix 8, common suffix 0
+    A direct-main-run1 @1860 len 319: 39 31 6d 1b 5b 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 ...
+      91m\e[6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.He\e[?25h\e[?25l\e[m\e[6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$ ...
+    B direct-main-run2 @2060 len 172: 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 ...
+      6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Height)\e[36m"\r\n\e[?25h\e[mwidth=120 height=30\r\nPS> 
+  step step5-exit: identical (42 bytes)
+
+=== node-main-run1 (2204 bytes) vs node-main-run2 (2095 bytes): DIFFERENT
+  step start: identical (202 bytes)
+  step setup: DIFFERENT (268 vs 286 bytes); common prefix 113, common suffix 0
+    A node-main-run1 @315 len 155: 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 27 50 53 3e 20 27 20 7d 1b 5b 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d ...
+      97m\e[2m\e[3m'PS> ' }\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[mPS> 
+    B node-main-run2 @315 len 173: 33 36 6d 27 50 53 3e 20 27 20 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 7d 08 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c 1b 5b 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 ...
+      36m'PS> ' \e[97m\e[2m\e[3m}\x08\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\e[m\r\nPS> \e[?25h
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (523 vs 292 bytes); common prefix 20, common suffix 265
+    A node-main-run1 @676 len 238: 3f 32 35 6c 1b 5b 6d 1b 5b 39 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 ...
+      ?25l\e[m\e[91m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0x30C8\e[m
+    B node-main-run2 @694 len 7: 6d 1b 5b 3f 32 35 6c
+      m\e[?25l
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (214 vs 318 bytes); common prefix 25, common suffix 177
+    A node-main-run1 @1992 len 12: 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c
+      \e[?25h\e[?25l
+    B node-main-run2 @1779 len 116: 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 ...
+      width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Heigh
+  step step5-exit: identical (23 bytes)
+
+=== portable-dsr-main-run1 (2212 bytes) vs portable-dsr-main-run2 (2197 bytes): DIFFERENT
+  step start: identical (193 bytes)
+  step setup: DIFFERENT (278 vs 250 bytes); common prefix 9, common suffix 148
+    A portable-dsr-main-run1 @202 len 121: 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 ...
+      1m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[97m\e[2m\e[3m 'PS> ' }\r
+    B portable-dsr-main-run2 @202 len 93: 33 6d 53 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 4e 6f 6e 65 3b 20 66 75 6e 63 74 69 6f 6e 20 70 72 6f 6d 70 74 20 7b 20 27 50 53 3e 20 27 20 7d 1b 5b 33 3b 32 30 48
+      3mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (511 vs 524 bytes); common prefix 243, common suffix 268
+    A portable-dsr-main-run1 @900 len 0: 
+      
+    B portable-dsr-main-run2 @872 len 13: 5d 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c
+      ]\e[?25h\e[?25l
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: identical (214 bytes)
+  step step5-exit: identical (42 bytes)
+
+=== direct-main-run1 (2221 bytes) vs node-main-run1 (2204 bytes): DIFFERENT
+  step start: identical (202 bytes)
+  step setup: DIFFERENT (384 vs 268 bytes); common prefix 9, common suffix 0
+    A direct-main-run1 @211 len 375: 33 6d 53 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 4e 6f 6e 65 3b 20 66 75 6e 63 74 69 6f 6e 20 70 72 6f 6d 70 74 20 7b 20 27 50 53 3e 20 27 20 7d 1b 5b 33 3b 32 30 48 1b 5b 3f ...
+      3mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H\e[?25h\e[?25l\e[m\e[91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\e ...
+    B node-main-run1 @211 len 259: 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 ...
+      1m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[97m\e[2m\e[3m'PS> ' }\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[ ...
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (292 vs 523 bytes); common prefix 30, common suffix 262
+    A direct-main-run1 @802 len 0: 
+      
+    B node-main-run1 @686 len 231: 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 37 32 43 20 1b 5b 39 30 6d 2b ...
+      1m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0x30C8\e[m\e[9
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (327 vs 214 bytes); common prefix 25, common suffix 189
+    A direct-main-run1 @1877 len 113: 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 ...
+      width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.He
+    B node-main-run1 @1992 len 0: 
+      
+  step step5-exit: DIFFERENT (42 vs 23 bytes); common prefix 23, common suffix 0
+    A direct-main-run1 @2202 len 19: 1b 5b 3f 39 30 30 31 6c 1b 5b 3f 31 30 30 34 6c 1b 5b 6d
+      \e[?9001l\e[?1004l\e[m
+    B node-main-run1 @2204 len 0: 
+      
+
+=== direct-main-run2 (2274 bytes) vs node-main-run2 (2095 bytes): DIFFERENT
+  step start: identical (202 bytes)
+  step setup: DIFFERENT (250 vs 286 bytes); common prefix 9, common suffix 0
+    A direct-main-run2 @211 len 241: 33 6d 53 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 4e 6f 6e 65 3b 20 66 75 6e 63 74 69 6f 6e 20 70 72 6f 6d 70 74 20 7b 20 27 50 53 3e 20 27 20 7d 1b 5b 33 3b 32 30 48 1b 5b 3f ...
+      3mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[mPS> ...
+    B node-main-run2 @211 len 277: 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 ...
+      1m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\x08\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt { ...
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (534 vs 292 bytes); common prefix 20, common suffix 265
+    A direct-main-run2 @658 len 249: 3f 32 35 6c 1b 5b 6d 1b 5b 39 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 ...
+      ?25l\e[m\e[91m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0x30C\e[?25h ...
+    B node-main-run2 @694 len 7: 6d 1b 5b 3f 32 35 6c
+      m\e[?25l
+  step step3-escapes: DIFFERENT (519 vs 427 bytes); common prefix 8, common suffix 419
+    A direct-main-run2 @1180 len 92: 39 31 6d 1b 5b 31 32 3b 33 48 3e 20 1b 5b 33 37 6d 26 20 28 5b 73 63 72 69 70 74 62 6c 6f 63 6b 5d 3a 3a 43 72 65 61 74 65 28 28 1b 5b 39 33 6d 47 65 74 2d 43 6f 6e 74 65 6e 74 20 1b 5b 39 30 6d 2d 52 61 77 20 1b 5b 33 37 6d 2e 5c 64 72 61 77 2e 70 73 31 29 29 1b 5b 6d 1b 5b
+      91m\e[12;3H> \e[37m& ([scriptblock]::Create((\e[93mGet-Content \e[90m-Raw \e[37m.\\draw.ps1))\e[m\e[
+    B node-main-run2 @974 len 0: 
+      
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (180 vs 318 bytes); common prefix 8, common suffix 0
+    A direct-main-run2 @2060 len 172: 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 ...
+      6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Height)\e[36m"\r\n\e[?25h\e[mwidth=120 height=30\r\nPS> 
+    B node-main-run2 @1762 len 310: 39 31 6d 1b 5b 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 ...
+      91m\e[6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Heigh\e[m\e[6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m ...
+  step step5-exit: DIFFERENT (42 vs 23 bytes); common prefix 23, common suffix 0
+    A direct-main-run2 @2255 len 19: 1b 5b 3f 39 30 30 31 6c 1b 5b 3f 31 30 30 34 6c 1b 5b 6d
+      \e[?9001l\e[?1004l\e[m
+    B node-main-run2 @2095 len 0: 
+      
+
+=== portable-dsr-main-run1 (2212 bytes) vs node-main-run1 (2204 bytes): DIFFERENT
+  step start: DIFFERENT (193 vs 202 bytes); common prefix 2, common suffix 103
+    A portable-dsr-main-run1 @2 len 88: 36 6e 1b 5b 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 6d 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 68 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a
+      6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+    B node-main-run1 @2 len 97: 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 3f 32 35 6c 1b 5b 32 4a 1b 5b 6d 1b 5b 48 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 ...
+      ?9001h\e[?1004h\e[?25l\e[2J\e[m\e[HPowerShell 7.6.9\r\n\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25h
+  step setup: DIFFERENT (278 vs 268 bytes); common prefix 109, common suffix 136
+    A portable-dsr-main-run1 @302 len 33: 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 20 27 50 53 3e 20 27 20 7d 0d 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c
+      97m\e[2m\e[3m 'PS> ' }\r\e[?25h\e[?25l
+    B node-main-run1 @311 len 23: 6d 20 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 27 50 53 3e 20 27 20 7d
+      m \e[97m\e[2m\e[3m'PS> ' }
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (511 vs 523 bytes); common prefix 243, common suffix 268
+    A portable-dsr-main-run1 @900 len 0: 
+      
+    B node-main-run1 @899 len 12: 5d 1b 5b 39 37 6d 30 78 33 30 43 38
+      ]\e[97m0x30C8
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: identical (214 bytes)
+  step step5-exit: DIFFERENT (42 vs 23 bytes); common prefix 23, common suffix 0
+    A portable-dsr-main-run1 @2193 len 19: 1b 5b 3f 39 30 30 31 6c 1b 5b 3f 31 30 30 34 6c 1b 5b 6d
+      \e[?9001l\e[?1004l\e[m
+    B node-main-run1 @2204 len 0: 
+      
+
+=== portable-dsr-main-run2 (2197 bytes) vs node-main-run2 (2095 bytes): DIFFERENT
+  step start: DIFFERENT (193 vs 202 bytes); common prefix 2, common suffix 103
+    A portable-dsr-main-run2 @2 len 88: 36 6e 1b 5b 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 6d 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 68 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a
+      6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+    B node-main-run2 @2 len 97: 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 3f 32 35 6c 1b 5b 32 4a 1b 5b 6d 1b 5b 48 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 ...
+      ?9001h\e[?1004h\e[?25l\e[2J\e[m\e[HPowerShell 7.6.9\r\n\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25h
+  step setup: DIFFERENT (250 vs 286 bytes); common prefix 9, common suffix 0
+    A portable-dsr-main-run2 @202 len 241: 33 6d 53 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 4e 6f 6e 65 3b 20 66 75 6e 63 74 69 6f 6e 20 70 72 6f 6d 70 74 20 7b 20 27 50 53 3e 20 27 20 7d 1b 5b 33 3b 32 30 48 1b 5b 3f ...
+      3mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[mPS> ...
+    B node-main-run2 @211 len 277: 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 ...
+      1m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\x08\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt { ...
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (524 vs 292 bytes); common prefix 20, common suffix 265
+    A portable-dsr-main-run2 @649 len 239: 3f 32 35 6c 1b 5b 6d 1b 5b 39 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 ...
+      ?25l\e[m\e[91m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[?25h\e[?25l\e[m
+    B node-main-run2 @694 len 7: 6d 1b 5b 3f 32 35 6c
+      m\e[?25l
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (214 vs 318 bytes); common prefix 25, common suffix 177
+    A portable-dsr-main-run2 @1966 len 12: 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c
+      \e[?25h\e[?25l
+    B node-main-run2 @1779 len 116: 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 ...
+      width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Heigh
+  step step5-exit: DIFFERENT (42 vs 23 bytes); common prefix 23, common suffix 0
+    A portable-dsr-main-run2 @2178 len 19: 1b 5b 3f 39 30 30 31 6c 1b 5b 3f 31 30 30 34 6c 1b 5b 6d
+      \e[?9001l\e[?1004l\e[m
+    B node-main-run2 @2095 len 0: 
+      
+
+=== portable-dsr-main-run1 (2212 bytes) vs direct-main-run1 (2221 bytes): DIFFERENT
+  step start: DIFFERENT (193 vs 202 bytes); common prefix 2, common suffix 103
+    A portable-dsr-main-run1 @2 len 88: 36 6e 1b 5b 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 6d 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 68 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a
+      6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+    B direct-main-run1 @2 len 97: 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 3f 32 35 6c 1b 5b 32 4a 1b 5b 6d 1b 5b 48 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 ...
+      ?9001h\e[?1004h\e[?25l\e[2J\e[m\e[HPowerShell 7.6.9\r\n\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25h
+  step setup: DIFFERENT (278 vs 384 bytes); common prefix 9, common suffix 0
+    A portable-dsr-main-run1 @202 len 269: 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 ...
+      1m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[97m\e[2m\e[3m 'PS> ' }\r\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36 ...
+    B direct-main-run1 @211 len 375: 33 6d 53 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 4e 6f 6e 65 3b 20 66 75 6e 63 74 69 6f 6e 20 70 72 6f 6d 70 74 20 7b 20 27 50 53 3e 20 27 20 7d 1b 5b 33 3b 32 30 48 1b 5b 3f ...
+      3mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H\e[?25h\e[?25l\e[m\e[91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\e ...
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (511 vs 292 bytes); common prefix 30, common suffix 262
+    A portable-dsr-main-run1 @687 len 219: 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 37 32 43 20 1b 5b 39 30 6d 2b ...
+      1m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char\e[m\e[9
+    B direct-main-run1 @802 len 0: 
+      
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (214 vs 327 bytes); common prefix 25, common suffix 189
+    A portable-dsr-main-run1 @1981 len 0: 
+      
+    B direct-main-run1 @1877 len 113: 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 ...
+      width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.He
+  step step5-exit: identical (42 bytes)
+
+=== direct-f6-main-run1 (2212 bytes) vs direct-main-run1 (2221 bytes): DIFFERENT
+  step start: identical (202 bytes)
+  step setup: DIFFERENT (250 vs 384 bytes); common prefix 119, common suffix 0
+    A direct-f6-main-run1 @321 len 131: 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 20 7b 1b 5b ...
+      3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[mPS> 
+    B direct-main-run1 @321 len 265: 39 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 ...
+      91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS ...
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (530 vs 292 bytes); common prefix 30, common suffix 262
+    A direct-f6-main-run1 @668 len 238: 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 37 32 43 20 1b 5b 39 30 6d 2b ...
+      1m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0\e[?25h\e[?25l\e[m\e[9
+    B direct-main-run1 @802 len 0: 
+      
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (214 vs 327 bytes); common prefix 25, common suffix 189
+    A direct-f6-main-run1 @1981 len 0: 
+      
+    B direct-main-run1 @1877 len 113: 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 ...
+      width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.He
+  step step5-exit: identical (42 bytes)
+
+=== direct-f6-main-run2 (2313 bytes) vs direct-main-run2 (2274 bytes): DIFFERENT
+  step start: identical (202 bytes)
+  step setup: DIFFERENT (384 vs 250 bytes); common prefix 119, common suffix 0
+    A direct-f6-main-run2 @321 len 265: 39 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 ...
+      91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS ...
+    B direct-main-run2 @321 len 131: 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 20 7b 1b 5b ...
+      3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[mPS> 
+  step step1-ascii: DIFFERENT (299 vs 186 bytes); common prefix 8, common suffix 178
+    A direct-f6-main-run2 @594 len 113: 39 31 6d 1b 5b 35 3b 33 48 3e 20 1b 5b 39 37 6d 31 1b 5b 39 30 6d 2e 2e 1b 5b 39 37 6d 33 20 1b 5b 33 37 6d 7c 20 1b 5b 39 33 6d 46 6f 72 45 61 63 68 2d 4f 62 6a 65 63 74 20 1b 5b 33 37 6d 7b 20 1b 5b 33 36 6d 22 6c 69 6e 65 20 1b 5b 39 32 6d 24 5f 20 1b 5b 33 36 6d 70 6c 61 69 6e 20 41 ...
+      91m\e[5;3H> \e[97m1\e[90m..\e[97m3 \e[37m| \e[93mForEach-Object \e[37m{ \e[36m"line \e[92m$_ \e[36mplain A\e[?25h\e[?25l\e[m\e[
+    B direct-main-run2 @460 len 0: 
+      
+  step step2-japanese: DIFFERENT (292 vs 534 bytes); common prefix 30, common suffix 262
+    A direct-f6-main-run2 @915 len 0: 
+      
+    B direct-main-run2 @668 len 242: 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 37 32 43 20 1b 5b 39 30 6d 2b ...
+      1m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0x30C\e[?25h\e[?25l\e[m\e ...
+  step step3-escapes: identical (519 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (214 vs 180 bytes); common prefix 8, common suffix 0
+    A direct-f6-main-run2 @2065 len 206: 39 31 6d 1b 5b 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c 1b 5b 6d 1b 5b 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 ...
+      91m\e[6;3H> \e[36m"\e[?25h\e[?25l\e[m\e[6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Height)\e[36m"\e[m\r\nwidth=120 height=30\r\nPS> \e[?25h
+    B direct-main-run2 @2060 len 172: 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 ...
+      6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Height)\e[36m"\r\n\e[?25h\e[mwidth=120 height=30\r\nPS> 
+  step step5-exit: identical (42 bytes)
+
+=== direct-f1-dsr-main-run1 (2068 bytes) vs direct-main-run1 (2221 bytes): DIFFERENT
+  step start: DIFFERENT (193 vs 202 bytes); common prefix 2, common suffix 103
+    A direct-f1-dsr-main-run1 @2 len 88: 36 6e 1b 5b 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 6d 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 68 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a
+      6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+    B direct-main-run1 @2 len 97: 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 3f 32 35 6c 1b 5b 32 4a 1b 5b 6d 1b 5b 48 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 ...
+      ?9001h\e[?1004h\e[?25l\e[2J\e[m\e[HPowerShell 7.6.9\r\n\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25h
+  step setup: DIFFERENT (250 vs 384 bytes); common prefix 119, common suffix 0
+    A direct-f1-dsr-main-run1 @312 len 131: 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 20 7b 1b 5b ...
+      3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[mPS> 
+    B direct-main-run1 @321 len 265: 39 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 ...
+      91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[97m\e[2m\e[3m}\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS ...
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (292 vs 292 bytes); common prefix 20, common suffix 265
+    A direct-f1-dsr-main-run1 @649 len 7: 6d 1b 5b 3f 32 35 6c
+      m\e[?25l
+    B direct-main-run1 @792 len 7: 3f 32 35 6c 1b 5b 6d
+      ?25l\e[m
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (317 vs 327 bytes); common prefix 138, common suffix 177
+    A direct-f1-dsr-main-run1 @1847 len 2: 69 67
+      ig
+    B direct-main-run1 @1990 len 12: 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c
+      \e[?25h\e[?25l
+  step step5-exit: identical (42 bytes)
+
+=== direct-f1-dsr-main-run2 (1923 bytes) vs direct-main-run2 (2274 bytes): DIFFERENT
+  step start: DIFFERENT (193 vs 202 bytes); common prefix 2, common suffix 103
+    A direct-f1-dsr-main-run2 @2 len 88: 36 6e 1b 5b 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 6d 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 68 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a
+      6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+    B direct-main-run2 @2 len 97: 3f 39 30 30 31 68 1b 5b 3f 31 30 30 34 68 1b 5b 3f 32 35 6c 1b 5b 32 4a 1b 5b 6d 1b 5b 48 50 6f 77 65 72 53 68 65 6c 6c 20 37 2e 36 2e 39 0d 0a 1b 5d 30 3b 43 3a 5c 50 72 6f 67 72 61 6d 20 46 69 6c 65 73 5c 50 6f 77 65 72 53 68 65 6c 6c 5c 37 5c 70 77 73 68 2e 65 78 65 07 1b 5b 3f 32 35 ...
+      ?9001h\e[?1004h\e[?25l\e[2J\e[m\e[HPowerShell 7.6.9\r\n\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25h
+  step setup: DIFFERENT (139 vs 250 bytes); common prefix 8, common suffix 4
+    A direct-f1-dsr-main-run2 @201 len 127: 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 20 7b 1b 5b ...
+      3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\e[?25h\e[m\r\n
+    B direct-main-run2 @210 len 238: 39 33 6d 53 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 4e 6f 6e 65 3b 20 66 75 6e 63 74 69 6f 6e 20 70 72 6f 6d 70 74 20 7b 20 27 50 53 3e 20 27 20 7d 1b 5b 33 3b 32 30 48 1b 5b ...
+      93mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n\e[?25h\e[m
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (292 vs 534 bytes); common prefix 30, common suffix 262
+    A direct-f1-dsr-main-run2 @548 len 0: 
+      
+    B direct-main-run2 @668 len 242: 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 37 32 43 20 1b 5b 39 30 6d 2b ...
+      1m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char]\e[97m0x30C\e[?25h\e[?25l\e[m\e ...
+  step step3-escapes: DIFFERENT (530 vs 519 bytes); common prefix 94, common suffix 424
+    A direct-f1-dsr-main-run2 @904 len 12: 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c
+      \e[?25h\e[?25l
+    B direct-main-run2 @1266 len 1: 29
+      )
+  step step4-resize: identical (361 bytes)
+  step step4-width: identical (180 bytes)
+  step step5-exit: identical (42 bytes)
+
+=== direct-f7-dsr-main-run1 (1931 bytes) vs portable-dsr-main-run1 (2212 bytes): DIFFERENT
+  step start: identical (193 bytes)
+  step setup: DIFFERENT (250 vs 278 bytes); common prefix 9, common suffix 148
+    A direct-f7-dsr-main-run1 @202 len 93: 33 6d 53 1b 5b 39 37 6d 1b 5b 32 6d 1b 5b 33 6d 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 4e 6f 6e 65 3b 20 66 75 6e 63 74 69 6f 6e 20 70 72 6f 6d 70 74 20 7b 20 27 50 53 3e 20 27 20 7d 1b 5b 33 3b 32 30 48
+      3mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H
+    B portable-dsr-main-run1 @202 len 121: 31 6d 1b 5b 33 3b 31 37 48 3e 20 1b 5b 39 33 6d 53 65 74 2d 50 53 52 65 61 64 4c 69 6e 65 4f 70 74 69 6f 6e 20 1b 5b 39 30 6d 2d 50 72 65 64 69 63 74 69 6f 6e 53 6f 75 72 63 65 20 1b 5b 33 37 6d 4e 6f 6e 65 3b 20 1b 5b 39 32 6d 66 75 6e 63 74 69 6f 6e 20 1b 5b 33 37 6d 70 72 6f 6d 70 74 ...
+      1m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[97m\e[2m\e[3m 'PS> ' }\r
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (292 vs 511 bytes); common prefix 20, common suffix 265
+    A direct-f7-dsr-main-run1 @649 len 7: 6d 1b 5b 3f 32 35 6c
+      m\e[?25l
+    B portable-dsr-main-run1 @677 len 226: 3f 32 35 6c 1b 5b 6d 1b 5b 39 31 6d 1b 5b 39 3b 33 48 3e 20 1b 5b 39 33 6d 57 72 69 74 65 2d 4f 75 74 70 75 74 20 1b 5b 33 37 6d 28 5b 73 74 72 69 6e 67 5d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 35 45 35 20 1b 5b 39 30 6d 2b 20 1b 5b 33 37 6d 5b 63 68 61 72 5d 1b 5b 39 37 6d 30 78 36 ...
+      ?25l\e[m\e[91m\e[9;3H> \e[93mWrite-Output \e[37m([string][char]\e[97m0x65E5 \e[90m+ \e[37m[char]\e[97m0x672C \e[90m+ \e[37m[char]\e[97m0x8A9E \e[90m+ \e[36m' ' \e[90m+ \e[37m[char]\e[97m0x30C6 \e[90m+ \e[37m[char]\e[97m0x30B9 \e[90m+ \e[37m[char\e[m
+  step step3-escapes: identical (427 bytes)
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (180 vs 214 bytes); common prefix 8, common suffix 0
+    A direct-f7-dsr-main-run1 @1717 len 172: 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 69 64 74 68 29 20 1b 5b 33 36 6d 68 65 69 67 68 74 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 ...
+      6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Height)\e[36m"\r\n\e[?25h\e[mwidth=120 height=30\r\nPS> 
+    B portable-dsr-main-run1 @1964 len 206: 39 31 6d 1b 5b 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c 1b 5b 6d 1b 5b 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 77 69 64 74 68 3d 1b 5b 33 37 6d 24 28 1b 5b 39 32 6d 24 48 6f 73 74 1b 5b 33 37 6d 2e 55 49 2e 52 61 77 55 49 2e 57 69 6e 64 6f 77 53 69 7a 65 2e 57 ...
+      91m\e[6;3H> \e[36m"\e[?25h\e[?25l\e[m\e[6;3H> \e[36m"width=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Width) \e[36mheight=\e[37m$(\e[92m$Host\e[37m.UI.RawUI.WindowSize.Height)\e[36m"\e[m\r\nwidth=120 height=30\r\nPS> \e[?25h
+  step step5-exit: identical (42 bytes)
+
+=== direct-f7-dsr-main-run2 (2207 bytes) vs portable-dsr-main-run2 (2197 bytes): DIFFERENT
+  step start: identical (193 bytes)
+  step setup: identical (250 bytes)
+  step step1-ascii: identical (186 bytes)
+  step step2-japanese: DIFFERENT (533 vs 524 bytes); common prefix 246, common suffix 278
+    A direct-f7-dsr-main-run2 @875 len 9: 39 37 6d 30 78 33 30 1b 5b
+      97m0x30\e[
+    B portable-dsr-main-run2 @875 len 0: 
+      
+  step step3-escapes: DIFFERENT (462 vs 427 bytes); common prefix 8, common suffix 419
+    A direct-f7-dsr-main-run2 @1170 len 35: 39 31 6d 1b 5b 31 32 3b 33 48 3e 20 1b 5b 33 37 6d 26 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c 1b 5b 6d 1b 5b
+      91m\e[12;3H> \e[37m&\e[?25h\e[?25l\e[m\e[
+    B portable-dsr-main-run2 @1161 len 0: 
+      
+  step step4-resize: identical (361 bytes)
+  step step4-width: DIFFERENT (180 vs 214 bytes); common prefix 8, common suffix 172
+    A direct-f7-dsr-main-run2 @1993 len 0: 
+      
+    B portable-dsr-main-run2 @1949 len 34: 39 31 6d 1b 5b 36 3b 33 48 3e 20 1b 5b 33 36 6d 22 1b 5b 3f 32 35 68 1b 5b 3f 32 35 6c 1b 5b 6d 1b 5b
+      91m\e[6;3H> \e[36m"\e[?25h\e[?25l\e[m\e[
+  step step5-exit: identical (42 bytes)
+
+=== direct-f1-main-run1 (162 bytes) vs portable-main-run1 (162 bytes): IDENTICAL
+  step start: identical (4 bytes)
+  step setup: identical (0 bytes)
+  step step1-ascii: identical (0 bytes)
+  step step2-japanese: identical (0 bytes)
+  step step3-escapes: identical (0 bytes)
+  step step4-resize: identical (0 bytes)
+  step step4-width: identical (0 bytes)
+  step step5-exit: identical (158 bytes)
+
+=== portable-main-run1 (162 bytes) vs portable-main-run2 (162 bytes): IDENTICAL
+  step start: identical (4 bytes)
+  step setup: identical (0 bytes)
+  step step1-ascii: identical (0 bytes)
+  step step2-japanese: identical (0 bytes)
+  step step3-escapes: identical (0 bytes)
+  step step4-resize: identical (0 bytes)
+  step step4-width: identical (0 bytes)
+  step step5-exit: identical (158 bytes)

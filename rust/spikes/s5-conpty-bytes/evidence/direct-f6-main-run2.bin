@@ -1,0 +1,65 @@
+[?9001h[?1004h[?25l[2J[m[HPowerShell 7.6.9
+]0;C:\Program Files\PowerShell\7\pwsh.exe[?25hPS C:\Users\AkioJinsenji秦泉寺章夫\Workspace\browser-terminal\spikes\rust\spikes\s5-conpty-bytes> [?25l[93mS[97m[2m[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }[3;20H[?25h[?25l[m[91m[3;17H> [93mSet-PSReadLineOption [90m-PredictionSource [37mNone; [92mfunction [37mprompt {[m [36m'PS> ' [97m[2m[3m}[m[3;17H> [93mSet-PSReadLineOption [90m-PredictionSource [37mNone; [92mfunction [37mprompt {[m [36m'PS> ' [37m}[m
+PS> [?25h[?25l[91m[5;3H> [97m1[90m..[97m3 [37m| [93mForEach-Object [37m{ [36m"line [92m$_ [36mplain A[?25h[?25l[m[5;3H> [97m1[90m..[97m3 [37m| [93mForEach-Object [37m{ [36m"line [92m$_ [36mplain ASCII" [37m}
+[?25h[mline 1 plain ASCII
+line 2 plain ASCII
+line 3 plain ASCII
+PS> [?25l[93mW[?25h[?25l[m[9;3H> [93mWrite-Output [37m([string][char][97m0x65E5 [90m+ [37m[char][97m0x672C [90m+ [37m[char][97m0x8A9E [90m+ [36m' ' [90m+ [37m[char][97m0x30C6 [90m+ [37m[char][97m0x30B9 [90m+ [37m[char][97m0x30C8[37m)
+[?25h[m日本語 テスト
+PS> [?25l[91m[12;3H> [37m& ([scriptblock]::Create(([93mGet-Content [90m-Raw [37m.\draw.ps1))[m[12;3H> [37m& ([scriptblock]::Create(([93mGet-Content [90m-Raw [37m.\draw.ps1)))
+[?25h[m[2J[?25l[H┌──────────────────┐[K
+│[7m inverse [27m         │[K
+│  REPAINTEDnt      │[K
+└──────────────────┘[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[6;1H[?25hPS> [?25l[8;30;120t[H┌──────────────────┐[K
+│[7m inverse [27m         │[K
+│  REPAINTEDnt      │[K
+└──────────────────┘[K
+[K
+PS>[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[6;5H[?25h[?25l[91m[6;3H> [36m"[?25h[?25l[m[6;3H> [36m"width=[37m$([92m$Host[37m.UI.RawUI.WindowSize.Width) [36mheight=[37m$([92m$Host[37m.UI.RawUI.WindowSize.Height)[36m"[m
+width=120 height=30
+PS> [?25h[?25l[92mexit
+[?25h[?9001l[?1004l[m

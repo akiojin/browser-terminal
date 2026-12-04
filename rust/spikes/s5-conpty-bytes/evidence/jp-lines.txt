@@ -1,0 +1,74 @@
+expected bytes (UTF-8): e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+
+direct-jp-run1 id=A932 offset=673 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp-run1 id=B932 offset=793 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+direct-jp-run1 id=A65001 offset=1143 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp-run1 id=B65001 offset=1326 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=65001
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+direct-jp-run1 id=C65001 offset=1513 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp-run1 id=C932 offset=1793 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932[K
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+direct-jp-run2 id=A932 offset=696 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp-run2 id=B932 offset=822 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+direct-jp-run2 id=A65001 offset=1166 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp-run2 id=B65001 offset=1349 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=65001
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+direct-jp-run2 id=C65001 offset=1536 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp-run2 id=C932 offset=1831 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+node-jp-run1 id=A932 offset=689 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp-run1 id=B932 offset=815 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+node-jp-run1 id=A65001 offset=1159 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp-run1 id=B65001 offset=1290 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=65001
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+node-jp-run1 id=C65001 offset=1471 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp-run1 id=C932 offset=1771 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+node-jp-run2 id=A932 offset=696 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp-run2 id=B932 offset=822 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+node-jp-run2 id=A65001 offset=1166 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp-run2 id=B65001 offset=1297 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=65001
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+node-jp-run2 id=C65001 offset=1478 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp-run2 id=C932 offset=1778 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+portable-dsr-jp-run1 id=A932 offset=664 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp-run1 id=B932 offset=790 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+portable-dsr-jp-run1 id=A65001 offset=1135 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp-run1 id=B65001 offset=1266 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=65001
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+portable-dsr-jp-run1 id=C65001 offset=1447 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp-run1 id=C932 offset=1707 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932[K
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+portable-dsr-jp-run2 id=A932 offset=732 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp-run2 id=B932 offset=864 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+portable-dsr-jp-run2 id=A65001 offset=1208 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=932 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp-run2 id=B65001 offset=1339 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=65001
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb
+portable-dsr-jp-run2 id=C65001 offset=1520 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=65001
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp-run2 id=C932 offset=1820 len=33 valid_utf8=true equals_expected=false closing_brackets=1 ocp=932 icp=932
+    bytes: e8 ad 8c ef bd a5 e8 ad 9b ef bd ac e9 9a b1 e3 83 bb e7 b9 9d e3 83 bb e3 81 9b e7 b9 9d e3 83 bb

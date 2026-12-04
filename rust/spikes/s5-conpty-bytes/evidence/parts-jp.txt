@@ -1,0 +1,98 @@
+step start / echo (up to the first CR LF): 2 variant(s)
+  1ce980f5616c len=50 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2
+  86a97db89fb9 len=90 <- portable-dsr-jp-run1, portable-dsr-jp-run2
+step start / output (after the first CR LF): 2 variant(s)
+  0a49c0e66000 len=152 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2
+      \e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+  471062fe4905 len=103 <- portable-dsr-jp-run1, portable-dsr-jp-run2
+      PS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+
+step setup / echo (up to the first CR LF): 5 variant(s)
+  a8462c4efa1f len=237 <- direct-jp-run1, portable-dsr-jp-run1
+  3e38b8c3642f len=260 <- direct-jp-run2
+  1f3bec7897d1 len=256 <- node-jp-run1
+  5ffec59f2875 len=260 <- node-jp-run2
+  3cd09144587e len=255 <- portable-dsr-jp-run2
+step setup / output (after the first CR LF): 2 variant(s)
+  c1abfdf0b7f5 len=13 <- direct-jp-run1, direct-jp-run2, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+      \e[?25h\e[mPS> 
+  b3ace669eff4 len=10 <- node-jp-run1
+      PS> \e[?25h
+
+step cp-initial / echo (up to the first CR LF): 1 variant(s)
+  eb0994c7d291 len=17 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step cp-initial / output (after the first CR LF): 1 variant(s)
+  fff906c0d4a7 len=48 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+
+step chcp-932 / echo (up to the first CR LF): 1 variant(s)
+  742142834723 len=26 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step chcp-932 / output (after the first CR LF): 1 variant(s)
+  fff906c0d4a7 len=48 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+
+step jp-932-std / echo (up to the first CR LF): 2 variant(s)
+  075e2fa7ea65 len=64 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1
+  3eb885efb557 len=123 <- portable-dsr-jp-run2
+step jp-932-std / output (after the first CR LF): 2 variant(s)
+  056c980eed88 len=61 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1
+      \e[?25h\e[m[[JPA932:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=932 icp=932\r\nPS> 
+  a231f0186f4b len=58 <- portable-dsr-jp-run2
+      [[JPA932:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=932 icp=932\r\n\e[?25hPS> 
+
+step jp-932-raw / echo (up to the first CR LF): 2 variant(s)
+  b699368a6d24 len=68 <- direct-jp-run1
+  0d9782746a63 len=65 <- direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step jp-932-raw / output (after the first CR LF): 2 variant(s)
+  172f774e0664 len=71 <- direct-jp-run1
+      [[JPB932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=932\r\n\e[?25hPS> 
+  5ffb18332036 len=74 <- direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+      \e[?25h\e[m[[JPB932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=932\r\nPS> 
+
+step chcp-65001 / echo (up to the first CR LF): 1 variant(s)
+  4e79d54ec9e9 len=28 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step chcp-65001 / output (after the first CR LF): 2 variant(s)
+  6de19a94ff95 len=174 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run2
+      \e[?25h\e[?25l\e[m\e[HActive code page: 65001\e[K\r\nPS>\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\e[2;5H\e[?25h
+  ed04cd9a6bac len=175 <- portable-dsr-jp-run1
+      \e[?25h\e[?25l\e[m\e[HActive code page: 65001\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\e[2;1H\e[?25hPS> 
+
+step jp-65001-std / echo (up to the first CR LF): 1 variant(s)
+  df7c0a015405 len=66 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step jp-65001-std / output (after the first CR LF): 1 variant(s)
+  571eab23825f len=65 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+
+step jp-65001-raw / echo (up to the first CR LF): 2 variant(s)
+  8f747fb474d7 len=127 <- direct-jp-run1, direct-jp-run2
+  6c5a6667c623 len=66 <- node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step jp-65001-raw / output (after the first CR LF): 2 variant(s)
+  9c8968f771bc len=75 <- direct-jp-run1, direct-jp-run2
+      [[JPB65001:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=65001\r\n\e[?25hPS> 
+  ce12e1149914 len=78 <- node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+      \e[?25h\e[m[[JPB65001:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=65001\r\nPS> 
+
+step sameline-65001-raw / echo (up to the first CR LF): 1 variant(s)
+  0277c94d54aa len=103 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step sameline-65001-raw / output (after the first CR LF): 1 variant(s)
+  d2a694d15c5e len=67 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+
+step sameline-932-raw / echo (up to the first CR LF): 4 variant(s)
+  8732dd553529 len=194 <- direct-jp-run1
+  13071ecd8498 len=117 <- direct-jp-run2
+  bc7ba8ca5a0d len=99 <- node-jp-run1, node-jp-run2, portable-dsr-jp-run2
+  0f315916f9cf len=186 <- portable-dsr-jp-run1
+step sameline-932-raw / output (after the first CR LF): 4 variant(s)
+  7e6d63be7495 len=223 <- direct-jp-run1
+      \e[?25h\e[?25l\e[m\e[H\e[?25h\e[?25l[[JPC932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=932\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e ...
+  fde0a08f543a len=187 <- direct-jp-run2
+      \e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\e[H\e[?25h[[JPC932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=932\r\nPS> 
+  9b4c067154ee len=210 <- node-jp-run1, node-jp-run2, portable-dsr-jp-run2
+      \e[?25h\e[?25l\e[m\e[H\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\e[H\e[?25h[[JPC932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp ...
+  3d14c2d58119 len=211 <- portable-dsr-jp-run1
+      \e[?25h\e[?25l\e[m\e[H[[JPC932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=932\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\r\n\e[K\e[2;1 ...
+
+step exit / echo (up to the first CR LF): 1 variant(s)
+  a921f6db0f13 len=17 <- direct-jp-run1, direct-jp-run2, node-jp-run1, node-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+step exit / output (after the first CR LF): 2 variant(s)
+  c67984ee8859 len=25 <- direct-jp-run1, direct-jp-run2, portable-dsr-jp-run1, portable-dsr-jp-run2
+      \e[?25h\e[?9001l\e[?1004l\e[m
+  67cb7e53d03e len=6 <- node-jp-run1, node-jp-run2
+      \e[?25h

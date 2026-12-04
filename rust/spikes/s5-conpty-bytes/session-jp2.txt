@@ -1,0 +1,8 @@
+# S5 supplementary: does setting the output encoding from inside pwsh survive to the next prompt?
+start|5000|spawn|80x24
+setup|1500|type|Set-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }
+set-encoding|1500|type|[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+jp-raw|1500|type|.\target\release\jp-print.exe raw D1
+jp-std|1500|type|.\target\release\jp-print.exe std D2
+jp-raw-again|1500|type|.\target\release\jp-print.exe raw D3
+exit|0|type|exit

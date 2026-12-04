@@ -1,0 +1,33 @@
+{
+  "harness": "pty-direct",
+  "session": "session-main.txt",
+  "facts": "direct kernel32 CreatePseudoConsole, dwFlags=0x0; STARTF_USESTDHANDLES with invalid std handles; bInheritHandles=FALSE",
+  "shell_pid": 38432,
+  "bytes": 2221,
+  "sha256": "ebba68ae88c6d613930c6ce70ed94e30596a63df207bd3ebb45ed9d1ed3dcc6e",
+  "chunks": 28,
+  "steps": [
+    {"name":"start","action":"spawn","t_ms":15,"offset":0},
+    {"name":"setup","action":"type","t_ms":5023,"offset":202},
+    {"name":"step1-ascii","action":"type","t_ms":6530,"offset":586},
+    {"name":"step2-japanese","action":"type","t_ms":8038,"offset":772},
+    {"name":"step3-escapes","action":"type","t_ms":9543,"offset":1064},
+    {"name":"step4-resize","action":"resize","t_ms":11551,"offset":1491},
+    {"name":"step4-width","action":"type","t_ms":13058,"offset":1852},
+    {"name":"step5-exit","action":"type","t_ms":14567,"offset":2179}
+  ],
+  "cursor_position_requests_seen": [],
+  "cursor_position_requests_answered": 0,
+  "write_errors": [],
+  "exit_code": 0,
+  "killed_by_harness": false,
+  "exit_detected_ms": 14620,
+  "offset_at_exit": 2202,
+  "stream_ended_by_itself_ms": null,
+  "close_called_ms": 17625,
+  "offset_at_close": 2202,
+  "eof_ms": 17630,
+  "bytes_after_exit": 19,
+  "bytes_after_close": 19,
+  "read_error": null
+}

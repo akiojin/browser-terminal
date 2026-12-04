@@ -1,0 +1,62 @@
+{
+  "harness": "pty-node",
+  "session": "session-jp2.txt",
+  "facts": "node-pty 1.1.0 on node v24.11.0, default options (as the Node product spawns it)",
+  "shell_pid": 50948,
+  "bytes": 868,
+  "sha256": "27c6e587d001af2a4d675c671d22b4d3746cb29a8d08fd2f42411178d363828f",
+  "chunks": 21,
+  "steps": [
+    {
+      "name": "start",
+      "action": "spawn",
+      "t_ms": 90,
+      "offset": 0
+    },
+    {
+      "name": "setup",
+      "action": "type",
+      "t_ms": 5090,
+      "offset": 202
+    },
+    {
+      "name": "set-encoding",
+      "action": "type",
+      "t_ms": 6590,
+      "offset": 341
+    },
+    {
+      "name": "jp-raw",
+      "action": "type",
+      "t_ms": 8091,
+      "offset": 475
+    },
+    {
+      "name": "jp-std",
+      "action": "type",
+      "t_ms": 9590,
+      "offset": 598
+    },
+    {
+      "name": "jp-raw-again",
+      "action": "type",
+      "t_ms": 11107,
+      "offset": 721
+    },
+    {
+      "name": "exit",
+      "action": "type",
+      "t_ms": 12608,
+      "offset": 845
+    }
+  ],
+  "cursor_position_requests_seen": [],
+  "cursor_position_requests_answered": 0,
+  "write_errors": [],
+  "exit_code": 0,
+  "killed_by_harness": false,
+  "exit_detected_ms": 13640,
+  "offset_at_exit": 868,
+  "bytes_after_exit": 0,
+  "note": "node-pty closes the pseudoconsole itself; the exit event is the only end-of-stream signal it exposes"
+}

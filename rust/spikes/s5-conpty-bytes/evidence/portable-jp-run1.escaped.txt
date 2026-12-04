@@ -1,0 +1,24 @@
+capture=portable-jp-run1 bytes=101 sha256=0c8c79ba5c0524c0369b97a707ff7fc650839e890c55a67d7512b48100cdae42
+facts=portable-pty 0.9.0, native_pty_system(); creation flags are the crate's own (see RESULTS.md)
+
+--- step start offsets 0..4 (4 bytes)
+\e[6n
+
+--- step setup offsets 4..4 (0 bytes)
+
+--- step cp-initial offsets 4..4 (0 bytes)
+
+--- step chcp-932 offsets 4..4 (0 bytes)
+
+--- step jp-932-std offsets 4..4 (0 bytes)
+
+--- step jp-932-raw offsets 4..4 (0 bytes)
+
+--- step chcp-65001 offsets 4..4 (0 bytes)
+
+--- step jp-65001-std offsets 4..4 (0 bytes)
+
+--- step jp-65001-raw offsets 4..4 (0 bytes)
+
+--- step exit offsets 4..101 (97 bytes)
+\e[?9001h\e[?1004h\e[?25l\e[?9001l\e[?1004l\e[2J\e[m\e[H\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25h

@@ -1,0 +1,33 @@
+capture=portable-dsr-jp2-run1 bytes=1059 sha256=d1f9a8ab3df883a6cbd4d4f27cda152692f149616951e29b8599973a10b5ffcb
+facts=portable-pty 0.9.0, native_pty_system(); creation flags are the crate's own (see RESULTS.md)
+
+--- step start offsets 0..193 (193 bytes)
+\e[6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+PS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+
+--- step setup offsets 193..471 (278 bytes)
+\e[?25l\e[91m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[97m\e[2m\e[3m 'PS> ' }\r\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\e[m\r\n
+PS> \e[?25h
+
+--- step set-encoding offsets 471..647 (176 bytes)
+\e[?25l\e[5;3H> \e[37m[Console]::OutputEncoding \e[90m= \e[37m[System.Text.Encoding]\e[m\e[5;3H> \e[37m[Console]::OutputEncoding \e[90m= \e[37m[System.Text.Encoding]::UTF8\e[m\r\n
+PS> \e[?25h
+
+--- step jp-raw offsets 647..770 (123 bytes)
+\e[?25l\e[6;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mraw D1\r\n
+\e[?25h\e[m[[JPD1:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=65001 icp=932\r\n
+PS> 
+
+--- step jp-std offsets 770..893 (123 bytes)
+\e[?25l\e[8;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mstd D2\r\n
+\e[?25h\e[m[[JPD2:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=65001 icp=932\r\n
+PS> 
+
+--- step jp-raw-again offsets 893..1017 (124 bytes)
+\e[?25l\e[10;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mraw D3\r\n
+\e[?25h\e[m[[JPD3:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=65001 icp=932\r\n
+PS> 
+
+--- step exit offsets 1017..1059 (42 bytes)
+\e[?25l\e[92mexit\r\n
+\e[?25h\e[?9001l\e[?1004l\e[m

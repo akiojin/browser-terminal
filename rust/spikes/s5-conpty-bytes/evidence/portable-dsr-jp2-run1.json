@@ -1,0 +1,32 @@
+{
+  "harness": "pty-portable",
+  "session": "session-jp2.txt",
+  "facts": "portable-pty 0.9.0, native_pty_system(); creation flags are the crate's own (see RESULTS.md)",
+  "shell_pid": 37664,
+  "bytes": 1059,
+  "sha256": "d1f9a8ab3df883a6cbd4d4f27cda152692f149616951e29b8599973a10b5ffcb",
+  "chunks": 24,
+  "steps": [
+    {"name":"start","action":"spawn","t_ms":22,"offset":0},
+    {"name":"setup","action":"type","t_ms":5030,"offset":193},
+    {"name":"set-encoding","action":"type","t_ms":6538,"offset":471},
+    {"name":"jp-raw","action":"type","t_ms":8046,"offset":647},
+    {"name":"jp-std","action":"type","t_ms":9553,"offset":770},
+    {"name":"jp-raw-again","action":"type","t_ms":11063,"offset":893},
+    {"name":"exit","action":"type","t_ms":12573,"offset":1017}
+  ],
+  "cursor_position_requests_seen": [{"t_ms":44,"offset":0}],
+  "cursor_position_requests_answered": 1,
+  "write_errors": [],
+  "exit_code": 0,
+  "killed_by_harness": false,
+  "exit_detected_ms": 12605,
+  "offset_at_exit": 1040,
+  "stream_ended_by_itself_ms": null,
+  "close_called_ms": 15612,
+  "offset_at_close": 1040,
+  "eof_ms": 15616,
+  "bytes_after_exit": 19,
+  "bytes_after_close": 19,
+  "read_error": null
+}

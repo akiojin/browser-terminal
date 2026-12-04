@@ -1,0 +1,103 @@
+capture=portable-dsr-jp-run1 bytes=1933 sha256=add5a656de209e87b515d69902c231dcf5fdf325413fe1baf37175a1b70504d7
+facts=portable-pty 0.9.0, native_pty_system(); creation flags are the crate's own (see RESULTS.md)
+
+--- step start offsets 0..193 (193 bytes)
+\e[6n\e[?9001h\e[?1004h\e[m\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPowerShell 7.6.9\r\n
+PS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+
+--- step setup offsets 193..443 (250 bytes)
+\e[?25l\e[93mS\e[97m\e[2m\e[3met-PSReadLineOption -PredictionSource None; function prompt { 'PS> ' }\e[3;20H\e[?25h\e[?25l\e[m\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n
+\e[?25h\e[mPS> 
+
+--- step cp-initial offsets 443..508 (65 bytes)
+\e[?25l\e[93mchcp\r\n
+\e[?25h\e[m\xe7\x8f\xbe\xe5\x9c\xa8\xe3\x81\xae\xe3\x82\xb3\xe3\x83\xbc\xe3\x83\x89 \xe3\x83\x9a\xe3\x83\xbc\xe3\x82\xb8: 932\r\n
+PS> 
+
+--- step chcp-932 offsets 508..582 (74 bytes)
+\e[?25l\e[93mchcp \e[97m932\r\n
+\e[?25h\e[m\xe7\x8f\xbe\xe5\x9c\xa8\xe3\x81\xae\xe3\x82\xb3\xe3\x83\xbc\xe3\x83\x89 \xe3\x83\x9a\xe3\x83\xbc\xe3\x82\xb8: 932\r\n
+PS> 
+
+--- step jp-932-std offsets 582..707 (125 bytes)
+\e[?25l\e[9;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mstd A932\r\n
+\e[?25h\e[m[[JPA932:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=932 icp=932\r\n
+PS> 
+
+--- step jp-932-raw offsets 707..846 (139 bytes)
+\e[?25l\e[11;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mraw B932\r\n
+\e[?25h\e[m[[JPB932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=932\r\n
+PS> 
+
+--- step chcp-65001 offsets 846..1049 (203 bytes)
+\e[?25l\e[93mchcp \e[97m65001\r\n
+\e[?25h\e[?25l\e[m\e[HActive code page: 65001\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\e[2;1H\e[?25hPS> 
+
+--- step jp-65001-std offsets 1049..1180 (131 bytes)
+\e[?25l\e[2;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mstd A65001\r\n
+\e[?25h\e[m[[JPA65001:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=932 icp=65001\r\n
+PS> 
+
+--- step jp-65001-raw offsets 1180..1324 (144 bytes)
+\e[?25l\e[4;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mraw B65001\r\n
+\e[?25h\e[m[[JPB65001:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=65001\r\n
+PS> 
+
+--- step sameline-65001-raw offsets 1324..1494 (170 bytes)
+\e[?25l\e[93mchcp \e[97m65001 \e[37m> \e[92m$null\e[37m; \e[93m.\\target\\release\\jp-print.exe \e[37mraw C65001\r\n
+\e[?25h\e[m[[JPC65001:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=65001 icp=65001\r\n
+PS> 
+
+--- step sameline-932-raw offsets 1494..1891 (397 bytes)
+\e[?25l\e[93mchcp \e[97m932 \e[37m> \e[92m$null\e[37m; \e[93m.\\target\\release\\jp-print.exe \e[m\e[93m\e[8;5Hchcp \e[97m932 \e[37m> \e[92m$null\e[37m; \e[93m.\\target\\release\\jp-print.exe \e[37mraw C932\r\n
+\e[?25h\e[?25l\e[m\e[H[[JPC932:\xe8\xad\x8c\xef\xbd\xa5\xe8\xad\x9b\xef\xbd\xac\xe9\x9a\xb1\xe3\x83\xbb\xe7\xb9\x9d\xe3\x83\xbb\xe3\x81\x9b\xe7\xb9\x9d\xe3\x83\xbb] ocp=932 icp=932\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\r\n
+\e[K\e[2;1H\e[?25hPS> 
+
+--- step exit offsets 1891..1933 (42 bytes)
+\e[?25l\e[92mexit\r\n
+\e[?25h\e[?9001l\e[?1004l\e[m

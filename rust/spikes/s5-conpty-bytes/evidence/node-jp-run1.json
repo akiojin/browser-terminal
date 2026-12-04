@@ -1,0 +1,92 @@
+{
+  "harness": "pty-node",
+  "session": "session-jp.txt",
+  "facts": "node-pty 1.1.0 on node v24.11.0, default options (as the Node product spawns it)",
+  "shell_pid": 48540,
+  "bytes": 1850,
+  "sha256": "d8bba5cf0970e42c97bdc42cfad5a53062f909e789edef62147235a758b37e66",
+  "chunks": 37,
+  "steps": [
+    {
+      "name": "start",
+      "action": "spawn",
+      "t_ms": 92,
+      "offset": 0
+    },
+    {
+      "name": "setup",
+      "action": "type",
+      "t_ms": 5105,
+      "offset": 202
+    },
+    {
+      "name": "cp-initial",
+      "action": "type",
+      "t_ms": 6606,
+      "offset": 468
+    },
+    {
+      "name": "chcp-932",
+      "action": "type",
+      "t_ms": 8121,
+      "offset": 533
+    },
+    {
+      "name": "jp-932-std",
+      "action": "type",
+      "t_ms": 9624,
+      "offset": 607
+    },
+    {
+      "name": "jp-932-raw",
+      "action": "type",
+      "t_ms": 11140,
+      "offset": 732
+    },
+    {
+      "name": "chcp-65001",
+      "action": "type",
+      "t_ms": 12655,
+      "offset": 871
+    },
+    {
+      "name": "jp-65001-std",
+      "action": "type",
+      "t_ms": 14157,
+      "offset": 1073
+    },
+    {
+      "name": "jp-65001-raw",
+      "action": "type",
+      "t_ms": 15671,
+      "offset": 1204
+    },
+    {
+      "name": "sameline-65001-raw",
+      "action": "type",
+      "t_ms": 17174,
+      "offset": 1348
+    },
+    {
+      "name": "sameline-932-raw",
+      "action": "type",
+      "t_ms": 18690,
+      "offset": 1518
+    },
+    {
+      "name": "exit",
+      "action": "type",
+      "t_ms": 20205,
+      "offset": 1827
+    }
+  ],
+  "cursor_position_requests_seen": [],
+  "cursor_position_requests_answered": 0,
+  "write_errors": [],
+  "exit_code": 0,
+  "killed_by_harness": false,
+  "exit_detected_ms": 21240,
+  "offset_at_exit": 1850,
+  "bytes_after_exit": 0,
+  "note": "node-pty closes the pseudoconsole itself; the exit event is the only end-of-stream signal it exposes"
+}

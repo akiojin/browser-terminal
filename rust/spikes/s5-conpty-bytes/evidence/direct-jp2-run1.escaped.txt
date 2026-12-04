@@ -1,0 +1,33 @@
+capture=direct-jp2-run1 bytes=941 sha256=6759f1ea61aed7e20a2a582a3907c5e5177252127c0de741098606aeca4dcb5c
+facts=direct kernel32 CreatePseudoConsole, dwFlags=0x0; STARTF_USESTDHANDLES with invalid std handles; bInheritHandles=FALSE
+
+--- step start offsets 0..202 (202 bytes)
+\e[?9001h\e[?1004h\e[?25l\e[2J\e[m\e[HPowerShell 7.6.9\r\n
+\e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+
+--- step setup offsets 202..341 (139 bytes)
+\e[?25l\e[3;17H> \e[93mSet-PSReadLineOption \e[90m-PredictionSource \e[37mNone; \e[92mfunction \e[37mprompt {\e[m \e[36m'PS> ' \e[37m}\r\n
+\e[?25h\e[mPS> 
+
+--- step set-encoding offsets 341..475 (134 bytes)
+\e[?25l\e[91m\e[5;3H> \e[93m[\e[?25h\e[?25l\e[m\e[5;3H> \e[37m[Console]::OutputEncoding \e[90m= \e[37m[System.Text.Encoding]::UTF8\r\n
+\e[?25h\e[mPS> 
+
+--- step jp-raw offsets 475..598 (123 bytes)
+\e[?25l\e[6;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mraw D1\r\n
+\e[?25h\e[m[[JPD1:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=65001 icp=932\r\n
+PS> 
+
+--- step jp-std offsets 598..721 (123 bytes)
+\e[?25l\e[8;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mstd D2\r\n
+\e[?25h\e[m[[JPD2:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=65001 icp=932\r\n
+PS> 
+
+--- step jp-raw-again offsets 721..899 (178 bytes)
+\e[?25l\e[10;3H> \e[93m.\\target\\release\\jp-print.exe \e[37mraw \e[m\e[93m\e[10;5H.\\target\\release\\jp-print.exe \e[37mraw D3\r\n
+\e[?25h\e[m[[JPD3:\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88]] ocp=65001 icp=932\r\n
+PS> 
+
+--- step exit offsets 899..941 (42 bytes)
+\e[?25l\e[92mexit\r\n
+\e[?25h\e[?9001l\e[?1004l\e[m

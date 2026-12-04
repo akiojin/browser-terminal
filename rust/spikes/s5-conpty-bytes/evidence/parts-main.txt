@@ -1,0 +1,75 @@
+step start / echo (up to the first CR LF): 2 variant(s)
+  1ce980f5616c len=50 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, direct-f6-main-run1, direct-f6-main-run2
+  86a97db89fb9 len=90 <- portable-dsr-main-run1, portable-dsr-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+step start / output (after the first CR LF): 2 variant(s)
+  0a49c0e66000 len=152 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, direct-f6-main-run1, direct-f6-main-run2
+      \e]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x07\e[?25hPS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+  471062fe4905 len=103 <- portable-dsr-main-run1, portable-dsr-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+      PS C:\\Users\\AkioJinsenji\xe7\xa7\xa6\xe6\xb3\x89\xe5\xaf\xba\xe7\xab\xa0\xe5\xa4\xab\\Workspace\\browser-terminal\\spikes\\rust\\spikes\\s5-conpty-bytes> 
+
+step setup / echo (up to the first CR LF): 6 variant(s)
+  408eba351531 len=374 <- direct-main-run1, direct-f6-main-run2
+  a8462c4efa1f len=237 <- direct-main-run2, portable-dsr-main-run2, direct-f6-main-run1, direct-f1-dsr-main-run1, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+  3cd09144587e len=255 <- node-main-run1
+  232454ee703b len=276 <- node-main-run2
+  fec0c8855881 len=265 <- portable-dsr-main-run1
+  ab2ee3ab9cf3 len=135 <- direct-f1-dsr-main-run2
+step setup / output (after the first CR LF): 3 variant(s)
+  b3ace669eff4 len=10 <- direct-main-run1, node-main-run2, direct-f6-main-run2
+      PS> \e[?25h
+  c1abfdf0b7f5 len=13 <- direct-main-run2, node-main-run1, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f1-dsr-main-run1, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+      \e[?25h\e[mPS> 
+  f552bd87a9ba len=4 <- direct-f1-dsr-main-run2
+      PS> 
+
+step step1-ascii / echo (up to the first CR LF): 2 variant(s)
+  f83226e2e66f len=113 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+  e58850b77ed7 len=226 <- direct-f6-main-run2
+step step1-ascii / output (after the first CR LF): 1 variant(s)
+  040947a603f8 len=73 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+
+step step2-japanese / echo (up to the first CR LF): 8 variant(s)
+  4daf1896de1a len=258 <- direct-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run2
+  e6c56ce39838 len=500 <- direct-main-run2
+  d673ced313c7 len=489 <- node-main-run1
+  d2a6107d0055 len=258 <- node-main-run2, direct-f1-dsr-main-run1, direct-f7-dsr-main-run1
+  f25589d28a82 len=477 <- portable-dsr-main-run1
+  1f70f620dbac len=490 <- portable-dsr-main-run2
+  00ebd71f8a35 len=496 <- direct-f6-main-run1
+  3140321711ab len=499 <- direct-f7-dsr-main-run2
+step step2-japanese / output (after the first CR LF): 1 variant(s)
+  c90d8e86e58e len=34 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+
+step step3-escapes / echo (up to the first CR LF): 4 variant(s)
+  30fec42281a9 len=93 <- direct-main-run1, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f1-dsr-main-run1, direct-f7-dsr-main-run1
+  02110ab741cf len=185 <- direct-main-run2, direct-f6-main-run2
+  dcc86d0ed53f len=196 <- direct-f1-dsr-main-run2
+  4534d5c47726 len=128 <- direct-f7-dsr-main-run2
+step step3-escapes / output (after the first CR LF): 1 variant(s)
+  d6e4efc61dcb len=334 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+
+step step4-resize / echo (up to the first CR LF): 1 variant(s)
+  1719a1dcb870 len=85 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+step step4-resize / output (after the first CR LF): 1 variant(s)
+  320befb95cfc len=276 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+
+step step4-width / echo (up to the first CR LF): 6 variant(s)
+  b61c47b37ba8 len=296 <- direct-main-run1
+  bbaac247bb2b len=146 <- direct-main-run2, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1
+  cc6dbfa7781e len=183 <- node-main-run1, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2
+  b4f4245ca735 len=287 <- node-main-run2
+  84b98083eede len=286 <- direct-f1-dsr-main-run1
+  489fc5baf73c len=149 <- direct-f7-dsr-main-run2
+step step4-width / output (after the first CR LF): 2 variant(s)
+  5c77ffff3b75 len=31 <- direct-main-run1, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f7-dsr-main-run2
+      width=120 height=30\r\nPS> \e[?25h
+  abe3db924d6f len=34 <- direct-main-run2, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1
+      \e[?25h\e[mwidth=120 height=30\r\nPS> 
+
+step step5-exit / echo (up to the first CR LF): 1 variant(s)
+  a921f6db0f13 len=17 <- direct-main-run1, direct-main-run2, node-main-run1, node-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+step step5-exit / output (after the first CR LF): 2 variant(s)
+  c67984ee8859 len=25 <- direct-main-run1, direct-main-run2, portable-dsr-main-run1, portable-dsr-main-run2, direct-f6-main-run1, direct-f6-main-run2, direct-f1-dsr-main-run1, direct-f1-dsr-main-run2, direct-f7-dsr-main-run1, direct-f7-dsr-main-run2
+      \e[?25h\e[?9001l\e[?1004l\e[m
+  67cb7e53d03e len=6 <- node-main-run1, node-main-run2
+      \e[?25h

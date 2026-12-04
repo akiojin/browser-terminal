@@ -1,0 +1,20 @@
+expected bytes (UTF-8): e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+
+direct-jp2-run1 id=D1 offset=553 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp2-run1 id=D2 offset=676 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+direct-jp2-run1 id=D3 offset=854 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp2-run1 id=D1 offset=553 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp2-run1 id=D2 offset=676 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+node-jp2-run1 id=D3 offset=800 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp2-run1 id=D1 offset=725 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp2-run1 id=D2 offset=848 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88
+portable-dsr-jp2-run1 id=D3 offset=972 len=19 valid_utf8=true equals_expected=true closing_brackets=2 ocp=65001 icp=932
+    bytes: e6 97 a5 e6 9c ac e8 aa 9e 20 e3 83 86 e3 82 b9 e3 83 88

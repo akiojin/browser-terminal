@@ -1,0 +1,32 @@
+{
+  "harness": "pty-direct",
+  "session": "session-jp2.txt",
+  "facts": "direct kernel32 CreatePseudoConsole, dwFlags=0x0; STARTF_USESTDHANDLES with invalid std handles; bInheritHandles=FALSE",
+  "shell_pid": 49504,
+  "bytes": 941,
+  "sha256": "6759f1ea61aed7e20a2a582a3907c5e5177252127c0de741098606aeca4dcb5c",
+  "chunks": 25,
+  "steps": [
+    {"name":"start","action":"spawn","t_ms":14,"offset":0},
+    {"name":"setup","action":"type","t_ms":5019,"offset":202},
+    {"name":"set-encoding","action":"type","t_ms":6524,"offset":341},
+    {"name":"jp-raw","action":"type","t_ms":8034,"offset":475},
+    {"name":"jp-std","action":"type","t_ms":9539,"offset":598},
+    {"name":"jp-raw-again","action":"type","t_ms":11042,"offset":721},
+    {"name":"exit","action":"type","t_ms":12545,"offset":899}
+  ],
+  "cursor_position_requests_seen": [],
+  "cursor_position_requests_answered": 0,
+  "write_errors": [],
+  "exit_code": 0,
+  "killed_by_harness": false,
+  "exit_detected_ms": 12598,
+  "offset_at_exit": 922,
+  "stream_ended_by_itself_ms": null,
+  "close_called_ms": 15607,
+  "offset_at_close": 922,
+  "eof_ms": 15612,
+  "bytes_after_exit": 19,
+  "bytes_after_close": 19,
+  "read_error": null
+}
