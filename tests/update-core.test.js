@@ -443,3 +443,27 @@ console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures 
   deepEq(upd.readUpdateResult(cfg, fsImpl), okResult, "result: write/read round-trip");
   eq(upd.readUpdateResult(path.join("/none", "config.toml"), fsImpl), null, "result: missing file -> null");
 }
+
+// --- tree removal (Issue #48: recursive rmSync crashes on win32) -------------
+{
+  const tree = path.join(tmp, "tree");
+  fs.mkdirSync(path.join(tree, "a", "b"), { recursive: true });
+  fs.writeFileSync(path.join(tree, "top.txt"), "x");
+  fs.writeFileSync(path.join(tree, "a", "b", "deep.txt"), "y");
+  upd.removeTreeSync(tree);
+  eq(fs.existsSync(tree), false, "removeTree: nested tree is gone");
+  let threw = false;
+  try { upd.removeTreeSync(path.join(tmp, "no-such-dir")); } catch (_) { threw = true; }
+  eq(threw, false, "removeTree: a missing path is a no-op, not a throw");
+  const lone = path.join(tmp, "lone.txt");
+  fs.writeFileSync(lone, "z");
+  upd.removeTreeSync(lone);
+  eq(fs.existsSync(lone), false, "removeTree: a plain file is removed");
+  const lone2 = path.join(tmp, "lone2.txt");
+  fs.writeFileSync(lone2, "z");
+  upd.removeFileSync(lone2);
+  eq(fs.existsSync(lone2), false, "removeFile: a plain file is removed");
+  threw = false;
+  try { upd.removeFileSync(path.join(tmp, "no-such-file")); } catch (_) { threw = true; }
+  eq(threw, false, "removeFile: a missing path is a no-op, not a throw");
+}
