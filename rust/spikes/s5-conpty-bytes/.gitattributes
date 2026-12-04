@@ -1,0 +1,2 @@
+# Raw PTY captures: store byte-for-byte (no end-of-line conversion).
+evidence/*.bin binary
