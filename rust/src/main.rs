@@ -18,6 +18,9 @@
 //! 4. execute the restore, once: move an unusable store aside, start the
 //!    shells, record the outcome in the audit log;
 //! 5. open up: saves are allowed and sessions are served.
+//!
+//! On Ctrl+C: stop serving, take the final snapshot, kill the shells, let
+//! the disk thread finish — and only then release the port.
 
 use browser_terminal::audit::{audit_log_path, AuditLog};
 use browser_terminal::coordinator::{Coordinator, CoreConfig, StoreTarget};
@@ -79,6 +82,16 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
     })
 }
 
+/// Bind the listener. The second value is another handle on the same
+/// socket: while it lives the port stays taken, also after the server
+/// stopped accepting (see the end of `main`).
+fn bind(addr: &str) -> std::io::Result<(tokio::net::TcpListener, std::net::TcpListener)> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    let hold = listener.try_clone()?;
+    Ok((tokio::net::TcpListener::from_std(listener)?, hold))
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args().unwrap_or_else(|e| fail(e));
@@ -103,9 +116,7 @@ async fn main() {
     let reading = cfg.persist_sessions.then(|| store::read_store(&store_file));
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
+    let (listener, port_hold) = bind(&addr).unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
 
     // Ctrl+C is taken over before the first shell exists as well: from the
     // moment a shell runs, an interrupt must lead to `shutdown`, never to
@@ -123,7 +134,7 @@ async fn main() {
             scrollback_cap: cfg.scrollback_bytes,
             machine: config::resolve_machine_label(&cfg),
             home: config::home_dir(),
-            store: cfg.persist_sessions.then(|| StoreTarget { path: store_file, disk: disk.clone() }),
+            store: cfg.persist_sessions.then(|| StoreTarget::new(store_file, disk.clone())),
             audit: Some(audit.clone()),
         },
         pty::native_backend(),
@@ -172,6 +183,10 @@ async fn main() {
     // The snapshot and the last audit lines are on the disk thread's
     // queue: let it finish before the process ends.
     let _ = tokio::task::spawn_blocking(move || disk.flush()).await;
+    // Only now is the port given up: a successor that could bind before
+    // the snapshot is on disk would restore the store as it was before it,
+    // and its first save would then replace the snapshot.
+    drop(port_hold);
     if let Err(e) = served {
         fail(format!("server error: {e}"));
     }

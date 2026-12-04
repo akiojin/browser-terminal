@@ -33,9 +33,13 @@ pub fn audit_log_path(config_dir: &Path, configured: Option<&str>) -> PathBuf {
 }
 
 /// One entry, as it is written. A line break inside the text would forge
-/// a second entry: each CR and LF becomes a space.
+/// a second entry: each CR and LF becomes a space. The session label is
+/// chosen by the client (`?name=`, the API's `name`), so it is cleaned the
+/// same way, and a TAB in it — which would shift the fields — as well.
 pub fn format_entry(time: &str, session: &str, via: &str, line: &str) -> String {
     let clean: String = line.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+    let session: String =
+        session.chars().map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c }).collect();
     format!("{time}\tsession={session}\tvia={via}\t{clean}\n")
 }
 
@@ -98,6 +102,8 @@ mod tests {
         );
         // A line break in the text cannot start a second entry.
         assert_eq!(format_entry("T", "server", "api", "a\r\nb\nc"), "T\tsession=server\tvia=api\ta  b c\n");
+        // Nor can a session label chosen by the client.
+        assert_eq!(format_entry("T", "x\nT\tsession=y", "ws", "ls"), "T\tsession=x T session=y\tvia=ws\tls\n");
     }
 
     #[test]

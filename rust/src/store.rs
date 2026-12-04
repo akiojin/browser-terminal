@@ -217,11 +217,26 @@ pub fn read_store(path: &Path) -> StoreReading {
 
 /// Move an unusable store file aside, to a timestamped sibling, so no
 /// later save can overwrite it. Returns where it went, or `None` when the
-/// move failed.
+/// bytes could not be preserved.
+///
+/// A file that cannot be moved (another process holds it open without
+/// sharing deletes) is copied instead: the next save rotates what is left
+/// at `path` over `sessions.json.bak`, and the save after that drops it,
+/// so the copy is then the only place the original bytes survive.
 pub fn quarantine_store(path: &Path, now: chrono::DateTime<chrono::Utc>) -> Option<PathBuf> {
     // The Node server's stamp: toISOString() with ':' and '.' as '-'.
     let dest = with_suffix(path, &format!(".corrupt-{}", now.format("%Y-%m-%dT%H-%M-%S-%3fZ")));
-    fs::rename(path, &dest).ok().map(|_| dest)
+    if fs::rename(path, &dest).is_ok() {
+        return Some(dest);
+    }
+    match fs::copy(path, &dest) {
+        Ok(_) => Some(dest),
+        Err(_) => {
+            // A half-written copy is not a preserved original.
+            let _ = fs::remove_file(&dest);
+            None
+        }
+    }
 }
 
 /// A line of the restore's outcome, for the console and the audit log.

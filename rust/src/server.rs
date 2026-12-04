@@ -133,7 +133,11 @@ fn api_guard(state: &AppState, authorized: bool) -> Option<StatusCode> {
 fn js_text(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) if n.as_f64() != Some(0.0) => n.to_string(),
+        Some(Value::Number(n)) if n.as_f64() != Some(0.0) => match n.as_f64() {
+            // JavaScript writes a whole number without a fraction: 1.0 is "1".
+            Some(f) if !n.is_i64() && !n.is_u64() && f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
+            _ => n.to_string(),
+        },
         Some(Value::Bool(true)) => "true".to_string(),
         _ => String::new(),
     }
@@ -142,6 +146,13 @@ fn js_text(value: Option<&Value>) -> String {
 /// `Number(text) || 0` for the `since` parameter.
 fn since_param(text: Option<&str>) -> f64 {
     let text = text.unwrap_or("").trim();
+    // JavaScript's radix prefixes (unsigned only: "-0x10" is NaN there).
+    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2)] {
+        if let Some(digits) = text.strip_prefix(prefix) {
+            let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_alphanumeric());
+            return if plain { u64::from_str_radix(digits, radix).map(|n| n as f64).unwrap_or(0.0) } else { 0.0 };
+        }
+    }
     // Rust also parses "inf" and "nan" spellings JavaScript does not.
     if text.bytes().any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E') {
         return match text {
@@ -900,6 +911,12 @@ mod tests {
     fn api_values_are_read_the_way_javascript_reads_them() {
         assert_eq!(js_text(Some(&json!("ls -la"))), "ls -la");
         assert_eq!(js_text(Some(&json!(42))), "42");
+        assert_eq!(js_text(Some(&json!(1.0))), "1");
+        assert_eq!(js_text(Some(&json!(1.5))), "1.5");
+        assert_eq!(since_param(Some("0x10")), 16.0);
+        assert_eq!(since_param(Some("0b11")), 3.0);
+        assert_eq!(since_param(Some("-0x10")), 0.0);
+        assert_eq!(since_param(Some("0xzz")), 0.0);
         assert_eq!(js_text(Some(&json!(true))), "true");
         for falsy in [json!(null), json!(false), json!(0), json!("")] {
             assert_eq!(js_text(Some(&falsy)), "", "{falsy}");

@@ -52,6 +52,31 @@ pub const PERSIST_DELAY: Duration = Duration::from_secs(1);
 pub struct StoreTarget {
     pub path: PathBuf,
     pub disk: DiskQueue,
+    /// The snapshot waiting to be written, if any. A newer snapshot
+    /// replaces one the disk thread has not got to yet, so a slow disk
+    /// holds back at most one — they do not pile up.
+    pending: Arc<Mutex<Option<Vec<Record>>>>,
+}
+
+impl StoreTarget {
+    pub fn new(path: PathBuf, disk: DiskQueue) -> Self {
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)) }
+    }
+
+    /// Hand a snapshot to the disk thread. The newest snapshot always
+    /// gets written; an older one still waiting is dropped for it.
+    fn save(&self, records: Vec<Record>) {
+        if self.pending.lock().unwrap().replace(records).is_some() {
+            return; // a write is already queued: it will take this one
+        }
+        let (path, pending) = (self.path.clone(), self.pending.clone());
+        self.disk.run(move || {
+            let Some(records) = pending.lock().unwrap().take() else { return };
+            if let Err(e) = store::save_store(&path, &records) {
+                eprintln!("session persistence: save failed: {e}");
+            }
+        });
+    }
 }
 
 const INITIAL_COLS: u16 = 80;
@@ -490,13 +515,7 @@ impl Core {
             return;
         }
         let Some(target) = &self.cfg.store else { return };
-        let records: Vec<Record> = self.sessions.iter().map(Session::record).collect();
-        let path = target.path.clone();
-        target.disk.run(move || {
-            if let Err(e) = store::save_store(&path, &records) {
-                eprintln!("session persistence: save failed: {e}");
-            }
-        });
+        target.save(self.sessions.iter().map(Session::record).collect());
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -850,6 +869,12 @@ impl Core {
                 }
                 core.audit("server", "server", &line.text);
             };
+            // The store was read before the listener was bound. A file
+            // that looked unusable then is read again before it is moved
+            // aside: a store another process was just replacing (a
+            // previous instance finishing its last save) must not be
+            // quarantined on the strength of what it was a moment ago.
+            let reading = if reading.needs_quarantine { store::read_store(&reading.path) } else { reading };
             // Before anything can be saved over it.
             let quarantined_to =
                 if reading.needs_quarantine { store::quarantine_store(&reading.path, chrono::Utc::now()) } else { None };
@@ -879,8 +904,20 @@ impl Core {
                 created_at,
                 restored: Some(Restored { scrollback, was_alive: alive }),
             };
-            if self.create_session(new).is_ok() {
+            if let Ok(index) = self.create_session(new) {
                 restored += 1;
+                // A session that was alive and got no shell comes back as
+                // exited — and is saved that way from now on. Say so: the
+                // audit log is where a partial restore is diagnosed from.
+                let session = &self.sessions[index];
+                if alive && !session.alive {
+                    let line = format!(
+                        "session persistence: could not start a shell for {} ({}); restored as exited",
+                        session.name, session.id
+                    );
+                    eprintln!("{line}");
+                    self.audit("server", "server", &line);
+                }
             }
         }
         restored
@@ -1154,7 +1191,7 @@ mod tests {
         /// A server start on this directory: a fresh core, nothing
         /// restored yet.
         fn rig(&self) -> Rig {
-            let target = StoreTarget { path: self.store(), disk: self.disk.clone() };
+            let target = StoreTarget::new(self.store(), self.disk.clone());
             let audit = AuditLog::new(self.dir.join("audit.log"), self.disk.clone());
             rig_with(1 << 20, Some(target), Some(audit))
         }
@@ -1587,6 +1624,68 @@ mod tests {
                 "session=shell-2\tvia=server\tsession closed: server stopped"
             ]
         );
+    }
+
+    #[test]
+    fn a_slow_disk_holds_back_one_snapshot_not_all_of_them() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        p.disk.flush();
+        // The disk thread is busy; meanwhile the sessions change 50 times.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        p.disk.run(move || drop(blocked.recv()));
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for n in 0..50 {
+            rig.core.rename(&a.session(), Some(format!("name-{n}")));
+        }
+        // One write is queued for all of them …
+        let counter = writes.clone();
+        p.disk.run(move || drop(counter.fetch_add(1, Ordering::SeqCst)));
+        release.send(()).unwrap();
+        // … and it writes the newest state.
+        assert_eq!(p.saved()[0].user_name.as_deref(), Some("name-49"));
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        // The generation it replaced is the one from before the burst.
+        let bak = store::read_store(&store::backup_path(&p.store())).plan.sessions;
+        assert_eq!(bak[0].user_name, None);
+    }
+
+    #[test]
+    fn a_session_whose_shell_cannot_be_started_is_reported() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-3", b"x\r\n")]).unwrap();
+        let mut rig = p.rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 1);
+        assert!(!rig.list()[0].alive);
+        assert_eq!(
+            p.audit_lines(),
+            [
+                "session=server\tvia=server\tsession persistence: could not start a shell for shell-3 (aaaa1111); \
+                 restored as exited"
+                    .to_string(),
+                format!("session=server\tvia=server\tsession persistence: restored 1 session(s) from {}", p.store().display()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_store_that_became_readable_again_is_not_moved_aside() {
+        // Read while another process was replacing it: unusable then, good
+        // by the time the restore is executed.
+        let p = Persisted::new();
+        std::fs::write(p.store(), b"{ half written").unwrap();
+        let stale = store::read_store(&p.store());
+        assert!(stale.needs_quarantine);
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-3", b"x\r\n")]).unwrap();
+        std::fs::remove_file(store::backup_path(&p.store())).unwrap();
+
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(stale)), 1);
+        assert_eq!(rig.list()[0].id, "aaaa1111");
+        assert_eq!(p.files(), ["audit.log", "sessions.json"]);
+        assert_eq!(p.audit_lines().len(), 1, "only the restored line: nothing failed to load");
     }
 
     #[test]
