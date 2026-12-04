@@ -1,0 +1,9 @@
+{
+  "cell": "r4.ownjob-wmi-treekill",
+  "context": "ownjob",
+  "launcher": "CreateProcess(CREATE_SUSPENDED) + AssignProcessToJobObject + ResumeThread",
+  "job_limit_flags_set": "0x2000",
+  "harness_isprocessinjob": true,
+  "pred_pid": 34720,
+  "started_ms": 1796384312751
+}

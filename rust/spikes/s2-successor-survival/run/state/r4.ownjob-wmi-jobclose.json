@@ -1,0 +1,9 @@
+{
+  "cell": "r4.ownjob-wmi-jobclose",
+  "context": "ownjob",
+  "launcher": "CreateProcess(CREATE_SUSPENDED) + AssignProcessToJobObject + ResumeThread",
+  "job_limit_flags_set": "0x2000",
+  "harness_isprocessinjob": true,
+  "pred_pid": 49852,
+  "started_ms": 1796384289879
+}

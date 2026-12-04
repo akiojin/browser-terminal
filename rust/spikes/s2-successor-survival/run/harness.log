@@ -135,3 +135,17 @@ t=1796383134915 cell=r3.ownjob-breakaway-treekill phase=first-heartbeat successo
 t=1796383135474 cell=r3.ownjob-breakaway-treekill phase=death note="taskkill /T /F exit=0 pred_alive_before=True (job handle kept open)"
 t=1796383151210 cell=r3.ownjob-breakaway-treekill phase=end verdict=FAIL answered=0/15 hb_after_death=0 hb_max_gap_ms=0 hb_tail_ms=-1
 t=1796383151220 run=r3 phase=run-end
+t=1796384288963 run=r4 phase=run-begin harness_pid=27608 ps=7.6.9
+t=1796384289041 cell=r4.ownjob-wmi-jobclose phase=begin
+t=1796384289897 cell=r4.ownjob-wmi-jobclose phase=pred-started pred_pid=49852 job_flags=0x2000 harness_isprocessinjob=True
+t=1796384289970 cell=r4.ownjob-wmi-jobclose phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796384291975 cell=r4.ownjob-wmi-jobclose phase=first-heartbeat successor_pid=27272 first_hb=1796384291878
+t=1796384296919 cell=r4.ownjob-wmi-jobclose phase=death note="CloseHandle(job)=True pred_alive_before=True"
+t=1796384312009 cell=r4.ownjob-wmi-jobclose phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2001 hb_tail_ms=50
+t=1796384312021 cell=r4.ownjob-wmi-treekill phase=begin
+t=1796384312753 cell=r4.ownjob-wmi-treekill phase=pred-started pred_pid=34720 job_flags=0x2000 harness_isprocessinjob=True
+t=1796384312878 cell=r4.ownjob-wmi-treekill phase=precondition valid=True pred_self="in_job=true job_limit_flags=0x2000"
+t=1796384313747 cell=r4.ownjob-wmi-treekill phase=first-heartbeat successor_pid=50584 first_hb=1796384313658
+t=1796384319009 cell=r4.ownjob-wmi-treekill phase=death note="taskkill /T /F exit=0 pred_alive_before=True (job handle kept open)"
+t=1796384334047 cell=r4.ownjob-wmi-treekill phase=end verdict=PASS answered=15/15 hb_after_death=8 hb_max_gap_ms=2002 hb_tail_ms=367
+t=1796384334058 run=r4 phase=run-end

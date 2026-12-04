@@ -1,0 +1,1 @@
+SUCCESS: The process with PID 34720 (child process of PID 27608) has been terminated.

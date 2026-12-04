@@ -281,3 +281,80 @@ inside a `0x2000` Job" is the natural next cell.
   `relay_self_job`, `successor_self_job`), `run/pred.log`, `run/relay.log`,
   `run/successor-self.log`, `run/probe.log`, `run/harness.log`,
   `run/state/r3.*`.
+
+---
+
+# Run r4 — WMI launch from inside the 0x2000 Job
+
+- Date: 2026-12-04, run id `r4` (2 cells, 45 s), same machine. Harness:
+  `run-matrix-r3.ps1 -RunId r4 -Methods wmi` (unchanged; same `ownjob`
+  context, same precondition, same two deaths as r3).
+- Rust change: `pred` gained a fourth method, `wmi`. pred starts a
+  short-lived `powershell.exe` helper (a normal child, so inside the Job),
+  which calls `Invoke-CimMethod Win32_Process Create` for `successor.exe`
+  and prints the WMI return value and pid; pred logs that and keeps waiting.
+  `pred.exe` was rebuilt for this; `successor.exe` / `relay.exe` are the
+  r2/r3 binaries. Rust total is now 287 lines (lib 167, pred 78, successor 30,
+  relay 12).
+
+## Verdict table (run r4)
+
+| context | method | death | valid | verdict | answered | heartbeat |
+|---|---|---|---|---|---|---|
+| ownjob | wmi | jobclose | yes | PASS | 15/15 | advancing, max gap 2.0 s |
+| ownjob | wmi | treekill | yes | PASS | 15/15 | advancing, max gap 2.0 s |
+
+2 PASS / 0 FAIL. Neither cell was rerun.
+
+## Evidence
+
+Precondition held in both cells (Job flags read back `0x2000`, harness
+`IsProcessInJob` = true, pred self-record `in_job=true
+job_limit_flags=0x2000`). The successor is outside the Job and outside
+pred's tree; its parent is pid 36620 = `WmiPrvSE.exe`:
+
+```
+pred       cell=r4.ownjob-wmi-jobclose pid=49852 ppid=27608 in_job=true job_limit_flags=0x2000
+pred       cell=r4.ownjob-wmi-jobclose phase=result status=wmi helper_exit=0 wmi_return=0 child_pid=27272
+successor  cell=r4.ownjob-wmi-jobclose pid=27272 ppid=36620 in_job=false job_limit_flags=-
+pred       cell=r4.ownjob-wmi-treekill pid=34720 ppid=27608 in_job=true job_limit_flags=0x2000
+pred       cell=r4.ownjob-wmi-treekill phase=result status=wmi helper_exit=0 wmi_return=0 child_pid=50584
+successor  cell=r4.ownjob-wmi-treekill pid=50584 ppid=36620 in_job=false job_limit_flags=-
+```
+
+- `jobclose`: pred was alive before `CloseHandle(job)` and gone after it;
+  the successor answered all 15 probes and logged 8 heartbeats after the close.
+- `treekill`: taskkill lists only pred 34720
+  (`run/state/r4.ownjob-wmi-treekill.taskkill.txt`); pred had no children
+  left at death time.
+
+## What r4 establishes
+
+A process inside a KILL_ON_JOB_CLOSE Job that forbids breakaway **can** get a
+successor out, by not creating it itself: WMI creates it from the provider
+host, so it inherits neither the Job nor the parent link. This is the only
+recipe measured in this spike that survives both Job close and tree kill.
+
+| surrounding context | direct | relay | breakaway | wmi |
+|---|---|---|---|---|
+| no Job (r2) | dies on treekill | survives all | dies on treekill | not run as a method (r2 `detached` used WMI to start pred) |
+| Job `0x2000` (r3, r4) | dies on both | dies on jobclose | cannot spawn | **survives both** |
+
+For the design consequence above: this closes the stated limit. The host can
+be launched clear of an outer Job it does not own, and from there create and
+own its own Job as required.
+
+Not covered by r4, so not claimed:
+
+- WMI start cost was about 1 s here (first heartbeat 0.8–2.0 s after pred
+  start, including Windows PowerShell startup). A product would call WMI/COM
+  directly; that path was not built.
+- The WMI-created successor gets its own console (conhost), is started by a
+  service host with that host's environment rather than the caller's, and
+  needs the WMI service to be running and permitted. None of these were
+  examined (window visibility, environment, AV reaction, hardened machines).
+- `wmi` with pred exiting normally or killed by `Stop-Process` was not run
+  (only the two r3 deaths were requested); with the successor outside both
+  the Job and the tree there is no known mechanism left, but it is unmeasured.
+- The Job here is the harness's own with flags exactly `0x2000`. Other Job
+  restrictions (e.g. UI limits, silo/container Jobs) were not tested.

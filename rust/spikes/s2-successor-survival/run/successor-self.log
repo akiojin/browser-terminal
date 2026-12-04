@@ -21,3 +21,5 @@ t=1796383011599 cell=r3.ownjob-direct-jobclose pid=25264 ppid=47696 creation=134
 t=1796383033174 cell=r3.ownjob-direct-treekill pid=11356 ppid=39816 creation=134408566331643013 in_job=true job_limit_flags=0x2000
 t=1796383055107 cell=r3.ownjob-relay-jobclose pid=43712 ppid=30044 creation=134408566550975615 in_job=true job_limit_flags=0x2000
 t=1796383076651 cell=r3.ownjob-relay-treekill pid=38276 ppid=48332 creation=134408566766420488 in_job=true job_limit_flags=0x2000
+t=1796384291862 cell=r4.ownjob-wmi-jobclose pid=27272 ppid=36620 creation=134408578916716767 in_job=false job_limit_flags=-
+t=1796384313642 cell=r4.ownjob-wmi-treekill pid=50584 ppid=36620 creation=134408579134715624 in_job=false job_limit_flags=-

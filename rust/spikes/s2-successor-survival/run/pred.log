@@ -55,3 +55,7 @@ t=1796383097796 cell=r3.ownjob-breakaway-jobclose phase=plan method=breakaway mo
 t=1796383097815 cell=r3.ownjob-breakaway-jobclose phase=result status=error os_error=5 kind=PermissionDenied
 t=1796383124598 cell=r3.ownjob-breakaway-treekill phase=plan method=breakaway mode=wait target=successor.exe creation_flags=0x1000000 pid=17028 ppid=15728 creation=134408567245888869 in_job=true job_limit_flags=0x2000
 t=1796383124612 cell=r3.ownjob-breakaway-treekill phase=result status=error os_error=5 kind=PermissionDenied
+t=1796384289883 cell=r4.ownjob-wmi-jobclose phase=plan method=wmi mode=wait target=successor.exe(wmi) creation_flags=0x0 pid=49852 ppid=27608 creation=134408578898653833 in_job=true job_limit_flags=0x2000
+t=1796384291730 cell=r4.ownjob-wmi-jobclose phase=result status=wmi helper_exit=0 wmi_return=0 child_pid=27272
+t=1796384312755 cell=r4.ownjob-wmi-treekill phase=plan method=wmi mode=wait target=successor.exe(wmi) creation_flags=0x0 pid=34720 ppid=27608 creation=134408579127461166 in_job=true job_limit_flags=0x2000
+t=1796384313526 cell=r4.ownjob-wmi-treekill phase=result status=wmi helper_exit=0 wmi_return=0 child_pid=50584
