@@ -1,0 +1,8 @@
+{
+  "cell": "r2.detached-relay-kill",
+  "context": "detached",
+  "launcher": "wmi Win32_Process Create",
+  "wmi_return_value": 0,
+  "pred_pid": 41996,
+  "started_ms": 1796382406241
+}

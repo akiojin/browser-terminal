@@ -1,0 +1,7 @@
+{
+  "cell": "r2.injob-direct-exit",
+  "context": "injob",
+  "launcher": "Start-Process -NoNewWindow",
+  "pred_pid": 12788,
+  "started_ms": 1796382125989
+}

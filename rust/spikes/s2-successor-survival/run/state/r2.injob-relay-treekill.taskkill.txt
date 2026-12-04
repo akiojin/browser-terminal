@@ -1,0 +1,1 @@
+SUCCESS: The process with PID 44208 (child process of PID 5596) has been terminated.

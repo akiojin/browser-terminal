@@ -1,0 +1,27 @@
+[package]
+name = "s2-successor-survival"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone throwaway spike: keep it out of any parent workspace.
+[workspace]
+
+[lib]
+name = "s2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "successor"
+path = "src/bin/successor.rs"
+
+[[bin]]
+name = "relay"
+path = "src/bin/relay.rs"
+
+[[bin]]
+name = "pred"
+path = "src/bin/pred.rs"
+
+[profile.release]
+panic = "abort"

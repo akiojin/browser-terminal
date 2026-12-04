@@ -1,0 +1,3 @@
+SUCCESS: The process with PID 31376 (child process of PID 46680) has been terminated.
+SUCCESS: The process with PID 26404 (child process of PID 46680) has been terminated.
+SUCCESS: The process with PID 46680 (child process of PID 35764) has been terminated.

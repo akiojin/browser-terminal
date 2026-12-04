@@ -1,0 +1,8 @@
+{
+  "cell": "r2.detached-relay-treekill",
+  "context": "detached",
+  "launcher": "wmi Win32_Process Create",
+  "wmi_return_value": 0,
+  "pred_pid": 23292,
+  "started_ms": 1796382428271
+}

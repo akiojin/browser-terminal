@@ -1,0 +1,2 @@
+SUCCESS: The process with PID 35604 (child process of PID 23292) has been terminated.
+SUCCESS: The process with PID 23292 (child process of PID 35764) has been terminated.

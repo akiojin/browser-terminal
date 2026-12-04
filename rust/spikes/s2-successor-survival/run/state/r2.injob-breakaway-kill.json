@@ -1,0 +1,7 @@
+{
+  "cell": "r2.injob-breakaway-kill",
+  "context": "injob",
+  "launcher": "Start-Process -NoNewWindow",
+  "pred_pid": 42224,
+  "started_ms": 1796382273205
+}

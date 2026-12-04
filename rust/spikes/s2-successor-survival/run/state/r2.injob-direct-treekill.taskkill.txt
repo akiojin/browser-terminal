@@ -1,0 +1,2 @@
+SUCCESS: The process with PID 11804 (child process of PID 3744) has been terminated.
+SUCCESS: The process with PID 3744 (child process of PID 5596) has been terminated.

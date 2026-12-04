@@ -1,0 +1,2 @@
+SUCCESS: The process with PID 28128 (child process of PID 25996) has been terminated.
+SUCCESS: The process with PID 25996 (child process of PID 5596) has been terminated.
