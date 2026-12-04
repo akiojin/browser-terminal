@@ -1,0 +1,1 @@
+SUCCESS: The process with PID 17028 (child process of PID 15728) has been terminated.

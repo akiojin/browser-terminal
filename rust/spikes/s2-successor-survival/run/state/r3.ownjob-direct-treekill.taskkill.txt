@@ -1,0 +1,2 @@
+SUCCESS: The process with PID 11356 (child process of PID 39816) has been terminated.
+SUCCESS: The process with PID 39816 (child process of PID 15728) has been terminated.

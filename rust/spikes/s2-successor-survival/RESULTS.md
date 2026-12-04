@@ -6,6 +6,9 @@
   `run/pred.log`, `run/relay.log`, `run/successor-self.log`,
   `run/successor-heartbeat.log`, `run/state/`
 
+> **Update:** the Job gap described below was closed deterministically by run
+> `r3` (harness-owned Job, 0x2000). See "Run r3" at the end of this file.
+
 ## Read this first: the `injob` context was NOT inside a Job
 
 Every process in every cell recorded `in_job=false job_limit_flags=-`,
@@ -140,13 +143,141 @@ all `in_job=false`.
 
 ## Open after this spike
 
-- Repeat the `injob` rows from a context that really is in the bt Job
-  (`in_job=true`, flags `0x2000` as in S0), or find out why this session is
-  not in one. Until then the Job half of rule C and the Ready-time Job check
-  (BT-008 open items) stay undecided.
+- ~~Repeat the `injob` rows from a context that really is in the bt Job.~~
+  Done as run `r3` below, with a Job the harness creates itself instead of
+  chasing the session's Job (whose presence varies from run to run).
 - BT-008 FR-5 also lists Run-key login, Explorer and external-terminal
   contexts; this brief covered two contexts only.
 - Observation times for the 4-stage check (BT-002 FR-24): the successor
   answered from the first probe 1 s after every survivable death and the
   heartbeat never slipped past 2.0 s, so nothing here argues for long
   windows; no number was derived.
+
+---
+
+# Run r3 — pred inside a harness-owned KILL_ON_JOB_CLOSE Job
+
+- Date: 2026-12-04, run id `r3` (6 cells, 2.3 min, sequential), same machine.
+- Harness: `run-matrix-r3.ps1` (318 lines, ASCII, Win32 via `Add-Type`). No
+  Rust change; same three binaries as r2 (255 lines).
+- Why: whether a bt session sits in a Job varies between runs on this machine
+  (S0: `in_job=true 0x2000`; r2: `in_job=false`). r3 removes the environment
+  from the question.
+
+## Context `ownjob`
+
+Per cell the harness:
+
+1. `CreateJobObject` (unnamed, handle not inheritable), then
+   `SetInformationJobObject` with limit flags exactly `0x2000`
+   (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; no BREAKAWAY_OK), read back with
+   `QueryInformationJobObject`.
+2. `CreateProcess(pred.exe, CREATE_SUSPENDED, bInheritHandles=FALSE)`,
+   `AssignProcessToJobObject`, `IsProcessInJob(pred, job)`, `ResumeThread`.
+   pred cannot spawn anything before it is in the Job.
+3. **Precondition:** pred's own record in `pred.log` must read
+   `in_job=true job_limit_flags=0x2000`. Otherwise the cell is recorded as
+   `INVALID` and no death is applied.
+
+Deaths (~5 s after the first heartbeat, pred in `wait` mode):
+
+- `jobclose`: the harness calls `CloseHandle` on the only Job handle. This is
+  the Issue #68 event: the Job's owner goes away.
+- `treekill`: `taskkill /PID <pred> /T /F`; the Job handle stays open through
+  the 15 probes.
+
+## Precondition check
+
+All 6 cells valid, none `INVALID`. In every cell: Job flags read back
+`0x2000`, harness-side `IsProcessInJob` = true, and pred's self-record
+`in_job=true job_limit_flags=0x2000`. Relay and successor recorded the same
+wherever they started — the Job is inherited down the chain:
+
+```
+successor  cell=r3.ownjob-direct-jobclose  pid=25264 ppid=47696 in_job=true job_limit_flags=0x2000
+successor  cell=r3.ownjob-direct-treekill  pid=11356 ppid=39816 in_job=true job_limit_flags=0x2000
+relay      cell=r3.ownjob-relay-jobclose   pid=30044 ppid=23152 in_job=true job_limit_flags=0x2000 status=spawned child_pid=43712
+successor  cell=r3.ownjob-relay-jobclose   pid=43712 ppid=30044 in_job=true job_limit_flags=0x2000
+relay      cell=r3.ownjob-relay-treekill   pid=48332 ppid=40740 in_job=true job_limit_flags=0x2000 status=spawned child_pid=38276
+successor  cell=r3.ownjob-relay-treekill   pid=38276 ppid=48332 in_job=true job_limit_flags=0x2000
+```
+
+## Verdict table (run r3)
+
+| context | method | death | valid | verdict | answered | heartbeat | evidence |
+|---|---|---|---|---|---|---|---|
+| ownjob | direct | jobclose | yes | **FAIL** | 0/15 | stopped at death (0 beats after) | successor in Job, killed with it |
+| ownjob | direct | treekill | yes | **FAIL** | 0/15 | stopped at death (0 beats after) | taskkill lists successor 11356 as child |
+| ownjob | relay | jobclose | yes | **FAIL** | 0/15 | stopped at death (0 beats after) | relay and successor both `in_job=true` |
+| ownjob | relay | treekill | yes | PASS | 15/15 | advancing, max gap 2.0 s | taskkill lists only pred 40740 |
+| ownjob | breakaway | jobclose | yes | **FAIL** | 0/15 | no successor ever started | spawn `os_error=5 PermissionDenied` |
+| ownjob | breakaway | treekill | yes | **FAIL** | 0/15 | no successor ever started | spawn `os_error=5 PermissionDenied` |
+
+1 PASS / 5 FAIL. No cell was rerun.
+
+## What r3 establishes
+
+- **Job close kills everything, whatever the spawn recipe.** No method
+  survives `jobclose`. In all three `jobclose` cells pred was alive before
+  the close and gone after it, with no kill sent to it.
+- **The relay hop does not leave a Job.** Relay and successor both inherit
+  membership. The relay's value is limited to what r2 already showed: it cuts
+  the parent-pid link, so it survives a tree kill (and only that).
+- **CREATE_BREAKAWAY_FROM_JOB is refused** (ERROR_ACCESS_DENIED, 5) in a Job
+  whose flags are `0x2000`, i.e. without JOB_OBJECT_LIMIT_BREAKAWAY_OK
+  (0x800). The spawn fails outright, so in this context `breakaway` is worse
+  than `direct`: there is no successor at all. r2's six `breakaway` passes
+  were an artefact of having no Job.
+- Combined with r2:
+
+  | surrounding context | direct | relay | breakaway |
+  |---|---|---|---|
+  | no Job (r2, both contexts) | dies on treekill | survives all | dies on treekill |
+  | Job `0x2000` (r3) | dies on jobclose and treekill | dies on jobclose | cannot spawn |
+
+  No single recipe survives every death in every context. The same binary
+  and the same spawn call give opposite outcomes depending on a Job the
+  product neither created nor can see without asking.
+
+## Design consequence
+
+**The product must not rely on whether a surrounding Job exists. It has to
+create and own its Job itself.**
+
+- The ambient state is not a constant: on this one machine a bt session was
+  in a `0x2000` Job in S0 and in no Job in r2. A design that works "because
+  we are (or are not) in a Job" is correct only by accident.
+- Process lifetime therefore has to hang off a Job handle the product holds
+  on purpose: created by the host, with flags it chose, assigned explicitly
+  (rule A: one place for flags, handle inheritance, Job membership and the
+  record). What must die with the host goes in that Job; the successor's
+  membership is a decision the predecessor makes, not something inherited by
+  default. If breakaway is part of the handover recipe, it only works from a
+  Job that the product itself created with BREAKAWAY_OK — r3 shows it is
+  refused from a Job that lacks it.
+- Rule C (relay) stays, but its claim narrows: it defends against tree kill,
+  not against Job close. It cannot be the #68 fix on its own.
+- Rule B's record (`in_job`, `job_limit_flags`) is what made r2's false
+  comfort visible; Ready must report it for the candidate, and a candidate
+  that finds itself in a Job it does not own, with KILL_ON_JOB_CLOSE and no
+  breakaway, should not be confirmed as a successor.
+
+Limit of this conclusion, not tested here: owning a Job does not by itself
+get a process out of an **outer** Job that forbids breakaway — r3 shows none
+of the three recipes can do that from inside. If the host can be started
+inside such a Job (as S0 observed for a bt session), the start path needs a
+launch that does not descend from the Job at all. r2's `detached` context
+(WMI `Win32_Process Create`, parent = WMI provider host, `in_job=false`) is
+one such path, but it was only run from a no-Job session; "WMI launch from
+inside a `0x2000` Job" is the natural next cell.
+
+## r3 run notes
+
+- No leftover processes or listeners after the run. Cleanup was by recorded
+  pid, plus the Job handle each cell created itself.
+- Only port 17937 was used; the bt server (17337) was not touched.
+- Evidence: the `r3.*` lines in `run/results.jsonl` (including
+  `job_limit_flags_set`, `harness_isprocessinjob`, `pred_self_job`,
+  `relay_self_job`, `successor_self_job`), `run/pred.log`, `run/relay.log`,
+  `run/successor-self.log`, `run/probe.log`, `run/harness.log`,
+  `run/state/r3.*`.

@@ -1,0 +1,9 @@
+{
+  "cell": "r3.ownjob-breakaway-treekill",
+  "context": "ownjob",
+  "launcher": "CreateProcess(CREATE_SUSPENDED) + AssignProcessToJobObject + ResumeThread",
+  "job_limit_flags_set": "0x2000",
+  "harness_isprocessinjob": true,
+  "pred_pid": 17028,
+  "started_ms": 1796383124594
+}
