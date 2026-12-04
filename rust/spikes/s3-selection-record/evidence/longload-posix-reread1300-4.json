@@ -1,0 +1,35 @@
+{
+  "run": "longload-posix-reread1300-4",
+  "verdict": "PASS",
+  "rename_mode": "posix",
+  "reread_mode": "long",
+  "flips": 140000,
+  "readers": 6,
+  "flip_wall_ms": 662181,
+  "writer": "flips=140000 ok=140000 failed=0 retries_total=0 max_retries_one_write=0 rename=posix",
+  "readers_sum": {
+    "reads": 6785696,
+    "state_a_b": 3390789,
+    "state_c_a": 3394907,
+    "other_valid": 0,
+    "no_record": 0,
+    "malformed": 0,
+    "io_error": 0,
+    "retries_total": 0,
+    "reads_with_retry": 0,
+    "notfound_rereads": 25,
+    "reads_recovered_by_reread": 20,
+    "max_rereads_one_read": 2
+  },
+  "reader_lines": [
+    "reads=1131568 state_a_b=565108 state_c_a=566460 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0 notfound_rereads=5 reads_recovered_by_reread=4 max_rereads_one_read=2",
+    "reads=1131040 state_a_b=565004 state_c_a=566036 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0 notfound_rereads=4 reads_recovered_by_reread=3 max_rereads_one_read=2",
+    "reads=1131552 state_a_b=565334 state_c_a=566218 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0 notfound_rereads=4 reads_recovered_by_reread=3 max_rereads_one_read=2",
+    "reads=1129792 state_a_b=565714 state_c_a=564078 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0 notfound_rereads=4 reads_recovered_by_reread=3 max_rereads_one_read=2",
+    "reads=1131264 state_a_b=565082 state_c_a=566182 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0 notfound_rereads=3 reads_recovered_by_reread=3 max_rereads_one_read=1",
+    "reads=1130480 state_a_b=564547 state_c_a=565933 other_valid=0 no_record=0 malformed=0 io_error=0 retries_total=0 reads_with_retry=0 notfound_rereads=5 reads_recovered_by_reread=4 max_rereads_one_read=2"
+  ],
+  "final_read": "confirmed=a; previous=b; read_retries=0",
+  "leftover_temp_files": 0,
+  "anomalies_first_50": null
+}

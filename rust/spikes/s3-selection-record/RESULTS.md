@@ -532,3 +532,86 @@ was on throughout and no run was made with it off.
 - Continuous flipping only. A run with one rename at a time (paced) was not
   made: at 1 gap per ~35,000 renames it would need hours.
 - The kernel-side cause is inferred, not observed.
+
+---
+
+# Addendum 4 — POSIX rename + 1300 ms re-read of "file not found", long load
+
+- Date: 2026-12-04, same machine. Evidence:
+  `evidence/longload-posix-reread1300-{1..4}.json`. Harness:
+  `run-longload.ps1` (one writer, several `readloop` reader processes).
+- Change: `SELREC_REREAD=long` makes `read` re-read a "file not found" on the
+  same schedule it already uses for sharing errors: waits of 20, 40, 80, 160,
+  250, 250, 250, 250 ms (8 re-reads, 1300 ms in total) before returning
+  `no-record`. Rename is `SELREC_RENAME=posix`. Defaults are unchanged.
+  `readloop` also reports the largest number of re-reads any single read
+  needed.
+- Load: 4 runs at the same time in separate directories on the same volume,
+  each 140,000 flips against 6 tight-loop readers (28 busy processes on 32
+  cores). Each run ran once; about 11 minutes each.
+
+## Results
+
+| run | renames ok | writer retries | reads | torn/malformed | io errors | **no-record** | reads that hit not-found | recovered | most re-reads in one read |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 140,000 / 140,000 | 0 | 6,906,112 | 0 | 0 | **0** | 40 | 40 | 1 |
+| 2 | 140,000 / 140,000 | 0 | 6,898,896 | 0 | 0 | **0** | 20 | 20 | 1 |
+| 3 | 140,000 / 140,000 | 0 | 6,759,488 | 0 | 0 | **0** | 25 | 25 | 2 |
+| 4 | 140,000 / 140,000 | 0 | 6,785,696 | 0 | 0 | **0** | 20 | 20 | 2 |
+| total | 560,000 | 0 | 27,350,192 | 0 | 0 | **0** | 105 | 105 | 2 |
+
+All four runs PASS: every read returned one of the two complete states.
+
+- The window occurred and the re-read was exercised: 105 reads met "file not
+  found" (in at least 21 separate renames, judging by the per-reader counts)
+  and every one of them went on to return a complete record.
+- 95 of those reads recovered on the first re-read (20 ms later), 10 on the
+  second (60 ms after the first failure). None needed a third. So the 1300 ms
+  budget was used to at most 60 ms; there is headroom of about 20x over the
+  worst case seen here.
+- The ten reads that needed 60 ms mean the name was still missing 20 ms after
+  the first failure — a longer gap than anything in addendum 3 (max 9.2 ms),
+  and consistent with the 17 ms re-read of addendum 2 having failed once.
+- No commit was delayed: 0 rename retries in 560,000 renames. No temp file
+  left behind.
+
+## Cost when the record really is missing
+
+Measured with this mode on an empty directory: `read` returns
+`error no-record` after 1359 ms, `decide` after 1317 ms. That is the price of
+the re-read: a launch with no record at all is reported about 1.3 s later
+than before. It is still an error, and still never a guess.
+
+## Where the commit procedure stands
+
+| procedure | reader gets a missing record | commit starved | evidence |
+|---|---|---|---|
+| MoveFileEx, no re-read (the brief) | yes, rarely (addendum 3, run C) | yes | 5,197 + 33,825 renames |
+| POSIX rename, no re-read | yes, rarely | no | 510,400 + 212,647 renames |
+| POSIX rename + 17 ms re-read | yes, once | no | 255,200 renames |
+| **POSIX rename + 1300 ms re-read** | **no (0 in 27.35 M reads)** | **no (0 retries)** | **560,000 renames** |
+
+This is the first procedure in this spike that is clean on both sides under
+load. It is the one to carry into the design, with these limits:
+
+- It is evidence, not proof: the gap has no hard upper bound (it lasts as
+  long as the renaming thread is held up), the longest seen needed 60 ms, and
+  the budget is 1300 ms. A stall longer than that would still surface as
+  `no-record`.
+- "Old or new, never anything else" now holds only for a reader that
+  re-reads. Any other reader of `selection` (a `status` command, a test, a
+  script) needs the same rule, or must accept a transient "not found".
+- Not rerun in this mode: the exclusive-holder contention (check 4), the
+  staged kills (2b) and the decision cases (3). The re-read only changes the
+  not-found path, so those results should carry over, but that is argued,
+  not measured. One visible change: every `no-record` outcome in check 3 /
+  check 2b would now take about 1.3 s.
+- Durability of the POSIX rename (no WRITE_THROUGH equivalent, no directory
+  flush) is still untested.
+- One machine, NTFS, Defender on; four runs loading each other.
+
+## Rust size (updated)
+
+`selrec`: 342 lines (285 for the brief; the rest is the POSIX rename path and
+the two re-read modes with their counters). `gapprobe`: 232 lines. Both std
+only.

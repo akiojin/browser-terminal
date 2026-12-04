@@ -96,12 +96,17 @@ fn parse(bytes: &[u8]) -> Result<Record, ReadErr> {
 fn read_record(dir: &Path) -> (Result<Record, ReadErr>, usize) {
     let mut retries = 0;
     let mut rereads = 0;
-    let reread = std::env::var("SELREC_REREAD").as_deref() == Ok("1");
+    // SELREC_REREAD: "1" = 2/5/10 ms (17 ms), "long" = the read backoff (8 waits, 1300 ms).
+    let nf_waits: &[u64] = match std::env::var("SELREC_REREAD").as_deref() {
+        Ok("1") => &NOTFOUND_REREAD_MS,
+        Ok("long") => &BACKOFF_MS[..READ_RETRIES],
+        _ => &[],
+    };
     loop {
         match fs::read(dir.join("selection")) {
             Ok(bytes) => return (parse(&bytes), retries),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && reread && rereads < NOTFOUND_REREAD_MS.len() => {
-                sleep(Duration::from_millis(NOTFOUND_REREAD_MS[rereads]));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && rereads < nf_waits.len() => {
+                sleep(Duration::from_millis(nf_waits[rereads]));
                 rereads += 1;
                 NOTFOUND_REREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -300,12 +305,14 @@ fn main() {
         }
         "readloop" => {
             let stop = PathBuf::from(arg(3));
-            let (mut total, mut ab, mut ca, mut other_valid, mut recovered) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let (mut total, mut ab, mut ca, mut other_valid, mut recovered, mut max_nf) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
             let (mut no_record, mut malformed, mut io, mut retries, mut retried_reads) = (0u64, 0u64, 0u64, 0u64, 0u64);
             while total % 16 != 0 || !stop.exists() {
                 let nf_before = NOTFOUND_REREADS.load(std::sync::atomic::Ordering::Relaxed);
                 let (res, r) = read_record(&dir);
-                recovered += (res.is_ok() && NOTFOUND_REREADS.load(std::sync::atomic::Ordering::Relaxed) > nf_before) as u64;
+                let nf = NOTFOUND_REREADS.load(std::sync::atomic::Ordering::Relaxed) - nf_before;
+                recovered += (res.is_ok() && nf > 0) as u64;
+                max_nf = max_nf.max(nf);
                 total += 1;
                 retries += r as u64;
                 retried_reads += (r > 0) as u64;
@@ -326,7 +333,7 @@ fn main() {
             println!(
                 "reads={total} state_a_b={ab} state_c_a={ca} other_valid={other_valid} no_record={no_record} \
                  malformed={malformed} io_error={io} retries_total={retries} reads_with_retry={retried_reads} \
-                 notfound_rereads={} reads_recovered_by_reread={recovered}",
+                 notfound_rereads={} reads_recovered_by_reread={recovered} max_rereads_one_read={max_nf}",
                 NOTFOUND_REREADS.load(std::sync::atomic::Ordering::Relaxed)
             );
         }
