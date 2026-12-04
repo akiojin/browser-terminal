@@ -19,6 +19,12 @@ pub struct Config {
     pub machine_label: Option<String>,
     pub shell: Option<String>,
     pub scrollback_bytes: usize,
+    /// The agent API (`/api/*`) answers only when this is on.
+    pub api_enabled: bool,
+    /// Mirror the sessions to `sessions.json` and restore them at start.
+    pub persist_sessions: bool,
+    /// Where the audit log goes instead of `audit.log` in the config dir.
+    pub audit_log: Option<String>,
 }
 
 #[derive(Debug)]
@@ -89,6 +95,11 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         machine_label: string("machine_label"),
         shell: string("shell").filter(|s| !s.is_empty()),
         scrollback_bytes,
+        // Only a literal `true` switches the API on.
+        api_enabled: raw.get("api_enabled") == Some(&toml::Value::Boolean(true)),
+        // On unless the key is there and is anything but `true`.
+        persist_sessions: raw.get("persist_sessions").is_none_or(|v| v == &toml::Value::Boolean(true)),
+        audit_log: string("audit_log").filter(|s| !s.is_empty()),
     };
     if cfg.token.is_empty() {
         return Err("config has an empty token".to_string());
@@ -121,6 +132,9 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
                 machine_label: None,
                 shell: None,
                 scrollback_bytes: DEFAULT_SCROLLBACK,
+                api_enabled: false,
+                persist_sessions: true,
+                audit_log: None,
             };
             let text = format!(
                 "port = {}\ntoken = \"{}\"\nbind = \"{}\"\napi_enabled = false\ntray_enabled = true\n\
@@ -179,6 +193,23 @@ mod tests {
         assert_eq!(cfg.port, DEFAULT_PORT);
         assert_eq!(cfg.bind, DEFAULT_BIND);
         assert_eq!(cfg.scrollback_bytes, DEFAULT_SCROLLBACK);
+        assert!(!cfg.api_enabled);
+        assert!(cfg.persist_sessions);
+        assert_eq!(cfg.audit_log, None);
+    }
+
+    #[test]
+    fn the_switches_need_a_literal_true() {
+        let cfg =
+            parse_config("token = \"t\"\napi_enabled = true\npersist_sessions = false\naudit_log = \"a.log\"\n").unwrap();
+        assert!(cfg.api_enabled);
+        assert!(!cfg.persist_sessions);
+        assert_eq!(cfg.audit_log.as_deref(), Some("a.log"));
+        // Anything but `true` is off — for persist_sessions too, once the
+        // key is present (`raw.persist_sessions === true`).
+        let cfg = parse_config("token = \"t\"\napi_enabled = \"true\"\npersist_sessions = 1\n").unwrap();
+        assert!(!cfg.api_enabled);
+        assert!(!cfg.persist_sessions);
     }
 
     #[test]

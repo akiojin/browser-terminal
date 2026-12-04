@@ -21,18 +21,38 @@
 //! Multiple sessions: supported. Sessions are a keyed collection and every
 //! command names its session; nothing here assumes there is only one.
 
+use crate::audit::AuditLog;
+use crate::disk::DiskQueue;
 use crate::osc7::Osc7Tracker;
 use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{cap_persist_scrollback, restore_suffix, sanitize_user_name, RestorePlan, StoredSession};
 use crate::scrollback::trim_scrollback_in_place;
+use crate::store::{self, Record, StoreReading};
+use crate::transcript::{Transcript, TranscriptView};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 /// Appended to the stream when the shell exits.
 pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
+
+/// Sent to a session's clients when the server closes it at shutdown.
+pub const SERVER_STOPPED_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: server stopped]\x1b[0m\r\n";
+
+/// Output and cwd changes are saved at most this long after they happen
+/// (structural changes — create, rename, kill, exit — are saved at once).
+pub const PERSIST_DELAY: Duration = Duration::from_secs(1);
+
+/// The session store, as the coordinator uses it: where the file is, and
+/// the thread that writes it.
+#[derive(Debug, Clone)]
+pub struct StoreTarget {
+    pub path: PathBuf,
+    pub disk: DiskQueue,
+}
 
 const INITIAL_COLS: u16 = 80;
 const INITIAL_ROWS: u16 = 24;
@@ -242,7 +262,20 @@ pub enum AttachTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Attached {
     pub session: String,
+    /// The session's label (what the audit log calls it).
+    pub name: String,
     pub client: u64,
+}
+
+/// What `/api/exec` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecOutcome {
+    NoSuchSession,
+    /// The session's shell has exited: there is nothing to type into.
+    Exited,
+    /// Typed. `seq` is the transcript position at that moment: what the
+    /// command prints is what the transcript holds after it.
+    Sent { session: String, seq: u64 },
 }
 
 /// A session as `/sessions` lists it (field order is the wire order).
@@ -301,7 +334,15 @@ pub enum Command {
     List { reply: oneshot::Sender<Vec<SessionInfo>> },
     Kill { id: String, reply: oneshot::Sender<bool> },
     Rename { id: String, name: Option<String>, reply: oneshot::Sender<Option<SessionInfo>> },
-    ExecuteRestore { plan: RestorePlan, reply: oneshot::Sender<usize> },
+    /// The executing half of the restore at start. `None`: persistence is
+    /// off — nothing is restored, but the start is complete all the same.
+    ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
+    /// `POST /api/sessions`: create without attaching.
+    Create { name: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    /// `POST /api/exec`: type a command line into a session.
+    Exec { session: String, command: String, reply: oneshot::Sender<ExecOutcome> },
+    /// `GET /api/transcript`.
+    Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
     PtyOutput { id: String, data: Vec<u8> },
     PtyExited { id: String },
     Shutdown { reply: oneshot::Sender<()> },
@@ -316,6 +357,9 @@ pub struct CoreConfig {
     pub machine: String,
     /// Start directory of a new session.
     pub home: PathBuf,
+    /// Where the sessions are saved; `None` when persistence is off.
+    pub store: Option<StoreTarget>,
+    pub audit: Option<AuditLog>,
 }
 
 struct Session {
@@ -333,9 +377,23 @@ struct Session {
     restored_pending_seal: bool,
     /// Created from a stored record: every replay carries a marker.
     restored_replay: bool,
+    /// The output as plain text, for the agent API.
+    transcript: Transcript,
 }
 
 impl Session {
+    fn record(&self) -> Record {
+        Record {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            user_name: self.user_name.clone(),
+            cwd: self.cwd.clone(),
+            created_at: self.created_at.clone(),
+            alive: self.alive,
+            scrollback: self.scrollback.clone(),
+        }
+    }
+
     fn info(&self) -> SessionInfo {
         SessionInfo {
             id: self.id.clone(),
@@ -369,7 +427,8 @@ struct NewSession {
     restored: Option<Restored>,
 }
 
-fn now_rfc3339() -> String {
+/// Local time, RFC 3339 with milliseconds (the Node server's `nowRfc3339`).
+pub fn now_rfc3339() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
 }
 
@@ -389,6 +448,12 @@ pub struct Core {
     next_client: u64,
     /// Proposes ids for new sessions (replaceable in tests).
     id_source: Box<dyn FnMut() -> String + Send>,
+    /// The restore at start has been executed. Until then nothing is
+    /// saved: a save before the restore would replace the stored sessions
+    /// with whatever exists so far (BT-003 FR-20).
+    restore_executed: bool,
+    /// When the delayed save is due, while one is pending.
+    persist_due: Option<Instant>,
 }
 
 /// 8 hex characters, the Node server's id format.
@@ -406,7 +471,51 @@ impl Core {
             session_counter: 0,
             next_client: 0,
             id_source: Box::new(random_session_id),
+            restore_executed: false,
+            persist_due: None,
         }
+    }
+
+    fn audit(&self, session: &str, via: &str, line: &str) {
+        if let Some(audit) = &self.cfg.audit {
+            audit.record(session, via, line);
+        }
+    }
+
+    /// Save the session list now (`persistNow`). The snapshot is taken
+    /// here, in order with every other state change; writing it is the
+    /// disk thread's work.
+    fn persist_now(&mut self) {
+        if !self.restore_executed {
+            return;
+        }
+        let Some(target) = &self.cfg.store else { return };
+        let records: Vec<Record> = self.sessions.iter().map(Session::record).collect();
+        let path = target.path.clone();
+        target.disk.run(move || {
+            if let Err(e) = store::save_store(&path, &records) {
+                eprintln!("session persistence: save failed: {e}");
+            }
+        });
+    }
+
+    /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
+    /// arrives in bursts, and one save covers a burst.
+    fn schedule_persist(&mut self) {
+        if self.restore_executed && self.cfg.store.is_some() && self.persist_due.is_none() {
+            self.persist_due = Some(Instant::now() + PERSIST_DELAY);
+        }
+    }
+
+    /// When [`Core::persist_timer_fired`] wants to be called, if at all.
+    pub fn persist_due(&self) -> Option<Instant> {
+        self.persist_due
+    }
+
+    /// The delayed save is due.
+    pub fn persist_timer_fired(&mut self) {
+        self.persist_due = None;
+        self.persist_now();
     }
 
     fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
@@ -517,7 +626,9 @@ impl Core {
             clients: Vec::new(),
             restored_pending_seal: false,
             restored_replay: false,
+            transcript: Transcript::default(),
         };
+        let fresh = new.restored.is_none();
         if let Some(restored) = new.restored.filter(|r| !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
@@ -531,9 +642,43 @@ impl Core {
             // into its scrollback (Issue #53).
             session.restored_pending_seal = session.alive;
             session.restored_replay = true;
+            // The agent API reads the restored history as entry 1.
+            session.transcript.seed(&session.scrollback);
         }
         self.sessions.push(session);
+        // A new session is saved at once. Restored ones are what the store
+        // already holds.
+        if fresh {
+            self.persist_now();
+        }
         Ok(self.sessions.len() - 1)
+    }
+
+    /// `POST /api/sessions`: a session nobody is attached to.
+    fn create(&mut self, name: Option<String>) -> Result<SessionInfo, String> {
+        let index = self.create_session(NewSession { name, ..Default::default() })?;
+        Ok(self.sessions[index].info())
+    }
+
+    /// `POST /api/exec`: type `command` and Enter into the session.
+    fn exec(&mut self, id: &str, command: &str) -> ExecOutcome {
+        let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return ExecOutcome::NoSuchSession };
+        let Some(pty) = session.pty.as_ref().filter(|_| session.alive) else { return ExecOutcome::Exited };
+        self.audit(&session.name, "api", command);
+        pty.send(PtyOp::Write(format!("{command}\r").into_bytes()));
+        ExecOutcome::Sent { session: session.id.clone(), seq: session.transcript.seq() }
+    }
+
+    /// `GET /api/transcript`: the plain text after entry `since`.
+    fn transcript(&self, id: &str, since: f64) -> Option<TranscriptView> {
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        Some(TranscriptView {
+            session: session.id.clone(),
+            name: session.name.clone(),
+            seq: session.transcript.seq(),
+            alive: session.alive,
+            text: session.transcript.text_since(since),
+        })
     }
 
     fn attach(&mut self, target: AttachTarget, client: ClientTx) -> Option<Attached> {
@@ -585,7 +730,7 @@ impl Core {
             }
         }
         session.clients.push((client_id, client));
-        Some(Attached { session: session.id.clone(), client: client_id })
+        Some(Attached { session: session.id.clone(), name: session.name.clone(), client: client_id })
     }
 
     fn pty_output(&mut self, id: &str, data: Vec<u8>) {
@@ -602,7 +747,10 @@ impl Core {
         if session.scrollback.len() > cap {
             trim_scrollback_in_place(&mut session.scrollback, cap);
         }
+        // Keep at most ~4x scrollback of plain text.
+        session.transcript.feed(&data, cap.saturating_mul(4));
         session.broadcast(&Outbound::Binary(data));
+        self.schedule_persist();
     }
 
     fn pty_exited(&mut self, id: &str) {
@@ -616,12 +764,16 @@ impl Core {
         session.pty = None;
         session.scrollback.extend_from_slice(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
+        // Saved at once, so the session comes back as exited.
+        self.persist_now();
     }
 
     /// Remove a session, close its clients and kill its shell.
     fn destroy(&mut self, id: &str) -> bool {
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
         let mut session = self.sessions.remove(index);
+        // A killed session must not come back at the next start.
+        self.persist_now();
         // A tab left open on a destroyed session would sit silent forever;
         // closing lets the client's recovery path take over.
         session.broadcast(&Outbound::Close);
@@ -635,8 +787,18 @@ impl Core {
     /// returns — the caller exits the process right after. The kill does
     /// not go through the PTY worker's queue, so a worker stuck in a write
     /// to a shell that stopped reading cannot hold it up or prevent it.
+    ///
+    /// The final snapshot is taken BEFORE the sessions are destroyed, so a
+    /// restart restores them; the destroys themselves save nothing (they
+    /// would replace it with an empty list). The caller must let the disk
+    /// thread finish before the process exits.
     fn shutdown(&mut self) {
-        for mut session in self.sessions.drain(..) {
+        self.persist_now();
+        self.persist_due = None;
+        for mut session in std::mem::take(&mut self.sessions) {
+            // Attached clients see why the session ended, then the close.
+            session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
+            self.audit(&session.name, "server", "session closed: server stopped");
             session.broadcast(&Outbound::Close);
             if let Some(pty) = session.pty.take() {
                 pty.kill();
@@ -661,11 +823,48 @@ impl Core {
         // Tell attached clients so their tab titles follow immediately.
         let msg = Outbound::Text(json(&RenamedMsg { kind: "renamed", user_name: session.user_name.as_deref() }));
         session.broadcast(&msg);
-        Some(session.info())
+        let info = session.info();
+        self.persist_now();
+        Some(info)
     }
 
-    /// The executing half of a restore (BT-003 FR-7): start the shells and
-    /// append the markers. Returns how many sessions were recreated.
+    /// The restore at start, executed (BT-003 FR-7, FR-20): move an
+    /// unusable store aside, recreate the planned sessions, record the
+    /// outcome in the audit log (always — Issue #61: with a detached start
+    /// the console is gone, and the log is the only place a failed or
+    /// partial restore can be diagnosed from), and only then allow saves.
+    ///
+    /// Runs once: a second call does nothing. Returns how many sessions
+    /// were recreated.
+    pub fn execute_startup_restore(&mut self, reading: Option<StoreReading>) -> usize {
+        if self.restore_executed {
+            return 0;
+        }
+        let mut restored = 0;
+        if let Some(reading) = reading {
+            let report = |core: &Core, line: store::OutcomeLine| {
+                if line.problem {
+                    eprintln!("{}", line.text);
+                } else {
+                    println!("{}", line.text);
+                }
+                core.audit("server", "server", &line.text);
+            };
+            // Before anything can be saved over it.
+            let quarantined_to =
+                if reading.needs_quarantine { store::quarantine_store(&reading.path, chrono::Utc::now()) } else { None };
+            if let Some(line) = store::load_failure_line(&reading, quarantined_to.as_deref()) {
+                report(self, line);
+            }
+            restored = self.execute_restore(reading.plan.clone());
+            report(self, store::restored_line(&reading, restored));
+        }
+        self.restore_executed = true;
+        restored
+    }
+
+    /// Recreate the sessions of a plan: start the shells and append the
+    /// markers. Returns how many sessions were recreated.
     fn execute_restore(&mut self, plan: RestorePlan) -> usize {
         let mut restored = 0;
         for StoredSession { id, name, user_name, cwd, created_at, alive, scrollback } in plan.sessions {
@@ -719,8 +918,17 @@ impl Core {
             Command::Rename { id, name, reply } => {
                 let _ = reply.send(self.rename(&id, name));
             }
-            Command::ExecuteRestore { plan, reply } => {
-                let _ = reply.send(self.execute_restore(plan));
+            Command::ExecuteRestore { reading, reply } => {
+                let _ = reply.send(self.execute_startup_restore(reading));
+            }
+            Command::Create { name, reply } => {
+                let _ = reply.send(self.create(name));
+            }
+            Command::Exec { session, command, reply } => {
+                let _ = reply.send(self.exec(&session, &command));
+            }
+            Command::Transcript { session, since, reply } => {
+                let _ = reply.send(self.transcript(&session, since));
             }
             Command::PtyOutput { id, data } => self.pty_output(&id, data),
             Command::PtyExited { id } => self.pty_exited(&id),
@@ -746,7 +954,17 @@ impl Coordinator {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
         tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
+            loop {
+                // Commands, and the delayed save when one is pending.
+                let due = core.persist_due().map(tokio::time::Instant::from_std);
+                let cmd = tokio::select! {
+                    cmd = rx.recv() => cmd,
+                    _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                        core.persist_timer_fired();
+                        continue;
+                    }
+                };
+                let Some(cmd) = cmd else { break };
                 if !core.handle(cmd) {
                     break;
                 }
@@ -793,8 +1011,27 @@ impl Coordinator {
         self.ask(|reply| Command::Rename { id, name, reply }).await.flatten()
     }
 
-    pub async fn execute_restore(&self, plan: RestorePlan) -> usize {
-        self.ask(|reply| Command::ExecuteRestore { plan, reply }).await.unwrap_or(0)
+    /// Queue the restore at start and return at once; the receiver answers
+    /// when it has been executed. Queued before the server starts serving,
+    /// it is ahead of every command a client can cause.
+    pub fn begin_restore(&self, reading: Option<StoreReading>) -> oneshot::Receiver<usize> {
+        let (reply, done) = oneshot::channel();
+        self.send(Command::ExecuteRestore { reading, reply });
+        done
+    }
+
+    pub async fn create(&self, name: Option<String>) -> Result<SessionInfo, String> {
+        self.ask(|reply| Command::Create { name, reply })
+            .await
+            .unwrap_or_else(|| Err("the server is shutting down".to_string()))
+    }
+
+    pub async fn exec(&self, session: String, command: String) -> ExecOutcome {
+        self.ask(|reply| Command::Exec { session, command, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
+    }
+
+    pub async fn transcript(&self, session: String, since: f64) -> Option<TranscriptView> {
+        self.ask(|reply| Command::Transcript { session, since, reply }).await.flatten()
     }
 
     /// Destroy every session and stop the actor.
@@ -881,6 +1118,10 @@ mod tests {
     }
 
     fn rig_with_cap(cap: usize) -> Rig {
+        rig_with(cap, None, None)
+    }
+
+    fn rig_with(cap: usize, store: Option<StoreTarget>, audit: Option<AuditLog>) -> Rig {
         let (tx, rx) = mpsc::unbounded_channel();
         let backend = Arc::new(FakeBackend::default());
         let cfg = CoreConfig {
@@ -888,8 +1129,69 @@ mod tests {
             scrollback_cap: cap,
             machine: "test-machine".into(),
             home: PathBuf::from("/home/test"),
+            store,
+            audit,
         };
         Rig { core: Core::new(cfg, backend.clone(), tx), rx, backend }
+    }
+
+    /// A config directory of its own, a rig that saves into it, and the
+    /// disk thread to wait on.
+    struct Persisted {
+        dir: PathBuf,
+        disk: DiskQueue,
+    }
+
+    impl Persisted {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("bt-core-test-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Persisted { dir, disk: DiskQueue::start() }
+        }
+        fn store(&self) -> PathBuf {
+            store::store_path(&self.dir)
+        }
+        /// A server start on this directory: a fresh core, nothing
+        /// restored yet.
+        fn rig(&self) -> Rig {
+            let target = StoreTarget { path: self.store(), disk: self.disk.clone() };
+            let audit = AuditLog::new(self.dir.join("audit.log"), self.disk.clone());
+            rig_with(1 << 20, Some(target), Some(audit))
+        }
+        /// A start that has executed its restore, as `main` does.
+        fn started(&self) -> Rig {
+            let mut rig = self.rig();
+            let reading = store::read_store(&self.store());
+            rig.core.execute_startup_restore(Some(reading));
+            rig
+        }
+        /// The sessions on disk, once every queued write is done.
+        fn saved(&self) -> Vec<StoredSession> {
+            self.disk.flush();
+            store::read_store(&self.store()).plan.sessions
+        }
+        fn audit_lines(&self) -> Vec<String> {
+            self.disk.flush();
+            let text = std::fs::read_to_string(self.dir.join("audit.log")).unwrap_or_default();
+            // Without the timestamp.
+            text.lines().map(|l| l.split_once('\t').unwrap().1.to_string()).collect()
+        }
+        fn files(&self) -> Vec<String> {
+            self.disk.flush();
+            let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Persisted {
+        fn drop(&mut self) {
+            self.disk.flush();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 
     fn rig() -> Rig {
@@ -1189,6 +1491,333 @@ mod tests {
         assert_eq!(rig.core.execute_restore(plan_restore(text).unwrap()), 0);
     }
 
+    // --- persistence: what is saved, and when --------------------------------
+
+    #[test]
+    fn nothing_is_saved_before_the_restore_has_been_executed() {
+        // A save before the restore would replace the stored sessions with
+        // whatever exists so far.
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("keep0001", "shell-4", b"precious\r\n")]).unwrap();
+        let before = std::fs::read(p.store()).unwrap();
+        let mut rig = p.rig();
+        let c = rig.attach_new();
+        rig.output(0, b"output");
+        rig.core.rename(&c.session(), Some("x".into()));
+        assert_eq!(rig.core.persist_due(), None);
+        rig.core.persist_timer_fired();
+        p.disk.flush();
+        assert_eq!(std::fs::read(p.store()).unwrap(), before);
+        assert_eq!(p.files(), ["sessions.json"]);
+    }
+
+    #[test]
+    fn a_new_session_a_rename_an_exit_and_a_kill_are_saved_at_once() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        assert!(!p.store().exists(), "an empty start saves nothing");
+
+        let a = rig.attach_new();
+        let saved = p.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].id.clone(), saved[0].name.as_str(), saved[0].alive), (a.session(), "shell-1", true));
+        assert_eq!(saved[0].cwd.as_deref(), Some("/home/test"));
+        assert_eq!(saved[0].created_at.as_deref(), Some(rig.list()[0].created_at.as_str()));
+
+        rig.core.rename(&a.session(), Some("build".into()));
+        assert_eq!(p.saved()[0].user_name.as_deref(), Some("build"));
+
+        let b = rig.attach_new();
+        rig.emit(1, PtyEvent::Exited);
+        let saved = p.saved();
+        assert_eq!(saved.iter().map(|s| s.alive).collect::<Vec<_>>(), [true, false]);
+        assert!(saved[1].scrollback.ends_with(EXIT_NOTE));
+
+        // A killed session must not come back.
+        assert!(rig.core.destroy(&a.session()));
+        let saved = p.saved();
+        assert_eq!(saved.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [b.session()]);
+    }
+
+    #[test]
+    fn output_is_saved_by_the_timer_not_chunk_by_chunk() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        rig.attach_new();
+        assert_eq!(rig.core.persist_due(), None);
+        let before = Instant::now();
+        rig.output(0, b"PS> echo 1\r\n");
+        let due = rig.core.persist_due().expect("a save is pending");
+        assert!(due >= before + PERSIST_DELAY && due <= Instant::now() + PERSIST_DELAY);
+        // More output does not push the save further away.
+        rig.output(0, b"1\r\n");
+        assert_eq!(rig.core.persist_due(), Some(due));
+        assert!(p.saved()[0].scrollback.is_empty(), "not saved yet");
+
+        rig.core.persist_timer_fired();
+        assert_eq!(rig.core.persist_due(), None);
+        assert_eq!(p.saved()[0].scrollback, b"PS> echo 1\r\n1\r\n");
+        // A cwd reported by the shell is saved the same way.
+        rig.output(0, b"\x1b]7;file:///srv/app\x07");
+        assert!(rig.core.persist_due().is_some());
+        rig.core.persist_timer_fired();
+        assert_eq!(p.saved()[0].cwd.as_deref(), Some("/srv/app"));
+    }
+
+    #[test]
+    fn shutdown_saves_the_sessions_before_destroying_them() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        rig.attach_new();
+        rig.output(0, b"unsaved tail");
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::Shutdown { reply });
+        // The store holds both sessions, alive, with the output the timer
+        // had not saved yet — not the empty list the destroys leave.
+        let saved = p.saved();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|s| s.alive));
+        assert_eq!((saved[0].id.clone(), saved[0].scrollback.as_slice()), (a.session(), b"unsaved tail".as_slice()));
+        assert_eq!(rig.core.persist_due(), None);
+        assert_eq!(
+            p.audit_lines()[1..],
+            [
+                "session=shell-1\tvia=server\tsession closed: server stopped",
+                "session=shell-2\tvia=server\tsession closed: server stopped"
+            ]
+        );
+    }
+
+    #[test]
+    fn with_persistence_off_nothing_is_read_or_written() {
+        let p = Persisted::new();
+        let mut rig = rig_with(1024, None, None);
+        assert_eq!(rig.core.execute_startup_restore(None), 0);
+        let c = rig.attach_new();
+        rig.output(0, b"x");
+        assert_eq!(rig.core.persist_due(), None);
+        rig.core.destroy(&c.session());
+        assert!(p.files().is_empty());
+    }
+
+    // --- the restore at start -----------------------------------------------
+
+    fn stored_record(id: &str, name: &str, scrollback: &[u8]) -> Record {
+        Record {
+            id: id.into(),
+            name: name.into(),
+            user_name: None,
+            cwd: "/work".into(),
+            created_at: "2026-12-01T09:00:00.000+09:00".into(),
+            alive: true,
+            scrollback: scrollback.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_restart_restores_the_sessions_with_one_marker_each() {
+        let p = Persisted::new();
+        // First run: two sessions, one of them exits; then the server stops.
+        let (alive_id, exited_id) = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            let b = rig.attach_new();
+            rig.output(0, b"PS> echo kept\r\nkept\r\nPS> half");
+            rig.core.rename(&a.session(), Some("build".into()));
+            rig.output(1, b"bye\r\n");
+            rig.emit(1, PtyEvent::Exited);
+            let (reply, _done) = oneshot::channel();
+            rig.core.handle(Command::Shutdown { reply });
+            (a.session(), b.session())
+        };
+
+        // Second run on the same directory (the first one let the disk
+        // thread finish before it ended, as `main` does).
+        p.disk.flush();
+        let mut rig = p.rig();
+        let reading = store::read_store(&p.store());
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 2);
+        let list = rig.list();
+        assert_eq!(list.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [alive_id.clone(), exited_id.clone()]);
+        assert_eq!((list[0].name.as_str(), list[0].user_name.as_deref(), list[0].alive), ("shell-1", Some("build"), true));
+        assert_eq!((list[1].name.as_str(), list[1].alive), ("shell-2", false));
+        // One shell started: the exited session stays exited.
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
+
+        let mut c = rig.attach_to(&alive_id);
+        let msgs = c.drain();
+        assert_eq!(msgs.len(), 3, "hello, replay, replay_end: {msgs:?}");
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
+        let text = String::from_utf8_lossy(replay);
+        assert!(text.starts_with(&format!("PS> echo kept\r\nkept\r\nPS> half\r\n{RESTORE_BOUNDARY}\r\n")), "{text:?}");
+        assert_eq!(text.matches("--- session restored after restart").count(), 1);
+
+        let mut c = rig.attach_to(&exited_id);
+        let msgs = c.drain();
+        assert_eq!(msgs.len(), 2, "an exited session needs no seal: {msgs:?}");
+        let hello = text_json(&msgs[0]);
+        assert_eq!((hello["alive"].clone(), hello["restored"].clone()), (false.into(), true.into()));
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
+        assert_eq!(String::from_utf8_lossy(replay).matches("--- session restored after restart").count(), 1);
+
+        // The restore itself saved nothing; the outcome is in the audit log.
+        assert_eq!(
+            p.audit_lines().last().unwrap(),
+            &format!("session=server\tvia=server\tsession persistence: restored 2 session(s) from {}", p.store().display())
+        );
+        // Saves are open again: a rename lands on disk, with the marker
+        // the restored history now carries.
+        rig.core.rename(&alive_id, Some("after".into()));
+        let saved = p.saved();
+        assert_eq!(saved[0].user_name.as_deref(), Some("after"));
+        assert_eq!(String::from_utf8_lossy(&saved[0].scrollback).matches("--- session restored").count(), 1);
+    }
+
+    #[test]
+    fn the_restore_runs_once() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"x\r\n")]).unwrap();
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 1);
+        // The session is deleted; a second restore must not bring it back.
+        rig.core.destroy("aaaa1111");
+        let again = store::StoreReading {
+            path: p.store(),
+            plan: RestorePlan { sessions: vec![stored("aaaa1111", "shell-1", b"x\r\n", true)] },
+            source: store::Source::Main,
+            failure: None,
+            needs_quarantine: false,
+        };
+        assert_eq!(rig.core.execute_startup_restore(Some(again)), 0);
+        assert!(rig.list().is_empty());
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
+        assert_eq!(p.audit_lines().len(), 1, "one outcome line, from the one restore");
+    }
+
+    #[test]
+    fn a_corrupt_store_is_moved_aside_and_the_server_starts_empty() {
+        let p = Persisted::new();
+        std::fs::write(p.store(), b"{ not a store").unwrap();
+        let reading = store::read_store(&p.store());
+        // Planning moved nothing.
+        assert_eq!(p.files(), ["sessions.json"]);
+
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 0);
+        assert!(rig.list().is_empty());
+        let files = p.files();
+        assert_eq!(files.len(), 2, "{files:?}");
+        let quarantined = files.iter().find(|f| f.starts_with("sessions.json.corrupt-")).expect("quarantined file");
+        assert_eq!(std::fs::read(p.dir.join(quarantined)).unwrap(), b"{ not a store");
+        assert_eq!(
+            p.audit_lines(),
+            [
+                format!(
+                    "session=server\tvia=server\tsession persistence: could not load sessions.json (parse: not valid \
+                     session data (corrupt JSON or unexpected shape)); original preserved at {quarantined}"
+                ),
+                "session=server\tvia=server\tsession persistence: restored 0 session(s)".to_string(),
+            ]
+        );
+        // The next save writes a fresh store; the quarantined bytes stay.
+        rig.attach_new();
+        assert_eq!(p.saved().len(), 1);
+        assert_eq!(std::fs::read(p.dir.join(quarantined)).unwrap(), b"{ not a store");
+    }
+
+    #[test]
+    fn a_corrupt_store_restores_from_the_previous_generation() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("old00001", "shell-3", b"from the backup\r\n")]).unwrap();
+        store::save_store(&p.store(), &[stored_record("new00001", "shell-4", b"newer\r\n")]).unwrap();
+        std::fs::write(p.store(), b"\x00\x00\x00").unwrap();
+
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 1);
+        assert_eq!(rig.list()[0].id, "old00001");
+        let lines = p.audit_lines();
+        assert!(lines[0].contains("could not load sessions.json (parse: "), "{lines:?}");
+        assert!(lines[0].contains("; original preserved at sessions.json.corrupt-"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "session=server\tvia=server\tsession persistence: restored 1 session(s) from sessions.json.bak"
+        );
+    }
+
+    #[test]
+    fn a_first_start_reports_that_there_was_nothing_to_restore() {
+        let p = Persisted::new();
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 0);
+        assert_eq!(p.audit_lines(), ["session=server\tvia=server\tsession persistence: no saved sessions to restore"]);
+        assert_eq!(p.files(), ["audit.log"]);
+    }
+
+    // --- agent API ----------------------------------------------------------
+
+    #[test]
+    fn a_session_created_by_the_api_runs_commands_with_nobody_attached() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let info = rig.core.create(Some("agent".into())).unwrap();
+        assert_eq!((info.name.as_str(), info.alive, info.cwd.as_str()), ("agent", true, "/home/test"));
+        assert_eq!(p.saved().len(), 1, "saved like any new session");
+
+        // The transcript position before the command is what exec answers.
+        rig.output(0, b"PS> ");
+        let sent = rig.core.exec(&info.id, "echo hi");
+        assert_eq!(sent, ExecOutcome::Sent { session: info.id.clone(), seq: 1 });
+        assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"echo hi\r".to_vec())]);
+        rig.output(0, b"echo hi\r\n\x1b[32mhi\x1b[0m\r\nPS> ");
+
+        let view = rig.core.transcript(&info.id, 1.0).unwrap();
+        assert_eq!(view, TranscriptView {
+            session: info.id.clone(),
+            name: "agent".into(),
+            seq: 2,
+            alive: true,
+            text: "echo hi\r\nhi\r\nPS> ".into(),
+        });
+        assert_eq!(rig.core.transcript(&info.id, 0.0).unwrap().text, "PS> echo hi\r\nhi\r\nPS> ");
+        assert_eq!(rig.core.transcript("nope", 0.0), None);
+        // The command is in the audit log, by session label.
+        assert_eq!(p.audit_lines().last().unwrap(), "session=agent\tvia=api\techo hi");
+    }
+
+    #[test]
+    fn exec_refuses_a_missing_or_exited_session() {
+        let mut rig = rig();
+        assert_eq!(rig.core.exec("nope", "x"), ExecOutcome::NoSuchSession);
+        let info = rig.core.create(None).unwrap();
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(rig.core.exec(&info.id, "x"), ExecOutcome::Exited);
+        let view = rig.core.transcript(&info.id, 0.0).unwrap();
+        assert!(!view.alive);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(rig.ops(0, 0), []);
+    }
+
+    #[test]
+    fn a_failed_spawn_is_reported_to_the_api_caller() {
+        let mut rig = rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        assert_eq!(rig.core.create(None).unwrap_err(), "spawn shell failed: File not found");
+        assert!(rig.list().is_empty());
+    }
+
+    #[test]
+    fn a_restored_session_offers_its_history_as_transcript_entry_one() {
+        let mut rig = rig();
+        rig.core.execute_restore(RestorePlan { sessions: vec![stored("s1", "shell-1", b"old \x1b[1mline\x1b[0m\r\n", true)] });
+        let view = rig.core.transcript("s1", 0.0).unwrap();
+        assert_eq!(view.seq, 1);
+        assert!(view.text.starts_with("old line\r\n"), "{:?}", view.text);
+        assert!(view.text.contains("--- session restored after restart"));
+        rig.output(0, b"PS> ");
+        assert_eq!(rig.core.transcript("s1", 1.0).unwrap().text, "PS> ");
+    }
+
     #[test]
     fn a_restored_session_whose_cwd_vanished_retries_in_home() {
         let mut rig = rig();
@@ -1301,8 +1930,10 @@ mod tests {
         let (reply, mut done) = oneshot::channel();
         assert!(!rig.core.handle(Command::Shutdown { reply }));
         assert!(done.try_recv().is_ok());
-        assert_eq!(a.drain(), [Outbound::Close]);
-        assert_eq!(b.drain(), [Outbound::Close]);
+        // Each client is told why, then closed.
+        let goodbye = [Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()), Outbound::Close];
+        assert_eq!(a.drain(), goodbye);
+        assert_eq!(b.drain(), goodbye);
         assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
         assert_eq!(rig.ops(1, 1), [PtyOp::Kill]);
     }
