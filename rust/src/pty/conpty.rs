@@ -474,6 +474,26 @@ mod tests {
     }
 
     #[test]
+    fn kill_ends_a_shell_that_reads_nothing_while_writes_pile_up() {
+        // The shutdown case on a real pseudo console: a program that never
+        // reads its input, a worker fed far more input than any pipe
+        // buffers, and a kill that must not wait for any of it.
+        let (sink, rx) = collecting_sink();
+        let pty = ConPtyBackend.spawn(&cmd_spec(&["/d", "/c", "ping -n 300 127.0.0.1 >nul"]), sink).unwrap();
+        let worker = crate::pty::PtyWorker::start(pty);
+        for _ in 0..256 {
+            worker.send(crate::pty::PtyOp::Write(vec![b'x'; 1 << 20])); // 256 MiB in all
+        }
+        std::thread::sleep(Duration::from_millis(500)); // the worker is in the middle of them
+        let started = Instant::now();
+        worker.kill();
+        assert!(started.elapsed() < Duration::from_secs(1), "kill returned at once");
+        // The shell (which would otherwise run for five minutes) is gone.
+        let (_, after_exit) = read_to_exit(&rx, Duration::from_secs(20));
+        assert_eq!(after_exit, 0);
+    }
+
+    #[test]
     fn a_missing_program_is_an_error_not_a_session() {
         let (sink, _rx) = collecting_sink();
         let mut spec = cmd_spec(&[]);

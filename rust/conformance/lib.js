@@ -245,16 +245,19 @@ async function runChecks(checks, ctx, log) {
 // not: it prints correctly only if something else (a PowerShell profile, a
 // UTF-8 system) made the code page 65001, and garbles otherwise.
 //
-// `exec(command, tag, after)` runs `command` in the session, then prints
-// the marker `<tag>:<$LASTEXITCODE>`, then runs `after`; it returns
-// { printed, exit } — the last non-empty line before the marker and the
-// exit code — or throws when the marker never shows (a plain FAIL).
+// `exec(command, tag, after)` runs, in the session, a begin marker, then
+// `command`, then the end marker `<tag>:<$LASTEXITCODE>`, then `after`. It
+// returns { printed, exit }: what the command printed — the non-empty
+// lines strictly between the two markers, so never the echoed command line
+// or a prompt; undefined when it printed nothing — and the exit code. It
+// throws when the end marker never shows (a plain FAIL).
 //
 // The garbled line counts as the KNOWN issue only when everything else is
 // ruled out by the check itself:
 //   - the session reported a code page other than 65001 (the precondition),
 //   - `type` exited 0 (the file was read; an error message is not mojibake),
-//   - the line is not the expected text and is not plain ASCII,
+//   - the command printed exactly one line, which is not the expected
+//     text and is not plain ASCII,
 //   - the control: the very same command in the very same session, with
 //     only the console output encoding switched to UTF-8, exits 0 and
 //     prints the expected text. The code page is then the sole cause.
@@ -262,18 +265,22 @@ async function runChecks(checks, ctx, log) {
 const TYPE_JP = 'cmd /d /c type jp.txt';
 
 function markerCommand(command, tag, after) {
-  // The tag is split so the echoed command line never contains the marker.
-  return `${command}; echo ('${tag[0]}'+'${tag.slice(1)}:'+$LASTEXITCODE)${after ? `; ${after}` : ''}`;
+  // The tags are split so the echoed command line never contains a marker.
+  const [a, b] = [tag[0], tag.slice(1)];
+  return `echo ('${a}'+'${b}<'); ${command}; echo ('${a}'+'${b}:'+$LASTEXITCODE)${after ? `; ${after}` : ''}`;
 }
 
-// From the lines seen since the command was sent: the marker's exit code
-// and the last non-empty line before it. null while the marker is missing.
+// From the lines of the session (each tag is used once): what was printed
+// between the begin marker `<tag><` and the end marker `<tag>:<exit>`, and
+// the exit code. null while the end marker is missing.
 function readMarked(lines, tag) {
   const re = new RegExp(`^${tag}:(-?\\d*)$`);
-  const at = lines.findIndex((l) => re.test(l));
-  if (at < 0) return null;
-  const exit = re.exec(lines[at])[1];
-  return { printed: lines.slice(0, at).filter((l) => l !== '').pop(), exit: exit === '' ? null : Number(exit) };
+  const end = lines.findIndex((l) => re.test(l));
+  if (end < 0) return null;
+  const begin = lines.lastIndexOf(`${tag}<`, end);
+  const exit = re.exec(lines[end])[1];
+  const between = begin < 0 ? [] : lines.slice(begin + 1, end).filter((l) => l !== '');
+  return { printed: between.length ? between.join('\n') : undefined, exit: exit === '' ? null : Number(exit) };
 }
 
 async function checkIssue73(kind, exec, expected) {
@@ -297,8 +304,9 @@ async function checkIssue73(kind, exec, expected) {
   if (printed === expected) {
     throw new UnexpectedPass(`printed correctly at code page ${codePage}: #73 no longer reproduces`);
   }
-  assert(printed !== undefined && /[^\x00-\x7f]/.test(printed),
-    `not a garbled line: ${JSON.stringify(printed)}`);
+  assert(printed !== undefined, '`type` printed nothing');
+  assert(!printed.includes('\n') && /[^\x00-\x7f]/.test(printed),
+    `not one garbled line: ${JSON.stringify(printed)}`);
   // The control. The encoding is put back afterwards.
   const control = await exec(
     `$e73=[Console]::OutputEncoding; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); ${TYPE_JP}`,

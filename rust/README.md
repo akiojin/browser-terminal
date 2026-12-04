@@ -27,7 +27,7 @@ a free port.
 
 | Module | What it owns |
 |---|---|
-| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). A client whose backlog passes 16 MiB beyond what it was sent on attach (it stopped reading) is dropped; the others are unaffected. |
+| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). A client whose backlog of live output passes 16 MiB (it stopped reading) is dropped; the others are unaffected. What it is sent on attach is exempt while it waits, whatever its size. |
 | `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). |
 | `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
@@ -86,6 +86,10 @@ console output encoding is switched to UTF-8. A timeout, a read error or any
 other failure of the same check is a plain FAIL, and on a machine where the
 Node session is already at code page 65001 (a PowerShell profile, a UTF-8
 system) the check expects PASS from Node too.
+
+`selftest.js` checks that judgement itself against described sessions (read
+error, no output, failing control, code page 65001, …); `run.js` runs it
+first and refuses to go on if it fails.
 
 Exit codes of `run.js`: 0 all verdicts as expected, 1 an unexpected verdict,
 2 the run itself broke (the partial results are still written to the report,

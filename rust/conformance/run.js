@@ -19,6 +19,7 @@ const { RUST_EXE } = require('./lib');
 const { runProtocol } = require('./protocol');
 const { runUi } = require('./ui');
 const { runScrollbackParity } = require('./scrollback-parity');
+const { runSelftest } = require('./selftest');
 
 const OUT_DIR = path.join(__dirname, 'out');
 
@@ -68,6 +69,12 @@ async function main() {
   const want = (name) => !only || only === name;
   if (!fs.existsSync(RUST_EXE)) {
     console.error(`Rust server not built: ${RUST_EXE}\nRun \`cargo build\` in rust/ first.`);
+    process.exit(2);
+  }
+  // The harness's own judgement first: verdicts mean nothing if that is off.
+  const selfFailures = await runSelftest();
+  if (selfFailures.length) {
+    console.error(`harness selftest failed:\n${selfFailures.map((f) => `  ${f}`).join('\n')}`);
     process.exit(2);
   }
   const sections = [];

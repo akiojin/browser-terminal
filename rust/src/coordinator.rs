@@ -69,10 +69,12 @@ const MAX_ADOPTED_LABEL_NUMBER: u64 = 1 << 53;
 struct ClientShared {
     /// Bytes queued and not yet taken by the socket task.
     pending: AtomicUsize,
-    /// Bytes of what the client was sent on attach (hello, replay). They
-    /// are owed to it whatever their size, so they are allowed on top of
-    /// the limit: a replay may be larger than the limit, and live output
-    /// arriving before the client has read it must not get it dropped.
+    /// Bytes of what the client was sent on attach (hello, replay) and has
+    /// not taken yet. They are owed to it whatever their size, so while
+    /// they wait they are allowed on top of the limit: a replay may be
+    /// larger than the limit, and live output arriving before the client
+    /// has read it must not get it dropped. Once taken, the plain limit
+    /// applies again.
     attach_allowance: AtomicUsize,
     overflowed: AtomicBool,
     notify: Notify,
@@ -83,14 +85,17 @@ struct ClientShared {
 /// socket task is told, and every later send is refused.
 #[derive(Clone)]
 pub struct ClientTx {
-    tx: mpsc::UnboundedSender<Outbound>,
+    tx: mpsc::UnboundedSender<Queued>,
     shared: Arc<ClientShared>,
     limit: usize,
 }
 
+/// A queued message, and whether it is one of those sent on attach.
+type Queued = (Outbound, bool);
+
 /// The socket task's end.
 pub struct ClientRx {
-    rx: mpsc::UnboundedReceiver<Outbound>,
+    rx: mpsc::UnboundedReceiver<Queued>,
     shared: Arc<ClientShared>,
 }
 
@@ -113,6 +118,18 @@ impl ClientTx {
     /// Queue a message. `false` means the client is gone or was dropped
     /// for its backlog, and should be forgotten.
     pub fn send(&self, msg: Outbound) -> bool {
+        self.queue(msg, false)
+    }
+
+    /// Queue one of the messages a client is owed on attach (hello, the
+    /// replay, `replay_end`): never refused for size. The session's
+    /// scrollback bounds what this can add.
+    fn send_on_attach(&self, msg: Outbound) -> bool {
+        self.shared.attach_allowance.fetch_add(msg.size(), Ordering::AcqRel);
+        self.queue(msg, true)
+    }
+
+    fn queue(&self, msg: Outbound, on_attach: bool) -> bool {
         if self.shared.overflowed.load(Ordering::Acquire) {
             return false;
         }
@@ -127,33 +144,27 @@ impl ClientTx {
             return false;
         }
         self.shared.pending.fetch_add(size, Ordering::AcqRel);
-        self.tx.send(msg).is_ok()
-    }
-
-    /// Queue one of the messages a client is owed on attach (hello, the
-    /// replay, `replay_end`): never refused for size. The session's
-    /// scrollback cap bounds what this can add.
-    fn send_on_attach(&self, msg: Outbound) -> bool {
-        self.shared.attach_allowance.fetch_add(msg.size(), Ordering::AcqRel);
-        self.send(msg)
+        self.tx.send((msg, on_attach)).is_ok()
     }
 }
 
 impl ClientRx {
-    fn taken(&self, msg: &Outbound) {
+    fn taken(&self, (msg, on_attach): Queued) -> Outbound {
         self.shared.pending.fetch_sub(msg.size(), Ordering::AcqRel);
+        if on_attach {
+            self.shared.attach_allowance.fetch_sub(msg.size(), Ordering::AcqRel);
+        }
+        msg
     }
 
     pub async fn recv(&mut self) -> Option<Outbound> {
-        let msg = self.rx.recv().await?;
-        self.taken(&msg);
-        Some(msg)
+        let queued = self.rx.recv().await?;
+        Some(self.taken(queued))
     }
 
     pub fn try_recv(&mut self) -> Option<Outbound> {
-        let msg = self.rx.try_recv().ok()?;
-        self.taken(&msg);
-        Some(msg)
+        let queued = self.rx.try_recv().ok()?;
+        Some(self.taken(queued))
     }
 
     /// A handle on this client's overflow signal, usable while the queue
@@ -1419,12 +1430,25 @@ mod tests {
         assert!(matches!(got[0], Outbound::Text(_)));
         assert!(matches!(&got[1], Outbound::Binary(b) if b.len() >= 5000));
         assert_eq!(got[2], Outbound::Binary(b"live".to_vec()));
-        // The limit still holds afterwards (raised by what the attach
-        // sent, about 5 KiB here): 12 KiB nobody reads is too much.
-        for _ in 0..200 {
-            rig.output(0, &[b'y'; 60]);
-        }
-        assert_eq!(rig.core.sessions[0].clients.len(), 1, "a client that stopped reading is dropped");
+        // The replay has been taken: its allowance is gone with it, and
+        // the plain limit (100 bytes) applies to live output again.
+        rig.output(0, &[b'y'; 60]);
+        assert_eq!(rig.core.sessions[0].clients.len(), 2, "60 bytes waiting is within the limit");
+        rig.output(0, &[b'y'; 60]);
+        assert_eq!(rig.core.sessions[0].clients.len(), 1, "120 bytes nobody reads is over it");
+    }
+
+    #[test]
+    fn the_attach_allowance_lasts_only_while_the_replay_waits() {
+        let (tx, mut rx) = client_channel_with_limit(100);
+        assert!(tx.send_on_attach(Outbound::Text("hello".into())));
+        assert!(tx.send_on_attach(Outbound::Binary(vec![0; 5000])));
+        // While the replay waits, live output up to the limit fits on top.
+        assert!(tx.send(Outbound::Binary(vec![1; 100])));
+        assert!(rx.try_recv().is_some()); // hello
+        assert!(rx.try_recv().is_some()); // replay
+        // 100 live bytes still wait; the replay's allowance is gone.
+        assert!(!tx.send(Outbound::Binary(vec![1; 1])), "over the plain limit");
     }
 
     #[tokio::test]
