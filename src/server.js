@@ -770,10 +770,13 @@ async function handleHttp(req, res) {
 
   // GET /version — the running build's version (UI-facing). The tray's
   // update flow compares this against the code on disk to confirm an
-  // applied update actually took over.
+  // applied update actually took over. The pid says WHICH process
+  // answered (Issue #68): a restart counts as confirmed only when
+  // the same pid answers two checks ~10s apart, and the update log
+  // records the answering pid at each check.
   if (req.method === 'GET' && pathname === '/version') {
     if (!authorized(req.headers, queryToken)) return sendEmpty(res, 401);
-    return sendJson(res, 200, { name: 'browser-terminal', version: VERSION });
+    return sendJson(res, 200, { name: 'browser-terminal', version: VERSION, pid: process.pid });
   }
 
   // DELETE /sessions/:id — kill a session (UI-facing)

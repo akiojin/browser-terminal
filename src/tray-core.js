@@ -490,6 +490,51 @@ function serverControlPlan(platform, action, opts) {
   return none;
 }
 
+// --- Restart observability + retry route (Issue #68) ------------------------
+
+// A start plan as one log line: exactly what is about to run. The
+// update worker writes this to update.log before executing the
+// plan — the win32 incident left no record of the restart spawn at
+// all, so its failure could not be proven after the fact. Plans
+// never contain the token (see the module header), so the line is
+// safe to log.
+function describeStartPlan(plan) {
+  const parts = [];
+  for (const c of (plan && plan.commands) || []) parts.push(`run "${c.argv.join(' ')}"`);
+  if (plan && plan.spawn) {
+    parts.push(`spawn "${[plan.spawn.command, ...plan.spawn.args].join(' ')}" (detached; output to ${plan.spawn.logPath})`);
+  }
+  return parts.length > 0 ? parts.join(', then ') : 'nothing to run';
+}
+
+// Is an OS autostart unit registered that a start can be delegated
+// to? This is the retry route for a restart that did not persist:
+// the unit that brings the app up at login (launchd / systemd /
+// Task Scheduler) starts it outside the update worker's own spawn.
+// Unlike autostartMode() this does not care what the unit runs
+// (tray.js or the legacy server.js) — only that the service manager
+// can launch it. A Windows Run-key-only registration (Issue #38)
+// does not count: there is no task for `schtasks /run` to start.
+// deps: { existsSync(path), runQuery(argv) -> exitCode }
+function autostartLauncherRegistered(platform, opts, deps) {
+  const plan = autostartPlan(platform, opts);
+  if (plan.kind === 'unit-file') return !!deps.existsSync(plan.filePath);
+  if (plan.kind === 'schtasks') return deps.runQuery(plan.queryCommand.argv) === 0;
+  return false;
+}
+
+// Who is writing this log line: pid, parent pid, node binary and
+// install dir. The tray attach lines carry it so that a later
+// tray.log line can be attributed to the old or the new instance of
+// an update (Issue #68: "tray helper exited" at 04:40:53Z could not
+// be). Unknown fields are marked, never dropped, so the line keeps
+// one shape.
+function processTag(info) {
+  const v = (x) => (x === undefined || x === null || x === '' ? '?' : String(x));
+  const i = info || {};
+  return `pid=${v(i.pid)} ppid=${v(i.ppid)} exe=${v(i.execPath)} install=${v(i.installDir)}`;
+}
+
 // ---------------------------------------------------------------------------
 // In-process tray startup (Issue #8, unified app process)
 // ---------------------------------------------------------------------------
@@ -614,6 +659,9 @@ module.exports = {
   autostartMode,
   autostartSetCommands,
   serverControlPlan,
+  describeStartPlan,
+  autostartLauncherRegistered,
+  processTag,
   SERVER_LAUNCHD_LABEL,
   serverLaunchAgentPath,
   detectServerLaunchAgent,

@@ -101,7 +101,15 @@ procedure further down is the fallback.
   moved to `.update-backup/` and the new code swapped in → the
   server restarts → the tray confirms `GET /version` reports the
   new version. If it does not, the backup is restored and the old
-  server restarted.
+  server restarted. After that confirmation the apply is final;
+  the worker then settles the restart (Issue #68): the same PID
+  must answer `/version` twice ~10s apart, otherwise the start is
+  retried once through the autostart unit, and a restart that
+  still cannot be confirmed is recorded as `outcome: "updated"`,
+  `restart: "unconfirmed"` with a message that `status` shows.
+  Every restart step (plan, spawned PID, answering PID per check)
+  is written to `update.log`. This records the restart; it does
+  not supervise the server afterwards.
 - Existing terminal sessions do not survive the server restart —
   that is inherent to how bt sessions live (in server memory). The
   update never restarts on its own; it happens only when the user

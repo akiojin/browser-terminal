@@ -221,7 +221,15 @@ restarted automatically — applying is always your click:
   restarts the server, and confirms the server reports the new
   version on `GET /version`. If the new server does not come up, the
   previous version is restored automatically. The tray then restarts
-  itself into the new code. Note: restarting the server ends the
+  itself into the new code. Once the new version has answered, the
+  update is final, and the restart is settled separately: the same
+  process must answer two checks about 10 seconds apart; if it does
+  not, the start is retried once (through the login autostart unit
+  when one is registered). If no server can be kept up, the update
+  is still recorded as succeeded, and `node src/tray.js status`
+  says `restart could not be confirmed` next to it — start the app
+  again by hand; the restart steps (plan, PIDs, each check) are in
+  `update.log` next to the config file. Note: restarting the server ends the
   shells and any programs running in them; the sessions (names, cwd,
   scrollback) are restored by the new server.
 - Headless: `node src/tray.js update` checks, and

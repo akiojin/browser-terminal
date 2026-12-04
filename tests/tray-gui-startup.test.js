@@ -507,6 +507,17 @@ async function rejectionOf(promise) {
         ctx: context(cfgPath), control, onQuit: () => { quits++; },
       });
       eq(attached, true, "systray50: gui attaches against the fake helper");
+      // Issue #68: the attach line says WHICH process attached —
+      // pid, parent pid and exe path — so a later tray.log line can
+      // be attributed to the old or the new instance of an update.
+      {
+        const attachLog = fs.readFileSync(path.join(cfgDir, "tray.log"), "utf8");
+        const attachLine = attachLog.split("\n").find((l) => l.includes("tray: gui attached")) || "";
+        ok(attachLine.includes(`pid=${process.pid} `), "attach68: the attach line carries the pid");
+        ok(attachLine.includes(`ppid=${process.ppid} `), "attach68: the attach line carries the parent pid");
+        ok(attachLine.includes(`exe=${process.execPath}`), "attach68: the attach line carries the exe path");
+        ok(attachLine.includes(`install=${path.join(__dirname, "..")}`), "attach68: the attach line carries the install path");
+      }
       const fake1 = FakeSysTray2.last;
       fake1.exitFn(); // the helper dies, as it did on Windows
       await new Promise((r) => setTimeout(r, 150));
@@ -521,6 +532,18 @@ async function rejectionOf(promise) {
         else await new Promise((r) => setTimeout(r, 150));
       }
       ok(fake2 && fake2 !== fake1, "systray50: the tray restarts once after the helper died");
+      {
+        let relog = "";
+        for (let i = 0; i < 20 && !relog.includes("tray: gui re-attached"); i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          relog = fs.readFileSync(path.join(cfgDir, "tray.log"), "utf8");
+        }
+        const exitLine = relog.split("\n").find((l) => l.includes("tray: the helper exited")) || "";
+        ok(exitLine.includes(`pid=${process.pid}`), "attach68: the helper-exit line names the process it happened in");
+        const reLine = relog.split("\n").find((l) => l.includes("tray: gui re-attached")) || "";
+        ok(reLine.includes(`pid=${process.pid} `) && reLine.includes(`ppid=${process.ppid} `) && reLine.includes(`exe=${process.execPath}`),
+           "attach68: the re-attach after a helper exit is logged with pid, parent pid and exe");
+      }
       await quit();
       eq(quits, 1, "systray50: an explicit quit still ends the app");
     } finally {

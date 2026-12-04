@@ -97,7 +97,7 @@ function readResult(cfgDir) {
 
 // Build a release bundle from this tree with a bumped version (and
 // optionally a broken server) and serve it from a loopback stub.
-function buildBundle(version, { brokenServer = false } = {}) {
+function buildBundle(version, { brokenServer = false, dieOnceMarker = null } = {}) {
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "bt-inplace-bundle-"));
   const root = path.join(stage, "root");
   fs.mkdirSync(root);
@@ -112,6 +112,29 @@ function buildBundle(version, { brokenServer = false } = {}) {
   if (brokenServer) {
     fs.writeFileSync(path.join(root, "src", "server.js"),
       fs.readFileSync(path.join(root, "src", "server.js"), "utf8") + "\nthrow new Error('broken bundle');\n");
+  }
+  if (dieOnceMarker) {
+    // Issue #68 fixture: the app exits shortly after its first
+    // /version answer, once (the marker remembers) — the incident's
+    // "answered once, then vanished", keyed to the answer so the
+    // worker's confirmation always sees the server first.
+    fs.writeFileSync(path.join(root, "src", "server.js"),
+      fs.readFileSync(path.join(root, "src", "server.js"), "utf8") + `
+;(() => {
+  const original = sendJson;
+  let armed = false;
+  sendJson = function (res, code, obj) {
+    const out = original(res, code, obj);
+    const marker = ${JSON.stringify(dieOnceMarker)};
+    if (!armed && obj && obj.name === 'browser-terminal' && typeof obj.version === 'string' && !require('fs').existsSync(marker)) {
+      armed = true;
+      require('fs').writeFileSync(marker, 'died once\\n');
+      setTimeout(() => process.exit(1), 700);
+    }
+    return out;
+  };
+})();
+`);
   }
   const name = `browser-terminal-v${version}.tar.gz`;
   const file = path.join(stage, name);
@@ -175,7 +198,10 @@ async function main() {
       'shell = "/bin/sh"',
       "",
     ].join("\n"));
-    const env = { BT_RELEASES_URL: stub.url };
+    // BT_RESTART_PERSIST_MS shortens the 10s spacing of the restart
+    // persistence checks (Issue #68); the default spacing is
+    // exercised end to end by the tray-cli update suite.
+    const env = { BT_RELEASES_URL: stub.url, BT_RESTART_PERSIST_MS: "2500" };
     const versionAt = async () => {
       try {
         const r = await fetch(`http://127.0.0.1:${port}/version?token=inplace-token`);
@@ -212,10 +238,49 @@ async function main() {
     eq(result && result.outcome, "updated", "inplace: worker recorded success");
     eq(result && result.toVersion, "9.9.21", "inplace: worker recorded the new version");
     eq(await waitFor(versionAt, 15000), "9.9.21", "inplace: restarted server reports 9.9.21");
+    // Issue #68: the restart step is logged (plan, spawned pid,
+    // confirmation, both persistence checks) and the record carries
+    // the restart state.
+    ok(/restart: plan: .*spawn/.test(r.stdout), "inplace: the restart plan is logged (Issue #68)");
+    ok(/restart: spawned pid \d+/.test(r.stdout), "inplace: the spawned pid is logged (Issue #68)");
+    ok(/restart: confirmation: v9\.9\.21 answered \(pid \d+\)/.test(r.stdout), "inplace: the confirmation is logged (Issue #68)");
+    {
+      const c1 = r.stdout.match(/check 1\/2: v9\.9\.21, pid (\d+)/);
+      const c2 = r.stdout.match(/check 2\/2 \(after 2\.5s\): v9\.9\.21, pid (\d+)/);
+      ok(c1 && c2 && c1[1] === c2[1], "inplace: the same pid answered both persistence checks (Issue #68)");
+    }
+    eq(result && result.restart, "confirmed", "inplace: worker recorded the confirmed restart (Issue #68)");
     r = await runTray(["stop"], { home });
     eq(r.status, 0, "inplace: stop after worker apply");
     restore(snap);
     ok(treeClean(), "inplace: tree is clean after the worker case");
+
+    // 2b. Issue #68: the restarted server answers once and then
+    // vanishes. The worker notices on the second check, retries the
+    // start once through the autostart launcher route (no unit is
+    // registered here, so it falls back to the direct launcher),
+    // and records the restart as recovered.
+    r = await runTray(["start"], { home });
+    eq(r.status, 0, "inplace: server start (restart-retry case)");
+    eq(await waitFor(versionAt, 10000), CURRENT, "inplace: server runs again before the restart-retry case");
+    const dieMarker = path.join(home, "died-once.marker");
+    b = buildBundle("9.9.26", { dieOnceMarker: dieMarker });
+    stub.state.release = { version: "9.9.26", ...b };
+    r = await runTray(["update", "apply", "--update-worker"], { home, env });
+    eq(r.status, 0, "inplace: apply whose first start vanished exits 0 (Issue #68)");
+    ok(fs.existsSync(dieMarker), "inplace: the first start really died after answering (Issue #68)");
+    ok(/check 2\/2 \(after 2\.5s\): no answer/.test(r.stdout), "inplace: the second check sees the server gone (Issue #68)");
+    ok(/retrying the start once via the autostart launcher route/.test(r.stdout), "inplace: the retry is logged (Issue #68)");
+    ok(/restart retry: no autostart unit is registered/.test(r.stdout), "inplace: the retry names the route it had to take (Issue #68)");
+    ok(/restart retry: spawned pid \d+/.test(r.stdout), "inplace: the retry logs its spawned pid (Issue #68)");
+    const recovered = readResult(cfgDir);
+    eq(recovered && recovered.outcome, "updated", "inplace: a recovered restart is recorded as updated (Issue #68)");
+    eq(recovered && recovered.restart, "recovered", "inplace: the record says the restart needed the retry (Issue #68)");
+    eq(await waitFor(versionAt, 15000), "9.9.26", "inplace: the server serves the new version after the retry (Issue #68)");
+    r = await runTray(["stop"], { home });
+    eq(r.status, 0, "inplace: stop after the restart-retry case");
+    restore(snap);
+    ok(treeClean(), "inplace: tree is clean after the restart-retry case");
 
     // 3. A bundle whose server cannot start rolls back.
     r = await runTray(["start"], { home });
