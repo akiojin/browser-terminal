@@ -27,8 +27,8 @@ use crate::restore::{cap_persist_scrollback, restore_suffix, sanitize_user_name,
 use crate::scrollback::trim_scrollback_in_place;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 /// Appended to the stream when the shell exits.
@@ -67,17 +67,24 @@ pub const MAX_CLIENT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ADOPTED_LABEL_NUMBER: u64 = 1 << 53;
 
 struct ClientShared {
-    /// Bytes queued and not yet taken by the socket task.
-    pending: AtomicUsize,
-    /// Bytes of what the client was sent on attach (hello, replay) and has
-    /// not taken yet. They are owed to it whatever their size, so while
-    /// they wait they are allowed on top of the limit: a replay may be
-    /// larger than the limit, and live output arriving before the client
-    /// has read it must not get it dropped. Once taken, the plain limit
-    /// applies again.
-    attach_allowance: AtomicUsize,
+    /// What waits in the queue. One lock for both numbers: the sender's
+    /// decision and the receiver's bookkeeping always see a consistent
+    /// pair, however the two tasks interleave.
+    backlog: Mutex<Backlog>,
     overflowed: AtomicBool,
     notify: Notify,
+}
+
+/// Bytes queued and not yet taken by the socket task.
+#[derive(Default)]
+struct Backlog {
+    /// Live output and notices: what the limit applies to.
+    live: usize,
+    /// What the client was sent on attach (hello, replay). It is owed to
+    /// the client whatever its size, so it does not count against the
+    /// limit: a replay may be larger than the limit, and live output
+    /// arriving before the client has read it must not get it dropped.
+    on_attach: usize,
 }
 
 /// The coordinator's end of one client's queue. Sending never blocks; a
@@ -106,8 +113,7 @@ pub fn client_channel() -> (ClientTx, ClientRx) {
 pub fn client_channel_with_limit(limit: usize) -> (ClientTx, ClientRx) {
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = Arc::new(ClientShared {
-        pending: AtomicUsize::new(0),
-        attach_allowance: AtomicUsize::new(0),
+        backlog: Mutex::new(Backlog::default()),
         overflowed: AtomicBool::new(false),
         notify: Notify::new(),
     });
@@ -125,7 +131,6 @@ impl ClientTx {
     /// replay, `replay_end`): never refused for size. The session's
     /// scrollback bounds what this can add.
     fn send_on_attach(&self, msg: Outbound) -> bool {
-        self.shared.attach_allowance.fetch_add(msg.size(), Ordering::AcqRel);
         self.queue(msg, true)
     }
 
@@ -134,25 +139,34 @@ impl ClientTx {
             return false;
         }
         let size = msg.size();
-        let pending = self.shared.pending.load(Ordering::Acquire);
-        let limit = self.limit.saturating_add(self.shared.attach_allowance.load(Ordering::Acquire));
-        // A single message larger than the limit still goes to a client
-        // that has nothing waiting.
-        if pending > 0 && pending.saturating_add(size) > limit {
-            self.shared.overflowed.store(true, Ordering::Release);
-            self.shared.notify.notify_one();
-            return false;
+        {
+            let mut backlog = self.shared.backlog.lock().unwrap();
+            if on_attach {
+                backlog.on_attach += size;
+            } else {
+                // A single message larger than the limit still goes to a
+                // client that has nothing waiting.
+                let waiting = backlog.live > 0 || backlog.on_attach > 0;
+                if waiting && backlog.live.saturating_add(size) > self.limit {
+                    drop(backlog);
+                    self.shared.overflowed.store(true, Ordering::Release);
+                    self.shared.notify.notify_one();
+                    return false;
+                }
+                backlog.live += size;
+            }
         }
-        self.shared.pending.fetch_add(size, Ordering::AcqRel);
         self.tx.send((msg, on_attach)).is_ok()
     }
 }
 
 impl ClientRx {
     fn taken(&self, (msg, on_attach): Queued) -> Outbound {
-        self.shared.pending.fetch_sub(msg.size(), Ordering::AcqRel);
+        let mut backlog = self.shared.backlog.lock().unwrap();
         if on_attach {
-            self.shared.attach_allowance.fetch_sub(msg.size(), Ordering::AcqRel);
+            backlog.on_attach -= msg.size();
+        } else {
+            backlog.live -= msg.size();
         }
         msg
     }
@@ -1449,6 +1463,34 @@ mod tests {
         assert!(rx.try_recv().is_some()); // replay
         // 100 live bytes still wait; the replay's allowance is gone.
         assert!(!tx.send(Outbound::Binary(vec![1; 1])), "over the plain limit");
+    }
+
+    #[test]
+    fn taking_the_replay_while_live_output_is_queued_never_drops_the_client() {
+        // The socket task takes the replay at the very moment the
+        // coordinator queues live output. Whichever way the two interleave,
+        // 50 live bytes are within a limit of 100: the send must succeed.
+        for round in 0..3000 {
+            let (tx, mut rx) = client_channel_with_limit(100);
+            assert!(tx.send_on_attach(Outbound::Binary(vec![0; 5000])));
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let taker = {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    assert!(rx.try_recv().is_some());
+                    rx
+                })
+            };
+            start.wait();
+            let sent = tx.send(Outbound::Binary(vec![1; 50]));
+            let mut rx = taker.join().unwrap();
+            assert!(sent, "round {round}: dropped for a replay that was being taken");
+            assert_eq!(rx.try_recv(), Some(Outbound::Binary(vec![1; 50])));
+            // Both counters are back at zero: the limit is the plain one.
+            assert!(tx.send(Outbound::Binary(vec![1; 100])));
+            assert!(!tx.send(Outbound::Binary(vec![1; 1])));
+        }
     }
 
     #[tokio::test]
