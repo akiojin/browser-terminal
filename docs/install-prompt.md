@@ -112,6 +112,7 @@ AI エージェント（Claude Code、Codex など）に下のプロンプトを
 | status は running なのに版が古いまま | 入れ替え前の古いプロセスが残っている | `node src/tray.js stop` → `node src/tray.js start` して /version で再確認（手順 6） |
 | セッション作成が `posix_spawnp failed.` で失敗する（HTTP は正常） | node-pty spawn-helper の実行権限喪失 | 手順 5 の再起動→再試行。それでも駄目なら起動ログと spawn-helper の権限一覧を添えて報告 |
 | ポート 17337 に接続できない | サーバー未起動、または別プロセスがポートを使用 | `node src/tray.js status` で状態確認。未起動なら手順 3 で起動。競合が疑われる場合はポート使用プロセスを特定して報告（勝手に kill しない） |
+| アップデートが `downloading` のまま進まず、結果が `in-progress` で止まる（rc.20 以前・Windows） | `fs.rmSync` の再帰削除がその環境の Node でプロセスごと落ちる（終了コード 0xC0000409、例外もログも残らない。Issue #48） | rc.21 以降で修正済み。壊れたアップデーターでは自己修復できないため、手順 9 の git 経由で rc.21 以降へ一度だけ上げてから、以降は製品アップデーターを使う |
 
 ## 設定ファイルの場所（初回起動時に自動生成、権限 600）
 - macOS: ~/Library/Application Support/browser-terminal/config.toml
