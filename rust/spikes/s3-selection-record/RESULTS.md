@@ -615,3 +615,75 @@ load. It is the one to carry into the design, with these limits:
 `selrec`: 342 lines (285 for the brief; the rest is the POSIX rename path and
 the two re-read modes with their counters). `gapprobe`: 232 lines. Both std
 only.
+
+---
+
+# Addendum 5 — checks 2b, 3 and 4 rerun with POSIX rename + 1300 ms re-read
+
+- Date: 2026-12-04, same machine. Mode: `SELREC_RENAME=posix`,
+  `SELREC_REREAD=long` (the procedure of addendum 4). Harness:
+  `run-checks.ps1 -Checks 2b,3,4 -Tag posix-reread1300`. Each check ran once.
+  Evidence: `evidence/*-posix-reread1300.json` (earlier evidence files were
+  not overwritten).
+
+| check | verdict | result |
+|---|---|---|
+| 2b Kill at each stage | PASS | 8/8 kills on a paused, live writer; outcomes identical to the MoveFileEx run |
+| 3 Decision cases | PASS | 14/14, same outputs; `reason=confirmed-missing` in exactly one case |
+| 4 Contention, 5 s exclusive hold | PASS | write failed after the cap with a recorded error; record intact |
+| 4b Contention, 1 s hold (supplementary) | PASS | write succeeded after the release, 7 retries |
+
+## Check 2b
+
+| record before | killed at stage | read after | outcome |
+|---|---|---|---|
+| none | temp created, empty | no-record | no record (nothing written yet) |
+| none | content written, not flushed | no-record | no record |
+| none | flushed and closed, before rename | no-record | no record |
+| none | after rename | `c/a` | new |
+| `a/b` | temp created, empty | `a/b` | old |
+| `a/b` | content written, not flushed | `a/b` | old |
+| `a/b` | flushed and closed, before rename | `a/b` | old |
+| `a/b` | after rename | `c/a` | new |
+
+The switch still happens at the rename and nowhere else. As before, a writer
+killed before the rename leaves its `selection.tmp.<pid>` behind (6 of 8
+cells); `read` and `decide` ignore it.
+
+## Check 3
+
+All 14 cases give the same `read` and `decide` output as in the original
+run (table in "Check 3" above). The re-read changes no decision; it only
+makes the `missing-file` case (and the three no-record cells of 2b) take
+about 1.3 s to report.
+
+## Check 4
+
+| | hold | what happened | retries / cap | write wall time | OS error | record afterwards |
+|---|---|---|---|---|---|---|
+| check 4 | 5 s | failed after the cap, error recorded | 10 / 10 | 1827 ms (1808 ms waiting) | 32 | `a/b`, intact |
+| check 4b | 1 s | succeeded after the release | 7 / 10 | 1079 ms | - | `c/a`, complete |
+
+- Recorded error: `op=write want=c/a rename os_error=32 retries=10 waited_ms=1808`.
+- A `read` during the exclusive hold returned `error io:os_error=32` after
+  1313 ms — the sharing-violation path, which the not-found re-read does not
+  touch.
+- No temp file left in either run.
+
+## Status of the chosen procedure
+
+With this addendum every check of the brief has been run on the procedure
+"POSIX rename + 1300 ms re-read of not-found":
+
+| check | on this procedure | where |
+|---|---|---|
+| 1 concurrent flip/read | PASS, 560,000 renames / 27.35 M reads, 0 bad | addendum 4 |
+| 2 kill mid-replacement (random delay) | not rerun; vacuous as written | - |
+| 2b kill at each stage | PASS 8/8 | this addendum |
+| 3 decision cases | PASS 14/14 | this addendum |
+| 4 rename contention | PASS (fails cleanly after 1.8 s, record intact) | this addendum |
+
+Still open, unchanged by this rerun: durability of the POSIX rename under
+power loss; the cleanup of leftover temp files; the same re-read rule for
+any other reader of `selection`; and that all of this is one machine, NTFS,
+Defender on.

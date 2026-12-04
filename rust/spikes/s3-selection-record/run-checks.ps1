@@ -111,7 +111,7 @@ function Invoke-Check2 {
         leftover_temp_files = @(Get-ChildItem -Path $d -Filter 'selection.tmp.*' | ForEach-Object { $_.Name + ':' + $_.Length })
         iterations = $rows
     }
-    Save-Json 'check2.json' $res
+    Save-Json ('check2' + $sfx + '.json') $res
     Write-Host ('check2 ' + $res.verdict + ' killed_while_alive=' + $res.killed_while_alive + ' leftover_temp=' + $res.leftover_temp_files.Count)
 }
 
@@ -155,7 +155,7 @@ function Invoke-Check2b {
         }
     }
     $res = [ordered]@{ check = 'check2b-supplementary-staged-kill'; verdict = $(if ($bad -eq 0) { 'PASS' } else { 'FAIL' }); bad = $bad; cells = $rows }
-    Save-Json 'check2b-supplementary-staged-kill.json' $res
+    Save-Json ('check2b-supplementary-staged-kill' + $sfx + '.json') $res
     Write-Host ('check2b ' + $res.verdict)
 }
 
@@ -202,7 +202,7 @@ function Invoke-Check3 {
         check = 'check3'; verdict = $(if ($bad -eq 0 -and $reasonOk) { 'PASS' } else { 'FAIL' }); bad = $bad
         cases_with_reason_confirmed_missing = $withReason; cases = $rows
     }
-    Save-Json 'check3.json' $res
+    Save-Json ('check3' + $sfx + '.json') $res
     Write-Host ('check3 ' + $res.verdict)
 }
 
