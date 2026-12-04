@@ -1,0 +1,1 @@
+claude -p "Read .\WINDOWS-TASK.md in this directory in full, then carry it out exactly as written. Work only inside this directory, plus the temporary Run key value and stub processes the brief describes." --permission-mode acceptEdits --allowedTools Read,Write,Edit,Glob,Grep,Bash 2>&1 | Tee-Object -FilePath claude-task-output.txt
