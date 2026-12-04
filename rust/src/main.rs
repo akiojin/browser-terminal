@@ -56,6 +56,20 @@ fn trim_stdin(cap: usize) -> ! {
     std::process::exit(0);
 }
 
+/// A future that resolves on Ctrl+C. The listener is REGISTERED when this
+/// function returns (not when the future is first polled, as with
+/// `tokio::signal::ctrl_c()`), and a registration failure is returned
+/// instead of being mistaken for an interrupt. Call inside the runtime.
+fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    #[cfg(windows)]
+    let mut signal = tokio::signal::windows::ctrl_c()?;
+    #[cfg(unix)]
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    Ok(async move {
+        signal.recv().await;
+    })
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args().unwrap_or_else(|e| fail(e));
@@ -96,11 +110,29 @@ async fn main() {
         .await
         .unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
 
+    // Ctrl+C is taken over before the first shell exists as well: from the
+    // moment a shell runs, an interrupt must lead to `shutdown`, never to
+    // the default handler ending the process with the shells left behind.
+    // A listener that cannot be registered refuses the start (no shell
+    // exists yet), with the reason.
+    let interrupt = interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C: {e}")));
+    tokio::pin!(interrupt);
+
     if let (Some(plan), Some(path)) = (plan, &args.dev_restore_from) {
         // The executing half of BT-003 FR-7. The listener is bound but not
         // served yet, so no client can attach before the restore is done.
-        let restored = coordinator.execute_restore(plan).await;
-        println!("dev restore: restored {restored} session(s) from {} (read-only, nothing is saved)", path.display());
+        tokio::select! {
+            restored = coordinator.execute_restore(plan) => {
+                println!("dev restore: restored {restored} session(s) from {} (read-only, nothing is saved)", path.display());
+            }
+            _ = &mut interrupt => {
+                // The coordinator handles its commands one at a time: the
+                // shutdown runs after the restore in progress and ends
+                // every shell that one started.
+                coordinator.shutdown().await;
+                std::process::exit(0);
+            }
+        }
     }
     println!("browser-terminal v{VERSION} listening on http://{addr}/?token=<redacted>");
     println!("config: {}", cfg_path.display());
@@ -114,11 +146,11 @@ async fn main() {
     let serve = axum::serve(listener, router(state));
     let served = tokio::select! {
         result = serve => result,
-        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = &mut interrupt => Ok(()),
     };
     // Stop the shells before the process goes, on every path: a session
     // must not outlive the server that owns it. `shutdown` answers only
-    // after the shells have been killed (or its time limit has passed).
+    // after the shells have been killed.
     coordinator.shutdown().await;
     if let Err(e) = served {
         fail(format!("server error: {e}"));

@@ -73,6 +73,8 @@ struct ClientShared {
     backlog: Mutex<Backlog>,
     overflowed: AtomicBool,
     notify: Notify,
+    /// Raised when `Close` is queued (see [`ClosingSignal`]).
+    closing: Notify,
 }
 
 /// Bytes queued and not yet taken by the socket task.
@@ -116,6 +118,7 @@ pub fn client_channel_with_limit(limit: usize) -> (ClientTx, ClientRx) {
         backlog: Mutex::new(Backlog::default()),
         overflowed: AtomicBool::new(false),
         notify: Notify::new(),
+        closing: Notify::new(),
     });
     (ClientTx { tx, shared: shared.clone(), limit }, ClientRx { rx, shared })
 }
@@ -156,7 +159,15 @@ impl ClientTx {
                 backlog.live += size;
             }
         }
-        self.tx.send((msg, on_attach)).is_ok()
+        // `Close` is also announced outside the queue: a socket task
+        // stuck in a send to a peer that stopped reading never gets to
+        // take it from the queue.
+        let closing = msg == Outbound::Close;
+        let queued = self.tx.send((msg, on_attach)).is_ok();
+        if closing {
+            self.shared.closing.notify_one();
+        }
+        queued
     }
 }
 
@@ -185,6 +196,27 @@ impl ClientRx {
     /// itself is being read.
     pub fn overflow_signal(&self) -> OverflowSignal {
         OverflowSignal(self.shared.clone())
+    }
+
+    /// A handle on this client's closing signal, usable while the queue
+    /// itself is being read.
+    pub fn closing_signal(&self) -> ClosingSignal {
+        ClosingSignal(self.shared.clone())
+    }
+}
+
+/// Tells the socket task that the coordinator has queued `Close` for its
+/// client (the session was deleted, the server is shutting down, the
+/// attach was refused). What is queued before the `Close` is still to be
+/// delivered, in order — but the task must not wait for a peer that does
+/// not read: it gets a deadline from this moment on.
+pub struct ClosingSignal(Arc<ClientShared>);
+
+impl ClosingSignal {
+    /// Resolves once `Close` has been queued. The signal is kept until
+    /// seen, and is raised once per `Close`.
+    pub async fn raised(&self) {
+        self.0.closing.notified().await
     }
 }
 
@@ -1491,6 +1523,23 @@ mod tests {
             assert!(tx.send(Outbound::Binary(vec![1; 100])));
             assert!(!tx.send(Outbound::Binary(vec![1; 1])));
         }
+    }
+
+    #[tokio::test]
+    async fn a_queued_close_is_announced_outside_the_queue() {
+        let mut rig = rig();
+        let mut c = rig.attach_new();
+        let closing = c.rx.closing_signal();
+        // Output alone announces nothing.
+        rig.output(0, b"x");
+        assert!(tokio::time::timeout(Duration::from_millis(50), closing.raised()).await.is_err());
+        // Deleting the session does — while the output and the Close
+        // itself still wait in the queue, in order.
+        assert!(rig.core.destroy(&c.session()));
+        tokio::time::timeout(Duration::from_secs(5), closing.raised()).await.expect("closing signal");
+        let queued = c.drain();
+        assert_eq!(queued.last(), Some(&Outbound::Close));
+        assert!(queued.contains(&Outbound::Binary(b"x".to_vec())));
     }
 
     #[tokio::test]

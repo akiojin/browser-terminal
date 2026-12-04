@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
@@ -39,6 +39,31 @@ use windows_sys::Win32::System::Threading::{
 /// Start a named thread.
 fn start_thread(name: String, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
     std::thread::Builder::new().name(name).spawn(body).map(drop)
+}
+
+/// The reader thread: deliver the output stream to EOF, then report the
+/// exit — but only for a PTY that `spawn` actually returned.
+///
+/// `committed` receives a message once `spawn` has succeeded and is
+/// dropped without one when the attempt is abandoned after this thread was
+/// started. An abandoned attempt is still read to EOF (the pseudo console
+/// cannot close otherwise) but publishes NOTHING: its sink belongs to a
+/// session the caller may already be creating again under the same id (the
+/// restore retry), and a late `Exited` from the failed attempt would end
+/// the new session.
+fn pump(mut output: impl Read, committed: mpsc::Receiver<()>, sink: EventSink) {
+    let live = committed.recv().is_ok();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match output.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) if live => sink(PtyEvent::Output(buf[..n].to_vec())),
+            Ok(_) => {}
+        }
+    }
+    if live {
+        sink(PtyEvent::Exited);
+    }
 }
 
 /// `dwFlags` for `CreatePseudoConsole`. Must stay 0 (see the module docs).
@@ -241,11 +266,17 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
         // From here on these own the remaining handles: an early return
         // closes them.
         let input = File::from_raw_handle(in_write as _);
-        let output = File::from_raw_handle(out_read as _);
+        let out_read = File::from_raw_handle(out_read as _);
         if hr != 0 {
             return Err(io::Error::other(format!("CreatePseudoConsole failed: {hr:#x}")));
         }
         let console = Arc::new(PseudoConsole(Mutex::new(Some(hpc as isize))));
+        // Declared AFTER `console` on purpose: locals are dropped in reverse
+        // order, so on every early return below the output pipe is closed
+        // before the pseudo console is. Before Windows 11 24H2
+        // `ClosePseudoConsole` waits until that pipe is drained or closed,
+        // and nobody reads it until the reader thread runs.
+        let output = out_read;
 
         let mut size = 0usize;
         InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
@@ -313,17 +344,10 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
         // Reader first: deliver the stream to EOF, then report the exit.
         // If the thread cannot start, the closure is dropped and with it
         // the output pipe — closed before `console` goes out of scope.
-        let reader = start_thread(format!("pty-read-{pid}"), move || {
-            let mut output = output;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match output.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => sink(PtyEvent::Output(buf[..n].to_vec())),
-                }
-            }
-            sink(PtyEvent::Exited);
-        });
+        // The reader publishes nothing until this function has committed
+        // to returning the PTY (see `pump`).
+        let (commit, committed) = mpsc::channel::<()>();
+        let reader = start_thread(format!("pty-read-{pid}"), move || pump(output, committed, sink));
         if let Err(e) = reader {
             TerminateProcess(process.handle(), 1);
             return Err(e);
@@ -340,13 +364,17 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
             })
         };
         if let Err(e) = waiter {
-            // The reader is running and drains the pipe, so closing the
-            // console here cannot block; it also lets the reader finish.
+            // Abandon the attempt: the reader now drains the pipe without
+            // publishing anything, so closing the console here cannot
+            // block, and it lets the reader finish.
+            drop(commit);
             TerminateProcess(process.handle(), 1);
             console.close();
             return Err(e);
         }
 
+        // Both threads run: the PTY is returned, its events are published.
+        let _ = commit.send(());
         Ok(ConPty { input, console, process, pid })
     }
 }
@@ -354,7 +382,6 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     fn quoted(arg: &str) -> String {
@@ -431,6 +458,33 @@ mod tests {
                 Err(_) => panic!("no Exited within {timeout:?}; got {:?}", String::from_utf8_lossy(&bytes)),
             }
         }
+    }
+
+    #[test]
+    fn an_abandoned_spawn_is_drained_but_publishes_no_events() {
+        // The attempt failed after the reader was started: the stream is
+        // read to its end, and neither output nor Exited reaches the sink.
+        let (sink, rx) = collecting_sink();
+        let (commit, committed) = mpsc::channel::<()>();
+        drop(commit);
+        let mut stream = io::Cursor::new(b"output of the failed attempt".to_vec());
+        pump(&mut stream, committed, sink);
+        assert_eq!(stream.position(), 28, "the stream was drained");
+        assert!(rx.try_recv().is_err(), "an abandoned attempt published an event");
+    }
+
+    #[test]
+    fn a_committed_spawn_publishes_its_output_then_exited_and_nothing_before_the_commit() {
+        let (sink, rx) = collecting_sink();
+        let (commit, committed) = mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || pump(io::Cursor::new(b"tail".to_vec()), committed, sink));
+        // Not committed yet: nothing is published, however long it takes.
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        commit.send(()).unwrap();
+        reader.join().unwrap();
+        assert_eq!(rx.try_recv().ok(), Some(PtyEvent::Output(b"tail".to_vec())));
+        assert_eq!(rx.try_recv().ok(), Some(PtyEvent::Exited));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

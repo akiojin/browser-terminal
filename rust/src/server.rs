@@ -21,6 +21,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Where the UI page comes from.
 ///
@@ -241,7 +242,22 @@ async fn ws_upgrade(
 }
 
 /// How long the closing frame may take before the socket is just dropped.
-const CLOSE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const CLOSE_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Once the coordinator has queued `Close` for a client (its session was
+/// deleted, the server is shutting down), how long the socket task may
+/// still take to deliver what is queued before it. A client that reads
+/// gets everything, in order, well within this; one that stopped reading
+/// would hold the task, the queued data and the socket forever.
+const CLOSING_GRACE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
+
+/// Resolves at `deadline`; never, while there is none.
+async fn at(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
 
 /// What one client text frame means (`ws.on('message')` in the Node server).
 #[derive(Debug, PartialEq)]
@@ -297,9 +313,14 @@ fn parse_text_frame(text: &str) -> ClientFrame {
 async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: AttachTarget) {
     let (tx, mut outbound) = client_channel();
     let overflow = outbound.overflow_signal();
-    // Set when the client was dropped for its backlog: it is not reading,
-    // so nothing more is sent to it — not even a close frame.
+    let closing = outbound.closing_signal();
+    // Set when the client is given up on because it does not read (dropped
+    // for its backlog, or not done in time after a `Close`): nothing more
+    // is sent to it — not even a close frame.
     let mut stalled = false;
+    // Set when the coordinator queues `Close`: by when the rest of the
+    // queue must have been delivered.
+    let mut deadline: Option<tokio::time::Instant> = None;
     // The coordinator queues hello / replay / replay_end (or the error and
     // the close) on `tx` before it answers, so they are the first things
     // this loop forwards, in that order.
@@ -309,17 +330,32 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
             // The coordinator gave up on this client: its backlog passed
             // the limit (a reader that stopped reading). Drop it.
             _ = overflow.raised() => { stalled = true; break }
+            _ = closing.raised(), if deadline.is_none() => {
+                deadline = Some(tokio::time::Instant::now() + CLOSING_GRACE);
+            }
+            _ = at(deadline) => { stalled = true; break }
             out = outbound.recv() => {
                 let message = match out {
                     Some(Outbound::Text(text)) => Message::Text(text.into()),
                     Some(Outbound::Binary(bytes)) => Message::Binary(Bytes::from(bytes)),
                     Some(Outbound::Close) | None => break,
                 };
-                // A send to a stalled client can wait forever; the overflow
-                // signal is what ends it, so it must be watched here too.
-                let sent = tokio::select! {
-                    sent = socket.send(message) => sent.is_ok(),
-                    _ = overflow.raised() => { stalled = true; false }
+                // A send to a client that stopped reading can wait forever.
+                // What ends it — the overflow signal, or the deadline that
+                // starts when its session is deleted — is watched here too:
+                // this loop does not get back to its own select while the
+                // send is pending.
+                let send = socket.send(message);
+                tokio::pin!(send);
+                let sent = loop {
+                    tokio::select! {
+                        sent = &mut send => break sent.is_ok(),
+                        _ = overflow.raised() => { stalled = true; break false }
+                        _ = closing.raised(), if deadline.is_none() => {
+                            deadline = Some(tokio::time::Instant::now() + CLOSING_GRACE);
+                        }
+                        _ = at(deadline) => { stalled = true; break false }
+                    }
                 };
                 if !sent {
                     break;
@@ -360,6 +396,141 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::CoreConfig;
+    use crate::pty::{EventSink, KillHandle, Pty, PtyBackend, PtyEvent, ShellCommand, SpawnSpec};
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+
+    /// A shell that prints only what the test makes it print.
+    struct QuietPty;
+
+    impl Pty for QuietPty {
+        fn write(&mut self, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resize(&mut self, _cols: u16, _rows: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn kill(&mut self) {}
+        fn kill_handle(&self) -> KillHandle {
+            Arc::new(|| {})
+        }
+        fn pid(&self) -> u32 {
+            1
+        }
+    }
+
+    #[derive(Default)]
+    struct QuietBackend(Mutex<Vec<EventSink>>);
+
+    impl PtyBackend for QuietBackend {
+        fn spawn(&self, _spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
+            self.0.lock().unwrap().push(sink);
+            Ok(Box::new(QuietPty))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deleting_a_session_drops_a_client_stuck_in_the_replay() {
+        // A client that does not read. The replay fills the connection's
+        // buffers (Windows takes a whole send into the kernel while there
+        // is any room, so one message alone never waits); the live output
+        // after it is what the server ends up waiting to send.
+        const REPLAY: usize = 32 << 20;
+        const LIVE: usize = 8 << 20; // within the backlog limit: no overflow drop
+        let backend = Arc::new(QuietBackend::default());
+        let coordinator = Coordinator::start(
+            CoreConfig {
+                shell: ShellCommand { program: "shell".into(), args: Vec::new() },
+                scrollback_cap: 2 * REPLAY,
+                machine: "test".into(),
+                home: std::env::temp_dir(),
+            },
+            backend.clone(),
+        );
+        let state = Arc::new(AppState {
+            cfg: Config {
+                port: 0,
+                token: "t".into(),
+                bind: "127.0.0.1".into(),
+                machine_label: None,
+                shell: None,
+                scrollback_bytes: 2 * REPLAY,
+            },
+            coordinator: coordinator.clone(),
+            ui: UiSource::Embedded,
+            version: "test",
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+
+        // A session whose scrollback is REPLAY bytes, with nobody attached.
+        let (tx, first) = client_channel();
+        let attached = coordinator.attach(AttachTarget::New { name: None }, tx).await.expect("session");
+        coordinator.detach(attached.session.clone(), attached.client);
+        drop(first);
+        for _ in 0..REPLAY >> 20 {
+            (backend.0.lock().unwrap()[0])(PtyEvent::Output(vec![b'x'; 1 << 20]));
+        }
+        assert_eq!(coordinator.list().await.len(), 1); // the output has been taken in
+
+        // A client that attaches and then reads nothing more.
+        let id = attached.session.clone();
+        let mut stream = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            write!(
+                stream,
+                "GET /ws?token=t&session={id} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+            stream
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..LIVE >> 20 {
+            (backend.0.lock().unwrap()[0])(PtyEvent::Output(vec![b'y'; 1 << 20]));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await; // the server is inside a send now
+
+        // The session is deleted while that send is pending.
+        assert!(coordinator.kill(attached.session).await);
+        tokio::time::sleep(CLOSING_GRACE + Duration::from_millis(700)).await;
+
+        // The server must have let go of the socket by now. Had it stayed
+        // in the send, the client — reading at last — would now receive
+        // everything that was queued. It gets only what was already in the
+        // buffers, and then the end of the connection.
+        let received = tokio::task::spawn_blocking(move || {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut total = 0usize;
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                        panic!("the connection is still open after {total} bytes")
+                    }
+                    Err(_) => break, // reset: the socket was dropped with data unsent
+                }
+            }
+            total
+        })
+        .await
+        .unwrap();
+        assert!(received < REPLAY + LIVE, "the client received everything that was queued ({received} bytes)");
+    }
 
     #[test]
     fn control_frames_are_recognized() {
