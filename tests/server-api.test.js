@@ -167,8 +167,12 @@ async function mainSuite() {
     eq(res.status, 401, "http: /version without token -> 401");
     res = await req(s, "GET", "/version", { token: s.token });
     eq(res.status, 200, "http: /version with token -> 200");
-    eq((await res.json()).version, JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version,
+    const versionBody = await res.json();
+    eq(versionBody.version, JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version,
        "http: /version reports the package version");
+    // Issue #68: the update worker's restart checks compare the
+    // answering PID across two checks, so /version carries it.
+    eq(versionBody.pid, s.child.pid, "http: /version reports the serving process's pid (Issue #68)");
 
     // --- Unknown routes / wrong methods ------------------------------------
     res = await req(s, "GET", "/no-such-path", { token: s.token });

@@ -201,6 +201,56 @@ const planOpts = { homeDir: "/Users/u", nodePath: "/n", serverPath: "/bt/src/ser
   eq(unitBytes.toString("utf8"), unit.writeFile.contents, "vbs49: unit-file bytes are the plain contents");
 }
 
+// --- Restart observability + retry route (Issue #68) -------------------------
+{
+  // describeStartPlan: one line for update.log saying exactly what
+  // the restart step is about to run (the win32 incident left no
+  // record of the spawn at all).
+  const win = { nodePath: "C:\\node\\node.exe", serverPath: "C:\\bt\\src\\server.js", trayPath: "C:\\bt\\src\\tray.js",
+                configPath: "C:\\Users\\u\\AppData\\Roaming\\browser-terminal\\config.toml", port: 17337 };
+  const vbsStart = core.describeStartPlan(core.serverControlPlan("win32", "start", { ...win, serviceInstalled: false }));
+  ok(vbsStart.includes("spawn") && vbsStart.includes("wscript.exe") && vbsStart.includes("start-browser-terminal.vbs"),
+     "plan68: the win32 launcher spawn is described with its command");
+  ok(vbsStart.includes("server.log"), "plan68: the spawn description names where the output goes");
+  const taskStart = core.describeStartPlan(core.serverControlPlan("win32", "start", { ...win, serviceInstalled: true }));
+  ok(taskStart.includes("schtasks /run /tn browser-terminal"), "plan68: a delegated start is described by its command line");
+  ok(!taskStart.includes("spawn"), "plan68: a delegated start does not claim a spawn");
+  const nix = { nodePath: "/n", serverPath: "/bt/src/server.js", trayPath: "/bt/src/tray.js", configPath: "/cfg/config.toml", port: 17337 };
+  const direct = core.describeStartPlan(core.serverControlPlan("linux", "start", { ...nix, serviceInstalled: false }));
+  ok(direct.includes("/n /bt/src/tray.js --config /cfg/config.toml"), "plan68: the direct spawn is described with its full argv");
+  const dar = core.describeStartPlan(core.serverControlPlan("darwin", "start",
+    { ...nix, serviceInstalled: true, plistPath: "/Users/u/Library/LaunchAgents/com.browser-terminal.plist" }));
+  ok(dar.includes("launchctl load") && dar.includes("launchctl start"), "plan68: every command of a multi-command plan is described");
+  eq(core.describeStartPlan({ commands: [], spawn: null }), "nothing to run", "plan68: an empty plan says so");
+  eq(core.describeStartPlan(null), "nothing to run", "plan68: a missing plan says so");
+
+  // autostartLauncherRegistered: can the restart retry go through
+  // the OS autostart unit (the route that starts the app at login)?
+  const opts = { homeDir: "/home/u", nodePath: "/n", serverPath: "/bt/src/server.js", programPath: "/bt/src/tray.js",
+                 workingDir: "/bt", configPath: "/cfg/config.toml" };
+  const deps = (o) => ({ existsSync: () => !!o.unit, readFileSync: () => "", runQuery: (argv) => (o.query ? o.query(argv) : 1) });
+  eq(core.autostartLauncherRegistered("linux", opts, deps({ unit: true })), true, "route68: linux with the systemd unit -> registered");
+  eq(core.autostartLauncherRegistered("linux", opts, deps({ unit: false })), false, "route68: linux without the unit -> not registered");
+  eq(core.autostartLauncherRegistered("darwin", { ...opts, homeDir: "/Users/u" }, deps({ unit: true })), true, "route68: darwin with the LaunchAgent -> registered");
+  eq(core.autostartLauncherRegistered("darwin", { ...opts, homeDir: "/Users/u" }, deps({ unit: false })), false, "route68: darwin without the LaunchAgent -> not registered");
+  const winOpts = { ...win, programPath: win.trayPath, homeDir: "C:\\Users\\u", workingDir: "C:\\bt" };
+  eq(core.autostartLauncherRegistered("win32", winOpts, deps({ query: (argv) => (argv[0] === "schtasks" ? 0 : 1) })), true,
+     "route68: win32 with the scheduled task -> registered");
+  // A Run-key-only registration (Issue #38) has no task for
+  // schtasks /run to start, so it does not count as a launch route.
+  eq(core.autostartLauncherRegistered("win32", winOpts, deps({ query: (argv) => (argv[0] === "reg" ? 0 : 1) })), false,
+     "route68: win32 with only the Run key -> not a launchable unit");
+  eq(core.autostartLauncherRegistered("win32", winOpts, deps({})), false, "route68: win32 with nothing registered -> not registered");
+  eq(core.autostartLauncherRegistered("freebsd", opts, deps({ unit: true })), false, "route68: an unsupported platform -> not registered");
+
+  // processTag: who wrote this tray.log line? The incident's
+  // "tray helper exited" line could not be attributed to the old
+  // or the new instance.
+  eq(core.processTag({ pid: 4242, ppid: 17, execPath: "/usr/bin/node", installDir: "/bt" }),
+     "pid=4242 ppid=17 exe=/usr/bin/node install=/bt", "tag68: pid, parent pid, exe and install path");
+  eq(core.processTag({ pid: 4242 }), "pid=4242 ppid=? exe=? install=?", "tag68: unknown fields are marked, never dropped");
+}
+
 // --- Server control plans ---------------------------------------------------------
 {
   const base = { nodePath: "/n", serverPath: "/bt/src/server.js", configPath: "/cfg/config.toml",

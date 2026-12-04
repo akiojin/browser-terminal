@@ -235,7 +235,7 @@ async function httpTests() {
     else if (pathname === "/bundle") { res.writeHead(200); res.end("abc"); }
     else if (pathname === "/version") {
       if (new URL(req.url, "http://x").searchParams.get("token") === "sekret") {
-        res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"name":"browser-terminal","version":"9.9.9"}');
+        res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"name":"browser-terminal","version":"9.9.9","pid":4242}');
       } else { res.writeHead(401); res.end(); }
     }
     else if (pathname === "/sessions") {
@@ -337,6 +337,11 @@ async function httpTests() {
 
   eq(await upd.fetchServerVersion({ port, token: "sekret" }), "9.9.9", "server version: read from /version");
   eq(await upd.fetchServerVersion({ port, token: "wrong" }), null, "server version: 401 -> null");
+  // Issue #68: the restart checks need to know WHICH process
+  // answered, so /version is also read as an identity (version + pid).
+  deepEq(await upd.fetchServerIdentity({ port, token: "sekret" }), { version: "9.9.9", pid: 4242 },
+         "server identity: version and pid read from /version (Issue #68)");
+  eq(await upd.fetchServerIdentity({ port, token: "wrong" }), null, "server identity: 401 -> null (Issue #68)");
   eq(await upd.fetchActiveSessionCount({ port, token: "sekret" }), 2, "active sessions: counts only alive sessions");
   eq(await upd.fetchActiveSessionCount({ port, token: "wrong" }), null, "active sessions: 401 -> null (unknown, guard aborts)");
   await new Promise((r) => stub.close(r));
@@ -372,8 +377,150 @@ async function httpTests() {
      }) }), null, "server version irregular: non-string version -> null");
 }
 
+// --- Restart persistence (Issue #68) ------------------------------------------
+// The win32 incident: the worker confirmed the new version on ONE
+// answer, recorded success, and seconds later nothing was serving.
+// A restart now counts as confirmed only when the SAME PID answers
+// the target version on two checks spaced ~10s apart; a restart
+// that did not persist is retried once, and when nothing can be
+// kept up the update is still recorded as applied with a separate
+// "restart could not be confirmed" message.
+async function restartTests() {
+  const A = { version: "9.9.9", pid: 100 };
+  const B = { version: "9.9.9", pid: 200 };
+  // identify() answers from the list in order (the last one repeats).
+  const mk = (answers, extra = {}) => {
+    let i = 0;
+    const lines = [];
+    const sleeps = [];
+    return {
+      lines,
+      sleeps,
+      calls: () => i,
+      deps: {
+        identify: async () => answers[Math.min(i++, answers.length - 1)],
+        sleep: async (ms) => { sleeps.push(ms); },
+        log: (m) => lines.push(m),
+        ...extra,
+      },
+    };
+  };
+
+  eq(upd.RESTART_PERSIST_DELAY_MS, 10000, "persist68: the two checks are 10s apart by default");
+  eq(upd.restartPersistDelayMs({}), 10000, "persist68: no override -> the default delay");
+  eq(upd.restartPersistDelayMs({ BT_RESTART_PERSIST_MS: "1500" }), 1500, "persist68: BT_RESTART_PERSIST_MS overrides the delay (tests)");
+  eq(upd.restartPersistDelayMs({ BT_RESTART_PERSIST_MS: "soon" }), 10000, "persist68: an unparseable override is ignored");
+  eq(upd.restartPersistDelayMs({ BT_RESTART_PERSIST_MS: "-5" }), 10000, "persist68: a negative override is ignored");
+  eq(upd.restartPersistDelayMs({ BT_RESTART_PERSIST_MS: "" }), 10000, "persist68: an empty override is ignored");
+
+  eq(upd.describeIdentity(null), "no answer", "persist68: describe no answer");
+  eq(upd.describeIdentity(A), "v9.9.9, pid 100", "persist68: describe version + pid");
+  eq(upd.describeIdentity({ version: "9.9.9", pid: null }), "v9.9.9, pid unknown", "persist68: describe a pid-less answer");
+
+  // Same PID on both checks -> confirmed, one 10s sleep between them.
+  let t = mk([A, A]);
+  let r = await upd.confirmRestartPersisted({ version: "9.9.9" }, t.deps);
+  eq(r.confirmed, true, "persist68: same pid on both checks -> confirmed");
+  eq(r.pid, 100, "persist68: the confirmed pid is reported");
+  deepEq(t.sleeps, [10000], "persist68: the checks are spaced by the default 10s");
+  eq(t.calls(), 2, "persist68: exactly two checks");
+  ok(t.lines.some((l) => l.includes("check 1/2") && l.includes("pid 100")), "persist68: check 1 logs the answering pid");
+  ok(t.lines.some((l) => l.includes("check 2/2") && l.includes("pid 100")), "persist68: check 2 logs the answering pid");
+  ok(t.lines.some((l) => /restart: .*confirmed/.test(l) && !/NOT confirmed/.test(l)), "persist68: the confirmation is logged");
+
+  // Answered once, then vanished (the incident).
+  t = mk([A, null]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9", delayMs: 2000 }, t.deps);
+  eq(r.confirmed, false, "persist68: answered once then gone -> not confirmed");
+  ok(/pid 100/.test(r.reason) && /stopped answering/.test(r.reason), "persist68: the reason names the pid that vanished");
+  deepEq(t.sleeps, [2000], "persist68: an explicit delay is honoured");
+  ok(t.lines.some((l) => l.includes("check 2/2") && l.includes("no answer")), "persist68: the failed second check is logged");
+  ok(t.lines.some((l) => l.includes("NOT confirmed")), "persist68: the non-confirmation is logged");
+
+  // A different process answers the second check: a single
+  // response per check is not enough — it must be the SAME pid.
+  t = mk([A, B]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9" }, t.deps);
+  eq(r.confirmed, false, "persist68: a different pid on the second check -> not confirmed");
+  ok(/pid 100/.test(r.reason) && /pid 200/.test(r.reason), "persist68: the reason names both pids");
+
+  // Nothing answers the first check: no point waiting the delay.
+  t = mk([null]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9" }, t.deps);
+  eq(r.confirmed, false, "persist68: no answer on the first check -> not confirmed");
+  deepEq(t.sleeps, [], "persist68: no delay is spent when the first check already failed");
+  ok(/did not answer/.test(r.reason), "persist68: the reason says nothing answered");
+
+  // The wrong version answers.
+  t = mk([{ version: "9.9.8", pid: 100 }]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9" }, t.deps);
+  eq(r.confirmed, false, "persist68: another version answering -> not confirmed");
+  ok(/v9\.9\.8/.test(r.reason), "persist68: the reason names the answering version");
+  t = mk([A, { version: "9.9.8", pid: 100 }]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9" }, t.deps);
+  eq(r.confirmed, false, "persist68: another version on the second check -> not confirmed");
+
+  // An answer without a pid cannot prove it is the same process.
+  t = mk([{ version: "9.9.9", pid: null }]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9" }, t.deps);
+  eq(r.confirmed, false, "persist68: a pid-less answer -> not confirmed");
+  ok(/PID/.test(r.reason), "persist68: the reason says the pid is unknown");
+
+  // waitMs: the first check may poll for the server to come up
+  // (used after the retry start).
+  t = mk([null, null, A, A]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9", waitMs: 2000, intervalMs: 500 }, t.deps);
+  eq(r.confirmed, true, "persist68: the first check waits for the server within its budget");
+  deepEq(t.sleeps, [500, 500, 10000], "persist68: polling sleeps, then the persistence delay");
+  t = mk([null]);
+  r = await upd.confirmRestartPersisted({ version: "9.9.9", waitMs: 1000, intervalMs: 500 }, t.deps);
+  eq(r.confirmed, false, "persist68: the wait budget expiring -> not confirmed");
+  deepEq(t.sleeps, [500, 500], "persist68: the wait budget bounds the polling");
+
+  // settleRestart: first start persists -> confirmed, no retry.
+  let retries = 0;
+  t = mk([A, A], { retryStart: async () => { retries++; return "started"; } });
+  let s = await upd.settleRestart({ version: "9.9.9" }, t.deps);
+  eq(s.state, "confirmed", "settle68: a persisting first start is confirmed");
+  eq(s.pid, 100, "settle68: the serving pid is reported");
+  eq(s.message, null, "settle68: a confirmed restart carries no message");
+  eq(retries, 0, "settle68: no retry when the first start persisted");
+
+  // First start vanished, the retry persists -> recovered.
+  retries = 0;
+  t = mk([A, null, B, B], { retryStart: async () => { retries++; return "started"; } });
+  s = await upd.settleRestart({ version: "9.9.9" }, t.deps);
+  eq(s.state, "recovered", "settle68: a retry that persists is recorded as recovered");
+  eq(s.pid, 200, "settle68: the recovered pid is the retry's process");
+  eq(s.message, null, "settle68: a recovered restart carries no failure message");
+  eq(retries, 1, "settle68: exactly one retry");
+  ok(t.lines.some((l) => /retrying the start once/.test(l) && /autostart launcher/.test(l)), "settle68: the retry and its route are logged");
+  ok(t.lines.some((l) => /retry start result: started/.test(l)), "settle68: the retry start result is logged");
+  ok(t.lines.some((l) => /retry/.test(l) && /check 2\/2/.test(l) && /pid 200/.test(l)), "settle68: the retry's checks are logged with the pid");
+
+  // Nothing can be kept up: the update stays applied, the restart
+  // is reported as unconfirmed with a clear message.
+  retries = 0;
+  t = mk([A, null, B, null], { retryStart: async () => { retries++; return "started"; } });
+  s = await upd.settleRestart({ version: "9.9.9" }, t.deps);
+  eq(s.state, "unconfirmed", "settle68: a retry that also vanishes -> unconfirmed");
+  eq(s.pid, null, "settle68: no pid is claimed for an unconfirmed restart");
+  ok(s.message.startsWith("restart could not be confirmed"), "settle68: the message says the restart could not be confirmed");
+  ok(/pid 200/.test(s.message), "settle68: the message names what happened to the retry");
+  ok(/manually/.test(s.message), "settle68: the message tells the user what to do");
+  eq(retries, 1, "settle68: still exactly one retry");
+  ok(t.lines.some((l) => /could not be confirmed/.test(l)), "settle68: the unconfirmed outcome is logged");
+
+  // The retry start itself throwing must not lose the outcome.
+  t = mk([A, null, null], { retryStart: async () => { throw new Error("schtasks refused"); } });
+  s = await upd.settleRestart({ version: "9.9.9", retryWaitMs: 1000, intervalMs: 500 }, t.deps);
+  eq(s.state, "unconfirmed", "settle68: a throwing retry start -> unconfirmed, not a crash");
+  ok(t.lines.some((l) => /retry start failed: schtasks refused/.test(l)), "settle68: the retry start failure is logged");
+}
+
 (async () => {
   await httpTests();
+  await restartTests();
   fs.rmSync(tmp, { recursive: true, force: true });
   // --- applyOutcomeRecorded (Issue #32) ---------------------------------------------
 {
@@ -437,6 +584,22 @@ console.log(failures === 0 ? "\nALL UPDATE-CORE TESTS PASSED" : "\n" + failures 
   eq(upd.applyStalled(noHeartbeat, justNow + 11 * 60 * 1000), true, "stalled: heartbeat falls back to the start time (Issue #48)");
   ok(upd.formatUpdateResult(progResult, justNow + 11 * 60 * 1000).includes("stalled"), "result: format flags a stalled apply when now is given (Issue #48)");
   ok(!upd.formatUpdateResult(progResult).includes("stalled"), "result: format without now never claims stalled (Issue #48)");
+  // Issue #68: an apply whose files were swapped but whose server
+  // could not be kept up is still "updated" — the record carries
+  // the restart state separately, and status must surface the
+  // message instead of a bare success.
+  const unconfirmed = { ...okResult, restart: "unconfirmed",
+    message: "restart could not be confirmed: the server (pid 4242) answered once and then stopped answering; start browser-terminal manually" };
+  deepEq(upd.parseUpdateResult(JSON.stringify(unconfirmed)), { at: okResult.at, fromVersion: "0.3.2", toVersion: "0.3.3", outcome: "updated", restart: "unconfirmed", message: unconfirmed.message },
+         "result: the restart state round-trips (Issue #68)");
+  const unconfirmedLine = upd.formatUpdateResult(unconfirmed);
+  ok(unconfirmedLine.includes("v0.3.2 -> v0.3.3 succeeded"), "result: an unconfirmed restart still reports the update as succeeded (Issue #68)");
+  ok(unconfirmedLine.includes("restart could not be confirmed"), "result: status line surfaces the unconfirmed restart (Issue #68)");
+  ok(unconfirmedLine.includes("pid 4242"), "result: status line carries the recorded detail (Issue #68)");
+  eq(upd.formatUpdateResult({ ...okResult, restart: "confirmed" }), upd.formatUpdateResult(okResult),
+     "result: a confirmed restart formats as the plain success line (Issue #68)");
+  eq(upd.applyOutcomeRecorded({ ...unconfirmed, at: "2026-12-03T09:00:30.000Z" }, Date.parse("2026-12-03T09:00:00.000Z")), true,
+     "applyOutcome: an updated record with an unconfirmed restart is still a terminal outcome (Issue #68)");
   const mem = {};
   const fsImpl = { readFileSync: (p) => { if (!(p in mem)) throw new Error("nf"); return mem[p]; }, writeFileSync: (p, s) => { mem[p] = s; } };
   upd.writeUpdateResult(cfg, okResult, fsImpl);

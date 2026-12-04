@@ -66,7 +66,7 @@ AI エージェント（Claude Code、Codex など）に下のプロンプトを
 
 ## 6. 版数の読み方（重要・混同しやすい）
 - `node src/tray.js status` の `version:` は「ディスク上のコード」の版数（package.json の値）。
-- 稼働中サーバー自身の版数は `GET http://127.0.0.1:17337/version`（要 token。疎通確認と同じ Authorization ヘッダー）で読み、`{"name":"browser-terminal","version":"..."}` の version がそれ。
+- 稼働中サーバー自身の版数は `GET http://127.0.0.1:17337/version`（要 token。疎通確認と同じ Authorization ヘッダー）で読み、`{"name":"browser-terminal","version":"...","pid":...}` の version がそれ（pid は応答しているプロセスの PID。rc.23 以降）。
 - git のタグをチェックアウトした導入では、タグ名が v0.4.0-rc.7 のような RC でも package.json は基準版（例：0.4.0）のままで、status には `v0.4.0` と出る。これは正常（RC のサフィックスはリリースバンドル側にだけ刻まれる）。「ディスク版数＝タグの基準版」かつ「/version の版数＝同じ」であれば、そのタグのコードが動いていると判断する。
 - なお、RC チャンネル購読中（手順 8 の Developer mode）は、この基準版表示のままでも、同じ基準版の新しい RC（例：0.4.0 表示で 0.4.0-rc.9）がトレイ／`update apply` の更新として提供されるのが現行仕様（基準版チェックアウトはその版の RC サイクルの途中とみなす）。同基準版の RC があるはずなのに「up to date」と出る場合は、導入側の版がこの扱いより古い可能性があるので、手順 9 で最新のタグへ上げてから再確認する。
 - 確認：status の version と /version の version が一致すること（基準版への読み替え込み）。一致しなければ「古いプロセスが残っている」状態なので、`node src/tray.js stop` → `node src/tray.js start` で入れ替えてから再確認する。
@@ -113,6 +113,7 @@ AI エージェント（Claude Code、Codex など）に下のプロンプトを
 | セッション作成が `posix_spawnp failed.` で失敗する（HTTP は正常） | node-pty spawn-helper の実行権限喪失 | 手順 5 の再起動→再試行。それでも駄目なら起動ログと spawn-helper の権限一覧を添えて報告 |
 | ポート 17337 に接続できない | サーバー未起動、または別プロセスがポートを使用 | `node src/tray.js status` で状態確認。未起動なら手順 3 で起動。競合が疑われる場合はポート使用プロセスを特定して報告（勝手に kill しない） |
 | アップデートが `downloading` のまま進まず、結果が `in-progress` で止まる（rc.20 以前・Windows） | `fs.rmSync` の再帰削除がその環境の Node でプロセスごと落ちる（終了コード 0xC0000409、例外もログも残らない。Issue #48） | rc.21 以降で修正済み。壊れたアップデーターでは自己修復できないため、手順 9 の git 経由で rc.21 以降へ一度だけ上げてから、以降は製品アップデーターを使う |
+| status が `last update: ... succeeded — restart could not be confirmed: ...` と出て、server が stopped | アップデート自体は成功したが、入れ替え後のサーバーを起動し続けられなかった（rc.23 以降はこの状態を成功と分けて記録する。Issue #68） | 版は新しいものに入れ替わっているので、手順 3 で起動し直す。原因調査には設定ファイルと同じ場所の `update.log`（再起動の計画・起動した PID・各確認で応答した PID）と `tray.log`（アタッチした PID）を添えて報告する |
 
 ## 設定ファイルの場所（初回起動時に自動生成、権限 600）
 - macOS: ~/Library/Application Support/browser-terminal/config.toml

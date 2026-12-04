@@ -298,6 +298,11 @@ function parseUpdateResult(text) {
   // before phase records existed) parse to exactly the old shape.
   if (typeof obj.phase === 'string') out.phase = obj.phase;
   if (typeof obj.heartbeatAt === 'string') out.heartbeatAt = obj.heartbeatAt;
+  // Issue #68: whether the server was kept up after the swap is
+  // recorded separately from the update outcome ('confirmed' |
+  // 'recovered' | 'unconfirmed' | 'not-needed'). Older records
+  // have no such field and keep their shape.
+  if (typeof obj.restart === 'string') out.restart = obj.restart;
   out.message = typeof obj.message === 'string' ? obj.message : null;
   return out;
 }
@@ -339,7 +344,12 @@ function formatUpdateResult(result, nowMs) {
   if (!result) return null;
   const when = result.at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC').replace(/Z$/, ' UTC');
   if (result.outcome === 'updated') {
-    return `last update: v${result.fromVersion} -> v${result.toVersion} succeeded (${when})`;
+    // Issue #68: the update can succeed while the server could not
+    // be kept up afterwards. That is still "succeeded" — the new
+    // version is installed — but never a bare success: the record's
+    // message ("restart could not be confirmed: ...") rides along.
+    const note = result.message ? ` — ${result.message}` : '';
+    return `last update: v${result.fromVersion} -> v${result.toVersion} succeeded${note} (${when})`;
   }
   if (result.outcome === 'in-progress') {
     const phase = typeof result.phase === 'string' && result.phase ? ` in phase '${result.phase}'` : '';
@@ -628,6 +638,14 @@ function downloadToFile(url, destPath, opts) {
 // server is unreachable / unauthorized / an older build without the
 // endpoint. Never rejects.
 function fetchServerVersion(opts) {
+  return fetchServerIdentity(opts).then((id) => (id ? id.version : null));
+}
+
+// Who is answering on the port: { version, pid } from GET /version,
+// or null when nothing usable answers (same conditions as
+// fetchServerVersion). pid is null for a build older than Issue #68
+// that does not report it. Never rejects.
+function fetchServerIdentity(opts) {
   const host = opts.host && opts.host !== '0.0.0.0' ? opts.host : '127.0.0.1';
   const request = (opts.httpImpl || http).request;
   return new Promise((resolve) => {
@@ -655,7 +673,8 @@ function fetchServerVersion(opts) {
             if (res.statusCode !== 200) return finish(null);
             try {
               const obj = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-              finish(obj && typeof obj.version === 'string' ? obj.version : null);
+              if (!obj || typeof obj.version !== 'string') return finish(null);
+              finish({ version: obj.version, pid: Number.isInteger(obj.pid) && obj.pid > 0 ? obj.pid : null });
             } catch (_) {
               finish(null);
             }
@@ -674,6 +693,149 @@ function fetchServerVersion(opts) {
     req.on('error', () => finish(null));
     req.end();
   });
+}
+
+// ---------------------------------------------------------------------------
+// Restart persistence (Issue #68)
+// ---------------------------------------------------------------------------
+//
+// The first fully successful win32 self-update (rc.21 -> rc.22)
+// confirmed the new version on ONE /version answer, recorded
+// "updated", and seconds later nothing was serving — for 37 minutes.
+// One answer proves the new code can start, not that it stays up.
+// So after the swap is confirmed, the worker settles the restart:
+//
+//   - a restart counts as confirmed only when the SAME PID answers
+//     the target version on two checks spaced ~10s apart;
+//   - a restart that did not persist is retried ONCE, through the
+//     OS autostart unit when one is registered (the route that
+//     brings the app up at login, outside the worker's own spawn);
+//   - when nothing can be kept up, the update is still recorded as
+//     applied — it is — with a separate "restart could not be
+//     confirmed" message that status surfaces.
+//
+// Every check logs the answering PID, so "answered once, then
+// vanished" shows which process answered and when it stopped.
+//
+// Scope (agreed on the issue): this settles and RECORDS the
+// restart; it is not a supervisor. A server that dies after the
+// second check, or one that cannot be kept up at all, stays down
+// until the next start — instant restart after an abnormal exit
+// belongs to a process supervisor, not to the self-update.
+
+const RESTART_PERSIST_DELAY_MS = 10000;
+
+// The spacing of the two persistence checks. BT_RESTART_PERSIST_MS
+// overrides it (the e2e tests shorten it; the default is the
+// acceptance bar). Anything unparseable or negative is ignored.
+function restartPersistDelayMs(env) {
+  const raw = env ? env.BT_RESTART_PERSIST_MS : undefined;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return RESTART_PERSIST_DELAY_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return RESTART_PERSIST_DELAY_MS;
+  return Math.round(n);
+}
+
+// A /version identity as log text.
+function describeIdentity(id) {
+  if (!id) return 'no answer';
+  return `v${id.version}, pid ${id.pid === null || id.pid === undefined ? 'unknown' : id.pid}`;
+}
+
+// Is the server still there? Two checks, opts.delayMs apart
+// (default 10s); confirmed only when both answer opts.version from
+// the same known PID.
+//
+// opts: { version, delayMs?, label?, waitMs?, intervalMs? } —
+//   waitMs lets the FIRST check poll (every intervalMs, default
+//   500) for the target version to come up; used after a retry
+//   start. Without it the first check is a single request.
+// deps: { identify() -> Promise<{version, pid}|null>, sleep(ms), log(line) }
+// Resolves { confirmed, pid, first, second, reason }; never rejects
+// on a failed check (reason says why it is not confirmed).
+async function confirmRestartPersisted(opts, deps) {
+  const version = opts.version;
+  const delayMs = opts.delayMs !== undefined ? opts.delayMs : RESTART_PERSIST_DELAY_MS;
+  const intervalMs = opts.intervalMs !== undefined ? opts.intervalMs : 500;
+  const tag = opts.label ? `restart: ${opts.label}` : 'restart:';
+  const log = deps.log || (() => {});
+  const notConfirmed = (first, second, reason) => {
+    log(`${tag} NOT confirmed: ${reason}`);
+    return { confirmed: false, pid: null, first, second, reason };
+  };
+
+  let first = await deps.identify();
+  let waited = 0;
+  while ((!first || first.version !== version) && waited < (opts.waitMs || 0)) {
+    await deps.sleep(intervalMs);
+    waited += intervalMs;
+    first = await deps.identify();
+  }
+  log(`${tag} check 1/2: ${describeIdentity(first)}`);
+  if (!first) return notConfirmed(first, null, 'the server did not answer');
+  if (first.version !== version) {
+    return notConfirmed(first, null, `the server answered as v${first.version}, not v${version}`);
+  }
+  if (first.pid === null) {
+    return notConfirmed(first, null, 'the server did not report its PID, so the same process cannot be verified');
+  }
+
+  await deps.sleep(delayMs);
+  const second = await deps.identify();
+  log(`${tag} check 2/2 (after ${delayMs / 1000}s): ${describeIdentity(second)}`);
+  if (!second) {
+    return notConfirmed(first, second, `the server (pid ${first.pid}) answered once and then stopped answering`);
+  }
+  if (second.version !== version) {
+    return notConfirmed(first, second, `the server answered as v${second.version}, not v${version}, on the second check`);
+  }
+  if (second.pid !== first.pid) {
+    return notConfirmed(first, second,
+      `the answering process changed between the checks (pid ${first.pid} -> pid ${second.pid === null ? 'unknown' : second.pid})`);
+  }
+  log(`${tag} confirmed: pid ${first.pid} answered v${version} on both checks`);
+  return { confirmed: true, pid: first.pid, first, second, reason: null };
+}
+
+// Settle the restart of a confirmed apply: persistence check, one
+// retry, and the state to record.
+//
+// opts: { version, delayMs?, retryWaitMs?, intervalMs? }
+// deps: { identify, sleep, log, retryStart() -> Promise<string> }
+//   retryStart starts the app through the autostart launcher route
+//   and resolves to a short result text; it may reject.
+// Resolves { state, pid, message }:
+//   'confirmed'   the first start persisted
+//   'recovered'   it did not, the retry did
+//   'unconfirmed' nothing could be kept up; message (always starting
+//                 "restart could not be confirmed") goes into the
+//                 result record
+async function settleRestart(opts, deps) {
+  const log = deps.log || (() => {});
+  const base = { version: opts.version, delayMs: opts.delayMs, intervalMs: opts.intervalMs };
+  const first = await confirmRestartPersisted({ ...base, label: 'first start' }, deps);
+  if (first.confirmed) return { state: 'confirmed', pid: first.pid, message: null };
+
+  log(`restart: the server did not persist after the first start (${first.reason}); ` +
+    'retrying the start once via the autostart launcher route');
+  try {
+    log(`restart: retry start result: ${await deps.retryStart()}`);
+  } catch (e) {
+    log(`restart: retry start failed: ${e && e.message ? e.message : e}`);
+  }
+  const retry = await confirmRestartPersisted({
+    ...base,
+    label: 'retry',
+    waitMs: opts.retryWaitMs !== undefined ? opts.retryWaitMs : 10000,
+  }, deps);
+  if (retry.confirmed) {
+    log(`restart: recovered by the retry; pid ${retry.pid} is serving v${opts.version}`);
+    return { state: 'recovered', pid: retry.pid, message: null };
+  }
+  const message = `restart could not be confirmed: after one retry, ${retry.reason} ` +
+    `(first start: ${first.reason}) — the new version is installed; start browser-terminal manually (details: update.log)`;
+  log(`restart: could not be confirmed after one retry; the update itself stays applied (v${opts.version} is installed)`);
+  return { state: 'unconfirmed', pid: null, message };
 }
 
 // How many sessions with a live process does the running server
@@ -772,5 +934,11 @@ module.exports = {
   rcNumber,
   downloadToFile,
   fetchServerVersion,
+  fetchServerIdentity,
   fetchActiveSessionCount,
+  RESTART_PERSIST_DELAY_MS,
+  restartPersistDelayMs,
+  describeIdentity,
+  confirmRestartPersisted,
+  settleRestart,
 };

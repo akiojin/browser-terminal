@@ -195,16 +195,43 @@ function serverAgent(ctx) {
     { ...ctx.planOpts, uid: process.getuid ? process.getuid() : null }, modeDeps);
 }
 
-async function startServer(ctx) {
+// opts (all optional, Issue #68):
+//   log(line)     record the start step — the plan about to run,
+//                 the spawned PID, the result. The update worker
+//                 passes its update.log writer: the win32 incident's
+//                 restart spawn left no record at all (no plan, no
+//                 PID, no exit), so what killed the restarted server
+//                 could not be proven afterwards.
+//   label         prefix for those lines (default 'start').
+//   viaAutostart  delegate to the OS autostart unit whenever one is
+//                 registered (whatever it runs), instead of only for
+//                 the legacy server registration: the retry route
+//                 for a restart that did not persist. Without a
+//                 registered unit it falls back to the direct
+//                 launcher, and says so.
+async function startServer(ctx, opts) {
+  const o = opts || {};
+  const note = (m) => { if (o.log) o.log(`${o.label || 'start'}: ${m}`); };
   const state = await currentState(ctx);
-  if (state.serverState === 'running') return 'already running';
+  if (state.serverState === 'running') {
+    note('a server is already answering on the port; not starting another');
+    return 'already running';
+  }
+  let serviceInstalled = currentMode(ctx) === 'server';
+  if (o.viaAutostart) {
+    serviceInstalled = core.autostartLauncherRegistered(process.platform, ctx.planOpts, modeDeps);
+    note(serviceInstalled
+      ? 'route: the registered autostart unit'
+      : 'no autostart unit is registered; route: the direct launcher');
+  }
   const plan = core.serverControlPlan(process.platform, 'start', {
     ...ctx.planOpts,
     serverAgent: serverAgent(ctx),
-    serviceInstalled: currentMode(ctx) === 'server',
+    serviceInstalled,
     plistPath: servicePlan(process.platform, ctx.planOpts).filePath,
     port: state.port,
   });
+  note(`plan: ${core.describeStartPlan(plan)}`);
   await runCommands(plan.commands);
   if (plan.spawn) {
     // A spawn plan can carry a file to (re)write first — the
@@ -220,8 +247,21 @@ async function startServer(ctx) {
       stdio: ['ignore', fd, fd],
       cwd: REPO_DIR,
     });
+    if (o.log) {
+      // On win32 this is the launcher's PID (wscript.exe), not the
+      // app's: the app's own PID is what /version reports, logged
+      // by the confirmation and the persistence checks. An exit
+      // seen while the caller is still alive is recorded too — for
+      // the launcher that is normal (code 0 right away), for a
+      // directly spawned app it is the death the incident lacked.
+      note(child.pid === undefined ? 'spawn did not yield a pid' : `spawned pid ${child.pid}`);
+      child.on('error', (e) => note(`spawn error: ${e.message}`));
+      child.on('exit', (code, signal) => note(`spawned pid ${child.pid} exited (code ${code}, signal ${signal})`));
+    }
     child.unref();
     fs.closeSync(fd);
+  } else {
+    note('no process is spawned from here on this route; the service manager launches the app');
   }
   // The plan ran, but that only means the OS accepted the launch:
   // the started process can still die instantly (Issue #49's
@@ -229,7 +269,9 @@ async function startServer(ctx) {
   // port answers before claiming the start, and say so when it
   // does not — the log next to the config has the details.
   const up = await core.waitForServer({ host: ctx.cfg ? ctx.cfg.bind : undefined, port: state.port });
-  return up ? 'started' : 'started but not responding';
+  const result = up ? 'started' : 'started but not responding';
+  note(`start result: ${result}`);
+  return result;
 }
 
 async function stopServer(ctx) {
@@ -270,7 +312,10 @@ function copyToken(ctx) {
 // (old code kept in .update-backup) → restart the server → confirm
 // the server reports the new version on /version. Any failure before
 // the swap leaves the install untouched; a failure after it rolls
-// the backup back in and restarts the old server.
+// the backup back in and restarts the old server. Once the new
+// version is confirmed the apply is final; the restart is then
+// settled (same PID answering twice ~10s apart, one retry) and
+// recorded separately from the update outcome (Issue #68).
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -413,34 +458,72 @@ async function applyUpdate(ctx, log, recordPhase) {
     }
   } catch (e) {
     restoreFromBackup(entries);
-    if (wasRunning) await startServer(ctx).catch(() => {});
+    if (wasRunning) {
+      await startServer(ctx, { log: say, label: 'rollback restart' })
+        .catch((err) => say(`rollback restart: start failed: ${err.message}`));
+    }
     throw new Error(`file swap failed (${e.message}); the previous version was restored`);
   }
   phase('restarting', info.version);
   say(`v${info.version} installed; restarting the server`);
+  const identify = () => upd.fetchServerIdentity({
+    host: ctx.cfg ? ctx.cfg.bind : undefined,
+    port: ctx.cfg ? ctx.cfg.port : core.DEFAULT_PORT,
+    token: ctx.cfg ? ctx.cfg.token : '',
+  });
   let confirmed = !wasRunning;
   if (wasRunning) {
-    await startServer(ctx).catch(() => {});
+    // Issue #68: every part of the restart is logged — the plan and
+    // the spawned PID (startServer), then who answered.
+    await startServer(ctx, { log: say, label: 'restart' })
+      .catch((e) => say(`restart: start failed: ${e.message}`));
+    let answered = null;
     for (let i = 0; i < 20 && !confirmed; i++) {
-      const v = await upd.fetchServerVersion({
-        host: ctx.cfg ? ctx.cfg.bind : undefined,
-        port: ctx.cfg ? ctx.cfg.port : core.DEFAULT_PORT,
-        token: ctx.cfg ? ctx.cfg.token : '',
-      });
-      if (v === info.version) confirmed = true;
+      answered = await identify();
+      if (answered && answered.version === info.version) confirmed = true;
       else await sleep(500);
     }
+    say(confirmed
+      ? `restart: confirmation: v${info.version} answered (pid ${answered.pid === null ? 'unknown' : answered.pid})`
+      : `restart: confirmation FAILED: v${info.version} did not answer within 10s (last check: ${upd.describeIdentity(answered)})`);
+  } else {
+    say('restart: the server was not running before the update; nothing to restart');
   }
   if (!confirmed) {
+    say(`restart: rolling back to v${CURRENT_VERSION}`);
     await stopServer(ctx).catch(() => {});
     restoreFromBackup(entries);
-    if (wasRunning) await startServer(ctx).catch(() => {});
+    if (wasRunning) {
+      await startServer(ctx, { log: say, label: 'rollback restart' })
+        .catch((e) => say(`rollback restart: start failed: ${e.message}`));
+    }
     throw new Error(`the new server did not come up as v${info.version}; rolled back to v${CURRENT_VERSION}`);
   }
   upd.removeTreeSync(staging);
   upd.removeTreeSync(backup);
   upd.writeUpdateState(ctx.configPath, { lastCheckMs: Date.now(), latestVersion: null });
-  return { applied: true, version: info.version };
+  // Issue #68: one answer proved the new version can start — not
+  // that it stays up (on win32 it answered once and was gone
+  // seconds later, with "updated" already recorded). Settle the
+  // restart before the final record is written: the same PID must
+  // answer two checks ~10s apart; if not, the start is retried once
+  // through the autostart launcher route. The update is applied
+  // either way — from here on nothing rolls back — and the restart
+  // state is reported separately.
+  let restart = { state: 'not-needed', pid: null, message: null };
+  if (wasRunning) {
+    phase('confirming-restart', info.version);
+    restart = await upd.settleRestart(
+      { version: info.version, delayMs: upd.restartPersistDelayMs(process.env) },
+      {
+        identify,
+        sleep,
+        log: say,
+        retryStart: () => startServer(ctx, { log: say, label: 'restart retry', viaAutostart: true }),
+      },
+    );
+  }
+  return { applied: true, version: info.version, restart };
 }
 
 // Run the apply and persist its outcome (Issue #14): the caller's
@@ -479,8 +562,16 @@ async function applyUpdateRecorded(ctx, log) {
   try {
     const r = await applyUpdate(ctx, log, recordPhase);
     if (r.applied) {
+      // Issue #68: "the update succeeded" and "the server is back"
+      // are recorded separately. An unconfirmed restart is still an
+      // updated install; its message is what status surfaces.
       upd.writeUpdateResult(ctx.configPath, {
-        at: new Date().toISOString(), fromVersion, toVersion: r.version, outcome: 'updated', message: null,
+        at: new Date().toISOString(),
+        fromVersion,
+        toVersion: r.version,
+        outcome: 'updated',
+        restart: r.restart.state,
+        message: r.restart.message,
       });
     }
     return r;
@@ -581,9 +672,20 @@ async function runHeadless(args) {
           console.log('the result is recorded — check with: node src/tray.js status');
           return;
         }
-        const r = await applyUpdateRecorded(ctx, (m) => console.log(m));
+        // The worker's lines land in update.log; each carries its
+        // time, so the restart record shows not just which process
+        // answered but when (Issue #68).
+        const r = await applyUpdateRecorded(ctx, (m) => console.log(`[${new Date().toISOString()}] ${m}`));
         if (r.applied) {
-          console.log(`updated to v${r.version}; the server was restarted on the new version`);
+          if (r.restart.state === 'unconfirmed') {
+            console.log(`updated to v${r.version}, but the ${r.restart.message}`);
+          } else if (r.restart.state === 'not-needed') {
+            console.log(`updated to v${r.version}; the server was not running, so nothing was restarted`);
+          } else if (r.restart.state === 'recovered') {
+            console.log(`updated to v${r.version}; the server was restarted on the new version (the first start did not persist; one retry did)`);
+          } else {
+            console.log(`updated to v${r.version}; the server was restarted on the new version`);
+          }
           console.log('note: a tray icon already running still uses the old code — quit and relaunch it to pick up the new tray');
         } else if (r.availability === 'no-asset') {
           console.log(`v${r.info.version} exists but its release has no installable bundle (${upd.codeBundleAssetName(r.info.version)})`);
@@ -675,6 +777,13 @@ function logTray(ctx, message) {
   try {
     fs.appendFileSync(trayLogPath(ctx), `${line}\n`);
   } catch (_) { /* the stderr line already happened */ }
+}
+
+// Who this process is, for the tray attach lines (Issue #68): an
+// update replaces the app, and without the PID a tray.log line
+// could not be attributed to the old or the new instance.
+function trayProcessTag() {
+  return core.processTag({ pid: process.pid, ppid: process.ppid, execPath: process.execPath, installDir: REPO_DIR });
 }
 
 function createBackend(ctx) {
@@ -902,13 +1011,16 @@ async function attachTrayGui(opts) {
     b.onClick(dispatchClick);
     b.onExit(() => {
       if (quitting || generation !== backendGeneration) return;
-      logTray(ctx, 'tray: the helper exited; the server keeps running without the tray for now');
+      logTray(ctx, `tray: the helper exited (app pid=${process.pid}); the server keeps running without the tray for now`);
       if (trayRestarted) return;
       trayRestarted = true;
       setTimeout(() => {
         if (quitting) return;
         startBackend()
-          .then(() => refresh().catch(() => {}))
+          .then(() => {
+            logTray(ctx, `tray: gui re-attached after the helper exit (${trayProcessTag()})`);
+            return refresh().catch(() => {});
+          })
           .catch((e) => logTray(ctx, `tray: restart failed (${e.message}); continuing without the tray`));
       }, 2000);
     });
@@ -918,7 +1030,10 @@ async function attachTrayGui(opts) {
   try {
     await startBackend();
   } catch (e) {
-    console.error(`tray: failed to start (${e.message}); the server is unaffected`);
+    // Into tray.log, not only stderr (Issue #68): a new instance
+    // whose helper never became ready used to leave no trace in the
+    // file at all, which reads exactly like "no new instance".
+    logTray(ctx, `tray: failed to start (${e.message}); the server is unaffected (${trayProcessTag()})`);
     return { attached: false, quit: async () => {} };
   }
   console.log('tray: started with the server (same process; Quit stops both)');
@@ -929,7 +1044,9 @@ async function attachTrayGui(opts) {
   // broken" were indistinguishable. This line's presence in the
   // file — at a path this line names — settles which world the
   // next incident happens in before it happens.
-  logTray(ctx, `tray: gui attached (tray log: ${trayLogPath(ctx)})`);
+  // The line also says WHICH process attached — pid, parent pid,
+  // exe and install path (Issue #68).
+  logTray(ctx, `tray: gui attached (${trayProcessTag()}; tray log: ${trayLogPath(ctx)})`);
 
   timer = setInterval(() => { refresh().catch((e) => logTray(ctx, `tray refresh failed: ${e.message}`)); }, 5000);
   checkTimer = setInterval(() => { runScheduledCheck().catch(() => {}); }, 60000);

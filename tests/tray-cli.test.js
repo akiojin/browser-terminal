@@ -220,7 +220,35 @@ async function headlessSuite() {
 // ---------------------------------------------------------------------------
 // Part 2: update flow against a copied install + stub releases server
 // ---------------------------------------------------------------------------
-function makeBundle(dir, version, { brokenServer = false, omitTray = false } = {}) {
+// Test fixture for Issue #68, appended to a bundle's server.js: the
+// app exits shortly after its first /version answer — the incident's
+// "answered once, then vanished". Keyed to the answer rather than
+// to a timer from startup, so the worker's confirmation always sees
+// the server first, however slow the machine. mode "once" dies only
+// the first time (the marker file remembers), "always" on every run.
+function dieAfterAnswerFixture(mode, marker) {
+  return `
+;(() => {
+  const original = sendJson;
+  let armed = false;
+  sendJson = function (res, code, obj) {
+    const out = original(res, code, obj);
+    if (!armed && obj && obj.name === 'browser-terminal' && typeof obj.version === 'string') {
+      const once = ${JSON.stringify(mode === "once")};
+      const marker = ${JSON.stringify(marker || "")};
+      if (!once || !require('fs').existsSync(marker)) {
+        armed = true;
+        if (once) require('fs').writeFileSync(marker, 'died once\\n');
+        setTimeout(() => process.exit(1), 700);
+      }
+    }
+    return out;
+  };
+})();
+`;
+}
+
+function makeBundle(dir, version, { brokenServer = false, omitTray = false, dieMode = null, dieMarker = null } = {}) {
   const bdir = fs.mkdtempSync(path.join(os.tmpdir(), "bt-bundle-"));
   fs.mkdirSync(path.join(bdir, "src"), { recursive: true });
   fs.writeFileSync(path.join(bdir, "package.json"), JSON.stringify({ name: "browser-terminal", version }, null, 2));
@@ -228,7 +256,8 @@ function makeBundle(dir, version, { brokenServer = false, omitTray = false } = {
   fs.writeFileSync(path.join(bdir, "README.md"), `bundle ${version}\n`);
   fs.writeFileSync(path.join(bdir, "src", "server.js"),
     brokenServer ? "throw new Error('broken bundle server');\n"
-                 : fs.readFileSync(path.join(REPO, "src", "server.js"), "utf8"));
+                 : fs.readFileSync(path.join(REPO, "src", "server.js"), "utf8") +
+                   (dieMode ? dieAfterAnswerFixture(dieMode, dieMarker) : ""));
   if (!omitTray) fs.copyFileSync(path.join(REPO, "src", "tray.js"), path.join(bdir, "src", "tray.js"));
   // The rest of src/ must come along or the swapped server cannot run.
   for (const f of fs.readdirSync(path.join(REPO, "src"))) {
@@ -319,6 +348,17 @@ async function updateSuite() {
       return (await res.json()).version;
     } catch (_) { return null; }
   };
+  const serverPid = async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/version?token=cli-test-token`);
+      if (res.status !== 200) return null;
+      return (await res.json()).pid;
+    } catch (_) { return null; }
+  };
+  const readResult = () => {
+    try { return JSON.parse(fs.readFileSync(path.join(cfgDir, "update-result.json"), "utf8")); }
+    catch (_) { return null; }
+  };
 
   try {
     // check: no releases at all (stub 404s)
@@ -384,6 +424,30 @@ async function updateSuite() {
     eq(await serverVersion(), "9.9.10", "update: restarted server reports 9.9.10");
     serverChild = null; // the apply restarted it; find it via the port from here on
 
+    // Issue #68: the restart step is no longer silent. The worker
+    // logs what it is about to run, the PID it spawned, the
+    // confirmation, and both persistence checks (default spacing:
+    // 10s) with the answering PID — which must be the process that
+    // is actually serving now. The record carries the restart state
+    // separately from the update outcome.
+    {
+      const out = r.stdout;
+      ok(/restart: plan: .*spawn/.test(out) && out.includes(copyTray), "restart68: the spawn plan is logged with its command");
+      ok(/restart: spawned pid \d+/.test(out), "restart68: the spawned pid is logged");
+      ok(/restart: start result: started/.test(out), "restart68: the start result is logged");
+      const conf = out.match(/restart: confirmation: v9\.9\.10 answered \(pid (\d+)\)/);
+      ok(conf, "restart68: the confirmation is logged with the answering pid");
+      const c1 = out.match(/check 1\/2: v9\.9\.10, pid (\d+)/);
+      const c2 = out.match(/check 2\/2 \(after 10s\): v9\.9\.10, pid (\d+)/);
+      ok(c1 && c2, "restart68: both persistence checks are logged, 10s apart");
+      eq(c1 && c2 && c1[1], c2 && c2[1], "restart68: the same pid answered both checks");
+      eq(c2 && Number(c2[1]), await serverPid(), "restart68: the logged pid is the process serving now");
+      const rec = readResult();
+      eq(rec && rec.outcome, "updated", "restart68: the record says updated");
+      eq(rec && rec.restart, "confirmed", "restart68: the record says the restart was confirmed");
+      eq(rec && rec.message, null, "restart68: a confirmed restart carries no message");
+    }
+
     // digest mismatch: refused before anything changes.
     const bBad = makeBundle(bundleDir, "9.9.11");
     latest = { tag: "9.9.11", bundle: bBad, digestOverride: "0".repeat(64) };
@@ -433,6 +497,62 @@ async function updateSuite() {
     const rbResult = JSON.parse(fs.readFileSync(path.join(cfgDir, "update-result.json"), "utf8"));
     eq(rbResult.outcome, "failed", "update: rollback recorded as failed");
 
+    // Issue #68, the incident itself: the restarted server answers
+    // once and then vanishes. With the first start dying and the
+    // retry surviving, the worker must notice (second check, same
+    // PID required), retry the start once, and record the restart
+    // as recovered — with the retry and its outcome in the log.
+    const fastPersist = { BT_RESTART_PERSIST_MS: "2500" };
+    const bOnce = makeBundle(bundleDir, "9.9.15", { dieMode: "once", dieMarker: path.join(tmp, "died-once.marker") });
+    latest = { tag: "9.9.15", bundle: bOnce };
+    r = await runTray(copyTray, ["update", "apply", "--update-worker", "--config", cfgPath],
+      { home, env: { ...env, ...fastPersist }, timeout: 120000 });
+    eq(r.status, 0, "restart68: an apply whose first start vanished still exits 0");
+    ok(fs.existsSync(path.join(tmp, "died-once.marker")), "restart68: the first start really died after answering");
+    ok(/check 2\/2 \(after 2\.5s\): no answer/.test(r.stdout), "restart68: the second check sees the server gone");
+    ok(/retrying the start once via the autostart launcher route/.test(r.stdout), "restart68: the retry is logged");
+    ok(/restart retry: plan: /.test(r.stdout) && /restart retry: spawned pid \d+/.test(r.stdout),
+       "restart68: the retry logs its own plan and spawned pid");
+    {
+      const firstPid = (r.stdout.match(/first start check 1\/2: v9\.9\.15, pid (\d+)/) || [])[1];
+      const retryPid = (r.stdout.match(/retry check 2\/2 \(after 2\.5s\): v9\.9\.15, pid (\d+)/) || [])[1];
+      ok(firstPid && retryPid && firstPid !== retryPid, "restart68: the log shows which pid answered before and after the retry");
+      eq(Number(retryPid), await serverPid(), "restart68: the recovered pid is the process serving now");
+      const rec = readResult();
+      eq(rec && rec.outcome, "updated", "restart68: a recovered restart is recorded as updated");
+      eq(rec && rec.restart, "recovered", "restart68: the record says the restart needed the retry");
+      eq(await serverVersion(), "9.9.15", "restart68: the server is serving the new version after the retry");
+    }
+
+    // Nothing can be kept up: every start answers once and dies.
+    // The update itself succeeded (no rollback: the new version was
+    // confirmed), so the record still says updated — but it carries
+    // "restart could not be confirmed", and status surfaces it.
+    const bAlways = makeBundle(bundleDir, "9.9.16", { dieMode: "always" });
+    latest = { tag: "9.9.16", bundle: bAlways };
+    r = await runTray(copyTray, ["update", "apply", "--update-worker", "--config", cfgPath],
+      { home, env: { ...env, ...fastPersist }, timeout: 120000 });
+    eq(r.status, 0, "restart68: an apply whose server cannot be kept up still exits 0 (the update applied)");
+    ok(r.stdout.includes("updated to v9.9.16"), "restart68: the worker still reports the update");
+    ok(r.stdout.includes("restart could not be confirmed"), "restart68: the worker says the restart could not be confirmed");
+    ok(!r.stdout.includes("the server was restarted on the new version"), "restart68: no claim of a successful restart");
+    eq(installVersion(), "9.9.16", "restart68: no rollback — the new version stays installed");
+    {
+      const rec = readResult();
+      eq(rec && rec.outcome, "updated", "restart68: the record still says the update succeeded");
+      eq(rec && rec.toVersion, "9.9.16", "restart68: the record names the installed version");
+      eq(rec && rec.restart, "unconfirmed", "restart68: the record marks the restart as unconfirmed");
+      ok(rec && typeof rec.message === "string" && rec.message.startsWith("restart could not be confirmed"),
+         "restart68: the record carries the restart-could-not-be-confirmed message");
+      const down = await waitFor(async () => ((await serverVersion()) === null ? true : null), 5000);
+      ok(down, "restart68: indeed nothing is serving");
+      r = await runCopy(["status"]);
+      ok(r.stdout.includes("-> v9.9.16 succeeded"), "restart68: status still reports the update as succeeded");
+      ok(r.stdout.includes("restart could not be confirmed"), "restart68: status surfaces the unconfirmed restart");
+      ok(r.stdout.includes("server: stopped"), "restart68: status shows the stopped server next to it");
+      ok(fs.readFileSync(path.join(cfgDir, "update.log"), "utf8").length > 0, "restart68: update.log exists for the detached path");
+    }
+
     // check against a dead releases endpoint -> exit 1 (no news is
     // only for the tray's background check; the CLI surfaces it).
     r = await runTray(copyTray, ["update", "--config", cfgPath],
@@ -440,7 +560,9 @@ async function updateSuite() {
     eq(r.status, 1, "update: unreachable releases endpoint exits 1");
   } finally {
     // Whatever server the applies left running must not outlive us.
+    // The restarts spawn the app as tray.js, so match both entries.
     spawnSync("pkill", ["-f", path.join(install, "src", "server.js")]);
+    spawnSync("pkill", ["-f", path.join(install, "src", "tray.js")]);
     if (serverChild) { try { serverChild.kill("SIGTERM"); } catch (_) {} }
     stub.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -529,6 +651,8 @@ async function guiSuite() {
     {
       const guiTrayLog = fs.readFileSync(path.join(cfgDir, "tray.log"), "utf8");
       ok(guiTrayLog.includes("tray: gui attached"), "gui: tray.log carries the startup line (Issue #50)");
+      ok(/tray: gui attached \(pid=\d+ ppid=\d+ exe=\S+ install=\S+;/.test(guiTrayLog),
+         "gui: the attach line carries pid, parent pid, exe and install path (Issue #68)");
       ok(guiTrayLog.includes("tray click received") && guiTrayLog.includes("btId=channel"),
          "gui: clicks are recorded in tray.log before dispatch (Issue #50)");
       ok(guiTrayLog.includes("tray action start: channel") && guiTrayLog.includes("tray action done: channel"),
