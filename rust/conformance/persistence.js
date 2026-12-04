@@ -105,12 +105,23 @@ const CHECKS = [
   },
   {
     id: 'X02', title: 'a save is atomic and keeps the previous generation: sessions.json.bak, no tmp file left',
-    async run({ s }) {
+    async run(ctx) {
+      const { s } = ctx;
       await sleep(1500); // past the save timer: nothing is in flight
-      const bak = readStore(s.dir, 'sessions.json.bak');
-      assert(bak, `sessions.json.bak is missing or unreadable (files: ${storeFiles(s.dir).join(', ')})`);
-      assertEq(Object.keys(bak.store), ['version', 'sessions'], 'the backup is a store too');
+      const before = fs.readFileSync(path.join(s.dir, 'sessions.json'));
+      // One more save, with different content: a rename.
+      assertEq((await request(s, 'PATCH', `/sessions/${ctx.a}`, { body: { name: 'kept-name-2' } })).status, 200, 'rename');
+      const saved = await pollFor(() => readStore(s.dir),
+        (st) => st.sessions.some((r) => r.id === ctx.a && r.user_name === 'kept-name-2'), 15000);
+      assert(saved.ok, 'the rename was not saved');
+      await sleep(300);
+      // The backup is the generation that save replaced — not a copy of
+      // the new one, not something older.
+      const bak = fs.readFileSync(path.join(s.dir, 'sessions.json.bak'));
+      assert(bak.equals(before), `sessions.json.bak (${bak.length} bytes) is not the previous sessions.json (${before.length} bytes)`);
+      assert(!bak.equals(fs.readFileSync(path.join(s.dir, 'sessions.json'))), 'the backup differs from the current store');
       assertEq(storeFiles(s.dir), ['sessions.json', 'sessions.json.bak'], 'store files in the config directory');
+      ctx.listed = await (await request(s, 'GET', '/sessions')).json();
     },
   },
   {
@@ -137,7 +148,7 @@ const CHECKS = [
       assertEq(c.frames.slice(0, 3).map((f) => f.kind), ['text', 'binary', 'text'], 'first three frame kinds');
       const hello = JSON.parse(c.frames[0].data);
       assertEq([hello.id, hello.name, hello.user_name, hello.restored, hello.alive],
-        [ctx.a, 'shell-1', 'kept-name', true, true], 'hello fields');
+        [ctx.a, 'shell-1', 'kept-name-2', true, true], 'hello fields');
       assertEq(c.frames[2].data, '{"type":"replay_end","restored":true}', 'replay_end text');
       const replay = c.frames[1].data.toString('utf8');
       assertEq(count(replay, MARKER_TEXT), 1, 'marker count');
@@ -197,7 +208,8 @@ const CHECKS = [
       const c = await wsOpen(s, { session: ctx.a });
       await c.waitFor((x) => x.frames.length >= 3);
       const replay = c.frames[1].data.toString('utf8');
-      assert(replay.indexOf('persist21') < replay.indexOf('again22'), 'both runs are in the history, in order');
+      const [first, second] = [replay.indexOf('persist21'), replay.indexOf('again22')];
+      assert(first >= 0 && second > first, `both runs are in the history, in order (at ${first} and ${second})`);
       assertEq(count(replay, MARKER_TEXT), 2, 'markers: one per restart');
       assertEq(c.count('replay_end'), 1, 'replay_end');
       c.close();

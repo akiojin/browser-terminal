@@ -358,16 +358,17 @@ const MAIN_CHECKS = [
     id: 'P22', title: 'audit log: lines typed in text frames are recorded by session label; binary input is not',
     async run({ s }) {
       const want = ["echo ('bt'+'RT'+(40+2))", "echo ('pl'+'ain'+(1+1))", 'exit'];
+      // The last line typed in the run (P20, the named session) is waited
+      // for too: the log is then complete up to it.
+      const named = (l) => l.session === 'named-tab' && l.via === 'ws' && l.text === "echo ('only'+'-B'+(6+6))";
       const got = await pollFor(() => readAudit(s.dir),
-        (lines) => want.every((w) => lines.some((l) => l.session === 'shell-1' && l.via === 'ws' && l.text === w)), 5000);
+        (lines) => lines.some(named) &&
+          want.every((w) => lines.some((l) => l.session === 'shell-1' && l.via === 'ws' && l.text === w)), 5000);
       const lines = got.value;
-      assert(got.ok, `missing typed lines; the log has: ${JSON.stringify(lines.map((l) => l.raw)).slice(0, 600)}`);
+      assert(got.ok, `missing typed lines; the log has: ${JSON.stringify(lines.map((l) => l.raw)).slice(0, 900)}`);
       for (const l of lines) assert(AUDIT_LINE.test(l.raw), `not an audit line: ${JSON.stringify(l.raw)}`);
       // P09 sent this one as a BINARY frame: typed into the shell, not logged.
       assert(!lines.some((l) => l.text.includes("'bin'+'ary'")), 'binary-frame input was logged');
-      // P20's second session logs under its own label.
-      assert(lines.some((l) => l.session === 'named-tab' && l.via === 'ws' && l.text === "echo ('only'+'-B'+(6+6))"),
-        'the named session logged under its label');
       return `${lines.length} lines`;
     },
   },
@@ -497,10 +498,15 @@ const API_CHECKS = [
   },
   {
     id: 'A06', title: 'audit log: API commands are recorded by session label (via=api)',
-    async run({ s }) {
+    async run({ s, id }) {
+      // A command sent now is logged after everything A05 did: once its
+      // line is there, a refused command would be there too.
+      const last = "echo ('la'+'st')";
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: id, command: last } })).status, 200, 'the closing command');
       const got = await pollFor(() => readAudit(s.dir),
         (lines) => lines.some((l) => l.session === 'agent-1' && l.via === 'api' && l.text === AGENT_COMMAND)
-          && lines.some((l) => l.session === 'shell-2' && l.via === 'api' && l.text === 'exit'), 5000);
+          && lines.some((l) => l.session === 'shell-2' && l.via === 'api' && l.text === 'exit')
+          && lines.some((l) => l.session === 'agent-1' && l.via === 'api' && l.text === last), 5000);
       assert(got.ok, `missing API lines; the log has: ${JSON.stringify(got.value.map((l) => l.raw)).slice(0, 600)}`);
       for (const l of got.value) assert(AUDIT_LINE.test(l.raw), `not an audit line: ${JSON.stringify(l.raw)}`);
       // The refused commands (unknown / exited session) are not in the log.

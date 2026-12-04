@@ -1,9 +1,9 @@
 # Phase 1, slice 2 — persistence & restore, agent API, audit log, Rust CI
 
 Branch: `feature/rust-persistence` (from develop, after PR #75). Design
-sources: `specs/BT-003-session-persistence.md`, `specs/BT-006-config-and-
-compatibility.md`, `specs/BT-008-conformance-and-verification.md`, and the
-slice-1 code in `rust/` (the coordinator already contains the restore
+sources: `specs/BT-003-session-persistence.md`,
+`specs/BT-006-config-and-compatibility.md`,
+`specs/BT-008-conformance-and-verification.md`, and the slice-1 code in `rust/` (the coordinator already contains the restore
 plan/execute split and a dev-only restore flag — this slice makes restore
 a normal-startup behaviour and removes the dev flag's special status).
 

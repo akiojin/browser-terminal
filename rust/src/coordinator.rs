@@ -479,6 +479,10 @@ pub struct Core {
     restore_executed: bool,
     /// When the delayed save is due, while one is pending.
     persist_due: Option<Instant>,
+    /// The store was unusable and could not be preserved: nothing is
+    /// saved in this run, because the first save would move that file over
+    /// the backup and the second would drop it (Issue #61).
+    saves_blocked: bool,
 }
 
 /// 8 hex characters, the Node server's id format.
@@ -498,6 +502,7 @@ impl Core {
             id_source: Box::new(random_session_id),
             restore_executed: false,
             persist_due: None,
+            saves_blocked: false,
         }
     }
 
@@ -511,7 +516,7 @@ impl Core {
     /// here, in order with every other state change; writing it is the
     /// disk thread's work.
     fn persist_now(&mut self) {
-        if !self.restore_executed {
+        if !self.restore_executed || self.saves_blocked {
             return;
         }
         let Some(target) = &self.cfg.store else { return };
@@ -521,7 +526,7 @@ impl Core {
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
     /// arrives in bursts, and one save covers a burst.
     fn schedule_persist(&mut self) {
-        if self.restore_executed && self.cfg.store.is_some() && self.persist_due.is_none() {
+        if self.restore_executed && !self.saves_blocked && self.cfg.store.is_some() && self.persist_due.is_none() {
             self.persist_due = Some(Instant::now() + PERSIST_DELAY);
         }
     }
@@ -880,6 +885,10 @@ impl Core {
                 if reading.needs_quarantine { store::quarantine_store(&reading.path, chrono::Utc::now()) } else { None };
             if let Some(line) = store::load_failure_line(&reading, quarantined_to.as_deref()) {
                 report(self, line);
+            }
+            if reading.needs_quarantine && quarantined_to.is_none() {
+                self.saves_blocked = true;
+                report(self, store::saves_off_line());
             }
             restored = self.execute_restore(reading.plan.clone());
             report(self, store::restored_line(&reading, restored));
@@ -1668,6 +1677,42 @@ mod tests {
                 format!("session=server\tvia=server\tsession persistence: restored 1 session(s) from {}", p.store().display()),
             ]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_store_that_cannot_be_preserved_is_never_saved_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("old00001", "shell-3", b"backup\r\n")]).unwrap();
+        store::save_store(&p.store(), &[stored_record("new00001", "shell-4", b"newer\r\n")]).unwrap();
+        let original = std::fs::read(p.store()).unwrap();
+        let backup = std::fs::read(store::backup_path(&p.store())).unwrap();
+        // Another process holds the store open and shares nothing: it can
+        // be neither read, nor moved, nor copied.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(p.store()).unwrap();
+
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 1);
+        assert_eq!(rig.list()[0].id, "old00001", "restored from the backup");
+        let lines = p.audit_lines();
+        assert!(lines[0].contains("could not load sessions.json (read: "), "{lines:?}");
+        assert!(lines[0].ends_with("; WARNING: the original file could not be preserved"), "{lines:?}");
+        assert!(lines[1].contains("saving is OFF for this run"), "{lines:?}");
+
+        // The other process lets go. Whatever happens in this run, the
+        // file that could not be preserved and its backup stay as they are.
+        drop(held);
+        rig.attach_new();
+        rig.core.rename("old00001", Some("x".into()));
+        rig.output(0, b"output");
+        assert_eq!(rig.core.persist_due(), None);
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::Shutdown { reply });
+        p.disk.flush();
+        assert_eq!(std::fs::read(p.store()).unwrap(), original);
+        assert_eq!(std::fs::read(store::backup_path(&p.store())).unwrap(), backup);
+        assert_eq!(p.files(), ["audit.log", "sessions.json", "sessions.json.bak"]);
     }
 
     #[test]

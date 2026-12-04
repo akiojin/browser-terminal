@@ -105,13 +105,18 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
   const deadline = Date.now() + 30000;
   while (!out.includes('listening') && !exitInfo && Date.now() < deadline) await sleep(50);
   while (out.includes('listening') && !exitInfo && Date.now() < deadline) {
-    let res = null;
-    try { res = await request(s, 'GET', '/sessions'); } catch (_) { /* not accepting yet */ }
-    if (res) {
+    // The deadline covers the answer's body too; an answer that stalls or
+    // is not a list is a failed attempt, not a hang or a stray exception.
+    try {
+      const res = await request(s, 'GET', '/sessions', { signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
       s.startup.statuses.push(res.status);
-      if (res.status === 200) { s.startup.firstList = await res.json(); break; }
-      await res.arrayBuffer();
-    }
+      if (res.status === 200) {
+        const list = await res.json();
+        if (Array.isArray(list)) { s.startup.firstList = list; break; }
+      } else {
+        await res.arrayBuffer();
+      }
+    } catch (_) { /* not accepting yet, or the answer broke off */ }
     await sleep(20);
   }
   if (!s.startup.firstList) {
@@ -170,7 +175,7 @@ async function pollFor(read, pred, timeoutMs = 15000) {
 }
 
 // fetch wrapper. `auth`: 'bearer' | 'bare' | 'query' | 'none' | a literal header value.
-function request(s, method, p, { auth = 'bearer', body, headers = {} } = {}) {
+function request(s, method, p, { auth = 'bearer', body, headers = {}, signal } = {}) {
   let url = s.base + p;
   const h = { ...headers };
   if (auth === 'bearer') h.Authorization = `Bearer ${s.token}`;
@@ -178,7 +183,7 @@ function request(s, method, p, { auth = 'bearer', body, headers = {} } = {}) {
   else if (auth === 'query') url += (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(s.token);
   else if (auth !== 'none') h.Authorization = auth;
   if (body !== undefined) h['Content-Type'] = 'application/json';
-  return fetch(url, { method, headers: h, body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)) });
+  return fetch(url, { method, headers: h, signal, body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)) });
 }
 
 const ESC = '\x1b';

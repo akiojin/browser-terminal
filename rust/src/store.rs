@@ -100,7 +100,25 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
         options.mode(0o600);
     }
     use std::io::Write;
-    options.open(path)?.write_all(text.as_bytes())
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    // On disk before it replaces the store: the rename is atomic, but
+    // without this a power loss right after it can leave the new name
+    // pointing at data that never reached the disk.
+    file.sync_all()
+}
+
+/// Make a rename in `path`'s directory durable (POSIX: the directory entry
+/// is separate data). Best effort; Windows has no equivalent to call.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Atomic save: write a sibling tmp file, then rename it over the target,
@@ -122,6 +140,7 @@ pub fn save_store(path: &Path, records: &[Record]) -> io::Result<()> {
         }
         return Err(e);
     }
+    sync_parent_dir(path);
     Ok(())
 }
 
@@ -259,6 +278,17 @@ pub fn load_failure_line(reading: &StoreReading, quarantined_to: Option<&Path>) 
         None => format!("{reason}; WARNING: the original file could not be preserved"),
     };
     Some(OutcomeLine { problem: true, text })
+}
+
+/// The line reporting that an unusable store could be neither moved aside
+/// nor copied, and what that means for this run.
+pub fn saves_off_line() -> OutcomeLine {
+    OutcomeLine {
+        problem: true,
+        text: "session persistence: saving is OFF for this run: a save would replace the sessions.json that could \
+               not be preserved (and then its backup); sessions changed in this run are not saved"
+            .to_string(),
+    }
 }
 
 /// The line reporting how many sessions were restored, and from where.

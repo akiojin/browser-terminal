@@ -71,6 +71,12 @@ pub struct LineAudit {
     buf: String,
 }
 
+/// The most of one unfinished line that is kept. Input without a line end
+/// (a huge paste, a client that never sends one) would otherwise grow the
+/// buffer for as long as the connection lives. What is typed past this is
+/// still typed into the shell; the entry holds the line's first part.
+pub const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
+
 impl LineAudit {
     /// Take in typed text; returns the lines it completed.
     pub fn feed(&mut self, text: &str) -> Vec<String> {
@@ -82,7 +88,7 @@ impl LineAudit {
                 }
             } else if ch == '\x7f' {
                 self.buf.pop();
-            } else if !ch.is_control() {
+            } else if !ch.is_control() && self.buf.len() + ch.len_utf8() <= MAX_AUDIT_LINE_BYTES {
                 self.buf.push(ch);
             }
         }
@@ -118,6 +124,20 @@ mod tests {
         assert_eq!(state.feed("a\r\nb\r"), ["a", "b"]);
         // DEL on an empty line is harmless.
         assert_eq!(state.feed("\x7f\x7fok\r"), ["ok"]);
+    }
+
+    #[test]
+    fn an_endless_line_is_kept_only_up_to_the_limit() {
+        let mut state = LineAudit::default();
+        for _ in 0..40 {
+            assert!(state.feed(&"日本語x".repeat(1000)).is_empty());
+        }
+        let lines = state.feed("\r");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= MAX_AUDIT_LINE_BYTES && lines[0].len() > MAX_AUDIT_LINE_BYTES - 4);
+        assert!(lines[0].starts_with("日本語x日本語x"));
+        // The next line starts clean.
+        assert_eq!(state.feed("ls\r"), ["ls"]);
     }
 
     #[test]

@@ -85,7 +85,9 @@ async function main() {
   const { only, server } = parseArgs(process.argv.slice(2));
   const want = (name) => !only || only === name;
   const kinds = server === 'both' ? ['node', 'rust'] : [server];
-  if (!fs.existsSync(RUST_EXE)) {
+  // Needed by the Rust side and by the scrollback parity (the Rust binary
+  // does the trimming); a Node-only run of the other suites does without.
+  if ((kinds.includes('rust') || want('scrollback')) && !fs.existsSync(RUST_EXE)) {
     console.error(`Rust server not built: ${RUST_EXE}\nRun \`cargo build\` in rust/ first.`);
     process.exit(2);
   }
