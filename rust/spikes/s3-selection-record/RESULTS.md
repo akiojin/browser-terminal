@@ -351,7 +351,7 @@ occur. It is the only run in this addendum that exercises the change.
 - **A 17 ms re-read is not enough.** 9 re-reads were performed over 4
   episodes: three reads recovered (6 re-reads between them) and one read
   stayed not-found through all three re-reads and surfaced as `no-record`
-  (`read=6735105 no-record retries=0`).
+  (`read=3929697 no-record retries=0`).
 - So the simple picture "an instantaneous gap inside the rename" is wrong, or
   at least incomplete. Either one gap can outlast 17 ms, or — with a writer
   renaming every ~2 ms, as here — successive re-reads can each land in a new
