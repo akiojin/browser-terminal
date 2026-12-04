@@ -181,7 +181,7 @@ async function applyPlan(plan) {
   }
   await runCommands(plan.commands);
   if (plan.removeFile) {
-    try { fs.rmSync(plan.removeFile); } catch (_) { /* already gone */ }
+    try { upd.removeFileSync(plan.removeFile); } catch (_) { /* already gone */ }
   }
 }
 
@@ -300,7 +300,7 @@ async function checkLatest(ctx) {
 function restoreFromBackup(entries) {
   const backup = upd.backupDir(REPO_DIR);
   for (const e of entries) {
-    try { fs.rmSync(path.join(REPO_DIR, e), { recursive: true, force: true }); } catch (_) { /* best effort */ }
+    try { upd.removeTreeSync(path.join(REPO_DIR, e)); } catch (_) { /* best effort */ }
     try {
       if (fs.existsSync(path.join(backup, e))) fs.renameSync(path.join(backup, e), path.join(REPO_DIR, e));
     } catch (_) { /* best effort: the error that got us here is reported by the caller */ }
@@ -317,7 +317,7 @@ async function applyUpdate(ctx, log, recordPhase) {
   const staging = upd.stagingDir(REPO_DIR);
   const backup = upd.backupDir(REPO_DIR);
   const extractDir = path.join(staging, 'extract');
-  fs.rmSync(staging, { recursive: true, force: true });
+  upd.removeTreeSync(staging);
   fs.mkdirSync(extractDir, { recursive: true });
   const archive = path.join(staging, info.codeAsset.name);
   const dl = await upd.downloadToFile(info.codeAsset.url, archive);
@@ -396,7 +396,7 @@ async function applyUpdate(ctx, log, recordPhase) {
     }
   }
   phase('swapping', info.version);
-  fs.rmSync(backup, { recursive: true, force: true });
+  upd.removeTreeSync(backup);
   fs.mkdirSync(backup, { recursive: true });
   try {
     for (const e of entries) {
@@ -437,8 +437,8 @@ async function applyUpdate(ctx, log, recordPhase) {
     if (wasRunning) await startServer(ctx).catch(() => {});
     throw new Error(`the new server did not come up as v${info.version}; rolled back to v${CURRENT_VERSION}`);
   }
-  fs.rmSync(staging, { recursive: true, force: true });
-  fs.rmSync(backup, { recursive: true, force: true });
+  upd.removeTreeSync(staging);
+  upd.removeTreeSync(backup);
   upd.writeUpdateState(ctx.configPath, { lastCheckMs: Date.now(), latestVersion: null });
   return { applied: true, version: info.version };
 }
@@ -636,7 +636,7 @@ function acquireTrayLock(ctx) {
   } catch (_) { /* best effort, see above */ }
   const release = () => {
     try {
-      if (fs.readFileSync(lockPath, 'utf8').trim() === String(process.pid)) fs.rmSync(lockPath);
+      if (fs.readFileSync(lockPath, 'utf8').trim() === String(process.pid)) upd.removeFileSync(lockPath);
     } catch (_) { /* already gone */ }
   };
   process.on('exit', release);

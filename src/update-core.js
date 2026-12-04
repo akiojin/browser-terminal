@@ -406,6 +406,27 @@ function backupDir(repoDir) {
   return path.join(repoDir, BACKUP_DIR_NAME);
 }
 
+// fs.rmSync(path, { recursive: true }) crashes the whole process
+// (exit 0xC0000409, no exception to catch) on at least one real
+// Windows install (Issue #48) — even for a path that does not exist.
+// The update worker died on its very first staging cleanup, leaving
+// an in-progress record and no trace. So trees are removed by hand:
+// lstat, then unlink/rmdir entry by entry. The recursive form of
+// rmSync is never used on the update path.
+function removeTreeSync(target) {
+  let stat;
+  try { stat = fs.lstatSync(target); } catch (_) { return; }
+  if (!stat.isDirectory()) { removeFileSync(target); return; }
+  for (const entry of fs.readdirSync(target)) {
+    removeTreeSync(path.join(target, entry));
+  }
+  fs.rmdirSync(target);
+}
+
+function removeFileSync(target) {
+  try { fs.unlinkSync(target); } catch (_) { /* already gone */ }
+}
+
 // Which entries to swap for this bundle: the standard set that the
 // bundle actually contains, plus node_modules when dependencies were
 // reinstalled in staging (includeNodeModules).
@@ -569,7 +590,7 @@ function downloadToFile(url, destPath, opts) {
           if (settled) return;
           settled = true;
           try { out.destroy(); } catch (_) { /* already gone */ }
-          try { fs.rmSync(destPath, { force: true }); } catch (_) { /* best effort */ }
+          try { removeFileSync(destPath); } catch (_) { /* best effort */ }
           reject(e);
         };
         res.on('data', (c) => {
@@ -742,6 +763,8 @@ module.exports = {
   writeUpdateState,
   stagingDir,
   backupDir,
+  removeTreeSync,
+  removeFileSync,
   swapEntries,
   bundleVersion,
   verifyDigest,
