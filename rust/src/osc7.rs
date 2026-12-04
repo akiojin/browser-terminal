@@ -9,7 +9,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// `decodeURIComponent`: `None` for a malformed escape or invalid UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -59,15 +59,12 @@ impl Osc7Tracker {
         let mut found = None;
         loop {
             let Some(start) = find(&self.buf, OPEN) else {
-                // Keep a tail that could be the start of a split escape.
-                let keep: &[u8] = if self.buf.ends_with(b"\x1b]") {
-                    b"\x1b]"
-                } else if self.buf.ends_with(b"\x1b") {
-                    b"\x1b"
-                } else {
-                    b""
-                };
-                self.buf = keep.to_vec();
+                // Keep the longest tail that could be the start of a split
+                // introducer (ESC, ESC ], or ESC ] 7). The Node tracker
+                // keeps only the first two and so misses a chunk boundary
+                // right before the `;`.
+                let keep = (1..OPEN.len()).rev().find(|&n| self.buf.ends_with(&OPEN[..n])).unwrap_or(0);
+                self.buf.drain(..self.buf.len() - keep);
                 break;
             };
             let rest = &self.buf[start + OPEN.len()..];
@@ -126,6 +123,18 @@ mod tests {
         assert_eq!(t.feed(b"x\x1b"), None);
         assert_eq!(t.feed(b"]7;file:///sp"), None);
         assert_eq!(t.feed(b"lit\x07").as_deref(), Some("/split"));
+    }
+
+    #[test]
+    fn tracker_joins_an_introducer_split_at_any_byte() {
+        let seq = b"\x1b]7;file:///any/where\x07";
+        for cut in 1..seq.len() {
+            let mut t = Osc7Tracker::default();
+            assert_eq!(t.feed(b"noise"), None);
+            let first = t.feed(&seq[..cut]);
+            let second = t.feed(&seq[cut..]);
+            assert_eq!(first.or(second).as_deref(), Some("/any/where"), "split at {cut}");
+        }
     }
 
     #[test]

@@ -36,6 +36,11 @@ use windows_sys::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
+/// Start a named thread.
+fn start_thread(name: String, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new().name(name).spawn(body).map(drop)
+}
+
 /// `dwFlags` for `CreatePseudoConsole`. Must stay 0 (see the module docs).
 const PSEUDOCONSOLE_FLAGS: u32 = 0;
 
@@ -287,19 +292,16 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
         let process = Arc::new(Process(pi.hProcess as isize));
         let pid = pi.dwProcessId;
 
-        // Waiter: once the shell has exited, close the pseudo console so
-        // the output pipe can reach EOF.
-        {
-            let process = process.clone();
-            let console = console.clone();
-            std::thread::Builder::new().name(format!("pty-wait-{pid}")).spawn(move || {
-                WaitForSingleObject(process.handle(), INFINITE);
-                console.close();
-            })?;
-        }
+        // The shell is running now. If a thread below cannot be started the
+        // session is not usable: the shell must be ended, and the pseudo
+        // console must never be closed while nobody reads the output pipe
+        // (before Windows 11 24H2 `ClosePseudoConsole` waits for the pipe
+        // to be drained or closed).
 
-        // Reader: deliver the stream to EOF, then report the exit.
-        std::thread::Builder::new().name(format!("pty-read-{pid}")).spawn(move || {
+        // Reader first: deliver the stream to EOF, then report the exit.
+        // If the thread cannot start, the closure is dropped and with it
+        // the output pipe — closed before `console` goes out of scope.
+        let reader = start_thread(format!("pty-read-{pid}"), move || {
             let mut output = output;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -309,7 +311,29 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
                 }
             }
             sink(PtyEvent::Exited);
-        })?;
+        });
+        if let Err(e) = reader {
+            TerminateProcess(process.handle(), 1);
+            return Err(e);
+        }
+
+        // Waiter: once the shell has exited, close the pseudo console so
+        // the output pipe can reach EOF.
+        let waiter = {
+            let process = process.clone();
+            let console = console.clone();
+            start_thread(format!("pty-wait-{pid}"), move || {
+                WaitForSingleObject(process.handle(), INFINITE);
+                console.close();
+            })
+        };
+        if let Err(e) = waiter {
+            // The reader is running and drains the pipe, so closing the
+            // console here cannot block; it also lets the reader finish.
+            TerminateProcess(process.handle(), 1);
+            console.close();
+            return Err(e);
+        }
 
         Ok(ConPty { input, console, process, pid })
     }

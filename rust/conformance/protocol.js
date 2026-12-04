@@ -9,8 +9,8 @@
 const fs = require('fs');
 const os = require('os');
 const {
-  UI_HTML, JP_TEXT, RESTORE_HISTORY, sleep, startServer, stopServer, request, wsOpen,
-  assert, assertEq, runChecks,
+  UI_HTML, JP_TEXT, RESTORE_HISTORY, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
+  assert, assertEq, runChecks, judgeIssue73,
 } = require('./lib');
 
 const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
@@ -168,19 +168,29 @@ const MAIN_CHECKS = [
   },
   {
     id: 'P12', title: 'Japanese as UTF-8 bytes from a native program prints exactly (#73)',
-    // The Node server leaves the console output code page at the system
-    // one (932 here), so this garbles there: the known Issue #73.
-    expect: { node: 'FAIL' },
-    async run({ c }) {
+    // The Node server leaves the console output code page as it finds it
+    // (932 on a Japanese system), so this garbles there: the known Issue
+    // #73. Only that confirmed garbling is accepted as a known FAIL — see
+    // judgeIssue73; a command that does not complete is a plain FAIL.
+    async run({ s, c }) {
+      const since = (from) => stripAnsi(Buffer.concat(
+        c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8'));
+      // The precondition first: which code page does this session have?
+      let from = c.frames.length;
+      c.input("echo ('CP='+[Console]::OutputEncoding.CodePage+';')\r");
+      const cp = await c.waitFor(() => { const m = /CP=(\d+);/.exec(since(from)); return m && Number(m[1]); });
+      assert(cp, 'the session did not report its console output code page');
       // `cmd /c type` decodes the file with the console OUTPUT code page.
-      const from = c.frames.length;
-      c.input('cmd /d /c type jp.txt\r');
-      await c.waitFor((x) => x.frames.length > from);
-      await c.idle(1500);
-      const out = require('./lib').stripAnsi(Buffer.concat(c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8'));
-      const lines = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.includes('type jp.txt') && !/^PS /.test(l));
-      assertEq(lines[0], JP_TEXT, 'the printed line');
-      return `printed: ${lines[0]}`;
+      // The end marker shows that the command completed.
+      await c.idle(800);
+      from = c.frames.length;
+      c.input("cmd /d /c type jp.txt; echo ('EN'+'D73')\r");
+      assert(await c.waitFor(() => since(from).includes('END73')), 'the command did not complete');
+      const lines = since(from).split(/\r?\n/).map((l) => l.trim());
+      const end = lines.indexOf('END73');
+      const printed = lines.slice(0, end).filter((l) => l && !l.includes('type jp.txt')).pop();
+      assert(printed !== undefined, `no output line before the end marker: ${JSON.stringify(lines)}`);
+      return judgeIssue73(s.kind, cp, printed, JP_TEXT);
     },
   },
   {
@@ -204,22 +214,32 @@ const MAIN_CHECKS = [
     async run(ctx) {
       const { s, c, id } = ctx;
       assert(await c.idle(1500), 'the shell went quiet');
-      const sofar = c.bytes();
+      const framesBefore = c.frames.length;
       const r = await wsOpen(s, { session: id });
       ctx.r = r;
       await r.waitFor((x) => x.frames.length >= 2);
-      await sleep(1500); // anything else the server would send has arrived by now
-      assertEq(r.frames.map((f) => f.kind), ['text', 'binary'], 'frame kinds, in order');
+      // Let anything else the server would send arrive on both sockets.
+      await sleep(1500);
+      await Promise.all([c.idle(800), r.idle(800)]);
+      assertEq(r.frames.slice(0, 2).map((f) => f.kind), ['text', 'binary'], 'first two frame kinds');
       const hello = JSON.parse(r.frames[0].data);
       assertEq(Object.keys(hello), HELLO_KEYS, 'hello keys');
       assertEq([hello.id, hello.restored, hello.alive], [id, false, true], 'hello id / restored / alive');
-      // The first client was attached from the start, so the replay must be
-      // exactly the bytes it has received: nothing lost, nothing repeated.
-      assert(r.frames[1].data.equals(sofar),
-        `replay (${r.frames[1].data.length} bytes) is not the stream so far (${sofar.length} bytes)`);
+      // The first client was attached from the start, so it holds the whole
+      // stream. Whatever the shell printed around the attach, the second
+      // client's replay plus its live frames must be exactly that stream:
+      // nothing lost, nothing repeated. (Comparing against a snapshot taken
+      // before the attach would race with output arriving in between.)
+      assert(r.bytes().equals(c.bytes()),
+        `replay + live (${r.bytes().length} bytes) is not the stream (${c.bytes().length} bytes)`);
+      assert(r.frames.slice(2).every((f) => f.kind === 'binary'), 'only live output follows the replay');
+      // The replay is one message: when the shell printed nothing meanwhile
+      // (the normal case), the second client has exactly hello + replay.
+      const quiet = c.frames.length === framesBefore;
+      if (quiet) assertEq(r.frames.length, 2, 'frames on a quiet session');
       assert(r.plain().includes('btRT42') && r.plain().includes(JP_TEXT), 'replay carries the earlier output');
       assertEq(r.count('replay_end'), 0, 'replay_end count');
-      return `replay: 1 message, ${r.frames[1].data.length} bytes`;
+      return `replay: 1 message, ${r.frames[1].data.length} bytes${quiet ? '' : ' (+ live output during the attach)'}`;
     },
   },
   {
@@ -400,10 +420,7 @@ async function runProtocol(kind, log = console.log) {
     const s = await startServer(kind, opts);
     try {
       const group = await runChecks(checks, { s }, log);
-      for (const [i, r] of group.entries()) {
-        const expect = (checks[i].expect && checks[i].expect[kind]) || 'PASS';
-        results.push({ ...r, expect });
-      }
+      results.push(...group);
     } finally {
       await stopServer(s);
     }

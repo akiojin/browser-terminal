@@ -12,7 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
-const { JP_TEXT, sleep, startServer, stopServer, request, assert, assertEq, runChecks } = require('./lib');
+const { JP_TEXT, sleep, startServer, stopServer, request, assert, assertEq, runChecks, judgeIssue73 } = require('./lib');
 
 const OUT_DIR = path.join(__dirname, 'out');
 
@@ -110,20 +110,23 @@ const UI_CHECKS = [
   {
     id: 'U04', title: 'Japanese (UTF-8 bytes from a native program, #73) renders as the exact string',
     // Known Issue #73 on the Node server: the console output code page
-    // stays at the system one, and the bytes are decoded as CP932.
-    expect: { node: 'FAIL' },
-    async run({ page }) {
-      await type(page, 'cmd /d /c type jp.txt');
-      // The command's echo marks where its output starts.
-      const done = await waitRows(page, (x) => {
-        const at = x.findIndex((l) => l.endsWith('cmd /d /c type jp.txt'));
-        return at >= 0 && x.slice(at + 1).some((l) => /^PS .*>/.test(l));
-      });
-      assert(done, 'the command finished');
-      const at = done.findIndex((l) => l.endsWith('cmd /d /c type jp.txt'));
-      const printed = done.slice(at + 1).find((l) => l !== '');
-      assertEq(printed, JP_TEXT, 'the rendered line');
-      return `rendered row: ${printed}`;
+    // stays as it finds it, and the bytes are decoded as CP932 on a
+    // Japanese system. Only that confirmed garbling is accepted as a known
+    // FAIL (judgeIssue73); a command that does not complete is a plain FAIL.
+    async run({ page, s }) {
+      // The precondition first: which code page does this session have?
+      await type(page, "echo ('CP='+[Console]::OutputEncoding.CodePage+';')");
+      const cpRows = await waitRows(page, (x) => x.some((l) => /^CP=\d+;$/.test(l)));
+      assert(cpRows, 'the session did not report its console output code page');
+      const cp = Number(/^CP=(\d+);$/.exec(cpRows.find((l) => /^CP=\d+;$/.test(l)))[1]);
+      // The end marker shows that the command completed.
+      await type(page, "cmd /d /c type jp.txt; echo ('EN'+'D73')");
+      const done = await waitRows(page, (x) => x.includes('END73'));
+      assert(done, 'the command did not complete');
+      const printed = done.slice(0, done.indexOf('END73')).filter((l) => l !== '').pop();
+      assert(printed !== undefined && !printed.includes('type jp.txt'),
+        `no rendered line between the command and the end marker: ${JSON.stringify(done.filter(Boolean))}`);
+      return judgeIssue73(s.kind, cp, printed, JP_TEXT).replace(/^printed/, 'rendered row');
     },
   },
   {
@@ -201,7 +204,7 @@ async function runUi(kind, log = console.log) {
       fs.mkdirSync(OUT_DIR, { recursive: true });
       await page.screenshot({ path: path.join(OUT_DIR, `ui-${kind}.png`) });
     } catch (_) { /* evidence only */ }
-    return results.map((r, i) => ({ ...r, expect: (UI_CHECKS[i].expect && UI_CHECKS[i].expect[kind]) || 'PASS' }));
+    return results;
   } finally {
     if (browser) await browser.close().catch(() => {});
     await stopServer(s);

@@ -27,7 +27,7 @@ a free port.
 
 | Module | What it owns |
 |---|---|
-| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). |
+| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). A client whose backlog passes 16 MiB (it stopped reading) is dropped; the others are unaffected. |
 | `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). |
 | `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
@@ -78,8 +78,16 @@ and a free port — the real config directory and port 17337 are never touched.
 - `scrollback-parity.js` — the Node trim function and the Rust binary on the
   same inputs (the Node suite's cases plus seeded random streams).
 
-A check can declare the reference's known bug (`expect: { node: 'FAIL' }`):
-it shows as `FAIL (known)` for Node and must PASS for Rust.
+A known bug of the reference shows as `FAIL (known)` for Node only when the
+check itself confirmed it: for Issue #73 that means the session reported a
+non-UTF-8 console output code page AND the garbled line was printed. A
+timeout or any other failure of the same check is a plain FAIL, and on a
+machine where the Node session is already at code page 65001 (a PowerShell
+profile, a UTF-8 system) the check expects PASS from Node too.
+
+Exit codes of `run.js`: 0 all verdicts as expected, 1 an unexpected verdict,
+2 the run itself broke (the partial results are still written to the report,
+marked incomplete).
 
 ## Development-only flags
 

@@ -9,7 +9,7 @@
 //! `api_enabled` is false.
 
 use crate::config::{authorized, Config};
-use crate::coordinator::{AttachTarget, Coordinator, Outbound};
+use crate::coordinator::{client_channel, AttachTarget, Coordinator, Outbound};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -21,7 +21,6 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 
 /// Where the UI page comes from.
 ///
@@ -120,9 +119,9 @@ fn session_path_id(path: &str) -> Option<String> {
     if raw.is_empty() || raw.contains('/') {
         return None;
     }
-    // A `+` in a path is a literal plus, so protect it from form decoding.
-    let protected = raw.replace('+', "%2B");
-    form_urlencoded::parse(format!("id={protected}").as_bytes()).next().map(|(_, v)| v.into_owned())
+    // A path segment is percent-decoded and nothing else: `+` and `&` are
+    // literal there (form decoding would split the id at `&`).
+    crate::osc7::percent_decode(raw).filter(|id| !id.is_empty())
 }
 
 async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -293,20 +292,30 @@ fn parse_text_frame(text: &str) -> ClientFrame {
 }
 
 async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: AttachTarget) {
-    let (tx, mut outbound) = mpsc::unbounded_channel::<Outbound>();
+    let (tx, mut outbound) = client_channel();
+    let overflow = outbound.overflow_signal();
     // The coordinator queues hello / replay / replay_end (or the error and
     // the close) on `tx` before it answers, so they are the first things
     // this loop forwards, in that order.
     let attached = coordinator.attach(target, tx).await;
     loop {
         tokio::select! {
+            // The coordinator gave up on this client: its backlog passed
+            // the limit (a reader that stopped reading). Drop it.
+            _ = overflow.raised() => break,
             out = outbound.recv() => {
-                let sent = match out {
-                    Some(Outbound::Text(text)) => socket.send(Message::Text(text.into())).await,
-                    Some(Outbound::Binary(bytes)) => socket.send(Message::Binary(Bytes::from(bytes))).await,
+                let message = match out {
+                    Some(Outbound::Text(text)) => Message::Text(text.into()),
+                    Some(Outbound::Binary(bytes)) => Message::Binary(Bytes::from(bytes)),
                     Some(Outbound::Close) | None => break,
                 };
-                if sent.is_err() {
+                // A send to a stalled client can wait forever; the overflow
+                // signal is what ends it, so it must be watched here too.
+                let sent = tokio::select! {
+                    sent = socket.send(message) => sent.is_ok(),
+                    _ = overflow.raised() => false,
+                };
+                if !sent {
                     break;
                 }
             }
@@ -394,6 +403,12 @@ mod tests {
         assert_eq!(session_path_id("/sessions/abc12345").as_deref(), Some("abc12345"));
         assert_eq!(session_path_id("/sessions/a%20b").as_deref(), Some("a b"));
         assert_eq!(session_path_id("/sessions/a+b").as_deref(), Some("a+b"));
+        // `&` is part of the id, raw or escaped — never a separator.
+        assert_eq!(session_path_id("/sessions/a&b").as_deref(), Some("a&b"));
+        assert_eq!(session_path_id("/sessions/a%26b").as_deref(), Some("a&b"));
+        assert_eq!(session_path_id("/sessions/a=b").as_deref(), Some("a=b"));
+        assert_eq!(session_path_id("/sessions/%E6%97%A5").as_deref(), Some("日"));
+        assert_eq!(session_path_id("/sessions/bad%zz"), None);
         assert_eq!(session_path_id("/sessions/"), None);
         assert_eq!(session_path_id("/sessions/a/b"), None);
         assert_eq!(session_path_id("/sessions"), None);

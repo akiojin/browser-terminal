@@ -5,10 +5,12 @@
 //   node run.js --only protocol | ui | scrollback
 //
 // Exit code 0 only when every verdict is the expected one. A check may
-// declare that the Node server is expected to FAIL it (a known bug of the
-// reference that the Rust server must not reproduce); that is reported as
-// "FAIL (known)" and does not fail the run. An unexpected verdict on
-// either side does.
+// confirm a known bug of the reference server (its symptom, under its
+// precondition — see KnownIssue in lib.js); that is reported as
+// "FAIL (known)" and does not fail the run. Any other failure, on either
+// side, does. Exit code 2: the run itself broke (bad arguments, a server
+// or the browser did not start); whatever was collected is still written
+// to the report.
 'use strict';
 
 const fs = require('fs');
@@ -21,7 +23,7 @@ const { runScrollbackParity } = require('./scrollback-parity');
 const OUT_DIR = path.join(__dirname, 'out');
 
 function cell(r) {
-  if (!r) return '—';
+  if (!r || !r.verdict) return '—';
   if (r.verdict === r.expect) return r.verdict === 'PASS' ? 'PASS' : 'FAIL (known)';
   return r.verdict === 'PASS' ? 'PASS (unexpected)' : '**FAIL**';
 }
@@ -36,7 +38,7 @@ function table(title, node, rust) {
   for (const [i, n] of node.entries()) {
     const r = rust[i];
     for (const [who, x] of [['Node', n], ['Rust', r]]) {
-      if (x && x.detail && (x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello")/.test(x.detail))) {
+      if (x && x.detail && (x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello")/.test(x.detail))) {
         notes.push(`- ${x.id} ${who}: ${x.detail.split('\n')[0]}`);
       }
     }
@@ -45,8 +47,24 @@ function table(title, node, rust) {
   return lines.join('\n');
 }
 
+const SUITES = ['protocol', 'ui', 'scrollback'];
+
+function usage(problem) {
+  console.error(`${problem}\nusage: node run.js [--only ${SUITES.join(' | ')}]`);
+  process.exit(2);
+}
+
+// The suite named by --only, or null for all. Anything else is refused: a
+// mistyped suite must not turn into a run that checks nothing and exits 0.
+function parseOnly(argv) {
+  if (argv.length === 0) return null;
+  if (argv[0] !== '--only' || argv.length !== 2) usage(`unexpected arguments: ${argv.join(' ')}`);
+  if (!SUITES.includes(argv[1])) usage(`unknown suite: ${argv[1]}`);
+  return argv[1];
+}
+
 async function main() {
-  const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
+  const only = parseOnly(process.argv.slice(2));
   const want = (name) => !only || only === name;
   if (!fs.existsSync(RUST_EXE)) {
     console.error(`Rust server not built: ${RUST_EXE}\nRun \`cargo build\` in rust/ first.`);
@@ -56,7 +74,20 @@ async function main() {
   const all = [];
   const log = (line) => console.log(line);
 
-  if (want('scrollback')) {
+  // A suite that breaks (server or browser does not start, …) ends the run,
+  // but not before what was collected so far is in the report.
+  let runError = null;
+  const attempt = async (what, body) => {
+    if (runError) return;
+    try {
+      await body();
+    } catch (e) {
+      runError = { what, message: e && e.stack ? e.stack : String(e) };
+      console.error(`RUN ERROR in ${what}: ${runError.message}`);
+    }
+  };
+
+  if (want('scrollback')) await attempt('scrollback parity', async () => {
     console.log('== scrollback trim parity (Node function vs Rust binary) ==');
     const r = runScrollbackParity();
     const ok = r.mismatches.length === 0;
@@ -67,20 +98,24 @@ async function main() {
       `(${r.trimmed} were cut, ${r.overCap} kept more than the cap — alt-screen entry / sequence retention). ` +
       `**${ok ? 'PASS' : 'FAIL'}**`].join('\n'));
     all.push({ id: 'S01', verdict: ok ? 'PASS' : 'FAIL', expect: 'PASS', who: 'both' });
-  }
+  });
 
   for (const [name, title, runner] of [
     ['protocol', 'Protocol checks (HTTP + WebSocket)', runProtocol],
     ['ui', 'UI checks (Playwright, headless, the real ui.html)', runUi],
   ]) {
     if (!want(name)) continue;
-    const res = {};
+    const res = { node: [], rust: [] };
     for (const kind of ['node', 'rust']) {
-      console.log(`== ${name}: ${kind} server ==`);
-      res[kind] = await runner(kind, log);
-      for (const r of res[kind]) all.push({ ...r, who: kind });
+      await attempt(`${name} (${kind} server)`, async () => {
+        console.log(`== ${name}: ${kind} server ==`);
+        res[kind] = await runner(kind, log);
+        for (const r of res[kind]) all.push({ ...r, who: kind });
+      });
     }
-    sections.push(table(title, res.node, res.rust));
+    // With only one side collected, the table still shows it.
+    const rows = res.node.length ? res.node : res.rust;
+    if (rows.length) sections.push(table(title, rows.map((r, i) => res.node[i] || { ...r, verdict: null }), res.rust));
   }
 
   const unexpected = all.filter((r) => r.verdict !== r.expect);
@@ -94,13 +129,19 @@ async function main() {
     `Rust: ${count('rust')}`,
     unexpected.length ? `UNEXPECTED: ${unexpected.map((r) => `${r.id}(${r.who})`).join(', ')}` : 'no unexpected verdicts',
   ].join(' · ');
-  const report = [`## Conformance verdicts — ${new Date().toISOString()}`, '', summary, '', sections.join('\n\n'), ''].join('\n');
+  const incomplete = runError
+    ? ['', `**RUN INCOMPLETE** — ${runError.what} broke; the verdicts below are partial and prove nothing about what did not run.`,
+      '', '```', runError.message, '```']
+    : [];
+  const report = [`## Conformance verdicts — ${new Date().toISOString()}`, '', summary, ...incomplete, '',
+    sections.join('\n\n'), ''].join('\n');
   fs.mkdirSync(OUT_DIR, { recursive: true });
   fs.writeFileSync(path.join(OUT_DIR, 'report.md'), report);
-  fs.writeFileSync(path.join(OUT_DIR, 'report.json'), JSON.stringify(all, null, 2) + '\n');
+  fs.writeFileSync(path.join(OUT_DIR, 'report.json'),
+    JSON.stringify({ complete: !runError, runError, results: all }, null, 2) + '\n');
   console.log('\n' + report);
   console.log(`report written to ${path.join(OUT_DIR, 'report.md')}`);
-  process.exit(unexpected.length ? 1 : 0);
+  process.exit(runError ? 2 : unexpected.length ? 1 : 0);
 }
 
 main().catch((e) => { console.error(e); process.exit(2); });

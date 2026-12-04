@@ -27,8 +27,10 @@ use crate::restore::{cap_persist_scrollback, restore_suffix, sanitize_user_name,
 use crate::scrollback::trim_scrollback_in_place;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 /// Appended to the stream when the shell exits.
 pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
@@ -44,7 +46,122 @@ pub enum Outbound {
     Close,
 }
 
-pub type ClientTx = mpsc::UnboundedSender<Outbound>;
+impl Outbound {
+    fn size(&self) -> usize {
+        match self {
+            Outbound::Text(t) => t.len(),
+            Outbound::Binary(b) => b.len(),
+            Outbound::Close => 0,
+        }
+    }
+}
+
+/// How many bytes may wait for one client before it is dropped. A client
+/// that stops reading would otherwise make the server buffer the session's
+/// whole output for it, without bound. Far above any replay (the scrollback
+/// cap is 256 KiB by default), so a healthy client never gets near it.
+pub const MAX_CLIENT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// How long a shutdown waits for the shells to be killed.
+const SHUTDOWN_KILL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Labels `shell-N` are adopted into the label counter only up to this N
+/// (2^53, where the Node server's counter stops counting exactly). A name
+/// is client-supplied; a huge N must not be able to exhaust the counter.
+const MAX_ADOPTED_LABEL_NUMBER: u64 = 1 << 53;
+
+struct ClientShared {
+    /// Bytes queued and not yet taken by the socket task.
+    pending: AtomicUsize,
+    overflowed: AtomicBool,
+    notify: Notify,
+}
+
+/// The coordinator's end of one client's queue. Sending never blocks; a
+/// client whose backlog would pass the limit is marked overflowed, its
+/// socket task is told, and every later send is refused.
+#[derive(Clone)]
+pub struct ClientTx {
+    tx: mpsc::UnboundedSender<Outbound>,
+    shared: Arc<ClientShared>,
+    limit: usize,
+}
+
+/// The socket task's end.
+pub struct ClientRx {
+    rx: mpsc::UnboundedReceiver<Outbound>,
+    shared: Arc<ClientShared>,
+}
+
+pub fn client_channel() -> (ClientTx, ClientRx) {
+    client_channel_with_limit(MAX_CLIENT_BACKLOG_BYTES)
+}
+
+pub fn client_channel_with_limit(limit: usize) -> (ClientTx, ClientRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let shared = Arc::new(ClientShared {
+        pending: AtomicUsize::new(0),
+        overflowed: AtomicBool::new(false),
+        notify: Notify::new(),
+    });
+    (ClientTx { tx, shared: shared.clone(), limit }, ClientRx { rx, shared })
+}
+
+impl ClientTx {
+    /// Queue a message. `false` means the client is gone or was dropped
+    /// for its backlog, and should be forgotten.
+    pub fn send(&self, msg: Outbound) -> bool {
+        if self.shared.overflowed.load(Ordering::Acquire) {
+            return false;
+        }
+        let size = msg.size();
+        let pending = self.shared.pending.load(Ordering::Acquire);
+        // A single message larger than the limit still goes to a client
+        // that has nothing waiting.
+        if pending > 0 && pending.saturating_add(size) > self.limit {
+            self.shared.overflowed.store(true, Ordering::Release);
+            self.shared.notify.notify_one();
+            return false;
+        }
+        self.shared.pending.fetch_add(size, Ordering::AcqRel);
+        self.tx.send(msg).is_ok()
+    }
+}
+
+impl ClientRx {
+    fn taken(&self, msg: &Outbound) {
+        self.shared.pending.fetch_sub(msg.size(), Ordering::AcqRel);
+    }
+
+    pub async fn recv(&mut self) -> Option<Outbound> {
+        let msg = self.rx.recv().await?;
+        self.taken(&msg);
+        Some(msg)
+    }
+
+    pub fn try_recv(&mut self) -> Option<Outbound> {
+        let msg = self.rx.try_recv().ok()?;
+        self.taken(&msg);
+        Some(msg)
+    }
+
+    /// A handle on this client's overflow signal, usable while the queue
+    /// itself is being read.
+    pub fn overflow_signal(&self) -> OverflowSignal {
+        OverflowSignal(self.shared.clone())
+    }
+}
+
+/// Tells the socket task that the coordinator dropped its client.
+pub struct OverflowSignal(Arc<ClientShared>);
+
+impl OverflowSignal {
+    /// Resolves once the coordinator has dropped this client for its
+    /// backlog. Safe to wait on repeatedly (the signal is kept until seen).
+    pub async fn raised(&self) {
+        self.0.notify.notified().await
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttachTarget {
@@ -164,7 +281,7 @@ impl Session {
 
     /// Send to every attached client, dropping the ones that are gone.
     fn broadcast(&mut self, msg: &Outbound) {
-        self.clients.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+        self.clients.retain(|(_, tx)| tx.send(msg.clone()));
     }
 }
 
@@ -202,15 +319,41 @@ pub struct Core {
     sessions: Vec<Session>,
     session_counter: u64,
     next_client: u64,
+    /// Proposes ids for new sessions (replaceable in tests).
+    id_source: Box<dyn FnMut() -> String + Send>,
+}
+
+/// 8 hex characters, the Node server's id format.
+fn random_session_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
 impl Core {
     pub fn new(cfg: CoreConfig, backend: Arc<dyn PtyBackend>, events: mpsc::UnboundedSender<Command>) -> Self {
-        Core { cfg, backend, events, sessions: Vec::new(), session_counter: 0, next_client: 0 }
+        Core {
+            cfg,
+            backend,
+            events,
+            sessions: Vec::new(),
+            session_counter: 0,
+            next_client: 0,
+            id_source: Box::new(random_session_id),
+        }
     }
 
     fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    /// An id no session has. Ids are how every later command and PTY event
+    /// finds its session, so a short random id must not be issued twice.
+    fn unused_id(&mut self) -> String {
+        loop {
+            let id = (self.id_source)();
+            if !self.sessions.iter().any(|s| s.id == id) {
+                return id;
+            }
+        }
     }
 
     fn spawn_shell(&self, id: &str, cwd: &Path) -> std::io::Result<PtyWorker> {
@@ -237,16 +380,20 @@ impl Core {
     /// Create a session (`createSession` in `src/server.js`). Returns its
     /// index, or the spawn error for a non-restored session.
     fn create_session(&mut self, new: NewSession) -> Result<usize, String> {
-        self.session_counter += 1;
+        self.session_counter = self.session_counter.saturating_add(1);
         let name = new.name.filter(|n| !n.is_empty()).unwrap_or_else(|| format!("shell-{}", self.session_counter));
         // A restored label like shell-7 must not be reissued to a later
         // session, or two tabs would share a label.
         if let Some(n) = name.strip_prefix("shell-").filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
-            if let Ok(n) = n.parse::<u64>() {
+            // Unparsable or absurdly large numbers are just a name.
+            if let Some(n) = n.parse::<u64>().ok().filter(|n| *n <= MAX_ADOPTED_LABEL_NUMBER) {
                 self.session_counter = self.session_counter.max(n);
             }
         }
-        let id = new.id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
+        let id = match new.id {
+            Some(id) => id,
+            None => self.unused_id(),
+        };
         let home = self.cfg.home.clone();
         let start_cwd = new.cwd.map(PathBuf::from).unwrap_or_else(|| home.clone());
 
@@ -379,6 +526,9 @@ impl Core {
             return;
         }
         session.alive = false;
+        // The stream has ended: release the worker (and its thread) now
+        // instead of holding it until the session is deleted.
+        session.pty = None;
         session.scrollback.extend_from_slice(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
     }
@@ -396,8 +546,31 @@ impl Core {
         true
     }
 
+    /// Destroy every session and wait (bounded) until the shells have
+    /// actually been killed — the caller exits the process right after.
+    /// The wait blocks the actor; nothing else is served during shutdown.
+    fn shutdown(&mut self) {
+        let mut workers = Vec::new();
+        for mut session in self.sessions.drain(..) {
+            session.broadcast(&Outbound::Close);
+            if let Some(pty) = session.pty.take() {
+                pty.send(PtyOp::Kill);
+                workers.push(pty);
+            }
+        }
+        let deadline = Instant::now() + SHUTDOWN_KILL_TIMEOUT;
+        for pty in &workers {
+            pty.wait_killed(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
     fn list(&self) -> Vec<SessionInfo> {
         let mut list: Vec<SessionInfo> = self.sessions.iter().map(Session::info).collect();
+        // Ordered by the created_at TEXT, as the Node server does
+        // (`a.created_at < b.created_at` in listSessions). That is not
+        // chronological across differing UTC offsets; it is kept on purpose
+        // so both servers list the same store in the same order. Changing
+        // it is a protocol change to make in both implementations at once.
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at)); // stable
         list
     }
@@ -472,10 +645,7 @@ impl Core {
             Command::PtyOutput { id, data } => self.pty_output(&id, data),
             Command::PtyExited { id } => self.pty_exited(&id),
             Command::Shutdown { reply } => {
-                let ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
-                for id in ids {
-                    self.destroy(&id);
-                }
+                self.shutdown();
                 let _ = reply.send(());
                 return false;
             }
@@ -559,7 +729,6 @@ mod tests {
     use crate::pty::{EventSink, Pty};
     use crate::restore::{plan_restore, RESTORE_BOUNDARY};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     /// One fake PTY the backend handed out.
     struct FakeSpawn {
@@ -613,13 +782,13 @@ mod tests {
     }
 
     struct Client {
-        rx: mpsc::UnboundedReceiver<Outbound>,
+        rx: ClientRx,
         attached: Option<Attached>,
     }
 
     impl Client {
         fn drain(&mut self) -> Vec<Outbound> {
-            std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+            std::iter::from_fn(|| self.rx.try_recv()).collect()
         }
         fn session(&self) -> String {
             self.attached.as_ref().expect("attached").session.clone()
@@ -644,7 +813,7 @@ mod tests {
 
     impl Rig {
         fn attach(&mut self, target: AttachTarget) -> Client {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = client_channel();
             let attached = self.core.attach(target, tx);
             Client { rx, attached }
         }
@@ -1100,6 +1269,121 @@ mod tests {
         // The same directory again is not news.
         rig.output(0, b"\x1b]7;file:///srv/app\x07");
         assert_eq!(c.drain().len(), 1);
+    }
+
+    // --- review hardening: counter, ids, worker release, backlog -------------
+
+    #[test]
+    fn a_huge_label_number_cannot_exhaust_the_counter() {
+        let mut rig = rig();
+        // u64::MAX as a client-supplied label: just a name.
+        rig.attach(AttachTarget::New { name: Some("shell-18446744073709551615".into()) });
+        rig.attach(AttachTarget::New { name: Some("shell-99999999999999999999999999".into()) });
+        let c = rig.attach_new();
+        let name = rig.list().into_iter().find(|s| s.id == c.session()).unwrap().name;
+        assert_eq!(name, "shell-3");
+        // A label inside the range is still adopted (restored shell-7 rule).
+        rig.attach(AttachTarget::New { name: Some("shell-40".into()) });
+        let d = rig.attach_new();
+        assert_eq!(rig.list().into_iter().find(|s| s.id == d.session()).unwrap().name, "shell-41");
+    }
+
+    #[test]
+    fn the_counter_saturates_instead_of_overflowing() {
+        let mut rig = rig();
+        rig.core.session_counter = u64::MAX;
+        let c = rig.attach_new();
+        assert!(c.attached.is_some());
+        assert_eq!(rig.core.session_counter, u64::MAX);
+    }
+
+    #[test]
+    fn a_new_session_never_gets_an_id_in_use() {
+        let mut rig = rig();
+        let mut proposals = ["aaaaaaaa", "aaaaaaaa", "aaaaaaaa", "bbbbbbbb"].into_iter();
+        rig.core.id_source = Box::new(move || proposals.next().unwrap().to_string());
+        let mut a = rig.attach_new();
+        let mut b = rig.attach_new();
+        assert_eq!((a.session().as_str(), b.session().as_str()), ("aaaaaaaa", "bbbbbbbb"));
+        a.drain();
+        b.drain();
+        // Input and output stay with their own session.
+        rig.core.handle(Command::Input { session: b.session(), data: b"for-b".to_vec() });
+        assert_eq!(rig.ops(1, 1), [PtyOp::Write(b"for-b".to_vec())]);
+        assert_eq!(rig.ops(0, 0), []);
+        rig.output(1, b"from-b");
+        assert_eq!(a.drain(), []);
+        assert_eq!(b.drain(), [Outbound::Binary(b"from-b".to_vec())]);
+    }
+
+    #[test]
+    fn an_exited_session_releases_its_pty_worker() {
+        let mut rig = rig();
+        let c = rig.attach_new();
+        let id = c.session();
+        rig.emit(0, PtyEvent::Exited);
+        assert!(rig.core.sessions[0].pty.is_none());
+        // Input for the exited session goes nowhere, and deleting it needs
+        // no kill.
+        rig.core.handle(Command::Input { session: id.clone(), data: b"x".to_vec() });
+        assert!(rig.core.destroy(&id));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(rig.ops(0, 0), []);
+    }
+
+    #[test]
+    fn a_client_queue_refuses_what_would_pass_its_limit() {
+        let (tx, mut rx) = client_channel_with_limit(10);
+        assert!(tx.send(Outbound::Binary(vec![0; 8])));
+        // 8 waiting + 8 more > 10: refused, and refused from then on.
+        assert!(!tx.send(Outbound::Binary(vec![0; 8])));
+        assert!(!tx.send(Outbound::Text("x".into())));
+        assert!(!tx.send(Outbound::Close));
+        assert_eq!(rx.try_recv(), Some(Outbound::Binary(vec![0; 8])));
+        assert_eq!(rx.try_recv(), None);
+    }
+
+    #[test]
+    fn a_reading_client_is_never_refused_and_one_oversized_message_still_goes() {
+        let (tx, mut rx) = client_channel_with_limit(10);
+        for _ in 0..100 {
+            assert!(tx.send(Outbound::Binary(vec![0; 8])));
+            assert!(rx.try_recv().is_some());
+        }
+        // Nothing waiting: a replay larger than the limit is delivered.
+        assert!(tx.send(Outbound::Binary(vec![0; 50])));
+        assert_eq!(rx.try_recv(), Some(Outbound::Binary(vec![0; 50])));
+    }
+
+    #[tokio::test]
+    async fn the_socket_task_is_told_about_an_overflow() {
+        let (tx, rx) = client_channel_with_limit(4);
+        assert!(tx.send(Outbound::Binary(vec![0; 4])));
+        assert!(!tx.send(Outbound::Binary(vec![0; 4])));
+        // The signal was raised before anybody waited for it; it is kept.
+        let signal = rx.overflow_signal();
+        tokio::time::timeout(Duration::from_secs(5), signal.raised()).await.expect("overflow signal");
+    }
+
+    #[test]
+    fn a_stalled_client_is_dropped_without_hurting_the_others() {
+        let mut rig = rig_with_cap(1 << 20);
+        let mut healthy = rig.attach_new();
+        let id = healthy.session();
+        healthy.drain();
+        // A second client with a tiny limit that never reads.
+        let (tx, mut stalled) = client_channel_with_limit(16);
+        assert!(rig.core.attach(AttachTarget::Existing(id), tx).is_some());
+        for _ in 0..10 {
+            rig.output(0, b"0123456789");
+            healthy.drain();
+        }
+        assert_eq!(rig.core.sessions[0].clients.len(), 1, "the stalled client was forgotten");
+        // It got its hello and what fit; nothing was queued past the limit.
+        let got: usize = std::iter::from_fn(|| stalled.try_recv()).map(|m| m.size()).sum();
+        assert!(got < 400, "queued {got} bytes for a client that never read");
+        rig.output(0, b"still flowing");
+        assert_eq!(healthy.drain(), [Outbound::Binary(b"still flowing".to_vec())]);
     }
 
     // --- scrollback cap -----------------------------------------------------

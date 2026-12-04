@@ -194,6 +194,14 @@ function wsOpen(s, query, { token = s.token } = {}) {
 // --- verdict bookkeeping ------------------------------------------------------
 
 class CheckError extends Error {}
+// A failure that is a KNOWN bug of the reference server, confirmed by the
+// check itself (it saw the bug's own symptom under the bug's own
+// precondition). Only this counts as an expected FAIL; a timeout or any
+// other failure of the same check does not.
+class KnownIssue extends Error {}
+// The opposite: the precondition of a known bug held, yet the symptom did
+// not show. Reported as an unexpected PASS so the expectation gets revisited.
+class UnexpectedPass extends Error {}
 function assert(cond, message) { if (!cond) throw new CheckError(message); }
 function assertEq(actual, expected, what) {
   const a = JSON.stringify(actual);
@@ -201,28 +209,60 @@ function assertEq(actual, expected, what) {
   if (a !== e) throw new CheckError(`${what}: expected ${e}, got ${a}`);
 }
 
-// Run `checks` ([{ id, title, expect?, run }]) in order against one
-// context. A check that throws is a FAIL with the message as its detail.
+// Run `checks` ([{ id, title, run }]) in order against one context. A check
+// that throws is a FAIL with the message as its detail. Every result
+// carries `expect`: PASS, except where the check itself confirmed a known
+// issue (KnownIssue -> FAIL expected) or found one missing (UnexpectedPass).
 async function runChecks(checks, ctx, log) {
   const results = [];
   for (const check of checks) {
     let verdict = 'PASS';
+    let expect = 'PASS';
     let detail = '';
     try {
       const note = await check.run(ctx);
       if (typeof note === 'string') detail = note;
     } catch (e) {
-      verdict = 'FAIL';
-      detail = e instanceof CheckError ? e.message : (e && e.stack ? e.stack : String(e));
+      if (e instanceof KnownIssue) {
+        verdict = 'FAIL'; expect = 'FAIL'; detail = e.message;
+      } else if (e instanceof UnexpectedPass) {
+        verdict = 'PASS'; expect = 'FAIL'; detail = e.message;
+      } else {
+        verdict = 'FAIL';
+        detail = e instanceof CheckError ? e.message : (e && e.stack ? e.stack : String(e));
+      }
     }
-    results.push({ id: check.id, title: check.title, verdict, detail });
-    if (log) log(`  ${verdict}  ${check.id} ${check.title}${detail ? ` — ${detail.split('\n')[0]}` : ''}`);
+    results.push({ id: check.id, title: check.title, verdict, expect, detail });
+    const shown = verdict === expect ? (verdict === 'PASS' ? 'PASS' : 'FAIL (known)') : `${verdict} (unexpected)`;
+    if (log) log(`  ${shown}  ${check.id} ${check.title}${detail ? ` — ${detail.split('\n')[0]}` : ''}`);
   }
   return results;
+}
+
+// Judge the Issue #73 line (UTF-8 bytes from a native program) once the
+// check has the line that was actually printed and the console OUTPUT code
+// page the session reported. The Rust server sets UTF-8 itself and must
+// always print the text. The Node server does not: it prints correctly
+// only if something else (a PowerShell profile, a UTF-8 system) made the
+// code page 65001, and garbles otherwise — that garbling, and only that,
+// is the known issue.
+function judgeIssue73(kind, codePage, printed, expected) {
+  const ok = printed === expected;
+  if (kind !== 'node') {
+    assertEq(codePage, 65001, 'console output code page of the session');
+    assertEq(printed, expected, 'the printed line');
+    return `printed: ${printed} (code page ${codePage})`;
+  }
+  if (codePage === 65001) {
+    assertEq(printed, expected, 'the printed line (session already at code page 65001)');
+    return `printed: ${printed} (code page 65001 without the server's help — #73 not reproducible here)`;
+  }
+  if (ok) throw new UnexpectedPass(`printed correctly at code page ${codePage}: #73 no longer reproduces`);
+  throw new KnownIssue(`#73 at code page ${codePage}: expected "${expected}", got "${printed}"`);
 }
 
 module.exports = {
   REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY,
   sleep, startServer, stopServer, request, wsOpen, stripAnsi,
-  assert, assertEq, runChecks, CheckError,
+  assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, judgeIssue73,
 };

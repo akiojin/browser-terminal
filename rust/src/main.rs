@@ -81,20 +81,27 @@ async fn main() {
         pty::native_backend(),
     );
 
-    if let Some(path) = &args.dev_restore_from {
+    // Everything that can refuse the start happens BEFORE any shell exists:
+    // read and plan the restore (pure), then bind. Only then are shells
+    // started — an exit from here on goes through `shutdown`.
+    let plan = args.dev_restore_from.as_ref().map(|path| {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| fail(format!("--dev-restore-from {}: {e}", path.display())));
-        // Plan first (pure), then execute: the two halves of BT-003 FR-7.
-        let plan = restore::plan_restore(&text)
-            .unwrap_or_else(|| fail(format!("--dev-restore-from {}: not valid session data", path.display())));
-        let restored = coordinator.execute_restore(plan).await;
-        println!("dev restore: restored {restored} session(s) from {} (read-only, nothing is saved)", path.display());
-    }
+        restore::plan_restore(&text)
+            .unwrap_or_else(|| fail(format!("--dev-restore-from {}: not valid session data", path.display())))
+    });
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
+
+    if let (Some(plan), Some(path)) = (plan, &args.dev_restore_from) {
+        // The executing half of BT-003 FR-7. The listener is bound but not
+        // served yet, so no client can attach before the restore is done.
+        let restored = coordinator.execute_restore(plan).await;
+        println!("dev restore: restored {restored} session(s) from {} (read-only, nothing is saved)", path.display());
+    }
     println!("browser-terminal v{VERSION} listening on http://{addr}/?token=<redacted>");
     println!("config: {}", cfg_path.display());
 
@@ -105,16 +112,16 @@ async fn main() {
         version: VERSION,
     });
     let serve = axum::serve(listener, router(state));
-    tokio::select! {
-        result = serve => {
-            if let Err(e) = result {
-                fail(format!("server error: {e}"));
-            }
-        }
-        _ = tokio::signal::ctrl_c() => {}
-    }
-    // Stop the shells before the process goes: a session must not outlive
-    // the server that owns it.
+    let served = tokio::select! {
+        result = serve => result,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    // Stop the shells before the process goes, on every path: a session
+    // must not outlive the server that owns it. `shutdown` answers only
+    // after the shells have been killed (or its time limit has passed).
     coordinator.shutdown().await;
+    if let Err(e) = served {
+        fail(format!("server error: {e}"));
+    }
     std::process::exit(0);
 }

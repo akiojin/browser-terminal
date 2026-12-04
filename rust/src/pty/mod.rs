@@ -10,6 +10,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::Duration;
 
 #[cfg(windows)]
 pub mod conpty;
@@ -87,6 +88,8 @@ pub enum PtyOp {
 /// which drops the PTY.
 pub struct PtyWorker {
     tx: mpsc::Sender<PtyOp>,
+    /// One message per executed `Kill`.
+    killed: mpsc::Receiver<()>,
     pid: u32,
 }
 
@@ -94,6 +97,7 @@ impl PtyWorker {
     pub fn start(mut pty: Box<dyn Pty>) -> Self {
         let pid = pty.pid();
         let (tx, rx) = mpsc::channel::<PtyOp>();
+        let (killed_tx, killed) = mpsc::channel::<()>();
         std::thread::Builder::new()
             .name(format!("pty-worker-{pid}"))
             .spawn(move || {
@@ -104,12 +108,22 @@ impl PtyWorker {
                         // it the same way).
                         PtyOp::Write(data) => drop(pty.write(&data)),
                         PtyOp::Resize(cols, rows) => drop(pty.resize(cols, rows)),
-                        PtyOp::Kill => pty.kill(),
+                        PtyOp::Kill => {
+                            pty.kill();
+                            let _ = killed_tx.send(());
+                        }
                     }
                 }
             })
             .expect("spawn pty worker thread");
-        PtyWorker { tx, pid }
+        PtyWorker { tx, killed, pid }
+    }
+
+    /// Wait until a `Kill` sent earlier has been carried out. Returns
+    /// `false` when it had not within `timeout` (a worker stuck in a
+    /// blocking write, for instance). Blocks the caller.
+    pub fn wait_killed(&self, timeout: Duration) -> bool {
+        self.killed.recv_timeout(timeout).is_ok()
     }
 
     pub fn send(&self, op: PtyOp) {
