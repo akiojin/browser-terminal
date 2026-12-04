@@ -1,0 +1,324 @@
+// Shared plumbing for the conformance harness: start either server on a
+// throwaway config directory and a free port, talk to it over HTTP and
+// WebSocket, and record verdicts.
+//
+// Nothing here touches the user's real config directory or port 17337:
+// every server gets its own temp dir and `--config`.
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const WebSocket = require('ws');
+
+const REPO = path.resolve(__dirname, '..', '..');
+const RUST_EXE = path.join(REPO, 'rust', 'target', 'debug',
+  process.platform === 'win32' ? 'browser-terminal.exe' : 'browser-terminal');
+const NODE_ENTRY = path.join(REPO, 'src', 'server.js');
+const UI_HTML = path.join(REPO, 'src', 'ui.html');
+const TOKEN = 'conformance-token';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function freePort() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+
+// The text both Japanese checks print. jp.txt holds it as UTF-8 bytes.
+const JP_TEXT = '日本語 テスト';
+
+// A store in the Node server's sessions.json format: one live session
+// whose history ends mid-line (so the restore marker has to make its own
+// line, Issue #59).
+const RESTORE_HISTORY = 'PS> echo before-restart\r\nbefore-restart\r\nPS> half-typed';
+function restoreFixture() {
+  return JSON.stringify({
+    version: 1,
+    sessions: [{
+      id: 'c0ffee01',
+      name: 'shell-7',
+      user_name: 'restored-tab',
+      cwd: null,
+      created_at: '2026-12-01T09:00:00.000+09:00',
+      alive: true,
+      scrollback: Buffer.from(RESTORE_HISTORY, 'utf8').toString('base64'),
+    }],
+  }, null, 2) + '\n';
+}
+
+// Start `kind` ('node' | 'rust'). With `restore`, the server starts from
+// the restore fixture: the Node server finds it as its sessions.json, the
+// Rust server is handed it through --dev-restore-from (it does not read a
+// store on its own in this slice).
+async function startServer(kind, { restore = false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`));
+  const port = await freePort();
+  const cfgPath = path.join(dir, 'config.toml');
+  fs.writeFileSync(cfgPath, [
+    `port = ${port}`,
+    `token = "${TOKEN}"`,
+    'bind = "127.0.0.1"',
+    'api_enabled = false',
+    'tray_enabled = false',
+    '',
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'jp.txt'), JP_TEXT + '\r\n', 'utf8');
+
+  let cmd, args;
+  if (kind === 'node') {
+    if (restore) fs.writeFileSync(path.join(dir, 'sessions.json'), restoreFixture());
+    cmd = process.execPath;
+    args = [NODE_ENTRY, '--config', cfgPath];
+  } else {
+    cmd = RUST_EXE;
+    args = ['--config', cfgPath];
+    if (restore) {
+      const store = path.join(dir, 'restore-fixture.json');
+      fs.writeFileSync(store, restoreFixture());
+      args.push('--dev-restore-from', store);
+    }
+  }
+  // BT_CONF_DIR reaches the session shells through the server's
+  // environment, so a check can `cd $env:BT_CONF_DIR` with an ASCII-only
+  // command whatever the temp path looks like.
+  const env = { ...process.env, BT_NO_TRAY: '1', BT_CONF_DIR: dir };
+  const child = spawn(cmd, args, { env, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  let exitInfo = null;
+  const exited = new Promise((r) => child.on('exit', (code, signal) => { exitInfo = { code, signal }; r(exitInfo); }));
+  child.on('error', (e) => { out += `\nspawn error: ${e.message}`; exitInfo = exitInfo || { code: -1 }; });
+  const deadline = Date.now() + 30000;
+  while (!out.includes('listening') && !exitInfo && Date.now() < deadline) await sleep(50);
+  if (!out.includes('listening')) {
+    try { child.kill(); } catch (_) { /* gone */ }
+    throw new Error(`${kind} server did not start:\n${out}`);
+  }
+  return { kind, dir, port, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}` };
+}
+
+async function stopServer(s) {
+  try { s.child.kill(); } catch (_) { /* gone */ }
+  await Promise.race([s.exited, sleep(5000)]);
+  // The shells die with the server; their handles on the dir go a moment later.
+  for (let i = 0; i < 20; i++) {
+    try { fs.rmSync(s.dir, { recursive: true, force: true }); return; } catch (_) { await sleep(250); }
+  }
+}
+
+// fetch wrapper. `auth`: 'bearer' | 'bare' | 'query' | 'none' | a literal header value.
+function request(s, method, p, { auth = 'bearer', body, headers = {} } = {}) {
+  let url = s.base + p;
+  const h = { ...headers };
+  if (auth === 'bearer') h.Authorization = `Bearer ${s.token}`;
+  else if (auth === 'bare') h.Authorization = s.token;
+  else if (auth === 'query') url += (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(s.token);
+  else if (auth !== 'none') h.Authorization = auth;
+  if (body !== undefined) h['Content-Type'] = 'application/json';
+  return fetch(url, { method, headers: h, body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)) });
+}
+
+const ESC = '\x1b';
+// Strip escape sequences so a check can look for printed text.
+function stripAnsi(text) {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[()#][0-9A-Za-z]/g, '')
+    .replace(/\x1b[=>78cDEHM]/g, '');
+}
+
+// A WebSocket client that keeps every frame, in arrival order, with its
+// kind — message order and boundaries are what the protocol checks assert.
+function wsOpen(s, query, { token = s.token } = {}) {
+  return new Promise((resolve) => {
+    const q = new URLSearchParams(query || {});
+    if (token !== null) q.set('token', token);
+    const ws = new WebSocket(`ws://127.0.0.1:${s.port}/ws?${q}`);
+    const c = {
+      ws,
+      frames: [], // { kind: 'text' | 'binary', data: string | Buffer, at: ms }
+      opened: false,
+      closed: false,
+      rejected: null, // HTTP status when the handshake was refused
+      lastFrameAt: Date.now(),
+      text() { return this.frames.filter((f) => f.kind === 'text').map((f) => f.data); },
+      json() { return this.text().map((t) => { try { return JSON.parse(t); } catch (_) { return null; } }); },
+      bytes() { return Buffer.concat(this.frames.filter((f) => f.kind === 'binary').map((f) => f.data)); },
+      output() { return this.bytes().toString('utf8'); },
+      plain() { return stripAnsi(this.output()); },
+      count(type) { return this.json().filter((m) => m && m.type === type).length; },
+      hello() { return this.json().find((m) => m && m.type === 'session') || null; },
+      input(data) { ws.send(JSON.stringify({ type: 'input', data })); },
+      resize(cols, rows) { ws.send(JSON.stringify({ type: 'resize', rows, cols })); },
+      close() { try { ws.close(); } catch (_) { /* gone */ } },
+      // Resolve once `pred(this)` holds; null at the deadline.
+      async waitFor(pred, timeoutMs = 20000) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const v = pred(this);
+          if (v) return v;
+          await sleep(25);
+        }
+        return null;
+      },
+      // Wait until no frame has arrived for `quietMs`.
+      async idle(quietMs = 1200, timeoutMs = 30000) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (Date.now() - this.lastFrameAt >= quietMs) return true;
+          await sleep(50);
+        }
+        return false;
+      },
+    };
+    ws.on('message', (data, isBinary) => {
+      c.lastFrameAt = Date.now();
+      c.frames.push(isBinary
+        ? { kind: 'binary', data: Buffer.from(data), at: Date.now() }
+        : { kind: 'text', data: data.toString('utf8'), at: Date.now() });
+    });
+    ws.on('open', () => { c.opened = true; resolve(c); });
+    ws.on('unexpected-response', (_req, res) => { c.rejected = res.statusCode; c.closed = true; resolve(c); });
+    ws.on('close', () => { c.closed = true; resolve(c); });
+    ws.on('error', () => { resolve(c); });
+  });
+}
+
+// --- verdict bookkeeping ------------------------------------------------------
+
+class CheckError extends Error {}
+// A failure that is a KNOWN bug of the reference server, confirmed by the
+// check itself (it saw the bug's own symptom under the bug's own
+// precondition). Only this counts as an expected FAIL; a timeout or any
+// other failure of the same check does not.
+class KnownIssue extends Error {}
+// The opposite: the precondition of a known bug held, yet the symptom did
+// not show. Reported as an unexpected PASS so the expectation gets revisited.
+class UnexpectedPass extends Error {}
+function assert(cond, message) { if (!cond) throw new CheckError(message); }
+function assertEq(actual, expected, what) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) throw new CheckError(`${what}: expected ${e}, got ${a}`);
+}
+
+// Run `checks` ([{ id, title, run }]) in order against one context. A check
+// that throws is a FAIL with the message as its detail. Every result
+// carries `expect`: PASS, except where the check itself confirmed a known
+// issue (KnownIssue -> FAIL expected) or found one missing (UnexpectedPass).
+async function runChecks(checks, ctx, log) {
+  const results = [];
+  for (const check of checks) {
+    let verdict = 'PASS';
+    let expect = 'PASS';
+    let detail = '';
+    try {
+      const note = await check.run(ctx);
+      if (typeof note === 'string') detail = note;
+    } catch (e) {
+      if (e instanceof KnownIssue) {
+        verdict = 'FAIL'; expect = 'FAIL'; detail = e.message;
+      } else if (e instanceof UnexpectedPass) {
+        verdict = 'PASS'; expect = 'FAIL'; detail = e.message;
+      } else {
+        verdict = 'FAIL';
+        detail = e instanceof CheckError ? e.message : (e && e.stack ? e.stack : String(e));
+      }
+    }
+    results.push({ id: check.id, title: check.title, verdict, expect, detail });
+    const shown = verdict === expect ? (verdict === 'PASS' ? 'PASS' : 'FAIL (known)') : `${verdict} (unexpected)`;
+    if (log) log(`  ${shown}  ${check.id} ${check.title}${detail ? ` — ${detail.split('\n')[0]}` : ''}`);
+  }
+  return results;
+}
+
+// Issue #73: UTF-8 bytes printed by a native program (`cmd /c type jp.txt`)
+// are decoded with the console OUTPUT code page. The Rust server sets that
+// to UTF-8 itself and must always print the text. The Node server does
+// not: it prints correctly only if something else (a PowerShell profile, a
+// UTF-8 system) made the code page 65001, and garbles otherwise.
+//
+// `exec(command, tag, after)` runs, in the session, a begin marker, then
+// `command`, then the end marker `<tag>:<$LASTEXITCODE>`, then `after`. It
+// returns { printed, exit }: what the command printed — the non-empty
+// lines strictly between the two markers, so never the echoed command line
+// or a prompt; undefined when it printed nothing — and the exit code. It
+// throws when the end marker never shows (a plain FAIL).
+//
+// The garbled line counts as the KNOWN issue only when everything else is
+// ruled out by the check itself:
+//   - the session reported a code page other than 65001 (the precondition),
+//   - `type` exited 0 (the file was read; an error message is not mojibake),
+//   - the command printed exactly one line, which is not the expected
+//     text and is not plain ASCII,
+//   - the control: the very same command in the very same session, with
+//     only the console output encoding switched to UTF-8, exits 0 and
+//     prints the expected text. The code page is then the sole cause.
+// Anything else is a plain FAIL.
+const TYPE_JP = 'cmd /d /c type jp.txt';
+
+function markerCommand(command, tag, after) {
+  // The tags are split so the echoed command line never contains a marker.
+  const [a, b] = [tag[0], tag.slice(1)];
+  return `echo ('${a}'+'${b}<'); ${command}; echo ('${a}'+'${b}:'+$LASTEXITCODE)${after ? `; ${after}` : ''}`;
+}
+
+// From the lines of the session (each tag is used once): what was printed
+// between the begin marker `<tag><` and the end marker `<tag>:<exit>`, and
+// the exit code. null while the end marker is missing.
+function readMarked(lines, tag) {
+  const re = new RegExp(`^${tag}:(-?\\d*)$`);
+  const end = lines.findIndex((l) => re.test(l));
+  if (end < 0) return null;
+  const begin = lines.lastIndexOf(`${tag}<`, end);
+  const exit = re.exec(lines[end])[1];
+  const between = begin < 0 ? [] : lines.slice(begin + 1, end).filter((l) => l !== '');
+  return { printed: between.length ? between.join('\n') : undefined, exit: exit === '' ? null : Number(exit) };
+}
+
+async function checkIssue73(kind, exec, expected) {
+  const cpLine = (await exec("echo ('CP='+[Console]::OutputEncoding.CodePage)", 'A73')).printed;
+  const m = /^CP=(\d+)$/.exec(cpLine || '');
+  assert(m, `the session did not report its console output code page (got ${JSON.stringify(cpLine)})`);
+  const codePage = Number(m[1]);
+
+  const { printed, exit } = await exec(TYPE_JP, 'E73');
+  if (kind !== 'node') {
+    assertEq(codePage, 65001, 'console output code page of the session');
+    assertEq(exit, 0, 'exit code of `type`');
+    assertEq(printed, expected, 'the printed line');
+    return `printed: ${printed} (code page ${codePage})`;
+  }
+  assertEq(exit, 0, 'exit code of `type` (the file must have been read)');
+  if (codePage === 65001) {
+    assertEq(printed, expected, 'the printed line (session already at code page 65001)');
+    return `printed: ${printed} (code page 65001 without the server's help — #73 not reproducible here)`;
+  }
+  if (printed === expected) {
+    throw new UnexpectedPass(`printed correctly at code page ${codePage}: #73 no longer reproduces`);
+  }
+  assert(printed !== undefined, '`type` printed nothing');
+  assert(!printed.includes('\n') && /[^\x00-\x7f]/.test(printed),
+    `not one garbled line: ${JSON.stringify(printed)}`);
+  // The control. The encoding is put back afterwards.
+  const control = await exec(
+    `$e73=[Console]::OutputEncoding; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); ${TYPE_JP}`,
+    'C73', '[Console]::OutputEncoding=$e73');
+  assertEq(control.exit, 0, 'control: exit code of `type` with UTF-8 console output');
+  assertEq(control.printed, expected, 'control: the line printed with UTF-8 console output');
+  throw new KnownIssue(`#73 at code page ${codePage}: expected "${expected}", got "${printed}" ` +
+    '(exit 0; the same command prints the text once the console output encoding is UTF-8)');
+}
+
+module.exports = {
+  REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY,
+  sleep, startServer, stopServer, request, wsOpen, stripAnsi,
+  assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
+};
