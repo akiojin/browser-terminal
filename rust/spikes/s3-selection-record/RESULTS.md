@@ -587,7 +587,7 @@ than before. It is still an error, and still never a guess.
 | procedure | reader gets a missing record | commit starved | evidence |
 |---|---|---|---|
 | MoveFileEx, no re-read (the brief) | yes, rarely (addendum 3, run C) | yes | 5,197 + 33,825 renames |
-| POSIX rename, no re-read | yes, rarely | no | 510,400 + 212,647 renames |
+| POSIX rename, no re-read | yes, rarely | no | 55,200 + 212,647 renames |
 | POSIX rename + 17 ms re-read | yes, once | no | 255,200 renames |
 | **POSIX rename + 1300 ms re-read** | **no (0 in 27.35 M reads)** | **no (0 retries)** | **560,000 renames** |
 
