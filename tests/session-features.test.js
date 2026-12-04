@@ -143,19 +143,20 @@ function ok(cond, name) { eq(!!cond, true, name); }
     eq(sessionTabTitle({ name: "shell-3", user_name: "  spaced  ", cwd: "/x" }),
        "spaced · shell-3", "title: user name trimmed");
     eq(sessionTabTitle(null), "browser-terminal — shell", "title: null session tolerated");
-    // Machine identity leads everything (Issue #57): with several
-    // machines open at once, "shell-2" alone does not say whose shell
-    // it is. The machine name prefixes every form of the title.
+    // The machine name is NOT part of the tab title (owner decision
+    // 2026-12-04, superseding Issue #57's prefix): with the machine
+    // leading, tab bars truncate every tab to the same hostname and
+    // the session name — the part that changes on a rename (Issue
+    // #63) — is pushed out of sight. The machine identity lives in
+    // the header strip instead (formatMachineLabel below).
     eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: "7th" }),
-       "7th · gwt work · shell-2", "title: machine prefixes the user name form");
+       "gwt work · shell-2", "title: machine not prefixed to the user name form");
     eq(sessionTabTitle({ name: "shell-1", user_name: null, cwd: "/home/u/gwt", machine: "WinPC" }),
-       "WinPC · gwt · shell-1", "title: machine prefixes the cwd folder form");
+       "gwt · shell-1", "title: machine not prefixed to the cwd folder form");
     eq(sessionTabTitle({ name: "shell-1", user_name: null, cwd: "", machine: "7th" }),
-       "7th · browser-terminal — shell-1", "title: machine prefixes the plain fallback");
+       "browser-terminal — shell-1", "title: machine not prefixed to the plain fallback");
     eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: "  7th  " }),
-       "7th · gwt work · shell-2", "title: machine name trimmed");
-    eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: "   " }),
-       "gwt work · shell-2", "title: blank machine adds no prefix");
+       "gwt work · shell-2", "title: machine value irrelevant to the title");
     eq(sessionTabTitle({ name: "shell-2", user_name: "gwt work", cwd: "/home/u/gwt", machine: 42 }),
        "gwt work · shell-2", "title: non-string machine ignored");
     eq(formatMachineLabel("7th"), "7th", "machine label: plain value kept");
