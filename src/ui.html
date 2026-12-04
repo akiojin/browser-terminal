@@ -910,17 +910,18 @@ function sessionTabTitle(s) {
   // bar, so the distinguishing part goes FIRST (tab bars truncate
   // the tail): the user's name when set, else the cwd's folder name,
   // else the plain product title. The shell-N label always follows.
-  // With several machines in play the machine name leads even that
-  // (Issue #57): "shell-2" alone does not say whose shell it is. A
-  // blank/absent machine (older server) leaves the title unchanged.
+  // The machine name is deliberately NOT part of the title (owner
+  // decision 2026-12-04, superseding Issue #57's prefix): leading
+  // with the hostname made every tab truncate to the same string
+  // and pushed the session name — the part a rename changes (Issue
+  // #63) — out of sight. The machine identity is shown in the
+  // header strip instead (see setMachine).
   const label = (s && s.name) || "shell";
-  const machine = formatMachineLabel(s && s.machine);
-  const head = machine ? machine + " · " : "";
   const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
-  if (user) return head + user + " · " + label;
+  if (user) return user + " · " + label;
   const base = cwdBaseName(s && s.cwd);
-  if (base) return head + base + " · " + label;
-  return head + "browser-terminal — " + label;
+  if (base) return base + " · " + label;
+  return "browser-terminal — " + label;
 }
 function sessionOptionLabel(s) {
   // Session <select> entry text: the user name leads, with the
@@ -1833,7 +1834,7 @@ let currentUserName = null;
 let currentCwd = "";
 let currentMachine = "";
 function updateTitle() {
-  document.title = sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd, machine: currentMachine });
+  document.title = sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd });
 }
 function setMachine(machine) {
   currentMachine = typeof machine === "string" ? machine : "";
