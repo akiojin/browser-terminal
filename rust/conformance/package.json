@@ -1,0 +1,17 @@
+{
+  "name": "bt-conformance",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Conformance harness: the same checks against the Node server (reference) and the Rust server. Runs on Windows.",
+  "license": "MIT",
+  "scripts": {
+    "conformance": "node run.js",
+    "protocol": "node run.js --only protocol",
+    "ui": "node run.js --only ui",
+    "scrollback": "node run.js --only scrollback"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0",
+    "ws": "^8.18.0"
+  }
+}
