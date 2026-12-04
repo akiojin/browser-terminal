@@ -1,8 +1,11 @@
 // Conformance run: every check against the Node server (reference) and the
 // Rust server, verdicts side by side.
 //
-//   node run.js                 everything
-//   node run.js --only protocol | ui | scrollback
+//   node run.js                 everything, both servers
+//   node run.js --only protocol | persistence | ui | scrollback
+//   node run.js --server rust   only the Rust side (what CI runs: the Node
+//                               reference needs node-pty and stays local);
+//                               the cross-implementation checks are skipped
 //
 // Exit code 0 only when every verdict is the expected one. A check may
 // confirm a known bug of the reference server (its symptom, under its
@@ -19,6 +22,7 @@ const { RUST_EXE } = require('./lib');
 const { runProtocol } = require('./protocol');
 const { runUi } = require('./ui');
 const { runScrollbackParity } = require('./scrollback-parity');
+const { runPersistence, runRoundTrip } = require('./persistence');
 const { runSelftest } = require('./selftest');
 
 const OUT_DIR = path.join(__dirname, 'out');
@@ -39,7 +43,7 @@ function table(title, node, rust) {
   for (const [i, n] of node.entries()) {
     const r = rust[i];
     for (const [who, x] of [['Node', n], ['Rust', r]]) {
-      if (x && x.detail && (x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello")/.test(x.detail))) {
+      if (x && x.detail && (x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once)/.test(x.detail))) {
         notes.push(`- ${x.id} ${who}: ${x.detail.split('\n')[0]}`);
       }
     }
@@ -48,25 +52,39 @@ function table(title, node, rust) {
   return lines.join('\n');
 }
 
-const SUITES = ['protocol', 'ui', 'scrollback'];
+const SUITES = ['protocol', 'persistence', 'ui', 'scrollback'];
+const SERVERS = ['node', 'rust', 'both'];
 
 function usage(problem) {
-  console.error(`${problem}\nusage: node run.js [--only ${SUITES.join(' | ')}]`);
+  console.error(`${problem}\nusage: node run.js [--only ${SUITES.join(' | ')}] [--server ${SERVERS.join(' | ')}]`);
   process.exit(2);
 }
 
-// The suite named by --only, or null for all. Anything else is refused: a
-// mistyped suite must not turn into a run that checks nothing and exits 0.
-function parseOnly(argv) {
-  if (argv.length === 0) return null;
-  if (argv[0] !== '--only' || argv.length !== 2) usage(`unexpected arguments: ${argv.join(' ')}`);
-  if (!SUITES.includes(argv[1])) usage(`unknown suite: ${argv[1]}`);
-  return argv[1];
+// { only: the suite named by --only, or null for all; server: which side }.
+// Anything else is refused: a mistyped suite or server must not turn into
+// a run that checks nothing and exits 0.
+function parseArgs(argv) {
+  const opts = { only: null, server: 'both' };
+  for (let i = 0; i < argv.length; i += 2) {
+    const [flag, value] = [argv[i], argv[i + 1]];
+    if (value === undefined) usage(`${flag} needs a value`);
+    if (flag === '--only') {
+      if (!SUITES.includes(value)) usage(`unknown suite: ${value}`);
+      opts.only = value;
+    } else if (flag === '--server') {
+      if (!SERVERS.includes(value)) usage(`unknown server: ${value}`);
+      opts.server = value;
+    } else {
+      usage(`unexpected arguments: ${argv.join(' ')}`);
+    }
+  }
+  return opts;
 }
 
 async function main() {
-  const only = parseOnly(process.argv.slice(2));
+  const { only, server } = parseArgs(process.argv.slice(2));
   const want = (name) => !only || only === name;
+  const kinds = server === 'both' ? ['node', 'rust'] : [server];
   if (!fs.existsSync(RUST_EXE)) {
     console.error(`Rust server not built: ${RUST_EXE}\nRun \`cargo build\` in rust/ first.`);
     process.exit(2);
@@ -108,12 +126,13 @@ async function main() {
   });
 
   for (const [name, title, runner] of [
-    ['protocol', 'Protocol checks (HTTP + WebSocket)', runProtocol],
+    ['protocol', 'Protocol checks (HTTP + WebSocket, agent API, audit log)', runProtocol],
+    ['persistence', 'Persistence and restore (the real store path, real restarts)', runPersistence],
     ['ui', 'UI checks (Playwright, headless, the real ui.html)', runUi],
   ]) {
     if (!want(name)) continue;
     const res = { node: [], rust: [] };
-    for (const kind of ['node', 'rust']) {
+    for (const kind of kinds) {
       await attempt(`${name} (${kind} server)`, async () => {
         console.log(`== ${name}: ${kind} server ==`);
         res[kind] = await runner(kind, log);
@@ -123,6 +142,21 @@ async function main() {
     // With only one side collected, the table still shows it.
     const rows = res.node.length ? res.node : res.rust;
     if (rows.length) sections.push(table(title, rows.map((r, i) => res.node[i] || { ...r, verdict: null }), res.rust));
+
+    // The store across implementations (BT-003 NFR-2, BT-008 FR-15): needs both.
+    if (name === 'persistence' && server === 'both') await attempt('store round trip', async () => {
+      console.log('== persistence: the store across implementations ==');
+      const trips = [];
+      for (const [id, order] of [['T01', ['node', 'rust', 'node']], ['T02', ['rust', 'node', 'rust']]]) {
+        const r = await runRoundTrip(id, order, log);
+        trips.push(r);
+        all.push({ ...r, who: 'both' });
+      }
+      sections.push(['### Store round trip (Node and Rust on the same config directory)', '',
+        '| # | Check | Verdict |', '|---|---|---|',
+        ...trips.map((r) => `| ${r.id} | ${r.title} | ${cell(r)} |`),
+        ...trips.filter((r) => r.detail).map((r) => `- ${r.id}: ${r.detail.split('\n')[0]}`)].join('\n'));
+    });
   }
 
   const unexpected = all.filter((r) => r.verdict !== r.expect);
@@ -130,10 +164,14 @@ async function main() {
     const mine = all.filter((r) => r.who === who);
     return `${mine.filter((r) => r.verdict === 'PASS').length}/${mine.length} PASS`;
   };
+  const both = all.filter((r) => r.who === 'both');
   const summary = [
-    `Node (reference): ${count('node')}` +
-      `, ${all.filter((r) => r.who === 'node' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`,
-    `Rust: ${count('rust')}`,
+    kinds.includes('node')
+      ? `Node (reference): ${count('node')}` +
+        `, ${all.filter((r) => r.who === 'node' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`
+      : 'Node (reference): not run',
+    kinds.includes('rust') ? `Rust: ${count('rust')}` : 'Rust: not run',
+    ...(both.length ? [`Node+Rust together: ${count('both')}`] : []),
     unexpected.length ? `UNEXPECTED: ${unexpected.map((r) => `${r.id}(${r.who})`).join(', ')}` : 'no unexpected verdicts',
   ].join(' · ');
   const incomplete = runError
