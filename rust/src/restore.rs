@@ -6,11 +6,9 @@
 //! The executing half is `Coordinator::execute_restore`, which starts the
 //! shells and appends the restore marker.
 //!
-//! Scope of this slice: the store is NOT read at a normal start and nothing
-//! is ever saved — persistence is a later slice. The split exists now
-//! because the WS protocol depends on it (`hello.restored`, `replay_end`),
-//! and it is driven only by the `--dev-restore-from` flag that the
-//! conformance harness uses.
+//! At a normal start the store is read with `store::read_store` (which
+//! calls [`plan_restore`] and reads only), and the plan is executed once,
+//! after the listener is bound.
 
 use crate::scrollback::trim_scrollback;
 use base64::Engine;

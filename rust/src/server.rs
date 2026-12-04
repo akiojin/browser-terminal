@@ -2,14 +2,20 @@
 //! mirror `handleHttp` / `handleWs` in `src/server.js`. Handlers hold no
 //! session state: they translate requests into coordinator commands.
 //!
-//! Routes of this slice: `GET /`, `GET /sessions`, `GET /version`,
-//! `DELETE /sessions/:id`, `PATCH /sessions/:id` and the `/ws` upgrade.
-//! Everything else answers 404 like an unknown path on the Node server —
-//! which is also what the Node server answers for the agent API while
-//! `api_enabled` is false.
+//! Routes: `GET /`, `GET /sessions`, `GET /version`, `DELETE /sessions/:id`,
+//! `PATCH /sessions/:id`, the `/ws` upgrade, and the agent API
+//! (`/api/sessions`, `/api/exec`, `/api/transcript`) when the config has
+//! `api_enabled = true`. Everything else answers 404, as does the agent
+//! API while it is disabled.
+//!
+//! Until the restore at start has been executed, everything that shows or
+//! touches sessions answers 503 (BT-003 FR-10, FR-12): a 200 with the
+//! still-empty list would make an open tab drop the sessions it holds and
+//! create fresh shells. `/` and `/version` answer from the start.
 
+use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
-use crate::coordinator::{client_channel, AttachTarget, Coordinator, Outbound};
+use crate::coordinator::{client_channel, AttachTarget, Coordinator, ExecOutcome, Outbound};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -20,6 +26,7 @@ use axum::routing::any;
 use axum::Router;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,6 +70,16 @@ pub struct AppState {
     pub coordinator: Coordinator,
     pub ui: UiSource,
     pub version: &'static str,
+    /// Set once the restore at start has been executed. Sessions are not
+    /// served before that.
+    pub ready: Arc<AtomicBool>,
+    pub audit: Option<AuditLog>,
+}
+
+impl AppState {
+    fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -74,9 +91,77 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
     form_urlencoded::parse(query?.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
 }
 
+fn authorization(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+}
+
 fn is_authorized(state: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
-    let authorization = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    authorized(&state.cfg, authorization, query_param(query, "token").as_deref())
+    authorized(&state.cfg, authorization(headers), query_param(query, "token").as_deref())
+}
+
+/// The largest request body read (a rename, an API command).
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// A request body as JSON (`readJsonBody`): an empty body is `{}`.
+/// `None`: unreadable or not JSON — the caller answers 400.
+async fn read_json_body(req: Request) -> Option<Value> {
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await.ok()?;
+    if bytes.is_empty() {
+        return Some(json!({}));
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The agent API's gate (`apiGuard`), in the Node server's order: disabled
+/// is 404 whoever asks, then the token, and only then the 503 of a start
+/// that has not restored yet. `None`: go ahead.
+fn api_guard(state: &AppState, authorized: bool) -> Option<StatusCode> {
+    if !state.cfg.api_enabled {
+        Some(StatusCode::NOT_FOUND)
+    } else if !authorized {
+        Some(StatusCode::UNAUTHORIZED)
+    } else if !state.ready() {
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        None
+    }
+}
+
+/// `String(value || '')` for what a JSON body can carry as a command or a
+/// name: text as it is, a number or `true` as its text, and nothing for
+/// what JavaScript calls falsy. Arrays and objects are not commands.
+fn js_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) if n.as_f64() != Some(0.0) => match n.as_f64() {
+            // JavaScript writes a whole number without a fraction: 1.0 is "1".
+            Some(f) if !n.is_i64() && !n.is_u64() && f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
+            _ => n.to_string(),
+        },
+        Some(Value::Bool(true)) => "true".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `Number(text) || 0` for the `since` parameter.
+fn since_param(text: Option<&str>) -> f64 {
+    let text = text.unwrap_or("").trim();
+    // JavaScript's radix prefixes (unsigned only: "-0x10" is NaN there).
+    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2)] {
+        if let Some(digits) = text.strip_prefix(prefix) {
+            let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_alphanumeric());
+            return if plain { u64::from_str_radix(digits, radix).map(|n| n as f64).unwrap_or(0.0) } else { 0.0 };
+        }
+    }
+    // Rust also parses "inf" and "nan" spellings JavaScript does not.
+    if text.bytes().any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E') {
+        return match text {
+            "Infinity" | "+Infinity" => f64::INFINITY,
+            "-Infinity" => f64::NEG_INFINITY,
+            _ => 0.0,
+        };
+    }
+    text.parse::<f64>().ok().filter(|n| !n.is_nan()).unwrap_or(0.0)
 }
 
 fn empty(code: StatusCode) -> Response {
@@ -131,6 +216,10 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let query = req.uri().query().map(str::to_string);
     let query = query.as_deref();
     let authed = is_authorized(&state, req.headers(), query);
+    let auth_header = authorization(req.headers()).map(str::to_string);
+    // Not before the restore at start has been executed (after the token
+    // check: an unauthorized caller learns nothing about the state).
+    let not_ready = || empty(StatusCode::SERVICE_UNAVAILABLE);
 
     // GET / — the UI page (or the token form, with 401, when unauthorized)
     if method == Method::GET && path == "/" {
@@ -150,6 +239,9 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     if method == Method::GET && path == "/sessions" {
         if !authed {
             return empty(StatusCode::UNAUTHORIZED);
+        }
+        if !state.ready() {
+            return not_ready();
         }
         return send_json(StatusCode::OK, &state.coordinator.list().await);
     }
@@ -171,6 +263,9 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
             if !authed {
                 return empty(StatusCode::UNAUTHORIZED);
             }
+            if !state.ready() {
+                return not_ready();
+            }
             if !state.coordinator.kill(id).await {
                 return empty(StatusCode::NOT_FOUND);
             }
@@ -183,20 +278,13 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
             if !authed {
                 return empty(StatusCode::UNAUTHORIZED);
             }
+            if !state.ready() {
+                return not_ready();
+            }
             if !state.coordinator.list().await.iter().any(|s| s.id == id) {
                 return empty(StatusCode::NOT_FOUND);
             }
-            let Ok(bytes) = axum::body::to_bytes(req.into_body(), 1024 * 1024).await else {
-                return empty(StatusCode::BAD_REQUEST);
-            };
-            let body: Value = if bytes.is_empty() {
-                json!({})
-            } else {
-                match serde_json::from_slice(&bytes) {
-                    Ok(v) => v,
-                    Err(_) => return empty(StatusCode::BAD_REQUEST),
-                }
-            };
+            let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
             let Some(body) = body.as_object() else { return empty(StatusCode::BAD_REQUEST) };
             let name = match body.get("name") {
                 None | Some(Value::Null) => None,
@@ -210,7 +298,74 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         }
     }
 
+    // ---- Agent API (only when api_enabled = true) ----
+
+    if method == Method::GET && path == "/api/sessions" {
+        if let Some(code) = api_guard(&state, authed) {
+            return empty(code);
+        }
+        return send_json(StatusCode::OK, &state.coordinator.list().await);
+    }
+
+    // The two POST routes read their body first, as the Node server does:
+    // a malformed body is 400 even while the API is disabled, and the
+    // token may come in the body (`token`) — but not in the query string.
+    if method == Method::POST && (path == "/api/sessions" || path == "/api/exec") {
+        let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+        // `null` has no fields to read: the Node server answers 500.
+        if body.is_null() {
+            return empty(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let body_token = body.get("token").and_then(Value::as_str);
+        if let Some(code) = api_guard(&state, authorized(&state.cfg, auth_header.as_deref(), body_token)) {
+            return empty(code);
+        }
+
+        // POST /api/sessions — create a session without attaching to it
+        if path == "/api/sessions" {
+            let name = Some(js_text(body.get("name"))).filter(|n| !n.is_empty());
+            return match state.coordinator.create(name).await {
+                Ok(info) => send_json(StatusCode::OK, &info),
+                Err(message) => send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message })),
+            };
+        }
+
+        // POST /api/exec — type a command line (and Enter) into a session
+        let session = body.get("session").and_then(Value::as_str).unwrap_or_default().to_string();
+        return match state.coordinator.exec(session, js_text(body.get("command"))).await {
+            ExecOutcome::NoSuchSession => empty(StatusCode::NOT_FOUND),
+            ExecOutcome::Exited => send_json(StatusCode::GONE, &json!({ "error": "session has exited" })),
+            ExecOutcome::Sent { session, seq } => {
+                send_json(StatusCode::OK, &ExecReply { ok: true, session: &session, seq })
+            }
+        };
+    }
+
+    // GET /api/transcript?session=<id>&since=<seq> — the output as plain
+    // text, after entry `since`
+    if method == Method::GET && path == "/api/transcript" {
+        if let Some(code) = api_guard(&state, authed) {
+            return empty(code);
+        }
+        let Some(session) = query_param(query, "session").filter(|id| !id.is_empty()) else {
+            return empty(StatusCode::NOT_FOUND);
+        };
+        let since = since_param(query_param(query, "since").as_deref());
+        return match state.coordinator.transcript(session, since).await {
+            Some(view) => send_json(StatusCode::OK, &view),
+            None => empty(StatusCode::NOT_FOUND),
+        };
+    }
+
     empty(StatusCode::NOT_FOUND)
+}
+
+/// The answer of `/api/exec` (field order is the wire order).
+#[derive(serde::Serialize)]
+struct ExecReply<'a> {
+    ok: bool,
+    session: &'a str,
+    seq: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -231,6 +386,12 @@ async fn ws_upgrade(
     if !is_authorized(&state, &headers, uri.query()) {
         return (StatusCode::UNAUTHORIZED, [(header::CONNECTION, "close")]).into_response();
     }
+    // No attach before the restore at start has been executed: the client
+    // keeps its session id and retries (never `no_such_session` for a
+    // session that is about to come back).
+    if !state.ready() {
+        return (StatusCode::SERVICE_UNAVAILABLE, [(header::CONNECTION, "close")]).into_response();
+    }
     let session = query_param(uri.query(), "session");
     let name = query_param(uri.query(), "name").filter(|n| !n.is_empty());
     let target = match session.as_deref() {
@@ -238,7 +399,8 @@ async fn ws_upgrade(
         Some(id) => AttachTarget::Existing(id.to_string()),
     };
     let coordinator = state.coordinator.clone();
-    upgrade.on_upgrade(move |socket| serve_socket(socket, coordinator, target))
+    let audit = state.audit.clone();
+    upgrade.on_upgrade(move |socket| serve_socket(socket, coordinator, target, audit))
 }
 
 /// How long the closing frame may take before the socket is just dropped.
@@ -310,7 +472,10 @@ fn parse_text_frame(text: &str) -> ClientFrame {
     ClientFrame::Input(text.as_bytes().to_vec())
 }
 
-async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: AttachTarget) {
+async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: AttachTarget, audit: Option<AuditLog>) {
+    // What this connection is typing, for the audit log: completed lines
+    // of TEXT-frame input (binary frames are not recorded — BT-006 FR-9).
+    let mut typed = LineAudit::default();
     let (tx, mut outbound) = client_channel();
     let overflow = outbound.overflow_signal();
     let closing = outbound.closing_signal();
@@ -366,7 +531,15 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
                 let Some(attached) = &attached else { continue };
                 match msg {
                     Message::Text(text) => match parse_text_frame(text.as_str()) {
-                        ClientFrame::Input(data) => coordinator.input(attached.session.clone(), data),
+                        ClientFrame::Input(data) => {
+                            if let Some(audit) = &audit {
+                                // `data` is the frame's text (or its "data" string): valid UTF-8.
+                                for line in typed.feed(&String::from_utf8_lossy(&data)) {
+                                    audit.record(&attached.name, "ws", &line);
+                                }
+                            }
+                            coordinator.input(attached.session.clone(), data)
+                        }
                         ClientFrame::Resize { cols, rows } => coordinator.resize(attached.session.clone(), cols, rows),
                         ClientFrame::Ignored => {}
                     },
@@ -445,6 +618,8 @@ mod tests {
                 scrollback_cap: 2 * REPLAY,
                 machine: "test".into(),
                 home: std::env::temp_dir(),
+                store: None,
+                audit: None,
             },
             backend.clone(),
         );
@@ -456,10 +631,15 @@ mod tests {
                 machine_label: None,
                 shell: None,
                 scrollback_bytes: 2 * REPLAY,
+                api_enabled: false,
+                persist_sessions: false,
+                audit_log: None,
             },
             coordinator: coordinator.clone(),
             ui: UiSource::Embedded,
             version: "test",
+            ready: Arc::new(AtomicBool::new(true)),
+            audit: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -530,6 +710,226 @@ mod tests {
         .await
         .unwrap();
         assert!(received < REPLAY + LIVE, "the client received everything that was queued ({received} bytes)");
+    }
+
+    /// A server on a free port with a quiet backend. `ready` is the
+    /// restore-executed flag, as `main` holds it.
+    struct TestServer {
+        addr: std::net::SocketAddr,
+        ready: Arc<AtomicBool>,
+        backend: Arc<QuietBackend>,
+    }
+
+    async fn test_server(api_enabled: bool, ready: bool) -> TestServer {
+        let backend = Arc::new(QuietBackend::default());
+        let coordinator = Coordinator::start(
+            CoreConfig {
+                shell: ShellCommand { program: "shell".into(), args: Vec::new() },
+                scrollback_cap: 4096,
+                machine: "test".into(),
+                home: std::env::temp_dir(),
+                store: None,
+                audit: None,
+            },
+            backend.clone(),
+        );
+        let ready = Arc::new(AtomicBool::new(ready));
+        let state = Arc::new(AppState {
+            cfg: Config {
+                port: 0,
+                token: "t".into(),
+                bind: "127.0.0.1".into(),
+                machine_label: None,
+                shell: None,
+                scrollback_bytes: 4096,
+                api_enabled,
+                persist_sessions: false,
+                audit_log: None,
+            },
+            coordinator,
+            ui: UiSource::Embedded,
+            version: "test",
+            ready: ready.clone(),
+            audit: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        TestServer { addr, ready, backend }
+    }
+
+    impl TestServer {
+        /// One request; the status and the body. `head` is extra header
+        /// lines ("Name: value\r\n" each).
+        async fn request(&self, method: &str, path: &str, head: &str, body: &str) -> (u16, String) {
+            let addr = self.addr;
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{head}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::task::spawn_blocking(move || {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.write_all(request.as_bytes()).unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                let status = response.split(' ').nth(1).and_then(|code| code.parse().ok()).expect("status line");
+                let body = response.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
+                (status, body)
+            })
+            .await
+            .unwrap()
+        }
+        async fn get(&self, path: &str) -> (u16, String) {
+            self.request("GET", path, "Authorization: Bearer t\r\n", "").await
+        }
+        async fn post(&self, path: &str, body: &str) -> (u16, String) {
+            self.request("POST", path, "Authorization: Bearer t\r\n", body).await
+        }
+        async fn status(&self, method: &str, path: &str, head: &str, body: &str) -> u16 {
+            self.request(method, path, head, body).await.0
+        }
+        /// The status a WebSocket upgrade of `path` is answered with.
+        async fn upgrade(&self, path: &str) -> u16 {
+            let addr = self.addr;
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            tokio::task::spawn_blocking(move || {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.write_all(request.as_bytes()).unwrap();
+                // "HTTP/1.1 NNN": an accepted socket stays open, so only
+                // the start of the status line is read.
+                let mut line = [0u8; 12];
+                stream.read_exact(&mut line).unwrap();
+                String::from_utf8_lossy(&line[9..]).parse().expect("status code")
+            })
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_answer_503_until_the_restore_has_been_executed() {
+        let server = test_server(true, false).await;
+        // What does not involve sessions answers from the start.
+        assert_eq!(server.get("/version").await.0, 200);
+        assert_eq!(server.get("/").await.0, 200);
+        // Everything that shows or touches sessions waits: 503, never a
+        // 200 with the still-empty list, never a new shell.
+        assert_eq!(server.get("/sessions").await, (503, String::new()));
+        assert_eq!(server.status("DELETE", "/sessions/abc", "Authorization: Bearer t\r\n", "").await, 503);
+        assert_eq!(server.status("PATCH", "/sessions/abc", "Authorization: Bearer t\r\n", r#"{"name":"x"}"#).await, 503);
+        assert_eq!(server.upgrade("/ws?token=t&session=new").await, 503);
+        assert_eq!(server.upgrade("/ws?token=t&session=abc").await, 503);
+        assert_eq!(server.get("/api/sessions").await.0, 503);
+        assert_eq!(server.post("/api/sessions", "{}").await.0, 503);
+        assert_eq!(server.post("/api/exec", r#"{"session":"abc","command":"x"}"#).await.0, 503);
+        assert_eq!(server.get("/api/transcript?session=abc").await.0, 503);
+        assert!(server.backend.0.lock().unwrap().is_empty(), "no shell was started");
+        // The token still comes first: an unauthorized caller gets 401.
+        assert_eq!(server.status("GET", "/sessions", "", "").await, 401);
+        assert_eq!(server.upgrade("/ws?session=new").await, 401);
+
+        server.ready.store(true, Ordering::Release);
+        assert_eq!(server.get("/sessions").await, (200, "[]".to_string()));
+        assert_eq!(server.status("DELETE", "/sessions/abc", "Authorization: Bearer t\r\n", "").await, 404);
+        assert_eq!(server.upgrade("/ws?token=t&session=new").await, 101);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_agent_api_is_404_while_disabled() {
+        let server = test_server(false, true).await;
+        assert_eq!(server.get("/api/sessions").await, (404, String::new()));
+        assert_eq!(server.get("/api/transcript?session=abc").await.0, 404);
+        assert_eq!(server.post("/api/sessions", "{}").await.0, 404);
+        assert_eq!(server.post("/api/exec", r#"{"session":"abc","command":"x"}"#).await.0, 404);
+        // Disabled outranks the token: no token is 404 as well …
+        assert_eq!(server.status("GET", "/api/sessions", "", "").await, 404);
+        // … and a body that is not JSON is 400 before either is looked at.
+        assert_eq!(server.post("/api/sessions", "{not json").await.0, 400);
+        assert_eq!(server.post("/api/exec", "{not json").await.0, 400);
+        assert!(server.backend.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_agent_api_creates_types_and_reads_back() {
+        let server = test_server(true, true).await;
+        // The token: a header, or `token` in a POST body — a POST does not
+        // take it from the query string; a GET does.
+        assert_eq!(server.status("GET", "/api/sessions", "", "").await, 401);
+        assert_eq!(server.status("GET", "/api/sessions?token=t", "", "").await, 200);
+        assert_eq!(server.status("POST", "/api/sessions?token=t", "", "{}").await, 401);
+        assert_eq!(server.status("POST", "/api/exec", "", r#"{"token":"wrong","session":"x"}"#).await, 401);
+        assert_eq!(server.post("/api/sessions", "null").await.0, 500);
+        assert!(server.backend.0.lock().unwrap().is_empty(), "nothing was created so far");
+
+        let (status, body) = server.request("POST", "/api/sessions", "", r#"{"token":"t","name":"agent"}"#).await;
+        assert_eq!(status, 200);
+        let info: Value = serde_json::from_str(&body).unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            body,
+            format!(
+                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{}}}"#,
+                info["created_at"], info["cwd"]
+            )
+        );
+        assert_eq!(server.get("/api/sessions").await.1, format!("[{body}]"));
+
+        // Type a command with nobody attached; read what it printed.
+        let emit = |bytes: &[u8]| (server.backend.0.lock().unwrap()[0])(PtyEvent::Output(bytes.to_vec()));
+        emit(b"PS> ");
+        let exec = format!(r#"{{"session":"{id}","command":"echo hi"}}"#);
+        assert_eq!(server.post("/api/exec", &exec).await, (200, format!(r#"{{"ok":true,"session":"{id}","seq":1}}"#)));
+        emit(b"echo hi\r\n\x1b[32mhi\x1b[0m\r\n");
+        assert_eq!(
+            server.get(&format!("/api/transcript?session={id}&since=1")).await,
+            (200, format!(r#"{{"session":"{id}","name":"agent","seq":2,"alive":true,"text":"echo hi\r\nhi\r\n"}}"#))
+        );
+        let (_, all) = server.get(&format!("/api/transcript?session={id}")).await;
+        assert!(all.contains(r#""text":"PS> echo hi\r\nhi\r\n""#), "{all}");
+        let (_, none) = server.get(&format!("/api/transcript?session={id}&since=abc")).await;
+        assert_eq!(none, all, "an unusable `since` reads from the start");
+
+        assert_eq!(server.post("/api/exec", r#"{"session":"nope","command":"x"}"#).await.0, 404);
+        assert_eq!(server.get("/api/transcript?session=nope").await.0, 404);
+        assert_eq!(server.get("/api/transcript").await.0, 404);
+
+        // An exited session is 410 for exec, and still readable.
+        (server.backend.0.lock().unwrap()[0])(PtyEvent::Exited);
+        assert_eq!(server.post("/api/exec", &exec).await, (410, r#"{"error":"session has exited"}"#.to_string()));
+        // (The exit note goes to the terminal, not into the transcript —
+        // as with the Node server.)
+        assert_eq!(
+            server.get(&format!("/api/transcript?session={id}&since=2")).await,
+            (200, format!(r#"{{"session":"{id}","name":"agent","seq":2,"alive":false,"text":""}}"#))
+        );
+    }
+
+    #[test]
+    fn api_values_are_read_the_way_javascript_reads_them() {
+        assert_eq!(js_text(Some(&json!("ls -la"))), "ls -la");
+        assert_eq!(js_text(Some(&json!(42))), "42");
+        assert_eq!(js_text(Some(&json!(1.0))), "1");
+        assert_eq!(js_text(Some(&json!(1.5))), "1.5");
+        assert_eq!(since_param(Some("0x10")), 16.0);
+        assert_eq!(since_param(Some("0b11")), 3.0);
+        assert_eq!(since_param(Some("-0x10")), 0.0);
+        assert_eq!(since_param(Some("0xzz")), 0.0);
+        assert_eq!(js_text(Some(&json!(true))), "true");
+        for falsy in [json!(null), json!(false), json!(0), json!("")] {
+            assert_eq!(js_text(Some(&falsy)), "", "{falsy}");
+        }
+        assert_eq!(js_text(None), "");
+        assert_eq!(since_param(None), 0.0);
+        assert_eq!(since_param(Some("")), 0.0);
+        assert_eq!(since_param(Some(" 12 ")), 12.0);
+        assert_eq!(since_param(Some("1e2")), 100.0);
+        assert_eq!(since_param(Some("abc")), 0.0);
+        assert_eq!(since_param(Some("nan")), 0.0);
+        assert_eq!(since_param(Some("inf")), 0.0);
+        assert_eq!(since_param(Some("Infinity")), f64::INFINITY);
     }
 
     #[test]

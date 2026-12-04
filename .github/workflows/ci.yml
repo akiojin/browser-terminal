@@ -37,3 +37,45 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:coverage
+
+  # The Rust implementation (rust/): build and unit tests on Windows and
+  # Linux, and on Windows — the only platform with a PTY so far — the
+  # conformance harness against the Rust server. The harness's Node
+  # reference runs stay local (see rust/README.md).
+  rust:
+    name: rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: cargo build
+        working-directory: rust
+        run: cargo build --locked
+      - name: cargo test
+        working-directory: rust
+        run: cargo test --locked
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows'
+        with:
+          node-version: 22
+      - name: conformance harness (Rust side)
+        if: runner.os == 'Windows'
+        working-directory: rust/conformance
+        run: |
+          npm ci
+          node run.js --server rust
+      - name: upload the conformance report
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-conformance-report
+          path: rust/conformance/out/
+          if-no-files-found: ignore

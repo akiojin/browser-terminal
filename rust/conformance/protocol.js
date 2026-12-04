@@ -10,7 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const {
   UI_HTML, JP_TEXT, RESTORE_HISTORY, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
-  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked,
+  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, readAudit, pollFor,
 } = require('./lib');
 
 const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
@@ -19,6 +19,8 @@ const RESTORE_MARKER = RESTORE_BOUNDARY +
   '\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n';
 const HELLO_KEYS = ['type', 'id', 'name', 'user_name', 'machine', 'alive', 'restored', 'cwd'];
 const SESSION_KEYS = ['id', 'name', 'user_name', 'created_at', 'alive', 'cwd'];
+// One audit log line: local RFC 3339 time, session label, origin, text.
+const AUDIT_LINE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\tsession=[^\t]+\tvia=(ws|api|server)\t[^\t\r\n]*$/;
 
 // Type a command and wait for `expected` to be printed. The command builds
 // the expected text from pieces, so the echo of the typed line never
@@ -338,6 +340,179 @@ const MAIN_CHECKS = [
       for (const x of [a, b]) await request(s, 'DELETE', `/sessions/${x.hello().id}`);
     },
   },
+  {
+    id: 'P21', title: 'agent API disabled: every route is 404; a malformed POST body is 400',
+    async run({ s }) {
+      assertEq((await request(s, 'GET', '/api/sessions')).status, 404, 'GET /api/sessions');
+      assertEq((await request(s, 'GET', '/api/sessions', { auth: 'none' })).status, 404, 'GET /api/sessions without token');
+      assertEq((await request(s, 'GET', '/api/transcript?session=x')).status, 404, 'GET /api/transcript');
+      assertEq((await request(s, 'POST', '/api/sessions', { body: {} })).status, 404, 'POST /api/sessions');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: 'x', command: 'y' } })).status, 404, 'POST /api/exec');
+      // The body is read before the switch is looked at.
+      assertEq((await request(s, 'POST', '/api/sessions', { body: '{not json' })).status, 400, 'POST /api/sessions, bad JSON');
+      assertEq((await request(s, 'POST', '/api/exec', { body: '{not json' })).status, 400, 'POST /api/exec, bad JSON');
+      assertEq((await (await request(s, 'GET', '/sessions')).json()).length, 0, 'nothing was created');
+    },
+  },
+  {
+    id: 'P22', title: 'audit log: lines typed in text frames are recorded by session label; binary input is not',
+    async run({ s }) {
+      const want = ["echo ('bt'+'RT'+(40+2))", "echo ('pl'+'ain'+(1+1))", 'exit'];
+      // The last line typed in the run (P20, the named session) is waited
+      // for too: the log is then complete up to it.
+      const named = (l) => l.session === 'named-tab' && l.via === 'ws' && l.text === "echo ('only'+'-B'+(6+6))";
+      const got = await pollFor(() => readAudit(s.dir),
+        (lines) => lines.some(named) &&
+          want.every((w) => lines.some((l) => l.session === 'shell-1' && l.via === 'ws' && l.text === w)), 5000);
+      const lines = got.value;
+      assert(got.ok, `missing typed lines; the log has: ${JSON.stringify(lines.map((l) => l.raw)).slice(0, 900)}`);
+      for (const l of lines) assert(AUDIT_LINE.test(l.raw), `not an audit line: ${JSON.stringify(l.raw)}`);
+      // P09 sent this one as a BINARY frame: typed into the shell, not logged.
+      assert(!lines.some((l) => l.text.includes("'bin'+'ary'")), 'binary-frame input was logged');
+      return `${lines.length} lines`;
+    },
+  },
+];
+
+// --- checks on a server with api_enabled = true --------------------------------
+
+const AGENT_COMMAND = "echo ('at'+'pty'+(1+0))";
+async function transcript(s, id, since) {
+  const res = await request(s, 'GET', `/api/transcript?session=${id}${since === undefined ? '' : `&since=${since}`}`);
+  return { status: res.status, body: res.status === 200 ? await res.json() : null };
+}
+
+const API_CHECKS = [
+  {
+    id: 'A01', title: 'agent API token: header or query for GET; header or body `token` for POST (not the query)',
+    async run({ s }) {
+      assertEq((await request(s, 'GET', '/api/sessions', { auth: 'none' })).status, 401, 'GET without token');
+      assertEq((await request(s, 'GET', '/api/transcript?session=x', { auth: 'none' })).status, 401, 'transcript without token');
+      for (const auth of ['bearer', 'bare', 'query']) {
+        const res = await request(s, 'GET', '/api/sessions', { auth });
+        assertEq([res.status, await res.text()], [200, '[]'], `GET (${auth})`);
+      }
+      assertEq((await request(s, 'POST', '/api/sessions', { auth: 'none', body: {} })).status, 401, 'POST without token');
+      assertEq((await request(s, 'POST', '/api/sessions', { auth: 'query', body: {} })).status, 401, 'POST with the token in the query');
+      assertEq((await request(s, 'POST', '/api/exec', { auth: 'none', body: { token: 'wrong', session: 'x' } })).status, 401,
+        'POST with a wrong body token');
+      assertEq((await (await request(s, 'GET', '/sessions')).json()).length, 0, 'a refused POST creates nothing');
+    },
+  },
+  {
+    id: 'A02', title: 'POST /api/sessions creates a session nobody is attached to: shape and field order',
+    async run(ctx) {
+      const { s } = ctx;
+      // The token in the body, no header.
+      const res = await request(s, 'POST', '/api/sessions', { auth: 'none', body: { token: s.token, name: 'agent-1' } });
+      assertEq(res.status, 200, 'status');
+      assertEq(res.headers.get('content-type'), 'application/json', 'content-type');
+      const info = await res.json();
+      assertEq(Object.keys(info), SESSION_KEYS, 'keys, in order');
+      assert(/^[0-9a-f]{8}$/.test(info.id), `id is 8 hex chars: ${info.id}`);
+      assertEq([info.name, info.user_name, info.alive, info.cwd], ['agent-1', null, true, os.homedir()], 'name / user_name / alive / cwd');
+      ctx.id = info.id;
+      const list = await (await request(s, 'GET', '/api/sessions')).json();
+      assertEq(list.map((x) => [x.id, x.name]), [[info.id, 'agent-1']], '/api/sessions lists it');
+      assertEq(Object.keys(list[0]), SESSION_KEYS, 'list entry keys, in order');
+      // A session created without a name gets the next label.
+      const other = await (await request(s, 'POST', '/api/sessions', { body: {} })).json();
+      assertEq(other.name, 'shell-2', 'default label');
+      ctx.other = other.id;
+    },
+  },
+  {
+    id: 'A03', title: 'AT-PTY-1: a command runs with no WebSocket ever attached; its output shows in the transcript',
+    async run(ctx) {
+      const { s, id } = ctx;
+      const res = await request(s, 'POST', '/api/exec', { body: { session: id, command: AGENT_COMMAND } });
+      assertEq(res.status, 200, 'status');
+      const sent = await res.json();
+      assertEq(Object.keys(sent), ['ok', 'session', 'seq'], 'keys, in order');
+      assertEq([sent.ok, sent.session], [true, id], 'ok / session');
+      assert(Number.isInteger(sent.seq) && sent.seq >= 0, `seq is a non-negative integer: ${sent.seq}`);
+      const started = Date.now();
+      let last = null;
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline) {
+        last = await transcript(s, id);
+        if (last.body && last.body.text.includes('atpty1')) break;
+        await sleep(200);
+      }
+      assert(last && last.body && last.body.text.includes('atpty1'),
+        `"atpty1" never showed in the transcript: ${JSON.stringify(last && last.body && last.body.text.slice(-300))}`);
+      assertEq(Object.keys(last.body), ['session', 'name', 'seq', 'alive', 'text'], 'transcript keys, in order');
+      assertEq([last.body.session, last.body.name, last.body.alive], [id, 'agent-1', true], 'session / name / alive');
+      assert(!last.body.text.includes('\x1b'), 'the transcript is plain text (no ESC)');
+      assert(last.body.seq > sent.seq, `seq advanced: ${sent.seq} -> ${last.body.seq}`);
+      ctx.seq = last.body.seq;
+      return `output after ${Date.now() - started} ms, seq ${sent.seq} -> ${last.body.seq}`;
+    },
+  },
+  {
+    id: 'A04', title: 'transcript: `since` reads what came after that entry; unknown session is 404',
+    async run({ s, id }) {
+      // Let the shell go quiet, so the position does not move under the check.
+      let at = await transcript(s, id);
+      for (let i = 0; i < 20; i++) {
+        await sleep(500);
+        const next = await transcript(s, id);
+        if (next.body.seq === at.body.seq) break;
+        at = next;
+      }
+      const all = at.body;
+      assertEq((await transcript(s, id, all.seq)).body.text, '', 'nothing after the newest entry');
+      assertEq((await transcript(s, id, 0)).body.text, all.text, 'since=0 is everything');
+      assertEq((await transcript(s, id, 'abc')).body.text, all.text, 'an unusable since is everything');
+      const marker = "echo ('si'+'nce'+(4+3))";
+      await request(s, 'POST', '/api/exec', { body: { session: id, command: marker } });
+      let tail = null;
+      for (let i = 0; i < 100; i++) {
+        tail = (await transcript(s, id, all.seq)).body;
+        if (tail.text.includes('since7')) break;
+        await sleep(200);
+      }
+      assert(tail.text.includes('since7'), 'the new output is after the remembered position');
+      assert(!tail.text.includes('atpty1'), 'what came before the position is not repeated');
+      assertEq((await transcript(s, 'deadbeef')).status, 404, 'unknown session');
+      assertEq((await request(s, 'GET', '/api/transcript')).status, 404, 'no session parameter');
+    },
+  },
+  {
+    id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 410',
+    async run({ s, other }) {
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: 'deadbeef', command: 'x' } })).status, 404, 'unknown session');
+      assertEq((await request(s, 'POST', '/api/exec', { body: '{not json' })).status, 400, 'bad JSON');
+      assertEq((await request(s, 'POST', '/api/sessions', { body: '{not json' })).status, 400, 'bad JSON (sessions)');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'exit' } })).status, 200, 'exit');
+      let view = null;
+      for (let i = 0; i < 100; i++) {
+        view = (await transcript(s, other)).body;
+        if (!view.alive) break;
+        await sleep(200);
+      }
+      assertEq(view.alive, false, 'the transcript reports the exit');
+      const res = await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } });
+      assertEq([res.status, await res.text()], [410, '{"error":"session has exited"}'], 'exec into the exited session');
+    },
+  },
+  {
+    id: 'A06', title: 'audit log: API commands are recorded by session label (via=api)',
+    async run({ s, id }) {
+      // A command sent now is logged after everything A05 did: once its
+      // line is there, a refused command would be there too.
+      const last = "echo ('la'+'st')";
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: id, command: last } })).status, 200, 'the closing command');
+      const got = await pollFor(() => readAudit(s.dir),
+        (lines) => lines.some((l) => l.session === 'agent-1' && l.via === 'api' && l.text === AGENT_COMMAND)
+          && lines.some((l) => l.session === 'shell-2' && l.via === 'api' && l.text === 'exit')
+          && lines.some((l) => l.session === 'agent-1' && l.via === 'api' && l.text === last), 5000);
+      assert(got.ok, `missing API lines; the log has: ${JSON.stringify(got.value.map((l) => l.raw)).slice(0, 600)}`);
+      for (const l of got.value) assert(AUDIT_LINE.test(l.raw), `not an audit line: ${JSON.stringify(l.raw)}`);
+      // The refused commands (unknown / exited session) are not in the log.
+      assertEq(got.value.filter((l) => l.via === 'api' && l.text === 'x').length, 0, 'refused commands logged');
+    },
+  },
 ];
 
 // --- checks on a server that started from the restore fixture ------------------
@@ -413,6 +588,7 @@ async function runProtocol(kind, log = console.log) {
   const groups = [
     { checks: MAIN_CHECKS, opts: {} },
     { checks: RESTORE_CHECKS, opts: { restore: true } },
+    { checks: API_CHECKS, opts: { api: true } },
   ];
   for (const { checks, opts } of groups) {
     const s = await startServer(kind, opts);
@@ -426,7 +602,7 @@ async function runProtocol(kind, log = console.log) {
   return results;
 }
 
-module.exports = { runProtocol, MAIN_CHECKS, RESTORE_CHECKS };
+module.exports = { runProtocol, MAIN_CHECKS, RESTORE_CHECKS, API_CHECKS, AUDIT_LINE, RESTORE_BOUNDARY, RESTORE_MARKER, run };
 
 if (require.main === module) {
   const kind = process.argv[2] || 'rust';

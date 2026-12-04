@@ -1,9 +1,12 @@
-# browser-terminal — Rust implementation (Phase 1, slice 1)
+# browser-terminal — Rust implementation (Phase 1, slices 1 and 2)
 
 The server core of the Rust replacement (v0.5.0): a local HTTP/WebSocket
 server that runs real shells on PTYs and serves the repo's `src/ui.html`
-unchanged, speaking the Node server's protocol exactly. Task brief:
-`PHASE1-TASK.md`. Specs: `../specs/` (BT-003, BT-006, BT-008, BT-009).
+unchanged, speaking the Node server's protocol exactly. Sessions are saved
+to `sessions.json` and restored at start, the agent API and the audit log
+work as the Node server's do. Task briefs: `PHASE1-TASK.md` (slice 1),
+`PHASE1-SLICE2-TASK.md` (slice 2). Specs: `../specs/` (BT-003, BT-006,
+BT-008, BT-009).
 
 The Node implementation under `../src` is untouched and stays the product
 until the later phases land.
@@ -19,9 +22,10 @@ cargo run -- --config <path-to-config.toml>
 
 Without `--config` the server reads the same file as the Node server
 (`%APPDATA%\browser-terminal\config.toml` on Windows) — and therefore wants
-the same port. Do not start it next to a running Node server without a
-config of its own; the conformance harness always uses a temp directory and
-a free port.
+the same port, and reads and WRITES the same `sessions.json` and
+`audit.log` beside it. Do not start it next to a running Node server
+without a config of its own; the conformance harness always uses a temp
+directory and a free port.
 
 ## Layout
 
@@ -29,14 +33,60 @@ a free port.
 |---|---|
 | `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). A client whose backlog of live output passes 16 MiB (it stopped reading) is dropped; the others are unaffected. What it is sent on attach is exempt while it waits, whatever its size. |
 | `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). |
-| `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`. |
+| `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`, and the agent API (`/api/sessions`, `/api/exec`, `/api/transcript`) when `api_enabled = true`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
 | `scrollback` | The replay trimming algorithm, ported from `src/scrollback.js`. |
-| `restore` | `plan_restore`: the pure half of a restore (BT-003 FR-7). Execution is `Coordinator::execute_restore`. |
+| `restore` | `plan_restore`: the pure half of a restore (BT-003 FR-7). |
+| `store` | `sessions.json` in the Node server's format. `read_store` only reads (it is the plan, including "this file would have to be moved aside"); `save_store` (tmp + rename, previous generation to `.bak`) and `quarantine_store` (`.corrupt-<time>`) write. |
+| `audit` | `audit.log`, in the Node server's line format. |
+| `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
+| `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
 | `osc7` | Working-directory reports from the shell. |
 
 Multiple sessions are supported: the coordinator keeps a keyed collection
 and every command names its session.
+
+## Start, persistence and restore (BT-003)
+
+A start goes in this order:
+
+1. read the config and the store — reading only: nothing is started,
+   moved or written yet;
+2. bind the listener (a start that cannot bind has changed nothing);
+3. serve: `/` and `/version` answer; `/sessions`, `/sessions/:id`, `/ws`
+   and the agent API answer **503** (after the token check);
+4. execute the restore, once: an unusable `sessions.json` is moved to
+   `sessions.json.corrupt-<time>` and the previous generation
+   (`sessions.json.bak`) is used instead; shells are started; each restored
+   history gets the restore marker on a line of its own; the outcome goes
+   to the console and the audit log;
+5. sessions are served, and saves are allowed.
+
+A 200 with a still-empty list would make an open tab drop the sessions it
+holds and create fresh shells — hence the 503 (the tab waits and retries).
+
+Saves follow the Node server: at once on create, rename, exit and kill;
+within one second of output or a cwd change; and a final snapshot on
+shutdown, taken before the sessions are destroyed. A session restored as
+exited stays exited; a killed session is not restored. `persist_sessions =
+false` in the config turns all of it off.
+
+## Agent API and audit log (BT-006)
+
+With `api_enabled = true`: `GET /api/sessions`, `POST /api/sessions`
+(`{name?}`), `POST /api/exec` (`{session, command}` → `{ok, session, seq}`)
+and `GET /api/transcript?session=<id>&since=<seq>`. The token goes in the
+`Authorization` header, in the query string (GET) or as `token` in the body
+(POST). Disabled, every route answers 404 (a malformed POST body: 400), as
+with the Node server.
+
+`audit.log` (or the config's `audit_log` path) gets one line per event,
+`<local time>\tsession=<label>\tvia=<ws|api|server>\t<text>`: every input
+line completed in a WebSocket text frame, every API command, the restore
+outcome of each start, and a session closed by a server shutdown. These
+are the events the Node server records; it writes no line for a start as
+such or for a session being created or deleted, and neither does this
+server.
 
 ## The UI page
 
@@ -61,7 +111,8 @@ cd rust/conformance
 npm install            # ws + playwright-core (drives the installed Edge/Chrome)
 (cd ../.. && npm ci)   # the Node reference server's own dependencies
 (cd .. && cargo build)
-node run.js            # or: --only protocol | ui | scrollback
+node run.js            # or: --only protocol | persistence | ui | scrollback
+node run.js --server rust   # the Rust side only (what CI runs)
 ```
 
 `run.js` runs every check against the Node server (the reference) and the
@@ -71,7 +122,15 @@ and a free port — the real config directory and port 17337 are never touched.
 
 - `protocol.js` — HTTP and WebSocket: statuses, exact message texts, message
   order and boundaries (hello shape, replay = one binary message, exactly one
-  `replay_end`, input → output, resize, `/version`, …).
+  `replay_end`, input → output, resize, `/version`, …); the agent API
+  (including AT-PTY-1: a command runs with no WebSocket ever attached and
+  its output shows in the transcript); the audit log's lines.
+- `persistence.js` — the real store path across real restarts (a kill and a
+  new process on the same temp config directory): what is saved and when,
+  the file format, `.bak`, restore with the marker, exited stays exited,
+  a corrupt store quarantined (with and without a backup), the audit lines.
+  With both servers: the store round trips Node → Rust → Node and
+  Rust → Node → Rust.
 - `ui.js` — Playwright, headless: opens the real page, creates a session,
   types, and asserts on the text the page rendered, including the exact
   Japanese string.
@@ -97,15 +156,23 @@ marked incomplete).
 
 ## Development-only flags
 
-- `--dev-restore-from <file>` — read a store in the `sessions.json` format
-  once at start and recreate its sessions. Used by the harness to check
-  `hello.restored` / `replay_end` on the wire. Nothing is written back.
 - `--dev-trim-scrollback <cap>` — trim stdin to stdout and exit (parity check).
+
+(`--dev-restore-from` of slice 1 is gone: restoring is what a normal start
+does, from the store in the config directory.)
+
+## CI
+
+The `rust` job of `.github/workflows/ci.yml` runs `cargo build` and
+`cargo test` on windows-latest and ubuntu-latest, and on Windows the
+conformance harness's Rust side (`node run.js --server rust`). The Node
+reference runs of the harness stay local: they need the Node server's
+native dependencies and the comparison only means something on a machine
+where both were run.
 
 ## Not in this slice
 
-Persistence and restore from `sessions.json` (a normal start reads no store
-and saves nothing), the updater, the tray, the launcher/slots, the tabs UI,
-the session guard, trial mode, the agent API (`/api/*` answers 404, as the
-Node server does with `api_enabled = false`), the audit log, `/perf`, the
-idle timeout, and the POSIX PTY (the crate builds a stub there).
+The updater and trial mode, the session guard, the tray and autostart, the
+launcher/slots, the tabs UI, `/perf`, the idle timeout
+(`idle_timeout_minutes` is read by the Node server only), and the POSIX PTY
+(the crate builds a stub there, so on Linux and macOS no shell can start).

@@ -51,38 +51,42 @@ function restoreFixture() {
   }, null, 2) + '\n';
 }
 
-// Start `kind` ('node' | 'rust'). With `restore`, the server starts from
-// the restore fixture: the Node server finds it as its sessions.json, the
-// Rust server is handed it through --dev-restore-from (it does not read a
-// store on its own in this slice).
-async function startServer(kind, { restore = false } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`));
-  const port = await freePort();
-  const cfgPath = path.join(dir, 'config.toml');
-  fs.writeFileSync(cfgPath, [
-    `port = ${port}`,
-    `token = "${TOKEN}"`,
-    'bind = "127.0.0.1"',
-    'api_enabled = false',
-    'tray_enabled = false',
-    '',
-  ].join('\n'));
-  fs.writeFileSync(path.join(dir, 'jp.txt'), JP_TEXT + '\r\n', 'utf8');
-
-  let cmd, args;
-  if (kind === 'node') {
-    if (restore) fs.writeFileSync(path.join(dir, 'sessions.json'), restoreFixture());
-    cmd = process.execPath;
-    args = [NODE_ENTRY, '--config', cfgPath];
-  } else {
-    cmd = RUST_EXE;
-    args = ['--config', cfgPath];
-    if (restore) {
-      const store = path.join(dir, 'restore-fixture.json');
-      fs.writeFileSync(store, restoreFixture());
-      args.push('--dev-restore-from', store);
-    }
+// Start `kind` ('node' | 'rust') on a config directory of its own.
+//
+//   restore  seed a fresh directory with the restore fixture as its
+//            sessions.json (both servers read their store at start)
+//   api      api_enabled in the config of a fresh directory
+//   dir/port start on this directory and port again (a restart): the
+//            config and everything else in it are left as they are
+//
+// Resolves once the server serves its sessions: after the listening line,
+// /sessions is polled until it answers 200. A server may answer 503 while
+// it restores (BT-003 FR-10); what was seen on the way is kept in
+// `startup` — the statuses in order, and the first 200's list — so a
+// check can assert that no shorter list was ever served.
+async function startServer(kind, { restore = false, api = false, dir = null, port = null } = {}) {
+  const fresh = dir === null;
+  if (fresh) {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`));
+    port = await freePort();
   }
+  const cfgPath = path.join(dir, 'config.toml');
+  if (fresh) {
+    fs.writeFileSync(cfgPath, [
+      `port = ${port}`,
+      `token = "${TOKEN}"`,
+      'bind = "127.0.0.1"',
+      `api_enabled = ${api ? 'true' : 'false'}`,
+      'tray_enabled = false',
+      '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'jp.txt'), JP_TEXT + '\r\n', 'utf8');
+    if (restore) fs.writeFileSync(path.join(dir, 'sessions.json'), restoreFixture());
+  }
+
+  const [cmd, args] = kind === 'node'
+    ? [process.execPath, [NODE_ENTRY, '--config', cfgPath]]
+    : [RUST_EXE, ['--config', cfgPath]];
   // BT_CONF_DIR reaches the session shells through the server's
   // environment, so a check can `cd $env:BT_CONF_DIR` with an ASCII-only
   // command whatever the temp path looks like.
@@ -94,26 +98,84 @@ async function startServer(kind, { restore = false } = {}) {
   let exitInfo = null;
   const exited = new Promise((r) => child.on('exit', (code, signal) => { exitInfo = { code, signal }; r(exitInfo); }));
   child.on('error', (e) => { out += `\nspawn error: ${e.message}`; exitInfo = exitInfo || { code: -1 }; });
+  const s = {
+    kind, dir, port, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
+    startup: { statuses: [], firstList: null },
+  };
   const deadline = Date.now() + 30000;
   while (!out.includes('listening') && !exitInfo && Date.now() < deadline) await sleep(50);
-  if (!out.includes('listening')) {
-    try { child.kill(); } catch (_) { /* gone */ }
-    throw new Error(`${kind} server did not start:\n${out}`);
+  while (out.includes('listening') && !exitInfo && Date.now() < deadline) {
+    // The deadline covers the answer's body too; an answer that stalls or
+    // is not a list is a failed attempt, not a hang or a stray exception.
+    try {
+      const res = await request(s, 'GET', '/sessions', { signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
+      s.startup.statuses.push(res.status);
+      if (res.status === 200) {
+        const list = await res.json();
+        if (Array.isArray(list)) { s.startup.firstList = list; break; }
+      } else {
+        await res.arrayBuffer();
+      }
+    } catch (_) { /* not accepting yet, or the answer broke off */ }
+    await sleep(20);
   }
-  return { kind, dir, port, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}` };
+  if (!s.startup.firstList) {
+    try { child.kill(); } catch (_) { /* gone */ }
+    throw new Error(`${kind} server did not start serving sessions (statuses: ${s.startup.statuses.join(',') || 'none'}):\n${out}`);
+  }
+  return s;
 }
 
-async function stopServer(s) {
+// Stop the server the hard way (on Windows a kill is TerminateProcess: no
+// shutdown code runs, so what is on disk is what the server saved while it
+// ran). With `keep`, the config directory stays for a restart.
+async function stopServer(s, { keep = false } = {}) {
   try { s.child.kill(); } catch (_) { /* gone */ }
   await Promise.race([s.exited, sleep(5000)]);
+  if (keep) return;
   // The shells die with the server; their handles on the dir go a moment later.
   for (let i = 0; i < 20; i++) {
     try { fs.rmSync(s.dir, { recursive: true, force: true }); return; } catch (_) { await sleep(250); }
   }
 }
 
+// --- the config directory, as a check reads it ---------------------------------
+
+// The sessions in the store file, or null while it cannot be read (it is
+// replaced by rename: a reader can catch the moment between the two).
+function readStore(dir, name = 'sessions.json') {
+  try {
+    const text = fs.readFileSync(path.join(dir, name), 'utf8');
+    const store = JSON.parse(text);
+    return { text, store, sessions: store.sessions.map((r) => ({ ...r, bytes: Buffer.from(r.scrollback, 'base64') })) };
+  } catch (_) {
+    return null;
+  }
+}
+
+// The audit log's lines as { time, session, via, text, raw }.
+function readAudit(dir) {
+  let text = '';
+  try { text = fs.readFileSync(path.join(dir, 'audit.log'), 'utf8'); } catch (_) { /* none yet */ }
+  return text.split('\n').filter((l) => l !== '').map((raw) => {
+    const [time, session = '', via = '', ...rest] = raw.split('\t');
+    return { time, session: session.replace(/^session=/, ''), via: via.replace(/^via=/, ''), text: rest.join('\t'), raw };
+  });
+}
+
+// Poll `read()` until `pred(value)` holds; the last value read at the deadline.
+async function pollFor(read, pred, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = read();
+    if (v && pred(v)) return { ok: true, value: v };
+    if (Date.now() >= deadline) return { ok: false, value: v };
+    await sleep(100);
+  }
+}
+
 // fetch wrapper. `auth`: 'bearer' | 'bare' | 'query' | 'none' | a literal header value.
-function request(s, method, p, { auth = 'bearer', body, headers = {} } = {}) {
+function request(s, method, p, { auth = 'bearer', body, headers = {}, signal } = {}) {
   let url = s.base + p;
   const h = { ...headers };
   if (auth === 'bearer') h.Authorization = `Bearer ${s.token}`;
@@ -121,7 +183,7 @@ function request(s, method, p, { auth = 'bearer', body, headers = {} } = {}) {
   else if (auth === 'query') url += (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(s.token);
   else if (auth !== 'none') h.Authorization = auth;
   if (body !== undefined) h['Content-Type'] = 'application/json';
-  return fetch(url, { method, headers: h, body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)) });
+  return fetch(url, { method, headers: h, signal, body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)) });
 }
 
 const ESC = '\x1b';
@@ -318,7 +380,7 @@ async function checkIssue73(kind, exec, expected) {
 }
 
 module.exports = {
-  REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY,
-  sleep, startServer, stopServer, request, wsOpen, stripAnsi,
+  REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY, restoreFixture,
+  sleep, startServer, stopServer, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

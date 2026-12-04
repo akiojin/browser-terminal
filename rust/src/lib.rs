@@ -1,25 +1,34 @@
-//! browser-terminal, Rust implementation — Phase 1, slice 1.
+//! browser-terminal, Rust implementation — Phase 1 (slices 1 and 2).
 //!
 //! A local HTTP/WebSocket server that runs real shells on PTYs and serves
-//! the repo's `src/ui.html` unchanged. This slice is the server core the
-//! current UI can drive, speaking the Node server's protocol exactly.
+//! the repo's `src/ui.html` unchanged, speaking the Node server's protocol
+//! exactly. Sessions are saved to `sessions.json` and restored at start;
+//! the agent API and the audit log work as the Node server's do.
 //!
 //! Modules:
 //! * [`coordinator`] — the single-owner actor holding all session state
 //! * [`pty`] — the `Pty` trait and the Windows ConPTY implementation
-//! * [`server`] — axum HTTP + WebSocket
+//! * [`server`] — axum HTTP + WebSocket, the agent API
 //! * [`config`] — `config.toml` and the token check
 //! * [`scrollback`] — the replay trimming algorithm
 //! * [`restore`] — the pure planning half of a restore
+//! * [`store`] — `sessions.json`: reading (pure), saving, quarantine
+//! * [`audit`] — the audit log
+//! * [`transcript`] — the plain-text transcript the agent API reads
+//! * [`disk`] — the one thread that writes to the config directory
 //! * [`osc7`] — working-directory reports from the shell
 
+pub mod audit;
 pub mod config;
 pub mod coordinator;
+pub mod disk;
 pub mod osc7;
 pub mod pty;
 pub mod restore;
 pub mod scrollback;
 pub mod server;
+pub mod store;
+pub mod transcript;
 
 /// The version `/version` reports.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
