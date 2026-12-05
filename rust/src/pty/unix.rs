@@ -142,10 +142,16 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// One past the highest descriptor number this process can have open,
-/// bounded: a limit of "unlimited" (or millions) must not turn every shell
-/// start into millions of calls.
+/// One past the highest descriptor number the child has to look at: a
+/// margin above the highest one open now (other threads may open more
+/// until the fork), never more than the process may have.
+///
+/// The margin matters because the walk happens between fork and exec, and
+/// in that window the child holds a copy of everything the process has
+/// open — a lock file included. Walking the whole limit (65,536 on a CI
+/// machine) kept such a copy alive for milliseconds.
 fn descriptor_limit() -> RawFd {
+    const MARGIN: RawFd = 256;
     const AT_MOST: libc::rlim_t = 65_536;
     // SAFETY: getrlimit writes the struct it is given.
     let limit = unsafe {
@@ -156,7 +162,16 @@ fn descriptor_limit() -> RawFd {
             1024
         }
     };
-    limit.min(AT_MOST) as RawFd
+    let limit = limit.min(AT_MOST) as RawFd;
+    let listing = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+    let highest = std::fs::read_dir(listing).ok().and_then(|entries| {
+        entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<RawFd>().ok()).max()
+    });
+    match highest {
+        Some(highest) => highest.saturating_add(MARGIN).min(limit),
+        // No listing (no /proc): the whole range.
+        None => limit,
+    }
 }
 
 /// Open a terminal: (master, slave), both close-on-exec. Call with
@@ -707,12 +722,17 @@ mod tests {
         let out = text(&bytes);
         let mut expected = 0u32;
         let mut at = 0usize;
-        for line in out.split_terminator("\r\n") {
-            if line.parse::<u32>().ok() != Some(expected) {
+        for line in out.split_terminator('\n') {
+            // Every line ends in CR LF. macOS now and then writes the CR
+            // twice (its terminal driver repeats it when the output queue
+            // was full between the two bytes): nothing is lost, and a
+            // terminal shows the same.
+            let number = line.strip_suffix('\r').map(|l| if cfg!(target_os = "macos") { l.trim_end_matches('\r') } else { l });
+            if number.and_then(|n| n.parse::<u32>().ok()) != Some(expected) {
                 let around: String = out[at.saturating_sub(60)..].chars().take(200).collect();
                 panic!("line {expected} is {line:?} (byte {at} of {}); around it: {around:?}", out.len());
             }
-            at += line.len() + 2;
+            at += line.len() + 1;
             expected += 1;
         }
         assert_eq!((expected, after_exit), (200_000, 0));
