@@ -443,9 +443,10 @@ fn a_new_build_of_the_wrong_version_is_taken_out_again() {
     let wrong = install.dir.join("wrong-builds");
     fs::create_dir_all(&wrong).unwrap();
     for entry in ENTRY_FILES {
-        let mut bytes = fs::read(launcher_build(L1).join(entry)).unwrap();
-        bytes.extend_from_slice(b"\0padding so that the file is not byte-identical");
-        fs::write(wrong.join(entry), bytes).unwrap();
+        // A copy (it keeps the permission to execute), with bytes appended.
+        fs::copy(launcher_build(L1).join(entry), wrong.join(entry)).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(wrong.join(entry)).unwrap();
+        file.write_all(b"\0padding so that the file is not byte-identical").unwrap();
     }
     let output = install.replace(&wrong, &[]);
     assert_eq!(output.status.code(), Some(1));
