@@ -88,6 +88,16 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
     #[cfg(windows)]
     {
         use tokio::signal::windows;
+        // A process can be told to ignore Ctrl+C, and its children inherit
+        // that (a parent started with CREATE_NEW_PROCESS_GROUP, `start /b`,
+        // a script host). The handlers below are then never called for
+        // Ctrl+C and the server cannot be stopped that way. Undo it for
+        // this process: Ctrl+C is a request to stop here, whoever started
+        // it. (Without a console the call fails; there is no Ctrl+C then.)
+        // SAFETY: a plain Win32 call with no pointers to keep alive.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+        }
         let mut ctrl_c = windows::ctrl_c()?;
         let mut ctrl_break = windows::ctrl_break()?;
         let mut close = windows::ctrl_close()?;

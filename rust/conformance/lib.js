@@ -10,7 +10,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const WebSocket = require('ws');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -60,13 +60,16 @@ function restoreFixture() {
 //            config and everything else in it are left as they are
 //   config   extra lines for the config of a fresh directory (TOML)
 //   prepare  called with the fresh directory before the server starts
+//   cwd      the server's working directory (default: the config directory)
+//   wait     false: resolve as soon as the process is started, without
+//            waiting for it to serve (for checks about the start itself)
 //
 // Resolves once the server serves its sessions: after the listening line,
 // /sessions is polled until it answers 200. A server may answer 503 while
 // it restores (BT-003 FR-10); what was seen on the way is kept in
 // `startup` — the statuses in order, and the first 200's list — so a
 // check can assert that no shorter list was ever served.
-async function startServer(kind, { restore = false, api = false, dir = null, port = null, config = [], prepare = null } = {}) {
+async function startServer(kind, { restore = false, api = false, dir = null, port = null, config = [], prepare = null, cwd = null, wait = true } = {}) {
   const fresh = dir === null;
   if (fresh) {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`));
@@ -95,7 +98,9 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
   // environment, so a check can `cd $env:BT_CONF_DIR` with an ASCII-only
   // command whatever the temp path looks like.
   const env = { ...process.env, BT_NO_TRAY: '1', BT_CONF_DIR: dir };
-  const child = spawn(cmd, args, { env, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  // windowsHide: with no inherited stdio the server gets a console of its
+  // own (CREATE_NO_WINDOW) — the one interruptServer sends Ctrl+C to.
+  const child = spawn(cmd, args, { env, cwd: cwd || dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
@@ -103,9 +108,11 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
   const exited = new Promise((r) => child.on('exit', (code, signal) => { exitInfo = { code, signal }; r(exitInfo); }));
   child.on('error', (e) => { out += `\nspawn error: ${e.message}`; exitInfo = exitInfo || { code: -1 }; });
   const s = {
-    kind, dir, port, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
+    kind, dir, port, cwd: cwd || dir, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
     startup: { statuses: [], firstList: null },
+    exitInfo: () => exitInfo,
   };
+  if (!wait) return s;
   const deadline = Date.now() + 30000;
   while (!out.includes('listening') && !exitInfo && Date.now() < deadline) await sleep(50);
   while (out.includes('listening') && !exitInfo && Date.now() < deadline) {
@@ -141,6 +148,26 @@ async function stopServer(s, { keep = false } = {}) {
   for (let i = 0; i < 20; i++) {
     try { fs.rmSync(s.dir, { recursive: true, force: true }); return; } catch (_) { await sleep(250); }
   }
+}
+
+// Ask the server to stop the way a user does: Ctrl+C on its console
+// (Windows), SIGINT elsewhere. Resolves with the exit info once the
+// process has ended, or null when it has not ended within `timeoutMs`
+// (it is left running: the caller decides). Throws when the Ctrl+C could
+// not be delivered at all.
+async function interruptServer(s, timeoutMs = 20000, event = 0) {
+  if (process.platform === 'win32') {
+    const r = spawnSync('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'ctrl-c.ps1'), String(s.child.pid), String(event)],
+      { windowsHide: true, encoding: 'utf8', timeout: 30000 });
+    // Ctrl+Break (event 1) cannot be ignored: it ends the helper too (0xC000013A).
+    if (r.status !== 0 && !(event === 1 && r.status === 0xC000013A) && !s.exitInfo()) {
+      throw new Error(`Ctrl+C could not be sent to pid ${s.child.pid} (exit ${r.status}): ${r.stderr || r.stdout || r.error}`);
+    }
+  } else {
+    s.child.kill('SIGINT');
+  }
+  return Promise.race([s.exited, sleep(timeoutMs).then(() => null)]);
 }
 
 // --- the config directory, as a check reads it ---------------------------------
@@ -385,6 +412,6 @@ async function checkIssue73(kind, exec, expected) {
 
 module.exports = {
   REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY, restoreFixture,
-  sleep, startServer, stopServer, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
+  sleep, startServer, stopServer, interruptServer, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };
