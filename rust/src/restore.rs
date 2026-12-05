@@ -29,6 +29,36 @@ pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r";
 pub const RESTORE_MARKER_TEXT: &str =
     "\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n";
 
+/// [`RESTORE_BOUNDARY`] for a reopened past session, with the cursor kept:
+/// DECSTBM (`ESC [ r`) resets the scroll region AND homes the cursor, so
+/// text written after it lands on the screen's second row — on top of the
+/// history — instead of after its last line. DECSC / DECRC around it put
+/// the cursor back where the history ended.
+///
+/// The restore marker has the same flaw and keeps it here on purpose: its
+/// bytes are the Node server's, asserted byte for byte by the conformance
+/// harness. Fixing it is a change to make in both servers at once.
+pub const REOPEN_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8";
+
+/// Appended to a past session's scrollback when it is reopened (BT-003
+/// FR-25): what follows is the fresh shell's output.
+pub const REOPEN_MARKER_TEXT: &str =
+    "\r\n\x1b[33m--- session reopened; the previous shell and its programs ended ---\x1b[0m\r\n";
+
+/// How long a past session is kept after its tab was closed (BT-003
+/// FR-27, owner decision 2026-12-05): 90 days by `closed_at`, and nothing
+/// else — there is no cap on how many are kept. Evaluated when the store
+/// is saved; each removal is named in the audit log.
+pub const PAST_RETENTION_DAYS: i64 = 90;
+
+/// Whether a past session closed at `closed_at` (RFC 3339) has outlived
+/// [`PAST_RETENTION_DAYS`] at `now`. A time that cannot be read is not
+/// expired: history is not discarded on the strength of a damaged field.
+pub fn past_expired(closed_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(closed_at)
+        .is_ok_and(|closed| now.signed_duration_since(closed) > chrono::Duration::days(PAST_RETENTION_DAYS))
+}
+
 /// One session as a store records it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSession {
@@ -41,10 +71,26 @@ pub struct StoredSession {
     pub scrollback: Vec<u8>,
 }
 
-/// What a restore would do: the sessions to recreate, in store order.
+/// One past session as a store records it (BT-003 FR-28): a session whose
+/// tab was closed. Kept, never restored on its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPast {
+    pub id: String,
+    pub name: String,
+    pub user_name: Option<String>,
+    pub cwd: Option<String>,
+    pub created_at: Option<String>,
+    pub last_active_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub scrollback: Vec<u8>,
+}
+
+/// What a restore would do: the sessions to recreate (the open tabs), in
+/// store order, and the past sessions to keep, oldest close first.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RestorePlan {
     pub sessions: Vec<StoredSession>,
+    pub past: Vec<StoredPast>,
 }
 
 /// Normalize a user-supplied session name: strip control characters, trim,
@@ -70,13 +116,23 @@ pub fn cap_persist_scrollback(buf: Vec<u8>) -> Vec<u8> {
 /// ends mid-line gets a CRLF BEFORE the boundary reset so the marker starts
 /// on a line of its own (Issue #59; BT-003 FR-6).
 pub fn restore_suffix(scrollback: &[u8]) -> Vec<u8> {
+    marker_suffix(scrollback, RESTORE_BOUNDARY, RESTORE_MARKER_TEXT)
+}
+
+/// The bytes appended after a reopened past session's scrollback: the same
+/// rule, with the reopen marker — after the history's last line.
+pub fn reopen_suffix(scrollback: &[u8]) -> Vec<u8> {
+    marker_suffix(scrollback, REOPEN_BOUNDARY, REOPEN_MARKER_TEXT)
+}
+
+fn marker_suffix(scrollback: &[u8], boundary: &str, marker: &str) -> Vec<u8> {
     let mid_line = scrollback.last().is_some_and(|&b| b != b'\n');
     let mut out = Vec::new();
     if mid_line {
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(RESTORE_BOUNDARY.as_bytes());
-    out.extend_from_slice(RESTORE_MARKER_TEXT.as_bytes());
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(marker.as_bytes());
     out
 }
 
@@ -130,7 +186,39 @@ pub fn plan_restore(text: &str) -> Option<RestorePlan> {
             scrollback: cap_persist_scrollback(decode_base64_lenient(scrollback)),
         });
     }
-    Some(RestorePlan { sessions })
+    let past = plan_past(raw.get("past_sessions"), &sessions);
+    Some(RestorePlan { sessions, past })
+}
+
+/// The past sessions of a store (`past_sessions`, an addition older
+/// readers ignore). Anything unusable here is dropped and never makes the
+/// store as a whole unusable: the open tabs must restore regardless.
+fn plan_past(raw: Option<&Value>, open: &[StoredSession]) -> Vec<StoredPast> {
+    let text = |r: &serde_json::Map<String, Value>, key: &str| {
+        r.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let mut past: Vec<StoredPast> = Vec::new();
+    for r in raw.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+        let Some(r) = r.as_object() else { continue };
+        let (Some(id), Some(name)) = (text(r, "id"), text(r, "name")) else { continue };
+        let Some(scrollback) = r.get("scrollback").and_then(Value::as_str) else { continue };
+        // An id is what every later request names: one session per id,
+        // and an open tab wins over a past record of the same id.
+        if open.iter().any(|s| s.id == id) || past.iter().any(|p| p.id == id) {
+            continue;
+        }
+        past.push(StoredPast {
+            id,
+            name,
+            user_name: r.get("user_name").and_then(Value::as_str).and_then(sanitize_user_name),
+            cwd: text(r, "cwd"),
+            created_at: text(r, "created_at"),
+            last_active_at: text(r, "last_active_at"),
+            closed_at: text(r, "closed_at"),
+            scrollback: cap_persist_scrollback(decode_base64_lenient(scrollback)),
+        });
+    }
+    past
 }
 
 #[cfg(test)]
@@ -192,6 +280,91 @@ mod tests {
     #[test]
     fn an_empty_store_plans_nothing() {
         assert_eq!(plan_restore(r#"{"version":1,"sessions":[]}"#), Some(RestorePlan::default()));
+    }
+
+    #[test]
+    fn past_sessions_are_planned_apart_from_the_open_tabs() {
+        let text = format!(
+            r#"{{"version":1,"sessions":[{{"id":"open0001","name":"shell-1","scrollback":""}}],
+               "past_sessions":[
+                {{"id":"past0001","name":"shell-2","user_name":"build","cwd":"C:\\work","created_at":"2026-12-04T10:00:00.000+09:00","last_active_at":"2026-12-04T11:00:00.000+09:00","closed_at":"2026-12-04T12:00:00.000+09:00","scrollback":"{}"}},
+                {{"id":"past0002","name":"shell-3","user_name":null,"cwd":null,"created_at":null,"last_active_at":null,"closed_at":null,"scrollback":""}}
+               ]}}"#,
+            b64(b"kept\r\n")
+        );
+        let plan = plan_restore(&text).unwrap();
+        assert_eq!(plan.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["open0001"]);
+        assert_eq!(
+            plan.past[0],
+            StoredPast {
+                id: "past0001".into(),
+                name: "shell-2".into(),
+                user_name: Some("build".into()),
+                cwd: Some("C:\\work".into()),
+                created_at: Some("2026-12-04T10:00:00.000+09:00".into()),
+                last_active_at: Some("2026-12-04T11:00:00.000+09:00".into()),
+                closed_at: Some("2026-12-04T12:00:00.000+09:00".into()),
+                scrollback: b"kept\r\n".to_vec(),
+            }
+        );
+        let second = &plan.past[1];
+        assert_eq!((second.id.as_str(), &second.cwd, &second.last_active_at, &second.closed_at), ("past0002", &None, &None, &None));
+    }
+
+    #[test]
+    fn unusable_past_sessions_never_sink_the_open_tabs() {
+        // Not an array at all: the open tabs still restore.
+        for past in ["7", "null", r#"{"id":"x"}"#, r#""text""#] {
+            let text = format!(r#"{{"sessions":[{{"id":"open0001","name":"shell-1","scrollback":""}}],"past_sessions":{past}}}"#);
+            let plan = plan_restore(&text).unwrap();
+            assert_eq!((plan.sessions.len(), plan.past.len()), (1, 0), "{past}");
+        }
+        // Malformed records are dropped one by one; so is a record whose
+        // id an open tab or an earlier past record already has.
+        let text = r#"{"sessions":[{"id":"open0001","name":"shell-1","scrollback":""}],"past_sessions":[
+            null, 7, {"id":"","name":"n","scrollback":""}, {"id":"i","name":"n"}, {"id":"i","name":"n","scrollback":5},
+            {"id":"open0001","name":"shell-9","scrollback":""},
+            {"id":"ok","name":"shell-2","scrollback":""}, {"id":"ok","name":"shell-3","scrollback":""}
+        ]}"#;
+        let plan = plan_restore(text).unwrap();
+        assert_eq!(plan.past.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect::<Vec<_>>(), [("ok", "shell-2")]);
+    }
+
+    #[test]
+    fn the_plan_keeps_every_past_session_whatever_their_number_or_age() {
+        // Retention is by age and is the saving side's business: the plan
+        // is pure and drops nothing for being old or for being many.
+        let records: Vec<String> = (0..60)
+            .map(|n| format!(r#"{{"id":"p{n}","name":"shell-{n}","closed_at":"2020-01-01T00:00:00.000+09:00","scrollback":""}}"#))
+            .collect();
+        let plan = plan_restore(&format!(r#"{{"sessions":[],"past_sessions":[{}]}}"#, records.join(","))).unwrap();
+        assert_eq!(plan.past.len(), 60);
+        assert_eq!((plan.past[0].id.as_str(), plan.past[59].id.as_str()), ("p0", "p59"));
+    }
+
+    #[test]
+    fn a_past_session_expires_after_the_retention_days_by_its_close_time() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:00.000+09:00").unwrap().to_utc();
+        // 90 days and a second ago; exactly 90 days ago; yesterday.
+        assert!(past_expired("2026-09-06T11:59:59.000+09:00", now));
+        assert!(!past_expired("2026-09-06T12:00:00.000+09:00", now));
+        assert!(!past_expired("2026-12-04T12:00:00.000+09:00", now));
+        // The offset is part of the time: the same instant written in UTC.
+        assert!(past_expired("2026-09-06T02:59:59.000Z", now));
+        // Closed "in the future" (a clock set back) or unreadable: kept.
+        assert!(!past_expired("2027-01-01T00:00:00.000+09:00", now));
+        assert!(!past_expired("", now));
+        assert!(!past_expired("yesterday", now));
+    }
+
+    #[test]
+    fn the_reopen_marker_starts_on_its_own_line_too() {
+        let mid = reopen_suffix(b"PS> half-typed");
+        assert!(mid.starts_with(b"\r\n\x07\x1b\\"));
+        let clean = reopen_suffix(b"done\r\n");
+        // The scroll region is reset between a cursor save and restore.
+        assert!(clean.starts_with(b"\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8\r\n\x1b[33m--- session reopened"));
+        assert!(!String::from_utf8_lossy(&clean).contains("restored after restart"));
     }
 
     #[test]

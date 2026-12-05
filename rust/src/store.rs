@@ -20,6 +20,7 @@ use serde::Serialize;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Where the store lives: the config dir, next to `config.toml`.
 pub fn store_path(config_dir: &Path) -> PathBuf {
@@ -49,6 +50,36 @@ pub struct Record {
     pub scrollback: Vec<u8>,
 }
 
+/// One past session as it is saved (BT-003 FR-23, FR-28): a session whose
+/// tab was closed. It never changes once it exists, so snapshots share it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastRecord {
+    pub id: String,
+    pub name: String,
+    pub user_name: Option<String>,
+    pub cwd: String,
+    pub created_at: String,
+    /// When the session last saw input or output; `None` when this server
+    /// run saw none (the open tabs' records do not carry it across a
+    /// restart — they keep the Node server's fields exactly).
+    pub last_active_at: Option<String>,
+    pub closed_at: String,
+    pub scrollback: Vec<u8>,
+}
+
+/// Field order is the file's order.
+#[derive(Serialize)]
+struct DiskPast<'a> {
+    id: &'a str,
+    name: &'a str,
+    user_name: Option<&'a str>,
+    cwd: Option<&'a str>,
+    created_at: Option<&'a str>,
+    last_active_at: Option<&'a str>,
+    closed_at: Option<&'a str>,
+    scrollback: String,
+}
+
 /// Field order is the file's order.
 #[derive(Serialize)]
 struct DiskSession<'a> {
@@ -65,15 +96,27 @@ struct DiskSession<'a> {
 struct DiskStore<'a> {
     version: u32,
     sessions: Vec<DiskSession<'a>>,
+    /// An addition at format version 1: readers that do not know it skip
+    /// it and still restore `sessions`. Left out while empty, so a store
+    /// without past sessions is the file the Node server writes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    past_sessions: Vec<DiskPast<'a>>,
+}
+
+fn non_empty(s: &str) -> Option<&str> {
+    Some(s).filter(|s| !s.is_empty())
 }
 
 /// The text of a store holding `records` (`serializeSessions`): format
 /// version 1, two-space indentation, a final newline; the scrollback tail
 /// as base64, cut by the scrollback algorithm, never at a byte count.
 pub fn serialize_sessions(records: &[Record]) -> String {
-    fn non_empty(s: &str) -> Option<&str> {
-        Some(s).filter(|s| !s.is_empty())
-    }
+    serialize_store(records, &[])
+}
+
+/// The text of a store holding the open tabs `records` and the past
+/// sessions `past` (oldest close first).
+pub fn serialize_store(records: &[Record], past: &[Arc<PastRecord>]) -> String {
     let sessions = records
         .iter()
         .map(|r| DiskSession {
@@ -86,7 +129,21 @@ pub fn serialize_sessions(records: &[Record]) -> String {
             scrollback: base64::engine::general_purpose::STANDARD.encode(cap_persist_scrollback(r.scrollback.clone())),
         })
         .collect();
-    let mut text = serde_json::to_string_pretty(&DiskStore { version: 1, sessions }).expect("serialize store");
+    let past_sessions = past
+        .iter()
+        .map(|p| DiskPast {
+            id: &p.id,
+            name: &p.name,
+            user_name: p.user_name.as_deref().and_then(non_empty),
+            cwd: non_empty(&p.cwd),
+            created_at: non_empty(&p.created_at),
+            last_active_at: p.last_active_at.as_deref().and_then(non_empty),
+            closed_at: non_empty(&p.closed_at),
+            scrollback: base64::engine::general_purpose::STANDARD.encode(cap_persist_scrollback(p.scrollback.clone())),
+        })
+        .collect();
+    let mut text =
+        serde_json::to_string_pretty(&DiskStore { version: 1, sessions, past_sessions }).expect("serialize store");
     text.push('\n');
     text
 }
@@ -126,9 +183,14 @@ fn sync_parent_dir(path: &Path) {
 /// generation being replaced is first rotated to `sessions.json.bak`.
 /// Rotation is best-effort — a failed backup must not block the save.
 pub fn save_store(path: &Path, records: &[Record]) -> io::Result<()> {
+    save_snapshot(path, records, &[])
+}
+
+/// [`save_store`], with the past sessions.
+pub fn save_snapshot(path: &Path, records: &[Record], past: &[Arc<PastRecord>]) -> io::Result<()> {
     let tmp = with_suffix(path, ".tmp");
     let bak = backup_path(path);
-    write_private(&tmp, &serialize_sessions(records))?;
+    write_private(&tmp, &serialize_store(records, past))?;
     if path.exists() {
         let _ = fs::rename(path, &bak);
     }
@@ -291,6 +353,13 @@ pub fn saves_off_line() -> OutcomeLine {
     }
 }
 
+/// The line reporting the past sessions a start kept, when there are any.
+/// (The Node server knows no past sessions and has no such line; with
+/// none, the audit log of a start reads exactly as the Node server's.)
+pub fn past_kept_line(kept: usize) -> Option<OutcomeLine> {
+    (kept > 0).then(|| OutcomeLine { problem: false, text: format!("session persistence: kept {kept} past session(s)") })
+}
+
 /// The line reporting how many sessions were restored, and from where.
 pub fn restored_line(reading: &StoreReading, restored: usize) -> OutcomeLine {
     let text = if reading.plan.sessions.is_empty() {
@@ -370,6 +439,71 @@ mod tests {
              \"scrollback\": \"\"\n    }\n  ]\n}\n"
         );
         assert_eq!(serialize_sessions(&[]), "{\n  \"version\": 1,\n  \"sessions\": []\n}\n");
+    }
+
+    fn past(id: &str, name: &str, scrollback: &[u8]) -> Arc<PastRecord> {
+        Arc::new(PastRecord {
+            id: id.into(),
+            name: name.into(),
+            user_name: None,
+            cwd: "C:\\work".into(),
+            created_at: "2026-12-04T10:00:00.000+09:00".into(),
+            last_active_at: Some("2026-12-04T11:00:00.000+09:00".into()),
+            closed_at: "2026-12-04T12:00:00.000+09:00".into(),
+            scrollback: scrollback.to_vec(),
+        })
+    }
+
+    #[test]
+    fn past_sessions_are_an_addition_after_the_open_tabs() {
+        let mut unknown = (*past("def67890", "shell-4", b"")).clone();
+        unknown.last_active_at = None;
+        unknown.user_name = Some("build".into());
+        let text = serialize_store(&[record("abc12345", "shell-3", b"x")], &[past("0a0a0a0a", "shell-1", b"bye\r\n"), Arc::new(unknown)]);
+        // The open tabs are written exactly as without past sessions; the
+        // addition follows them.
+        let plain = serialize_sessions(&[record("abc12345", "shell-3", b"x")]);
+        let head = plain.strip_suffix("\n}\n").unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{head},\n  \"past_sessions\": [\n    {{\n      \"id\": \"0a0a0a0a\",\n      \"name\": \"shell-1\",\n      \
+                 \"user_name\": null,\n      \"cwd\": \"C:\\\\work\",\n      \
+                 \"created_at\": \"2026-12-04T10:00:00.000+09:00\",\n      \
+                 \"last_active_at\": \"2026-12-04T11:00:00.000+09:00\",\n      \
+                 \"closed_at\": \"2026-12-04T12:00:00.000+09:00\",\n      \"scrollback\": \"YnllDQo=\"\n    }},\n    {{\n      \
+                 \"id\": \"def67890\",\n      \"name\": \"shell-4\",\n      \"user_name\": \"build\",\n      \
+                 \"cwd\": \"C:\\\\work\",\n      \"created_at\": \"2026-12-04T10:00:00.000+09:00\",\n      \
+                 \"last_active_at\": null,\n      \"closed_at\": \"2026-12-04T12:00:00.000+09:00\",\n      \
+                 \"scrollback\": \"\"\n    }}\n  ]\n}}\n"
+            )
+        );
+        // No past sessions: no key — the Node server's file, byte for byte.
+        assert_eq!(serialize_store(&[], &[]), "{\n  \"version\": 1,\n  \"sessions\": []\n}\n");
+    }
+
+    #[test]
+    fn saved_past_sessions_read_back_and_an_older_reader_still_gets_the_open_tabs() {
+        let dir = TempDir::new();
+        let kept = past("0a0a0a0a", "shell-1", "PS> 日本語\r\n".as_bytes());
+        save_snapshot(&dir.store(), &[record("abc12345", "shell-3", b"x")], &[kept.clone()]).unwrap();
+        let plan = read_store(&dir.store()).plan;
+        assert_eq!(plan.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["abc12345"]);
+        assert_eq!(plan.past.len(), 1);
+        let p = &plan.past[0];
+        assert_eq!((p.id.as_str(), p.name.as_str(), p.scrollback.as_slice()), ("0a0a0a0a", "shell-1", kept.scrollback.as_slice()));
+        assert_eq!(p.closed_at.as_deref(), Some(kept.closed_at.as_str()));
+        assert_eq!(p.last_active_at, kept.last_active_at);
+
+        // What a reader of the slice-2 format does with this file: it takes
+        // the object's `sessions` array and nothing else. That array is a
+        // complete, ordinary list of the open tabs.
+        let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.store()).unwrap()).unwrap();
+        assert_eq!(raw["version"], 1);
+        let old_view = serde_json::json!({ "version": raw["version"], "sessions": raw["sessions"] });
+        let old_plan = plan_restore(&old_view.to_string()).unwrap();
+        assert_eq!(old_plan.sessions, plan.sessions);
+        assert!(old_plan.past.is_empty());
     }
 
     #[test]

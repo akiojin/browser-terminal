@@ -285,13 +285,47 @@ const MAIN_CHECKS = [
     },
   },
   {
-    id: 'P18', title: 'shell exit: the exit note ends the stream, session stays listed as exited',
+    id: 'P18', title: 'shell exit: the exit note ends the stream; the session stays listed as exited (Node) or its tab is closed and it is a past session (Rust, BT-003 v3)',
     async run(ctx) {
       const { s, c, id } = ctx;
       c.input('exit\r');
       const seen = await c.waitFor((x) => x.output().includes('[process exited]'), 20000);
       assert(seen, 'no exit note');
       await sleep(1500);
+      const tailNote = () => {
+        // What precedes the note is implementation detail worth reporting:
+        // direct ConPTY delivers the 19-byte tail node-pty drops (spike S5).
+        const before = c.bytes().subarray(0, c.bytes().length - Buffer.byteLength(EXIT_NOTE));
+        return `19 bytes before the note: ${JSON.stringify(before.subarray(Math.max(0, before.length - 19)).toString('utf8'))}`;
+      };
+      if (s.kind === 'rust') {
+        // An exit closes the tab (BT-003 FR-32): the note, then the reason
+        // for the close, then the close itself.
+        assert(await c.waitFor((x) => x.closed, 5000), 'the socket is closed after the exit');
+        const [note, why] = c.frames.slice(-2);
+        assertEq([note.kind, note.data.toString('utf8')], ['binary', EXIT_NOTE], 'the exit note is the last output, on its own');
+        assertEq([why.kind, why.data], ['text', '{"type":"closed","reason":"exit"}'], 'the last message says why the socket closes');
+        assertEq(await (await request(s, 'GET', '/sessions')).json(), [], 'no longer listed as a session');
+        const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
+        assertEq(past.map((x) => [x.id, x.name]), [[id, 'shell-1']], 'kept as a past session');
+        const gone = await wsOpen(s, { session: id });
+        await gone.waitFor((x) => x.closed, 5000);
+        assertEq(JSON.parse(gone.frames[0].data).code, 'no_such_session', 'attaching to the closed tab');
+        // The next check (DELETE) needs an open session with two sockets:
+        // the past session, reopened. It keeps its label, so the labels
+        // of the later checks are the same on both servers.
+        const res = await request(s, 'POST', `/past-sessions/${id}/reopen`);
+        assertEq(res.status, 200, 'reopen');
+        const info = await res.json();
+        assert(info.id !== id && info.name === 'shell-1', `a new id, the same label: ${JSON.stringify(info)}`);
+        const note19 = tailNote();
+        ctx.id = info.id;
+        ctx.c = await wsOpen(s, { session: info.id });
+        ctx.again = await wsOpen(s, { session: info.id });
+        await ctx.again.waitFor((x) => x.frames.length >= 2);
+        assert(ctx.again.output().includes(EXIT_NOTE), 'the reopened history holds the exit note');
+        return `${note19}; tab closed, past session, reopened as ${info.id}`;
+      }
       const last = c.frames[c.frames.length - 1];
       assertEq(last.kind, 'binary', 'last frame kind');
       assertEq(last.data.toString('utf8'), EXIT_NOTE, 'the exit note is the last message, on its own');
@@ -303,11 +337,7 @@ const MAIN_CHECKS = [
       assertEq(again.hello().alive, false, 'hello.alive on reattach');
       assert(again.output().endsWith(EXIT_NOTE), 'replay ends with the exit note');
       ctx.again = again;
-      // What precedes the note is implementation detail worth reporting:
-      // direct ConPTY delivers the 19-byte tail node-pty drops (spike S5).
-      const before = c.bytes().subarray(0, c.bytes().length - Buffer.byteLength(EXIT_NOTE));
-      const tail = before.subarray(Math.max(0, before.length - 19)).toString('utf8');
-      return `19 bytes before the note: ${JSON.stringify(tail)}`;
+      return tailNote();
     },
   },
   {
@@ -321,6 +351,11 @@ const MAIN_CHECKS = [
       assert(await again.waitFor((x) => x.closed, 5000), 'second socket closed');
       assertEq((await (await request(s, 'GET', '/sessions')).json()).length, 0, 'session list');
       assertEq((await request(s, 'DELETE', `/sessions/${id}`)).status, 404, 'second delete');
+      if (s.kind === 'rust') {
+        // DELETE discards: the session is not kept as a past session
+        // (that is what closing the tab is for).
+        assertEq((await (await request(s, 'GET', '/past-sessions')).json()).sessions, [], 'past sessions after DELETE');
+      }
     },
   },
   {
@@ -479,12 +514,25 @@ const API_CHECKS = [
     },
   },
   {
-    id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 410',
+    id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 410 (Node) / 404, its tab being closed (Rust)',
     async run({ s, other }) {
       assertEq((await request(s, 'POST', '/api/exec', { body: { session: 'deadbeef', command: 'x' } })).status, 404, 'unknown session');
       assertEq((await request(s, 'POST', '/api/exec', { body: '{not json' })).status, 400, 'bad JSON');
       assertEq((await request(s, 'POST', '/api/sessions', { body: '{not json' })).status, 400, 'bad JSON (sessions)');
       assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'exit' } })).status, 200, 'exit');
+      if (s.kind === 'rust') {
+        // The exit closes the tab (BT-003 FR-32): no such session any more.
+        let status = 200;
+        for (let i = 0; i < 100 && status !== 404; i++) {
+          status = (await transcript(s, other)).status;
+          if (status !== 404) await sleep(200);
+        }
+        assertEq(status, 404, 'the transcript of the session whose shell exited');
+        assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } })).status, 404, 'exec into it');
+        const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
+        assert(past.some((x) => x.id === other), 'the session is kept as a past session');
+        return 'the exit closed the tab: 404, and the session is a past session';
+      }
       let view = null;
       for (let i = 0; i < 100; i++) {
         view = (await transcript(s, other)).body;

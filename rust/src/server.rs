@@ -3,7 +3,10 @@
 //! session state: they translate requests into coordinator commands.
 //!
 //! Routes: `GET /`, `GET /sessions`, `GET /version`, `DELETE /sessions/:id`,
-//! `PATCH /sessions/:id`, the `/ws` upgrade, and the agent API
+//! `PATCH /sessions/:id`, the `/ws` upgrade, the past-session routes
+//! (BT-003 FR-30: `GET /past-sessions`, `POST /sessions/:id/close`,
+//! `POST /past-sessions/:id/reopen`, `DELETE /past-sessions/:id` — an
+//! addition the Node server does not have), and the agent API
 //! (`/api/sessions`, `/api/exec`, `/api/transcript`) when the config has
 //! `api_enabled = true`. Everything else answers 404, as does the agent
 //! API while it is disabled.
@@ -15,7 +18,7 @@
 
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
-use crate::coordinator::{client_channel, AttachTarget, Coordinator, ExecOutcome, Outbound};
+use crate::coordinator::{client_channel, AttachTarget, Coordinator, ExecOutcome, Outbound, ReopenError};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -199,15 +202,20 @@ fn token_form(query: Option<&str>) -> String {
     )
 }
 
-/// `/sessions/<id>` → the decoded id.
-fn session_path_id(path: &str) -> Option<String> {
-    let raw = path.strip_prefix("/sessions/")?;
+/// `<prefix><id><suffix>` → the decoded id (one path segment).
+fn path_id(path: &str, prefix: &str, suffix: &str) -> Option<String> {
+    let raw = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
     if raw.is_empty() || raw.contains('/') {
         return None;
     }
     // A path segment is percent-decoded and nothing else: `+` and `&` are
     // literal there (form decoding would split the id at `&`).
     crate::osc7::percent_decode(raw).filter(|id| !id.is_empty())
+}
+
+/// `/sessions/<id>` → the decoded id.
+fn session_path_id(path: &str) -> Option<String> {
+    path_id(path, "/sessions/", "")
 }
 
 async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -298,6 +306,52 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         }
     }
 
+    // ---- Past sessions (BT-003 FR-30) ----
+    // Closed tabs: kept, listed here, never restored on their own. Like
+    // every route that shows or touches sessions: the token first, then
+    // 503 until the restore at start has been executed.
+    let past_route = if method == Method::GET && path == "/past-sessions" {
+        Some(PastRoute::List)
+    } else if method == Method::POST {
+        path_id(&path, "/sessions/", "/close")
+            .map(PastRoute::Close)
+            .or_else(|| path_id(&path, "/past-sessions/", "/reopen").map(PastRoute::Reopen))
+    } else if method == Method::DELETE {
+        path_id(&path, "/past-sessions/", "").map(PastRoute::Delete)
+    } else {
+        None
+    };
+    if let Some(route) = past_route {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        if !state.ready() {
+            return not_ready();
+        }
+        let done = |found: bool| {
+            if found {
+                send_json(StatusCode::OK, &json!({ "ok": true }))
+            } else {
+                empty(StatusCode::NOT_FOUND)
+            }
+        };
+        return match route {
+            PastRoute::List => send_json(StatusCode::OK, &state.coordinator.list_past().await),
+            // Close a tab: the shell ends, the session becomes a past session.
+            PastRoute::Close(id) => done(state.coordinator.close(id).await),
+            // Reopen: the kept history as a new tab with a fresh shell.
+            PastRoute::Reopen(id) => match state.coordinator.reopen(id).await {
+                Ok(info) => send_json(StatusCode::OK, &info),
+                Err(ReopenError::NoSuchSession) => empty(StatusCode::NOT_FOUND),
+                Err(ReopenError::Shell(message)) => {
+                    send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message }))
+                }
+            },
+            // Delete: the one request that discards a session's history.
+            PastRoute::Delete(id) => done(state.coordinator.delete_past(id).await),
+        };
+    }
+
     // ---- Agent API (only when api_enabled = true) ----
 
     if method == Method::GET && path == "/api/sessions" {
@@ -358,6 +412,13 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     }
 
     empty(StatusCode::NOT_FOUND)
+}
+
+enum PastRoute {
+    List,
+    Close(String),
+    Reopen(String),
+    Delete(String),
 }
 
 /// The answer of `/api/exec` (field order is the wire order).
@@ -826,6 +887,11 @@ mod tests {
         assert_eq!(server.post("/api/sessions", "{}").await.0, 503);
         assert_eq!(server.post("/api/exec", r#"{"session":"abc","command":"x"}"#).await.0, 503);
         assert_eq!(server.get("/api/transcript?session=abc").await.0, 503);
+        assert_eq!(server.get("/past-sessions").await, (503, String::new()));
+        assert_eq!(server.post("/sessions/abc/close", "").await.0, 503);
+        assert_eq!(server.post("/past-sessions/abc/reopen", "").await.0, 503);
+        assert_eq!(server.status("DELETE", "/past-sessions/abc", "Authorization: Bearer t\r
+", "").await, 503);
         assert!(server.backend.0.lock().unwrap().is_empty(), "no shell was started");
         // The token still comes first: an unauthorized caller gets 401.
         assert_eq!(server.status("GET", "/sessions", "", "").await, 401);
@@ -896,15 +962,14 @@ mod tests {
         assert_eq!(server.get("/api/transcript?session=nope").await.0, 404);
         assert_eq!(server.get("/api/transcript").await.0, 404);
 
-        // An exited session is 410 for exec, and still readable.
+        // A shell that exits closes its tab (BT-003 FR-32): the session is
+        // a past session from then on, and the agent API has no such
+        // session. (410 is for an open tab without a shell.)
         (server.backend.0.lock().unwrap()[0])(PtyEvent::Exited);
-        assert_eq!(server.post("/api/exec", &exec).await, (410, r#"{"error":"session has exited"}"#.to_string()));
-        // (The exit note goes to the terminal, not into the transcript —
-        // as with the Node server.)
-        assert_eq!(
-            server.get(&format!("/api/transcript?session={id}&since=2")).await,
-            (200, format!(r#"{{"session":"{id}","name":"agent","seq":2,"alive":false,"text":""}}"#))
-        );
+        assert_eq!(server.post("/api/exec", &exec).await.0, 404);
+        assert_eq!(server.get(&format!("/api/transcript?session={id}&since=2")).await.0, 404);
+        let (_, past) = server.get("/past-sessions").await;
+        assert!(past.contains(&format!(r#""id":"{id}""#)), "{past}");
     }
 
     #[test]
@@ -978,6 +1043,76 @@ mod tests {
         assert_eq!(query_param(Some("session=new"), "token"), None);
         assert_eq!(query_param(Some("token="), "token").as_deref(), Some(""));
         assert_eq!(query_param(None, "token"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_tab_is_a_past_session_until_it_is_reopened_or_deleted() {
+        let server = test_server(true, true).await;
+        let auth = "Authorization: Bearer t\r
+";
+        // The token first, on every route.
+        assert_eq!(server.status("GET", "/past-sessions", "", "").await, 401);
+        assert_eq!(server.status("POST", "/sessions/abc/close", "", "").await, 401);
+        assert_eq!(server.status("POST", "/past-sessions/abc/reopen", "", "").await, 401);
+        assert_eq!(server.status("DELETE", "/past-sessions/abc", "", "").await, 401);
+        // Nothing closed yet; unknown ids are 404.
+        assert_eq!(server.get("/past-sessions").await, (200, format!(r#"{{"retention_days":90,"sessions":[]}}"#)));
+        assert_eq!(server.post("/sessions/nope/close", "").await.0, 404);
+        assert_eq!(server.post("/past-sessions/nope/reopen", "").await.0, 404);
+        assert_eq!(server.status("DELETE", "/past-sessions/nope", auth, "").await, 404);
+
+        let (_, body) = server.post("/api/sessions", r#"{"name":"work"}"#).await;
+        let info: Value = serde_json::from_str(&body).unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+        (server.backend.0.lock().unwrap()[0])(PtyEvent::Output(b"kept\r
+".to_vec()));
+
+        // Close: gone from the sessions, listed as a past session.
+        assert_eq!(server.post(&format!("/sessions/{id}/close"), "").await, (200, r#"{"ok":true}"#.to_string()));
+        assert_eq!(server.get("/sessions").await, (200, "[]".to_string()));
+        assert_eq!(server.post(&format!("/sessions/{id}/close"), "").await.0, 404, "closing twice");
+        let (_, body) = server.get("/past-sessions").await;
+        let past: Value = serde_json::from_str(&body).unwrap();
+        let entry = &past["sessions"][0];
+        // The exact wire text: field order included; no scrollback in it.
+        assert_eq!(
+            body,
+            format!(
+                r#"{{"retention_days":90,"sessions":[{{"id":"{id}","name":"work","user_name":null,"created_at":{},"last_active_at":{},"closed_at":{},"cwd":{},"bytes":6}}]}}"#,
+                info["created_at"], entry["last_active_at"], entry["closed_at"], info["cwd"]
+            )
+        );
+        assert!(entry["last_active_at"].is_string() && entry["closed_at"].is_string(), "{body}");
+
+        // Reopen: a new tab under a new id, with the name and creation time.
+        let (status, body) = server.post(&format!("/past-sessions/{id}/reopen"), "").await;
+        assert_eq!(status, 200);
+        let reopened: Value = serde_json::from_str(&body).unwrap();
+        let new_id = reopened["id"].as_str().unwrap().to_string();
+        assert_ne!(new_id, id);
+        assert_eq!((&reopened["name"], &reopened["created_at"], &reopened["alive"]), (&info["name"], &info["created_at"], &json!(true)));
+        assert_eq!(server.get("/sessions").await.1, format!("[{body}]"));
+        assert_eq!(server.get("/past-sessions").await.1, format!(r#"{{"retention_days":90,"sessions":[]}}"#));
+        assert_eq!(server.post(&format!("/past-sessions/{id}/reopen"), "").await.0, 404, "reopening twice");
+        assert_eq!(server.backend.0.lock().unwrap().len(), 2, "a fresh shell");
+
+        // Delete: only a past session can be deleted here.
+        assert_eq!(server.status("DELETE", &format!("/past-sessions/{new_id}"), auth, "").await, 404, "an open tab");
+        assert_eq!(server.post(&format!("/sessions/{new_id}/close"), "").await.0, 200);
+        assert_eq!(server.status("DELETE", &format!("/past-sessions/{new_id}"), auth, "").await, 200);
+        assert_eq!(server.get("/past-sessions").await.1, format!(r#"{{"retention_days":90,"sessions":[]}}"#));
+        assert_eq!(server.get("/sessions").await.1, "[]");
+    }
+
+    #[test]
+    fn past_session_ids_come_from_the_path() {
+        assert_eq!(path_id("/sessions/abc12345/close", "/sessions/", "/close").as_deref(), Some("abc12345"));
+        assert_eq!(path_id("/past-sessions/a%20b/reopen", "/past-sessions/", "/reopen").as_deref(), Some("a b"));
+        assert_eq!(path_id("/past-sessions/abc", "/past-sessions/", "").as_deref(), Some("abc"));
+        assert_eq!(path_id("/sessions//close", "/sessions/", "/close"), None);
+        assert_eq!(path_id("/sessions/a/b/close", "/sessions/", "/close"), None);
+        assert_eq!(path_id("/sessions/close", "/sessions/", "/close"), None);
+        assert_eq!(path_id("/past-sessions/abc/reopen", "/past-sessions/", ""), None);
     }
 
     #[test]

@@ -463,6 +463,31 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(t8.lineText(0), "あ いう", "wide: ICH at a continuation cell does not split the char");
 }
 
+// Reopened past session (Issue #72): the marker must land AFTER the
+// history's last line. The boundary resets the scroll region with
+// DECSTBM, which also homes the cursor; the reopen boundary wraps it in
+// DECSC / DECRC so the marker does not overwrite the screen's second row.
+{
+  const history = "PS> echo one\r\none\r\nPS> echo two\r\ntwo\r\nPS> ";
+  const reopenBoundary = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8";
+  const marker = "\r\n\x1b[33m--- session reopened; the previous shell and its programs ended ---\x1b[0m\r\n";
+  const screen = (t) => {
+    const out = [];
+    for (let y = 0; y < t.rows; y++) { const l = t.lineText(y).replace(/\s+$/, ""); if (l) out.push(l); }
+    return out;
+  };
+  const want = ["PS> echo one", "one", "PS> echo two", "two", "PS>",
+    "--- session reopened; the previous shell and its programs ended ---", "PS> fresh"];
+  const t = new TermCore(80, 24);
+  t.feed(history + "\r\n" + reopenBoundary + marker + "PS> fresh");
+  eq(JSON.stringify(screen(t)), JSON.stringify(want), "reopen: the marker follows the history, nothing is overwritten");
+  // The same with a scroll region a dead program left behind.
+  const r = new TermCore(80, 24);
+  r.feed(history + "\x1b[2;4r\x1b[5;6H" + "\r\n" + reopenBoundary + marker + "PS> fresh");
+  eq(JSON.stringify(screen(r)), JSON.stringify(want), "reopen: a leftover scroll region is reset, the cursor stays");
+  eq(r.scrollTop + "," + r.scrollBottom, "0,23", "reopen: the scroll region is the whole screen again");
+}
+
 // 27. UI helpers: session recovery after the attached session is gone
 // (server restart / idle destroy). The fallback picks a live session
 // other than the dead one, or null -> create a fresh session.
@@ -470,7 +495,7 @@ function splitAfter(s, marker) { // [through marker, rest]
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
   const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   const helpers = new Function(html.slice(hBegin, hEnd) +
-    "\nreturn { pickRecoverySession, reconnectDelayMs, sessionSelectValue };")();
+    "\nreturn { pickRecoverySession, reconnectDelayMs, tabAfterClose, pastSessionLabel, pastSessionMeta, formatSessionTime };")();
   const list = [
     { id: "dead1", alive: true },
     { id: "live1", alive: true },
@@ -484,13 +509,28 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(helpers.pickRecoverySession(null, "x"), null, "recovery: non-array list -> null");
   eq(helpers.pickRecoverySession(undefined, "x"), null, "recovery: missing list -> null");
 
-  eq(helpers.sessionSelectValue(list, "live1", "live2"), "live1", "select: current session wins over a stale value (instant switch)");
-  eq(helpers.sessionSelectValue(list, "live1", "live1"), "live1", "select: pick == current stays");
-  eq(helpers.sessionSelectValue(list, "live1", "gone-away"), "live1", "select: vanished pick -> current session");
-  eq(helpers.sessionSelectValue(list, "nosuch", "live2"), "live2", "select: current not listed yet -> previous value bridges");
-  eq(helpers.sessionSelectValue(list, "nosuch", null), "dead1", "select: no pick/current -> first entry");
-  eq(helpers.sessionSelectValue([], "live1", "live2"), null, "select: empty list -> null");
-  eq(helpers.sessionSelectValue(null, "live1", "live2"), null, "select: non-array -> null");
+  // Session tabs (Issue #72): closing the active tab activates the tab
+  // to its right, else the one to its left; the last tab leaves none.
+  eq(helpers.tabAfterClose(list, "live1"), "gone1", "tabs: closing a middle tab -> the next one to the right");
+  eq(helpers.tabAfterClose(list, "dead1"), "live1", "tabs: closing the first tab -> the next one");
+  eq(helpers.tabAfterClose(list, "live2"), "gone1", "tabs: closing the last tab -> the one to its left");
+  eq(helpers.tabAfterClose([{ id: "only" }], "only"), null, "tabs: closing the only tab -> none (no session)");
+  eq(helpers.tabAfterClose(list, "nosuch"), "dead1", "tabs: closed id not listed -> the first tab");
+  eq(helpers.tabAfterClose([], "x"), null, "tabs: empty list -> null");
+  eq(helpers.tabAfterClose(null, "x"), null, "tabs: non-array -> null");
+
+  // Past sessions: entry label and the line under it.
+  eq(helpers.pastSessionLabel({ name: "shell-3", user_name: "build" }), "build (shell-3)", "past: user name leads");
+  eq(helpers.pastSessionLabel({ name: "shell-3", user_name: null }), "shell-3", "past: label alone");
+  eq(helpers.formatSessionTime(""), "", "past: no time -> blank");
+  eq(helpers.formatSessionTime(null), "", "past: null time -> blank");
+  eq(helpers.formatSessionTime("not a time"), "", "past: unparsable time -> blank");
+  const when = new Date(2026, 11, 5, 9, 7, 30);
+  eq(helpers.formatSessionTime(when.toISOString()), "2026-12-05 09:07", "past: local time to the minute");
+  eq(helpers.pastSessionMeta({ closed_at: when.toISOString(), created_at: null, last_active_at: null, cwd: "C:\\work" }),
+     "closed 2026-12-05 09:07 · C:\\work", "past: unknown times are left out");
+  eq(helpers.pastSessionMeta({ closed_at: when.toISOString(), created_at: when.toISOString(), last_active_at: when.toISOString(), cwd: "" }),
+     "closed 2026-12-05 09:07 · created 2026-12-05 09:07 · last active 2026-12-05 09:07", "past: closed, created, last active");
 
   eq(helpers.reconnectDelayMs(0), 500, "recovery: backoff starts at 500ms");
   eq(helpers.reconnectDelayMs(1), 1000, "recovery: backoff doubles");

@@ -1,11 +1,13 @@
-# browser-terminal — Rust implementation (Phase 1, slices 1 and 2)
+# browser-terminal — Rust implementation (Phase 1, slices 1 and 2, UI slice)
 
 The server core of the Rust replacement (v0.5.0): a local HTTP/WebSocket
 server that runs real shells on PTYs and serves the repo's `src/ui.html`
 unchanged, speaking the Node server's protocol exactly. Sessions are saved
 to `sessions.json` and restored at start, the agent API and the audit log
-work as the Node server's do. Task briefs: `PHASE1-TASK.md` (slice 1),
-`PHASE1-SLICE2-TASK.md` (slice 2). Specs: `../specs/` (BT-003, BT-006,
+work as the Node server's do. The page shows the sessions as tabs; a closed
+tab is kept as a past session (Issue #72). Task briefs: `PHASE1-TASK.md`
+(slice 1), `PHASE1-SLICE2-TASK.md` (slice 2), `PHASE1-TABS-TASK.md` (UI
+slice). Specs: `../specs/` (BT-003, BT-006,
 BT-008, BT-009).
 
 The Node implementation under `../src` is untouched and stays the product
@@ -67,9 +69,78 @@ holds and create fresh shells — hence the 503 (the tab waits and retries).
 
 Saves follow the Node server: at once on create, rename, exit and kill;
 within one second of output or a cwd change; and a final snapshot on
-shutdown, taken before the sessions are destroyed. A session restored as
-exited stays exited; a killed session is not restored. `persist_sessions =
+shutdown, taken before the sessions are destroyed. A session stored as
+exited (by the Node server, or by an earlier version) is restored as
+exited; a killed session is not restored, and neither is a closed tab or
+a session whose shell exited (they are past sessions — see below). `persist_sessions =
 false` in the config turns all of it off.
+
+## Open tabs and past sessions (BT-003 v3, Issue #72)
+
+The store keeps two things apart:
+
+- **Open tabs** (`sessions` in `sessions.json`) — the sessions that are
+  restored at start, each with a fresh shell.
+- **Past sessions** (`past_sessions`) — sessions whose tab was closed, by
+  its × or because its shell exited. The name, cwd, timestamps and
+  scrollback tail are kept. They are never restored on their own and get
+  no shell.
+
+**A shell that exits closes its tab** (the user's `exit`, the program
+ending, a crash): the session becomes a past session, exactly as with the
+×, and its history ends with the exit note. Attached pages are sent
+`{"type":"closed","reason":"exit"}` (`"tab"` for the ×) before their
+socket closes, and move to the neighbouring tab; with no tab left the page
+shows "no session" and starts no shell on its own.
+
+**A shell the product ends does not close its tab.** A server stop or
+restart saves the open tabs first, so they all come back. For an update
+handoff that ends the shells while the server keeps running (Phase 2,
+Issue #81) the coordinator has `Core::quiesce`: it marks each session as
+stopped by the product before killing its shell, the tab stays open, and
+it is saved as a tab that gets a shell again.
+
+An open tab without a shell still exists in three cases: a store of the
+Node server (or of an earlier version) that holds an exited session, a
+restore that could not start a shell, and a quiesced session until the
+next start. It stays until its × closes it.
+
+| Request | What it does |
+|---|---|
+| `GET /past-sessions` | `{ retention_days, sessions }`, most recently closed first, without the scrollback |
+| `POST /sessions/:id/close` | close a tab: end the shell, keep the session as a past session |
+| `POST /past-sessions/:id/reopen` | the kept history, a reopen marker on a line of its own, and a fresh shell, as a new tab (new id; name, cwd and creation time carry over) |
+| `DELETE /past-sessions/:id` | remove a past session for good — the only request that discards kept history |
+
+These four, and the `closed` message, are an addition to the Node server's
+protocol; the routes go through the coordinator, take the token and answer
+503 until the restore has been executed. `DELETE /sessions/:id` is
+unchanged (the session ends and is not kept); the page does not use it
+against this server. For the agent API a session whose shell exited is
+gone: `/api/exec` and `/api/transcript` answer 404 (410 remains the answer
+for an open tab without a shell).
+
+A past session is kept for `PAST_RETENTION_DAYS` (`src/restore.rs`: 90
+days) after it was closed — by age alone, there is no cap on their number.
+Retention is evaluated whenever the store is saved and once at start; each
+removal is an audit line. Close, exit, reopen and delete are saved at once.
+
+The file stays at format version 1. `past_sessions` is left out while
+empty, so a store without past sessions is byte for byte what the Node
+server writes. A reader that does not know the key (the Node server, the
+slice-2 build) restores every open tab and drops the past sessions at its
+next save (one generation survives in `sessions.json.bak`).
+
+In the page (`src/ui.html`, shared with the Node server): a tab per open
+session, **+** for a new one, **×** to close; "Past sessions" opens the
+dialog with Reopen and Delete. The tab strip works by keyboard (arrow
+keys, Home / End, Enter or Space to select, Delete to close). Activating a
+session arms the input guard of Issue #78: text that lands in the input
+path while the switch settles is dropped, and an attach does not take the
+focus away from a header control. Against a server without these routes
+the page hides the dialog's button and the × falls back to
+`DELETE /sessions/:id` — only once the server has said so (404); while
+that is not known the page does not send a DELETE.
 
 ## Agent API and audit log (BT-006)
 
@@ -130,10 +201,16 @@ and a free port — the real config directory and port 17337 are never touched.
   the file format, `.bak`, restore with the marker, exited stays exited,
   a corrupt store quarantined (with and without a backup), the audit lines.
   With both servers: the store round trips Node → Rust → Node and
-  Rust → Node → Rust.
+  Rust → Node → Rust, and a Rust store with a past session is started by
+  the Node server (a reader that does not know `past_sessions`).
 - `ui.js` — Playwright, headless: opens the real page, creates a session,
   types, and asserts on the text the page rendered, including the exact
-  Japanese string.
+  Japanese string. U08 onwards: the session tabs and the past sessions —
+  create, switch (no label or stray text reaches a terminal, #78), a shell
+  that exits (its tab closes), close (the shell's process ends), reopen,
+  delete, a restart (exactly the open tabs come back, each with a shell),
+  closing the last tab. On the Node server the same checks assert the
+  fallback (no past sessions; an exited shell's tab stays).
 - `scrollback-parity.js` — the Node trim function and the Rust binary on the
   same inputs (the Node suite's cases plus seeded random streams).
 
