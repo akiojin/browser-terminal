@@ -14,8 +14,10 @@
 //! * [`permit`] — the handover permit, and the commit as a
 //!   compare-and-swap of the selection record
 //! * [`process`] — a process named by pid and creation time
+//! * [`job`] — the Job a process was started in, and the Job the product owns
 //! * [`verdict`] — the four stages, judging and settling kept apart
 
+pub mod job;
 pub mod journal;
 pub mod manifest;
 pub mod permit;
