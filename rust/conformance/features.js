@@ -20,7 +20,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const {
   REPO, sleep, startServer, stopServer, interruptServer, request, wsOpen, readStore, readAudit, pollFor,
-  assert, assertEq, runChecks, CheckError,
+  assert, assertEq, runChecks, CheckError, KnownIssue,
 } = require('./lib');
 const { run, AUDIT_LINE } = require('./protocol');
 const ui = require('./ui');
@@ -31,6 +31,8 @@ const STOPPED_NOTE = '\r\n\x1b[33m[session closed: server stopped]\x1b[0m\r\n';
 const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/;
 const TRANSCRIPT_KEYS = ['session', 'name', 'seq', 'alive', 'text'];
 const RESTORE_TEXT = '--- session restored after restart';
+// A shell that does not exist (forward slashes: also a valid TOML literal).
+const MISSING_SHELL = process.platform === 'win32' ? 'C:/nonexistent/bt-shell.exe' : '/nonexistent/bt-shell';
 
 const json = async (res) => (res.status === 200 ? res.json() : (await res.arrayBuffer(), null));
 
@@ -427,11 +429,503 @@ const IDLE_CHECKS = [
   },
 ];
 
+// --- F09-F13: config keys end to end, small wire cases, a missing shell --------
+
+const KEYS_CONFIG = ['machine_label = "test-box"', 'audit_log = "custom-audit.log"', 'scrollback_bytes = 300'];
+
+const CONFIG_CHECKS = [
+  {
+    id: 'F09', title: 'config end to end: machine_label is the hello\'s machine; audit_log (relative) is where the audit lines go; scrollback_bytes caps the replay and (x4) the transcript',
+    async run({ s }) {
+      const c = await wsOpen(s, {});
+      await c.waitFor((x) => x.hello());
+      assertEq(c.hello().machine, 'test-box', 'hello.machine');
+      const id = c.hello().id;
+      assertEq((await exec(s, id, "echo ('custom-'+'audit-line')")).status, 200, 'exec');
+      const custom = path.join(s.dir, 'custom-audit.log');
+      const logged = await pollFor(() => { try { return fs.readFileSync(custom, 'utf8'); } catch (_) { return null; } },
+        (t) => t.includes("via=api\techo ('custom-'+'audit-line')"), 5000);
+      assert(logged.ok, `the API command is not in ${custom}`);
+      assert(!fs.existsSync(path.join(s.dir, 'audit.log')), 'nothing goes to the default audit.log');
+
+      // 40 lines, far more than 300 bytes: the live client sees them all,
+      // a later attach gets a replay within the cap.
+      await run(c, "1..40 | % { echo ('line-'+$_+'-abcdefghij') }; echo ('do'+'ne-40')", 'done-40');
+      await c.idle(800);
+      assert(c.bytes().length > 300, 'the live client received more than the cap');
+      const late = await wsOpen(s, { session: id });
+      await late.waitFor((x) => x.frames.length >= 2);
+      await sleep(500);
+      const replay = late.frames.find((f) => f.kind === 'binary');
+      assert(replay && replay.data.length > 0 && replay.data.length <= 300, `the replay is ${replay ? replay.data.length : 'missing'} bytes (cap 300)`);
+      assert(replay.data.toString('utf8').includes('done-40'), 'the replay is the tail of the output');
+      late.close();
+
+      // The transcript keeps about four times the cap: old entries go.
+      assertEq((await exec(s, id, "1..60 | % { echo ('row-{0:d2}-aaaaaaaaaaaaaaaaaaaa' -f $_); Start-Sleep -Milliseconds 60 }; echo ('ro'+'ws-done')")).status, 200, 'exec');
+      const body = await transcriptWhen(s, id, (b) => b.text.includes('rows-done'), 'the rows never finished', 40000);
+      const settled = await transcriptWhen(s, id, (b) => b.seq >= body.seq, 'transcript');
+      assert(settled.text.length <= 1200 + 400, `the transcript holds ${settled.text.length} chars (limit 4 x 300 plus the newest entry)`);
+      assert(!settled.text.includes('row-01-') && !settled.text.includes('line-1-'), 'the oldest output is gone from the transcript');
+      assert(settled.seq >= 20, `entries are still numbered from the start (seq ${settled.seq})`);
+      c.close();
+      return `replay ${replay.data.length} bytes; transcript ${settled.text.length} chars at seq ${settled.seq}`;
+    },
+  },
+];
+
+const NO_PERSIST_CHECKS = [
+  {
+    id: 'F10', title: 'persist_sessions = false: nothing is saved, nothing is restored, and a store already there is neither read nor changed',
+    async run(ctx) {
+      const file = path.join(ctx.s.dir, 'sessions.json');
+      const planted = fs.readFileSync(file);
+      assertEq(ctx.s.startup.firstList, [], 'the planted store was not restored');
+      const c = await wsOpen(ctx.s, {});
+      await run(c, "echo ('no'+'-save')", 'no-save');
+      await request(ctx.s, 'PATCH', `/sessions/${c.hello().id}`, { body: { name: 'unsaved' } });
+      await sleep(2500); // past the save delay
+      assert(planted.equals(fs.readFileSync(file)), 'the store file changed while the server ran');
+      assertEq(fs.readdirSync(ctx.s.dir).filter((n) => /^sessions\.json\./.test(n)), [], 'no .bak, no .tmp, no quarantine');
+      // A graceful stop saves nothing either.
+      const info = await interruptServer(ctx.s);
+      assertEq(info && info.code, 0, 'exit code of the graceful stop');
+      assert(planted.equals(fs.readFileSync(file)), 'the store file changed at shutdown');
+      const { kind, dir, port } = ctx.s;
+      ctx.s = await startServer(kind, { dir, port });
+      assertEq(ctx.s.startup.firstList, [], 'nothing comes back at the next start');
+      assert(planted.equals(fs.readFileSync(file)), 'the store file changed at the next start');
+    },
+  },
+];
+
+function buildVersion(kind) {
+  if (kind === 'node') return JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')).version;
+  return /^version\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(REPO, 'rust', 'Cargo.toml'), 'utf8'))[1];
+}
+
+// A raw WebSocket handshake on `p`: the HTTP status the server answers.
+function upgradeStatus(s, p) {
+  return new Promise((resolve) => {
+    const WebSocket = require('ws');
+    const ws = new WebSocket(`ws://127.0.0.1:${s.port}${p}`);
+    ws.on('open', () => { ws.close(); resolve(101); });
+    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.on('error', () => resolve(0));
+  });
+}
+
+const WIRE_CHECKS = [
+  {
+    id: 'F11', title: 'small wire cases of the Node suites: wrong token on /, wrong methods, exec without a session, an upgrade on another path, an empty session=, name edge cases, DELETE by query token, /version is the build\'s version',
+    async run({ s }) {
+      assert(outputHas(s, 'agent API: enabled'), 'the console says the agent API is on');
+      const wrong = await request(s, 'GET', '/', { auth: 'Bearer wrong' });
+      assertEq(wrong.status, 401, 'GET / with a wrong token');
+      assert((await wrong.text()).includes('name="token"'), 'the token form');
+      assertEq((await request(s, 'POST', '/sessions', { body: {} })).status, 404, 'POST /sessions');
+      assertEq((await request(s, 'PUT', '/')).status, 404, 'PUT /');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { command: 'true' } })).status, 404, 'exec without `session`');
+      assertEq((await request(s, 'GET', '/sessions')).status, 200, 'the server is fine');
+      const version = await (await request(s, 'GET', '/version')).json();
+      assertEq(version.version, buildVersion(s.kind), '/version is the version this build was made from');
+
+      const up = await upgradeStatus(s, `/nope?token=${s.token}`);
+      assert(up !== 101, `an upgrade on /nope must not open (answered ${up})`);
+      assertEq((await (await request(s, 'GET', '/sessions')).json()).length, 0, 'the refused upgrade created no session');
+
+      // session= (empty) is a new session, like no parameter at all.
+      const empty = await wsOpen(s, { session: '' });
+      await empty.waitFor((x) => x.hello());
+      assertEq([empty.hello().name, empty.hello().restored], ['shell-1', false], 'session= (empty) creates a session');
+      const id = empty.hello().id;
+
+      const patch = async (body) => {
+        const res = await request(s, 'PATCH', `/sessions/${id}`, { body });
+        return { status: res.status, body: await json(res) };
+      };
+      const long = await patch({ name: 'n'.repeat(200) });
+      assertEq([long.status, long.body.user_name.length, long.body.name], [200, 64, 'shell-1'], 'a 200-character name is cut to 64; the label stays');
+      const cleared = await patch({ name: '' });
+      assertEq([cleared.status, cleared.body.user_name], [200, null], 'an empty name clears it');
+      const blank = await patch({ name: ' \t ' });
+      assertEq([blank.status, blank.body.user_name], [200, null], 'a blank name clears it');
+      const wide = await patch({ name: '日本語のタブ' });
+      assertEq([wide.status, wide.body.user_name], [200, '日本語のタブ'], 'a Japanese name');
+      const list = await (await request(s, 'GET', '/sessions')).json();
+      assertEq(list.map((x) => x.user_name), ['日本語のタブ'], 'the list shows the name');
+
+      // DELETE authorised by the query token; the socket closes.
+      assertEq((await request(s, 'DELETE', `/sessions/${id}`, { auth: 'query' })).status, 200, 'DELETE with ?token=');
+      assert(await empty.waitFor((x) => x.closed, 5000), 'the socket of the deleted session closes');
+      return `version ${version.version}`;
+    },
+  },
+  {
+    id: 'F12', title: 'a connection survives what is not a control message, an abrupt disconnect and a 20 000-character frame; the server stays responsive',
+    async run({ s }) {
+      const c = await wsOpen(s, {});
+      await c.waitFor((x) => x.hello());
+      await c.idle(1500);
+      // Control frames that mean nothing are swallowed.
+      for (const frame of ['{"type":"input","data":42}', '{"type":"input"}', '{"type":"mystery","data":"x"}',
+        '{"type":"resize","rows":-5,"cols":0}', '{"type":"resize","rows":"abc","cols":null}', '{"type":"resize"}']) {
+        c.ws.send(frame);
+      }
+      await sleep(500);
+      await run(c, "echo ('ali'+'ve-'+(1+1))", 'alive-2');
+      // 20 000 characters in one frame: a comment line, so the shell runs nothing.
+      c.input(`# ${'x'.repeat(20000)}\r`);
+      await run(c, "echo ('aft'+'er-big')", 'after-big', 60000);
+      assertEq((await request(s, 'GET', '/version')).status, 200, '/version after the big frame');
+
+      // A client that vanishes without a close handshake.
+      const rude = await wsOpen(s, { session: c.hello().id });
+      await rude.waitFor((x) => x.frames.length >= 2);
+      rude.ws.terminate();
+      await sleep(300);
+      await run(c, "echo ('aft'+'er-rude')", 'after-rude');
+      assertEq((await request(s, 'GET', '/version')).status, 200, '/version after the abrupt disconnect');
+
+      // Half a handshake, then silence; and a request cut off mid-headers.
+      const net = require('net');
+      for (const head of [`GET /ws?token=${s.token} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n`, 'POST /api/exec HTTP/1.1\r\nContent-Length: 500\r\n\r\n{"sess']) {
+        await new Promise((resolve) => {
+          const sock = net.connect(s.port, '127.0.0.1', () => { sock.write(head); setTimeout(() => { sock.destroy(); resolve(); }, 300); });
+          sock.on('error', resolve);
+        });
+      }
+      assertEq((await request(s, 'GET', '/sessions')).status, 200, '/sessions after the broken requests');
+      assertEq((await (await request(s, 'GET', '/sessions')).json()).length, 1, 'the broken requests created no session');
+      c.close();
+    },
+  },
+];
+
+const BAD_SHELL_CHECKS = [
+  {
+    id: 'F13', title: 'a shell that cannot be started: the server starts and stays up; a new session is refused with the reason (Rust: 500 / session_create_failed, the page shows it) — Node: a session without a shell',
+    async run({ s, browser }) {
+      assertEq((await request(s, 'GET', '/version')).status, 200, 'the server serves');
+      const res = await request(s, 'POST', '/api/sessions', { body: { name: 'x' } });
+      if (s.kind === 'node' && res.status === 200) {
+        // Where its PTY library forks first (POSIX), the reference creates
+        // the session and finds out afterwards. On Windows it refuses at
+        // once, as the Rust server does everywhere.
+        const made = await res.json();
+        const deadline = Date.now() + 10000;
+        let dead = false;
+        while (!dead && Date.now() < deadline) {
+          const list = await (await request(s, 'GET', '/api/sessions')).json();
+          dead = list.some((x) => x.id === made.id && x.alive === false);
+          if (!dead) await sleep(200);
+        }
+        assert(dead, 'the session never showed as not alive');
+        assertEq((await exec(s, made.id, 'x')).status, 410, 'exec into it');
+        return 'Node: a session without a shell (alive false, exec 410)';
+      }
+      assertEq(res.status, 500, 'POST /api/sessions');
+      const reason = (await res.json()).error;
+      assert(/^spawn shell failed: /.test(reason), `the reason: ${reason}`);
+      const c = await wsOpen(s, {});
+      await c.waitFor((x) => x.closed, 5000);
+      const err = JSON.parse(c.frames[0].data);
+      assertEq([c.frames.length, err.type, err.code], [1, 'error', 'session_create_failed'], 'the WebSocket answer');
+      assert(/^spawn shell failed: /.test(err.message), `the message: ${err.message}`);
+      assertEq(await (await request(s, 'GET', '/sessions')).json(), [], 'no session was created');
+      assertEq(readStore(s.dir), null, 'and none was saved');
+
+      // The page says what went wrong and does not hammer the server.
+      const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+      try {
+        const page = await context.newPage();
+        const errors = [];
+        page.on('pageerror', (e) => errors.push(String(e.message)));
+        let sockets = 0;
+        page.on('websocket', () => { sockets += 1; });
+        await page.goto(`${s.base}/?token=${s.token}`);
+        // Opening the page is not something to raise a red bar for (the
+        // page's own rule); its automatic retries back off.
+        await sleep(10000);
+        assert(sockets >= 1 && sockets <= 8, `the page opened ${sockets} sockets in 10 s (it must retry, with a backoff)`);
+        const bar = () => page.evaluate(() => {
+          const e = document.getElementById('errbar');
+          return { shown: getComputedStyle(e).display !== 'none', text: e.textContent };
+        });
+        assertEq((await bar()).shown, false, 'no error bar for attempts the user did not make');
+        // The user asks for a session: now the reason is shown.
+        await page.click('#new');
+        await page.waitForFunction(() => {
+          const e = document.getElementById('errbar');
+          return getComputedStyle(e).display !== 'none' && e.textContent.includes('spawn shell failed');
+        }, null, { timeout: 15000 });
+        assertEq(await ui.tabs(page), [], 'no tab appeared');
+        assertEq(await (await request(s, 'GET', '/sessions')).json(), [], 'still no session');
+        assertEq(errors, [], 'page errors');
+      } finally {
+        await context.close();
+      }
+      return `refused: ${reason}`;
+    },
+  },
+];
+
+// --- F14-F17: the process ------------------------------------------------------
+
+// Wait for the process to end; its exit info, or null at the deadline.
+const ended = (s, timeoutMs = 15000) => Promise.race([s.exited, sleep(timeoutMs).then(() => null)]);
+
+function dirListing(dir) {
+  return fs.readdirSync(dir).sort();
+}
+
+// The processes whose parent is `pid` (Windows; [] elsewhere): what a
+// server that ended must not leave behind.
+function childrenOf(pid) {
+  if (process.platform !== 'win32') return [];
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { $_.Name + ':' + $_.ProcessId }`],
+  { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  return String(r.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+}
+
+async function noChildren(pid, what) {
+  const deadline = Date.now() + 10000;
+  let left = [];
+  for (;;) {
+    left = childrenOf(pid);
+    if (left.length === 0) return;
+    if (Date.now() >= deadline) throw new CheckError(`${what}: processes left behind by pid ${pid}: ${left.join(', ')}`);
+    await sleep(500);
+  }
+}
+
+// A store of `n` live sessions, each with a history of its own.
+function manyFixture(n) {
+  const sessions = [];
+  for (let i = 1; i <= n; i++) {
+    sessions.push({
+      id: `feed00${String(i).padStart(2, '0')}`,
+      name: `shell-${i}`,
+      user_name: i % 2 ? `tab ${i}` : null,
+      cwd: null,
+      created_at: '2026-12-01T09:00:00.000+09:00',
+      alive: true,
+      scrollback: Buffer.from(`PS> echo history-of-${i}\r\nhistory-of-${i}\r\nPS> `, 'utf8').toString('base64'),
+    });
+  }
+  return JSON.stringify({ version: 1, sessions }, null, 2) + '\n';
+}
+
+const markersIn = (bytes) => bytes.toString('utf8').split(RESTORE_TEXT).length - 1;
+
+const PROCESS_CHECKS = [
+  {
+    id: 'F14', title: 'a start that must be refused exits 1 with the reason and changes nothing: invalid TOML, an empty token, a port already taken',
+    async run({ s }) {
+      const kind = s.kind;
+      const plant = (dir) => fs.writeFileSync(path.join(dir, 'sessions.json'), manyFixture(2));
+      const cases = [
+        ['invalid TOML', { rawConfig: 'this is = = not toml =\n' }, 'failed to load config'],
+        ['an empty token', { rawConfig: 'port = 1\ntoken = ""\n' }, 'empty token'],
+        ['a token of the wrong type', { rawConfig: `port = ${s.port}\ntoken = []\n` }, 'empty token'],
+        ['the port already taken', { port: s.port }, 'failed to bind'],
+      ];
+      const notes = [];
+      for (const [what, opts, message] of cases) {
+        const refused = await startServer(kind, { wait: false, prepare: plant, ...opts });
+        try {
+          const info = await ended(refused);
+          assert(info, `${what}: the process did not end:\n${refused.output()}`);
+          assertEq(info.code, 1, `${what}: exit code`);
+          assert(refused.output().includes(message), `${what}: the output names the reason (${message}): ${refused.output()}`);
+          await noChildren(refused.child.pid, what);
+          if (kind === 'node' && message === 'failed to bind') {
+            // The reference restores before it binds: by the time the
+            // start is refused it has started shells and written the audit
+            // line. The Rust server binds first (BT-003 FR-8) — asserted
+            // below. Here only: the stored sessions are still there.
+            const st = readStore(refused.dir);
+            assertEq(st && st.sessions.map((r) => r.id), ['feed0001', 'feed0002'], `${what}: the stored sessions`);
+            notes.push(`${what} (Node restores before binding)`);
+            continue;
+          }
+          // Nothing was restored, moved or written: the store is as planted.
+          assertEq(fs.readFileSync(path.join(refused.dir, 'sessions.json'), 'utf8'), manyFixture(2), `${what}: the store`);
+          assertEq(dirListing(refused.dir), ['config.toml', 'jp.txt', 'sessions.json'], `${what}: the config directory`);
+          notes.push(what);
+        } finally {
+          await stopServer(refused);
+        }
+      }
+      // The server that holds the port never noticed.
+      assertEq((await request(s, 'GET', '/sessions')).status, 200, 'the running server still answers');
+      return notes.join('; ');
+    },
+  },
+  {
+    id: 'F15', title: 'Ctrl+C: the server exits 0; the clients get the note and are closed; the final snapshot holds what was printed a moment before; no shell is left; the tabs come back at the next start (not as past sessions)',
+    async run(ctx) {
+      const { s } = ctx;
+      const c = await wsOpen(s, {});
+      await c.waitFor((x) => x.hello());
+      const id = c.hello().id;
+      const other = await wsOpen(s, { name: 'second' });
+      await other.waitFor((x) => x.hello());
+      await request(s, 'PATCH', `/sessions/${id}`, { body: { name: 'kept-tab' } });
+      // The shell's pid, to see it gone afterwards.
+      const from = c.frames.length;
+      c.input("echo ('pid='+$PID)\r");
+      const pidLine = await c.waitFor((x) => /pid=(\d+)/.exec(require('./lib').stripAnsi(
+        Buffer.concat(x.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8').replace(/pid='\+\$PID/g, ''))));
+      assert(pidLine, 'the shell did not report its pid');
+      const shellPid = Number(pidLine[1]);
+      // Printed right before the stop: inside the save delay.
+      await run(c, "echo ('last-'+'words-'+(40+2))", 'last-words-42');
+      const serverPid = s.child.pid;
+      const info = await interruptServer(s);
+      assert(info, `the server did not end on Ctrl+C:\n${s.output()}`);
+      assertEq(info.code, 0, 'exit code');
+      for (const [who, client] of [['the first client', c], ['the second client', other]]) {
+        assert(await client.waitFor((x) => x.closed, 5000), `${who} was not closed`);
+        const binary = client.frames.filter((f) => f.kind === 'binary');
+        assertEq(binary[binary.length - 1].data.toString('utf8'), STOPPED_NOTE, `${who}: the last output is the note`);
+      }
+      const stopped = readAudit(s.dir).filter((l) => l.text === 'session closed: server stopped');
+      // (The reference ends before its audit lines for the stop are
+      // written; the Rust server lets the disk thread finish first.)
+      if (s.kind === 'rust') {
+        assertEq(stopped.map((l) => [l.session, l.via]), [['shell-1', 'server'], ['second', 'server']], 'the audit lines');
+      }
+      const st = readStore(s.dir);
+      assert(st, 'the store is not readable after the stop');
+      assertEq(st.sessions.map((r) => [r.id, r.user_name, r.alive]), [[id, 'kept-tab', true], [other.hello().id, null, true]], 'the final snapshot');
+      assert(st.sessions[0].bytes.toString('utf8').includes('last-words-42'), 'the snapshot holds the last output');
+      assert(!st.sessions[0].bytes.toString('utf8').includes('server stopped'), 'the note is not part of the saved history');
+      assertEq(st.store.past_sessions === undefined || st.store.past_sessions.length === 0, true, 'no tab became a past session');
+      assertEq(dirListing(s.dir).filter((n) => /\.tmp$|corrupt/.test(n)), [], 'no temporary or quarantined file');
+      await noChildren(serverPid, 'after Ctrl+C');
+      let alive = true;
+      for (let i = 0; i < 20 && alive; i++) {
+        try { process.kill(shellPid, 0); await sleep(250); } catch (_) { alive = false; }
+      }
+      assert(!alive, `the session's shell (pid ${shellPid}) outlived the server`);
+
+      // The next start: both tabs are back, each with a shell.
+      const { kind, dir, port } = s;
+      ctx.s = await startServer(kind, { dir, port });
+      assertEq(ctx.s.startup.firstList.map((x) => [x.id, x.user_name, x.alive]),
+        [[id, 'kept-tab', true], [other.hello().id, null, true]], 'the restored tabs');
+      const back = await wsOpen(ctx.s, { session: id });
+      await back.waitFor((x) => x.frames.length >= 3);
+      assertEq(markersIn(back.frames[1].data), 1, 'the restore marker, once');
+      assert(back.frames[1].data.toString('utf8').includes('last-words-42'), 'the history is back');
+      await run(back, "echo ('ba'+'ck-'+(1+1))", 'back-2');
+      back.close();
+      return `exit 0; shell ${shellPid} gone; 2 tabs restored`;
+    },
+  },
+  {
+    id: 'F16', title: 'Ctrl+C in the middle of a restore (6 sessions), at three moments and twice in a row: exit 0, the store whole, every session still a tab, no shell left behind; the next start restores all six',
+    async run({ s }) {
+      const kind = s.kind;
+      const ids = [1, 2, 3, 4, 5, 6].map((i) => `feed000${i}`);
+      const first = await startServer(kind, { wait: false, api: true, prepare: (dir) => fs.writeFileSync(path.join(dir, 'sessions.json'), manyFixture(6)) });
+      const { dir, port } = first;
+      let server = first;
+      const notes = [];
+      try {
+        // [delay after the listening line, how many Ctrl+C]
+        const rounds = [[0, 1], [150, 1], [600, 1], [0, 2]];
+        for (const [n, [delay, presses]] of rounds.entries()) {
+          if (n > 0) server = await startServer(kind, { wait: false, dir, port });
+          const deadline = Date.now() + 20000;
+          while (!server.output().includes('listening') && !server.exitInfo() && Date.now() < deadline) await sleep(10);
+          assert(server.output().includes('listening'), `round ${n + 1}: the server did not start:\n${server.output()}`);
+          await sleep(delay);
+          const pid = server.child.pid;
+          if (presses === 2) interruptServer(server, 1).catch(() => {});
+          const info = await interruptServer(server, 30000);
+          if (!info && kind === 'node' && process.platform === 'win32' && /conpty_console_list_agent[\s\S]*AttachConsole failed/.test(server.output())) {
+            // A defect of the reference, seen by its own symptom: node-pty's
+            // helper for killing a ConPTY shell fails while the shells of a
+            // restore are still starting, and the server never exits.
+            throw new KnownIssue(`Node: Ctrl+C ${delay} ms after the start of a 6-session restore — node-pty's kill helper failed ` +
+              '(conpty_console_list_agent: AttachConsole failed) and the server did not exit within 30 s');
+          }
+          assert(info, `round ${n + 1}: the server did not end on Ctrl+C (sent ${delay} ms after it started listening):\n${server.output()}`);
+          assertEq(info.code, 0, `round ${n + 1}: exit code`);
+          const st = readStore(dir);
+          assert(st, `round ${n + 1}: the store is not readable`);
+          assertEq(st.sessions.map((r) => [r.id, r.alive]), ids.map((id) => [id, true]), `round ${n + 1}: every session is still an open tab, in order`);
+          for (const [i, r] of st.sessions.entries()) {
+            assert(r.bytes.toString('utf8').startsWith(`PS> echo history-of-${i + 1}\r\nhistory-of-${i + 1}\r\n`), `round ${n + 1}: ${r.id} kept its history`);
+          }
+          assertEq((st.store.past_sessions || []).length, 0, `round ${n + 1}: no tab became a past session`);
+          assertEq(dirListing(dir).filter((x) => /\.tmp$|corrupt/.test(x)), [], `round ${n + 1}: no temporary or quarantined file`);
+          await noChildren(pid, `round ${n + 1}`);
+          const marks = st.sessions.map((r) => markersIn(r.bytes));
+          assert(marks.every((m) => m === marks[0]), `round ${n + 1}: the sessions disagree on how often they were restored: ${marks}`);
+          assert(marks[0] <= n + 1, `round ${n + 1}: ${marks[0]} markers after ${n + 1} starts`);
+          notes.push(`+${delay}ms${presses === 2 ? ' x2' : ''}: ${marks[0]} marker(s)`);
+        }
+        // A start that is left alone: all six, each with a shell.
+        const before = markersIn(readStore(dir).sessions[0].bytes);
+        server = await startServer(kind, { dir, port });
+        assertEq(server.startup.firstList.map((x) => [x.id, x.alive]), ids.map((id) => [id, true]), 'the final start restores all six');
+        for (const id of [ids[0], ids[5]]) {
+          const c = await wsOpen(server, { session: id });
+          await c.waitFor((x) => x.frames.length >= 3);
+          assertEq(markersIn(c.frames[1].data), before + 1, `${id}: one marker per restore, no more`);
+          await run(c, "echo ('wor'+'ks-'+(2+2))", 'works-4');
+          c.close();
+        }
+      } finally {
+        await stopServer(server);
+      }
+      return notes.join('; ');
+    },
+  },
+  {
+    id: 'F17', title: 'Ctrl+C while a client has stopped reading and its shell floods output: the server still exits 0 promptly, with a good final snapshot and no shell left',
+    async run({ s }) {
+      const kind = s.kind;
+      const server = await startServer(kind, {});
+      try {
+        const c = await wsOpen(server, {});
+        await c.waitFor((x) => x.hello());
+        await c.idle(1500);
+        // Stop reading at the socket, then let the shell print without end.
+        c.ws._socket.pause();
+        c.ws.send(JSON.stringify({ type: 'input', data: "while ($true) { 'flood ' * 200 }\r" }));
+        await sleep(4000);
+        const pid = server.child.pid;
+        const started = Date.now();
+        const info = await interruptServer(server, 30000);
+        assert(info, 'the server did not end on Ctrl+C with a stalled client attached');
+        assertEq(info.code, 0, 'exit code');
+        const st = readStore(server.dir);
+        assert(st && st.sessions.length === 1 && st.sessions[0].alive === true, 'the final snapshot holds the session');
+        assert(st.sessions[0].bytes.length <= 256 * 1024 + 4096, `the saved history is capped (${st.sessions[0].bytes.length} bytes)`);
+        await noChildren(pid, 'after Ctrl+C under load');
+        c.ws.terminate();
+        return `exit 0 in ${Date.now() - started} ms under load`;
+      } finally {
+        await stopServer(server);
+      }
+    },
+  },
+];
+
 // Run the feature checks against `kind`.
 async function runFeatures(kind, log = console.log) {
   const results = [];
   const browser = await ui.launchBrowser();
-  const group = async (checks, opts, extra = {}) => {
+  // BT_ONLY=<regex> (a development aid): only the checks whose id matches.
+  const only = process.env.BT_ONLY ? new RegExp(process.env.BT_ONLY) : null;
+  const group = async (all, opts, extra = {}) => {
+    const checks = only ? all.filter((c) => only.test(c.id)) : all;
+    if (checks.length === 0) return;
     const ctx = { s: await startServer(kind, opts), browser, ...extra };
     try {
       results.push(...await runChecks(checks, ctx, log));
@@ -453,6 +947,11 @@ async function runFeatures(kind, log = console.log) {
       }
     }
     await group(IDLE_CHECKS, { api: true, config: IDLE_CONFIG });
+    await group(CONFIG_CHECKS, { api: true, config: KEYS_CONFIG });
+    await group(NO_PERSIST_CHECKS, { restore: true, config: ['persist_sessions = false'] });
+    await group(WIRE_CHECKS, { api: true });
+    await group(BAD_SHELL_CHECKS, { api: true, config: [`shell = '${MISSING_SHELL}'`] });
+    await group(PROCESS_CHECKS, {});
   } finally {
     await browser.close().catch(() => {});
   }

@@ -59,6 +59,8 @@ function restoreFixture() {
 //   dir/port start on this directory and port again (a restart): the
 //            config and everything else in it are left as they are
 //   config   extra lines for the config of a fresh directory (TOML)
+//   rawConfig  the whole config text of a fresh directory, as it is
+//   port     with a fresh directory: start on this port (one that is taken, say)
 //   prepare  called with the fresh directory before the server starts
 //   cwd      the server's working directory (default: the config directory)
 //   wait     false: resolve as soon as the process is started, without
@@ -69,15 +71,15 @@ function restoreFixture() {
 // it restores (BT-003 FR-10); what was seen on the way is kept in
 // `startup` — the statuses in order, and the first 200's list — so a
 // check can assert that no shorter list was ever served.
-async function startServer(kind, { restore = false, api = false, dir = null, port = null, config = [], prepare = null, cwd = null, wait = true } = {}) {
+async function startServer(kind, { restore = false, api = false, dir = null, port = null, config = [], rawConfig = null, prepare = null, cwd = null, wait = true } = {}) {
   const fresh = dir === null;
   if (fresh) {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`));
-    port = await freePort();
+    if (port === null) port = await freePort();
   }
   const cfgPath = path.join(dir, 'config.toml');
   if (fresh) {
-    fs.writeFileSync(cfgPath, [
+    fs.writeFileSync(cfgPath, rawConfig !== null ? rawConfig : [
       `port = ${port}`,
       `token = "${TOKEN}"`,
       'bind = "127.0.0.1"',
@@ -161,7 +163,10 @@ async function interruptServer(s, timeoutMs = 20000, event = 0) {
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'ctrl-c.ps1'), String(s.child.pid), String(event)],
       { windowsHide: true, encoding: 'utf8', timeout: 30000 });
     // Ctrl+Break (event 1) cannot be ignored: it ends the helper too (0xC000013A).
-    if (r.status !== 0 && !(event === 1 && r.status === 0xC000013A) && !s.exitInfo()) {
+    if (r.status !== 0 && !(event === 1 && r.status === 0xC000013A)) {
+      // The helper finds no console when the server is already on its
+      // way out (a second Ctrl+C): that is not a failure to deliver.
+      if (await Promise.race([s.exited, sleep(5000).then(() => null)])) return s.exitInfo();
       throw new Error(`Ctrl+C could not be sent to pid ${s.child.pid} (exit ${r.status}): ${r.stderr || r.stdout || r.error}`);
     }
   } else {
