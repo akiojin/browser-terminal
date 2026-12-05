@@ -239,6 +239,10 @@ const UI_CHECKS = [
       await sleep(500);
       const leftover = await page.evaluate(() => document.getElementById('ime').value);
       assertEq(leftover, '', 'the IME textarea after the switch');
+      // Focus stays with the select after a switch (the page no longer
+      // steals it — that steal was the leak's second half), so click the
+      // terminal the way a person does before typing.
+      await page.click('#termwrap');
       await type(page, 'echo AFTERSWITCH');
       assert(await waitRows(page, (x) => x.includes('AFTERSWITCH')), 'typing works after the switch');
       lines = await allLines(page);
