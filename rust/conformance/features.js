@@ -602,6 +602,62 @@ const WIRE_CHECKS = [
   },
 ];
 
+// Print an OSC 7 report for `url` from the session's shell, then `tag`.
+const osc7 = (url, tag) => `Write-Host -NoNewline ([char]27+']7;${url}'+[char]7); echo ('${tag[0]}'+'${tag.slice(1)}')`;
+
+const CWD_CHECKS = [
+  {
+    id: 'F18', title: 'a working-directory report from the shell (OSC 7) reaches every attached client as {"type":"cwd"} once, is listed, and shows on the page; a report that is not a local file URL is ignored',
+    async run({ s, browser }) {
+      const c = await wsOpen(s, {});
+      await c.waitFor((x) => x.hello());
+      const id = c.hello().id;
+      const other = await wsOpen(s, { session: id });
+      await c.idle(1500);
+      const cwds = (x) => x.text().filter((t) => t.includes('"type":"cwd"'));
+      await run(c, osc7('file://localhost/C:/Windows', 'osc-a'), 'osc-a');
+      assert(await c.waitFor((x) => cwds(x).length === 1, 5000), `no cwd message: ${JSON.stringify(c.text())}`);
+      assertEq(cwds(c), ['{"type":"cwd","cwd":"C:/Windows"}'], 'the message, exactly');
+      assert(await other.waitFor((x) => cwds(x).length === 1, 5000), 'the second client was not told');
+      assertEq((await (await request(s, 'GET', '/sessions')).json())[0].cwd, 'C:/Windows', 'the list');
+      // The same directory again says nothing new.
+      await run(c, osc7('file://localhost/C:/Windows', 'osc-b'), 'osc-b');
+      // Not a local file URL, a malformed escape, no path: all ignored.
+      await run(c, osc7('file://elsewhere/C:/Temp', 'osc-c'), 'osc-c');
+      await run(c, osc7('http://localhost/C:/Temp', 'osc-d'), 'osc-d');
+      await run(c, osc7('file:///C:/bad%zzescape', 'osc-e'), 'osc-e');
+      await run(c, osc7('file://nohostslash', 'osc-f'), 'osc-f');
+      await sleep(800);
+      assertEq(cwds(c).length, 1, 'cwd messages after the repeated and the unusable reports');
+      assertEq((await (await request(s, 'GET', '/sessions')).json())[0].cwd, 'C:/Windows', 'the list is unchanged');
+      // A percent-encoded Japanese directory name, and a space.
+      await run(c, osc7('file:///C:/%E6%97%A5%E6%9C%AC%E8%AA%9E/a%20b', 'osc-g'), 'osc-g');
+      assert(await c.waitFor((x) => cwds(x).length === 2, 5000), 'no cwd message for the Japanese path');
+      assertEq(cwds(c)[1], '{"type":"cwd","cwd":"C:/日本語/a b"}', 'decoded');
+      // A client that attaches now learns it from the hello.
+      const late = await wsOpen(s, { session: id });
+      await late.waitFor((x) => x.hello());
+      assertEq(late.hello().cwd, 'C:/日本語/a b', 'hello.cwd of a later attach');
+      for (const x of [other, late]) x.close();
+
+      // The page: the header's directory label follows.
+      const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
+      try {
+        const page = await context.newPage();
+        await page.goto(`${s.base}/?token=${s.token}&session=${id}`);
+        await ui.attached(page, id);
+        const label = () => page.evaluate(() => document.getElementById('cwd').title);
+        assertEq(await label(), 'Current directory: C:/日本語/a b', 'the label after attaching');
+        await run(c, osc7('file://localhost/C:/Windows/System32', 'osc-h'), 'osc-h');
+        await page.waitForFunction(() => document.getElementById('cwd').title === 'Current directory: C:/Windows/System32', null, { timeout: 10000 });
+      } finally {
+        await context.close();
+      }
+      c.close();
+    },
+  },
+];
+
 const BAD_SHELL_CHECKS = [
   {
     id: 'F13', title: 'a shell that cannot be started: the server starts and stays up; a new session is refused with the reason (Rust: 500 / session_create_failed, the page shows it) — Node: a session without a shell',
@@ -950,6 +1006,7 @@ async function runFeatures(kind, log = console.log) {
     await group(CONFIG_CHECKS, { api: true, config: KEYS_CONFIG });
     await group(NO_PERSIST_CHECKS, { restore: true, config: ['persist_sessions = false'] });
     await group(WIRE_CHECKS, { api: true });
+    await group(CWD_CHECKS, {});
     await group(BAD_SHELL_CHECKS, { api: true, config: [`shell = '${MISSING_SHELL}'`] });
     await group(PROCESS_CHECKS, {});
   } finally {

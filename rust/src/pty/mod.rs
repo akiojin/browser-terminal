@@ -177,6 +177,14 @@ pub fn windows_shell_args(program: &str) -> Vec<String> {
     }
 }
 
+/// The program as it goes onto the command line: with backslashes.
+/// Windows opens `C:/Windows/System32/cmd.exe` all the same, but the
+/// program reads its own command line — and cmd.exe takes the `/Windows…`
+/// of a forward-slash path for switches, prints a syntax error and exits.
+pub fn windows_program_path(program: &str) -> String {
+    program.replace('/', "\\")
+}
+
 /// Resolve the Windows shell like `resolveWindowsShellPath` in
 /// `src/shell.js`: an explicit config value wins as-is; else the first of
 /// `pwsh`, `powershell` found on PATH; else the stock Windows PowerShell.
@@ -223,6 +231,7 @@ pub fn shell_command(config_shell: Option<&str>) -> ShellCommand {
             |p| std::path::Path::new(p).exists(),
             std::env::var("SystemRoot").ok().as_deref(),
         );
+        let program = windows_program_path(&program);
         let args = windows_shell_args(&program);
         ShellCommand { program, args }
     } else {
@@ -336,6 +345,17 @@ mod tests {
         ] {
             assert_eq!(windows_shell_args(program)[3], POWERSHELL_UTF8_INIT, "{program}");
         }
+    }
+
+    #[test]
+    fn a_forward_slash_path_goes_onto_the_command_line_with_backslashes() {
+        assert_eq!(windows_program_path("C:/Windows/System32/Cmd.EXE"), "C:\\Windows\\System32\\Cmd.EXE");
+        assert_eq!(windows_program_path("C:\\Windows/System32\\cmd.exe"), "C:\\Windows\\System32\\cmd.exe");
+        assert_eq!(windows_program_path("//server/share/pwsh.exe"), "\\\\server\\share\\pwsh.exe");
+        // Nothing to change: as it is.
+        assert_eq!(windows_program_path("powershell"), "powershell");
+        assert_eq!(windows_program_path("C:\\Program Files\\PowerShell\\7\\pwsh.exe"), "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+        assert_eq!(windows_program_path(""), "");
     }
 
     #[test]
