@@ -1944,6 +1944,23 @@ async function fallbackAttach() {
   if (!mine) sessionId = pickRecoverySession(list, sessionId); // null -> fresh session
   connect();
 }
+// --- Session-switch input guard (Issue #78) --------------------------------
+// Switching sessions must never put text into the terminal. A keyboard- or
+// automation-driven select interaction types the option's label; the leading
+// characters operate the dropdown and the rest can land in this textarea
+// (a fresh attach focuses it, see onopen below), where the input event
+// forwards it verbatim and a trailing Enter submits it in the attached TUI.
+// While a switch settles, text arriving in the textarea is dropped instead.
+// The guard ends when the new attach's session message lands (replay_end
+// settles a restored attach the same way), with a hard cap so genuine
+// typing right after a switch is never eaten for long.
+let inputGuardUntil = 0;
+function armInputGuard() {
+  inputGuardUntil = performance.now() + 1500;
+  ime.value = "";
+}
+function inputGuarded() { return performance.now() < inputGuardUntil; }
+
 function connect() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws) {
@@ -1975,6 +1992,7 @@ function connect() {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "session") {
+          inputGuardUntil = 0; // the switch has settled (Issue #78)
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
@@ -2010,6 +2028,7 @@ function connect() {
           refreshSessions();
           requestRender();
         } else if (msg.type === "replay_end") {
+          inputGuardUntil = 0; // the switch has settled (Issue #78)
           // The server follows a restored session's replay with
           // this. Seal the replay into scrollback (in stream
           // order, via the output queue) before live output lands:
@@ -2146,6 +2165,7 @@ ime.addEventListener("keydown", (e) => {
 ime.addEventListener("input", () => {
   // Fallback delivery for keyboards that report key "Unidentified" (Gboard etc.)
   if (composing) return;
+  if (inputGuarded()) { ime.value = ""; return; } // stray switch text (Issue #78)
   if (ime.value) {
     // Clear only on a successful send: while disconnected, the text stays
     // in the field and goes out with the next input event after recovery
@@ -2159,6 +2179,7 @@ ime.addEventListener("compositionend", (e) => {
   composing = false;
   preeditText = "";
   requestRender();
+  if (inputGuarded()) { ime.value = ""; return; } // stray switch text (Issue #78)
   if (e.data && !sendInput(e.data)) {
     ime.value = e.data; // undelivered: the next input event retries it
   } else {
@@ -2320,6 +2341,7 @@ document.getElementById("sessions").addEventListener("change", (ev) => {
   // separate Attach step.
   const id = ev.target.value;
   if (id && id !== sessionId) {
+    armInputGuard();
     sessionId = id; errorAlertArmed = true; resetRecovery(); connect();
   }
 });

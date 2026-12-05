@@ -180,7 +180,75 @@ const UI_CHECKS = [
     },
   },
   {
-    id: 'U08', title: 'the page raised no script errors',
+    id: 'U08', title: 'switching sessions does not leak the option label or stray text into the terminal (#78)',
+    async run({ page, id }) {
+      // A second session, created the way the page's New button does it.
+      const [popup] = await Promise.all([
+        page.waitForEvent('popup'),
+        page.click('#new'),
+      ]);
+      await popup.waitForFunction(
+        () => typeof sessionId !== 'undefined' && sessionId && ws && ws.readyState === 1, null, { timeout: 30000 });
+      const idB = await popup.evaluate(() => sessionId);
+      await popup.close();
+      await page.waitForFunction((want) =>
+        Array.from(document.querySelectorAll('#sessions option')).some((o) => o.value === want),
+        idB, { timeout: 15000 });
+      const label = await page.evaluate((want) => {
+        const opt = Array.from(document.querySelectorAll('#sessions option')).find((o) => o.value === want);
+        return opt ? opt.textContent : '';
+      }, idB);
+      assert(label, 'the new session appears in the select');
+      // The realistic path: terminal focused, then the select operated by
+      // keyboard — type the label, confirm with Enter. However much of the
+      // label the browser lets stray into the input path, none of it may
+      // reach the newly attached terminal.
+      await page.click('#termwrap');
+      await page.focus('#sessions');
+      await page.keyboard.type(label, { delay: 20 });
+      await page.keyboard.press('Enter');
+      let switched = true;
+      try {
+        await page.waitForFunction((want) => typeof sessionId !== 'undefined' && sessionId === want,
+          idB, { timeout: 5000 });
+      } catch (e) { switched = false; }
+      if (!switched) {
+        await page.selectOption('#sessions', idB);
+        await page.waitForFunction((want) => typeof sessionId !== 'undefined' && sessionId === want,
+          idB, { timeout: 15000 });
+      }
+      await sleep(800);
+      const fragment = label.slice(2); // the leading chars operate the dropdown
+      let lines = await allLines(page);
+      assert(!lines.some((l) => l.includes(fragment)),
+        `the label fragment ${JSON.stringify(fragment)} reached the terminal: ${JSON.stringify(lines.filter(Boolean).slice(-6))}`);
+      // The invariant, deterministically: text landing in the IME textarea
+      // in the same task as the switch (before the attach settles) is
+      // dropped, the textarea is left empty, and the next genuine typing
+      // does not flush it into the now-attached session.
+      await page.evaluate((want) => {
+        const sel = document.getElementById('sessions');
+        sel.value = want;
+        sel.dispatchEvent(new Event('change'));
+        const imeEl = document.getElementById('ime');
+        imeEl.value = 'LEAKPROBE78';
+        imeEl.dispatchEvent(new Event('input'));
+      }, id);
+      await page.waitForFunction((want) => typeof sessionId !== 'undefined' && sessionId === want && ws && ws.readyState === 1,
+        id, { timeout: 15000 });
+      await sleep(500);
+      const leftover = await page.evaluate(() => document.getElementById('ime').value);
+      assertEq(leftover, '', 'the IME textarea after the switch');
+      await type(page, 'echo AFTERSWITCH');
+      assert(await waitRows(page, (x) => x.includes('AFTERSWITCH')), 'typing works after the switch');
+      lines = await allLines(page);
+      assert(!lines.some((l) => l.includes('LEAKPROBE78')),
+        `the probe text reached the terminal: ${JSON.stringify(lines.filter(Boolean).slice(-6))}`);
+      return `keyboard switch ${switched ? 'worked' : 'fell back to selectOption'}; no leak of ${JSON.stringify(label)} or the probe text`;
+    },
+  },
+  {
+    id: 'U09', title: 'the page raised no script errors',
     async run({ pageErrors }) {
       assertEq(pageErrors, [], 'page errors');
     },
