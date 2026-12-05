@@ -962,15 +962,14 @@ mod tests {
         assert_eq!(server.get("/api/transcript?session=nope").await.0, 404);
         assert_eq!(server.get("/api/transcript").await.0, 404);
 
-        // An exited session is 410 for exec, and still readable.
+        // A shell that exits closes its tab (BT-003 FR-32): the session is
+        // a past session from then on, and the agent API has no such
+        // session. (410 is for an open tab without a shell.)
         (server.backend.0.lock().unwrap()[0])(PtyEvent::Exited);
-        assert_eq!(server.post("/api/exec", &exec).await, (410, r#"{"error":"session has exited"}"#.to_string()));
-        // (The exit note goes to the terminal, not into the transcript —
-        // as with the Node server.)
-        assert_eq!(
-            server.get(&format!("/api/transcript?session={id}&since=2")).await,
-            (200, format!(r#"{{"session":"{id}","name":"agent","seq":2,"alive":false,"text":""}}"#))
-        );
+        assert_eq!(server.post("/api/exec", &exec).await.0, 404);
+        assert_eq!(server.get(&format!("/api/transcript?session={id}&since=2")).await.0, 404);
+        let (_, past) = server.get("/past-sessions").await;
+        assert!(past.contains(&format!(r#""id":"{id}""#)), "{past}");
     }
 
     #[test]
@@ -1057,8 +1056,7 @@ mod tests {
         assert_eq!(server.status("POST", "/past-sessions/abc/reopen", "", "").await, 401);
         assert_eq!(server.status("DELETE", "/past-sessions/abc", "", "").await, 401);
         // Nothing closed yet; unknown ids are 404.
-        let limit = crate::restore::MAX_PAST_SESSIONS;
-        assert_eq!(server.get("/past-sessions").await, (200, format!(r#"{{"limit":{limit},"sessions":[]}}"#)));
+        assert_eq!(server.get("/past-sessions").await, (200, format!(r#"{{"retention_days":90,"sessions":[]}}"#)));
         assert_eq!(server.post("/sessions/nope/close", "").await.0, 404);
         assert_eq!(server.post("/past-sessions/nope/reopen", "").await.0, 404);
         assert_eq!(server.status("DELETE", "/past-sessions/nope", auth, "").await, 404);
@@ -1080,7 +1078,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"limit":{limit},"sessions":[{{"id":"{id}","name":"work","user_name":null,"created_at":{},"last_active_at":{},"closed_at":{},"cwd":{},"bytes":6}}]}}"#,
+                r#"{{"retention_days":90,"sessions":[{{"id":"{id}","name":"work","user_name":null,"created_at":{},"last_active_at":{},"closed_at":{},"cwd":{},"bytes":6}}]}}"#,
                 info["created_at"], entry["last_active_at"], entry["closed_at"], info["cwd"]
             )
         );
@@ -1094,7 +1092,7 @@ mod tests {
         assert_ne!(new_id, id);
         assert_eq!((&reopened["name"], &reopened["created_at"], &reopened["alive"]), (&info["name"], &info["created_at"], &json!(true)));
         assert_eq!(server.get("/sessions").await.1, format!("[{body}]"));
-        assert_eq!(server.get("/past-sessions").await.1, format!(r#"{{"limit":{limit},"sessions":[]}}"#));
+        assert_eq!(server.get("/past-sessions").await.1, format!(r#"{{"retention_days":90,"sessions":[]}}"#));
         assert_eq!(server.post(&format!("/past-sessions/{id}/reopen"), "").await.0, 404, "reopening twice");
         assert_eq!(server.backend.0.lock().unwrap().len(), 2, "a fresh shell");
 
@@ -1102,7 +1100,7 @@ mod tests {
         assert_eq!(server.status("DELETE", &format!("/past-sessions/{new_id}"), auth, "").await, 404, "an open tab");
         assert_eq!(server.post(&format!("/sessions/{new_id}/close"), "").await.0, 200);
         assert_eq!(server.status("DELETE", &format!("/past-sessions/{new_id}"), auth, "").await, 200);
-        assert_eq!(server.get("/past-sessions").await.1, format!(r#"{{"limit":{limit},"sessions":[]}}"#));
+        assert_eq!(server.get("/past-sessions").await.1, format!(r#"{{"retention_days":90,"sessions":[]}}"#));
         assert_eq!(server.get("/sessions").await.1, "[]");
     }
 

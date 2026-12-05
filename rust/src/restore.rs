@@ -45,14 +45,19 @@ pub const REOPEN_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x
 pub const REOPEN_MARKER_TEXT: &str =
     "\r\n\x1b[33m--- session reopened; the previous shell and its programs ended ---\x1b[0m\r\n";
 
-/// How many past sessions are kept (BT-003 FR-27). Closing a tab beyond
-/// this drops the one closed longest ago.
-///
-/// OWNER DECISION PENDING (Issue #72): the value, and whether a count is
-/// the right measure at all. The whole store is rewritten on every save,
-/// so this bounds the size of each save: a past session carries up to
-/// [`PERSIST_SCROLLBACK_BYTES`] of scrollback, a third more as base64.
-pub const MAX_PAST_SESSIONS: usize = 20;
+/// How long a past session is kept after its tab was closed (BT-003
+/// FR-27, owner decision 2026-12-05): 90 days by `closed_at`, and nothing
+/// else — there is no cap on how many are kept. Evaluated when the store
+/// is saved; each removal is named in the audit log.
+pub const PAST_RETENTION_DAYS: i64 = 90;
+
+/// Whether a past session closed at `closed_at` (RFC 3339) has outlived
+/// [`PAST_RETENTION_DAYS`] at `now`. A time that cannot be read is not
+/// expired: history is not discarded on the strength of a damaged field.
+pub fn past_expired(closed_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(closed_at)
+        .is_ok_and(|closed| now.signed_duration_since(closed) > chrono::Duration::days(PAST_RETENTION_DAYS))
+}
 
 /// One session as a store records it.
 #[derive(Debug, Clone, PartialEq)]
@@ -213,9 +218,6 @@ fn plan_past(raw: Option<&Value>, open: &[StoredSession]) -> Vec<StoredPast> {
             scrollback: cap_persist_scrollback(decode_base64_lenient(scrollback)),
         });
     }
-    // A hand-edited or older, larger store: the most recently closed stay.
-    let excess = past.len().saturating_sub(MAX_PAST_SESSIONS);
-    past.drain(..excess);
     past
 }
 
@@ -329,14 +331,30 @@ mod tests {
     }
 
     #[test]
-    fn a_store_over_the_limit_keeps_the_most_recently_closed() {
-        let records: Vec<String> = (0..MAX_PAST_SESSIONS + 3)
-            .map(|n| format!(r#"{{"id":"p{n}","name":"shell-{n}","scrollback":""}}"#))
+    fn the_plan_keeps_every_past_session_whatever_their_number_or_age() {
+        // Retention is by age and is the saving side's business: the plan
+        // is pure and drops nothing for being old or for being many.
+        let records: Vec<String> = (0..60)
+            .map(|n| format!(r#"{{"id":"p{n}","name":"shell-{n}","closed_at":"2020-01-01T00:00:00.000+09:00","scrollback":""}}"#))
             .collect();
         let plan = plan_restore(&format!(r#"{{"sessions":[],"past_sessions":[{}]}}"#, records.join(","))).unwrap();
-        assert_eq!(plan.past.len(), MAX_PAST_SESSIONS);
-        assert_eq!(plan.past[0].id, "p3");
-        assert_eq!(plan.past.last().unwrap().id, format!("p{}", MAX_PAST_SESSIONS + 2));
+        assert_eq!(plan.past.len(), 60);
+        assert_eq!((plan.past[0].id.as_str(), plan.past[59].id.as_str()), ("p0", "p59"));
+    }
+
+    #[test]
+    fn a_past_session_expires_after_the_retention_days_by_its_close_time() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:00.000+09:00").unwrap().to_utc();
+        // 90 days and a second ago; exactly 90 days ago; yesterday.
+        assert!(past_expired("2026-09-06T11:59:59.000+09:00", now));
+        assert!(!past_expired("2026-09-06T12:00:00.000+09:00", now));
+        assert!(!past_expired("2026-12-04T12:00:00.000+09:00", now));
+        // The offset is part of the time: the same instant written in UTC.
+        assert!(past_expired("2026-09-06T02:59:59.000Z", now));
+        // Closed "in the future" (a clock set back) or unreadable: kept.
+        assert!(!past_expired("2027-01-01T00:00:00.000+09:00", now));
+        assert!(!past_expired("", now));
+        assert!(!past_expired("yesterday", now));
     }
 
     #[test]

@@ -57,7 +57,7 @@ function assertStartup(s, expectedIds, what) {
 
 const CHECKS = [
   {
-    id: 'X01', title: 'sessions are saved as they change: created, output, renamed, exited, killed',
+    id: 'X01', title: 'sessions are saved as they change: created, output, renamed, exited (Rust: the exit closes the tab — a past session), killed',
     async run(ctx) {
       const { s } = ctx;
       const a = await wsOpen(s, { session: 'new' });
@@ -77,6 +77,36 @@ const CHECKS = [
 
       // Everything above is on disk without the server being stopped.
       const find = (st, id) => st.sessions.find((r) => r.id === id);
+      if (s.kind === 'rust') {
+        // BT-003 FR-32: the shell that exited closed its tab. The open
+        // tabs hold the live session only; the exited one is a past
+        // session, with its exit note.
+        const got = await pollFor(() => readStore(s.dir), (st) => {
+          const ra = find(st, ctx.a);
+          return st.sessions.length === 1 && ra && ra.user_name === 'kept-name' &&
+            ra.bytes.toString('utf8').includes('persist21') && (st.store.past_sessions || []).some((r) => r.id === ctx.b);
+        }, 15000);
+        assert(got.ok, `the store never showed the expected state: ${got.value ? got.value.text.slice(0, 400) : 'unreadable'}`);
+        const { text, store, sessions } = got.value;
+        assertEq(Object.keys(store), ['version', 'sessions', 'past_sessions'], 'top-level keys, in order');
+        assertEq(store.version, 1, 'format version');
+        assert(text.startsWith('{\n  "version": 1,\n  "sessions": [\n    {\n      "id": "') && text.endsWith('\n}\n'),
+          `layout: ${JSON.stringify(text.slice(0, 60))} … ${JSON.stringify(text.slice(-8))}`);
+        for (const r of store.sessions) assertEq(Object.keys(r), STORE_KEYS, 'record keys, in order');
+        const ra = find({ sessions }, ctx.a);
+        const la = ctx.listed.find((x) => x.id === ctx.a);
+        assertEq([ra.name, ra.user_name, ra.created_at, ra.alive, ra.cwd], ['shell-1', 'kept-name', la.created_at, true, la.cwd],
+          'the live session as stored');
+        assertEq(ctx.listed.map((x) => x.id), [ctx.a], 'the sessions the server lists');
+        assertEq(store.past_sessions.map((r) => [r.id, r.name]), [[ctx.b, 'shell-2']], 'the past sessions as stored (the killed one is not kept)');
+        ctx.pastB = store.past_sessions[0];
+        assert(Buffer.from(ctx.pastB.scrollback, 'base64').toString('utf8').includes('[process exited]'), 'the past session keeps its exit note');
+        const closed = await pollFor(() => readAudit(s.dir),
+          (lines) => lines.some((l) => l.session === 'shell-2' && l.via === 'server' && l.text === `tab closed: the shell exited (${ctx.b})`), 5000);
+        assert(closed.ok, 'the audit log does not say that the exit closed the tab');
+        ctx.clients = [a, b];
+        return `1 open tab, 1 past session, ${text.length} bytes`;
+      }
       const got = await pollFor(() => readStore(s.dir), (st) => {
         const [ra, rb] = [find(st, ctx.a), find(st, ctx.b)];
         return st.sessions.length === 2 && ra && rb && ra.user_name === 'kept-name' &&
@@ -127,7 +157,21 @@ const CHECKS = [
   {
     id: 'X03', title: 'restart: /sessions waits (503) or answers the whole restored list — the same ids, names, exited stays exited',
     async run(ctx) {
-      const s = await restart(ctx);
+      // The Rust server no longer leaves an exited tab among the open tabs
+      // (BT-003 FR-32), but a store can hold one: the Node server's, an
+      // earlier version's. Plant it while the server is down — the exited
+      // session of X01, as an open tab the way those stores record it —
+      // so the checks that follow see the same store on both servers.
+      const plant = ctx.s.kind !== 'rust' ? null : (dir) => {
+        const file = path.join(dir, 'sessions.json');
+        const store = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const { id, name, user_name, cwd, created_at, scrollback } = ctx.pastB;
+        store.sessions.push({ id, name, user_name, cwd, created_at, alive: false, scrollback });
+        delete store.past_sessions;
+        fs.writeFileSync(file, JSON.stringify(store, null, 2) + '\n');
+        ctx.listed = [...ctx.listed, { id, name, user_name, created_at }];
+      };
+      const s = await restart(ctx, plant);
       assertStartup(s, [ctx.a, ctx.b], 'after the restart');
       const list = await (await request(s, 'GET', '/sessions')).json();
       const [before, after] = [ctx.listed, list].map((l) => l.map((x) => [x.id, x.name, x.user_name, x.created_at]));
@@ -187,7 +231,9 @@ const CHECKS = [
       const storePath = path.join(s.dir, 'sessions.json');
       const want = `session persistence: restored 2 session(s) from ${storePath}`;
       const got = await pollFor(() => readAudit(s.dir), (lines) => lines.some((l) => l.text === want), 5000);
-      const server = got.value.filter((l) => l.via === 'server');
+      // The server's own lines (a session's lines — a tab the exit closed —
+      // carry the session's label).
+      const server = got.value.filter((l) => l.via === 'server' && l.session === 'server');
       assert(got.ok, `missing "${want}"; server lines: ${JSON.stringify(server.map((l) => l.text))}`);
       assertEq(server.map((l) => [l.session, l.text]), [
         ['server', 'session persistence: no saved sessions to restore'],

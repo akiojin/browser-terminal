@@ -26,8 +26,8 @@ use crate::disk::DiskQueue;
 use crate::osc7::Osc7Tracker;
 use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
-    cap_persist_scrollback, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast, StoredSession,
-    MAX_PAST_SESSIONS,
+    cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
+    StoredSession, PAST_RETENTION_DAYS,
 };
 use crate::scrollback::trim_scrollback_in_place;
 use crate::store::{self, PastRecord, Record, StoreReading};
@@ -46,7 +46,8 @@ pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
 pub const SERVER_STOPPED_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: server stopped]\x1b[0m\r\n";
 
 /// Output and cwd changes are saved at most this long after they happen
-/// (structural changes — create, rename, kill, exit — are saved at once).
+/// (structural changes — create, rename, kill, close, exit — are saved at
+/// once).
 pub const PERSIST_DELAY: Duration = Duration::from_secs(1);
 
 /// The session store, as the coordinator uses it: where the file is, and
@@ -341,9 +342,20 @@ pub struct PastInfo {
 /// The answer of `GET /past-sessions`: the most recently closed first.
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct PastList {
-    /// How many past sessions are kept ([`MAX_PAST_SESSIONS`]).
-    pub limit: usize,
+    /// How many days a past session is kept after its tab was closed
+    /// ([`PAST_RETENTION_DAYS`]).
+    pub retention_days: i64,
     pub sessions: Vec<PastInfo>,
+}
+
+/// Why a tab was closed (the `reason` of the `closed` message).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClosedBy {
+    /// The user closed the tab (`POST /sessions/:id/close`).
+    Tab,
+    /// The session's shell ended on its own: the user's `exit`, the
+    /// program finishing, a crash (BT-003 FR-32).
+    Exit,
 }
 
 /// Why a past session was not reopened.
@@ -382,6 +394,16 @@ struct CwdMsg<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     cwd: &'a str,
+}
+
+/// Sent to a session's clients right before their sockets are closed
+/// because the tab was closed: the session is a past session now, and the
+/// page moves to another tab instead of trying to get this one back.
+#[derive(Serialize)]
+struct ClosedMsg {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    reason: &'static str,
 }
 
 #[derive(Serialize)]
@@ -453,6 +475,10 @@ struct Session {
     transcript: Transcript,
     /// When this session last saw input or output in this server run.
     last_active: Option<chrono::DateTime<chrono::Local>>,
+    /// The product ended this session's shell ([`Core::quiesce`]), not the
+    /// shell itself and not the user. The tab stays open and is restored
+    /// with a fresh shell (BT-003 FR-33).
+    stopped_by_product: bool,
 }
 
 impl Session {
@@ -463,7 +489,8 @@ impl Session {
             user_name: self.user_name.clone(),
             cwd: self.cwd.clone(),
             created_at: self.created_at.clone(),
-            alive: self.alive,
+            // A shell the product ended is restored like a live one.
+            alive: self.alive || self.stopped_by_product,
             scrollback: self.scrollback.clone(),
         }
     }
@@ -492,6 +519,10 @@ struct Restored {
     /// What goes after the stored history ([`restore_suffix`] or
     /// [`reopen_suffix`]).
     marker: fn(&[u8]) -> Vec<u8>,
+    /// Append the marker even when there is no history. A restore at start
+    /// leaves an empty session unmarked, as the Node server does; a reopen
+    /// always says that the shell is a new one (BT-003 FR-25).
+    mark_empty: bool,
 }
 
 #[derive(Default)]
@@ -586,6 +617,8 @@ impl Core {
         if !self.restore_executed || self.saves_blocked {
             return;
         }
+        // Retention is evaluated when the store is saved (BT-003 FR-27).
+        self.expire_past(chrono::Utc::now());
         let Some(target) = &self.cfg.store else { return };
         target.save(Snapshot { open: self.sessions.iter().map(Session::record).collect(), past: self.past.clone() });
     }
@@ -718,9 +751,10 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
+            stopped_by_product: false,
         };
         let fresh = new.restored.is_none();
-        if let Some(restored) = new.restored.filter(|r| !r.scrollback.is_empty()) {
+        if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
             let mut sb = restored.scrollback;
@@ -858,8 +892,20 @@ impl Core {
         self.schedule_persist();
     }
 
+    /// A session's shell has ended. Who ended it decides what happens to
+    /// the tab (BT-003 FR-32, FR-33):
+    ///
+    /// * the shell itself — the user's `exit`, the program finishing, a
+    ///   crash: the tab is closed and the session becomes a past session,
+    ///   exactly as with the tab's ×;
+    /// * the product ([`Core::quiesce`]): the tab stays an open tab and is
+    ///   restored with a fresh shell.
+    ///
+    /// A shell killed by close, kill or shutdown reports its end too, but
+    /// its session is no longer in the list by then: nothing happens.
     fn pty_exited(&mut self, id: &str) {
-        let Some(session) = self.session_mut(id) else { return };
+        let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return };
+        let session = &mut self.sessions[index];
         if !session.alive {
             return;
         }
@@ -867,10 +913,14 @@ impl Core {
         // The stream has ended: release the worker (and its thread) now
         // instead of holding it until the session is deleted.
         session.pty = None;
+        if session.stopped_by_product {
+            // Still an open tab; saved as one that gets a shell again.
+            self.persist_now();
+            return;
+        }
         session.scrollback.extend_from_slice(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
-        // Saved at once, so the session comes back as exited.
-        self.persist_now();
+        self.close_tab(index, ClosedBy::Exit);
     }
 
     /// Remove a session, close its clients and kill its shell.
@@ -893,7 +943,21 @@ impl Core {
     /// the scrollback tail — as a past session. Saved at once.
     fn close(&mut self, id: &str) -> bool {
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
+        self.close_tab(index, ClosedBy::Tab);
+        true
+    }
+
+    /// Move the session at `index` to the past sessions.
+    fn close_tab(&mut self, index: usize, by: ClosedBy) {
         let mut session = self.sessions.remove(index);
+        let reason = match by {
+            ClosedBy::Tab => "tab",
+            ClosedBy::Exit => "exit",
+        };
+        if by == ClosedBy::Exit {
+            // Nobody asked for this tab to go: say where it went.
+            self.audit(&session.name, "server", &format!("tab closed: the shell exited ({})", session.id));
+        }
         self.past.push(Arc::new(PastRecord {
             id: session.id.clone(),
             name: session.name.clone(),
@@ -904,30 +968,56 @@ impl Core {
             closed_at: now_rfc3339(),
             scrollback: cap_persist_scrollback(std::mem::take(&mut session.scrollback)),
         }));
-        self.enforce_past_limit();
         // At once: after a restart this session must be a past session,
         // not a tab again.
         self.persist_now();
+        // The page is told why its socket closes, so it moves to another
+        // tab instead of trying to get this session back.
+        session.broadcast(&Outbound::Text(json(&ClosedMsg { kind: "closed", reason })));
         session.broadcast(&Outbound::Close);
         if let Some(pty) = session.pty.take() {
             pty.kill();
         }
-        true
     }
 
-    /// Keep at most [`MAX_PAST_SESSIONS`]: the ones closed longest ago go.
-    /// This discards kept history without the user asking, so each one is
-    /// named in the audit log.
-    fn enforce_past_limit(&mut self) {
-        while self.past.len() > MAX_PAST_SESSIONS {
-            let dropped = self.past.remove(0);
+    /// Remove the past sessions that have outlived their retention at
+    /// `now` (BT-003 FR-27). This discards kept history without the user
+    /// asking, so each one is named in the audit log. Returns how many.
+    fn expire_past(&mut self, now: chrono::DateTime<chrono::Utc>) -> usize {
+        if !self.past.iter().any(|p| past_expired(&p.closed_at, now)) {
+            return 0;
+        }
+        let (expired, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.past).into_iter().partition(|p| past_expired(&p.closed_at, now));
+        self.past = kept;
+        for dropped in &expired {
             let line = format!(
-                "past session dropped ({}, closed {}): more than {MAX_PAST_SESSIONS} past sessions",
+                "past session dropped ({}, closed {}): older than {PAST_RETENTION_DAYS} days",
                 dropped.id, dropped.closed_at
             );
             println!("{}: {line}", dropped.name);
             self.audit(&dropped.name, "server", &line);
         }
+        expired.len()
+    }
+
+    /// End every live shell on the product's behalf and keep the tabs
+    /// (BT-003 FR-33, Issue #81): the way an update handoff quiesces the
+    /// sessions (BT-002 / BT-004). The shells' ends then do not close
+    /// their tabs — each session stays an open tab, is saved as one, and
+    /// gets a fresh shell at the next start, with the restore marker.
+    ///
+    /// A server stop needs none of this: [`Core::shutdown`] saves the open
+    /// tabs first and then drops the sessions, so the ends of the shells
+    /// it kills find no session.
+    pub fn quiesce(&mut self) {
+        for session in &mut self.sessions {
+            if let Some(pty) = session.pty.take().filter(|_| session.alive) {
+                session.stopped_by_product = true;
+                pty.kill();
+            }
+        }
+        self.persist_now();
     }
 
     /// `GET /past-sessions`: the most recently closed first.
@@ -947,7 +1037,7 @@ impl Core {
                 bytes: p.scrollback.len(),
             })
             .collect();
-        PastList { limit: MAX_PAST_SESSIONS, sessions }
+        PastList { retention_days: PAST_RETENTION_DAYS, sessions }
     }
 
     /// Reopen a past session (BT-003 FR-25): its history, the reopen
@@ -965,7 +1055,12 @@ impl Core {
             user_name: record.user_name.clone(),
             cwd: text(&record.cwd),
             created_at: text(&record.created_at),
-            restored: Some(Restored { scrollback: record.scrollback.clone(), was_alive: true, marker: reopen_suffix }),
+            restored: Some(Restored {
+                scrollback: record.scrollback.clone(),
+                was_alive: true,
+                marker: reopen_suffix,
+                mark_empty: true,
+            }),
         };
         // The session gets its own label back: no label number is used up.
         let counter = self.session_counter;
@@ -1082,6 +1177,11 @@ impl Core {
             }
         }
         self.restore_executed = true;
+        // Past sessions that outlived their retention while the server was
+        // not running go now, and the store is saved without them.
+        if self.expire_past(chrono::Utc::now()) > 0 {
+            self.persist_now();
+        }
         restored
     }
 
@@ -1106,7 +1206,12 @@ impl Core {
                 cwd: cwd.unwrap_or_default(),
                 created_at: created_at.unwrap_or_default(),
                 last_active_at,
-                closed_at: closed_at.unwrap_or_default(),
+                // Retention counts from the close. A record without a
+                // readable close time is counted from now, so it does not
+                // stay for ever.
+                closed_at: closed_at
+                    .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok())
+                    .unwrap_or_else(now_rfc3339),
                 scrollback,
             }));
         }
@@ -1121,7 +1226,7 @@ impl Core {
                 user_name,
                 cwd,
                 created_at,
-                restored: Some(Restored { scrollback, was_alive: alive, marker: restore_suffix }),
+                restored: Some(Restored { scrollback, was_alive: alive, marker: restore_suffix, mark_empty: false }),
             };
             if let Ok(index) = self.create_session(new) {
                 restored += 1;
@@ -1809,16 +1914,19 @@ mod tests {
         rig.core.rename(&a.session(), Some("build".into()));
         assert_eq!(p.saved()[0].user_name.as_deref(), Some("build"));
 
+        // An exit closes the tab: saved at once as a past session.
         let b = rig.attach_new();
         rig.emit(1, PtyEvent::Exited);
         let saved = p.saved();
-        assert_eq!(saved.iter().map(|s| s.alive).collect::<Vec<_>>(), [true, false]);
-        assert!(saved[1].scrollback.ends_with(EXIT_NOTE));
+        assert_eq!(saved.iter().map(|s| (s.id.clone(), s.alive)).collect::<Vec<_>>(), [(a.session(), true)]);
+        let past = store::read_store(&p.store()).plan.past;
+        assert_eq!(past.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [b.session()]);
+        assert!(past[0].scrollback.ends_with(EXIT_NOTE));
 
-        // A killed session must not come back.
+        // A killed session must not come back, and is not kept either.
         assert!(rig.core.destroy(&a.session()));
-        let saved = p.saved();
-        assert_eq!(saved.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [b.session()]);
+        assert!(p.saved().is_empty());
+        assert_eq!(store::read_store(&p.store()).plan.past.len(), 1);
     }
 
     #[test]
@@ -1998,7 +2106,7 @@ mod tests {
     #[test]
     fn a_restart_restores_the_sessions_with_one_marker_each() {
         let p = Persisted::new();
-        // First run: two sessions, one of them exits; then the server stops.
+        // First run: two sessions; then the server stops.
         let (alive_id, exited_id) = {
             let mut rig = p.started();
             let a = rig.attach_new();
@@ -2006,7 +2114,6 @@ mod tests {
             rig.output(0, b"PS> echo kept\r\nkept\r\nPS> half");
             rig.core.rename(&a.session(), Some("build".into()));
             rig.output(1, b"bye\r\n");
-            rig.emit(1, PtyEvent::Exited);
             let (reply, _done) = oneshot::channel();
             rig.core.handle(Command::Shutdown { reply });
             (a.session(), b.session())
@@ -2015,6 +2122,12 @@ mod tests {
         // Second run on the same directory (the first one let the disk
         // thread finish before it ended, as `main` does).
         p.disk.flush();
+        // The second tab is stored as exited. This server no longer leaves
+        // such a tab behind (an exit closes the tab), but a store written
+        // by the Node server or by an earlier version can hold one.
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.store()).unwrap()).unwrap();
+        file["sessions"][1]["alive"] = false.into();
+        std::fs::write(p.store(), file.to_string()).unwrap();
         let mut rig = p.rig();
         let reading = store::read_store(&p.store());
         assert_eq!(rig.core.execute_startup_restore(Some(reading)), 2);
@@ -2169,13 +2282,20 @@ mod tests {
     fn exec_refuses_a_missing_or_exited_session() {
         let mut rig = rig();
         assert_eq!(rig.core.exec("nope", "x"), ExecOutcome::NoSuchSession);
+        // An open tab without a shell: the product ended it.
         let info = rig.core.create(None).unwrap();
+        rig.core.quiesce();
         rig.emit(0, PtyEvent::Exited);
         assert_eq!(rig.core.exec(&info.id, "x"), ExecOutcome::Exited);
         let view = rig.core.transcript(&info.id, 0.0).unwrap();
         assert!(!view.alive);
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(rig.ops(0, 0), []);
+        assert_eq!(rig.ops(0, 1), [PtyOp::Kill], "nothing was typed");
+        // A shell that exited on its own closed its tab: no such session.
+        let gone = rig.core.create(None).unwrap();
+        rig.emit(1, PtyEvent::Exited);
+        assert_eq!(rig.core.exec(&gone.id, "x"), ExecOutcome::NoSuchSession);
+        assert_eq!(rig.core.transcript(&gone.id, 0.0), None);
     }
 
     #[test]
@@ -2262,28 +2382,6 @@ mod tests {
     // --- exit, kill, shutdown ----------------------------------------------
 
     #[test]
-    fn an_exit_appends_the_note_and_keeps_the_session_listed() {
-        let mut rig = rig();
-        let mut c = rig.attach_new();
-        let id = c.session();
-        c.drain();
-        rig.output(0, b"tail");
-        rig.emit(0, PtyEvent::Exited);
-        assert_eq!(c.drain(), [Outbound::Binary(b"tail".to_vec()), Outbound::Binary(EXIT_NOTE.to_vec())]);
-        assert!(!rig.list()[0].alive);
-        // A reattach shows the exited session with the note in its replay.
-        let mut again = rig.attach_to(&id);
-        let msgs = again.drain();
-        assert_eq!(text_json(&msgs[0])["alive"], false);
-        let mut expected = b"tail".to_vec();
-        expected.extend(EXIT_NOTE);
-        assert_eq!(msgs[1], Outbound::Binary(expected));
-        // A second exit report changes nothing.
-        rig.emit(0, PtyEvent::Exited);
-        assert_eq!(again.drain(), []);
-    }
-
-    #[test]
     fn kill_closes_the_clients_kills_the_shell_and_forgets_the_session() {
         let mut rig = rig();
         let mut c = rig.attach_new();
@@ -2314,14 +2412,14 @@ mod tests {
         c.drain();
 
         assert!(rig.core.close(&id));
-        assert_eq!(c.drain(), [Outbound::Close]);
+        assert_eq!(c.drain().last(), Some(&Outbound::Close));
         assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
         assert!(rig.list().is_empty());
         assert!(!rig.core.close(&id), "a second close finds no tab");
         assert!(!rig.core.destroy(&id), "and neither does a kill");
 
         let past = rig.core.list_past();
-        assert_eq!(past.limit, MAX_PAST_SESSIONS);
+        assert_eq!(past.retention_days, PAST_RETENTION_DAYS);
         assert_eq!(past.sessions.len(), 1);
         let p = &past.sessions[0];
         assert_eq!((p.id.as_str(), p.name.as_str(), p.user_name.as_deref()), (id.as_str(), "shell-1", Some("build")));
@@ -2503,48 +2601,187 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_whose_shell_exited_on_its_own_is_still_an_open_tab() {
+    fn a_tab_stored_as_exited_is_still_an_open_tab() {
+        // The Node server, or an earlier version, leaves a tab whose shell
+        // exited in the open set. It is restored as what it is — an open
+        // tab without a shell — until the user closes it.
         let p = Persisted::new();
-        let id = {
-            let mut rig = p.started();
-            let a = rig.attach_new();
-            rig.output(0, b"bye\r\n");
-            rig.emit(0, PtyEvent::Exited);
-            assert!(rig.core.list_past().sessions.is_empty(), "exiting is not closing");
-            a.session()
-        };
+        let mut record = stored_record("aaaa1111", "shell-1", b"bye\r\n");
+        record.alive = false;
+        store::save_store(&p.store(), &[record]).unwrap();
+        let mut rig = p.started();
+        let list = rig.list();
+        assert_eq!((list.len(), list[0].id.as_str(), list[0].alive), (1, "aaaa1111", false));
+        assert!(rig.core.list_past().sessions.is_empty());
+        assert!(rig.backend.spawns.lock().unwrap().is_empty());
+        // Closing it is the tab's × as for any other tab.
+        assert!(rig.core.close("aaaa1111"));
+        assert_eq!(rig.core.list_past().sessions[0].id, "aaaa1111");
+    }
+
+    #[test]
+    fn past_sessions_are_kept_by_age_alone_and_dropped_after_the_retention_days() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        // Well over any count one might think of: the number is no limit.
+        let ids: Vec<String> = (0..30).map(|_| rig.attach_new().session()).collect();
+        for id in &ids {
+            assert!(rig.core.close(id));
+        }
+        assert_eq!(rig.core.list_past().sessions.len(), 30);
+        assert_eq!(rig.core.list_past().retention_days, 90);
+        let now = chrono::Utc::now();
+        assert_eq!(rig.core.expire_past(now + chrono::Duration::days(89)), 0);
+        assert!(!p.audit_lines().iter().any(|l| l.contains("past session dropped")));
+
+        assert_eq!(rig.core.expire_past(now + chrono::Duration::days(91)), 30);
+        assert!(rig.core.list_past().sessions.is_empty());
+        // Dropping kept history without being asked is on record, one line each.
+        let dropped: Vec<String> = p.audit_lines().into_iter().filter(|l| l.contains("past session dropped")).collect();
+        assert_eq!(dropped.len(), 30);
+        assert!(
+            dropped[0].starts_with(&format!("session=shell-1\tvia=server\tpast session dropped ({}, closed ", ids[0]))
+                && dropped[0].ends_with("): older than 90 days"),
+            "{}",
+            dropped[0]
+        );
+    }
+
+    #[test]
+    fn retention_is_evaluated_when_the_store_is_saved() {
+        let p = Persisted::new();
+        let days_ago = |n: i64| rfc3339(chrono::Local::now() - chrono::Duration::days(n));
+        let text = format!(
+            r#"{{"version":1,"sessions":[],"past_sessions":[
+                {{"id":"old00001","name":"shell-1","closed_at":"{}","scrollback":""}},
+                {{"id":"new00001","name":"shell-2","closed_at":"{}","scrollback":""}},
+                {{"id":"nodate01","name":"shell-3","closed_at":null,"scrollback":""}},
+                {{"id":"baddate1","name":"shell-4","closed_at":"some day","scrollback":""}}
+            ]}}"#,
+            days_ago(91),
+            days_ago(89)
+        );
+        std::fs::write(p.store(), text).unwrap();
+        // The start: the expired one goes, with its line, and the store is
+        // saved without it.
+        let mut rig = p.started();
+        let listed: Vec<String> = rig.core.list_past().sessions.into_iter().map(|s| s.id).collect();
+        assert_eq!(listed, ["baddate1", "nodate01", "new00001"]);
+        let dropped: Vec<String> = p.audit_lines().into_iter().filter(|l| l.contains("past session dropped")).collect();
+        assert_eq!(dropped.len(), 1);
+        assert!(dropped[0].contains("(old00001, closed ") && dropped[0].ends_with("): older than 90 days"), "{}", dropped[0]);
+        p.disk.flush();
+        let stored = store::read_store(&p.store()).plan.past;
+        assert_eq!(stored.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["new00001", "nodate01", "baddate1"]);
+        // A record without a readable close time is counted from this
+        // start: it is kept now and has a time to expire by.
+        for record in &stored[1..] {
+            let closed = chrono::DateTime::parse_from_rfc3339(record.closed_at.as_deref().unwrap()).unwrap();
+            assert!(chrono::Utc::now().signed_duration_since(closed) < chrono::Duration::minutes(5));
+        }
+        // Any later save evaluates it again: nothing more to drop today.
+        let c = rig.attach_new();
+        assert!(rig.core.close(&c.session()));
+        assert_eq!(rig.core.list_past().sessions.len(), 4);
+    }
+
+    #[test]
+    fn a_shell_that_exits_closes_its_tab_and_the_session_becomes_a_past_session() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut a = rig.attach_new();
+        let id = a.session();
+        let keep = rig.attach_new();
+        rig.output(0, b"PS> exit");
+        a.drain();
+        rig.emit(0, PtyEvent::Exited);
+
+        // The clients see the exit note, are told the tab closed, and are
+        // closed.
+        let got = a.drain();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0], Outbound::Binary(EXIT_NOTE.to_vec()));
+        assert_eq!(text_json(&got[1]), serde_json::json!({"type": "closed", "reason": "exit"}));
+        assert_eq!(got[2], Outbound::Close);
+        // Not a tab any more; a past session, with the exit note in its
+        // history. The other tab is untouched.
+        assert_eq!(rig.list().into_iter().map(|s| s.id).collect::<Vec<_>>(), [keep.session()]);
+        let past = rig.core.list_past().sessions;
+        assert_eq!((past.len(), past[0].id.as_str(), past[0].name.as_str()), (1, id.as_str(), "shell-1"));
+        assert!(past[0].last_active_at.is_some());
+        p.disk.flush();
+        let stored = store::read_store(&p.store()).plan;
+        assert_eq!(stored.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [keep.session()]);
+        let mut history = b"PS> exit".to_vec();
+        history.extend_from_slice(EXIT_NOTE);
+        assert_eq!(stored.past[0].scrollback, history);
+        assert!(p
+            .audit_lines()
+            .contains(&format!("session=shell-1\tvia=server\ttab closed: the shell exited ({id})")));
+        // A second exit report (or a late one) changes nothing.
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(rig.core.list_past().sessions.len(), 1);
+
+        // After a restart it is still a past session, not a tab.
+        rig.core.shutdown();
         p.disk.flush();
         let rig = p.started();
-        let list = rig.list();
-        assert_eq!((list.len(), list[0].id.as_str(), list[0].alive), (1, id.as_str(), false));
+        assert_eq!(rig.list().into_iter().map(|s| s.id).collect::<Vec<_>>(), [keep.session()]);
+        assert_eq!(rig.core.list_past().sessions[0].id, id);
+    }
+
+    #[test]
+    fn closing_a_tab_tells_its_clients_why_before_closing_them() {
+        let mut rig = rig();
+        let mut a = rig.attach_new();
+        a.drain();
+        assert!(rig.core.close(&a.session()));
+        let got = a.drain();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(text_json(&got[0]), serde_json::json!({"type": "closed", "reason": "tab"}));
+        assert_eq!(got[1], Outbound::Close);
+    }
+
+    #[test]
+    fn a_shell_the_product_ended_keeps_its_tab_and_is_restored_with_a_fresh_shell() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut a = rig.attach_new();
+        let id = a.session();
+        rig.output(0, b"PS> work\r\n");
+        a.drain();
+
+        // The update handoff ends the shells (Issue #81).
+        rig.core.quiesce();
+        assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
+        rig.emit(0, PtyEvent::Exited);
+        // The tab is still an open tab; nothing was moved to the past
+        // sessions and the clients were not told the tab closed.
+        assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id.clone(), false)]);
+        assert!(rig.core.list_past().sessions.is_empty());
+        assert_eq!(a.drain(), []);
+        // Saved as a tab that gets a shell again, without an exit note.
+        let saved = p.saved();
+        assert_eq!((saved.len(), saved[0].id.as_str(), saved[0].alive), (1, id.as_str(), true));
+        assert_eq!(saved[0].scrollback, b"PS> work\r\n");
+
+        let rig = p.started();
+        assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id, true)]);
         assert!(rig.core.list_past().sessions.is_empty());
     }
 
     #[test]
-    fn past_sessions_beyond_the_limit_drop_the_one_closed_longest_ago() {
-        let p = Persisted::new();
-        let mut rig = p.started();
-        let ids: Vec<String> = (0..MAX_PAST_SESSIONS + 1).map(|_| rig.attach_new().session()).collect();
-        for id in &ids[..MAX_PAST_SESSIONS] {
-            assert!(rig.core.close(id));
-        }
-        assert_eq!(rig.core.list_past().sessions.len(), MAX_PAST_SESSIONS);
-        assert!(!p.audit_lines().iter().any(|l| l.contains("past session dropped")));
-
-        assert!(rig.core.close(&ids[MAX_PAST_SESSIONS]));
-        let listed: Vec<String> = rig.core.list_past().sessions.into_iter().map(|s| s.id).collect();
-        assert_eq!(listed.len(), MAX_PAST_SESSIONS);
-        assert_eq!(listed[0], ids[MAX_PAST_SESSIONS], "the newest is kept");
-        assert!(!listed.contains(&ids[0]), "the one closed first is gone");
-        assert_eq!(*listed.last().unwrap(), ids[1]);
-        // Dropping kept history without being asked is on record.
-        let line = p.audit_lines().into_iter().find(|l| l.contains("past session dropped")).expect("an audit line");
-        assert!(
-            line.starts_with(&format!("session=shell-1\tvia=server\tpast session dropped ({}, closed ", ids[0]))
-                && line.ends_with(&format!("): more than {MAX_PAST_SESSIONS} past sessions")),
-            "{line}"
-        );
-        assert_eq!(store::read_store(&{ p.disk.flush(); p.store() }).plan.past.len(), MAX_PAST_SESSIONS);
+    fn a_session_reopened_without_history_still_gets_the_marker() {
+        let mut rig = rig();
+        let a = rig.attach_new();
+        // Closed before the shell printed anything.
+        assert!(rig.core.close(&a.session()));
+        let info = rig.core.reopen(&a.session()).unwrap();
+        let mut c = rig.attach_to(&info.id);
+        let got = c.drain();
+        assert_eq!(text_json(&got[0])["restored"], true);
+        assert_eq!(got[1], Outbound::Binary(reopen_suffix(b"")));
+        assert_eq!(text_json(&got[2]), serde_json::json!({"type": "replay_end", "restored": true}));
     }
 
     #[test]
@@ -2705,11 +2942,11 @@ mod tests {
         let c = rig.attach_new();
         let id = c.session();
         rig.emit(0, PtyEvent::Exited);
-        assert!(rig.core.sessions[0].pty.is_none());
-        // Input for the exited session goes nowhere, and deleting it needs
-        // no kill.
+        // The tab is closed; the shell had ended already, so the worker is
+        // released without a kill, and input for the session goes nowhere.
+        assert!(rig.core.sessions.is_empty());
         rig.core.handle(Command::Input { session: id.clone(), data: b"x".to_vec() });
-        assert!(rig.core.destroy(&id));
+        assert!(!rig.core.destroy(&id));
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(rig.ops(0, 0), []);
     }
