@@ -20,7 +20,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const {
-  REPO, sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, readStore, readAudit, pollFor,
+  REPO, sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, readStore, readAudit, pollFor, backlogBytes,
   assert, assertEq, runChecks, CheckError, KnownIssue,
 } = require('./lib');
 const { run, AUDIT_LINE } = require('./protocol');
@@ -37,8 +37,8 @@ const MISSING_SHELL = process.platform === 'win32' ? 'C:/nonexistent/bt-shell.ex
 
 const json = async (res) => (res.status === 200 ? res.json() : (await res.arrayBuffer(), null));
 
-async function transcript(s, id, since) {
-  const res = await request(s, 'GET', `/api/transcript?session=${id}${since === undefined ? '' : `&since=${since}`}`);
+async function transcript(s, id, since, signal) {
+  const res = await request(s, 'GET', `/api/transcript?session=${id}${since === undefined ? '' : `&since=${since}`}`, signal ? { signal } : {});
   return { status: res.status, body: await json(res) };
 }
 
@@ -52,7 +52,13 @@ async function transcriptWhen(s, id, pred, what, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   for (;;) {
-    last = await transcript(s, id);
+    // The time limit covers the request and its body too: an answer that
+    // stops halfway is a failed check, not a hang.
+    try {
+      last = await transcript(s, id, undefined, AbortSignal.timeout(Math.max(1000, deadline - Date.now())));
+    } catch (e) {
+      throw new CheckError(`${what}: /api/transcript did not answer in time (${e && e.message}); last answer ${JSON.stringify(last).slice(0, 400)}`);
+    }
     if (last.status === 200 && pred(last.body)) return last.body;
     if (Date.now() >= deadline) throw new CheckError(`${what}: last answer ${JSON.stringify(last).slice(0, 400)}`);
     await sleep(150);
@@ -516,8 +522,13 @@ const WIRE_CHECKS = [
       }
       await sleep(500);
       await run(c, "echo ('ali'+'ve-'+(1+1))", 'alive-2');
-      // 20 000 characters in one frame: a comment line, so the shell runs nothing.
-      c.input(`# ${'x'.repeat(20000)}\r`);
+      // 20 000 characters in one frame, and the frame is not thrown away:
+      // the command at its end runs (what precedes it is one long string
+      // the shell evaluates and discards).
+      const marks = c.plain().split('big-frame-42').length;
+      c.input(`$null = '${'x'.repeat(20000)}'; echo ('big-fr'+'ame-'+(6*7))\r`);
+      assert(await c.waitFor((x) => x.plain().split('big-frame-42').length > marks, 60000),
+        'the command at the end of the 20 000-character frame never ran');
       await run(c, "echo ('aft'+'er-big')", 'after-big', 60000);
       assertEq((await request(s, 'GET', '/version')).status, 200, '/version after the big frame');
 
@@ -626,7 +637,7 @@ const BAD_SHELL_CHECKS = [
       const reason = (await res.json()).error;
       assert(/^spawn shell failed: /.test(reason), `the reason: ${reason}`);
       const c = await wsOpen(s, {});
-      await c.waitFor((x) => x.closed, 5000);
+      assert(await c.waitFor((x) => x.closed, 5000), 'the socket of a session that could not be created was left open');
       const err = JSON.parse(c.frames[0].data);
       assertEq([c.frames.length, err.type, err.code], [1, 'error', 'session_create_failed'], 'the WebSocket answer');
       assert(/^spawn shell failed: /.test(err.message), `the message: ${err.message}`);
@@ -881,6 +892,12 @@ const PROCESS_CHECKS = [
               }
             })();
             await sleep(delay);
+            if (delay >= 600) {
+              // A round for AFTER the restore: wait until the sessions are
+              // served, however long the restore takes on this machine.
+              const served = await pollFor(() => probes.some((p) => p.status === 200), (ok) => ok, 30000);
+              assert(served.ok, `${round}: the restore never finished: ${JSON.stringify(probes.slice(-5))}`);
+            }
             sent = await arm.fire(server.child.pid);
             info = await Promise.race([server.exited, sleep(20000).then(() => null)]);
             probing = false;
@@ -899,6 +916,14 @@ const PROCESS_CHECKS = [
             // round is noted and the rest goes on from a hard kill.
             known.push(`+${delay} ms${presses > 1 ? ` x${presses}` : ''}`);
             await stopServer(server, { keep: true });
+            await sleep(1500);
+            continue;
+          }
+          if (info && info.code === 0xC0000005 && kind === 'node' && process.platform === 'win32') {
+            // The same defect of the reference in its other form (seen once
+            // in many runs): instead of hanging, the Node process dies of
+            // an access violation inside node-pty while it ends the shells.
+            known.push(`+${delay} ms${presses > 1 ? ` x${presses}` : ''} (crashed: 0xC0000005)`);
             await sleep(1500);
             continue;
           }
@@ -961,7 +986,7 @@ const PROCESS_CHECKS = [
     },
   },
   {
-    id: 'F17', title: 'Ctrl+C while a client has stopped reading and its shell floods output (seen by a second client: MiBs of it): the server still exits 0 promptly, with a good final snapshot and no shell left',
+    id: 'F17', title: 'Ctrl+C while a client has stopped reading and its shell floods output (seen by a second client: MiBs of it; Rust: once output waits on disk for it): the server still exits 0 — the client that does not read gets its 5 s and no more — with a good final snapshot, no shell and no backlog file left',
     async run({ s }) {
       const kind = s.kind;
       const server = await startServer(kind, {});
@@ -986,6 +1011,14 @@ const PROCESS_CHECKS = [
           await sleep(100);
         }
         assert(got >= NEED, `the load never built up: the reading client got ${got} bytes of the flood`);
+        let onDisk = 0;
+        if (kind === 'rust') {
+          // Stop only once the client that does not read has output
+          // waiting on disk (past the 16 MiB held in memory).
+          const spilled = await pollFor(() => { reader.frames.length = 0; return backlogBytes(server.dir); }, (n) => n > 0, 240000);
+          assert(spilled.ok, 'nothing ever waited on disk for the client that had stopped reading');
+          onDisk = spilled.value;
+        }
         const leaked = c.bytes().length - stalledAt;
         assert(leaked < 1048576, `the stalled client was reading after all (${leaked} bytes since it stopped)`);
         const pid = server.child.pid;
@@ -1002,38 +1035,64 @@ const PROCESS_CHECKS = [
         assertEq(fs.existsSync(path.join(server.dir, 'backlog')), false, 'no backlog/ is left after the stop');
         c.ws.terminate();
         reader.ws.terminate();
-        return `exit 0 in ${Date.now() - started} ms with ${(got / 1048576).toFixed(1)} MiB printed past a client that had stopped reading`;
+        return `exit 0 in ${Date.now() - started} ms with ${(got / 1048576).toFixed(1)} MiB printed past a client that had stopped reading` +
+          (kind === 'rust' ? `; ${onDisk} bytes waited on disk for it when Ctrl+C came` : '');
       } finally {
         await stopServer(server);
       }
     },
   },
   {
-    id: 'F19', title: 'backlog files left behind by a server that was killed (BT-006 FR-25): the Rust server removes them at its next start, after the bind — a start that is refused removes nothing, other files there are left alone, a directory left empty goes too; a working server and a Ctrl+C leave nothing behind. Node: not its directory, nothing is touched',
+    id: 'F19', title: 'backlog files left behind by a server that was killed (BT-006 FR-25): the Rust server removes that server\'s directory at its next start, after the bind — a start that is refused removes nothing; a file of the same ending that is not a server\'s, another directory and a directory without the lock file are left alone; a backlog/ left empty goes too; a working server and a Ctrl+C leave nothing behind. Node: not its directory, nothing is touched',
     async run({ s }) {
       const kind = s.kind;
-      const LEFT = ['4242-1.backlog', '4242-2.backlog', 'notes.txt'];
-      const plant = (names) => (dir) => {
+      // What a killed server leaves: its directory <pid>-<8 hex>, the lock
+      // file nobody holds any more, backlog files.
+      const DEAD = { '4242-0badc0de': ['owner.lock', '1-1.backlog', '1-2.backlog'] };
+      const OTHER = { 'mine': ['owner.lock', '1-1.backlog'], '4243-0badc0de': ['1-1.backlog'] };
+      const LOOSE = ['notes.backlog', 'notes.txt'];
+      const plant = (dirs, loose) => (dir) => {
         fs.mkdirSync(path.join(dir, 'backlog'));
-        for (const name of names) fs.writeFileSync(path.join(dir, 'backlog', name), name === 'notes.txt' ? 'keep' : Buffer.alloc(4096, 7));
+        for (const [name, files] of Object.entries(dirs)) {
+          fs.mkdirSync(path.join(dir, 'backlog', name));
+          for (const f of files) fs.writeFileSync(path.join(dir, 'backlog', name, f), Buffer.alloc(4096, 7));
+        }
+        for (const f of loose) fs.writeFileSync(path.join(dir, 'backlog', f), 'keep');
       };
-      const listing = (dir) => (fs.existsSync(path.join(dir, 'backlog')) ? fs.readdirSync(path.join(dir, 'backlog')).sort() : null);
+      // Every path under backlog/, or null when it is not there.
+      const listing = (dir) => {
+        const root = path.join(dir, 'backlog');
+        if (!fs.existsSync(root)) return null;
+        const out = [];
+        for (const name of fs.readdirSync(root).sort()) {
+          if (fs.statSync(path.join(root, name)).isDirectory()) {
+            out.push(`${name}/`);
+            for (const f of fs.readdirSync(path.join(root, name)).sort()) out.push(`${name}/${f}`);
+          } else {
+            out.push(name);
+          }
+        }
+        return out;
+      };
+      const ALL = ['4242-0badc0de/', '4242-0badc0de/1-1.backlog', '4242-0badc0de/1-2.backlog', '4242-0badc0de/owner.lock',
+        '4243-0badc0de/', '4243-0badc0de/1-1.backlog', 'mine/', 'mine/1-1.backlog', 'mine/owner.lock', 'notes.backlog', 'notes.txt'];
+      const KEPT = ALL.filter((x) => !x.startsWith('4242-'));
       // A start that is refused (the port is taken) changes nothing.
-      const refused = await startServer(kind, { wait: false, prepare: plant(LEFT), port: s.port });
+      const refused = await startServer(kind, { wait: false, prepare: plant({ ...DEAD, ...OTHER }, LOOSE), port: s.port });
       try {
         const info = await ended(refused);
         assert(info, `the refused start did not end:\n${refused.output()}`);
         assertEq(info.code, 1, 'the refused start: exit code');
-        assertEq(listing(refused.dir), LEFT, 'the refused start: backlog/');
+        assertEq(listing(refused.dir), ALL, 'the refused start: backlog/');
       } finally {
         await stopServer(refused);
       }
-      // A start that goes through removes the backlog files, and only them.
-      const after = kind === 'rust' ? ['notes.txt'] : LEFT;
-      const server = await startServer(kind, { prepare: plant(LEFT) });
+      // A start that goes through removes the dead server's directory, and only that.
+      const after = kind === 'rust' ? KEPT : ALL;
+      const server = await startServer(kind, { prepare: plant({ ...DEAD, ...OTHER }, LOOSE) });
       try {
         assertEq(listing(server.dir), after, 'after the start: backlog/');
-        assertEq(fs.readFileSync(path.join(server.dir, 'backlog', 'notes.txt'), 'utf8'), 'keep', 'the other file');
+        assertEq(fs.readFileSync(path.join(server.dir, 'backlog', 'notes.backlog'), 'utf8'), 'keep', 'the file that is not a server\'s');
         const c = await wsOpen(server, {});
         await c.waitFor((x) => x.hello());
         await run(c, "echo ('back'+'log-'+(6*7))", 'backlog-42');
@@ -1046,17 +1105,17 @@ const PROCESS_CHECKS = [
       } finally {
         await stopServer(server);
       }
-      // Only leftovers in there: the emptied directory goes too.
-      const only = await startServer(kind, { prepare: plant(LEFT.slice(0, 2)) });
+      // Only a dead server's directory in there: the emptied backlog/ goes too.
+      const only = await startServer(kind, { prepare: plant(DEAD, []) });
       try {
-        assertEq(listing(only.dir), kind === 'rust' ? null : LEFT.slice(0, 2), 'a directory of leftovers only');
+        assertEq(listing(only.dir), kind === 'rust' ? null : ALL.filter((x) => x.startsWith('4242-')), 'a backlog/ of leftovers only');
         assertEq((await request(only, 'GET', '/sessions')).status, 200, 'the server answers');
       } finally {
         await stopServer(only);
       }
       // The server that holds the port never noticed.
       assertEq((await request(s, 'GET', '/sessions')).status, 200, 'the running server still answers');
-      return kind === 'rust' ? 'leftovers removed after the bind only; notes.txt kept; an emptied backlog/ removed' : 'Node: backlog/ is not touched';
+      return kind === 'rust' ? 'the dead server\'s directory removed after the bind only; everything else kept; an emptied backlog/ removed' : 'Node: backlog/ is not touched';
     },
   },
 ];

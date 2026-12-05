@@ -65,7 +65,7 @@ page and the marker bytes).
 | perf: 4 irregular + success + log line (192-202) | POST /perf | H | F03 (wire), F04 (unwritable log), F05 (the page, `?perf=1`); U `perf.rs *`, `server.rs perf_*` | intended difference: the file is in the config directory (BT-006 FR-15) |
 | api: list without token 401 (205) | | H | A01 | |
 | api: create invalid JSON 400 before auth (207) | | H | A05, P21; U `server.rs the_agent_api_is_404_while_disabled` | |
-| api: create wrong body token 401 (209) | | H | A01 (wrong body token on /api/exec; no token on /api/sessions) | |
+| api: create wrong body token 401 (209) | | PART | A01 (wrong body token on /api/exec; no token on /api/sessions) | a wrong token in the BODY of `POST /api/sessions` itself is not sent by the harness: the two routes share the token check (`server.rs`), but that route is not checked on its own |
 | api: create 200, name, alive (211-215) | | H | A02 | |
 | api: create without name -> shell-N (218-221) | | H | A02 | |
 | api: list contains created (223-227) | | H | A02 | |

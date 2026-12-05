@@ -40,7 +40,7 @@ use browser_terminal::audit::{audit_log_path, AuditLog};
 use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTarget};
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
-use browser_terminal::server::{router, AppState, UiSource};
+use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
 use browser_terminal::{config, install, launcher_swap, pty, scrollback, store, VERSION};
 use bt_install::layout;
 use std::future::IntoFuture;
@@ -267,11 +267,13 @@ async fn serve(args: Args) {
     let (listener, port_hold) = bind(&addr).unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
 
     // Where the output of a client that stopped reading waits (BT-006
-    // FR-25). A file found there now was left by a server that did not get
-    // to stop (a crash, a kill): its connections are gone, nobody can ask
-    // for it. Only after the bind — a start that is refused changes nothing.
+    // FR-25). What a server that did not get to stop (a crash, a kill)
+    // left there is removed: its connections are gone, nobody can ask for
+    // it. A running server's files — one started with another config file
+    // in this directory — are told apart by the lock it holds, and stay.
+    // Only after the bind — a start that is refused changes nothing.
     let backlog = BacklogDir::in_config_dir(&config_dir);
-    backlog.clear();
+    backlog.remove_orphans();
 
     // Ctrl+C is taken over before the first shell exists as well: from the
     // moment a shell runs, an interrupt must lead to `shutdown`, never to
@@ -332,6 +334,7 @@ async fn serve(args: Args) {
         }
     });
 
+    let sockets = Sockets::default();
     let state = Arc::new(AppState {
         cfg,
         coordinator: coordinator.clone(),
@@ -341,6 +344,7 @@ async fn serve(args: Args) {
         audit: Some(audit),
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
         backlog: backlog.clone(),
+        sockets: sockets.clone(),
     });
     let serve = axum::serve(listener, router(state)).into_future();
     let served = tokio::select! {
@@ -353,12 +357,18 @@ async fn serve(args: Args) {
     // at a time), takes the final snapshot of the sessions, and answers
     // only after the shells have been killed.
     coordinator.shutdown().await;
+    // The clients have been queued the note and the close. Give the socket
+    // tasks the time to deliver them — and what a client had not read yet
+    // before them (BT-006 FR-25): a client that reads is done at once, one
+    // that does not is given up on after its grace, and nothing waits
+    // longer than this.
+    let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, sockets.drained()).await;
     // The snapshot and the last audit lines are on the disk thread's
     // queue: let it finish before the process ends.
     let _ = tokio::task::spawn_blocking(move || disk.flush()).await;
-    // The connections end with the process: what still waited on disk for
-    // a client that did not read goes with them.
-    backlog.clear();
+    // This server's backlog files go with it: the connections they were
+    // kept for have ended, or were given their time above.
+    backlog.remove_own();
     // Only now is the port given up: a successor that could bind before
     // the snapshot is on disk would restore the store as it was before it,
     // and its first save would then replace the snapshot.

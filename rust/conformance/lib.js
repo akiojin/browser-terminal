@@ -199,7 +199,8 @@ function armInterrupt({ count = 1, gapMs = 0, event = 0 } = {}) {
           if (i > 0 && gapMs > 0) await sleep(gapMs);
           let alive = true;
           try { process.kill(pid, 0); } catch (_) { alive = false; }
-          try { process.kill(pid, 'SIGINT'); } catch (_) { /* gone */ }
+          // Only a signal that was delivered counts as raised.
+          try { process.kill(pid, 'SIGINT'); } catch (_) { continue; /* gone */ }
           raised.push({ at: Date.now(), alive });
         }
         return { status: 0, raised, output: '' };
@@ -218,7 +219,8 @@ function armInterrupt({ count = 1, gapMs = 0, event = 0 } = {}) {
   child.stderr.on('data', take);
   const done = new Promise((resolve) => {
     child.on('error', (e) => { output += `\nspawn error: ${e.message}`; resolve({ status: -1, raised: [], output }); });
-    child.on('exit', (status) => {
+    // 'close', not 'exit': only then has all of the helper's output arrived.
+    child.on('close', (status) => {
       try { fs.rmSync(trigger, { force: true }); } catch (_) { /* gone */ }
       const raised = [...output.matchAll(/^RAISED (\d+) alive=(True|False)\s*$/gm)].map((m) => ({ at: Number(m[1]), alive: m[2] === 'True' }));
       resolve({ status, raised, output });
@@ -265,14 +267,21 @@ function readAudit(dir) {
   });
 }
 
-// The files under backlog/ in a server's config directory: where the Rust
-// server keeps what waits for a client that stopped reading (BT-006 FR-25).
+// The backlog files in a server's config directory: where the Rust server
+// keeps what waits for a client that stopped reading (BT-006 FR-25). Each
+// server has a directory of its own under backlog/; the paths are relative
+// to backlog/.
 function backlogFiles(dir) {
-  try {
-    return fs.readdirSync(path.join(dir, 'backlog')).filter((f) => f.endsWith('.backlog'));
-  } catch (_) {
-    return [];
+  const root = path.join(dir, 'backlog');
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(root); } catch (_) { return out; }
+  for (const name of names) {
+    let files = [];
+    try { files = fs.readdirSync(path.join(root, name)); } catch (_) { continue; /* a file, or just gone */ }
+    for (const f of files) if (f.endsWith('.backlog')) out.push(path.join(name, f));
   }
+  return out;
 }
 
 // Their size in bytes, together.
@@ -284,7 +293,6 @@ function backlogBytes(dir) {
   return total;
 }
 
-// Poll `read()` until `pred(value)` holds; the last value read at the deadline.
 async function pollFor(read, pred, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {

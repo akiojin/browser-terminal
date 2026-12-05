@@ -194,15 +194,21 @@ positive; that difference is intended (BT-006 FR-24).
 
 A client that stops reading is kept, and loses nothing (owner's decision of
 2026-12-05, BT-006 FR-25). Up to 16 MiB of live output wait for it in
-memory; what comes after that is appended to a file of its own,
-`backlog/<pid>-<n>.backlog` in the config directory. When the client reads
+memory; what comes after that is appended to files of its own,
+`backlog/<pid>-<random>/<client>-<piece>.backlog` in the config directory
+(pieces of about 8 MiB; one that has been read is deleted, so a client that
+reads but stays behind does not make the disk grow). When the client reads
 again it gets everything — memory first, then the file — in the order it
 was sent, binary and control messages alike, and is an ordinary client
 again once it has caught up (the file is then empty). The other clients,
 the other sessions and the HTTP routes never wait for it, and the server's
-memory grows by the limit at most. The file goes when the connection ends
-and when the server stops; files a killed server left behind are removed
-at the next start, after the bind. There is no limit on the file's size.
+memory grows by the limit at most. The files go when the connection ends
+and when the server stops. Each server keeps `owner.lock` in its own
+directory under `backlog/` locked while it lives: at a start, after the
+bind, the directories whose lock nobody holds (a killed server's) are
+removed, and nothing else — not a running server's (another config file in
+the same directory), not a file that merely ends in `.backlog`. There is no
+limit on how much may wait on disk.
 
 One case still ends such a connection: the file cannot be written or read
 back (a full disk, a directory that cannot be made, a damaged file). The
@@ -210,7 +216,8 @@ console then gets `a client's waiting output could not be kept on disk …`
 and that client is closed; holding everything in memory instead would put
 every session at risk. And when its session is closed or deleted, or the
 server stops, the client gets the notice behind what it has not read, with
-five seconds to take it.
+five seconds to take it; a stopping server waits for its connections to be
+done with that (a client that reads is done at once) before it exits.
 
 What this does NOT do: carry a broken connection's unsent output over to a
 new connection. A client that connects again gets the replay (the

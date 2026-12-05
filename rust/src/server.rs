@@ -84,6 +84,63 @@ pub struct AppState {
     /// Where the output of a client that stopped reading waits (see
     /// [`crate::outbox`]).
     pub backlog: BacklogDir,
+    /// The WebSocket connections being served.
+    pub sockets: Sockets,
+}
+
+/// How long the end of the server waits for the socket tasks to deliver
+/// what is queued and close: the grace a client that does not read gets,
+/// the closing frame, and a moment more.
+pub const SOCKET_DRAIN_TIMEOUT: Duration =
+    Duration::from_millis(CLOSING_GRACE.as_millis() as u64 + CLOSE_FRAME_TIMEOUT.as_millis() as u64 + 1000);
+
+/// Counts the WebSocket connections being served, so that the end of the
+/// server can wait until they are done.
+#[derive(Clone, Default)]
+pub struct Sockets(Arc<SocketsInner>);
+
+#[derive(Default)]
+struct SocketsInner {
+    open: std::sync::atomic::AtomicUsize,
+    none_left: tokio::sync::Notify,
+}
+
+/// One connection being served; dropping it says the connection is done.
+struct OpenSocket(Sockets);
+
+impl Sockets {
+    fn enter(&self) -> OpenSocket {
+        self.0.open.fetch_add(1, Ordering::AcqRel);
+        OpenSocket(self.clone())
+    }
+
+    /// How many connections are being served.
+    pub fn open(&self) -> usize {
+        self.0.open.load(Ordering::Acquire)
+    }
+
+    /// Resolves when no connection is being served.
+    pub async fn drained(&self) {
+        loop {
+            let waiting = self.0.none_left.notified();
+            tokio::pin!(waiting);
+            // Registered before the look: a connection that ends between
+            // the look and the wait is not missed.
+            waiting.as_mut().enable();
+            if self.open() == 0 {
+                return;
+            }
+            waiting.await;
+        }
+    }
+}
+
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        if self.0 .0.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0 .0.none_left.notify_waiters();
+        }
+    }
 }
 
 impl AppState {
@@ -502,7 +559,12 @@ async fn ws_upgrade(
     let coordinator = state.coordinator.clone();
     let audit = state.audit.clone();
     let backlog = state.backlog.clone();
-    upgrade.on_upgrade(move |socket| serve_socket(socket, coordinator, target, audit, backlog))
+    // Counted from here: the connection exists before its task first runs.
+    let open = state.sockets.enter();
+    upgrade.on_upgrade(move |socket| async move {
+        serve_socket(socket, coordinator, target, audit, backlog).await;
+        drop(open);
+    })
 }
 
 /// How long the closing frame may take before the socket is just dropped.
@@ -712,6 +774,28 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_end_of_the_server_can_wait_for_the_open_connections() {
+        let sockets = Sockets::default();
+        // None open: nothing to wait for.
+        tokio::time::timeout(Duration::from_secs(5), sockets.drained()).await.expect("no connection");
+        let first = sockets.enter();
+        let second = sockets.enter();
+        assert_eq!(sockets.open(), 2);
+        assert!(tokio::time::timeout(Duration::from_millis(50), sockets.drained()).await.is_err());
+        drop(first);
+        assert!(tokio::time::timeout(Duration::from_millis(50), sockets.drained()).await.is_err(), "one is still open");
+        // The last one ends while somebody waits.
+        let waiter = tokio::spawn({
+            let sockets = sockets.clone();
+            async move { sockets.drained().await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("drained").unwrap();
+        assert_eq!(sockets.open(), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn deleting_a_session_drops_a_client_stuck_in_the_replay() {
         // A client that does not read. The replay fills the connection's
@@ -751,6 +835,7 @@ mod tests {
             audit: None,
             perf: None,
             backlog: BacklogDir::temporary(),
+            sockets: Sockets::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -867,6 +952,7 @@ mod tests {
             audit: None,
             perf: Some(PerfLog::in_dir(&dir, DiskQueue::start())),
             backlog: BacklogDir::temporary(),
+            sockets: Sockets::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

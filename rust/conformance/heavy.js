@@ -295,7 +295,7 @@ const OUTPUT_CHECKS = [
       if (s.kind === 'rust') {
         assert(grew < 96 * 1048576, `the server's memory stayed bounded (+${grew} bytes)`);
         assert(onDisk > 4 * 1048576, `what memory does not hold was never seen on disk (at most ${onDisk} bytes under backlog/)`);
-        assertEq(backlogFiles(s.dir).length, 1, 'one backlog file: the stalled client\'s');
+        assert(backlogFiles(s.dir).length >= 1, 'the stalled client has a backlog file');
       } else {
         assertEq(onDisk, 0, 'the reference keeps nothing on disk');
       }
@@ -304,8 +304,10 @@ const OUTPUT_CHECKS = [
       const caughtUp = await pollFor(() => binLen(stalled) - stalledFrom, (n) => n >= got, 120000);
       assertEq(stalled.closed, false, 'the client is still connected after catching up');
       assert(caughtUp.ok, `the client that read again got ${caughtUp.value} of ${got} bytes`);
-      await stalled.idle(1500);
-      const theirs = stalled.bytes().subarray(stalledFrom);
+      // The same range of the stream for both: the first `got` bytes since
+      // the stall (whatever the shell prints later reaches both, and is
+      // outside the comparison).
+      const theirs = stalled.bytes().subarray(stalledFrom, stalledFrom + got);
       assertEq(theirs.length, got, 'the bytes it got since it stopped reading');
       assertEq(crypto.createHash('sha256').update(theirs).digest('hex'), readerHash.digest('hex'),
         'they are the bytes the reading client got, in order');

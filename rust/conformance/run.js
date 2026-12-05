@@ -161,6 +161,12 @@ async function main() {
       await attempt(`${name} (${kind} server)`, async () => {
         console.log(`== ${name}: ${kind} server ==`);
         res[kind] = await runner(kind, log);
+        // A suite asked for by name that ran nothing (BT_ONLY matched no
+        // check of it) is not a pass.
+        if (only && res[kind].length === 0) {
+          throw new Error(`no check of the ${name} suite was run` +
+            (process.env.BT_ONLY ? ` (BT_ONLY=${process.env.BT_ONLY} matches none)` : ''));
+        }
         for (const r of res[kind]) all.push({ ...r, who: kind });
       });
     }

@@ -37,15 +37,18 @@ cargo build --release
 
 $dir = "$env:TEMP\bt-manual-check"
 New-Item -ItemType Directory -Force $dir | Out-Null
+# トークンは毎回作る（固定の値を文書に書くと、誰でも知っている認証情報になる）。
+$token = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
 @"
 port = 17437
-token = "manual-check"
+token = "$token"
 "@ | Set-Content -Encoding utf8 "$dir\config.toml"
+"http://127.0.0.1:17437/?token=$token"
 
 .\target\release\browser-terminal.exe --config "$dir\config.toml"
 ```
 
-ブラウザーで `http://127.0.0.1:17437/?token=manual-check` を開く。終わったら
+ブラウザーで、上で表示された URL（`http://127.0.0.1:17437/?token=<作ったトークン>`）を開く。終わったら
 サーバーを Ctrl+C で止め、`$dir` を消す。
 
 比較のために Node 版でも同じ操作をする場合は、普段の Node 版をそのまま使う
@@ -142,7 +145,8 @@ BT-009 の未決事項が H06 を FR-2 の違反としているので、**H06 �
   `WindowHeight`）。
 - ブラウザーとその版、表示倍率。
 - 同じ操作を Node 版でして、同じに崩れるか（Rust 固有か、共通か）。
-- ページの URL に `?perf=1` を付けて再現した場合は、設定ディレクトリの
+- ページの URL の末尾に `&perf=1` を付けて再現した場合は（URL には既に
+  `?token=…` があるので `?` ではなく `&` で足す）、設定ディレクトリの
   `perf.log`（描画の所要時間が入る）。
 
 ## 4. 判定
