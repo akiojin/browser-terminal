@@ -1,9 +1,13 @@
 //! Replacing the launcher's entry binaries (BT-001 FR-9; spike S4).
 //!
 //! A normal update never touches the entries. This is the explicit command
-//! that does, one entry at a time, so that at every moment — also when the
-//! command is killed half-way — at least one entry still starts the
-//! product.
+//! that does, one entry at a time. On Windows, with its two entries, that
+//! means: at every moment — also when the command is killed half-way — at
+//! least one entry still starts the product. Unix has the one entry `bt`:
+//! between its rename and the end of the copy there is none, and a command
+//! killed there leaves none until the replacement is run again or the
+//! product is started, either one directly from its slot
+//! (`<install>/slots/<slot>/browser-terminal`).
 //!
 //! For one entry `X` with sibling `Y` (the procedure S4 proved, with the
 //! three rules it added):
@@ -16,7 +20,8 @@
 //! 2. rename X -> X.old
 //! 3. copy the new build to X, flushed
 //! 4. start the product through X (launch probe); if that fails:
-//!      remove X, rename X.old back to X, fail
+//!      remove X (if it cannot be removed because it is running: rename
+//!      it to X.rejected), rename X.old back to X, fail
 //! 5. remove X.old; if the system refuses — the old entry is still
 //!    running, which is the normal case for the entry this command was
 //!    started through — the replacement is complete and the removal is
@@ -26,9 +31,11 @@
 //! What the files say after an interruption: `X.old` present means a
 //! replacement of X did not finish, and `X.old` is always the complete
 //! earlier build; X itself is then missing, partial, or the complete new
-//! build. [`recover`] is rule 2 at the product's start, where there is no
-//! new build at hand: an X that starts the product is kept, anything else
-//! is put back.
+//! build. A new build that was refused in step 4 is never left as X: so an
+//! X next to an `X.old` is a build nobody has refused. [`recover`] is rule 2
+//! at the product's start, where there is no new build at hand: an X that
+//! starts the product is kept, anything else is put back. `X.rejected` is
+//! rubbish, removed when it can be.
 //!
 //! One replacement or recovery at a time: both hold a lock on
 //! `launcher-swap.lock` in the install directory (the file stays; it is
@@ -42,6 +49,7 @@ use std::path::{Path, PathBuf};
 
 pub const LOCK_FILE: &str = "launcher-swap.lock";
 const OLD_SUFFIX: &str = ".old";
+const REJECTED_SUFFIX: &str = ".rejected";
 
 /// The points between the steps, where a replacement can be cut off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,10 +177,31 @@ fn io_at(step: &'static str) -> impl Fn(io::Error) -> SwapError {
     move |error| SwapError::Io { step, error }
 }
 
-fn old_of(entry: &Path) -> PathBuf {
+fn with_suffix(entry: &Path, suffix: &str) -> PathBuf {
     let mut name = entry.as_os_str().to_owned();
-    name.push(OLD_SUFFIX);
+    name.push(suffix);
     PathBuf::from(name)
+}
+
+fn old_of(entry: &Path) -> PathBuf {
+    with_suffix(entry, OLD_SUFFIX)
+}
+
+/// Take the entry at `path` out of the way: remove it, or — a running
+/// program cannot be removed on Windows, but it can be renamed — move it
+/// to `<entry>.rejected`.
+fn take_out(path: &Path) -> io::Result<()> {
+    let Err(refused) = remove_if_present(path) else { return Ok(()) };
+    let rejected = with_suffix(path, REJECTED_SUFFIX);
+    let _ = fs::remove_file(&rejected);
+    fs::rename(path, &rejected).map_err(|_| refused)
+}
+
+/// Remove the `.rejected` files that can be removed by now.
+fn remove_rejected(install: &Path, entries: &[&str]) {
+    for entry in entries {
+        let _ = fs::remove_file(with_suffix(&install.join(entry), REJECTED_SUFFIX));
+    }
 }
 
 /// The lock. Released when dropped — and by the system when the process
@@ -238,6 +267,7 @@ pub fn replace_all(swap: &Swap) -> (Vec<(String, Outcome)>, Option<(String, Swap
         Ok(lock) => lock,
         Err(e) => return (done, Some((swap.entries.first().copied().unwrap_or_default().to_string(), e))),
     };
+    remove_rejected(swap.install, swap.entries);
     builds.sort_by_key(|(entry, _)| !old_of(&swap.install.join(entry)).exists());
     for (entry, new_build) in &builds {
         match replace_locked(swap, entry, new_build) {
@@ -281,10 +311,16 @@ fn replace_locked(swap: &Swap, entry: &str, new_build: &[u8]) -> Result<Outcome,
                 return Ok(Outcome { change: Change::Finished, old_file_pending, launcher_version: Some(version) });
             }
         }
-        remove_if_present(&path).map_err(io_at("removing the unfinished entry"))?;
+        take_out(&path).map_err(io_at("removing the unfinished entry"))?;
         fs::rename(&old, &path).map_err(io_at("putting the earlier build back"))?;
     } else if is_new_build() {
-        return Ok(Outcome { change: Change::AlreadyCurrent, old_file_pending: false, launcher_version: None });
+        // The same bytes are not enough: it must also start the product
+        // and be the expected version. If it does not, it goes through the
+        // whole procedure like any other build (which puts a fresh copy
+        // in place, or refuses the new build for what it is).
+        if let Ok(version) = verify(swap, &path) {
+            return Ok(Outcome { change: Change::AlreadyCurrent, old_file_pending: false, launcher_version: Some(version) });
+        }
     }
 
     // 2. Move the current build aside. A running entry can be renamed.
@@ -297,7 +333,8 @@ fn replace_locked(swap: &Swap, entry: &str, new_build: &[u8]) -> Result<Outcome,
     stage(Stage::AfterRename)?;
 
     // From here on a failure puts the earlier build back.
-    let put_back = || remove_if_present(&path).is_ok() && (!had_old || fs::rename(&old, &path).is_ok());
+    // The refused build never stays in place (`take_out`).
+    let put_back = || take_out(&path).is_ok() && (!had_old || fs::rename(&old, &path).is_ok());
 
     // 3. The new build, flushed to disk.
     let copied = (|| {
@@ -369,6 +406,7 @@ impl fmt::Display for Recovered {
 /// left over). `Err(Busy)`: a replacement is running right now — its
 /// files are not leftovers.
 pub fn recover(install: &Path, entries: &[&str], probe: Probe) -> Result<Vec<(String, Recovered)>, SwapError> {
+    remove_rejected(install, entries);
     if !entries.iter().any(|entry| old_of(&install.join(entry)).exists()) {
         return Ok(Vec::new());
     }
@@ -383,7 +421,7 @@ pub fn recover(install: &Path, entries: &[&str], probe: Probe) -> Result<Vec<(St
         let what = match probe(&path) {
             Ok(_) if remove_if_present(&old).is_ok() => Recovered::Kept,
             Ok(_) => Recovered::KeptOldFilePending,
-            Err(why) => match remove_if_present(&path).and_then(|()| fs::rename(&old, &path)) {
+            Err(why) => match take_out(&path).and_then(|()| fs::rename(&old, &path)) {
                 Ok(()) => Recovered::PutBack { why },
                 Err(e) => Recovered::Failed { error: e.to_string() },
             },
@@ -549,7 +587,7 @@ mod tests {
         rig.replace_all();
         let (done, failed) = rig.replace_all();
         assert!(failed.is_none());
-        let current = Outcome { change: Change::AlreadyCurrent, old_file_pending: false, launcher_version: None };
+        let current = Outcome { change: Change::AlreadyCurrent, old_file_pending: false, launcher_version: Some("L2".into()) };
         assert_eq!(done, [("btw.exe".to_string(), current.clone()), ("bt.exe".to_string(), current)]);
         assert_eq!(rig.state(), BOTH_L2);
     }
@@ -700,6 +738,52 @@ mod tests {
         let (_, error) = failed.unwrap();
         assert!(matches!(&error, SwapError::NotVerified { why, restored: true } if why == "it reports launcher vL3, not vL2"), "{error}");
         assert_eq!(rig.state(), BOTH_L1);
+    }
+
+    /// The entry in place and the "new" build are the same bytes — but not
+    /// the version that was asked for. Same bytes are not a success.
+    #[test]
+    fn an_entry_identical_to_a_new_build_of_the_wrong_version_is_not_a_success() {
+        let rig = Rig::new();
+        for entry in ENTRIES {
+            fs::write(rig.new_builds().join(entry), build("L1")).unwrap();
+        }
+        let (done, failed) = rig.replace_all();
+        assert!(done.is_empty(), "{done:?}");
+        let (_, error) = failed.unwrap();
+        assert!(matches!(&error, SwapError::NotVerified { why, restored: true } if why == "it reports launcher vL1, not vL2"), "{error}");
+        assert_eq!(rig.state(), BOTH_L1);
+    }
+
+    /// The entry in place has the new build's bytes but does not start the
+    /// product (here: the probe refuses it; on Unix, a lost permission to
+    /// execute). It is put in place afresh, not reported as fine.
+    #[test]
+    fn an_entry_identical_to_the_new_build_that_does_not_start_is_replaced() {
+        let rig = Rig::new();
+        rig.replace_all();
+        let refused = std::cell::Cell::new(true);
+        let probe = |entry: &Path| {
+            if entry.ends_with("bt.exe") && refused.replace(false) {
+                return Err("it cannot be started: Permission denied".to_string());
+            }
+            fake_probe(entry)
+        };
+        let (install, new) = (rig.install(), rig.new_builds());
+        let swap = Swap { install: &install, new_builds: &new, entries: ENTRIES, expect_version: Some("L2"), probe: &probe, at: &|_, _| true };
+        assert_eq!(replace_entry(&swap, "bt.exe").unwrap(), replaced("L2"));
+        assert_eq!(rig.state(), BOTH_L2);
+    }
+
+    #[test]
+    fn rejected_leftovers_are_removed_when_they_can_be() {
+        let rig = Rig::new();
+        fs::write(rig.install().join("bt.exe.rejected"), build("L9")).unwrap();
+        assert!(rig.recover().is_empty());
+        assert_eq!(rig.state(), BOTH_L1);
+        fs::write(rig.install().join("btw.exe.rejected"), build("L9")).unwrap();
+        assert!(rig.replace_all().1.is_none());
+        assert_eq!(rig.state(), BOTH_L2);
     }
 
     #[test]

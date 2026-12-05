@@ -96,10 +96,13 @@ impl Install {
         self.bt().args(args).envs(vars.iter().copied()).stdin(Stdio::null()).output().unwrap()
     }
 
+    /// Every start the stand-in has reported completely (a report still
+    /// being written — no `end` line yet — is not listed).
     fn started(&self) -> Vec<Started> {
         let text = fs::read_to_string(&self.report).unwrap_or_default();
+        let complete = text.rfind("end\n").map(|at| &text[..at]).unwrap_or("");
         let mut all: Vec<Started> = Vec::new();
-        for line in text.lines() {
+        for line in complete.lines() {
             if let Some(pid) = line.strip_prefix("launch pid=") {
                 all.push(Started { pid: pid.parse().unwrap(), exe: String::new(), args: vec![], vars: HashMap::new(), ctrl_c_ignored: String::new() });
                 continue;
@@ -274,11 +277,14 @@ fn the_exit_code_passes_through_untouched() {
         codes.extend([256, 0x4000_0000, 0xC000_0005, 0xFFFF_FFFF]);
     }
     for expected in codes {
+        let before = install.started().len();
         let output = install.run(&[], &[("STUB_EXIT", &expected.to_string())]);
         assert_eq!(code(&output) as u32, expected);
+        // One start, of slot a — whatever the code; b is never tried.
+        let started = install.started();
+        assert_eq!(started.len(), before + 1, "exit {expected}: {started:?}");
+        assert_eq!(started[before].slot(), "a", "exit {expected}");
     }
-    // Every one of them was one start of slot a; b was never tried.
-    assert!(install.started().iter().all(|s| s.slot() == "a"));
 }
 
 #[test]
@@ -635,9 +641,8 @@ fn ctrl_c_reaches_the_product_and_bt_passes_its_exit_code_on() {
     fn wait_for_start(install: &Install) -> Started {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            // The report is complete once its last line is there.
-            if fs::read_to_string(&install.report).unwrap_or_default().ends_with("end\n") {
-                return install.started().pop().unwrap();
+            if let Some(product) = install.started().pop() {
+                return product;
             }
             assert!(Instant::now() < deadline, "the product did not start");
             std::thread::sleep(Duration::from_millis(20));

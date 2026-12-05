@@ -12,7 +12,10 @@
 //! * `--replace-launcher <dir>` — replace the install's entry binaries
 //!   (`bt`, `btw.exe`) with the builds in that directory, one at a time,
 //!   and exit (BT-001 FR-9). With `--expect-launcher-version <v>` the new
-//!   entries must report that version.
+//!   entries must report that version. If no entry works any more (Unix
+//!   has only `bt`, and a replacement killed half-way can leave it
+//!   missing), run this from the slot directly:
+//!   `<install>/slots/<slot>/browser-terminal --replace-launcher <dir>`.
 //! * `--dev-trim-scrollback <cap>` — DEVELOPMENT ONLY. Trim stdin to stdout
 //!   with the scrollback algorithm and exit (Node/Rust parity check,
 //!   BT-003 NFR-1).

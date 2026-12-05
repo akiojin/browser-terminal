@@ -19,7 +19,7 @@ until the later phases land.
 cd rust
 cargo build
 cargo test
-cargo run -- --config <path-to-config.toml>
+cargo run -- --config <path-to-config.toml>      # the product (`default-run`)
 ```
 
 Without `--config` the server reads the same file as the Node server
@@ -338,6 +338,27 @@ it (probe), remove `.old`. A new build that does not start the product is
 taken out again. `.old` that cannot be removed because the old entry is
 still running (always the case for `bt.exe` when the command runs through
 it) is a completed replacement; a later start removes the file.
+
+**When no entry works.** Windows has two entries and the procedure keeps
+one of them working at every moment. Unix has only `bt`: a replacement
+killed between the rename and the end of the copy leaves `bt` missing or
+incomplete (with `bt.old` beside it). The product does not need an entry
+to run — start it from its slot (the slot named on the first line of
+`<install>/selection`):
+
+```
+<install>/slots/<slot>/browser-terminal --replace-launcher <dir>
+```
+
+That run puts `bt.old` back first and then replaces `bt` as usual; it
+needs nothing but the new build in `<dir>`. Starting the product from the
+slot without arguments (the server) also puts `bt.old` back — the earlier
+launcher works again, and `bt --replace-launcher <dir>` can then be run
+whenever convenient. The same two ways work on Windows.
+
+A new build that was refused while somebody was running it cannot be
+removed on Windows; it is renamed to `<entry>.rejected` so that it is
+never the entry, and removed at a later start or replacement.
 
 At its start (after the bind, off the serving path) the product finishes
 what a killed replacement left: an entry with `.old` that starts the

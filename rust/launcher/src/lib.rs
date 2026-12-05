@@ -174,11 +174,14 @@ impl Launch {
 }
 
 /// The directory this launcher is in — the install directory. On Unix the
-/// entry on the PATH may be a link to it.
+/// entry on the PATH may be a link to it, so links are resolved. If that
+/// fails the path is used as it is: on Linux it is resolved already, and
+/// for a `bt` whose own file a launcher replacement has just removed it
+/// can no longer be looked up — its directory is still the install.
 fn own_directory() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     #[cfg(unix)]
-    let exe = std::fs::canonicalize(exe).ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     Some(exe.parent()?.to_path_buf())
 }
 

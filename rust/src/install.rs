@@ -149,6 +149,10 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// the product. `Err` says why it did not (the entry cannot be started,
 /// it ended with an error, no report came, or the report came through a
 /// different entry).
+///
+/// A probe that times out ends the entry it started; a product that the
+/// GUI entry started and that never answered is not tracked and is left to
+/// end by itself (probe mode does nothing but write the answer and exit).
 pub fn probe_entry(entry: &Path, timeout: Duration) -> Result<ProbeReport, String> {
     static N: AtomicUsize = AtomicUsize::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -162,6 +166,13 @@ pub fn probe_entry(entry: &Path, timeout: Duration) -> Result<ProbeReport, Strin
 fn probe_into(entry: &Path, report: &Path, timeout: Duration) -> Result<ProbeReport, String> {
     let mut command = Command::new(entry);
     command.arg(layout::PROBE_ARG).arg(report).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // What a launcher told THIS process must not reach the child: a real
+    // launcher sets all of it afresh, and anything else that answers (the
+    // product itself, put where an entry should be) must not look as if a
+    // launcher had started it.
+    for name in [names::LAUNCHER_VERSION, names::LAUNCHER_ENTRY, names::LAUNCH_ID, names::LAUNCH_SLOT, names::LAUNCH_REASON] {
+        command.env_remove(name);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

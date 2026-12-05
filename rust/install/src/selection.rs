@@ -278,6 +278,15 @@ impl fmt::Display for WriteError {
 pub struct Written {
     /// How many times the rename had to be retried.
     pub retries: usize,
+    /// Whether the rename itself is known to be on disk. The record IS
+    /// replaced either way — every reader sees the new one — and its
+    /// content was flushed before the rename; `false` means that a power
+    /// loss right now could still bring the old record back. Unix: the
+    /// directory was synced. Windows: only the classic rename can ask for
+    /// this (`WRITE_THROUGH`); the POSIX-semantics rename cannot, so there
+    /// it is `false`. A caller that must not go on before the commit is
+    /// durable (BT-002 FR-29, FR-39) checks this.
+    pub durable: bool,
 }
 
 /// The points at which a writer can be cut off (tests stop there and leave
@@ -315,9 +324,9 @@ fn write_with(dir: &Path, selection: &Selection, waits_ms: &[u64], stop_at: Opti
     }
     let started = Instant::now();
     let mut retries = 0;
-    loop {
+    let durable = loop {
         match rename_over(&tmp, &target) {
-            Ok(()) => break,
+            Ok(durable) => break durable,
             Err(e) if retries < waits_ms.len() && worth_another_rename(&e) => {
                 sleep(Duration::from_millis(waits_ms[retries]));
                 retries += 1;
@@ -327,11 +336,11 @@ fn write_with(dir: &Path, selection: &Selection, waits_ms: &[u64], stop_at: Opti
                 return Err(WriteError::Rename { error, retries, waited: started.elapsed() });
             }
         }
-    }
+    };
     if stop_at == Some(Stage::Renamed) {
         return Err(interrupted());
     }
-    Ok(Written { retries })
+    Ok(Written { retries, durable })
 }
 
 /// The whole content into the temporary file, flushed to disk and closed.
@@ -363,26 +372,29 @@ fn worth_another_rename(e: &io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// Rename `tmp` over `target`. `Ok(durable)`: the record is replaced;
+/// `durable` says whether the rename itself is known to be on disk (see
+/// [`Written::durable`]).
 #[cfg(not(windows))]
-fn rename_over(tmp: &Path, target: &Path) -> io::Result<()> {
+fn rename_over(tmp: &Path, target: &Path) -> io::Result<bool> {
     fs::rename(tmp, target)?;
-    // The rename is a change to the directory: make that durable too.
-    if let Some(dir) = target.parent() {
-        if let Ok(dir) = fs::File::open(dir) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+    // The rename is a change to the directory: that has to reach the disk
+    // too. A directory that cannot be opened for it (no read permission)
+    // or synced is not an undone rename — it is a commit of unknown
+    // durability, and reported as that.
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok(fs::File::open(dir).and_then(|dir| dir.sync_all()).is_ok())
 }
 
 #[cfg(windows)]
-fn rename_over(tmp: &Path, target: &Path) -> io::Result<()> {
+fn rename_over(tmp: &Path, target: &Path) -> io::Result<bool> {
     match windows::rename_posix(tmp, target) {
+        Ok(()) => Ok(false),
         // A file system without POSIX-semantics rename (not NTFS): the
-        // classic replacing rename. It can be refused by any open handle;
-        // the retry budget is the same.
-        Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87)) => windows::rename_classic(tmp, target),
-        other => other,
+        // classic replacing rename, written through. It can be refused by
+        // any open handle; the retry budget is the same.
+        Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87)) => windows::rename_classic(tmp, target).map(|()| true),
+        Err(e) => Err(e),
     }
 }
 
@@ -644,12 +656,31 @@ mod tests {
         let dir = Dir::new();
         for (confirmed, previous) in [AB, CA, (Slot::B, None)] {
             let s = sel(confirmed, previous);
-            assert_eq!(write(&dir.0, &s).unwrap(), Written { retries: 0 });
+            assert_eq!(write(&dir.0, &s).unwrap(), Written { retries: 0, durable: cfg!(unix) });
             assert_eq!(read(&dir.0).unwrap(), s);
             assert_eq!(dir.record_bytes(), s.encode().as_bytes());
             // Nothing but the record is left behind.
             assert_eq!(dir.files(), [FILE_NAME]);
         }
+    }
+
+    /// Unix: the directory can be written to but not opened for reading,
+    /// so the rename cannot be synced. The record is replaced — and the
+    /// write says that it does not know whether that is on disk yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_that_cannot_be_synced_is_a_commit_reported_as_not_durable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new();
+        assert!(write(&dir.0, &sel(Slot::A, Some(Slot::B))).unwrap().durable);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o300)).unwrap();
+        // Root opens anything; then there is nothing to observe here.
+        let unreadable = fs::File::open(&dir.0).is_err();
+        let written = write(&dir.0, &sel(Slot::C, Some(Slot::A)));
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(written.unwrap(), Written { retries: 0, durable: !unreadable });
+        assert_eq!(read(&dir.0).unwrap(), sel(Slot::C, Some(Slot::A)));
+        assert_eq!(dir.files(), [FILE_NAME]);
     }
 
     #[test]
@@ -727,7 +758,7 @@ mod tests {
                     assert!(dir.files().contains(&temp), "{stage:?}: {:?}", dir.files());
                     // The leftover is never taken for a record, and the next
                     // write is not disturbed by it.
-                    assert_eq!(write(&dir.0, &new).unwrap(), Written { retries: 0 });
+                    assert_eq!(write(&dir.0, &new).unwrap(), Written { retries: 0, durable: cfg!(unix) });
                     assert_eq!(read(&dir.0).unwrap(), new);
                     assert_eq!(dir.files(), [FILE_NAME]);
                 }
@@ -752,12 +783,13 @@ mod tests {
         write(&dir.0, &old).unwrap();
         let held = hold_exclusively(&dir.0.join(FILE_NAME));
 
-        let started = Instant::now();
         let err = write(&dir.0, &sel(Slot::C, Some(Slot::A))).unwrap_err();
         let WriteError::Rename { error, retries, waited } = &err else { panic!("{err}") };
         assert_eq!(*retries, WRITE_RETRIES);
         assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)), "{error}");
-        assert!(*waited >= Duration::from_millis(1800) && started.elapsed() < Duration::from_millis(4000), "{waited:?}");
+        // The whole budget, and not much more (the time spent on the
+        // renames themselves).
+        assert!(*waited >= Duration::from_millis(1800) && *waited < Duration::from_millis(3500), "{waited:?}");
         assert!(err.to_string().starts_with("rename os_error="), "{err}");
 
         // A reader is refused as well while the holder is there: an error
@@ -807,7 +839,7 @@ mod tests {
         let dir = Dir::new();
         write(&dir.0, &sel(Slot::A, Some(Slot::B))).unwrap();
         let reader = fs::File::open(dir.0.join(FILE_NAME)).unwrap();
-        assert_eq!(write(&dir.0, &sel(Slot::C, Some(Slot::A))).unwrap(), Written { retries: 0 });
+        assert_eq!(write(&dir.0, &sel(Slot::C, Some(Slot::A))).unwrap(), Written { retries: 0, durable: cfg!(unix) });
         assert_eq!(read(&dir.0).unwrap(), sel(Slot::C, Some(Slot::A)));
         // The open handle still shows the record it opened, whole.
         let mut old = String::new();

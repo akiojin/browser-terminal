@@ -227,7 +227,12 @@ fn the_product_runs_through_bt_with_its_stdio_and_exit_code() {
     let install = Install::new();
     let run = |program: &Path, args: &[&str], input: &str| {
         let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        // A product that refuses its arguments ends without reading its
+        // input: the pipe may be closed before everything is written.
+        match child.stdin.take().unwrap().write_all(input.as_bytes()) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("writing the input: {e}"),
+            _ => {}
+        }
         child.wait_with_output().unwrap()
     };
     let input = "行1\r\n行2 日本語\r\n".repeat(50);
@@ -332,9 +337,20 @@ fn an_entry_is_replaced_while_the_old_one_is_running_a_product() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // The product is up (waiting for its input) once the launcher has
-    // logged the start; on Unix bt has become the product by then.
-    wait_for("the old entry to start the product", || install.log().contains("phase=before"));
+    // The product must be running (waiting for its input) before the
+    // replacement starts. Windows: the launcher has logged that the
+    // process exists. Linux: the process we started has become the product.
+    // Elsewhere there is nothing to observe but the log line before the exec.
+    let product_runs = || {
+        if cfg!(windows) {
+            return install.log().contains("phase=started");
+        }
+        match fs::read_link(format!("/proc/{}/exe", running.id())) {
+            Ok(exe) => exe.ends_with(Path::new("slots").join("a").join(layout::PRODUCT_FILE)),
+            Err(_) => !Path::new("/proc/self/exe").exists() && install.log().contains("phase=before"),
+        }
+    };
+    wait_for("the old entry to start the product", product_runs);
     std::thread::sleep(Duration::from_millis(300));
 
     let output = install.replace(&launcher_build(L2), &[]);
@@ -362,6 +378,7 @@ fn an_entry_is_replaced_while_the_old_one_is_running_a_product() {
 /// two), and running the command again ends with the new launcher
 /// everywhere and nothing left over.
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "cutting the command off needs BT_DEBUG_SWAP_DIE_AT, which only debug builds have")]
 fn a_replacement_killed_at_any_stage_leaves_a_working_entry_and_converges() {
     for entry in ENTRY_FILES {
         for stage in STAGES {
@@ -455,6 +472,81 @@ fn a_new_build_of_the_wrong_version_is_taken_out_again() {
     assert_eq!(install.entry_files(), all_entries());
 }
 
+/// The product itself, put where an entry should be, is not a launcher —
+/// also when the command runs through a real launcher and so carries a
+/// launcher's variables itself.
+#[test]
+fn the_product_in_an_entrys_place_is_not_taken_for_a_launcher() {
+    let install = Install::new();
+    let not_launchers = install.dir.join("not-launchers");
+    fs::create_dir_all(&not_launchers).unwrap();
+    for entry in ENTRY_FILES {
+        fs::copy(PRODUCT, not_launchers.join(entry)).unwrap();
+    }
+    let output = Command::new(install.dir.join(BT)).arg("--replace-launcher").arg(&not_launchers).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("NOT replaced: the new build did not start the product"), "{stderr}");
+    assert!(stderr.contains("the product answered, but not through a launcher"), "{stderr}");
+    assert!(stderr.contains("the earlier build is back in place"), "{stderr}");
+    assert_eq!(install.versions(), ok(&[L1; 2][..ENTRY_FILES.len()]));
+    assert_eq!(install.entry_files(), all_entries());
+}
+
+/// Windows: a new build that is refused while someone is running it cannot
+/// be removed. It is moved out of the entry's place all the same, and the
+/// earlier build comes back; the leftover goes once nobody runs it.
+#[cfg(windows)]
+#[test]
+fn a_refused_new_build_that_is_running_does_not_stay_in_place() {
+    use browser_terminal::launcher_swap::{self, Stage, Swap, SwapError};
+    use std::cell::RefCell;
+    let install = Install::new();
+    // "New" builds of the wrong version (L1 with other bytes).
+    let wrong = install.dir.join("wrong-builds");
+    fs::create_dir_all(&wrong).unwrap();
+    for entry in ENTRY_FILES {
+        fs::copy(launcher_build(L1).join(entry), wrong.join(entry)).unwrap();
+        fs::OpenOptions::new().append(true).open(wrong.join(entry)).unwrap().write_all(b"\0other bytes").unwrap();
+    }
+    // Once the new bt.exe is in place — before it is checked — someone
+    // starts it, and it keeps running.
+    let running: RefCell<Option<Child>> = RefCell::new(None);
+    let at = |entry: &str, stage: Stage| {
+        if entry == "bt.exe" && stage == Stage::AfterCopy {
+            let child = Command::new(install.dir.join("bt.exe"))
+                .args(["--dev-trim-scrollback", "8"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            *running.borrow_mut() = Some(child);
+        }
+        true
+    };
+    let probe = |entry: &Path| probe_entry(entry, Duration::from_secs(30));
+    let swap = Swap { install: &install.dir, new_builds: &wrong, entries: ENTRY_FILES, expect_version: Some(L2), probe: &probe, at: &at };
+    let refused = launcher_swap::replace_entry(&swap, "bt.exe").unwrap_err();
+    assert!(matches!(&refused, SwapError::NotVerified { restored: true, .. }), "{refused}");
+
+    // The earlier build is the entry again, whole; the refused one is
+    // aside, still running.
+    assert_eq!(fs::read(install.dir.join("bt.exe")).unwrap(), fs::read(launcher_build(L1).join("bt.exe")).unwrap());
+    assert_eq!(install.entry_files(), ["bt.exe", "bt.exe.rejected", "btw.exe"]);
+    assert_eq!(install.versions(), ok(&[L1, L1]));
+    // Nothing for the recovery at a start to mistake for a finished
+    // replacement: there is no .old.
+    assert!(launcher_swap::recover(&install.dir, ENTRY_FILES, &probe).unwrap().is_empty());
+    assert_eq!(install.entry_files(), ["bt.exe", "bt.exe.rejected", "btw.exe"]);
+
+    // Its user is done: the leftover goes at the next opportunity.
+    let mut child = running.borrow_mut().take().unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(launcher_swap::recover(&install.dir, ENTRY_FILES, &probe).unwrap().is_empty());
+    assert_eq!(install.entry_files(), all_entries());
+}
+
 #[test]
 fn a_missing_new_build_refuses_before_anything_is_touched() {
     let install = Install::new();
@@ -494,6 +586,9 @@ struct Server {
     lines: mpsc::Receiver<String>,
     seen: Vec<String>,
     install_dir: PathBuf,
+    /// The length of `launcher.log` when this server was started: what
+    /// the launcher logged before that is about other processes.
+    log_start: usize,
 }
 
 impl Server {
@@ -504,6 +599,7 @@ impl Server {
         fs::create_dir_all(&config_dir).unwrap();
         let config = config_dir.join("config.toml");
         fs::write(&config, format!("port = {port}\ntoken = \"test-token\"\nbind = \"127.0.0.1\"\n")).unwrap();
+        let log_start = install.log().len();
         let mut child = Command::new(install.dir.join(entry))
             .arg("--config")
             .arg(&config)
@@ -522,7 +618,7 @@ impl Server {
                 }
             });
         }
-        Server { child, lines, seen: Vec::new(), install_dir: install.dir.clone() }
+        Server { child, lines, seen: Vec::new(), install_dir: install.dir.clone(), log_start }
     }
 
     /// Read the output until a line contains `needle`.
@@ -540,10 +636,14 @@ impl Server {
         }
     }
 
-    /// The product processes the launcher logged as started.
-    fn product_pids(&self) -> Vec<u32> {
+    /// The product this server's entry started, once the launcher has
+    /// logged it (Windows; on Unix the entry becomes the product and
+    /// nothing is logged). Only lines written since this server was
+    /// started, by the entry process this server started, count.
+    fn product_pid(&self) -> Option<u32> {
         let log = fs::read_to_string(self.install_dir.join(layout::LAUNCHER_LOG)).unwrap_or_default();
-        log.lines().filter_map(|l| l.split("product_pid=").nth(1)?.trim().parse().ok()).collect()
+        let ours = format!(" pid={} ", self.child.id());
+        log.get(self.log_start..)?.lines().filter(|l| l.contains(&ours)).find_map(|l| l.split("product_pid=").nth(1)?.trim().parse().ok())
     }
 }
 
@@ -551,8 +651,15 @@ impl Drop for Server {
     fn drop(&mut self) {
         // Windows: the entry is a separate process (or gone already); the
         // product is the one the launcher logged. Unix: bt is the product.
-        for pid in self.product_pids() {
-            kill_pid(pid);
+        if cfg!(windows) {
+            // The launcher logs the product right after creating it.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.product_pid().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if let Some(pid) = self.product_pid() {
+                kill_pid(pid);
+            }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -565,6 +672,7 @@ fn set_age(path: &Path, age: Duration) {
 }
 
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "cutting the command off needs BT_DEBUG_SWAP_DIE_AT, which only debug builds have")]
 fn the_product_says_how_it_was_launched_and_cleans_up_at_its_start() {
     let install = Install::new();
     // Left by interrupted writers of the record: one long ago, one just now.
@@ -622,6 +730,7 @@ fn a_product_started_from_the_previous_version_says_so() {
 /// earlier launcher back.
 #[cfg(windows)]
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "cutting the command off needs BT_DEBUG_SWAP_DIE_AT, which only debug builds have")]
 fn a_product_started_through_the_other_entry_undoes_an_unfinished_replacement() {
     for stage in ["after-rename", "mid-copy"] {
         let install = Install::new();
@@ -633,7 +742,7 @@ fn a_product_started_through_the_other_entry_undoes_an_unfinished_replacement() 
 
         let server = Server::start(&install, "btw.exe");
         wait_for("the product to put the earlier bt.exe back", || install.entry_files() == all_entries());
-        wait_for("the product to be logged", || !server.product_pids().is_empty());
+        wait_for("the product to be logged", || server.product_pid().is_some());
         drop(server);
         assert_eq!(install.versions(), [Ok(L2.to_string()), Ok(L1.to_string())], "{stage}: btw.exe, bt.exe");
         // …and the replacement can then be run to its end.
@@ -645,6 +754,7 @@ fn a_product_started_through_the_other_entry_undoes_an_unfinished_replacement() 
 /// A product that starts while a replacement is running leaves its files
 /// alone (they are not leftovers).
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "cutting the command off needs BT_DEBUG_SWAP_DIE_AT, which only debug builds have")]
 fn a_product_starting_during_a_replacement_does_not_interfere() {
     let install = Install::new();
     let killed = install.replace(&launcher_build(L2), &[("BT_DEBUG_SWAP_DIE_AT", &format!("{BT}:after-copy"))]);

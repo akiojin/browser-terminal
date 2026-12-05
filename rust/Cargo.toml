@@ -3,6 +3,8 @@ name = "browser-terminal"
 version = "0.5.0"
 edition = "2021"
 publish = false
+# `cargo run` in this workspace means the product, not a launcher binary.
+default-run = "browser-terminal"
 description = "browser-terminal server (Rust replacement, Phase 1)"
 license = "MIT"
 
