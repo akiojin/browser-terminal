@@ -1978,7 +1978,14 @@ function connect() {
   // multi-byte sequence from the previous connection into this replay.
   const decoder = new TextDecoder("utf-8");
   setStatus("connecting…", null);
-  sock.onopen = () => { setStatus("connected", true); const m = measure(); sendResize(m.cols, m.rows); requestRender(); ime.focus({ preventScroll: true }); };
+  sock.onopen = () => { setStatus("connected", true); const m = measure(); sendResize(m.cols, m.rows); requestRender();
+    // Do not steal focus from a header control (Issue #78): when a
+    // session switch is driven from the select, keystrokes still in
+    // flight belong to it. Focusing the IME textarea here retargets
+    // the tail of the option's label into the terminal.
+    const ae = document.activeElement;
+    if (!ae || (ae.tagName !== "SELECT" && ae.tagName !== "INPUT" && ae.tagName !== "BUTTON")) ime.focus({ preventScroll: true });
+  };
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
