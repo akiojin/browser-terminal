@@ -2,11 +2,13 @@
 // ui.html, unchanged — in a real browser, create a session, type, and read
 // what the page actually rendered (the DOM text of the terminal rows).
 //
-// U09 onwards: the session tabs and the past sessions (Issue #72; BT-003
-// FR-21..FR-31) — create, switch, close, reopen, delete, and a restart.
+// U08 onwards: the session tabs and the past sessions (Issue #72; BT-003
+// FR-21..FR-33) — create, switch (with the input guard of Issue #78),
+// a shell that exits, close, reopen, delete, and a restart.
 // The Node server has no past sessions (the slice-2 protocol); there the
-// same checks assert that the page still works: the button is hidden and
-// the tab's × ends the session through DELETE /sessions/:id.
+// same checks assert that the page still works: the button is hidden, the
+// tab of an exited shell stays (marked exited), and the tab's × ends the
+// session through DELETE /sessions/:id.
 //
 // The Japanese checks compare the rendered string itself. Garbled output is
 // still valid UTF-8 (spike S5), so "it decoded" proves nothing.
@@ -320,12 +322,6 @@ const UI_CHECKS = [
     },
   },
   {
-    id: 'U08', title: 'the page raised no script errors',
-    async run({ pageErrors }) {
-      assertEq(pageErrors, [], 'page errors');
-    },
-  },
-  {
     id: 'U09', title: 'tabs: the session is a tab — name, live state, active; the title names it; no listbox, no Kill control',
     async run({ page, id }) {
       const list = await waitTabs(page, (t) => t.length === 1 && t[0].active);
@@ -375,7 +371,77 @@ const UI_CHECKS = [
     },
   },
   {
-    id: 'U12', title: 'tabs: a shell that exits on its own stays an open tab, marked exited — without a reload',
+    // Issue #78. Listed after the tab checks it builds on (two tabs, the
+    // second one attached); the id is the one the check has had since the
+    // session listbox.
+    id: 'U08', title: 'switching tabs does not leak a tab\'s label or stray text into the terminal (#78)',
+    async run({ page, id, id2 }) {
+      const focusedTab = () => page.evaluate(() => {
+        const el = document.activeElement && document.activeElement.closest('#tabs .tab');
+        return el ? el.dataset.id : null;
+      });
+      const leaked = async (text) => (await allLines(page)).filter((l) => l.includes(text));
+      const label = (await tabs(page)).find((t) => t.id === id).text;
+
+      // The realistic path: the terminal has the focus, then the tab strip
+      // is operated by keyboard — the tab's label typed at it, confirmed
+      // with Enter. However much of that the browser lets stray into the
+      // input path, none of it may reach either terminal.
+      await page.click('#termwrap');
+      await page.focus(`#tabs .tab[data-id="${id}"]`);
+      await page.keyboard.type(label, { delay: 20 });
+      await page.keyboard.press('Enter');
+      await attached(page, id);
+      await sleep(800);
+      const fragment = label.slice(1); // "hell-1": what leaked in the field
+      assertEq(await leaked(fragment), [], `lines of the destination terminal holding ${JSON.stringify(fragment)}`);
+      // The attach did not take the focus away from the tab strip (the
+      // steal was the leak's second half).
+      assertEq(await focusedTab(), id, 'the focused tab after a keyboard switch');
+
+      // The strip by arrow keys: the focus moves without switching, Enter
+      // selects. Nothing of it reaches a terminal either.
+      await page.keyboard.press('ArrowRight');
+      assertEq([await focusedTab(), await page.evaluate(() => sessionId)], [id2, id], 'ArrowRight moves the focus, not the session');
+      await page.keyboard.type(label, { delay: 20 });
+      await page.keyboard.press('Enter');
+      await attached(page, id2);
+      await sleep(800);
+      assertEq(await leaked(fragment), [], `lines of the second terminal holding ${JSON.stringify(fragment)}`);
+      assertEq(await focusedTab(), id2, 'the focused tab after the arrow-key switch');
+      await page.keyboard.press('ArrowLeft');
+      assertEq(await focusedTab(), id, 'ArrowLeft moves the focus back');
+
+      // The invariant, deterministically: text landing in the IME textarea
+      // in the same task as the switch (before the attach settles) is
+      // dropped — typed or composed — the textarea is left empty, and the
+      // next genuine typing does not flush it into the attached session.
+      await page.evaluate((want) => {
+        Array.from(document.querySelectorAll('#tabs .tab')).find((el) => el.dataset.id === want).click();
+        const imeEl = document.getElementById('ime');
+        imeEl.value = 'LEAKPROBE78';
+        imeEl.dispatchEvent(new Event('input'));
+        imeEl.dispatchEvent(new CompositionEvent('compositionstart'));
+        imeEl.value = 'LEAKCOMP78';
+        imeEl.dispatchEvent(new CompositionEvent('compositionend', { data: 'LEAKCOMP78' }));
+      }, id);
+      await attached(page, id);
+      await sleep(500);
+      assertEq(await page.evaluate(() => document.getElementById('ime').value), '', 'the IME textarea after the switch');
+      await page.click('#termwrap');
+      await type(page, 'echo AFTERSWITCH');
+      assert(await waitRows(page, (x) => x.includes('AFTERSWITCH')), 'typing works after the switch');
+      assertEq([...await leaked('LEAKPROBE78'), ...await leaked('LEAKCOMP78')], [], 'lines holding the probe text');
+      // Back to the second tab, where the next check goes on.
+      await page.click(`#tabs .tab[data-id="${id2}"]`);
+      await attached(page, id2);
+      assertEq([...await leaked('LEAKPROBE78'), ...await leaked('LEAKCOMP78'), ...await leaked(fragment)], [],
+        'lines of the second terminal holding stray text');
+      return `no leak of ${JSON.stringify(label)} or the probe text; keyboard switches keep the focus on the tab strip`;
+    },
+  },
+  {
+    id: 'U12', title: 'tabs: a shell that exits closes its tab — the neighbour takes over, no shell is started in its place, the session is a past session',
     async run(ctx) {
       const { page, s, id, id2 } = ctx;
       await page.click('#new');
@@ -384,34 +450,58 @@ const UI_CHECKS = [
       await page.click('#termwrap');
       assert(await waitRows(page, (r) => r.some((l) => /^PS .*>/.test(l))), 'no PowerShell prompt in the third tab');
       await type(page, 'exit');
-      const list = await waitTabs(page, (t) => t.length === 3 && t[2].state === 'exited');
-      assertEq(list.map((t) => [t.id, t.text, t.state]),
-        [[id, 'shell-1', 'live'], [id2, 'shell-2', 'live'], [ctx.id3, 'shell-3 (exited)', 'exited']], 'the tab bar');
-      assertEq((await openSessions(s)).map((x) => [x.id, x.alive]), [[id, true], [id2, true], [ctx.id3, false]], 'the sessions the server has');
+      if ((await pastSessions(s)) === null) {
+        // The slice-2 protocol: the session stays listed, exited, and so
+        // does its tab — until its × ends it for good.
+        const list = await waitTabs(page, (t) => t.length === 3 && t[2].state === 'exited');
+        assertEq(list.map((t) => [t.id, t.text, t.state]),
+          [[id, 'shell-1', 'live'], [id2, 'shell-2', 'live'], [ctx.id3, 'shell-3 (exited)', 'exited']], 'the tab bar');
+        assertEq((await openSessions(s)).map((x) => [x.id, x.alive]), [[id, true], [id2, true], [ctx.id3, false]], 'the sessions the server has');
+        await closeTab(page, ctx.id3);
+        await waitTabs(page, (t) => t.length === 2 && t[1].active);
+        await attached(page, id2);
+        return 'this server keeps the tab of an exited shell, marked exited (slice-2 protocol); its × ends it';
+      }
+      // Without a reload, and without waiting for the list poll to notice.
+      const list = await waitTabs(page, (t) => t.length === 2, 4000);
+      assertEq(list.map((t) => [t.id, t.text, t.state, t.active]),
+        [[id, 'shell-1', 'live', false], [id2, 'shell-2', 'live', true]], 'the tab bar after the exit');
+      await attached(page, id2);
+      await assertShown(page, id2, 'shell-2', 'after the exit');
+      // Nothing took its place: the page's recovery must not open a shell.
+      await sleep(6000); // past the page's list poll and its first reconnect delays
+      assertEq((await openSessions(s)).map((x) => [x.id, x.alive]), [[id, true], [id2, true]], 'the sessions the server has');
+      assertEq((await tabs(page)).map((t) => t.id), [id, id2], 'the tab bar, a poll later');
+      // Kept: a past session, with the exit note at the end of its history.
       const past = await pastSessions(s);
-      if (past) assertEq(past, [], 'past sessions (exiting is not closing)');
+      assertEq(past.map((x) => [x.id, x.name]), [[ctx.id3, 'shell-3']], 'past sessions');
+      const saved = await pollFor(() => readStore(s.dir),
+        (st) => (st.store.past_sessions || []).some((r) => r.id === ctx.id3), 10000);
+      assert(saved.ok, 'the store never showed the exited session as a past session');
+      assertEq(saved.value.store.sessions.map((r) => r.id).sort(), [id, id2].sort(), 'the open tabs in the store');
+      const history = Buffer.from(saved.value.store.past_sessions.find((r) => r.id === ctx.id3).scrollback, 'base64').toString('utf8');
+      assert(history.trimEnd().endsWith('[process exited]\x1b[0m'), `the kept history ends with the exit note: ${JSON.stringify(history.slice(-80))}`);
+      return `${ctx.id3} exited and is a past session`;
     },
   },
   {
     id: 'U13', title: 'tabs: × closes the tab and ends the shell; the next tab takes over; no shell is started in its place; the session is kept as a past session',
     async run(ctx) {
       const { page, s, id, id2, id3 } = ctx;
-      await page.click(`#tabs .tab[data-id="${id2}"]`);
-      await attached(page, id2);
       const pid = await shellPid(page, 'pid13');
       assert(processAlive(pid), `the shell (pid ${pid}) is running before the close`);
       await closeTab(page, id2);
-      const list = await waitTabs(page, (t) => t.length === 2);
-      assertEq(list.map((t) => [t.id, t.active]), [[id, false], [id3, true]], 'the tab bar (the tab to the right is active)');
-      await assertShown(page, id3, 'shell-3', 'after closing the active tab');
+      const list = await waitTabs(page, (t) => t.length === 1);
+      assertEq(list.map((t) => [t.id, t.active]), [[id, true]], 'the tab bar (the remaining tab is active)');
+      await assertShown(page, id, 'shell-1', 'after closing the active tab');
       // The shell is gone as a process, not merely unlisted.
       const deadline = Date.now() + 15000;
       while (processAlive(pid) && Date.now() < deadline) await sleep(100);
       assert(!processAlive(pid), `the shell (pid ${pid}) is still running after its tab was closed`);
       // Nothing took its place: the page's recovery must not open a shell.
       await sleep(6000); // past the page's list poll and its first reconnect delays
-      assertEq((await openSessions(s)).map((x) => x.id), [id, id3], 'the sessions the server has');
-      assertEq((await tabs(page)).map((t) => t.id), [id, id3], 'the tab bar, a poll later');
+      assertEq((await openSessions(s)).map((x) => x.id), [id], 'the sessions the server has');
+      assertEq((await tabs(page)).map((t) => t.id), [id], 'the tab bar, a poll later');
 
       const past = await pastSessions(s);
       const button = await page.evaluate(() => !document.getElementById('past').hidden);
@@ -420,7 +510,7 @@ const UI_CHECKS = [
         return NO_PAST;
       }
       assertEq(button, true, 'the Past sessions button is shown');
-      assertEq(past.map((x) => [x.id, x.name]), [[id2, 'shell-2']], 'past sessions');
+      assertEq(past.map((x) => [x.id, x.name]), [[id2, 'shell-2'], [id3, 'shell-3']], 'past sessions, the most recently closed first');
       assert(past[0].bytes > 0 && past[0].closed_at && past[0].created_at && past[0].last_active_at,
         `the past session keeps its history and times: ${JSON.stringify(past[0])}`);
       // On disk at once (the server is not stopped): open tabs and past
@@ -428,10 +518,10 @@ const UI_CHECKS = [
       const saved = await pollFor(() => readStore(s.dir),
         (st) => Array.isArray(st.store.past_sessions) && st.store.past_sessions.some((r) => r.id === id2), 10000);
       assert(saved.ok, 'the store never showed the closed session as a past session');
-      assertEq(saved.value.store.sessions.map((r) => r.id).sort(), [id, id3].sort(), 'the open tabs in the store');
+      assertEq(saved.value.store.sessions.map((r) => r.id), [id], 'the open tabs in the store');
       assertEq(Object.keys(saved.value.store), ['version', 'sessions', 'past_sessions'], 'top-level keys, in order');
       assertEq(saved.value.store.version, 1, 'format version');
-      const record = saved.value.store.past_sessions[0];
+      const record = saved.value.store.past_sessions.find((r) => r.id === id2);
       assertEq(Object.keys(record), ['id', 'name', 'user_name', 'cwd', 'created_at', 'last_active_at', 'closed_at', 'scrollback'],
         'past record keys, in order');
       assert(Buffer.from(record.scrollback, 'base64').toString('utf8').includes('tabtwo'), 'the stored history holds the tab\'s output');
@@ -439,18 +529,19 @@ const UI_CHECKS = [
     },
   },
   {
-    id: 'U14', title: 'past sessions: the dialog lists the closed session with its name and times, with Reopen and Delete',
-    async run({ page, s, id2 }) {
+    id: 'U14', title: 'past sessions: the dialog lists the closed sessions with their names and times, with Reopen and Delete',
+    async run({ page, s, id2, id3 }) {
       if ((await pastSessions(s)) === null) return NO_PAST;
       await page.click('#past');
-      const dlg = await waitPastDialog(page, (d) => d.open && d.rows.length === 1);
-      assertEq([dlg.rows[0].id, dlg.rows[0].name, dlg.rows[0].buttons], [id2, 'shell-2', ['Reopen', 'Delete']], 'the entry');
+      const dlg = await waitPastDialog(page, (d) => d.open && d.rows.length === 2);
+      assertEq(dlg.rows.map((r) => [r.id, r.name, r.buttons]),
+        [[id2, 'shell-2', ['Reopen', 'Delete']], [id3, 'shell-3', ['Reopen', 'Delete']]], 'the entries, the most recently closed first');
       const time = '\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d';
       assert(new RegExp(`^closed ${time} · created ${time} · last active ${time} · `).test(dlg.rows[0].meta),
         `the entry's times: ${JSON.stringify(dlg.rows[0].meta)}`);
-      assert(/most recently closed sessions are kept/.test(dlg.note), `the dialog states the retention limit: ${JSON.stringify(dlg.note)}`);
+      assert(/kept for 90 days after it was closed/.test(dlg.note), `the dialog states the retention: ${JSON.stringify(dlg.note)}`);
       // A past session is not a tab.
-      assert(!(await tabs(page)).some((t) => t.id === id2), 'the closed session is still a tab');
+      assert(!(await tabs(page)).some((t) => t.id === id2 || t.id === id3), 'a past session is still a tab');
       return dlg.rows[0].meta;
     },
   },
@@ -460,13 +551,13 @@ const UI_CHECKS = [
       const { page, s, id, id2, id3 } = ctx;
       if ((await pastSessions(s)) === null) { ctx.reopened = null; return NO_PAST; }
       await page.click(`#pastlist .prow[data-id="${id2}"] .preopen`);
-      ctx.reopened = await attached(page, null, id3);
+      ctx.reopened = await attached(page, null, id);
       assert(![id, id2, id3].includes(ctx.reopened), `the reopened tab has an id of its own (got ${ctx.reopened})`);
       assertEq((await pastDialog(page)).open, false, 'the dialog closed');
       // Its name and creation time carry over, so it is back in its place.
-      const list = await waitTabs(page, (t) => t.length === 3 && t.some((x) => x.id === ctx.reopened && x.active));
+      const list = await waitTabs(page, (t) => t.length === 2 && t.some((x) => x.id === ctx.reopened && x.active));
       assertEq(list.map((t) => [t.id, t.text, t.state, t.active]),
-        [[id, 'shell-1', 'live', false], [ctx.reopened, 'shell-2', 'live', true], [id3, 'shell-3 (exited)', 'exited', false]], 'the tab bar');
+        [[id, 'shell-1', 'live', false], [ctx.reopened, 'shell-2', 'live', true]], 'the tab bar');
       await assertShown(page, ctx.reopened, 'shell-2', 'after Reopen');
       // The history is back, then the marker, then a shell that answers —
       // another process than the one the close ended.
@@ -478,49 +569,71 @@ const UI_CHECKS = [
       assertEq(count(lines, RESTORE_LINE), 0, 'restore markers (this was not a restart)');
       const old = lines.map((l) => /^pid13=(\d+)$/.exec(l)).find(Boolean);
       assert(old && Number(old[1]) !== pid, `a fresh shell: pid ${pid}, the closed one was ${old && old[1]}`);
-      assertEq(await pastSessions(s), [], 'past sessions after the reopen');
+      assertEq((await pastSessions(s)).map((x) => x.id), [id3], 'past sessions after the reopen');
       assertEq((await openSessions(s)).map((x) => [x.id, x.name, x.alive]),
-        [[id, 'shell-1', true], [ctx.reopened, 'shell-2', true], [id3, 'shell-3', false]], 'the sessions the server has');
+        [[id, 'shell-1', true], [ctx.reopened, 'shell-2', true]], 'the sessions the server has');
       return `reopened as ${ctx.reopened}, fresh shell pid ${pid}`;
     },
   },
   {
-    id: 'U16', title: 'past sessions: Delete removes a past session for good — on the second click, not the first',
+    id: 'U16', title: 'past sessions: Delete removes a past session for good — on the second click, not the first; the focus stays with the dialog',
     async run(ctx) {
       const { page, s, id, id3, reopened } = ctx;
       if ((await pastSessions(s)) === null) return NO_PAST;
       await closeTab(page, reopened);
-      await waitTabs(page, (t) => t.length === 2);
-      assertEq((await pastSessions(s)).map((x) => x.id), [reopened], 'past sessions after closing the reopened tab');
+      await waitTabs(page, (t) => t.length === 1);
+      assertEq((await pastSessions(s)).map((x) => x.id), [reopened, id3], 'past sessions after closing the reopened tab');
       await page.click('#past');
-      await waitPastDialog(page, (d) => d.open && d.rows.length === 1 && d.rows[0].id === reopened);
+      await waitPastDialog(page, (d) => d.open && d.rows.length === 2 && d.rows[0].id === reopened);
       const del = `#pastlist .prow[data-id="${reopened}"] .pdelete`;
-      await page.click(del);
-      // The first click only asks: nothing is deleted yet.
-      const asked = await waitPastDialog(page, (d) => d.rows.length === 1 && d.rows[0].buttons[1] !== 'Delete');
-      assertEq(asked.rows[0].buttons, ['Reopen', 'Delete for good?'], 'the buttons after the first click');
-      assertEq((await pastSessions(s)).map((x) => x.id), [reopened], 'past sessions after the first click');
-      await page.click(del);
-      const after = await waitPastDialog(page, (d) => d.rows.length === 0);
-      assertEq(after.empty, 'No past sessions.', 'the empty dialog');
-      assertEq(await pastSessions(s), [], 'past sessions after the delete');
-      // Gone from the store as well; with none left the file is the plain format again.
+      const focus = () => page.evaluate(() => {
+        const el = document.activeElement;
+        const row = el && el.closest('.prow');
+        return [row ? row.dataset.id : null, el ? el.id || el.className || el.tagName : null];
+      });
+      await page.focus(del);
+      await page.keyboard.press('Enter');
+      // The first one only asks: nothing is deleted yet — and the focus is
+      // on the question, where the second Enter answers it.
+      const asked = await waitPastDialog(page, (d) => d.rows.length === 2 && d.rows[0].buttons[1] !== 'Delete');
+      assertEq(asked.rows[0].buttons, ['Reopen', 'Delete for good?'], 'the buttons after the first Enter');
+      assertEq(await focus(), [reopened, 'pdelete armed'], 'the focus after the first Enter');
+      assertEq((await pastSessions(s)).map((x) => x.id), [reopened, id3], 'past sessions after the first Enter');
+      await page.keyboard.press('Enter');
+      const after = await waitPastDialog(page, (d) => d.rows.length === 1);
+      assertEq(after.rows[0].id, id3, 'the entry that is left');
+      assertEq((await pastSessions(s)).map((x) => x.id), [id3], 'past sessions after the delete');
+      assertEq(await page.evaluate(() => document.getElementById('pastdlg').contains(document.activeElement)), true,
+        'the focus is still inside the dialog after the delete');
+      // The other one too: with none left the file is the plain format again.
+      const del3 = `#pastlist .prow[data-id="${id3}"] .pdelete`;
+      await page.click(del3);
+      await waitPastDialog(page, (d) => d.rows.length === 1 && d.rows[0].buttons[1] !== 'Delete');
+      await page.click(del3);
+      const none = await waitPastDialog(page, (d) => d.rows.length === 0);
+      assertEq(none.empty, 'No past sessions.', 'the empty dialog');
+      assertEq(await pastSessions(s), [], 'past sessions after both deletes');
       const saved = await pollFor(() => readStore(s.dir), (st) => !('past_sessions' in st.store), 10000);
-      assert(saved.ok, 'the deleted session is still in the store');
+      assert(saved.ok, 'the deleted sessions are still in the store');
       assertEq(Object.keys(saved.value.store), ['version', 'sessions'], 'top-level keys with no past sessions');
-      assert(!saved.value.text.includes(reopened), 'the store still mentions the deleted session');
-      assertEq(saved.value.store.sessions.map((r) => r.id).sort(), [id, id3].sort(), 'the open tabs in the store');
-      await page.click('#pastclose');
+      assert(!saved.value.text.includes(reopened) && !saved.value.text.includes(id3), 'the store still mentions a deleted session');
+      assertEq(saved.value.store.sessions.map((r) => r.id), [id], 'the open tabs in the store');
+      // Closed without reopening anything: back to where it was opened from.
+      await page.keyboard.press('Escape');
       assertEq((await pastDialog(page)).open, false, 'the dialog closed');
+      assertEq(await page.evaluate(() => document.activeElement && document.activeElement.id), 'past', 'the focus after closing the dialog');
     },
   },
   {
-    id: 'U17', title: 'restart: exactly the open tabs come back as tabs — the exited one exited; a closed session does not come back',
+    id: 'U17', title: 'restart: exactly the open tabs come back as tabs, each with a shell; a closed session does not come back as a tab',
     async run(ctx) {
-      const { page, id, id3 } = ctx;
-      // One more session, used and then closed: it must not be restored.
+      const { page, id } = ctx;
+      // Two more sessions: one stays open, one is used and then closed.
       await page.click('#new');
-      const closed = await attached(page, null, id3);
+      ctx.keep = await attached(page, null, id);
+      await runInTab(page, "echo ('ke'+'pt')", 'kept');
+      await page.click('#new');
+      const closed = await attached(page, null, ctx.keep);
       await runInTab(page, "echo ('clo'+'sed')", 'closed');
       await closeTab(page, closed);
       await waitTabs(page, (t) => t.length === 2);
@@ -533,22 +646,23 @@ const UI_CHECKS = [
         const saved = await pollFor(() => readStore(ctx.s.dir), (st) => !st.sessions.some((r) => r.id === closed), 10000);
         assert(saved.ok, 'the closed session is still in the store');
       }
-      const before = (await openSessions(ctx.s)).map((x) => [x.id, x.name]);
-      assertEq(before, [[id, 'shell-1'], [id3, 'shell-3']], 'the open tabs before the restart');
+      const names = (await openSessions(ctx.s)).map((x) => x.name);
+      assertEq((await openSessions(ctx.s)).map((x) => x.id), [id, ctx.keep], 'the open tabs before the restart');
 
-      // A hard kill and a new process on the same directory and port.
+      // A hard kill and a new process on the same directory and port: the
+      // product ends the shells here, not their users — the tabs stay.
       const { kind, dir, port } = ctx.s;
       await stopServer(ctx.s, { keep: true });
       ctx.s = await startServer(kind, { dir, port });
       const s = ctx.s;
-      assertEq(s.startup.firstList.map((x) => [x.id, x.name, x.alive]), [[id, 'shell-1', true], [id3, 'shell-3', false]],
+      assertEq(s.startup.firstList.map((x) => [x.id, x.name, x.alive]), [[id, names[0], true], [ctx.keep, names[1], true]],
         'the first list /sessions served after the restart');
 
       await page.goto(`${s.base}/?token=${s.token}&session=${id}`);
       await attached(page, id);
       const list = await waitTabs(page, (t) => t.length > 0 && t.some((x) => x.active));
       assertEq(list.map((t) => [t.id, t.text, t.state, t.active]),
-        [[id, 'shell-1', 'live', true], [id3, 'shell-3 (exited)', 'exited', false]], 'the tab bar after the restart');
+        [[id, names[0], 'live', true], [ctx.keep, names[1], 'live', false]], 'the tab bar after the restart');
       await assertShown(page, id, 'shell-1', 'after the restart');
       const deadline = Date.now() + 15000;
       let lines = [];
@@ -562,12 +676,15 @@ const UI_CHECKS = [
       const markers = count(await allLines(page), RESTORE_LINE);
 
       const past = await pastSessions(s);
+      // The same answer as before the restart: a server that kept past
+      // sessions must still have them (and say so), not a 404.
+      assertEq(past !== null, hadPast, 'GET /past-sessions is answered after the restart as it was before');
       if (past === null) return `2 tabs restored (restore marker lines rendered: ${markers}); the closed session is gone (slice-2 protocol)`;
       // Kept across the restart — as a past session, with no shell.
-      assertEq(past.map((x) => [x.id, x.name]), [[closed, 'shell-4']], 'past sessions after the restart');
+      assertEq(past.map((x) => x.id), [closed], 'past sessions after the restart');
       await page.click('#past');
       const dlg = await waitPastDialog(page, (d) => d.open && d.rows.length === 1);
-      assertEq([dlg.rows[0].id, dlg.rows[0].name], [closed, 'shell-4'], 'the dialog after the restart');
+      assertEq(dlg.rows[0].id, closed, 'the dialog after the restart');
       await page.click('#pastclose');
       ctx.kept = closed;
       return `2 tabs restored (restore marker lines rendered: ${markers}); ${closed} is still a past session`;
@@ -576,8 +693,8 @@ const UI_CHECKS = [
   {
     id: 'U18', title: 'tabs: closing the last tab leaves no session — no shell starts on its own; + starts one again',
     async run(ctx) {
-      const { page, s, id, id3 } = ctx;
-      await closeTab(page, id3);
+      const { page, s, id, keep } = ctx;
+      await closeTab(page, keep);
       await waitTabs(page, (t) => t.length === 1);
       await closeTab(page, id);
       await waitTabs(page, (t) => t.length === 0);
@@ -594,11 +711,21 @@ const UI_CHECKS = [
       assertEq(list[0].id, fresh, 'the new tab');
       await assertShown(page, fresh, list[0].text, 'after + from the empty state');
       await runInTab(page, "echo ('aga'+'in')", 'again');
+      // The last tab's shell exits: the same empty state, by the other way.
+      await type(page, 'exit');
+      if ((await pastSessions(s)) !== null) {
+        await waitTabs(page, (t) => t.length === 0, 6000);
+        await page.waitForFunction(() => sessionId === null && ws === null, null, { timeout: 5000 });
+        assert(await waitRows(page, (r) => r.some((l) => l.startsWith('No open session.')), 5000),
+          'the screen says there is no open session after the exit');
+        await sleep(6000);
+        assertEq(await openSessions(s), [], 'the sessions the server has after the last shell exited');
+      }
       return `no session, then ${list[0].text}`;
     },
   },
   {
-    id: 'U19', title: 'the page raised no script errors in the tab and past-session checks',
+    id: 'U19', title: 'the page raised no script errors',
     async run({ pageErrors }) {
       assertEq(pageErrors, [], 'page errors');
     },

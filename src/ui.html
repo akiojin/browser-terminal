@@ -195,7 +195,7 @@
   <div id="pastlist"></div>
 </dialog>
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
-<div id="termwrap">
+<div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="term"></div>
   <div id="sbthumb"></div>
   <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
@@ -2009,38 +2009,81 @@ function planReconnect() {
 }
 async function fallbackAttach() {
   fallbackCount++;
+  // What this recovery is for. The requests below take time, and the user
+  // may pick another tab meanwhile: a recovery that has been overtaken
+  // must not replace that choice.
+  const forId = sessionId;
+  const gen = attachGen;
   let list = null;
   try {
     const res = await fetch("/sessions?token=" + encodeURIComponent(token));
     if (res.ok) list = await res.json();
   } catch (e) { /* server unreachable: keep backing off */ }
+  if (gen !== attachGen) return;
   if (!list) { planReconnect(); return; }
   deadSession = false;
   sameIdTried = false;
-  const mine = sessionId && list.find((s) => s && s.id === sessionId && s.alive);
+  const mine = forId && list.find((s) => s && s.id === forId && s.alive);
   if (!mine) {
-    // The attached session's tab was closed on purpose (in another
-    // window): it is a past session now. Move to a tab that is still
-    // open — and when none is, show no session rather than start a
+    // The attached session's tab was closed (in another window, or its
+    // shell exited): it is a past session now. Move to a tab that is
+    // still open — and when none is, show no session rather than start a
     // shell nobody asked for (the tab would come right back).
-    const gone = sessionId && !list.some((s) => s && s.id === sessionId);
+    const gone = forId && !list.some((s) => s && s.id === forId);
     if (gone && pastSupported !== false) {
-      await refreshPast();
-      if (pastList.some((s) => s && s.id === sessionId)) {
-        const next = pickRecoverySession(list, sessionId) || tabAfterClose(list, sessionId);
-        if (!next) { showNoSession(); refreshSessions(); return; }
-        sessionId = next;
-        connect();
-        return;
+      const answered = await refreshPast();
+      if (gen !== attachGen) return;
+      if (pastSupported !== false) {
+        // Not known is not "not there": ask again instead of starting a
+        // shell for a tab that may just have been closed.
+        if (!answered) { deadSession = true; planReconnect(); return; }
+        if (pastList.some((s) => s && s.id === forId)) {
+          const next = pickRecoverySession(list, forId) || tabAfterClose(list, forId);
+          if (!next) { showNoSession(); refreshSessions(); return; }
+          sessionId = next;
+          connect();
+          return;
+        }
       }
     }
-    sessionId = pickRecoverySession(list, sessionId); // null -> fresh session
+    sessionId = pickRecoverySession(list, forId); // null -> fresh session
   }
   connect();
 }
+// --- Session-switch input guard (Issue #78) --------------------------------
+// Switching sessions must never put text into the terminal. A keyboard- or
+// automation-driven switch types into whatever has the focus: text meant
+// for a header control (a tab's name, a shortcut) can land in this
+// textarea when the focus moves to it mid-way, where the input event
+// forwards it verbatim and a trailing Enter submits it in the attached
+// TUI. The defence is in the input path, not in one widget: every way of
+// activating a session (a tab, +, reopen, the tab taking over after a
+// close) arms the guard, and while it is armed text arriving in the
+// textarea is dropped. The guard ends when the new attach's session
+// message lands (replay_end settles a restored attach the same way),
+// with a hard cap so genuine typing right after a switch is never eaten
+// for long.
+let inputGuardUntil = 0;
+function armInputGuard() {
+  inputGuardUntil = performance.now() + 1500;
+  ime.value = "";
+}
+function inputGuarded() { return performance.now() < inputGuardUntil; }
+function headerControlFocused() {
+  // A header control has the focus: a form control, a button, or a tab.
+  const ae = document.activeElement;
+  if (!ae || ae === ime) return false;
+  return ae.tagName === "SELECT" || ae.tagName === "INPUT" || ae.tagName === "BUTTON" ||
+    !!(ae.closest && ae.closest('[role="tab"]'));
+}
+// Counts the attaches (and the moves to "no session"): work that waited
+// on the server compares it to see whether the user has moved on.
+let attachGen = 0;
+
 function dropSocket() {
   // Let go of the current connection without any recovery: no retry, no
   // fallback to another session.
+  attachGen++;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws) {
     const old = ws;
@@ -2083,7 +2126,13 @@ function connect() {
   // multi-byte sequence from the previous connection into this replay.
   const decoder = new TextDecoder("utf-8");
   setStatus("connecting…", null);
-  sock.onopen = () => { setStatus("connected", true); const m = measure(); sendResize(m.cols, m.rows); requestRender(); ime.focus({ preventScroll: true }); };
+  sock.onopen = () => { setStatus("connected", true); const m = measure(); sendResize(m.cols, m.rows); requestRender();
+    // Do not steal focus from a header control (Issue #78): when a
+    // session switch is driven from a tab by keyboard, keystrokes still
+    // in flight belong to it. Focusing the IME textarea here retargets
+    // them into the terminal.
+    if (!headerControlFocused()) ime.focus({ preventScroll: true });
+  };
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
@@ -2097,6 +2146,7 @@ function connect() {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "session") {
+          inputGuardUntil = 0; // the switch has settled (Issue #78)
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
@@ -2132,6 +2182,7 @@ function connect() {
           refreshSessions();
           requestRender();
         } else if (msg.type === "replay_end") {
+          inputGuardUntil = 0; // the switch has settled (Issue #78)
           // The server follows a restored session's replay with
           // this. Seal the replay into scrollback (in stream
           // order, via the output queue) before live output lands:
@@ -2142,6 +2193,12 @@ function connect() {
           if (msg.restored) enqueueAction(() => { term.sealScrollback(); requestRender(); });
         } else if (msg.type === "cwd") {
           setCwd(msg.cwd || "");
+        } else if (msg.type === "closed") {
+          // The attached session's tab was closed: by its × in another
+          // window, or because its shell exited (reason "exit"). It is
+          // a past session now. The socket closes next; move on before
+          // the recovery path tries to get the session back.
+          leaveClosedTab(sock);
         } else if (msg.type === "renamed") {
           // Another tab renamed the attached session: follow it so
           // this tab's title agrees (the list poll would catch up
@@ -2268,6 +2325,7 @@ ime.addEventListener("keydown", (e) => {
 ime.addEventListener("input", () => {
   // Fallback delivery for keyboards that report key "Unidentified" (Gboard etc.)
   if (composing) return;
+  if (inputGuarded()) { ime.value = ""; return; } // stray switch text (Issue #78)
   if (ime.value) {
     // Clear only on a successful send: while disconnected, the text stays
     // in the field and goes out with the next input event after recovery
@@ -2281,6 +2339,7 @@ ime.addEventListener("compositionend", (e) => {
   composing = false;
   preeditText = "";
   requestRender();
+  if (inputGuarded()) { ime.value = ""; return; } // stray switch text (Issue #78)
   if (e.data && !sendInput(e.data)) {
     ime.value = e.data; // undelivered: the next input event retries it
   } else {
@@ -2422,7 +2481,10 @@ const pastErrEl = document.getElementById("pasterr");
 let sessionList = [];      // the last list /sessions answered
 let pastSupported = null;  // the server keeps past sessions: null until known
 let pastList = [];         // the last list /past-sessions answered
-let pastLimit = 0;
+let pastRetentionDays = 0;  // how long the server keeps a past session
+let pastReopened = false;   // the dialog is closing because a session was reopened
+let sessionListSeq = 0;     // numbers the list requests, in the order they were made
+let sessionListShown = 0;   // the request whose answer the tabs show
 let tabsSignature = "";
 let pastSignature = "";
 let armedDeleteId = null;  // the past session whose Delete awaits its second click
@@ -2436,8 +2498,17 @@ function renderTabs() {
   const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s)])]);
   if (signature === tabsSignature) return;
   tabsSignature = signature;
+  // The rebuild replaces the focused element: remember which tab (or
+  // which tab's ×) had the focus and give it back.
+  const focused = tabsEl.contains(document.activeElement) ? document.activeElement : null;
+  const focusedTab = focused && focused.closest(".tab");
+  const focusedId = focusedTab ? focusedTab.dataset.id : null;
+  const focusedClose = !!(focused && focused.classList.contains("tclose"));
   tabsEl.textContent = "";
   let activeEl = null;
+  // One tab stop for the whole strip (the arrow keys move between tabs):
+  // the active tab, or the first one while no session is attached.
+  const stopId = sessionList.some((s) => s.id === sessionId) ? sessionId : (sessionList[0] && sessionList[0].id);
   for (const s of sessionList) {
     const label = sessionOptionLabel(s);
     const active = s.id === sessionId;
@@ -2445,7 +2516,8 @@ function renderTabs() {
     tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited");
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", active ? "true" : "false");
-    tab.tabIndex = 0;
+    tab.setAttribute("aria-controls", "termwrap");
+    tab.tabIndex = s.id === stopId ? 0 : -1;
     tab.dataset.id = s.id;
     tab.dataset.state = s.alive ? "live" : "exited";
     tab.title = label;
@@ -2458,6 +2530,7 @@ function renderTabs() {
     closeEl.className = "tclose";
     closeEl.textContent = "×";
     closeEl.setAttribute("aria-label", "Close " + label);
+    closeEl.tabIndex = s.id === stopId ? 0 : -1; // Delete on a focused tab closes any tab
     closeEl.title = pastSupported
       ? "Close this tab: ends the session (it is kept in Past sessions)"
       : "Close this tab: ends the session";
@@ -2466,22 +2539,56 @@ function renderTabs() {
     if (active) activeEl = tab;
   }
   if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (focused) {
+    const again = focusedId ? tabElement(focusedId) : null;
+    const target = again ? (focusedClose ? again.querySelector(".tclose") : again) : (activeEl || tabsEl.querySelector(".tab"));
+    if (target) target.focus({ preventScroll: true });
+    else ime.focus({ preventScroll: true }); // no tab is left
+  }
+}
+function tabElement(id) {
+  for (const el of tabsEl.querySelectorAll(".tab")) if (el.dataset.id === id) return el;
+  return null;
 }
 function switchToSession(id) {
   if (!id || id === sessionId) return;
+  // Activating a session: nothing typed around the switch may reach it
+  // (Issue #78).
+  armInputGuard();
   sessionId = id; errorAlertArmed = true; resetRecovery(); connect();
   renderTabs();
 }
 function openNewSession() {
   // A new session in this page: its tab appears and becomes the active one.
+  armInputGuard();
   sessionId = null; errorAlertArmed = true; resetRecovery(); connect();
   renderTabs();
+}
+function leaveClosedTab(sock) {
+  // The server said the attached session's tab was closed. `sock` is the
+  // connection it said so on: a message of an older connection is void.
+  if (ws !== sock || !sessionId) return;
+  const id = sessionId;
+  const next = tabAfterClose(sessionList, id);
+  sessionList = sessionList.filter((s) => s.id !== id);
+  if (next && next !== id) switchToSession(next);
+  else showNoSession();
+  renderTabs();
+  refreshSessions();
+  refreshPast();
 }
 async function closeTab(id) {
   if (!id || closingTabs.has(id)) return;
   closingTabs.add(id);
   try {
     if (pastSupported === null) await refreshPast();
+    if (pastSupported === null) {
+      // Not known whether this server keeps closed sessions. DELETE would
+      // discard the session's history on a server that does: do nothing
+      // rather than guess.
+      applyErrorBar("Could not close the session: the server did not answer. Try again.");
+      return;
+    }
     const wasActive = id === sessionId;
     const next = wasActive ? tabAfterClose(sessionList, id) : null;
     // Let go first: the server closes the session's sockets, and the
@@ -2494,12 +2601,15 @@ async function closeTab(id) {
         : await fetch("/sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" });
       closed = res.ok || res.status === 404; // 404: already gone
     } catch (e) { /* server unreachable */ }
+    // The request took time. If the user picked another tab meanwhile,
+    // that choice stands: neither outcome may replace it.
+    const stillHere = wasActive && sessionId === id;
     if (!closed) {
       applyErrorBar("Could not close the session");
-      if (wasActive) connect(); // nothing was closed: back to it
+      if (stillHere) connect(); // nothing was closed: back to it
       return;
     }
-    if (wasActive) {
+    if (stillHere) {
       if (next) switchToSession(next);
       else showNoSession();
     }
@@ -2517,17 +2627,39 @@ tabsEl.addEventListener("click", (ev) => {
   ime.focus({ preventScroll: true });
 });
 tabsEl.addEventListener("keydown", (ev) => {
-  // Enter / Space on a focused tab selects it (the × is a button of its own).
-  if (ev.target.classList.contains("tab") && (ev.key === "Enter" || ev.key === " ")) {
+  // The tab strip by keyboard: the arrow keys (and Home / End) move the
+  // focus between tabs without switching, Enter / Space selects the
+  // focused tab, Delete closes it. The × is a button of its own.
+  if (!ev.target.classList.contains("tab")) return;
+  const tabs = Array.from(tabsEl.querySelectorAll(".tab"));
+  const at = tabs.indexOf(ev.target);
+  let to = -1;
+  if (ev.key === "ArrowRight") to = (at + 1) % tabs.length;
+  else if (ev.key === "ArrowLeft") to = (at - 1 + tabs.length) % tabs.length;
+  else if (ev.key === "Home") to = 0;
+  else if (ev.key === "End") to = tabs.length - 1;
+  if (to >= 0) {
+    ev.preventDefault();
+    tabs[to].focus();
+  } else if (ev.key === "Enter" || ev.key === " ") {
     ev.preventDefault();
     switchToSession(ev.target.dataset.id);
+  } else if (ev.key === "Delete") {
+    ev.preventDefault();
+    closeTab(ev.target.dataset.id);
   }
 });
 async function refreshSessions() {
+  // Requests overlap (the poll, a close, a reopen) and their answers can
+  // arrive out of order: an answer older than the one already shown is
+  // dropped, or a tab closed in between would come back for a while.
+  const seq = ++sessionListSeq;
   try {
     const res = await fetch("/sessions" + authQuery());
     if (!res.ok) return;
     const list = await res.json();
+    if (seq < sessionListShown) return;
+    sessionListShown = seq;
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
     renderTabs();
     const cur = sessionList.find((s) => s.id === sessionId);
@@ -2554,34 +2686,47 @@ document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ p
 
 // --- Past sessions (Issue #72, BT-003 FR-24..FR-27) ------------------------------
 async function refreshPast() {
+  // Resolves true when the server answered the question (with the list,
+  // or with "no such thing here"), false when it is still not known.
+  let answered = false;
   try {
     const res = await fetch("/past-sessions" + authQuery());
     if (res.status === 404) {
       pastSupported = false; // a server without past sessions
+      answered = true;
     } else if (res.ok) {
       const body = await res.json();
       pastSupported = true;
       pastList = body && Array.isArray(body.sessions) ? body.sessions.filter((s) => s && s.id) : [];
-      pastLimit = body && Number(body.limit) > 0 ? Number(body.limit) : 0;
+      pastRetentionDays = body && Number(body.retention_days) > 0 ? Number(body.retention_days) : 0;
+      answered = true;
     } // anything else (the server is still starting, …): not known yet
   } catch (e) { /* unreachable: not known yet */ }
   pastBtn.hidden = pastSupported !== true;
   pastBtn.dataset.count = String(pastList.length);
   renderTabs();
   if (pastDlg.open) renderPast();
+  return answered;
 }
 function renderPast() {
-  const signature = JSON.stringify([pastLimit, armedDeleteId, pastList]);
+  const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList]);
   if (signature === pastSignature) return;
   pastSignature = signature;
-  pastNoteEl.textContent = "Closing a tab ends its session and keeps it here. Reopen brings the history back in a new tab with a fresh shell; Delete removes it for good." +
-    (pastLimit ? " The " + pastLimit + " most recently closed sessions are kept." : "");
+  pastNoteEl.textContent = "A session whose tab was closed, or whose shell exited, is kept here. Reopen brings the history back in a new tab with a fresh shell; Delete removes it for good." +
+    (pastRetentionDays ? " A past session is kept for " + pastRetentionDays + " days after it was closed." : "");
+  // The rebuild replaces the focused button (Delete turning into its
+  // confirmation, most of all): remember it and give the focus back.
+  const focused = pastListEl.contains(document.activeElement) ? document.activeElement : null;
+  const focusedRow = focused && focused.closest(".prow");
+  const focusedId = focusedRow ? focusedRow.dataset.id : null;
+  const focusedKind = focused && focused.classList.contains("pdelete") ? ".pdelete" : ".preopen";
   pastListEl.textContent = "";
   if (pastList.length === 0) {
     const empty = document.createElement("div");
     empty.className = "pempty";
     empty.textContent = "No past sessions.";
     pastListEl.appendChild(empty);
+    if (focused) document.getElementById("pastclose").focus({ preventScroll: true });
     return;
   }
   for (const s of pastList) {
@@ -2609,7 +2754,10 @@ function renderPast() {
     del.title = "Remove this session and its history permanently";
     row.append(info, reopen, del);
     pastListEl.appendChild(row);
+    if (focusedId === s.id) row.querySelector(focusedKind).focus({ preventScroll: true });
   }
+  // The focused row is gone (deleted, reopened elsewhere, expired).
+  if (focused && !pastListEl.contains(document.activeElement)) document.getElementById("pastclose").focus({ preventScroll: true });
 }
 function disarmDelete() {
   if (armedDeleteTimer) { clearTimeout(armedDeleteTimer); armedDeleteTimer = null; }
@@ -2632,6 +2780,7 @@ async function reopenPast(id) {
       return;
     }
     const info = await res.json();
+    pastReopened = true; // the focus goes to the terminal, not back to the button
     pastDlg.close();
     switchToSession(info.id);
     refreshSessions();
@@ -2677,7 +2826,14 @@ pastBtn.onclick = async () => {
 };
 document.getElementById("pastclose").onclick = () => pastDlg.close();
 pastDlg.addEventListener("click", (ev) => { if (ev.target === pastDlg) pastDlg.close(); }); // the backdrop
-pastDlg.addEventListener("close", () => { disarmDelete(); ime.focus({ preventScroll: true }); });
+pastDlg.addEventListener("close", () => {
+  disarmDelete();
+  // Back to where the dialog was opened from — unless a session was
+  // reopened: then the terminal is where the user goes on.
+  if (pastReopened || pastBtn.hidden) ime.focus({ preventScroll: true });
+  else pastBtn.focus({ preventScroll: true });
+  pastReopened = false;
+});
 
 // --- Session rename (Issue #43) ------------------------------------------------
 // The Rename button swaps the tabs for an inline input in the same
