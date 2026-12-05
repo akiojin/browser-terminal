@@ -9,7 +9,7 @@
 const fs = require('fs');
 const os = require('os');
 const {
-  UI_HTML, JP_TEXT, RESTORE_HISTORY, sh, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
+  UI_HTML, JP_TEXT, RESTORE_HISTORY, POSIX, sh, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
   assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, readAudit, pollFor,
 } = require('./lib');
 
@@ -236,7 +236,11 @@ const MAIN_CHECKS = [
       assert(mine.equals(theirs),
         `replay + live up to the marker (${mine.length} bytes) is not the stream up to it (${theirs.length} bytes)`);
       assert(mine.length > replay.length, 'the marker came live, after the replay');
-      assert(r.frames.slice(2).every((f) => f.kind === 'binary'), 'only live output follows the replay');
+      // (On POSIX a cwd message may follow as well: the Node server reads
+      // the shell's directory back from the OS a moment after it is asked,
+      // and P11 changed it.)
+      const isCwd = (f) => { try { return JSON.parse(f.data).type === 'cwd'; } catch (_) { return false; } };
+      assert(r.frames.slice(2).every((f) => f.kind === 'binary' || (POSIX && isCwd(f))), 'only live output follows the replay');
       assert(r.plain().includes('btRT42') && r.plain().includes(JP_TEXT), 'replay carries the earlier output');
       assertEq(r.count('replay_end'), 0, 'replay_end count');
       await Promise.all([c.idle(800), r.idle(800)]);

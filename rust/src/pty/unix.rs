@@ -841,7 +841,9 @@ mod tests {
             return;
         }
         assert_eq!(cwd(), Some(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
-        pty.write(format!("cd '{}' && echo moved\n", dir.display()).as_bytes()).unwrap();
+        // The marker is typed in two pieces: the echo of the typed line
+        // must not be taken for the command's output.
+        pty.write(format!("cd '{}' && echo mo''ved\n", dir.display()).as_bytes()).unwrap();
         read_until(&rx, &mut seen, "moved\r\n", LONG);
         assert_eq!(cwd(), Some(dir.clone()));
         // After the exit there is no process to ask.

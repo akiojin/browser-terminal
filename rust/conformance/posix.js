@@ -79,9 +79,12 @@ const MAIN_CHECKS = [
       c.resize(97, 31);
       await sleep(300);
       assertEq(await ask(c, 'echo \'SZ\'"[$(stty size)]"', 'SZ'), '31 97', '`stty size` after a resize');
-      // Job control works only for a session leader with a controlling terminal.
-      assertEq(await ask(c, 'sleep 30 & kill %1; wait %1 2>/dev/null; echo \'JC\'"[$?]"', 'JC'), '143', 'a background job, ended by `kill %1`');
-      return tty;
+      // That terminal is the shell's CONTROLLING terminal (what Ctrl+C,
+      // job control and the hangup at the end depend on): `ps` names it.
+      const controlling = await ask(c, 'echo \'CT\'"[$(ps -o tty= -p $$ | tr -d \' \')]"', 'CT');
+      assert(controlling !== '' && !controlling.includes('?') && tty.endsWith(controlling.replace(/^\/dev\//, '')),
+        `the controlling terminal of the shell (ps: ${JSON.stringify(controlling)}) is its stdin (${tty})`);
+      return `${tty}, controlling terminal ${controlling}`;
     },
   },
   {
