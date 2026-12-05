@@ -342,7 +342,86 @@ async function runRoundTrip(id, order, log = console.log) {
   }
 }
 
-module.exports = { runPersistence, runRoundTrip, CHECKS };
+// --- a store with past sessions, read by a server that knows none -------------
+
+// BT-003 FR-28, AC-14: `past_sessions` is an addition at format version 1.
+// A reader that does not know it — the Node server here, standing for any
+// reader of the slice-2 format — must still restore every open tab. It
+// then saves the store its own way, without the past sessions: that loss
+// is the documented price of going back, and it is asserted here so it
+// cannot change unnoticed.
+async function runPastDowngrade(id, log = console.log) {
+  const title = 'a Rust store with a past session, started by the Node server: the open tab is restored; the past session is dropped by that reader';
+  const state = { dir: null, port: null };
+  const check = {
+    id, title,
+    async run() {
+      // Rust: one tab that stays open, one that is closed.
+      let s = await startServer('rust');
+      Object.assign(state, { dir: s.dir, port: s.port });
+      let open; let closed;
+      try {
+        const a = await wsOpen(s, { session: 'new' });
+        await a.waitFor((x) => x.hello());
+        open = a.hello().id;
+        await run(a, "echo ('ke'+'pt'+(30+3))", 'kept33');
+        const b = await wsOpen(s, { session: 'new' });
+        await b.waitFor((x) => x.hello());
+        closed = b.hello().id;
+        await run(b, "echo ('pa'+'st'+(40+4))", 'past44');
+        assertEq((await request(s, 'POST', `/sessions/${closed}/close`)).status, 200, 'close the second tab');
+        const saved = await pollFor(() => readStore(s.dir), (st) =>
+          (st.store.past_sessions || []).some((r) => r.id === closed) &&
+          st.sessions.length === 1 && st.sessions[0].bytes.toString('utf8').includes('kept33'), 15000);
+        assert(saved.ok, 'the Rust server never saved the open tab and the past session');
+        assertEq(saved.value.store.version, 1, 'format version of the store with past sessions');
+        a.close();
+      } finally {
+        await stopServer(s, { keep: true });
+      }
+
+      // Node on the same directory: the open tab, and only it.
+      s = await startServer('node', { dir: state.dir, port: state.port });
+      try {
+        assertEq(s.startup.firstList.map((x) => [x.id, x.name, x.alive]), [[open, 'shell-1', true]], 'the list the Node server restored');
+        const c = await wsOpen(s, { session: open });
+        await c.waitFor((x) => x.frames.length >= 2);
+        const replay = c.frames[1].data.toString('utf8');
+        assert(replay.includes('kept33'), 'the restored tab has its history');
+        assertEq(count(replay, MARKER_TEXT), 1, 'restore markers');
+        await run(c, "echo ('no'+'de'+(50+5))", 'node55');
+        const saved = await pollFor(() => readStore(s.dir),
+          (st) => st.sessions.some((r) => r.id === open && r.bytes.toString('utf8').includes('node55')), 15000);
+        assert(saved.ok, 'the Node server never saved the restored tab');
+        assertEq(Object.keys(saved.value.store), ['version', 'sessions'], 'the store as the Node server saves it');
+        c.close();
+      } finally {
+        await stopServer(s, { keep: true });
+      }
+
+      // Back on Rust: the tab is still there; the past session is gone.
+      s = await startServer('rust', { dir: state.dir, port: state.port });
+      try {
+        assertEq(s.startup.firstList.map((x) => [x.id, x.name]), [[open, 'shell-1']], 'the list the Rust server restored afterwards');
+        assertEq((await (await request(s, 'GET', '/past-sessions')).json()).sessions, [], 'past sessions after the round through the Node server');
+      } finally {
+        await stopServer(s, { keep: true });
+      }
+      return `open tab ${open} restored by the Node server; past session ${closed} dropped by it`;
+    },
+  };
+  try {
+    return (await runChecks([check], {}, log))[0];
+  } finally {
+    if (state.dir) {
+      for (let i = 0; i < 20; i++) {
+        try { fs.rmSync(state.dir, { recursive: true, force: true }); break; } catch (_) { await sleep(250); }
+      }
+    }
+  }
+}
+
+module.exports = { runPersistence, runRoundTrip, runPastDowngrade, CHECKS };
 
 if (require.main === module) {
   const kind = process.argv[2] || 'rust';

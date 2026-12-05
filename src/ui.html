@@ -46,12 +46,10 @@
   .keys button { flex: none; }
   button:disabled { opacity: 0.38; cursor: default; }
   button:disabled:hover { background: var(--btn-bg); }
-  #kill { color: var(--err-text); border-color: var(--err-border); }
   @media (max-width: 560px) {
     #cwd { display: none; }
     #machine { display: none; }
-    #new .opt { display: none; }
-    #sessions { flex: 1; min-width: 0; max-width: none; }
+    #past .opt { display: none; }
   }
   header .dot { width: 9px; height: 9px; border-radius: 50%; background: #6e7787; display: inline-block;
                 flex: none; box-shadow: 0 0 0 3px rgba(138, 148, 163, 0.14); }
@@ -64,22 +62,66 @@
   #machine { font-size: 12px; font-weight: 600; color: var(--muted); max-width: 24ch;
              overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
   #machine:empty { display: none; }
-  button, select { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
+  button { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
            border: 1px solid var(--btn-border); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
            transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
   button:hover { background: var(--btn-hover); cursor: pointer; }
-  button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   #renameinput { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
            border: 1px solid var(--accent); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
            width: 220px; }
   #renameinput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-  select { appearance: none; -webkit-appearance: none; padding-right: 26px; max-width: 240px;
-           background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238a94a3' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");
-           background-repeat: no-repeat; background-position: right 9px center; }
-  select:hover { background-color: var(--btn-hover); cursor: pointer; }
-  #new { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
+  #new { flex: none; background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
   #new:hover { background: var(--accent-hover); }
-  #kill:hover { background: #2b161a; border-color: #6e2b33; color: var(--err-text); }
+  /* Session tabs: one per open session. The strip scrolls sideways when
+     the tabs do not fit; the active tab is kept in view. */
+  #tabs { display: flex; gap: 6px; align-items: center; flex: 0 1 auto; min-width: 0;
+          overflow-x: auto; scrollbar-width: none; padding: 3px; margin: -3px; }
+  #tabs::-webkit-scrollbar { display: none; }
+  #tabs[hidden] { display: none; }
+  .tab { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 30ch;
+         font-size: 12.5px; line-height: 1.3; padding: 5px 3px 5px 9px; cursor: pointer;
+         background: var(--btn-bg); color: var(--muted); border: 1px solid var(--btn-border); border-radius: 6px;
+         user-select: none; -webkit-user-select: none;
+         transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
+  .tab:hover { background: var(--btn-hover); color: var(--text); }
+  .tab.active { background: var(--btn-hover); color: var(--text); border-color: var(--accent); }
+  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tab .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
+  .tab.exited .tdot { background: #6e7787; }
+  .tab.exited .tname { opacity: 0.7; }
+  .tab .tname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
+                 padding: 1px 6px; font-size: 14px; line-height: 1; }
+  .tab .tclose:hover { background: #2b161a; color: var(--err-text); }
+  #past[hidden] { display: none; }
+  #past { flex: none; }
+  /* Past sessions: closed tabs, kept until reopened or deleted. */
+  #pastdlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+             padding: 0; width: min(680px, 94vw); max-height: 80vh; font-size: 13px; }
+  #pastdlg[open] { display: flex; flex-direction: column; }
+  #pastdlg::backdrop { background: rgba(4, 6, 10, 0.6); }
+  #pastdlg .dhead { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+                    border-bottom: 1px solid var(--border); font-weight: 600; }
+  #pastdlg .dhead button { background: transparent; border: 0; color: var(--muted); padding: 0 0.3em;
+                           font-size: 15px; line-height: 1; }
+  #pastdlg .dhead button:hover { color: var(--text); }
+  #pastnote { margin: 0; padding: 8px 12px; color: var(--muted); font-size: 12px; }
+  #pasterr { margin: 0 12px 8px; padding: 6px 10px; background: var(--err-bg); color: var(--err-text);
+             border: 1px solid var(--err-border); border-radius: 6px; }
+  #pasterr[hidden] { display: none; }
+  #pastlist { overflow-y: auto; padding: 0 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .prow { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+          background: var(--btn-bg); border: 1px solid var(--btn-border); border-radius: 6px; }
+  .prow .pinfo { flex: 1; min-width: 0; }
+  .prow .pname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prow .pmeta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prow button { flex: none; }
+  .prow .preopen { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
+  .prow .preopen:hover { background: var(--accent-hover); }
+  .prow .pdelete { color: var(--err-text); border-color: var(--err-border); }
+  .prow .pdelete:hover, .prow .pdelete.armed { background: #2b161a; border-color: #6e2b33; color: var(--err-text); }
+  .pempty { color: var(--muted); padding: 14px 2px; }
   #termwrap { position: relative; flex: 1; overflow: hidden; background: var(--bg); cursor: text; }
   #term { position: absolute; inset: 0; padding: 0.5em 0.6em; font-size: 14px; line-height: 1.25;
           font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
@@ -129,12 +171,13 @@
     <span id="dot" class="dot" role="img" aria-label="connecting" title="connecting"></span>
     <span id="chip" class="chip" hidden>exited</span>
     <span id="machine" title="This machine"></span>
-    <select id="sessions" aria-label="session"></select>
-    <button id="rename" title="Give this session a name (shown in the tab title)">Rename</button>
+    <div id="tabs" role="tablist" aria-label="Sessions"></div>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name (empty clears)">
+    <button id="new" title="New session" aria-label="New session">+</button>
+    <button id="rename" title="Give this session a name (shown in the tab title)">Rename</button>
     <span class="grow"></span>
     <span id="cwd" title="Current directory of the attached session"></span>
-    <button id="new">New<span class="opt"> session</span></button>
+    <button id="past" hidden title="Sessions whose tab was closed: reopen or delete them">Past<span class="opt"> sessions</span></button>
   </div>
   <div class="hrow keys">
     <button id="ctrlc" title="Send Ctrl-C">Ctrl-C</button>
@@ -143,9 +186,14 @@
     <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
     <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
     <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
-    <button id="kill">Kill session</button>
   </div>
 </header>
+<dialog id="pastdlg" aria-labelledby="pasttitle">
+  <div class="dhead"><span id="pasttitle">Past sessions</span><span class="grow"></span><button id="pastclose" title="Close" aria-label="Close">×</button></div>
+  <p id="pastnote"></p>
+  <p id="pasterr" role="alert" hidden></p>
+  <div id="pastlist"></div>
+</dialog>
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
 <div id="termwrap">
   <div id="term"></div>
@@ -924,29 +972,55 @@ function sessionTabTitle(s) {
   return "browser-terminal — " + label;
 }
 function sessionOptionLabel(s) {
-  // Session <select> entry text: the user name leads, with the
-  // shell-N label in parens so selector and tab titles agree; the
-  // exited suffix matches the header chip.
+  // Session tab text: the user name leads, with the shell-N label in
+  // parens so the tab bar and the browser tab title agree; the exited
+  // suffix matches the header chip.
   const label = (s && s.name) || "";
   const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
   const base = user ? user + " (" + label + ")" : label;
   return base + (s && s.alive ? "" : " (exited)");
 }
-function sessionSelectValue(sessions, currentId, previousValue) {
-  // Which option the session <select> shows after a list refresh.
-  // Selecting a shell now switches to it immediately (no Attach step),
-  // so the select always mirrors the attached session: the current
-  // session wins. The previous value is only a bridge for the moment
-  // before the first attach lands (currentId not in the list yet);
-  // the first entry is the last resort. (Before the instant switch,
-  // the user's pending pick had to survive refreshes — Issue #15;
-  // that state no longer exists.)
-  if (!Array.isArray(sessions) || sessions.length === 0) return null;
-  const has = (id) => !!id && sessions.some((s) => s && s.id === id);
-  if (has(currentId)) return currentId;
-  if (has(previousValue)) return previousValue;
-  const first = sessions.find((s) => s && s.id);
-  return first ? first.id : null;
+function pastSessionLabel(s) {
+  // Past-session entry text: as a tab's, without a state (a past
+  // session has no shell).
+  const label = (s && s.name) || "";
+  const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
+  return user ? user + " (" + label + ")" : label;
+}
+function tabAfterClose(sessions, closedId) {
+  // Which tab becomes active when the active one is closed: the next
+  // one to its right, else the one to its left — as browser tabs do.
+  // null when it was the only tab (the page then shows no session; it
+  // never opens a new shell on its own).
+  if (!Array.isArray(sessions)) return null;
+  const ids = sessions.filter((s) => s && s.id).map((s) => s.id);
+  const at = ids.indexOf(closedId);
+  if (at < 0) return ids.length ? ids[0] : null;
+  if (at + 1 < ids.length) return ids[at + 1];
+  return at > 0 ? ids[at - 1] : null;
+}
+function formatSessionTime(value) {
+  // A stored RFC 3339 timestamp as local "YYYY-MM-DD HH:MM"; "" when
+  // there is none or it does not parse.
+  if (typeof value !== "string" || !value) return "";
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return "";
+  const two = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + two(d.getMonth() + 1) + "-" + two(d.getDate()) +
+    " " + two(d.getHours()) + ":" + two(d.getMinutes());
+}
+function pastSessionMeta(s) {
+  // The second line of a past-session entry: when it was closed and
+  // created, when it last saw input or output (if known), and where.
+  const parts = [];
+  const closed = formatSessionTime(s && s.closed_at);
+  const created = formatSessionTime(s && s.created_at);
+  const active = formatSessionTime(s && s.last_active_at);
+  if (closed) parts.push("closed " + closed);
+  if (created) parts.push("created " + created);
+  if (active) parts.push("last active " + active);
+  if (s && s.cwd) parts.push(String(s.cwd));
+  return parts.join(" · ");
 }
 function pickRecoverySession(sessions, excludeId) {
   // Fallback target after the attached session turned out to be gone:
@@ -1834,7 +1908,11 @@ let currentUserName = null;
 let currentCwd = "";
 let currentMachine = "";
 function updateTitle() {
-  document.title = sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd });
+  // The title follows the active tab; with no session it is the plain
+  // product name.
+  document.title = sessionId
+    ? sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd })
+    : "browser-terminal";
 }
 function setMachine(machine) {
   currentMachine = typeof machine === "string" ? machine : "";
@@ -1882,13 +1960,12 @@ function updateControlStates() {
   for (const id of ["ctrlc", "ctrld", "paste"]) {
     document.getElementById(id).disabled = !canInput;
   }
-  document.getElementById("kill").disabled = !sessionId;
   document.getElementById("rename").disabled = !sessionId;
 }
 function setStatus(text, on) {
   // The header shows the connection state as the dot's color only;
   // the full text survives as the dot's tooltip / accessible label,
-  // and an exited shell gets its chip next to the select.
+  // and an exited shell gets its chip next to the tabs.
   dot.className = "dot " + (on === true ? "on" : on === false ? "off" : "");
   dot.title = text || "";
   dot.setAttribute("aria-label", text || "");
@@ -1941,10 +2018,29 @@ async function fallbackAttach() {
   deadSession = false;
   sameIdTried = false;
   const mine = sessionId && list.find((s) => s && s.id === sessionId && s.alive);
-  if (!mine) sessionId = pickRecoverySession(list, sessionId); // null -> fresh session
+  if (!mine) {
+    // The attached session's tab was closed on purpose (in another
+    // window): it is a past session now. Move to a tab that is still
+    // open — and when none is, show no session rather than start a
+    // shell nobody asked for (the tab would come right back).
+    const gone = sessionId && !list.some((s) => s && s.id === sessionId);
+    if (gone && pastSupported !== false) {
+      await refreshPast();
+      if (pastList.some((s) => s && s.id === sessionId)) {
+        const next = pickRecoverySession(list, sessionId) || tabAfterClose(list, sessionId);
+        if (!next) { showNoSession(); refreshSessions(); return; }
+        sessionId = next;
+        connect();
+        return;
+      }
+    }
+    sessionId = pickRecoverySession(list, sessionId); // null -> fresh session
+  }
   connect();
 }
-function connect() {
+function dropSocket() {
+  // Let go of the current connection without any recovery: no retry, no
+  // fallback to another session.
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws) {
     const old = ws;
@@ -1952,6 +2048,32 @@ function connect() {
     old.onopen = old.onclose = old.onerror = old.onmessage = null;
     try { old.close(); } catch (e) {}
   }
+}
+function showNoSession() {
+  // The last tab was closed: nothing is attached. The page stays that
+  // way until the user opens a session (+) or reopens a past one.
+  dropSocket();
+  resetRecovery();
+  sessionId = null;
+  currentLabel = "";
+  currentUserName = null;
+  resetOutputQueue();
+  term.resetAll();
+  // Said on the screen too (the next attach resets it): a blank page
+  // would look broken.
+  term.feed("\x1b[2mNo open session. Use + to start one" +
+    (pastSupported ? ", or Past sessions to reopen one" : "") + ".\x1b[0m");
+  viewOffset = 0;
+  setCwd("");
+  setStatus("no session — open one with +", null);
+  const p = new URLSearchParams(location.search);
+  p.delete("session"); p.delete("token");
+  const q = p.toString();
+  history.replaceState(null, "", location.pathname + (q ? "?" + q : ""));
+  requestRender();
+}
+function connect() {
+  dropSocket();
   const q = new URLSearchParams({ token });
   q.set("session", sessionId || "new");
   const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?" + q);
@@ -2194,6 +2316,7 @@ document.addEventListener("paste", (e) => {
   // The ime listener above handles pastes aimed at the input field; this
   // catches pastes while focus sits on a toolbar control or the page body.
   if (e.target === ime) return;
+  if (pastDlg.open) return; // the dialog is in front: not a paste into the shell
   const text = (e.clipboardData || window.clipboardData).getData("text");
   if (text) { e.preventDefault(); pasteIntoTerminal(text); }
 });
@@ -2280,25 +2403,136 @@ termwrap.addEventListener("wheel", (e) => {
   }
 }, { passive: false });
 
-// --- Session list -------------------------------------------------------------
+// --- Session tabs (Issue #72) ----------------------------------------------------
+// One tab per open session; the active tab is the attached session, and
+// the title and the ?session= parameter follow it. The + opens a new
+// session; a tab's × closes it — that ends the session's shell, and is
+// the only way to end a session from this page.
+//
+// On a server with past sessions (BT-003 FR-30) a closed session is kept
+// and listed in the Past sessions dialog, where it can be reopened or
+// deleted. On a server without them (the Node server) the × falls back
+// to DELETE /sessions/:id and the dialog's button stays hidden.
+const tabsEl = document.getElementById("tabs");
+const pastBtn = document.getElementById("past");
+const pastDlg = document.getElementById("pastdlg");
+const pastListEl = document.getElementById("pastlist");
+const pastNoteEl = document.getElementById("pastnote");
+const pastErrEl = document.getElementById("pasterr");
+let sessionList = [];      // the last list /sessions answered
+let pastSupported = null;  // the server keeps past sessions: null until known
+let pastList = [];         // the last list /past-sessions answered
+let pastLimit = 0;
+let tabsSignature = "";
+let pastSignature = "";
+let armedDeleteId = null;  // the past session whose Delete awaits its second click
+let armedDeleteTimer = null;
+const closingTabs = new Set();
+const authQuery = () => "?token=" + encodeURIComponent(token);
+
+function renderTabs() {
+  // Rebuilt only when something shown has changed: the list is polled,
+  // and replacing a tab under the pointer would swallow a click.
+  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s)])]);
+  if (signature === tabsSignature) return;
+  tabsSignature = signature;
+  tabsEl.textContent = "";
+  let activeEl = null;
+  for (const s of sessionList) {
+    const label = sessionOptionLabel(s);
+    const active = s.id === sessionId;
+    const tab = document.createElement("div");
+    tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited");
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", active ? "true" : "false");
+    tab.tabIndex = 0;
+    tab.dataset.id = s.id;
+    tab.dataset.state = s.alive ? "live" : "exited";
+    tab.title = label;
+    const dotEl = document.createElement("span");
+    dotEl.className = "tdot";
+    const nameEl = document.createElement("span");
+    nameEl.className = "tname";
+    nameEl.textContent = label;
+    const closeEl = document.createElement("button");
+    closeEl.className = "tclose";
+    closeEl.textContent = "×";
+    closeEl.setAttribute("aria-label", "Close " + label);
+    closeEl.title = pastSupported
+      ? "Close this tab: ends the session (it is kept in Past sessions)"
+      : "Close this tab: ends the session";
+    tab.append(dotEl, nameEl, closeEl);
+    tabsEl.appendChild(tab);
+    if (active) activeEl = tab;
+  }
+  if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function switchToSession(id) {
+  if (!id || id === sessionId) return;
+  sessionId = id; errorAlertArmed = true; resetRecovery(); connect();
+  renderTabs();
+}
+function openNewSession() {
+  // A new session in this page: its tab appears and becomes the active one.
+  sessionId = null; errorAlertArmed = true; resetRecovery(); connect();
+  renderTabs();
+}
+async function closeTab(id) {
+  if (!id || closingTabs.has(id)) return;
+  closingTabs.add(id);
+  try {
+    if (pastSupported === null) await refreshPast();
+    const wasActive = id === sessionId;
+    const next = wasActive ? tabAfterClose(sessionList, id) : null;
+    // Let go first: the server closes the session's sockets, and the
+    // recovery path would answer that by opening a fresh shell.
+    if (wasActive) dropSocket();
+    let closed = false;
+    try {
+      const res = pastSupported
+        ? await fetch("/sessions/" + encodeURIComponent(id) + "/close" + authQuery(), { method: "POST" })
+        : await fetch("/sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" });
+      closed = res.ok || res.status === 404; // 404: already gone
+    } catch (e) { /* server unreachable */ }
+    if (!closed) {
+      applyErrorBar("Could not close the session");
+      if (wasActive) connect(); // nothing was closed: back to it
+      return;
+    }
+    if (wasActive) {
+      if (next) switchToSession(next);
+      else showNoSession();
+    }
+    await refreshSessions();
+    refreshPast();
+  } finally {
+    closingTabs.delete(id);
+  }
+}
+tabsEl.addEventListener("click", (ev) => {
+  const tab = ev.target.closest(".tab");
+  if (!tab) return;
+  if (ev.target.closest(".tclose")) { closeTab(tab.dataset.id); return; }
+  switchToSession(tab.dataset.id);
+  ime.focus({ preventScroll: true });
+});
+tabsEl.addEventListener("keydown", (ev) => {
+  // Enter / Space on a focused tab selects it (the × is a button of its own).
+  if (ev.target.classList.contains("tab") && (ev.key === "Enter" || ev.key === " ")) {
+    ev.preventDefault();
+    switchToSession(ev.target.dataset.id);
+  }
+});
 async function refreshSessions() {
   try {
-    const res = await fetch("/sessions?token=" + encodeURIComponent(token));
+    const res = await fetch("/sessions" + authQuery());
     if (!res.ok) return;
     const list = await res.json();
-    const sel = document.getElementById("sessions");
-    const chosen = sessionSelectValue(list, sessionId, sel.value);
-    sel.innerHTML = "";
-    for (const s of list) {
-      const opt = document.createElement("option");
-      opt.value = s.id;
-      opt.textContent = sessionOptionLabel(s);
-      if (s.id === chosen) opt.selected = true;
-      if (s.id === sessionId && s.alive) setCwd(s.cwd || "");
-      sel.appendChild(opt);
-    }
-    const cur = list.find((s) => s && s.id === sessionId);
+    sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
+    renderTabs();
+    const cur = sessionList.find((s) => s.id === sessionId);
     if (cur) {
+      if (cur.alive) setCwd(cur.cwd || "");
       currentAlive = !!cur.alive;
       chipEl.hidden = !!cur.alive || linkOn !== true;
       // Keep the tab title in step with renames made elsewhere and
@@ -2311,35 +2545,154 @@ async function refreshSessions() {
     }
   } catch (e) {}
 }
-// Poll the session list so the cwd label follows `cd` in the shell even
+// Poll the session list so the tabs follow sessions created, exited or
+// closed elsewhere, and the cwd label follows `cd` in the shell even
 // when the shell does not emit OSC 7 (the server reads the cwd from the
 // OS in that case).
-setInterval(refreshSessions, 5000);
-document.getElementById("sessions").addEventListener("change", (ev) => {
-  // Selecting a shell switches to it immediately; there is no
-  // separate Attach step.
-  const id = ev.target.value;
-  if (id && id !== sessionId) {
-    sessionId = id; errorAlertArmed = true; resetRecovery(); connect();
+setInterval(() => { refreshSessions(); if (pastSupported !== false) refreshPast(); }, 5000);
+document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ preventScroll: true }); };
+
+// --- Past sessions (Issue #72, BT-003 FR-24..FR-27) ------------------------------
+async function refreshPast() {
+  try {
+    const res = await fetch("/past-sessions" + authQuery());
+    if (res.status === 404) {
+      pastSupported = false; // a server without past sessions
+    } else if (res.ok) {
+      const body = await res.json();
+      pastSupported = true;
+      pastList = body && Array.isArray(body.sessions) ? body.sessions.filter((s) => s && s.id) : [];
+      pastLimit = body && Number(body.limit) > 0 ? Number(body.limit) : 0;
+    } // anything else (the server is still starting, …): not known yet
+  } catch (e) { /* unreachable: not known yet */ }
+  pastBtn.hidden = pastSupported !== true;
+  pastBtn.dataset.count = String(pastList.length);
+  renderTabs();
+  if (pastDlg.open) renderPast();
+}
+function renderPast() {
+  const signature = JSON.stringify([pastLimit, armedDeleteId, pastList]);
+  if (signature === pastSignature) return;
+  pastSignature = signature;
+  pastNoteEl.textContent = "Closing a tab ends its session and keeps it here. Reopen brings the history back in a new tab with a fresh shell; Delete removes it for good." +
+    (pastLimit ? " The " + pastLimit + " most recently closed sessions are kept." : "");
+  pastListEl.textContent = "";
+  if (pastList.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "pempty";
+    empty.textContent = "No past sessions.";
+    pastListEl.appendChild(empty);
+    return;
   }
+  for (const s of pastList) {
+    const row = document.createElement("div");
+    row.className = "prow";
+    row.dataset.id = s.id;
+    const info = document.createElement("div");
+    info.className = "pinfo";
+    const name = document.createElement("div");
+    name.className = "pname";
+    name.textContent = pastSessionLabel(s);
+    const meta = document.createElement("div");
+    meta.className = "pmeta";
+    meta.textContent = pastSessionMeta(s);
+    meta.title = meta.textContent;
+    info.append(name, meta);
+    const reopen = document.createElement("button");
+    reopen.className = "preopen";
+    reopen.textContent = "Reopen";
+    reopen.title = "Open this session's history in a new tab with a fresh shell";
+    const del = document.createElement("button");
+    const armed = armedDeleteId === s.id;
+    del.className = "pdelete" + (armed ? " armed" : "");
+    del.textContent = armed ? "Delete for good?" : "Delete";
+    del.title = "Remove this session and its history permanently";
+    row.append(info, reopen, del);
+    pastListEl.appendChild(row);
+  }
+}
+function disarmDelete() {
+  if (armedDeleteTimer) { clearTimeout(armedDeleteTimer); armedDeleteTimer = null; }
+  armedDeleteId = null;
+}
+function showPastError(text) {
+  pastErrEl.textContent = text || "";
+  pastErrEl.hidden = !text;
+}
+async function reopenPast(id) {
+  showPastError("");
+  try {
+    const res = await fetch("/past-sessions/" + encodeURIComponent(id) + "/reopen" + authQuery(), { method: "POST" });
+    if (!res.ok) {
+      let reason = "";
+      try { reason = (await res.json()).error || ""; } catch (e) { /* no detail */ }
+      showPastError(res.status === 404 ? "That session is no longer among the past sessions."
+        : "Could not reopen the session" + (reason ? ": " + reason : ""));
+      refreshPast();
+      return;
+    }
+    const info = await res.json();
+    pastDlg.close();
+    switchToSession(info.id);
+    refreshSessions();
+    refreshPast();
+  } catch (e) {
+    showPastError("Could not reopen the session: the server did not answer");
+  }
+}
+async function deletePast(id) {
+  showPastError("");
+  if (armedDeleteId !== id) {
+    // Deleting is the one thing here that cannot be undone: it takes a
+    // second click on the same button.
+    disarmDelete();
+    armedDeleteId = id;
+    armedDeleteTimer = setTimeout(() => { disarmDelete(); renderPast(); }, 5000);
+    renderPast();
+    return;
+  }
+  disarmDelete();
+  try {
+    const res = await fetch("/past-sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" });
+    if (!res.ok && res.status !== 404) showPastError("Could not delete the session");
+  } catch (e) {
+    showPastError("Could not delete the session: the server did not answer");
+  }
+  await refreshPast();
+  renderPast();
+}
+pastListEl.addEventListener("click", (ev) => {
+  const row = ev.target.closest(".prow");
+  if (!row) return;
+  if (ev.target.closest(".preopen")) reopenPast(row.dataset.id);
+  else if (ev.target.closest(".pdelete")) deletePast(row.dataset.id);
 });
-document.getElementById("new").onclick = () => {
-  window.open("/?token=" + encodeURIComponent(token) + "&session=new", "_blank");
+pastBtn.onclick = async () => {
+  showPastError("");
+  disarmDelete();
+  pastSignature = "";
+  renderPast();
+  pastDlg.showModal();
+  await refreshPast();
 };
+document.getElementById("pastclose").onclick = () => pastDlg.close();
+pastDlg.addEventListener("click", (ev) => { if (ev.target === pastDlg) pastDlg.close(); }); // the backdrop
+pastDlg.addEventListener("close", () => { disarmDelete(); ime.focus({ preventScroll: true }); });
 
 // --- Session rename (Issue #43) ------------------------------------------------
-// The Rename button swaps the select for an inline input in the same
+// The Rename button swaps the tabs for an inline input in the same
 // strip; Enter (or blur) commits through PATCH /sessions/:id, Esc
 // cancels. The server sanitizes, so the UI just sends the raw text.
 const renameBtn = document.getElementById("rename");
 const renameInput = document.getElementById("renameinput");
-const sessionSel = document.getElementById("sessions");
+const newBtn = document.getElementById("new");
 let renaming = false;
 function beginRename() {
   if (!sessionId || renaming) return;
   renaming = true;
   renameInput.value = currentUserName || "";
-  sessionSel.hidden = true;
+  tabsEl.hidden = true;
+  newBtn.hidden = true;
   renameBtn.hidden = true;
   renameInput.hidden = false;
   renameInput.focus();
@@ -2350,7 +2703,8 @@ async function endRename(commit) {
   renaming = false;
   const value = renameInput.value;
   renameInput.hidden = true;
-  sessionSel.hidden = false;
+  tabsEl.hidden = false;
+  newBtn.hidden = false;
   renameBtn.hidden = false;
   if (commit && sessionId) {
     try {
@@ -2516,17 +2870,12 @@ document.getElementById("errreconnect").onclick = () => {
   if (deadSession) fallbackAttach();
   else { sameIdTried = false; connect(); }
 };
-document.getElementById("kill").onclick = async () => {
-  if (!sessionId) return;
-  await fetch("/sessions/" + sessionId + "?token=" + encodeURIComponent(token), { method: "DELETE" });
-  setStatus("session killed", false);
-  refreshSessions();
-};
 
 measure();
 render();
 connect();
 refreshSessions();
+refreshPast();
 </script>
 </body>
 </html>

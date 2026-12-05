@@ -22,7 +22,7 @@ const { RUST_EXE } = require('./lib');
 const { runProtocol } = require('./protocol');
 const { runUi } = require('./ui');
 const { runScrollbackParity } = require('./scrollback-parity');
-const { runPersistence, runRoundTrip } = require('./persistence');
+const { runPersistence, runRoundTrip, runPastDowngrade } = require('./persistence');
 const { runSelftest } = require('./selftest');
 
 const OUT_DIR = path.join(__dirname, 'out');
@@ -43,7 +43,7 @@ function table(title, node, rust) {
   for (const [i, n] of node.entries()) {
     const r = rust[i];
     for (const [who, x] of [['Node', n], ['Rust', r]]) {
-      if (x && x.detail && (x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once)/.test(x.detail))) {
+      if (x && x.detail && (x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once|this server has no past sessions|shell pid|reopened as|2 tabs restored)/.test(x.detail))) {
         notes.push(`- ${x.id} ${who}: ${x.detail.split('\n')[0]}`);
       }
     }
@@ -154,6 +154,11 @@ async function main() {
         trips.push(r);
         all.push({ ...r, who: 'both' });
       }
+      // The store's addition (past sessions) in front of a reader that
+      // does not know it (BT-003 FR-28, AC-14).
+      const downgrade = await runPastDowngrade('T03', log);
+      trips.push(downgrade);
+      all.push({ ...downgrade, who: 'both' });
       sections.push(['### Store round trip (Node and Rust on the same config directory)', '',
         '| # | Check | Verdict |', '|---|---|---|',
         ...trips.map((r) => `| ${r.id} | ${r.title} | ${cell(r)} |`),
