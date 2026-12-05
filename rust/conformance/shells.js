@@ -228,7 +228,16 @@ const PS51_CHECKS = [
       const { context, page, errors } = await openPage(browser, s, id);
       try {
         const exec = pageExec(page, readMarked, (command, tag, after) => [markerCommand(command, tag, after)]);
-        const note = (await checkIssue73(s.kind, exec, JP_TEXT)).replace(/^printed/, 'rendered');
+        // A known defect of the output is held until the input has been
+        // checked too: it must not hide a broken input.
+        let note = null;
+        let held = null;
+        try {
+          note = (await checkIssue73(s.kind, exec, JP_TEXT)).replace(/^printed/, 'rendered');
+        } catch (e) {
+          if (!(e instanceof KnownIssue)) throw e;
+          held = e;
+        }
         await page.keyboard.insertText(`echo ('[' + '${JP_TEXT}' + ']')`);
         await page.keyboard.press('Enter');
         const deadline = Date.now() + 20000;
@@ -236,6 +245,7 @@ const PS51_CHECKS = [
         while (Date.now() < deadline && !(lines = await ui.allLines(page)).includes(`[${JP_TEXT}]`)) await sleep(100);
         assert(lines.includes(`[${JP_TEXT}]`), `no line reading exactly "[${JP_TEXT}]"`);
         assertEq(errors, [], 'page errors');
+        if (held) throw held;
         return note;
       } finally {
         await context.close();
@@ -324,7 +334,16 @@ const CMD_CHECKS = [
       const { context, page, errors } = await openPage(browser, s, id);
       try {
         const exec = pageExec(page, readCmdMarked, cmdLines);
-        const note = (await checkIssue73Cmd(s.kind, exec, JP_TEXT)).replace(/^printed/, 'rendered');
+        // A known defect of the output is held until the input has been
+        // checked too: it must not hide a broken input.
+        let note = null;
+        let held = null;
+        try {
+          note = (await checkIssue73Cmd(s.kind, exec, JP_TEXT)).replace(/^printed/, 'rendered');
+        } catch (e) {
+          if (!(e instanceof KnownIssue)) throw e;
+          held = e;
+        }
         await page.keyboard.insertText(`echo [${JP_TEXT}-page]`);
         await page.keyboard.press('Enter');
         const deadline = Date.now() + 20000;
@@ -335,6 +354,7 @@ const CMD_CHECKS = [
         const screen = (await ui.rows(page)).filter(Boolean);
         assert(CMD_PROMPT.test(screen[screen.length - 1]), `the last row is the prompt: ${JSON.stringify(screen.slice(-3))}`);
         assertEq(errors, [], 'page errors');
+        if (held) throw held;
         return note;
       } finally {
         await context.close();

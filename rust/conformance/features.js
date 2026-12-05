@@ -572,6 +572,7 @@ const CWD_CHECKS = [
       assert(await c.waitFor((x) => cwds(x).length === 1, 5000), `no cwd message: ${JSON.stringify(c.text())}`);
       assertEq(cwds(c), ['{"type":"cwd","cwd":"C:/Windows"}'], 'the message, exactly');
       assert(await other.waitFor((x) => cwds(x).length === 1, 5000), 'the second client was not told');
+      assertEq(cwds(other), ['{"type":"cwd","cwd":"C:/Windows"}'], 'the message to the second client, exactly');
       assertEq((await (await request(s, 'GET', '/sessions')).json())[0].cwd, 'C:/Windows', 'the list');
       // The same directory again says nothing new.
       await run(c, osc7('file://localhost/C:/Windows', 'osc-b'), 'osc-b');
@@ -582,11 +583,14 @@ const CWD_CHECKS = [
       await run(c, osc7('file://nohostslash', 'osc-f'), 'osc-f');
       await sleep(800);
       assertEq(cwds(c).length, 1, 'cwd messages after the repeated and the unusable reports');
+      assertEq(cwds(other).length, 1, 'cwd messages to the second client after the repeated and the unusable reports');
       assertEq((await (await request(s, 'GET', '/sessions')).json())[0].cwd, 'C:/Windows', 'the list is unchanged');
       // A percent-encoded Japanese directory name, and a space.
       await run(c, osc7('file:///C:/%E6%97%A5%E6%9C%AC%E8%AA%9E/a%20b', 'osc-g'), 'osc-g');
       assert(await c.waitFor((x) => cwds(x).length === 2, 5000), 'no cwd message for the Japanese path');
       assertEq(cwds(c)[1], '{"type":"cwd","cwd":"C:/日本語/a b"}', 'decoded');
+      assert(await other.waitFor((x) => cwds(x).length === 2, 5000), 'no cwd message for the Japanese path to the second client');
+      assertEq(cwds(other), cwds(c), 'the second client got the same messages');
       // A client that attaches now learns it from the hello.
       const late = await wsOpen(s, { session: id });
       await late.waitFor((x) => x.hello());
@@ -656,7 +660,8 @@ const BAD_SHELL_CHECKS = [
         // Opening the page is not something to raise a red bar for (the
         // page's own rule); its automatic retries back off.
         await sleep(10000);
-        assert(sockets >= 1 && sockets <= 8, `the page opened ${sockets} sockets in 10 s (it must retry, with a backoff)`);
+        // The first connection, and at least one retry of the page's own.
+        assert(sockets >= 2 && sockets <= 8, `the page opened ${sockets} sockets in 10 s (it must retry by itself, with a backoff)`);
         const bar = () => page.evaluate(() => {
           const e = document.getElementById('errbar');
           return { shown: getComputedStyle(e).display !== 'none', text: e.textContent };

@@ -65,10 +65,17 @@ async function openPage(browser, s, id, viewport = { width: 1200, height: 800 })
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e.message)));
+  // The page's WebSocket frames, for a check that wants to watch them
+  // (listening from before the page connects).
+  const taps = { sent: [], received: [] };
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (f) => taps.sent.forEach((cb) => cb(f)));
+    ws.on('framereceived', (f) => taps.received.forEach((cb) => cb(f)));
+  });
   await page.goto(`${s.base}/?token=${s.token}${id ? `&session=${id}` : ''}`);
   await ui.attached(page, id || null, null);
   await page.click('#termwrap');
-  return { context, page, errors };
+  return { context, page, errors, taps };
 }
 
 const gridOf = (page) => page.evaluate(() => ({ cols: term.cols, rows: term.rows }));
@@ -168,20 +175,32 @@ const OUTPUT_CHECKS = [
       // The whole flood has three minutes; no single answer may take longer
       // than what is left of them.
       const floodDeadline = Date.now() + 180000;
+      let polls = 0;
+      let pollError = null;
+      // Its failure is kept from the moment it starts, whatever fails first.
       const poll = (async () => {
         while (!c.plain().includes('END-FLOOD') && Date.now() < floodDeadline) {
           const t = Date.now();
           const list = await sessionsOf(s, floodDeadline - t);
           slowest = Math.max(slowest, Date.now() - t);
           assertEq(list.length, 1, 'sessions listed during the flood');
+          if (!c.plain().includes('END-FLOOD')) polls += 1; // answered while the flood ran
           await sleep(200);
         }
-      })();
+      })().catch((e) => { pollError = e; });
       const late = await wsOpen(s, { session: id });
       await late.waitFor((x) => x.frames.some((f) => f.kind === 'binary'));
       const replay = late.frames.find((f) => f.kind === 'binary').data;
       assert(replay.length <= CAP, `the replay on attach is capped (${replay.length} bytes)`);
+      // The flood was still running when it attached: what follows the
+      // replay is live output, and the end is not in the replay.
+      assert(!replay.includes('END-FLOOD'), 'the flood had ended before the late client attached: nothing was tested mid-flood');
+      const replayNums = numbered(plainLines(replay), 'fl-');
+      const replayLast = replayNums.length ? Math.max(...replayNums) : -1;
+      assert(replayLast < FLOOD_LINES - 1000, `the replay already reached line ${replayLast}: the late client attached too late`);
       await poll;
+      if (pollError) throw pollError;
+      assert(polls >= 3, `/sessions was asked only ${polls} time(s) while the flood ran`);
       assert(c.plain().includes('END-FLOOD'), 'the flood did not end within the time allowed');
       assert(slowest < 3000, `/sessions took ${slowest} ms during the flood`);
       await c.idle(1000);
@@ -246,9 +265,14 @@ const OUTPUT_CHECKS = [
       let got = 0;
       let tail = '';
       let sawEnd = false;
+      const readerCwds = [];
       const fold = () => {
         for (const f of reader.frames) {
-          if (f.kind !== 'binary') continue;
+          if (f.kind !== 'binary') {
+            // A control message, and where in the output it came.
+            if (String(f.data).includes('"type":"cwd"')) readerCwds.push([String(f.data), got]);
+            continue;
+          }
           readerHash.update(f.data);
           got += f.data.length;
           // END-BULK may be split across frames: keep a short tail.
@@ -260,7 +284,11 @@ const OUTPUT_CHECKS = [
       };
       stalled.ws._socket.pause();
       // ~28 MiB out of the shell, far more than a socket buffer holds.
-      const script = "process.stdout.write(('z'.repeat(199)+'\\n').repeat(140000)); console.log('E'+'ND-BULK')";
+      // Three quarters in (past what memory holds for the stalled client),
+      // the shell's program reports a working directory: a control message
+      // that must keep its place among the output for both clients.
+      const script = "const z = 'z'.repeat(199)+'\\n'; process.stdout.write(z.repeat(105000)); " +
+        "process.stdout.write('\\x1b]7;file:///C:/Windows\\x07'); process.stdout.write(z.repeat(35000)); console.log('E'+'ND-BULK')";
       fs.writeFileSync(path.join(s.dir, 'bulk.js'), script);
       reader.input(`cd $env:BT_CONF_DIR; & '${NODE}' bulk.js\r`);
       let peak = before;
@@ -311,6 +339,19 @@ const OUTPUT_CHECKS = [
       assertEq(theirs.length, got, 'the bytes it got since it stopped reading');
       assertEq(crypto.createHash('sha256').update(theirs).digest('hex'), readerHash.digest('hex'),
         'they are the bytes the reading client got, in order');
+      // The control message kept its place: the same message, after the
+      // same number of output bytes, for both clients — and for the stalled
+      // one that place was in what waited for it.
+      const theirCwds = [];
+      let at = -stalledFrom;
+      for (const f of stalled.frames) {
+        if (f.kind === 'binary') at += f.data.length;
+        else if (at >= 0 && String(f.data).includes('"type":"cwd"')) theirCwds.push([String(f.data), at]);
+      }
+      assertEq(readerCwds.length, 1, `working-directory messages the reading client got: ${JSON.stringify(readerCwds)}`);
+      assertEq(readerCwds[0][0], '{"type":"cwd","cwd":"C:/Windows"}', 'the message');
+      assert(readerCwds[0][1] > 17 * 1048576, `the message came ${readerCwds[0][1]} bytes into the output: not past what memory holds`);
+      assertEq(theirCwds, readerCwds, 'the control message and its place in the output, for the client that had stopped reading');
       // Caught up, it is an ordinary client: it sees what is typed now.
       stalled.frames.length = 0;
       await run(reader, "echo ('caught'+'-up')", 'caught-up');
@@ -318,16 +359,25 @@ const OUTPUT_CHECKS = [
       if (s.kind === 'rust') {
         assertEq(backlogBytes(s.dir), 0, 'nothing waits on disk once the client has caught up');
       }
+      // Its file goes with it. (The reading client may have fallen behind
+      // for a moment under this load too: a client that did keeps one
+      // empty file for as long as it is connected.)
+      const filesBefore = backlogFiles(s.dir);
       stalled.close();
       if (s.kind === 'rust') {
-        const gone = await pollFor(() => backlogFiles(s.dir), (f) => f.length === 0, 5000);
-        assert(gone.ok, `the backlog file outlived its client: ${gone.value.join(', ')}`);
+        assert(filesBefore.length >= 1 && filesBefore.length <= 2, `backlog files with two clients connected: ${filesBefore.join(', ')}`);
+        const gone = await pollFor(() => backlogFiles(s.dir), (f) => f.length === filesBefore.length - 1, 5000);
+        assert(gone.ok, `the backlog file outlived its client: ${gone.value.join(', ')} (before it closed: ${filesBefore.join(', ')})`);
       }
       // A new attach is served the capped replay, as ever.
       const back = await wsOpen(s, { session: id });
       assert(await back.waitFor((x) => x.plain().includes('caught-up'), 10000), 'a new attach is served the replay');
       back.close();
       reader.close();
+      if (s.kind === 'rust') {
+        const none = await pollFor(() => backlogFiles(s.dir), (f) => f.length === 0, 5000);
+        assert(none.ok, `backlog files left with no client connected: ${none.value.join(', ')}`);
+      }
       return `the reader got ${(got / 1048576).toFixed(1)} MiB; working set +${(grew / 1048576).toFixed(0)} MiB at the peak; ` +
         `on disk at most ${(onDisk / 1048576).toFixed(1)} MiB; the stalled client got all of it after reading again`;
     },
@@ -412,11 +462,23 @@ const RESIZE_CHECKS = [
   {
     id: 'H05', title: 'E2E resize storm: the window is resized 40 times while the page prints — afterwards the page\'s grid is the shell\'s size, the end of the output is on the screen, input works, no script error',
     async run({ s, browser }) {
-      const { context, page, errors } = await openPage(browser, s, null);
+      const { context, page, errors, taps } = await openPage(browser, s, null);
       try {
         assert(await ui.waitRows(page, (r) => r.some((l) => /^PS .*>/.test(l))), 'no prompt');
-        await ui.type(page, "0..149 | % { 'pz-' + $_ + ' ' + 'n'*30; Start-Sleep -Milliseconds 20 }; echo ('E'+'ND-PZ')");
+        await ui.type(page, "0..399 | % { 'pz-' + $_ + ' ' + 'n'*30; Start-Sleep -Milliseconds 20 }; echo ('E'+'ND-PZ')");
         const sizes = [[900, 600], [1500, 900], [700, 420], [1300, 500], [1000, 950], [640, 480], [1600, 1000], [820, 700]];
+        let resizes = 0;
+        let resizesDuring = 0;
+        let ended = false;
+        taps.sent.push((f) => {
+          if (typeof f.payload !== 'string' || !f.payload.includes('"type":"resize"')) return;
+          resizes += 1;
+          if (!ended) resizesDuring += 1;
+        });
+        taps.received.push((f) => {
+          if (Buffer.from(f.payload).includes('END-PZ')) ended = true;
+        });
+        assert(await pageLines(page, (ls) => ls.some((l) => /^pz-\d+ /.test(l)), 30000), 'the output did not start');
         for (let i = 0; i < 40; i++) {
           const [width, height] = sizes[i % sizes.length];
           await page.setViewportSize({ width: width + i, height: height - i });
@@ -424,6 +486,7 @@ const RESIZE_CHECKS = [
         }
         await page.setViewportSize({ width: 1100, height: 720 });
         assert(await pageLines(page, (l) => l.includes('END-PZ'), 60000), 'the output did not complete in the page');
+        assert(resizesDuring >= 5, `only ${resizesDuring} of ${resizes} resize frames were sent while the output ran: the storm missed it`);
         await sleep(1500);
         const grid = await gridOf(page);
         const want = `g=${grid.cols}x${grid.rows}`;
