@@ -167,7 +167,12 @@ fn the_initial_size_and_a_resize_reach_the_terminal() {
     let mut seen = Vec::new();
     read_until(&rx, &mut seen, "ready> ", LONG);
     pty.write(b"echo size=$(stty size)\n").unwrap();
-    read_until(&rx, &mut seen, "size=31 97", LONG);
+    // The next prompt first: as it gets the terminal ready for a prompt,
+    // the shell's line editor reads the window size and sets it again (to
+    // make the kernel announce it) — a resize falling between the two is
+    // undone by the shell, under any terminal.
+    read_until(&rx, &mut seen, "size=31 97
+ready> ", LONG);
     pty.resize(120, 40).unwrap();
     pty.write(b"echo again=$(stty size)\n").unwrap();
     read_until(&rx, &mut seen, "again=40 120", LONG);

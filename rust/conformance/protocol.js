@@ -154,6 +154,10 @@ const MAIN_CHECKS = [
   {
     id: 'P10', title: 'resize takes effect; an unusable resize is ignored',
     async run({ c }) {
+      // At a prompt, not on the way to one: a shell's line editor reads
+      // the window size and sets it again as it prepares a prompt, which
+      // undoes a resize that falls in between (bash, under any terminal).
+      await c.idle(600);
       c.resize(100, 30);
       await run(c, "echo ('W='+[Console]::WindowWidth+';H='+[Console]::WindowHeight)", 'W=100;H=30');
       c.ws.send(JSON.stringify({ type: 'resize', rows: 0, cols: 50 }));

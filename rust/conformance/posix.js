@@ -76,6 +76,8 @@ const MAIN_CHECKS = [
       assert(/^\/dev\/(pts\/\d+|ttys?\d+)$/.test(tty), `stdin is a terminal device: ${tty}`);
       assertEq(await ask(c, 'echo \'PW\'"[$PWD]"', 'PW'), s.home, 'the directory the shell started in');
       assertEq(c.hello().cwd, s.home, 'hello.cwd');
+      // At a prompt, not on the way to one (see P10).
+      await c.idle(600);
       c.resize(97, 31);
       await sleep(300);
       assertEq(await ask(c, 'echo \'SZ\'"[$(stty size)]"', 'SZ'), '31 97', '`stty size` after a resize');
