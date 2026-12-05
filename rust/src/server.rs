@@ -1057,13 +1057,14 @@ mod tests {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
             write!(stream, "POST /perf?token=t HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
                 .unwrap();
+            // Exactly one byte past the limit and then nothing more: the
+            // server has read all of it when it answers, so its close
+            // cannot become a reset that costs the client the answer.
             let chunk = "y".repeat(16 * 1024);
-            for _ in 0..6 {
-                if write!(stream, "{:x}\r\n{chunk}\r\n", chunk.len()).is_err() {
-                    break; // the server already answered and closed
-                }
+            for _ in 0..4 {
+                write!(stream, "{:x}\r\n{chunk}\r\n", chunk.len()).unwrap();
             }
-            let _ = stream.write_all(b"0\r\n\r\n");
+            stream.write_all(b"1\r\ny\r\n").unwrap();
             let mut response = String::new();
             let _ = stream.read_to_string(&mut response);
             response.split(' ').nth(1).and_then(|code| code.parse::<u16>().ok())
