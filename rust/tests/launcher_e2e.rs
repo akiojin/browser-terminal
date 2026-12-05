@@ -160,9 +160,14 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// End the product process `pid` — only if the process of that number is
+/// (still) the product: a number read from a log may have been given to
+/// another process since.
 fn kill_pid(pid: u32) {
     #[cfg(windows)]
-    let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+    let _ = Command::new("taskkill")
+        .args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {}", layout::PRODUCT_FILE)])
+        .output();
     #[cfg(unix)]
     let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
 }
@@ -495,7 +500,8 @@ fn the_product_in_an_entrys_place_is_not_taken_for_a_launcher() {
 
 /// Windows: a new build that is refused while someone is running it cannot
 /// be removed. It is moved out of the entry's place all the same, and the
-/// earlier build comes back; the leftover goes once nobody runs it.
+/// earlier build comes back — also a second time, while the first refused
+/// build is still running. The leftovers go once nobody runs them.
 #[cfg(windows)]
 #[test]
 fn a_refused_new_build_that_is_running_does_not_stay_in_place() {
@@ -511,7 +517,7 @@ fn a_refused_new_build_that_is_running_does_not_stay_in_place() {
     }
     // Once the new bt.exe is in place — before it is checked — someone
     // starts it, and it keeps running.
-    let running: RefCell<Option<Child>> = RefCell::new(None);
+    let running: RefCell<Vec<Child>> = RefCell::new(Vec::new());
     let at = |entry: &str, stage: Stage| {
         if entry == "bt.exe" && stage == Stage::AfterCopy {
             let child = Command::new(install.dir.join("bt.exe"))
@@ -520,29 +526,33 @@ fn a_refused_new_build_that_is_running_does_not_stay_in_place() {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            *running.borrow_mut() = Some(child);
+            running.borrow_mut().push(child);
         }
         true
     };
     let probe = |entry: &Path| probe_entry(entry, Duration::from_secs(30));
     let swap = Swap { install: &install.dir, new_builds: &wrong, entries: ENTRY_FILES, expect_version: Some(L2), probe: &probe, at: &at };
-    let refused = launcher_swap::replace_entry(&swap, "bt.exe").unwrap_err();
-    assert!(matches!(&refused, SwapError::NotVerified { restored: true, .. }), "{refused}");
+    let leftovers = [vec!["bt.exe", "bt.exe.rejected", "btw.exe"], vec!["bt.exe", "bt.exe.rejected", "bt.exe.rejected.1", "btw.exe"]];
+    for expected in leftovers {
+        let refused = launcher_swap::replace_entry(&swap, "bt.exe").unwrap_err();
+        assert!(matches!(&refused, SwapError::NotVerified { restored: true, .. }), "{refused}");
 
-    // The earlier build is the entry again, whole; the refused one is
-    // aside, still running.
-    assert_eq!(fs::read(install.dir.join("bt.exe")).unwrap(), fs::read(launcher_build(L1).join("bt.exe")).unwrap());
-    assert_eq!(install.entry_files(), ["bt.exe", "bt.exe.rejected", "btw.exe"]);
-    assert_eq!(install.versions(), ok(&[L1, L1]));
-    // Nothing for the recovery at a start to mistake for a finished
-    // replacement: there is no .old.
-    assert!(launcher_swap::recover(&install.dir, ENTRY_FILES, &probe).unwrap().is_empty());
-    assert_eq!(install.entry_files(), ["bt.exe", "bt.exe.rejected", "btw.exe"]);
+        // The earlier build is the entry again, whole; the refused one is
+        // aside, still running.
+        assert_eq!(fs::read(install.dir.join("bt.exe")).unwrap(), fs::read(launcher_build(L1).join("bt.exe")).unwrap());
+        assert_eq!(install.entry_files(), expected);
+        assert_eq!(install.versions(), ok(&[L1, L1]));
+        // Nothing for the recovery at a start to mistake for a finished
+        // replacement: there is no .old (and no note of a refusal).
+        assert!(launcher_swap::recover(&install.dir, ENTRY_FILES, &probe).unwrap().is_empty());
+        assert_eq!(install.entry_files(), expected);
+    }
 
-    // Its user is done: the leftover goes at the next opportunity.
-    let mut child = running.borrow_mut().take().unwrap();
-    drop(child.stdin.take());
-    assert!(child.wait().unwrap().success());
+    // Their users are done: the leftovers go at the next opportunity.
+    for mut child in running.take() {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
     assert!(launcher_swap::recover(&install.dir, ENTRY_FILES, &probe).unwrap().is_empty());
     assert_eq!(install.entry_files(), all_entries());
 }

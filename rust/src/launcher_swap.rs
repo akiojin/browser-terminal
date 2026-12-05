@@ -20,8 +20,9 @@
 //! 2. rename X -> X.old
 //! 3. copy the new build to X, flushed
 //! 4. start the product through X (launch probe); if that fails:
-//!      remove X (if it cannot be removed because it is running: rename
-//!      it to X.rejected), rename X.old back to X, fail
+//!      note the refusal (X.refused), remove X (if it cannot be removed
+//!      because it is running: rename it to X.rejected), rename X.old
+//!      back to X, drop the note, fail
 //! 5. remove X.old; if the system refuses — the old entry is still
 //!    running, which is the normal case for the entry this command was
 //!    started through — the replacement is complete and the removal is
@@ -34,8 +35,10 @@
 //! build. A new build that was refused in step 4 is never left as X: so an
 //! X next to an `X.old` is a build nobody has refused. [`recover`] is rule 2
 //! at the product's start, where there is no new build at hand: an X that
-//! starts the product is kept, anything else is put back. `X.rejected` is
-//! rubbish, removed when it can be.
+//! starts the product is kept, anything else is put back. Should a refused
+//! build ever be impossible to move away, the note `X.refused` stays, and
+//! with it nothing keeps that X: it is put back as soon as that works.
+//! `X.rejected`, `X.rejected.1`, … are rubbish, removed when they can be.
 //!
 //! One replacement or recovery at a time: both hold a lock on
 //! `launcher-swap.lock` in the install directory (the file stays; it is
@@ -50,6 +53,7 @@ use std::path::{Path, PathBuf};
 pub const LOCK_FILE: &str = "launcher-swap.lock";
 const OLD_SUFFIX: &str = ".old";
 const REJECTED_SUFFIX: &str = ".rejected";
+const REFUSED_SUFFIX: &str = ".refused";
 
 /// The points between the steps, where a replacement can be cut off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,17 +194,30 @@ fn old_of(entry: &Path) -> PathBuf {
 /// Take the entry at `path` out of the way: remove it, or — a running
 /// program cannot be removed on Windows, but it can be renamed — move it
 /// to `<entry>.rejected`.
+/// An earlier `.rejected` may itself still be running: then the next free
+/// name of `<entry>.rejected.1`, `.2`, … is used.
 fn take_out(path: &Path) -> io::Result<()> {
     let Err(refused) = remove_if_present(path) else { return Ok(()) };
-    let rejected = with_suffix(path, REJECTED_SUFFIX);
-    let _ = fs::remove_file(&rejected);
-    fs::rename(path, &rejected).map_err(|_| refused)
+    let first = with_suffix(path, REJECTED_SUFFIX);
+    let names = std::iter::once(first.clone()).chain((1..100).map(|n| with_suffix(&first, &format!(".{n}"))));
+    for rejected in names {
+        let _ = fs::remove_file(&rejected);
+        if fs::symlink_metadata(&rejected).is_err() && fs::rename(path, &rejected).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(refused)
 }
 
 /// Remove the `.rejected` files that can be removed by now.
 fn remove_rejected(install: &Path, entries: &[&str]) {
-    for entry in entries {
-        let _ = fs::remove_file(with_suffix(&install.join(entry), REJECTED_SUFFIX));
+    let Ok(listing) = fs::read_dir(install) else { return };
+    for file in listing.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if entries.iter().any(|entry| name.strip_prefix(entry).is_some_and(|rest| rest.starts_with(REJECTED_SUFFIX))) {
+            let _ = fs::remove_file(file.path());
+        }
     }
 }
 
@@ -304,8 +321,10 @@ fn replace_locked(swap: &Swap, entry: &str, new_build: &[u8]) -> Result<Outcome,
     }
 
     // 1. An earlier replacement of this entry did not finish.
+    let refused = with_suffix(&path, REFUSED_SUFFIX);
     if old.exists() {
-        if is_new_build() {
+        // (A build noted as refused is never finished, only undone.)
+        if !refused.exists() && is_new_build() {
             if let Ok(version) = verify(swap, &path) {
                 let old_file_pending = remove_if_present(&old).is_err();
                 return Ok(Outcome { change: Change::Finished, old_file_pending, launcher_version: Some(version) });
@@ -313,6 +332,7 @@ fn replace_locked(swap: &Swap, entry: &str, new_build: &[u8]) -> Result<Outcome,
         }
         take_out(&path).map_err(io_at("removing the unfinished entry"))?;
         fs::rename(&old, &path).map_err(io_at("putting the earlier build back"))?;
+        let _ = fs::remove_file(&refused);
     } else if is_new_build() {
         // The same bytes are not enough: it must also start the product
         // and be the expected version. If it does not, it goes through the
@@ -363,7 +383,16 @@ fn replace_locked(swap: &Swap, entry: &str, new_build: &[u8]) -> Result<Outcome,
     // 4. It must start the product.
     let version = match verify(swap, &path) {
         Ok(version) => version,
-        Err(why) => return Err(SwapError::NotVerified { why, restored: put_back() }),
+        Err(why) => {
+            // The note first: whatever happens next, nothing may keep
+            // this build. It goes again once the earlier build is back.
+            let _ = fs::File::create(&refused);
+            let restored = put_back();
+            if restored {
+                let _ = fs::remove_file(&refused);
+            }
+            return Err(SwapError::NotVerified { why, restored });
+        }
     };
     stage(Stage::AfterVerify)?;
 
@@ -418,11 +447,17 @@ pub fn recover(install: &Path, entries: &[&str], probe: Probe) -> Result<Vec<(St
         if !old.exists() {
             continue;
         }
-        let what = match probe(&path) {
-            Ok(_) if remove_if_present(&old).is_ok() => Recovered::Kept,
-            Ok(_) => Recovered::KeptOldFilePending,
+        // A build that was refused is not asked again whether it starts.
+        let refused = with_suffix(&path, REFUSED_SUFFIX);
+        let starts = if refused.exists() { Err("the new build had been refused".to_string()) } else { probe(&path).map(drop) };
+        let what = match starts {
+            Ok(()) if remove_if_present(&old).is_ok() => Recovered::Kept,
+            Ok(()) => Recovered::KeptOldFilePending,
             Err(why) => match take_out(&path).and_then(|()| fs::rename(&old, &path)) {
-                Ok(()) => Recovered::PutBack { why },
+                Ok(()) => {
+                    let _ = fs::remove_file(&refused);
+                    Recovered::PutBack { why }
+                }
                 Err(e) => Recovered::Failed { error: e.to_string() },
             },
         };
@@ -775,6 +810,47 @@ mod tests {
         assert_eq!(rig.state(), BOTH_L2);
     }
 
+    /// A refused build that could not be moved away (so: X, X.old and the
+    /// note). It starts the product — and is still not kept, neither by
+    /// the recovery at a start nor by a later replacement.
+    #[test]
+    fn a_build_noted_as_refused_is_never_kept() {
+        for by_replacement in [false, true] {
+            let rig = Rig::new();
+            fs::rename(rig.install().join("bt.exe"), rig.install().join("bt.exe.old")).unwrap();
+            fs::write(rig.install().join("bt.exe"), build("L2")).unwrap();
+            fs::write(rig.install().join("bt.exe.refused"), "").unwrap();
+            if by_replacement {
+                // (The new build offered now is the very same L2.)
+                assert!(rig.replace_all().1.is_none());
+                assert_eq!(rig.state(), BOTH_L2);
+            } else {
+                let why = "the new build had been refused".to_string();
+                assert_eq!(rig.recover(), [("bt.exe".to_string(), Recovered::PutBack { why })]);
+                assert_eq!(rig.state(), BOTH_L1);
+            }
+        }
+    }
+
+    /// The name `.rejected` is taken and cannot be freed (here: a directory
+    /// that is not empty; on Windows, an earlier refused build still
+    /// running): the next name is used.
+    #[test]
+    fn a_second_build_is_taken_out_while_the_first_rejected_one_is_still_there() {
+        let rig = Rig::new();
+        let entry = rig.install().join("bt.exe");
+        let taken = rig.install().join("bt.exe.rejected");
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("in use"), "").unwrap();
+        // An entry that cannot be removed, but renamed: a directory too.
+        fs::remove_file(&entry).unwrap();
+        fs::create_dir(&entry).unwrap();
+        fs::write(entry.join("in use"), "").unwrap();
+        take_out(&entry).unwrap();
+        assert!(!entry.exists() && taken.join("in use").exists());
+        assert!(rig.install().join("bt.exe.rejected.1").join("in use").exists());
+    }
+
     #[test]
     fn rejected_leftovers_are_removed_when_they_can_be() {
         let rig = Rig::new();
@@ -782,6 +858,7 @@ mod tests {
         assert!(rig.recover().is_empty());
         assert_eq!(rig.state(), BOTH_L1);
         fs::write(rig.install().join("btw.exe.rejected"), build("L9")).unwrap();
+        fs::write(rig.install().join("bt.exe.rejected.3"), build("L9")).unwrap();
         assert!(rig.replace_all().1.is_none());
         assert_eq!(rig.state(), BOTH_L2);
     }

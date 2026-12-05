@@ -16,6 +16,9 @@
 //!   has only `bt`, and a replacement killed half-way can leave it
 //!   missing), run this from the slot directly:
 //!   `<install>/slots/<slot>/browser-terminal --replace-launcher <dir>`.
+//!   (Started from the slot without arguments, the server also puts an
+//!   interrupted replacement's earlier launcher back — in the background
+//!   after the bind; its `install: …` line says whether that worked.)
 //! * `--dev-trim-scrollback <cap>` — DEVELOPMENT ONLY. Trim stdin to stdout
 //!   with the scrollback algorithm and exit (Node/Rust parity check,
 //!   BT-003 NFR-1).

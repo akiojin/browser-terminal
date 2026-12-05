@@ -351,14 +351,29 @@ to run — start it from its slot (the slot named on the first line of
 ```
 
 That run puts `bt.old` back first and then replaces `bt` as usual; it
-needs nothing but the new build in `<dir>`. Starting the product from the
-slot without arguments (the server) also puts `bt.old` back — the earlier
-launcher works again, and `bt --replace-launcher <dir>` can then be run
-whenever convenient. The same two ways work on Windows.
+needs nothing but the new build in `<dir>`, and it says per entry what it
+did.
+
+Starting the product from the slot without arguments (the server) also
+looks after `bt.old` — in the background, once the server is listening,
+and it can fail (another replacement running, a file that cannot be
+moved). It prints what it did; go on with `bt --replace-launcher <dir>`
+only after this line:
+
+```
+install: bt: an interrupted replacement was undone (…); the earlier launcher is back — run the replacement again
+```
+
+`… could not be undone: …` or `install: launcher replacement not checked:
+…` mean that `bt` is not back; use the command above instead. The same
+two ways work on Windows.
 
 A new build that was refused while somebody was running it cannot be
-removed on Windows; it is renamed to `<entry>.rejected` so that it is
-never the entry, and removed at a later start or replacement.
+removed on Windows; it is renamed to `<entry>.rejected` (`.rejected.1`, …
+if that one is still running too) so that it is never the entry, and
+removed at a later start or replacement. For the moment in between, a
+note `<entry>.refused` marks the build in place as refused: nothing keeps
+such a build.
 
 At its start (after the bind, off the serving path) the product finishes
 what a killed replacement left: an entry with `.old` that starts the
