@@ -19,6 +19,7 @@
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
 use crate::coordinator::{client_channel, AttachTarget, Coordinator, ExecOutcome, Outbound, ReopenError};
+use crate::perf::{perf_line, PerfLog, MAX_PERF_BODY_BYTES};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -77,6 +78,9 @@ pub struct AppState {
     /// served before that.
     pub ready: Arc<AtomicBool>,
     pub audit: Option<AuditLog>,
+    /// Where `POST /perf` appends; `None`: the route answers 500, as an
+    /// unwritable file does.
+    pub perf: Option<PerfLog>,
 }
 
 impl AppState {
@@ -304,6 +308,39 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
                 None => empty(StatusCode::NOT_FOUND),
             };
         }
+    }
+
+    // POST /perf — the page's performance snapshots (it sends them only
+    // with ?perf=1). Each one is appended as a JSON line to perf.log in
+    // the config directory (BT-006 FR-15), stamped with the server's
+    // clock. No session is involved: it answers before the restore too.
+    if method == Method::POST && path == "/perf" {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        // A declared length over the limit is refused unread, and so is a
+        // body that turns out longer than it said (or said nothing).
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if declared > MAX_PERF_BODY_BYTES as u64 {
+            return empty(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_PERF_BODY_BYTES).await else {
+            return empty(StatusCode::PAYLOAD_TOO_LARGE);
+        };
+        let body = if bytes.is_empty() { Some(json!({})) } else { serde_json::from_slice(&bytes).ok() };
+        let Some(Value::Object(body)) = body else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let line = perf_line(&crate::coordinator::now_rfc3339(), &body);
+        return match &state.perf {
+            Some(log) if log.append(line).await => send_json(StatusCode::OK, &json!({ "ok": true })),
+            _ => empty(StatusCode::INTERNAL_SERVER_ERROR),
+        };
     }
 
     // ---- Past sessions (BT-003 FR-30) ----
@@ -631,6 +668,7 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
 mod tests {
     use super::*;
     use crate::coordinator::CoreConfig;
+    use crate::disk::DiskQueue;
     use crate::pty::{EventSink, KillHandle, Pty, PtyBackend, PtyEvent, ShellCommand, SpawnSpec};
     use std::io::{Read, Write};
     use std::sync::Mutex;
@@ -681,6 +719,7 @@ mod tests {
                 home: std::env::temp_dir(),
                 store: None,
                 audit: None,
+                idle_timeout: None,
             },
             backend.clone(),
         );
@@ -695,12 +734,14 @@ mod tests {
                 api_enabled: false,
                 persist_sessions: false,
                 audit_log: None,
+                idle_timeout_minutes: 0.0,
             },
             coordinator: coordinator.clone(),
             ui: UiSource::Embedded,
             version: "test",
             ready: Arc::new(AtomicBool::new(true)),
             audit: None,
+            perf: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -779,6 +820,7 @@ mod tests {
         addr: std::net::SocketAddr,
         ready: Arc<AtomicBool>,
         backend: Arc<QuietBackend>,
+        dir: PathBuf,
     }
 
     async fn test_server(api_enabled: bool, ready: bool) -> TestServer {
@@ -791,10 +833,13 @@ mod tests {
                 home: std::env::temp_dir(),
                 store: None,
                 audit: None,
+                idle_timeout: None,
             },
             backend.clone(),
         );
         let ready = Arc::new(AtomicBool::new(ready));
+        let dir = std::env::temp_dir().join(format!("bt-server-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
         let state = Arc::new(AppState {
             cfg: Config {
                 port: 0,
@@ -806,17 +851,19 @@ mod tests {
                 api_enabled,
                 persist_sessions: false,
                 audit_log: None,
+                idle_timeout_minutes: 0.0,
             },
             coordinator,
             ui: UiSource::Embedded,
             version: "test",
             ready: ready.clone(),
             audit: None,
+            perf: Some(PerfLog::in_dir(&dir, DiskQueue::start())),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await });
-        TestServer { addr, ready, backend }
+        TestServer { addr, ready, backend, dir }
     }
 
     impl TestServer {
@@ -919,6 +966,117 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn perf_snapshots_are_appended_to_the_config_directory() {
+        // Before the restore as well: no session is involved.
+        let server = test_server(false, false).await;
+        let log = server.dir.join("perf.log");
+        let auth = "Authorization: Bearer t\r\n";
+
+        // The token first, whatever the body.
+        assert_eq!(server.status("POST", "/perf", "", r#"{"kind":"bt-perf"}"#).await, 401);
+        assert_eq!(server.status("POST", "/perf?token=wrong", "", "{}").await, 401);
+        assert!(!log.exists());
+
+        // The page's way: the token in the query string.
+        assert_eq!(
+            server.request("POST", "/perf?token=t", "", r#"{"kind":"bt-perf","n":1}"#).await,
+            (200, r#"{"ok":true}"#.to_string())
+        );
+        assert_eq!(server.post("/perf", r#"{"z":1,"a":"日本語"}"#).await.0, 200);
+        // An empty body is an empty snapshot (readJsonBody).
+        assert_eq!(server.post("/perf", "").await.0, 200);
+
+        // What is not a JSON object is refused and writes nothing.
+        for bad in ["[1,2,3]", "42", "null", "\"text\"", "true", "{", "{\"a\":1}x", "\u{feff}{}"] {
+            assert_eq!(server.post("/perf", bad).await.0, 400, "{bad}");
+        }
+        // Over 64 KiB: refused.
+        let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(70 * 1024));
+        assert_eq!(server.post("/perf", &big).await.0, 413);
+        // Exactly at the limit is fine.
+        let fits = format!(r#"{{"pad":"{}"}}"#, "x".repeat(64 * 1024 - 10));
+        assert_eq!(fits.len(), 64 * 1024);
+        assert_eq!(server.post("/perf", &fits).await.0, 200);
+        // Other methods are not this route.
+        assert_eq!(server.status("GET", "/perf", auth, "").await, 404);
+        assert_eq!(server.status("DELETE", "/perf", auth, "").await, 404);
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(text.ends_with('\n'));
+        let stamp = |line: &str| {
+            let rest = line.strip_prefix("{\"server_ts\":\"").expect("the stamp comes first");
+            let (ts, rest) = rest.split_once('"').unwrap();
+            chrono::DateTime::parse_from_rfc3339(ts).expect("RFC 3339");
+            rest.to_string()
+        };
+        assert_eq!(stamp(lines[0]), r#","kind":"bt-perf","n":1}"#);
+        assert_eq!(stamp(lines[1]), r#","z":1,"a":"日本語"}"#);
+        assert_eq!(stamp(lines[2]), "}");
+        assert!(stamp(lines[3]).starts_with(r#","pad":"xxx"#));
+        // No shell was started for any of it.
+        assert!(server.backend.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn perf_answers_500_when_the_log_cannot_be_written() {
+        let server = test_server(false, true).await;
+        // A directory where the file should be: appends fail.
+        std::fs::create_dir_all(server.dir.join("perf.log")).unwrap();
+        assert_eq!(server.post("/perf", r#"{"kind":"bt-perf"}"#).await.0, 500);
+        // The checks before the write are unchanged.
+        assert_eq!(server.status("POST", "/perf", "", "{}").await, 401);
+        assert_eq!(server.post("/perf", "[]").await.0, 400);
+        // It recovers once the file can be written.
+        std::fs::remove_dir(server.dir.join("perf.log")).unwrap();
+        assert_eq!(server.post("/perf", r#"{"kind":"bt-perf"}"#).await.0, 200);
+        // The server itself is unharmed.
+        assert_eq!(server.get("/sessions").await.0, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_perf_body_that_lies_about_its_length_or_stops_halfway_is_not_written() {
+        let server = test_server(false, true).await;
+        let addr = server.addr;
+        let log = server.dir.join("perf.log");
+        // Declares 100 bytes, sends 10, and goes away.
+        tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            write!(
+                stream,
+                "POST /perf?token=t HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 100\r\n\r\n{{\"kind\":1,"
+            )
+            .unwrap();
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        })
+        .await
+        .unwrap();
+        // No declared length, chunked, more than the limit.
+        let status = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            write!(stream, "POST /perf?token=t HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+            let chunk = "y".repeat(16 * 1024);
+            for _ in 0..6 {
+                if write!(stream, "{:x}\r\n{chunk}\r\n", chunk.len()).is_err() {
+                    break; // the server already answered and closed
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            response.split(' ').nth(1).and_then(|code| code.parse::<u16>().ok())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, Some(413));
+        // The server still answers, and nothing was written.
+        assert_eq!(server.post("/perf", "{}").await.0, 200);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_agent_api_creates_types_and_reads_back() {
         let server = test_server(true, true).await;
         // The token: a header, or `token` in a POST body — a POST does not
@@ -963,13 +1121,25 @@ mod tests {
         assert_eq!(server.get("/api/transcript").await.0, 404);
 
         // A shell that exits closes its tab (BT-003 FR-32): the session is
-        // a past session from then on, and the agent API has no such
-        // session. (410 is for an open tab without a shell.)
+        // a past session from then on. Nothing can be typed into it (404;
+        // 410 is for an open tab without a shell), but its kept history is
+        // still read (BT-006 FR-23, Issue #82).
         (server.backend.0.lock().unwrap()[0])(PtyEvent::Exited);
         assert_eq!(server.post("/api/exec", &exec).await.0, 404);
-        assert_eq!(server.get(&format!("/api/transcript?session={id}&since=2")).await.0, 404);
+        let (status, body) = server.get(&format!("/api/transcript?session={id}&since=2")).await;
+        assert_eq!(status, 200);
+        assert!(
+            body.starts_with(&format!(
+                r#"{{"session":"{id}","name":"agent","seq":3,"alive":false,"text":"PS> echo hi\r\nhi\r\n"#
+            )),
+            "{body}"
+        );
         let (_, past) = server.get("/past-sessions").await;
         assert!(past.contains(&format!(r#""id":"{id}""#)), "{past}");
+        // Deleted for good: no such session anywhere.
+        assert_eq!(server.status("DELETE", &format!("/past-sessions/{id}"), "Authorization: Bearer t
+", "").await, 200);
+        assert_eq!(server.get(&format!("/api/transcript?session={id}")).await.0, 404);
     }
 
     #[test]

@@ -16,13 +16,17 @@
 //! * [`audit`] — the audit log
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
+//! * [`idle`] — the idle timeout's decisions
+//! * [`perf`] — `perf.log`, the page's performance snapshots
 //! * [`osc7`] — working-directory reports from the shell
 
 pub mod audit;
 pub mod config;
 pub mod coordinator;
 pub mod disk;
+pub mod idle;
 pub mod osc7;
+pub mod perf;
 pub mod pty;
 pub mod restore;
 pub mod scrollback;

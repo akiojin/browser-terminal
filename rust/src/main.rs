@@ -25,8 +25,9 @@
 use browser_terminal::audit::{audit_log_path, AuditLog};
 use browser_terminal::coordinator::{Coordinator, CoreConfig, StoreTarget};
 use browser_terminal::disk::DiskQueue;
+use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, UiSource};
-use browser_terminal::{config, pty, scrollback, store, VERSION};
+use browser_terminal::{config, idle, pty, scrollback, store, VERSION};
 use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -163,6 +164,7 @@ async fn main() {
         interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C and stop requests: {e}")));
     tokio::pin!(interrupt);
 
+    let idle_timeout = idle::timeout(cfg.idle_timeout_minutes);
     let disk = DiskQueue::start();
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
     let coordinator = Coordinator::start(
@@ -173,6 +175,7 @@ async fn main() {
             home: config::home_dir(),
             store: cfg.persist_sessions.then(|| StoreTarget::new(store_file, disk.clone())),
             audit: Some(audit.clone()),
+            idle_timeout,
         },
         pty::native_backend(),
     );
@@ -181,6 +184,9 @@ async fn main() {
     println!("config: {}", cfg_path.display());
     if cfg.api_enabled {
         println!("agent API: enabled");
+    }
+    if idle_timeout.is_some() {
+        println!("session idle timeout: {} minute(s)", cfg.idle_timeout_minutes);
     }
 
     // The executing half of the restore, exactly once. It is queued here,
@@ -205,6 +211,7 @@ async fn main() {
         version: VERSION,
         ready,
         audit: Some(audit),
+        perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
     });
     let serve = axum::serve(listener, router(state)).into_future();
     let served = tokio::select! {

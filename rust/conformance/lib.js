@@ -58,13 +58,15 @@ function restoreFixture() {
 //   api      api_enabled in the config of a fresh directory
 //   dir/port start on this directory and port again (a restart): the
 //            config and everything else in it are left as they are
+//   config   extra lines for the config of a fresh directory (TOML)
+//   prepare  called with the fresh directory before the server starts
 //
 // Resolves once the server serves its sessions: after the listening line,
 // /sessions is polled until it answers 200. A server may answer 503 while
 // it restores (BT-003 FR-10); what was seen on the way is kept in
 // `startup` — the statuses in order, and the first 200's list — so a
 // check can assert that no shorter list was ever served.
-async function startServer(kind, { restore = false, api = false, dir = null, port = null } = {}) {
+async function startServer(kind, { restore = false, api = false, dir = null, port = null, config = [], prepare = null } = {}) {
   const fresh = dir === null;
   if (fresh) {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`));
@@ -78,10 +80,12 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
       'bind = "127.0.0.1"',
       `api_enabled = ${api ? 'true' : 'false'}`,
       'tray_enabled = false',
+      ...config,
       '',
     ].join('\n'));
     fs.writeFileSync(path.join(dir, 'jp.txt'), JP_TEXT + '\r\n', 'utf8');
     if (restore) fs.writeFileSync(path.join(dir, 'sessions.json'), restoreFixture());
+    if (prepare) await prepare(dir);
   }
 
   const [cmd, args] = kind === 'node'

@@ -23,6 +23,7 @@
 
 use crate::audit::AuditLog;
 use crate::disk::DiskQueue;
+use crate::idle;
 use crate::osc7::Osc7Tracker;
 use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
@@ -31,8 +32,9 @@ use crate::restore::{
 };
 use crate::scrollback::trim_scrollback_in_place;
 use crate::store::{self, PastRecord, Record, StoreReading};
-use crate::transcript::{Transcript, TranscriptView};
+use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +46,9 @@ pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
 
 /// Sent to a session's clients when the server closes it at shutdown.
 pub const SERVER_STOPPED_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: server stopped]\x1b[0m\r\n";
+/// What a session's clients (and its kept history) get when it is closed
+/// for idling (`destroySession(s, 'idle timeout')` in `src/server.js`).
+pub const IDLE_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: idle timeout]\x1b[0m\r\n";
 
 /// Output and cwd changes are saved at most this long after they happen
 /// (structural changes — create, rename, kill, close, exit — are saved at
@@ -353,6 +358,8 @@ pub struct PastList {
 enum ClosedBy {
     /// The user closed the tab (`POST /sessions/:id/close`).
     Tab,
+    /// The idle timeout closed it (`idle_timeout_minutes`).
+    Idle,
     /// The session's shell ended on its own: the user's `exit`, the
     /// program finishing, a crash (BT-003 FR-32).
     Exit,
@@ -454,6 +461,9 @@ pub struct CoreConfig {
     /// Where the sessions are saved; `None` when persistence is off.
     pub store: Option<StoreTarget>,
     pub audit: Option<AuditLog>,
+    /// Close a session that saw no input and no output for this long
+    /// (`idle_timeout_minutes`); `None`: never.
+    pub idle_timeout: Option<Duration>,
 }
 
 struct Session {
@@ -475,6 +485,9 @@ struct Session {
     transcript: Transcript,
     /// When this session last saw input or output in this server run.
     last_active: Option<chrono::DateTime<chrono::Local>>,
+    /// The last input or output, or the creation: what the idle timeout
+    /// counts from (`lastActivityAt` in `src/server.js`).
+    last_activity: Instant,
     /// The product ended this session's shell ([`Core::quiesce`]), not the
     /// shell itself and not the user. The tab stays open and is restored
     /// with a fresh shell (BT-003 FR-33).
@@ -482,6 +495,12 @@ struct Session {
 }
 
 impl Session {
+    /// Input or output just happened.
+    fn touch(&mut self) {
+        self.last_active = Some(chrono::Local::now());
+        self.last_activity = Instant::now();
+    }
+
     fn record(&self) -> Record {
         Record {
             id: self.id.clone(),
@@ -566,6 +585,10 @@ pub struct Core {
     /// The past sessions (closed tabs), oldest close first. Kept and
     /// saved; never restored on their own (BT-003 FR-21).
     past: Vec<Arc<PastRecord>>,
+    /// The transcript number of each past session closed in this run
+    /// (see [`Core::transcript`]). Not saved: after a restart a past
+    /// session's history is entry 1, as a restored session's is.
+    past_seq: HashMap<String, u64>,
     session_counter: u64,
     next_client: u64,
     /// Proposes ids for new sessions (replaceable in tests).
@@ -595,6 +618,7 @@ impl Core {
             events,
             sessions: Vec::new(),
             past: Vec::new(),
+            past_seq: HashMap::new(),
             session_counter: 0,
             next_client: 0,
             id_source: Box::new(random_session_id),
@@ -751,6 +775,7 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
+            last_activity: Instant::now(),
             stopped_by_product: false,
         };
         let fresh = new.restored.is_none();
@@ -793,7 +818,7 @@ impl Core {
         pty.send(PtyOp::Write(format!("{command}\r").into_bytes()));
         let outcome = ExecOutcome::Sent { session: session.id.clone(), seq: session.transcript.seq() };
         if let Some(session) = self.session_mut(id) {
-            session.last_active = Some(chrono::Local::now());
+            session.touch();
         }
         outcome
     }
@@ -803,19 +828,37 @@ impl Core {
         let Some(session) = self.session_mut(id) else { return };
         if let Some(pty) = session.pty.as_ref() {
             pty.send(PtyOp::Write(data));
-            session.last_active = Some(chrono::Local::now());
+            session.touch();
         }
     }
 
     /// `GET /api/transcript`: the plain text after entry `since`.
+    ///
+    /// A past session answers too (BT-006 FR-23, Issue #82): reading is
+    /// all that is left of it, and an agent that typed `exit` wants the
+    /// last output. Its kept history is ONE entry. Closed in this run, the
+    /// entry is numbered one above everything the session had, so whatever
+    /// `seq` the agent was given while the shell ran reads the history;
+    /// after a restart it is entry 1, as a restored session's history is.
     fn transcript(&self, id: &str, since: f64) -> Option<TranscriptView> {
-        let session = self.sessions.iter().find(|s| s.id == id)?;
+        if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+            return Some(TranscriptView {
+                session: session.id.clone(),
+                name: session.name.clone(),
+                seq: session.transcript.seq(),
+                alive: session.alive,
+                text: session.transcript.text_since(since),
+            });
+        }
+        let past = self.past.iter().find(|p| p.id == id)?;
+        let text = strip_ansi(&String::from_utf8_lossy(&past.scrollback));
+        let seq = if text.is_empty() { 0 } else { self.past_seq.get(id).copied().unwrap_or(1) };
         Some(TranscriptView {
-            session: session.id.clone(),
-            name: session.name.clone(),
-            seq: session.transcript.seq(),
-            alive: session.alive,
-            text: session.transcript.text_since(since),
+            session: past.id.clone(),
+            name: past.name.clone(),
+            seq,
+            alive: false,
+            text: if (seq as f64) > since { text } else { String::new() },
         })
     }
 
@@ -887,7 +930,7 @@ impl Core {
         }
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
-        session.last_active = Some(chrono::Local::now());
+        session.touch();
         session.broadcast(&Outbound::Binary(data));
         self.schedule_persist();
     }
@@ -953,11 +996,13 @@ impl Core {
         let reason = match by {
             ClosedBy::Tab => "tab",
             ClosedBy::Exit => "exit",
+            ClosedBy::Idle => "idle",
         };
         if by == ClosedBy::Exit {
             // Nobody asked for this tab to go: say where it went.
             self.audit(&session.name, "server", &format!("tab closed: the shell exited ({})", session.id));
         }
+        self.past_seq.insert(session.id.clone(), session.transcript.seq() + 1);
         self.past.push(Arc::new(PastRecord {
             id: session.id.clone(),
             name: session.name.clone(),
@@ -980,6 +1025,45 @@ impl Core {
         }
     }
 
+    /// How often the idle sweep runs (`sweepIntervalMs`); `None` without
+    /// a timeout.
+    pub fn idle_sweep_interval(&self) -> Option<Duration> {
+        self.cfg.idle_timeout.map(idle::sweep_interval)
+    }
+
+    /// Close every session with a shell that has seen no input and no
+    /// output for the idle timeout at `now`. Returns how many.
+    ///
+    /// As with the Node server the clients get the note and the audit log
+    /// a line. Unlike there the session is not discarded: its tab closes
+    /// and it is kept as a past session (BT-003 FR-34) — nobody asked for
+    /// its history to go.
+    pub fn sweep_idle(&mut self, now: Instant) -> usize {
+        let Some(timeout) = self.cfg.idle_timeout else { return 0 };
+        let mut closed = 0;
+        while let Some(index) =
+            self.sessions.iter().position(|s| s.alive && idle::is_idle(s.last_activity, now, timeout))
+        {
+            let session = &mut self.sessions[index];
+            println!("closing idle session {} ({})", session.name, session.id);
+            session.scrollback.extend_from_slice(IDLE_NOTE);
+            session.broadcast(&Outbound::Binary(IDLE_NOTE.to_vec()));
+            let name = session.name.clone();
+            self.audit(&name, "server", "session closed: idle timeout");
+            self.close_tab(index, ClosedBy::Idle);
+            closed += 1;
+        }
+        closed
+    }
+
+    /// Test hook: make the session look as if its last activity was
+    /// `ago` in the past.
+    #[cfg(test)]
+    fn age(&mut self, id: &str, ago: Duration) {
+        let session = self.session_mut(id).expect("session");
+        session.last_activity = Instant::now().checked_sub(ago).expect("a clock that old");
+    }
+
     /// Remove the past sessions that have outlived their retention at
     /// `now` (BT-003 FR-27). This discards kept history without the user
     /// asking, so each one is named in the audit log. Returns how many.
@@ -991,6 +1075,7 @@ impl Core {
             std::mem::take(&mut self.past).into_iter().partition(|p| past_expired(&p.closed_at, now));
         self.past = kept;
         for dropped in &expired {
+            self.past_seq.remove(&dropped.id);
             let line = format!(
                 "past session dropped ({}, closed {}): older than {PAST_RETENTION_DAYS} days",
                 dropped.id, dropped.closed_at
@@ -1073,6 +1158,7 @@ impl Core {
             return Err(ReopenError::Shell("could not start a shell".to_string()));
         }
         self.past.remove(position);
+        self.past_seq.remove(id);
         self.persist_now();
         Ok(self.sessions[index].info())
     }
@@ -1082,6 +1168,7 @@ impl Core {
     fn delete_past(&mut self, id: &str) -> bool {
         let Some(position) = self.past.iter().position(|p| p.id == id) else { return false };
         let deleted = self.past.remove(position);
+        self.past_seq.remove(id);
         self.audit(&deleted.name, "server", &format!("past session deleted ({})", deleted.id));
         self.persist_now();
         true
@@ -1323,6 +1410,11 @@ impl Coordinator {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
         tokio::spawn(async move {
+            // The idle sweep, at the Node server's pace. (Without a
+            // timeout the interval is never polled.)
+            let sweeping = core.idle_sweep_interval();
+            let mut sweep = tokio::time::interval(sweeping.unwrap_or(Duration::from_secs(3600)));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 // Commands, and the delayed save when one is pending.
                 let due = core.persist_due().map(tokio::time::Instant::from_std);
@@ -1330,6 +1422,10 @@ impl Coordinator {
                     cmd = rx.recv() => cmd,
                     _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
                         core.persist_timer_fired();
+                        continue;
+                    }
+                    _ = sweep.tick(), if sweeping.is_some() => {
+                        core.sweep_idle(Instant::now());
                         continue;
                     }
                 };
@@ -1518,6 +1614,7 @@ mod tests {
             home: PathBuf::from("/home/test"),
             store,
             audit,
+            idle_timeout: None,
         };
         Rig { core: Core::new(cfg, backend.clone(), tx), rx, backend }
     }
@@ -2295,7 +2392,213 @@ mod tests {
         let gone = rig.core.create(None).unwrap();
         rig.emit(1, PtyEvent::Exited);
         assert_eq!(rig.core.exec(&gone.id, "x"), ExecOutcome::NoSuchSession);
-        assert_eq!(rig.core.transcript(&gone.id, 0.0), None);
+    }
+
+    // --- idle timeout ---------------------------------------------------------
+
+    const IDLE: Duration = Duration::from_secs(60);
+
+    fn idle_rig(p: &Persisted) -> Rig {
+        let mut rig = p.rig();
+        rig.core.cfg.idle_timeout = Some(IDLE);
+        rig.core.execute_startup_restore(Some(store::read_store(&p.store())));
+        rig
+    }
+
+    #[test]
+    fn an_idle_session_is_closed_at_its_deadline_and_kept_as_a_past_session() {
+        let p = Persisted::new();
+        let mut rig = idle_rig(&p);
+        let mut a = rig.attach_new();
+        let id = a.session();
+        let busy = rig.attach_new();
+        rig.output(0, b"PS> ");
+        a.drain();
+
+        // Just before the deadline nothing happens.
+        rig.core.age(&id, IDLE - Duration::from_millis(50));
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
+        assert_eq!(rig.list().len(), 2);
+
+        rig.core.age(&id, IDLE);
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 1);
+        // The clients see why, are told the tab closed, and are closed.
+        let got = a.drain();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0], Outbound::Binary(IDLE_NOTE.to_vec()));
+        assert_eq!(text_json(&got[1]), serde_json::json!({"type": "closed", "reason": "idle"}));
+        assert_eq!(got[2], Outbound::Close);
+        assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
+        // The other session is untouched; this one is a past session whose
+        // history ends with the note.
+        assert_eq!(rig.list().into_iter().map(|s| s.id).collect::<Vec<_>>(), [busy.session()]);
+        p.disk.flush();
+        let stored = store::read_store(&p.store()).plan;
+        assert_eq!(stored.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [busy.session()]);
+        let mut history = b"PS> ".to_vec();
+        history.extend_from_slice(IDLE_NOTE);
+        assert_eq!((stored.past.len(), stored.past[0].id.as_str()), (1, id.as_str()));
+        assert_eq!(stored.past[0].scrollback, history);
+        assert!(p.audit_lines().contains(&"session=shell-1\tvia=server\tsession closed: idle timeout".to_string()));
+
+        // The killed shell's end arrives later: nothing more happens, and
+        // the history does not get an exit note on top.
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(rig.core.list_past().sessions.len(), 1);
+        p.disk.flush();
+        assert_eq!(store::read_store(&p.store()).plan.past[0].scrollback, history);
+        // A second sweep finds nothing left to close.
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
+    }
+
+    #[test]
+    fn output_and_input_keep_a_session_from_idling_and_a_resize_does_not() {
+        let p = Persisted::new();
+        let mut rig = idle_rig(&p);
+        let late = IDLE + Duration::from_secs(5);
+        let a = rig.attach_new();
+        let id = a.session();
+
+        rig.core.age(&id, late);
+        rig.output(0, b"still building\r\n");
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0, "output is activity");
+
+        rig.core.age(&id, late);
+        rig.core.input(&id, b"x".to_vec());
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0, "typing is activity");
+
+        rig.core.age(&id, late);
+        assert!(matches!(rig.core.exec(&id, "echo"), ExecOutcome::Sent { .. }));
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0, "an API command is activity");
+
+        rig.core.age(&id, late);
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 100, rows: 30 });
+        rig.core.list();
+        assert_eq!(rig.core.transcript(&id, 0.0).map(|v| v.alive), Some(true));
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 1, "resizing, listing and reading are not");
+    }
+
+    #[test]
+    fn without_a_timeout_nothing_is_ever_closed_for_idling() {
+        let mut rig = rig();
+        assert_eq!(rig.core.idle_sweep_interval(), None);
+        let a = rig.attach_new();
+        rig.core.age(&a.session(), Duration::from_secs(365 * 24 * 3600));
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
+        assert_eq!(rig.list().len(), 1);
+    }
+
+    #[test]
+    fn the_sweep_runs_as_often_as_the_node_server_sweeps() {
+        let p = Persisted::new();
+        let mut rig = idle_rig(&p);
+        assert_eq!(rig.core.idle_sweep_interval(), Some(Duration::from_secs(30)));
+        rig.core.cfg.idle_timeout = Some(Duration::from_secs(3));
+        assert_eq!(rig.core.idle_sweep_interval(), Some(Duration::from_millis(1500)));
+        rig.core.cfg.idle_timeout = Some(Duration::from_millis(500));
+        assert_eq!(rig.core.idle_sweep_interval(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_tab_without_a_shell_is_not_closed_for_idling() {
+        let p = Persisted::new();
+        let mut rig = idle_rig(&p);
+        let a = rig.attach_new();
+        let id = a.session();
+        // The product ended the shell (update handoff): the tab waits for
+        // the next start, however long that takes.
+        rig.core.quiesce();
+        rig.emit(0, PtyEvent::Exited);
+        rig.core.age(&id, IDLE * 10);
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
+        assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id, false)]);
+        assert!(rig.core.list_past().sessions.is_empty());
+    }
+
+    #[test]
+    fn every_idle_session_is_closed_in_one_sweep_and_restored_ones_start_fresh() {
+        let p = Persisted::new();
+        let mut rig = idle_rig(&p);
+        let ids: Vec<String> = (0..3).map(|_| rig.attach_new().session()).collect();
+        rig.core.age(&ids[0], IDLE);
+        rig.core.age(&ids[2], IDLE * 2);
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 2);
+        assert_eq!(rig.list().into_iter().map(|s| s.id).collect::<Vec<_>>(), [ids[1].clone()]);
+        let lines = p.audit_lines();
+        assert_eq!(lines.iter().filter(|l| l.ends_with("session closed: idle timeout")).count(), 2);
+
+        // A restart: the remaining tab comes back with a full timeout
+        // ahead of it — the time the server was down does not count.
+        rig.core.shutdown();
+        p.disk.flush();
+        let mut rig = idle_rig(&p);
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
+        assert_eq!(rig.list().len(), 1);
+        assert_eq!(rig.core.list_past().sessions.len(), 2);
+    }
+
+    #[test]
+    fn an_idle_close_reaches_a_client_that_stopped_reading_as_a_close() {
+        let p = Persisted::new();
+        let mut rig = idle_rig(&p);
+        // A client with a tiny allowance that never reads.
+        let (tx, mut slow) = client_channel_with_limit(8);
+        let attached = rig.core.attach(AttachTarget::New { name: None }, tx).unwrap();
+        rig.output(0, &[b'x'; 64]);
+        rig.output(0, &[b'x'; 64]);
+        assert!(rig.core.sessions[0].clients.is_empty(), "it fell behind and was dropped");
+        // The session idles out all the same, and is kept.
+        rig.core.age(&attached.session, IDLE);
+        assert_eq!(rig.core.sweep_idle(Instant::now()), 1);
+        assert_eq!(rig.core.list_past().sessions.len(), 1);
+        while slow.try_recv().is_some() {}
+    }
+
+    #[test]
+    fn a_past_session_still_answers_the_transcript() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let info = rig.core.create(None).unwrap();
+        rig.output(0, b"PS> ");
+        let ExecOutcome::Sent { seq, .. } = rig.core.exec(&info.id, "exit") else { panic!("not sent") };
+        assert_eq!(seq, 1);
+        rig.output(0, b"\x1b[33mexit\x1b[0m\r\n");
+        rig.emit(0, PtyEvent::Exited);
+        assert!(rig.list().is_empty());
+
+        // The kept history, as plain text, is one entry numbered above
+        // everything the session had: the seq the agent holds reads it.
+        let text = format!("PS> exit\r\n{}", strip_ansi(&String::from_utf8_lossy(EXIT_NOTE)));
+        let view = rig.core.transcript(&info.id, seq as f64).unwrap();
+        assert_eq!(
+            view,
+            TranscriptView { session: info.id.clone(), name: "shell-1".into(), seq: 3, alive: false, text: text.clone() }
+        );
+        assert_eq!(rig.core.transcript(&info.id, 0.0).unwrap().text, text);
+        assert_eq!(rig.core.transcript(&info.id, 3.0).unwrap().text, "");
+        // Typing is over for good.
+        assert_eq!(rig.core.exec(&info.id, "x"), ExecOutcome::NoSuchSession);
+
+        // A tab closed by its x is read the same way; one that never
+        // printed has nothing, and says so with seq 0.
+        let silent = rig.core.create(None).unwrap();
+        assert!(rig.core.close(&silent.id));
+        let view = rig.core.transcript(&silent.id, 0.0).unwrap();
+        assert_eq!((view.seq, view.alive, view.text.as_str()), (0, false, ""));
+
+        // After a restart the history is entry 1, as a restored session's.
+        rig.core.shutdown();
+        p.disk.flush();
+        let mut rig = p.started();
+        let view = rig.core.transcript(&info.id, 0.0).unwrap();
+        assert_eq!((view.seq, view.alive, view.text), (1, false, text));
+        assert_eq!(rig.core.transcript(&info.id, 1.0).unwrap().text, "");
+
+        // Reopened, the id is no past session any more; deleted, neither.
+        assert!(rig.core.delete_past(&silent.id));
+        assert_eq!(rig.core.transcript(&silent.id, 0.0), None);
+        rig.core.reopen(&info.id).unwrap();
+        assert_eq!(rig.core.transcript(&info.id, 0.0), None);
     }
 
     #[test]
