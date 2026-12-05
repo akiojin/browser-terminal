@@ -11,6 +11,7 @@
 //!   gets any further
 //! * [`stage`] — the verified binary, into a free slot and nowhere else
 //! * [`journal`] — the transaction record: every run, on several axes
+//! * [`lock`] — the trial lock and the host lock: who is alive
 //! * [`permit`] — the handover permit, and the commit as a
 //!   compare-and-swap of the selection record
 //! * [`process`] — a process named by pid and creation time
@@ -21,6 +22,7 @@
 
 pub mod job;
 pub mod journal;
+pub mod lock;
 pub mod manifest;
 pub mod permit;
 pub mod process;
