@@ -64,11 +64,10 @@ pub fn created_at(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
 
-    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn this_process_is_running_and_a_different_creation_time_is_another_process() {
         let me = ProcessId::current();
@@ -78,7 +77,6 @@ mod tests {
         assert!(!ProcessId { created: me.created + 1, ..me }.is_running());
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_process_that_has_ended_is_not_running() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
