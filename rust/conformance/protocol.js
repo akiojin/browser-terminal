@@ -9,7 +9,7 @@
 const fs = require('fs');
 const os = require('os');
 const {
-  UI_HTML, JP_TEXT, RESTORE_HISTORY, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
+  UI_HTML, JP_TEXT, RESTORE_HISTORY, POSIX, sh, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
   assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, readAudit, pollFor,
 } = require('./lib');
 
@@ -24,10 +24,11 @@ const AUDIT_LINE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\tsession
 
 // Type a command and wait for `expected` to be printed. The command builds
 // the expected text from pieces, so the echo of the typed line never
-// contains it.
+// contains it. Commands are written in the PowerShell dialect and typed in
+// the dialect of the run's shell (`sh`).
 async function run(client, command, expected, timeoutMs = 30000) {
   const from = client.frames.length;
-  client.input(command + '\r');
+  client.input(sh(command) + '\r');
   const seen = await client.waitFor(
     (c) => require('./lib').stripAnsi(Buffer.concat(c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8')).includes(expected),
     timeoutMs);
@@ -126,7 +127,7 @@ const MAIN_CHECKS = [
       assertEq(hello.machine, os.hostname(), 'machine');
       assertEq(hello.alive, true, 'alive');
       assertEq(hello.restored, false, 'restored');
-      assertEq(hello.cwd, os.homedir(), 'cwd');
+      assertEq(hello.cwd, ctx.s.home, 'cwd');
       ctx.id = hello.id;
       return c.frames[0].data;
     },
@@ -141,8 +142,8 @@ const MAIN_CHECKS = [
     id: 'P09', title: 'a plain text frame and a binary frame are raw input',
     async run({ c }) {
       const from = c.frames.length;
-      c.ws.send("echo ('pl'+'ain'+(1+1))\r");
-      c.ws.send(Buffer.from("echo ('bin'+'ary'+(2+1))\r", 'utf8'), { binary: true });
+      c.ws.send(sh("echo ('pl'+'ain'+(1+1))") + '\r');
+      c.ws.send(Buffer.from(sh("echo ('bin'+'ary'+(2+1))") + '\r', 'utf8'), { binary: true });
       const seen = await c.waitFor((x) => {
         const t = x.plain();
         return t.includes('plain2') && t.includes('binary3');
@@ -153,6 +154,10 @@ const MAIN_CHECKS = [
   {
     id: 'P10', title: 'resize takes effect; an unusable resize is ignored',
     async run({ c }) {
+      // At a prompt, not on the way to one: a shell's line editor reads
+      // the window size and sets it again as it prepares a prompt, which
+      // undoes a resize that falls in between (bash, under any terminal).
+      await c.idle(600);
       c.resize(100, 30);
       await run(c, "echo ('W='+[Console]::WindowWidth+';H='+[Console]::WindowHeight)", 'W=100;H=30');
       c.ws.send(JSON.stringify({ type: 'resize', rows: 0, cols: 50 }));
@@ -228,14 +233,18 @@ const MAIN_CHECKS = [
       // receive independently, so the two are compared up to a marker
       // printed after the attach — a point both are known to have reached —
       // not at whatever each happens to hold at some moment.
-      c.input("echo ('P14'+'END')\r");
+      c.input(sh("echo ('P14'+'END')") + '\r');
       const cut = (x) => { const b = x.bytes(); const at = b.indexOf('P14END'); return at < 0 ? null : b.subarray(0, at + 6); };
       assert(await c.waitFor(() => cut(c)) && await r.waitFor(() => cut(r)), 'both clients saw the marker');
       const [mine, theirs] = [cut(r), cut(c)];
       assert(mine.equals(theirs),
         `replay + live up to the marker (${mine.length} bytes) is not the stream up to it (${theirs.length} bytes)`);
       assert(mine.length > replay.length, 'the marker came live, after the replay');
-      assert(r.frames.slice(2).every((f) => f.kind === 'binary'), 'only live output follows the replay');
+      // (On POSIX a cwd message may follow as well: the Node server reads
+      // the shell's directory back from the OS a moment after it is asked,
+      // and P11 changed it.)
+      const isCwd = (f) => { try { return JSON.parse(f.data).type === 'cwd'; } catch (_) { return false; } };
+      assert(r.frames.slice(2).every((f) => f.kind === 'binary' || (POSIX && isCwd(f))), 'only live output follows the replay');
       assert(r.plain().includes('btRT42') && r.plain().includes(JP_TEXT), 'replay carries the earlier output');
       assertEq(r.count('replay_end'), 0, 'replay_end count');
       await Promise.all([c.idle(800), r.idle(800)]);
@@ -392,10 +401,10 @@ const MAIN_CHECKS = [
   {
     id: 'P22', title: 'audit log: lines typed in text frames are recorded by session label; binary input is not',
     async run({ s }) {
-      const want = ["echo ('bt'+'RT'+(40+2))", "echo ('pl'+'ain'+(1+1))", 'exit'];
+      const want = ["echo ('bt'+'RT'+(40+2))", "echo ('pl'+'ain'+(1+1))", 'exit'].map((w) => sh(w));
       // The last line typed in the run (P20, the named session) is waited
       // for too: the log is then complete up to it.
-      const named = (l) => l.session === 'named-tab' && l.via === 'ws' && l.text === "echo ('only'+'-B'+(6+6))";
+      const named = (l) => l.session === 'named-tab' && l.via === 'ws' && l.text === sh("echo ('only'+'-B'+(6+6))");
       const got = await pollFor(() => readAudit(s.dir),
         (lines) => lines.some(named) &&
           want.every((w) => lines.some((l) => l.session === 'shell-1' && l.via === 'ws' && l.text === w)), 5000);
@@ -403,7 +412,7 @@ const MAIN_CHECKS = [
       assert(got.ok, `missing typed lines; the log has: ${JSON.stringify(lines.map((l) => l.raw)).slice(0, 900)}`);
       for (const l of lines) assert(AUDIT_LINE.test(l.raw), `not an audit line: ${JSON.stringify(l.raw)}`);
       // P09 sent this one as a BINARY frame: typed into the shell, not logged.
-      assert(!lines.some((l) => l.text.includes("'bin'+'ary'")), 'binary-frame input was logged');
+      assert(!lines.some((l) => l.text.includes("'bin'") && l.text.includes("'ary'")), 'binary-frame input was logged');
       return `${lines.length} lines`;
     },
   },
@@ -411,7 +420,7 @@ const MAIN_CHECKS = [
 
 // --- checks on a server with api_enabled = true --------------------------------
 
-const AGENT_COMMAND = "echo ('at'+'pty'+(1+0))";
+const AGENT_COMMAND = sh("echo ('at'+'pty'+(1+0))");
 async function transcript(s, id, since) {
   const res = await request(s, 'GET', `/api/transcript?session=${id}${since === undefined ? '' : `&since=${since}`}`);
   return { status: res.status, body: res.status === 200 ? await res.json() : null };
@@ -445,7 +454,7 @@ const API_CHECKS = [
       const info = await res.json();
       assertEq(Object.keys(info), SESSION_KEYS, 'keys, in order');
       assert(/^[0-9a-f]{8}$/.test(info.id), `id is 8 hex chars: ${info.id}`);
-      assertEq([info.name, info.user_name, info.alive, info.cwd], ['agent-1', null, true, os.homedir()], 'name / user_name / alive / cwd');
+      assertEq([info.name, info.user_name, info.alive, info.cwd], ['agent-1', null, true, s.home], 'name / user_name / alive / cwd');
       ctx.id = info.id;
       const list = await (await request(s, 'GET', '/api/sessions')).json();
       assertEq(list.map((x) => [x.id, x.name]), [[info.id, 'agent-1']], '/api/sessions lists it');
@@ -499,7 +508,7 @@ const API_CHECKS = [
       assertEq((await transcript(s, id, all.seq)).body.text, '', 'nothing after the newest entry');
       assertEq((await transcript(s, id, 0)).body.text, all.text, 'since=0 is everything');
       assertEq((await transcript(s, id, 'abc')).body.text, all.text, 'an unusable since is everything');
-      const marker = "echo ('si'+'nce'+(4+3))";
+      const marker = sh("echo ('si'+'nce'+(4+3))");
       await request(s, 'POST', '/api/exec', { body: { session: id, command: marker } });
       let tail = null;
       for (let i = 0; i < 100; i++) {
@@ -549,7 +558,7 @@ const API_CHECKS = [
     async run({ s, id }) {
       // A command sent now is logged after everything A05 did: once its
       // line is there, a refused command would be there too.
-      const last = "echo ('la'+'st')";
+      const last = sh("echo ('la'+'st')");
       assertEq((await request(s, 'POST', '/api/exec', { body: { session: id, command: last } })).status, 200, 'the closing command');
       const got = await pollFor(() => readAudit(s.dir),
         (lines) => lines.some((l) => l.session === 'agent-1' && l.via === 'api' && l.text === AGENT_COMMAND)

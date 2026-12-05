@@ -1,0 +1,393 @@
+//! The POSIX PTY against real shells (Linux, macOS): `pty::unix` through
+//! its public face, the way the coordinator uses it.
+//!
+//! These tests fork. They are a test binary of their own so that no other
+//! test's open files (a lock file, say) are copied into a forked child for
+//! the moment before it starts its program.
+#![cfg(unix)]
+
+use browser_terminal::pty::unix::UnixPtyBackend;
+use browser_terminal::pty::{EventSink, PtyBackend, PtyEvent, SpawnSpec};
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Collects a PTY's events on a channel.
+fn collecting_sink() -> (EventSink, mpsc::Receiver<PtyEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    (Box::new(move |ev| drop(tx.lock().unwrap().send(ev))), rx)
+}
+
+fn sh_spec(script: &str) -> SpawnSpec {
+    SpawnSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: std::env::temp_dir(),
+        env: vec![("BT_PTY_TEST".into(), "from-env".into()), ("TERM".into(), "xterm-256color".into())],
+        cols: 80,
+        rows: 24,
+    }
+}
+
+/// An interactive `sh` with a fixed prompt and no startup files.
+fn interactive_spec() -> SpawnSpec {
+    let mut spec = sh_spec("");
+    spec.args = vec!["-i".into()];
+    spec.env.push(("PS1".into(), "ready> ".into()));
+    spec.env.push(("ENV".into(), "/dev/null".into()));
+    spec
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Read events until `Exited`: (output, events after Exited). Panics at
+/// the deadline.
+fn read_to_exit(rx: &mpsc::Receiver<PtyEvent>, timeout: Duration) -> (Vec<u8>, usize) {
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(PtyEvent::Output(data)) => bytes.extend(data),
+            Ok(PtyEvent::Exited) => {
+                let after = rx.recv_timeout(Duration::from_millis(300)).is_ok() as usize;
+                return (bytes, after);
+            }
+            Err(_) => panic!("no Exited within {timeout:?}; got {:?}", text(&bytes)),
+        }
+    }
+}
+
+/// Read output until it contains `needle`; the output so far.
+fn read_until(rx: &mpsc::Receiver<PtyEvent>, seen: &mut Vec<u8>, needle: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !text(seen).contains(needle) {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(PtyEvent::Output(data)) => seen.extend(data),
+            other => panic!("waiting for {needle:?}: got {other:?} after {:?}", text(seen)),
+        }
+    }
+}
+
+const LONG: Duration = Duration::from_secs(20);
+
+/// What a terminal that echoes the end-of-input character prints for
+/// Ctrl+D (macOS does; Linux does not).
+const EOF_ECHO: &str = "^D\u{8}\u{8}";
+
+#[test]
+fn output_arrives_and_the_stream_ends_with_one_exited() {
+    let (sink, rx) = collecting_sink();
+    let pty = UnixPtyBackend.spawn(&sh_spec("echo marker-$BT_PTY_TEST"), sink).unwrap();
+    assert!(pty.pid() > 0);
+    let (bytes, after_exit) = read_to_exit(&rx, LONG);
+    // ONLCR: the terminal turns the newline into CR LF.
+    assert_eq!(text(&bytes), "marker-from-env\r\n");
+    assert_eq!(after_exit, 0, "events after Exited");
+}
+
+#[test]
+fn a_missing_program_is_an_error_not_a_session() {
+    let (sink, rx) = collecting_sink();
+    let mut spec = sh_spec("");
+    spec.program = "/no/such/dir/shell".into();
+    let err = UnixPtyBackend.spawn(&spec, sink).err().expect("spawn must fail");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(err.to_string().contains("/no/such/dir/shell"), "the error names the program: {err}");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "a failed spawn published an event");
+}
+
+#[test]
+fn a_program_that_is_not_executable_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("bt-pty-noexec-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("not-a-program");
+    std::fs::write(&file, "plain text").unwrap();
+    let (sink, _rx) = collecting_sink();
+    let mut spec = sh_spec("");
+    spec.program = file.to_string_lossy().into_owned();
+    let err = UnixPtyBackend.spawn(&spec, sink).err().expect("spawn must fail");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_working_directory_that_is_gone_is_an_error() {
+    // What the restore relies on: the failed start is reported, so the
+    // session can be started again in the home directory.
+    let (sink, _rx) = collecting_sink();
+    let mut spec = sh_spec("echo never");
+    spec.cwd = "/no/such/dir/for/bt".into();
+    assert!(UnixPtyBackend.spawn(&spec, sink).is_err());
+}
+
+#[test]
+fn a_shell_that_exits_at_once_still_ends_with_exited() {
+    for script in ["exit 0", "exit 7", "kill -9 $$"] {
+        let (sink, rx) = collecting_sink();
+        let _pty = UnixPtyBackend.spawn(&sh_spec(script), sink).unwrap();
+        let (bytes, after_exit) = read_to_exit(&rx, LONG);
+        assert_eq!((text(&bytes).as_str(), after_exit), ("", 0), "{script}");
+    }
+}
+
+#[test]
+fn the_shell_starts_in_the_given_directory_as_a_session_leader_on_the_terminal() {
+    let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let (sink, rx) = collecting_sink();
+    // `ps -o` prints the session id / tty of the shell; `tty` fails
+    // when stdin is not a terminal.
+    let script = "pwd; tty >/dev/null && echo has-tty; echo sid=$(ps -o sess= -p $$ 2>/dev/null | tr -d ' ') pid=$$";
+    let mut spec = sh_spec(script);
+    spec.cwd = dir.clone();
+    let pty = UnixPtyBackend.spawn(&spec, sink).unwrap();
+    let pid = pty.pid();
+    let out = text(&read_to_exit(&rx, LONG).0);
+    let lines: Vec<&str> = out.split("\r\n").collect();
+    assert_eq!(lines[0], dir.to_string_lossy(), "cwd, in {out:?}");
+    assert_eq!(lines[1], "has-tty", "stdin is a terminal, in {out:?}");
+    assert!(lines[2].ends_with(&format!("pid={pid}")), "the reported pid is the shell's, in {out:?}");
+    // Linux reports the session id as a pid; macOS `ps` prints an
+    // opaque value there, so only Linux is compared.
+    if cfg!(target_os = "linux") {
+        assert_eq!(lines[2], format!("sid={pid} pid={pid}"), "the shell leads its own session");
+    }
+}
+
+#[test]
+fn the_initial_size_and_a_resize_reach_the_terminal() {
+    let (sink, rx) = collecting_sink();
+    let mut spec = interactive_spec();
+    (spec.cols, spec.rows) = (97, 31);
+    let mut pty = UnixPtyBackend.spawn(&spec, sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "ready> ", LONG);
+    pty.write(b"echo size=$(stty size)\n").unwrap();
+    // The next prompt first: as it gets the terminal ready for a prompt,
+    // the shell's line editor reads the window size and sets it again (to
+    // make the kernel announce it) — a resize falling between the two is
+    // undone by the shell, under any terminal.
+    read_until(&rx, &mut seen, "size=31 97\r\nready> ", LONG);
+    pty.resize(120, 40).unwrap();
+    pty.write(b"echo again=$(stty size)\n").unwrap();
+    read_until(&rx, &mut seen, "again=40 120", LONG);
+}
+
+#[test]
+fn a_storm_of_resizes_leaves_the_last_size_and_a_working_shell() {
+    let (sink, rx) = collecting_sink();
+    let mut pty = UnixPtyBackend.spawn(&interactive_spec(), sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "ready> ", LONG);
+    for i in 0..2000u16 {
+        pty.resize(20 + i % 200, 5 + i % 60).unwrap();
+    }
+    pty.resize(111, 33).unwrap();
+    pty.write(b"echo storm=$(stty size)\n").unwrap();
+    read_until(&rx, &mut seen, "storm=33 111", LONG);
+}
+
+#[test]
+fn japanese_goes_in_and_comes_back_byte_for_byte() {
+    let (sink, rx) = collecting_sink();
+    let mut pty = UnixPtyBackend.spawn(&sh_spec("cat"), sink).unwrap();
+    let line = "日本語 テスト — ｶﾀｶﾅ 🍣";
+    pty.write(format!("{line}\n").as_bytes()).unwrap();
+    let mut seen = Vec::new();
+    // Once echoed by the terminal, once printed by `cat`.
+    read_until(&rx, &mut seen, &format!("{line}\r\n{line}\r\n"), LONG);
+    pty.write(&[4]).unwrap(); // Ctrl+D: end of input
+    let (rest, after_exit) = read_to_exit(&rx, LONG);
+    // macOS echoes the end-of-input character (and erases it again).
+    let rest = text(&rest).replace(EOF_ECHO, "");
+    assert_eq!((rest.as_str(), after_exit), ("", 0));
+}
+
+#[test]
+fn backspace_erases_a_whole_multibyte_character() {
+    // IUTF8: the kernel's line editing removes the three bytes of the
+    // character, so `cat` receives exactly "ab".
+    let (sink, rx) = collecting_sink();
+    let mut pty = UnixPtyBackend.spawn(&sh_spec("cat | od -An -c"), sink).unwrap();
+    pty.write("a語".as_bytes()).unwrap();
+    pty.write(&[0x7f]).unwrap();
+    pty.write(b"b\n").unwrap();
+    pty.write(&[4]).unwrap();
+    let out = text(&read_to_exit(&rx, LONG).0);
+    // After the echoed line: the dump (padded, on one or more lines).
+    let dump: String =
+        out.split_once("\r\n").map_or("", |(_, rest)| rest).replace(EOF_ECHO, "").split_whitespace().collect();
+    assert_eq!(dump, "ab\\n", "what cat received, in {out:?}");
+}
+
+#[test]
+fn a_large_output_arrives_complete_and_in_order() {
+    // 200,000 numbered lines (about 1.4 MB), then the exit.
+    let (sink, rx) = collecting_sink();
+    let script = "i=0; while [ $i -lt 200000 ]; do echo $i; i=$((i+1)); done";
+    let _pty = UnixPtyBackend.spawn(&sh_spec(script), sink).unwrap();
+    let (bytes, after_exit) = read_to_exit(&rx, Duration::from_secs(120));
+    let out = text(&bytes);
+    let mut expected = 0u32;
+    let mut at = 0usize;
+    for line in out.split_terminator('\n') {
+        // Every line ends in CR LF. macOS now and then writes the CR
+        // twice (its terminal driver repeats it when the output queue
+        // was full between the two bytes): nothing is lost, and a
+        // terminal shows the same.
+        let number = line.strip_suffix('\r').map(|l| if cfg!(target_os = "macos") { l.trim_end_matches('\r') } else { l });
+        if number.and_then(|n| n.parse::<u32>().ok()) != Some(expected) {
+            let around: String = out[at.saturating_sub(60)..].chars().take(200).collect();
+            panic!("line {expected} is {line:?} (byte {at} of {}); around it: {around:?}", out.len());
+        }
+        at += line.len() + 1;
+        expected += 1;
+    }
+    assert_eq!((expected, after_exit), (200_000, 0));
+}
+
+#[test]
+fn output_written_right_before_the_exit_is_never_lost() {
+    // The last thing the program does is write; it exits without
+    // waiting for anybody to read. Repeated, because a lost tail would
+    // be a race.
+    let tail = "x".repeat(3000);
+    for round in 0..200 {
+        let (sink, rx) = collecting_sink();
+        let script = format!("printf 'head-{round}-%s-tail' {tail}; exit 3");
+        let _pty = UnixPtyBackend.spawn(&sh_spec(&script), sink).unwrap();
+        let (bytes, after_exit) = read_to_exit(&rx, LONG);
+        assert_eq!(text(&bytes), format!("head-{round}-{tail}-tail"), "round {round}");
+        assert_eq!(after_exit, 0);
+    }
+}
+
+#[test]
+fn the_exit_is_reported_although_a_background_program_keeps_the_terminal() {
+    // `sleep` inherits the terminal and outlives the shell: the stream
+    // has no end of its own, and the exit must be reported anyway —
+    // with the shell's last output.
+    let (sink, rx) = collecting_sink();
+    let started = Instant::now();
+    let pty = UnixPtyBackend.spawn(&sh_spec("sleep 30 & echo shell-done"), sink).unwrap();
+    let (bytes, after_exit) = read_to_exit(&rx, LONG);
+    assert_eq!((text(&bytes).as_str(), after_exit), ("shell-done\r\n", 0));
+    assert!(started.elapsed() < Duration::from_secs(10), "the exit waited for the background program");
+    drop(pty);
+}
+
+#[test]
+fn kill_ends_the_shell_and_the_stream() {
+    let (sink, rx) = collecting_sink();
+    let pty = UnixPtyBackend.spawn(&interactive_spec(), sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "ready> ", LONG);
+    let started = Instant::now();
+    (pty.kill_handle())();
+    assert!(started.elapsed() < Duration::from_secs(1), "kill returned at once");
+    let (_, after_exit) = read_to_exit(&rx, LONG);
+    assert_eq!(after_exit, 0);
+    // Killing again, after the shell has been reaped, touches nothing.
+    (pty.kill_handle())();
+}
+
+#[test]
+fn a_shell_that_ignores_the_hangup_is_killed_after_the_grace() {
+    let (sink, rx) = collecting_sink();
+    let pty = UnixPtyBackend.spawn(&sh_spec("trap '' HUP; echo armed; while :; do sleep 1; done"), sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "armed", LONG);
+    let started = Instant::now();
+    (pty.kill_handle())();
+    let (_, after_exit) = read_to_exit(&rx, LONG);
+    assert_eq!(after_exit, 0);
+    assert!(started.elapsed() >= browser_terminal::pty::unix::KILL_GRACE, "ended by the hangup it ignores?");
+}
+
+#[test]
+fn kill_ends_a_shell_that_reads_nothing_while_writes_pile_up() {
+    // A program that never reads its input, a worker fed far more than
+    // a terminal buffers, and a kill that must not wait for any of it.
+    let (sink, rx) = collecting_sink();
+    let pty = UnixPtyBackend.spawn(&sh_spec("stty raw -echo; echo raw; sleep 300"), sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "raw", LONG);
+    let worker = browser_terminal::pty::PtyWorker::start(pty);
+    for _ in 0..64 {
+        worker.send(browser_terminal::pty::PtyOp::Write(vec![b'x'; 1 << 20]));
+    }
+    std::thread::sleep(Duration::from_millis(500)); // the worker is in the middle of them
+    let started = Instant::now();
+    worker.kill();
+    assert!(started.elapsed() < Duration::from_secs(1), "kill returned at once");
+    let (_, after_exit) = read_to_exit(&rx, LONG);
+    assert_eq!(after_exit, 0);
+}
+
+#[test]
+fn dropping_the_pty_ends_the_shell() {
+    let (sink, rx) = collecting_sink();
+    let pty = UnixPtyBackend.spawn(&interactive_spec(), sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "ready> ", LONG);
+    drop(pty);
+    let (_, after_exit) = read_to_exit(&rx, LONG);
+    assert_eq!(after_exit, 0);
+}
+
+#[test]
+fn the_working_directory_is_read_back_from_the_os() {
+    let (sink, rx) = collecting_sink();
+    let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("bt-pty-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut pty = UnixPtyBackend.spawn(&interactive_spec(), sink).unwrap();
+    let cwd = pty.cwd_reader().expect("this platform reads the cwd");
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "ready> ", LONG);
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert_eq!(cwd(), None);
+        return;
+    }
+    assert_eq!(cwd(), Some(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+    // The marker is typed in two pieces: the echo of the typed line
+    // must not be taken for the command's output.
+    pty.write(format!("cd '{}' && echo mo''ved\n", dir.display()).as_bytes()).unwrap();
+    read_until(&rx, &mut seen, "moved\r\n", LONG);
+    assert_eq!(cwd(), Some(dir.clone()));
+    // After the exit there is no process to ask.
+    pty.write(b"exit\n").unwrap();
+    read_to_exit(&rx, LONG);
+    assert_eq!(cwd(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn no_session_inherits_another_sessions_terminal() {
+    // The second shell lists its open descriptors: only 0, 1, 2 (and
+    // what `ls` itself opens for the directory) — not the first
+    // session's master, which would keep that session from ending, and
+    // not a descriptor some other part of the process left inheritable
+    // (planted here: a pipe without close-on-exec).
+    let mut planted = [0; 2];
+    // SAFETY: pipe writes two descriptors into the array.
+    assert_eq!(unsafe { libc::pipe(planted.as_mut_ptr()) }, 0);
+    let planted = planted.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    let (sink_a, rx_a) = collecting_sink();
+    let mut first = UnixPtyBackend.spawn(&interactive_spec(), sink_a).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx_a, &mut seen, "ready> ", LONG);
+    let fd_dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+    let (sink_b, rx_b) = collecting_sink();
+    let _second = UnixPtyBackend.spawn(&sh_spec(&format!("ls {fd_dir} | tr '\\n' ' '")), sink_b).unwrap();
+    let listed = text(&read_to_exit(&rx_b, LONG).0);
+    let fds: Vec<u32> = listed.split_whitespace().filter_map(|f| f.parse().ok()).collect();
+    assert!(fds.iter().all(|&fd| fd <= 4), "inherited descriptors: {listed:?}");
+    drop(planted);
+    // And the first session does end when its shell exits.
+    first.write(b"exit\n").unwrap();
+    assert_eq!(read_to_exit(&rx_a, LONG).1, 0);
+}

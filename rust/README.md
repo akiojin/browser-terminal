@@ -34,7 +34,7 @@ directory and a free port.
 | Module | What it owns |
 |---|---|
 | `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). A client whose backlog of live output passes 16 MiB (it stopped reading) is dropped; the others are unaffected. What it is sent on attach is exempt while it waits, whatever its size. |
-| `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). |
+| `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). `pty::unix` is the Linux / macOS implementation (see "POSIX" below). |
 | `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`, and the agent API (`/api/sessions`, `/api/exec`, `/api/transcript`) when `api_enabled = true`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
 | `scrollback` | The replay trimming algorithm, ported from `src/scrollback.js`. |
@@ -185,16 +185,56 @@ which makes the console output code page UTF-8 for the session (spike S5:
 this persists across prompts, `chcp 65001` does not). Other shells get
 `-NoLogo` as with the Node server and are not covered.
 
-## Conformance harness (runs on Windows)
+## POSIX (Linux, macOS)
+
+`pty::unix` opens the terminal with `openpty` (node-pty's terminal settings,
+`IUTF8` included) and starts the shell as the leader of a session of its own
+with that terminal as its controlling terminal.
+
+- **Shell**: the config's `shell`, else `$SHELL`, else `/bin/zsh`, else
+  `/bin/bash` — started with `-l -i` (login + interactive), as the Node
+  server does, so the login files (`~/.zprofile`, `~/.bash_profile`,
+  `path_helper`) are read.
+- **A shell that cannot be started** (not found, not executable, its
+  directory gone) is an error of the start, reported to the client as
+  `session_create_failed` — not a session without a shell.
+- **Exit and drain**: when the shell exits, what it printed is read to the
+  end before the exit is reported, so the output right before an exit is not
+  lost. If a program the shell left behind still holds the terminal, the
+  read stops 200 ms after the shell's exit instead of waiting for it.
+- **Ending a session**: `SIGHUP` to the shell, `SIGKILL` two
+  seconds later if it is still there. A blocked write does not delay it.
+- **cwd**: OSC 7 when the shell sends it. Otherwise the shell's working
+  directory is read back from the OS — `/proc/<pid>/cwd` on Linux,
+  `proc_pidinfo` on macOS (the Node server runs `lsof` there) — whenever
+  the sessions are listed, a client attaches, or the store is saved; a
+  change is sent to the attached clients as `{"type":"cwd"}`.
+- **Files**: `config.toml` (when the server creates it) and `sessions.json`
+  are written with mode 0600.
+
+The platform differences live in `pty` and in the paths of `config`; the
+coordinator, the store and the server are the same code on every platform.
+
+Not covered here: macOS privacy permissions (TCC) for the shells' file
+access, and anything that needs eyes on a real machine.
+
+## Conformance harness (Windows, Linux, macOS)
 
 ```
 cd rust/conformance
 npm install            # ws + playwright-core (drives the installed Edge/Chrome)
 (cd ../.. && npm ci)   # the Node reference server's own dependencies
 (cd .. && cargo build)
-node run.js            # or: --only protocol | persistence | ui | scrollback
-node run.js --server rust   # the Rust side only (what CI runs)
+node run.js            # or: --only protocol | persistence | ui | scrollback | posix
+node run.js --server rust   # the Rust side only
 ```
+
+On Windows the sessions are PowerShell; on Linux and macOS they are bash
+(`shell = "/bin/bash"` in the run's config, with a home directory of the
+run's own, so no profile of the user is read). The checks are written once:
+`sh()` in `lib.js` gives each command in the dialect of the run's shell and
+refuses a command it does not know. `BT_CONF_BROWSER` names a Chromium-family
+executable for the UI checks where neither Edge nor Chrome is installed.
 
 `run.js` runs every check against the Node server (the reference) and the
 Rust server and prints the verdicts side by side; the report is also written
@@ -223,6 +263,13 @@ and a free port — the real config directory and port 17337 are never touched.
   fallback (no past sessions; an exited shell's tab stays).
 - `scrollback-parity.js` — the Node trim function and the Rust binary on the
   same inputs (the Node suite's cases plus seeded random streams).
+- `posix.js` — Linux and macOS only: the shell is a login + interactive shell
+  on a terminal of its own, in the home directory; `$SHELL` is used when the
+  config names no shell; the cwd is read back from the OS without OSC 7 (the
+  list, the message to attached clients, hello, the store); the store is
+  mode 0600; ending a session ends the shell process; the output right
+  before an exit is not lost; a shell that cannot be started leaves no live
+  session and the server keeps serving.
 
 A known bug of the reference shows as `FAIL (known)` for Node only when the
 check itself ruled out everything else. For Issue #73: the session reported
@@ -231,11 +278,13 @@ and the same command in the same session prints the text once only the
 console output encoding is switched to UTF-8. A timeout, a read error or any
 other failure of the same check is a plain FAIL, and on a machine where the
 Node session is already at code page 65001 (a PowerShell profile, a UTF-8
-system) the check expects PASS from Node too.
+system) the check expects PASS from Node too. POSIX has no console code
+page: there the same check is `cat jp.txt`, and it expects PASS from both.
 
 `selftest.js` checks that judgement itself against described sessions (read
-error, no output, failing control, code page 65001, …); `run.js` runs it
-first and refuses to go on if it fails.
+error, no output, failing control, code page 65001, …) and the POSIX form of
+every command the checks type — both platforms' rules, on every platform;
+`run.js` runs it first and refuses to go on if it fails.
 
 Exit codes of `run.js`: 0 all verdicts as expected, 1 an unexpected verdict,
 2 the run itself broke (the partial results are still written to the report,
@@ -411,18 +460,17 @@ does, from the store in the config directory.)
 ## CI
 
 The `rust` job of `.github/workflows/ci.yml` runs `cargo build` and
-`cargo test` on windows-latest and ubuntu-latest, and on Windows the
-conformance harness's Rust side (`node run.js --server rust`). The Node
-reference runs of the harness stay local: they need the Node server's
-native dependencies and the comparison only means something on a machine
-where both were run.
+`cargo test` on windows-latest, ubuntu-latest and macos-latest, then the
+conformance harness: on Windows its Rust side (`node run.js --server rust`;
+the Node reference runs stay local there), on Linux and macOS both servers
+side by side (`node run.js`), the `posix` suite included.
 
 ## Not in this slice
+
 
 The updater and trial mode (check, stage, trial start, the four-step
 verdict — nothing writes the selection record yet except tests), the
 session guard, the tray and autostart, the two-sided launch record (BT-001
 rules A–C) and the relay, installing (nothing creates the layout above
 outside the tests), trimming `launcher.log`, `/perf`, the idle timeout
-(`idle_timeout_minutes` is read by the Node server only), and the POSIX PTY
-(the crate builds a stub there, so on Linux and macOS no shell can start).
+(`idle_timeout_minutes` is read by the Node server only).

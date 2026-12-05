@@ -619,6 +619,12 @@ impl Core {
         }
         // Retention is evaluated when the store is saved (BT-003 FR-27).
         self.expire_past(chrono::Utc::now());
+        if self.cfg.store.is_none() {
+            return;
+        }
+        // The store holds each shell's directory as it is now (the Node
+        // server's `sessionRecords` asks the same way).
+        self.refresh_cwds();
         let Some(target) = &self.cfg.store else { return };
         target.save(Snapshot { open: self.sessions.iter().map(Session::record).collect(), past: self.past.clone() });
     }
@@ -662,6 +668,36 @@ impl Core {
                 return id;
             }
         }
+    }
+
+    /// Bring one session's working directory up to date from the operating
+    /// system (`currentCwd` in `src/server.js`), where the PTY can tell —
+    /// for a shell that does not report its directory itself (OSC 7). A
+    /// change is announced to the attached clients like a reported one.
+    /// Returns whether the directory changed.
+    fn refresh_cwd(&mut self, index: usize) -> bool {
+        let session = &mut self.sessions[index];
+        if !session.alive {
+            return false;
+        }
+        let Some(cwd) = session.pty.as_ref().and_then(PtyWorker::cwd) else { return false };
+        let cwd = cwd.to_string_lossy().into_owned();
+        if cwd.is_empty() || cwd == session.cwd {
+            return false;
+        }
+        session.cwd = cwd;
+        let msg = Outbound::Text(json(&CwdMsg { kind: "cwd", cwd: &session.cwd }));
+        session.broadcast(&msg);
+        true
+    }
+
+    /// [`Core::refresh_cwd`] for every session; whether any changed.
+    fn refresh_cwds(&mut self) -> bool {
+        let mut changed = false;
+        for index in 0..self.sessions.len() {
+            changed |= self.refresh_cwd(index);
+        }
+        changed
     }
 
     fn spawn_shell(&self, id: &str, cwd: &Path) -> std::io::Result<PtyWorker> {
@@ -845,6 +881,10 @@ impl Core {
         self.next_client += 1;
         let client_id = self.next_client;
         let machine = self.cfg.machine.clone();
+        // The hello carries the directory the shell is in now.
+        if self.refresh_cwd(index) {
+            self.schedule_persist();
+        }
         let session = &mut self.sessions[index];
 
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
@@ -1110,7 +1150,11 @@ impl Core {
         }
     }
 
-    fn list(&self) -> Vec<SessionInfo> {
+    fn list(&mut self) -> Vec<SessionInfo> {
+        // Each entry carries the directory its shell is in now.
+        if self.refresh_cwds() {
+            self.schedule_persist();
+        }
         let mut list: Vec<SessionInfo> = self.sessions.iter().map(Session::info).collect();
         // Ordered by the created_at TEXT, as the Node server does
         // (`a.created_at < b.created_at` in listSessions). That is not
@@ -1122,7 +1166,9 @@ impl Core {
     }
 
     fn rename(&mut self, id: &str, name: Option<String>) -> Option<SessionInfo> {
-        let session = self.session_mut(id)?;
+        let index = self.sessions.iter().position(|s| s.id == id)?;
+        self.refresh_cwd(index);
+        let session = &mut self.sessions[index];
         session.user_name = name.as_deref().and_then(sanitize_user_name);
         // Tell attached clients so their tab titles follow immediately.
         let msg = Outbound::Text(json(&RenamedMsg { kind: "renamed", user_name: session.user_name.as_deref() }));
@@ -1448,9 +1494,14 @@ mod tests {
         /// Directories in which a spawn fails.
         bad_cwds: Mutex<Vec<PathBuf>>,
         fail_all: Mutex<bool>,
+        /// What the operating system says every shell's directory is;
+        /// `None`: this platform cannot tell (the default, as on Windows).
+        os_cwd: Arc<Mutex<Option<PathBuf>>>,
+        /// How often the operating system was asked.
+        os_cwd_reads: Arc<Mutex<usize>>,
     }
 
-    struct FakePty(Arc<Mutex<Vec<PtyOp>>>);
+    struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>);
 
     impl Pty for FakePty {
         fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -1468,6 +1519,13 @@ mod tests {
             let ops = self.0.clone();
             Arc::new(move || ops.lock().unwrap().push(PtyOp::Kill))
         }
+        fn cwd_reader(&self) -> Option<crate::pty::CwdReader> {
+            let (cwd, reads) = (self.1.clone(), self.2.clone());
+            Some(Arc::new(move || {
+                *reads.lock().unwrap() += 1;
+                cwd.lock().unwrap().clone()
+            }))
+        }
         fn pid(&self) -> u32 {
             4242
         }
@@ -1480,7 +1538,7 @@ mod tests {
             }
             let ops = Arc::new(Mutex::new(Vec::new()));
             self.spawns.lock().unwrap().push(FakeSpawn { spec: spec.clone(), sink, ops: ops.clone() });
-            Ok(Box::new(FakePty(ops)))
+            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone())))
         }
     }
 
@@ -1624,8 +1682,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        fn list(&self) -> Vec<SessionInfo> {
+        fn list(&mut self) -> Vec<SessionInfo> {
             self.core.list()
+        }
+        /// The first session's directory as the coordinator holds it,
+        /// without asking the operating system again.
+        fn sessions_cwd(&self) -> String {
+            self.core.sessions[0].cwd.clone()
+        }
+        /// The operating system now reports this directory for every shell.
+        fn os_cwd(&self, dir: &str) {
+            *self.backend.os_cwd.lock().unwrap() = Some(PathBuf::from(dir));
         }
     }
 
@@ -2725,7 +2792,7 @@ mod tests {
         // After a restart it is still a past session, not a tab.
         rig.core.shutdown();
         p.disk.flush();
-        let rig = p.started();
+        let mut rig = p.started();
         assert_eq!(rig.list().into_iter().map(|s| s.id).collect::<Vec<_>>(), [keep.session()]);
         assert_eq!(rig.core.list_past().sessions[0].id, id);
     }
@@ -2765,7 +2832,7 @@ mod tests {
         assert_eq!((saved.len(), saved[0].id.as_str(), saved[0].alive), (1, id.as_str(), true));
         assert_eq!(saved[0].scrollback, b"PS> work\r\n");
 
-        let rig = p.started();
+        let mut rig = p.started();
         assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id, true)]);
         assert!(rig.core.list_past().sessions.is_empty());
     }
@@ -2859,6 +2926,86 @@ mod tests {
         assert!(rig.core.rename("nope", Some("x".into())).is_none());
     }
 
+    // --- the working directory, read back from the operating system --------
+
+    #[test]
+    fn the_list_carries_the_directory_the_os_reports_and_clients_are_told_once() {
+        let mut rig = rig();
+        let mut c = rig.attach_new();
+        c.drain();
+        // Nothing to tell while the platform cannot say (or says the same).
+        assert_eq!(rig.list()[0].cwd, "/home/test");
+        rig.os_cwd("/home/test");
+        assert_eq!(rig.list()[0].cwd, "/home/test");
+        assert!(c.drain().is_empty(), "an unchanged directory was announced");
+
+        rig.os_cwd("/srv/app");
+        assert_eq!(rig.list()[0].cwd, "/srv/app");
+        assert_eq!(c.drain(), [Outbound::Text(r#"{"type":"cwd","cwd":"/srv/app"}"#.into())]);
+        // Asked again, nothing changed: nothing is sent.
+        assert_eq!(rig.list()[0].cwd, "/srv/app");
+        assert!(c.drain().is_empty());
+    }
+
+    #[test]
+    fn the_hello_carries_the_directory_the_os_reports() {
+        let mut rig = rig();
+        let mut first = rig.attach_new();
+        let id = first.attached.as_ref().unwrap().session.clone();
+        first.drain();
+        rig.os_cwd("/var/log");
+        let mut second = rig.attach_to(&id);
+        let hello = text_json(&second.drain()[0]);
+        assert_eq!(hello["cwd"], "/var/log");
+        // The client that was already attached learns it as a change.
+        assert_eq!(first.drain(), [Outbound::Text(r#"{"type":"cwd","cwd":"/var/log"}"#.into())]);
+    }
+
+    #[test]
+    fn the_store_holds_the_directory_the_os_reports() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut c = rig.attach_new();
+        c.drain();
+        rig.os_cwd("/work/tree");
+        // Listing notices the change and asks for a save.
+        assert_eq!(rig.list()[0].cwd, "/work/tree");
+        assert!(rig.core.persist_due().is_some(), "a changed directory asks for a save");
+        rig.core.persist_timer_fired();
+        assert_eq!(p.saved()[0].cwd.as_deref(), Some("/work/tree"));
+        // And a save for any other reason asks the OS itself.
+        rig.os_cwd("/work/other");
+        rig.core.persist_now();
+        assert_eq!(p.saved()[0].cwd.as_deref(), Some("/work/other"));
+    }
+
+    #[test]
+    fn a_reported_directory_and_the_os_directory_both_count_the_latest_wins() {
+        let mut rig = rig();
+        let mut c = rig.attach_new();
+        c.drain();
+        rig.output(0, b"]7;file:///from/osc7");
+        assert_eq!(rig.sessions_cwd(), "/from/osc7");
+        rig.os_cwd("/from/os");
+        assert_eq!(rig.list()[0].cwd, "/from/os");
+        rig.output(0, b"]7;file:///from/osc7");
+        assert_eq!(rig.sessions_cwd(), "/from/osc7");
+    }
+
+    #[test]
+    fn a_shell_that_has_exited_is_not_asked_for_its_directory() {
+        let mut rig = rig();
+        let mut c = rig.attach_new();
+        c.drain();
+        rig.os_cwd("/first");
+        assert_eq!(rig.list()[0].cwd, "/first");
+        let reads = *rig.backend.os_cwd_reads.lock().unwrap();
+        rig.emit(0, PtyEvent::Exited);
+        rig.os_cwd("/after/exit");
+        rig.list();
+        assert_eq!(*rig.backend.os_cwd_reads.lock().unwrap(), reads, "asked about a shell that is gone");
+    }
+
     #[test]
     fn an_osc7_report_updates_the_cwd_and_notifies_once() {
         let mut rig = rig();
@@ -2900,9 +3047,9 @@ mod tests {
         rig.attach(AttachTarget::New { name: Some("shell-9007199254740992".into()) });
         let c = rig.attach_new();
         let d = rig.attach_new();
-        let name = |rig: &Rig, id: String| rig.list().into_iter().find(|s| s.id == id).unwrap().name;
-        assert_eq!(name(&rig, c.session()), "shell-9007199254740994");
-        assert_eq!(name(&rig, d.session()), "shell-9007199254740995");
+        let name = |rig: &mut Rig, id: String| rig.list().into_iter().find(|s| s.id == id).unwrap().name;
+        assert_eq!(name(&mut rig, c.session()), "shell-9007199254740994");
+        assert_eq!(name(&mut rig, d.session()), "shell-9007199254740995");
         let names: Vec<String> = rig.list().into_iter().map(|s| s.name).collect();
         let unique: std::collections::HashSet<&String> = names.iter().collect();
         assert_eq!(unique.len(), names.len(), "{names:?}");
