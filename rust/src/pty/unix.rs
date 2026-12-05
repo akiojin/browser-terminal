@@ -20,10 +20,12 @@
 //! while output keeps arriving, for at most [`DRAIN_AFTER_EXIT`], and then
 //! reports the exit. node-pty does the same with the same bound.
 //!
-//! No file descriptor of one session reaches another session's shell: all
-//! of them are close-on-exec, and [`SPAWN_LOCK`] keeps a fork from falling
-//! between opening a terminal and marking it. (A shell holding another
-//! session's master would keep that session's stream from ever ending.)
+//! No file descriptor of this process reaches a shell (a shell holding
+//! another session's master would keep that session's stream from ever
+//! ending): the terminal's descriptors are close-on-exec, [`SPAWN_LOCK`]
+//! keeps a fork from falling between opening a terminal and marking it, and
+//! the child marks every descriptor above stderr itself before it starts
+//! the shell — whoever opened it, and however.
 //!
 //! Sources: POSIX and the Linux/macOS manual pages. The retired `rust-impl`
 //! branch used the `portable-pty` crate for this; nothing of it is reused —
@@ -138,6 +140,23 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
         retry(|| libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC))?;
     }
     Ok(())
+}
+
+/// One past the highest descriptor number this process can have open,
+/// bounded: a limit of "unlimited" (or millions) must not turn every shell
+/// start into millions of calls.
+fn descriptor_limit() -> RawFd {
+    const AT_MOST: libc::rlim_t = 65_536;
+    // SAFETY: getrlimit writes the struct it is given.
+    let limit = unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            limit.rlim_cur
+        } else {
+            1024
+        }
+    };
+    limit.min(AT_MOST) as RawFd
 }
 
 /// Open a terminal: (master, slave), both close-on-exec. Call with
@@ -389,10 +408,11 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
+        let descriptor_limit = descriptor_limit();
         // SAFETY: the closure runs in the forked child before exec and
         // calls only async-signal-safe functions.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 // A session of its own, with the terminal (already stdin)
                 // as its controlling terminal: job control, Ctrl+C and the
                 // hangup at the end all depend on it.
@@ -401,6 +421,15 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
                 }
                 if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(io::Error::last_os_error());
+                }
+                // Nothing but stdin, stdout and stderr goes on to the
+                // shell. Marked, not closed: the descriptor the failed
+                // exec is reported through must stay open until then.
+                for fd in 3..descriptor_limit {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
                 }
                 Ok(())
             });
@@ -523,6 +552,10 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(20);
 
+    /// What a terminal that echoes the end-of-input character prints for
+    /// Ctrl+D (macOS does; Linux does not).
+    const EOF_ECHO: &str = "^D\u{8}\u{8}";
+
     #[test]
     fn output_arrives_and_the_stream_ends_with_one_exited() {
         let (sink, rx) = collecting_sink();
@@ -642,7 +675,9 @@ mod tests {
         read_until(&rx, &mut seen, &format!("{line}\r\n{line}\r\n"), LONG);
         pty.write(&[4]).unwrap(); // Ctrl+D: end of input
         let (rest, after_exit) = read_to_exit(&rx, LONG);
-        assert_eq!((text(&rest).as_str(), after_exit), ("", 0));
+        // macOS echoes the end-of-input character (and erases it again).
+        let rest = text(&rest).replace(EOF_ECHO, "");
+        assert_eq!((rest.as_str(), after_exit), ("", 0));
     }
 
     #[test]
@@ -656,7 +691,9 @@ mod tests {
         pty.write(b"b\n").unwrap();
         pty.write(&[4]).unwrap();
         let out = text(&read_to_exit(&rx, LONG).0);
-        let dump: String = out.rsplit("\r\n").nth(1).unwrap_or("").split_whitespace().collect();
+        // After the echoed line: the dump (padded, on one or more lines).
+        let dump: String =
+            out.split_once("\r\n").map_or("", |(_, rest)| rest).replace(EOF_ECHO, "").split_whitespace().collect();
         assert_eq!(dump, "ab\\n", "what cat received, in {out:?}");
     }
 
@@ -669,8 +706,13 @@ mod tests {
         let (bytes, after_exit) = read_to_exit(&rx, Duration::from_secs(120));
         let out = text(&bytes);
         let mut expected = 0u32;
+        let mut at = 0usize;
         for line in out.split_terminator("\r\n") {
-            assert_eq!(line.parse::<u32>().ok(), Some(expected), "line {expected}");
+            if line.parse::<u32>().ok() != Some(expected) {
+                let around: String = out[at.saturating_sub(60)..].chars().take(200).collect();
+                panic!("line {expected} is {line:?} (byte {at} of {}); around it: {around:?}", out.len());
+            }
+            at += line.len() + 2;
             expected += 1;
         }
         assert_eq!((expected, after_exit), (200_000, 0));
@@ -792,8 +834,14 @@ mod tests {
     #[test]
     fn no_session_inherits_another_sessions_terminal() {
         // The second shell lists its open descriptors: only 0, 1, 2 (and
-        // the one `ls` itself opens for the directory) — not the first
-        // session's master, which would keep that session from ending.
+        // what `ls` itself opens for the directory) — not the first
+        // session's master, which would keep that session from ending, and
+        // not a descriptor some other part of the process left inheritable
+        // (planted here: a pipe without close-on-exec).
+        let mut planted = [0; 2];
+        // SAFETY: pipe writes two descriptors into the array.
+        assert_eq!(unsafe { libc::pipe(planted.as_mut_ptr()) }, 0);
+        let planted = planted.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         let (sink_a, rx_a) = collecting_sink();
         let mut first = UnixPtyBackend.spawn(&interactive_spec(), sink_a).unwrap();
         let mut seen = Vec::new();
@@ -803,7 +851,8 @@ mod tests {
         let _second = UnixPtyBackend.spawn(&sh_spec(&format!("ls {fd_dir} | tr '\\n' ' '")), sink_b).unwrap();
         let listed = text(&read_to_exit(&rx_b, LONG).0);
         let fds: Vec<u32> = listed.split_whitespace().filter_map(|f| f.parse().ok()).collect();
-        assert!(fds.iter().all(|&fd| fd <= 3), "inherited descriptors: {listed:?}");
+        assert!(fds.iter().all(|&fd| fd <= 4), "inherited descriptors: {listed:?}");
+        drop(planted);
         // And the first session does end when its shell exits.
         first.write(b"exit\n").unwrap();
         assert_eq!(read_to_exit(&rx_a, LONG).1, 0);
