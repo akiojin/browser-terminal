@@ -549,27 +549,34 @@ fn launches_during_commits_always_start_a_selected_version() {
     let install = Install::new(&[Slot::A, Slot::B, Slot::C], Some((Slot::A, Some(Slot::B))));
     let dir = install.dir.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flips = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let flipping = {
-        let stop = stop.clone();
+        let (stop, flips) = (stop.clone(), flips.clone());
         std::thread::spawn(move || {
             let states = [Selection::new(Slot::C, Some(Slot::A)).unwrap(), Selection::new(Slot::A, Some(Slot::B)).unwrap()];
-            let mut flips = 0;
             while !stop.load(Ordering::Relaxed) {
-                selection::write(&dir, &states[flips % 2]).expect("commit");
-                flips += 1;
+                let n = flips.load(Ordering::Relaxed);
+                selection::write(&dir, &states[n % 2]).expect("commit");
+                flips.store(n + 1, Ordering::Relaxed);
             }
-            flips
         })
     };
-    for n in 0..40 {
+    // At least 40 launches, and on until the record has been replaced
+    // often enough under them (a launch is much faster than a commit
+    // where the launcher becomes the product).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut launches = 0;
+    while launches < 40 || (flips.load(Ordering::Relaxed) <= 40 && Instant::now() < deadline) {
         let output = install.run(&[], &[]);
-        assert_eq!(code(&output), 0, "launch {n}: {}", text(&output.stderr));
+        assert_eq!(code(&output), 0, "launch {launches}: {}", text(&output.stderr));
+        launches += 1;
     }
     stop.store(true, Ordering::Relaxed);
-    let flips = flipping.join().unwrap();
-    assert!(flips > 40, "{flips}");
+    flipping.join().unwrap();
+    let flips = flips.load(Ordering::Relaxed);
+    assert!(flips > 40, "{flips} commits during {launches} launches");
     let started = install.started();
-    assert_eq!(started.len(), 40);
+    assert_eq!(started.len(), launches);
     for product in &started {
         assert!(matches!(product.slot(), "a" | "c"), "{product:?}");
         assert_eq!(product.var("BT_LAUNCH_REASON"), "confirmed");
