@@ -73,6 +73,11 @@ pub struct Manifest {
 /// Why a manifest (or what it offers) is not applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
+    /// The release lacks a file it must have (the manifest, its signature,
+    /// or the binary the manifest names).
+    MissingAsset(String),
+    /// The release's file is not the size the signed manifest says.
+    AssetSize { name: String, release: u64, manifest: u64 },
     /// The manifest or the signature file is larger than ours ever are.
     TooLarge { what: &'static str, bytes: usize },
     /// The signature file is not `{"schema":1,"signatures":[…]}`.
@@ -101,6 +106,8 @@ pub enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Refusal::MissingAsset(name) => write!(f, "the release has no {name}"),
+            Refusal::AssetSize { name, release, manifest } => write!(f, "{name} is {release} bytes in the release, {manifest} in the signed manifest"),
             Refusal::TooLarge { what, bytes } => write!(f, "the {what} is {bytes} bytes; that is not one of ours"),
             Refusal::SignatureFile(why) => write!(f, "the signature file is malformed: {why}"),
             Refusal::NoTrustedSignature => f.write_str("the manifest is not signed by a key this version trusts"),
