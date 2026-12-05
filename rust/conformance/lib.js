@@ -19,6 +19,17 @@ const RUST_EXE = path.join(REPO, 'rust', 'target', 'debug',
 const NODE_ENTRY = path.join(REPO, 'src', 'server.js');
 const UI_HTML = path.join(REPO, 'src', 'ui.html');
 const TOKEN = 'conformance-token';
+// The session shell differs by platform: PowerShell on Windows, bash on
+// POSIX (set in the config, so a run does not depend on the user's shell).
+// The checks are written once, in the PowerShell dialect; `sh()` gives the
+// same command for the shell the run uses.
+const POSIX = process.platform !== 'win32';
+const POSIX_SHELL = '/bin/bash';
+// What the POSIX shell's profile exports: a session that shows it was
+// started as a login shell (the Node server's `-l`).
+const LOGIN_MARKER = 'profile-was-read';
+// A prompt, at the start of a rendered row.
+const PROMPT_RE = POSIX ? /^bt\$/ : /^PS .*>/;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -51,6 +62,22 @@ function restoreFixture() {
   }, null, 2) + '\n';
 }
 
+// The home directory the session shells of a POSIX run get: a login shell
+// reads its profile from there, never from the user's own home.
+function writePosixHome(home) {
+  fs.mkdirSync(home, { recursive: true });
+  const profile = [
+    `export BT_LOGIN_MARKER=${LOGIN_MARKER}`,
+    "PS1='bt$ '",
+    'unset PROMPT_COMMAND',
+    'unset HISTFILE',
+    '',
+  ].join('\n');
+  // bash reads .bash_profile; a plain sh (dash) reads .profile.
+  fs.writeFileSync(path.join(home, '.bash_profile'), profile);
+  fs.writeFileSync(path.join(home, '.profile'), profile);
+}
+
 // Start `kind` ('node' | 'rust') on a config directory of its own.
 //
 //   restore  seed a fresh directory with the restore fixture as its
@@ -58,18 +85,28 @@ function restoreFixture() {
 //   api      api_enabled in the config of a fresh directory
 //   dir/port start on this directory and port again (a restart): the
 //            config and everything else in it are left as they are
+//   shell    POSIX: the `shell` of a fresh config; `null` leaves the key
+//            out, so the server falls back to $SHELL (`envShell`)
+//   envShell POSIX: the SHELL the server is started with
 //
 // Resolves once the server serves its sessions: after the listening line,
 // /sessions is polled until it answers 200. A server may answer 503 while
 // it restores (BT-003 FR-10); what was seen on the way is kept in
 // `startup` — the statuses in order, and the first 200's list — so a
 // check can assert that no shorter list was ever served.
-async function startServer(kind, { restore = false, api = false, dir = null, port = null } = {}) {
+async function startServer(kind, {
+  restore = false, api = false, dir = null, port = null, shell = POSIX_SHELL, envShell = POSIX_SHELL,
+} = {}) {
   const fresh = dir === null;
   if (fresh) {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`));
+    // The real path: the cwd a server reads back from the OS has no
+    // symlink in it (macOS: /var -> /private/var).
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`)));
     port = await freePort();
   }
+  // Where a new session starts: the user's home on Windows, a home of the
+  // run's own on POSIX.
+  const home = POSIX ? path.join(dir, 'home') : os.homedir();
   const cfgPath = path.join(dir, 'config.toml');
   if (fresh) {
     fs.writeFileSync(cfgPath, [
@@ -78,8 +115,10 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
       'bind = "127.0.0.1"',
       `api_enabled = ${api ? 'true' : 'false'}`,
       'tray_enabled = false',
+      ...(POSIX && shell ? [`shell = "${shell}"`] : []),
       '',
     ].join('\n'));
+    if (POSIX) writePosixHome(home);
     fs.writeFileSync(path.join(dir, 'jp.txt'), JP_TEXT + '\r\n', 'utf8');
     if (restore) fs.writeFileSync(path.join(dir, 'sessions.json'), restoreFixture());
   }
@@ -91,6 +130,20 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
   // environment, so a check can `cd $env:BT_CONF_DIR` with an ASCII-only
   // command whatever the temp path looks like.
   const env = { ...process.env, BT_NO_TRAY: '1', BT_CONF_DIR: dir };
+  if (POSIX) {
+    const locale = process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8';
+    Object.assign(env, {
+      HOME: home,
+      SHELL: envShell,
+      // Japanese has to pass through the shell's line editor.
+      LANG: locale,
+      LC_ALL: locale,
+      TERM: 'xterm-256color',
+      BASH_SILENCE_DEPRECATION_WARNING: '1',
+    });
+    // Nothing of the caller's shell setup reaches the session shells.
+    for (const name of ['ENV', 'BASH_ENV', 'PROMPT_COMMAND', 'PS1', 'TERM_PROGRAM', 'XDG_CONFIG_HOME']) delete env[name];
+  }
   const child = spawn(cmd, args, { env, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
@@ -99,7 +152,7 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
   const exited = new Promise((r) => child.on('exit', (code, signal) => { exitInfo = { code, signal }; r(exitInfo); }));
   child.on('error', (e) => { out += `\nspawn error: ${e.message}`; exitInfo = exitInfo || { code: -1 }; });
   const s = {
-    kind, dir, port, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
+    kind, dir, port, home, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
     startup: { statuses: [], firstList: null },
   };
   const deadline = Date.now() + 30000;
@@ -120,17 +173,17 @@ async function startServer(kind, { restore = false, api = false, dir = null, por
     await sleep(20);
   }
   if (!s.startup.firstList) {
-    try { child.kill(); } catch (_) { /* gone */ }
+    try { child.kill('SIGKILL'); } catch (_) { /* gone */ }
     throw new Error(`${kind} server did not start serving sessions (statuses: ${s.startup.statuses.join(',') || 'none'}):\n${out}`);
   }
   return s;
 }
 
-// Stop the server the hard way (on Windows a kill is TerminateProcess: no
-// shutdown code runs, so what is on disk is what the server saved while it
-// ran). With `keep`, the config directory stays for a restart.
+// Stop the server the hard way (TerminateProcess on Windows, SIGKILL on
+// POSIX: no shutdown code runs, so what is on disk is what the server
+// saved while it ran). With `keep`, the config directory stays for a restart.
 async function stopServer(s, { keep = false } = {}) {
-  try { s.child.kill(); } catch (_) { /* gone */ }
+  try { s.child.kill('SIGKILL'); } catch (_) { /* gone */ }
   await Promise.race([s.exited, sleep(5000)]);
   if (keep) return;
   // The shells die with the server; their handles on the dir go a moment later.
@@ -326,10 +379,69 @@ async function runChecks(checks, ctx, log) {
 // Anything else is a plain FAIL.
 const TYPE_JP = 'cmd /d /c type jp.txt';
 
-function markerCommand(command, tag, after) {
+// --- one command, two shells ----------------------------------------------------
+
+// Split `a + b + c` at the top-level `+` (not inside quotes or parentheses).
+function splitTerms(expr) {
+  const terms = [];
+  let [depth, quoted, from] = [0, false, 0];
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "'") quoted = !quoted;
+    else if (quoted) continue;
+    else if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (ch === '+' && depth === 0) { terms.push(expr.slice(from, i).trim()); from = i + 1; }
+  }
+  terms.push(expr.slice(from).trim());
+  return terms;
+}
+
+const POSIX_TERMS = {
+  '[Console]::WindowWidth': '"$(stty size | cut -d\' \' -f2)"',
+  '[Console]::WindowHeight': '"$(stty size | cut -d\' \' -f1)"',
+  '$LASTEXITCODE': '$?',
+  '$PID': '$$',
+  // jp.txt ends in CRLF; the CR must not land inside the printed line.
+  '(Get-Content -Encoding utf8 jp.txt)': '"$(tr -d \'\\r\' < jp.txt)"',
+};
+const POSIX_COMMANDS = {
+  exit: 'exit',
+  'Get-Content -Encoding utf8 jp.txt': 'cat jp.txt',
+  [TYPE_JP]: 'cat jp.txt',
+};
+
+// `command` (one simple command of the PowerShell dialect the checks are
+// written in) for the shell of this run: itself on Windows, the bash
+// equivalent on POSIX. Only the forms the checks use are known; anything
+// else throws rather than being typed into the wrong shell.
+function sh(command, posix = POSIX) {
+  if (!posix) return command;
+  if (Object.prototype.hasOwnProperty.call(POSIX_COMMANDS, command)) return POSIX_COMMANDS[command];
+  if (/^echo [A-Za-z0-9]+$/.test(command)) return command;
+  let m = /^cd \$env:([A-Z_]+)$/.exec(command);
+  if (m) return `cd "$${m[1]}"`;
+  m = /^echo \((.*)\)$/.exec(command);
+  if (m) {
+    return 'echo ' + splitTerms(m[1]).map((t) => {
+      if (/^'[^']*'$/.test(t)) return t;
+      if (/^\(\d+[+*]\d+\)$/.test(t)) return `$(${t})`;
+      if (Object.prototype.hasOwnProperty.call(POSIX_TERMS, t)) return POSIX_TERMS[t];
+      throw new Error(`no POSIX form for the term ${JSON.stringify(t)} of: ${command}`);
+    }).join('');
+  }
+  throw new Error(`no POSIX form for the command: ${command}`);
+}
+
+function markerCommand(command, tag, after, posix = POSIX) {
   // The tags are split so the echoed command line never contains a marker.
   const [a, b] = [tag[0], tag.slice(1)];
-  return `echo ('${a}'+'${b}<'); ${command}; echo ('${a}'+'${b}:'+$LASTEXITCODE)${after ? `; ${after}` : ''}`;
+  return [
+    sh(`echo ('${a}'+'${b}<')`, posix),
+    sh(command, posix),
+    sh(`echo ('${a}'+'${b}:'+$LASTEXITCODE)`, posix),
+    ...(after ? [sh(after, posix)] : []),
+  ].join('; ');
 }
 
 // From the lines of the session (each tag is used once): what was printed
@@ -345,7 +457,16 @@ function readMarked(lines, tag) {
   return { printed: between.length ? between.join('\n') : undefined, exit: exit === '' ? null : Number(exit) };
 }
 
-async function checkIssue73(kind, exec, expected) {
+async function checkIssue73(kind, exec, expected, posix = POSIX) {
+  // POSIX has no console code page: the bytes reach the terminal as they
+  // are, on both servers. The check is that `cat jp.txt` exits 0 and
+  // prints the text.
+  if (posix) {
+    const { printed, exit } = await exec(TYPE_JP, 'E73');
+    assertEq(exit, 0, 'exit code of `cat`');
+    assertEq(printed, expected, 'the printed line');
+    return `printed: ${printed} (POSIX: no console code page)`;
+  }
   const cpLine = (await exec("echo ('CP='+[Console]::OutputEncoding.CodePage)", 'A73')).printed;
   const m = /^CP=(\d+)$/.exec(cpLine || '');
   assert(m, `the session did not report its console output code page (got ${JSON.stringify(cpLine)})`);
@@ -380,7 +501,7 @@ async function checkIssue73(kind, exec, expected) {
 }
 
 module.exports = {
-  REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY, restoreFixture,
+  REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, POSIX, POSIX_SHELL, LOGIN_MARKER, PROMPT_RE, sh, RESTORE_HISTORY, restoreFixture,
   sleep, startServer, stopServer, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

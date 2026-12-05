@@ -17,7 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   sleep, startServer, stopServer, request, wsOpen, assert, assertEq, runChecks,
-  readStore, readAudit, pollFor, restoreFixture,
+  readStore, readAudit, pollFor, restoreFixture, sh,
 } = require('./lib');
 const { AUDIT_LINE, RESTORE_BOUNDARY, run } = require('./protocol');
 
@@ -219,7 +219,7 @@ const CHECKS = [
       assertEq(count(replay, MARKER_TEXT), 1, 'marker count');
       assert(replay.indexOf('[process exited]') >= 0 && replay.indexOf('[process exited]') < replay.indexOf(MARKER_TEXT),
         'the exit note of the previous run comes before the marker');
-      c.input("echo ('gh'+'ost')\r");
+      c.input(sh("echo ('gh'+'ost')") + '\r');
       await sleep(1500);
       assertEq(c.frames.length, 2, 'typing into it produces nothing');
       c.close();

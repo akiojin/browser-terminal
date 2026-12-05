@@ -1,14 +1,16 @@
 // Checks of the harness's own judgement: what counts as the KNOWN failure
-// of the reference server (Issue #73) and what stays a plain FAIL. Runs
-// without any server, at the start of every run.js and on its own:
+// of the reference server (Issue #73) and what stays a plain FAIL, and how
+// a check's command reads in the POSIX shell. Both platforms' rules are
+// checked on every platform. Runs without any server, at the start of
+// every run.js and on its own:
 //
 //   node selftest.js
 'use strict';
 
-const { checkIssue73, markerCommand, readMarked, KnownIssue, UnexpectedPass, JP_TEXT } = require('./lib');
+const { checkIssue73, markerCommand, readMarked, sh, KnownIssue, UnexpectedPass, JP_TEXT } = require('./lib');
 
 const GARBLED = '譌･譛ｬ隱・繝・せ繝・';
-const ECHO = (tag, body) => `PS C:\\Users\\日本語\\tmp> ${markerCommand(body, tag)}`;
+const ECHO = (tag, body) => `PS C:\\Users\\日本語\\tmp> ${markerCommand(body, tag, undefined, false)}`;
 
 // A session described by what its screen shows for each command.
 function session({ cp, main, control }) {
@@ -53,19 +55,74 @@ const CASES = [
     { cp: 65001, main: { lines: [JP_TEXT], exit: 1 } }, 'FAIL'],
 ];
 
+// POSIX: no code page, so nothing is a known issue — on either server the
+// text is printed, or the check fails.
+const POSIX_ECHO = `bt$ ${markerCommand('cmd /d /c type jp.txt', 'E73', undefined, true)}`;
+const POSIX_CASES = [
+  ['POSIX Node, prints the text', 'node', { lines: [JP_TEXT], exit: 0 }, 'PASS'],
+  ['POSIX Rust, prints the text', 'rust', { lines: [JP_TEXT], exit: 0 }, 'PASS'],
+  ['POSIX Node, garbled (never a known issue there)', 'node', { lines: [GARBLED], exit: 0 }, 'FAIL'],
+  ['POSIX Rust, garbled', 'rust', { lines: [GARBLED], exit: 0 }, 'FAIL'],
+  ['POSIX Rust, `cat` fails', 'rust', { lines: ['cat: jp.txt: No such file or directory'], exit: 1 }, 'FAIL'],
+  ['POSIX Rust, prints nothing', 'rust', { lines: [], exit: 0 }, 'FAIL'],
+];
+
+// How the checks' commands read in bash.
+const TRANSLATIONS = [
+  ["echo ('bt'+'RT'+(40+2))", "echo 'bt''RT'$((40+2))"],
+  ["echo ('tr'+'ip'+(2*11))", "echo 'tr''ip'$((2*11))"],
+  ["echo ('[' + '日本語 テスト' + ']')", "echo '[''日本語 テスト'']'"],
+  ["echo ('a+b'+'(c)')", "echo 'a+b''(c)'"],
+  ["echo ('W='+[Console]::WindowWidth+';H='+[Console]::WindowHeight)",
+    "echo 'W='\"$(stty size | cut -d' ' -f2)\"';H='\"$(stty size | cut -d' ' -f1)\""],
+  ["echo ('U['+(Get-Content -Encoding utf8 jp.txt)+']')", "echo 'U['\"$(tr -d '\\r' < jp.txt)\"']'"],
+  ["echo ('pid13='+$PID)", "echo 'pid13='$$"],
+  ['cd $env:BT_CONF_DIR', 'cd "$BT_CONF_DIR"'],
+  ['Get-Content -Encoding utf8 jp.txt', 'cat jp.txt'],
+  ['echo hello', 'echo hello'],
+  ['exit', 'exit'],
+];
+// Not known to the translator: refused, never typed into the wrong shell.
+const UNTRANSLATABLE = ['dir', "echo ('a'+$x)", 'echo a; echo b', '[Console]::OutputEncoding=$e73'];
+
 async function runSelftest(log = () => {}) {
   const failures = [];
-  for (const [what, kind, spec, want] of CASES) {
-    let got;
+  const outcome = async (body) => {
     try {
-      await checkIssue73(kind, session(spec), JP_TEXT);
-      got = 'PASS';
+      await body();
+      return 'PASS';
     } catch (e) {
-      got = e instanceof KnownIssue ? 'KNOWN' : e instanceof UnexpectedPass ? 'UNEXPECTED PASS' : 'FAIL';
+      return e instanceof KnownIssue ? 'KNOWN' : e instanceof UnexpectedPass ? 'UNEXPECTED PASS' : 'FAIL';
     }
+  };
+  const judge = (what, got, want) => {
     log(`  ${got === want ? 'ok  ' : 'BAD '} ${what} -> ${got}`);
     if (got !== want) failures.push(`${what}: expected ${want}, got ${got}`);
+  };
+  for (const [what, kind, spec, want] of CASES) {
+    judge(what, await outcome(() => checkIssue73(kind, session(spec), JP_TEXT, false)), want);
   }
+  for (const [what, kind, main, want] of POSIX_CASES) {
+    const exec = async (command, tag) => {
+      if (tag !== 'E73') throw new Error(`unexpected command: ${tag}`);
+      return readMarked([POSIX_ECHO, 'E73<', ...main.lines, `E73:${main.exit}`], tag);
+    };
+    judge(what, await outcome(() => checkIssue73(kind, exec, JP_TEXT, true)), want);
+  }
+  for (const [command, want] of TRANSLATIONS) {
+    const got = sh(command, true);
+    if (got !== want) failures.push(`POSIX form of ${command}: expected ${want}, got ${got}`);
+    if (sh(command, false) !== command) failures.push(`the Windows form of ${command} is not the command itself`);
+  }
+  for (const command of UNTRANSLATABLE) {
+    let refused = false;
+    try { sh(command, true); } catch (_) { refused = true; }
+    if (!refused) failures.push(`a command with no POSIX form was translated: ${command}`);
+  }
+  // The POSIX marker line: the typed line holds no marker, in either part.
+  const posixMarked = markerCommand('cmd /d /c type jp.txt', 'E73', undefined, true);
+  if (posixMarked !== "echo 'E''73<'; cat jp.txt; echo 'E''73:'$?") failures.push(`POSIX marker command: ${posixMarked}`);
+  if (/E73[<:]/.test(posixMarked)) failures.push('the POSIX marker command contains a marker');
   // The echoed command line is never taken for output or for a marker.
   const echoOnly = readMarked([ECHO('E73', 'x'), 'E73<', 'E73:0'], 'E73');
   if (echoOnly.printed !== undefined) failures.push(`echo taken for output: ${JSON.stringify(echoOnly)}`);
@@ -78,7 +135,8 @@ module.exports = { runSelftest };
 if (require.main === module) {
   runSelftest(console.log).then((failures) => {
     for (const f of failures) console.error(`FAILED: ${f}`);
-    console.log(failures.length ? `${failures.length} failure(s)` : `selftest ok (${CASES.length} cases)`);
+    console.log(failures.length ? `${failures.length} failure(s)`
+      : `selftest ok (${CASES.length + POSIX_CASES.length} verdict cases, ${TRANSLATIONS.length + UNTRANSLATABLE.length} commands)`);
     process.exit(failures.length ? 1 : 0);
   });
 }
