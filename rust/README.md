@@ -7,7 +7,9 @@ to `sessions.json` and restored at start, the agent API and the audit log
 work as the Node server's do. The page shows the sessions as tabs; a closed
 tab is kept as a past session (Issue #72). Task briefs: `PHASE1-TASK.md`
 (slice 1), `PHASE1-SLICE2-TASK.md` (slice 2), `PHASE1-TABS-TASK.md` (UI
-slice). Specs: `../specs/` (BT-003, BT-006,
+slice), `PHASE1-REMAINDER-TASK.md` (the remainder: past-session transcript,
+idle timeout, `/perf`, the other Windows shells, the heavy checks; the
+release design is `RELEASE-DESIGN.md`). Specs: `../specs/` (BT-003, BT-006,
 BT-008, BT-009).
 
 The Node implementation under `../src` is untouched and stays the product
@@ -44,6 +46,8 @@ directory and a free port.
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
 | `osc7` | Working-directory reports from the shell. |
+| `idle` | The idle timeout's arithmetic: the config value, when a session is idle, how often to look. |
+| `perf` | `POST /perf`: the line format and the append to `perf.log`. |
 
 Multiple sessions are supported: the coordinator keeps a keyed collection
 and every command names its session.
@@ -151,6 +155,14 @@ and `GET /api/transcript?session=<id>&since=<seq>`. The token goes in the
 (POST). Disabled, every route answers 404 (a malformed POST body: 400), as
 with the Node server.
 
+`GET /api/transcript` also answers for a past session (BT-006 FR-23, Issue
+#82): `alive` is false and `text` is the kept scrollback, stripped — so an
+agent that sent `exit` can still read the last output and the exit note.
+The kept history is one entry: its `seq` is the session's last `seq` plus
+one in the run that closed it, 1 after a restart, 0 when there is no
+history. A deleted or reopened past session is 404, and `/api/exec` is 404
+for a past session as before.
+
 `audit.log` (or the config's `audit_log` path) gets one line per event,
 `<local time>\tsession=<label>\tvia=<ws|api|server>\t<text>`: every input
 line completed in a WebSocket text frame, every API command, the restore
@@ -158,6 +170,35 @@ outcome of each start, and a session closed by a server shutdown. These
 are the events the Node server records; it writes no line for a start as
 such or for a session being created or deleted, and neither does this
 server.
+
+## Idle timeout and /perf
+
+`idle_timeout_minutes` (default 0 = off; fractions allowed; read the way the
+Node server reads it) closes a session that has had neither input nor
+output for that long. Input is WebSocket input and `/api/exec`; a resize,
+the list and the transcript do not count. The sweep runs every half
+timeout, clamped to 1–30 s. The session's history and its clients get
+`[session closed: idle timeout]`, the audit log gets `session closed: idle
+timeout`, and the start prints `session idle timeout: N minute(s)` — all as
+the Node server does. One difference (BT-003 FR-34): the closed session is
+kept as a past session (`{"type":"closed","reason":"idle"}` to its
+clients); the Node server discards it.
+
+`POST /perf` appends the posted JSON object as one line, `server_ts` first,
+to `perf.log` in the CONFIG directory (BT-006 FR-15; the Node server writes
+to its working directory). 401 without the token, 413 above 64 KiB
+(declared or actual), 400 for anything but a JSON object (an empty body is
+`{}`), 500 when the file cannot be written; it answers before the restore
+has finished, as the Node server's does. The page posts only with
+`?perf=1`.
+
+## Stopping the server
+
+Ctrl+C (and Ctrl+Break, and closing the console) saves the open tabs, tells
+the clients, ends the shells and exits 0. The server clears the "ignore
+Ctrl+C" attribute it may have inherited (a parent started with
+`CREATE_NEW_PROCESS_GROUP`, some launchers and CI runners): without that,
+Ctrl+C never reached it.
 
 ## The UI page
 
@@ -172,8 +213,19 @@ server.
 PowerShell sessions start with
 `-NoLogo -NoExit -Command [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new()`,
 which makes the console output code page UTF-8 for the session (spike S5:
-this persists across prompts, `chcp 65001` does not). Other shells get
-`-NoLogo` as with the Node server and are not covered.
+this persists across prompts, `chcp 65001` does not). That covers
+PowerShell 7 (`pwsh`) and Windows PowerShell 5.1 (`powershell`) alike.
+
+cmd.exe starts with `/K "chcp 65001>nul"`: in cmd the code page set by
+`chcp` does hold for the session, and `type`, `findstr` and child processes
+then print UTF-8 as it is. Side effects, all accepted: cmd's start banner is
+not shown, cmd's own messages are in English (code page 65001 has no
+localized message table), and the screen starts a few rows down. Any other
+shell gets `-NoLogo`, as with the Node server, and is not covered.
+
+The shell's path goes onto the command line with backslashes whatever the
+config says: given `C:/Windows/System32/cmd.exe`, cmd.exe would read the
+`/Windows…` of its own path as switches.
 
 ## Conformance harness (runs on Windows)
 
@@ -182,7 +234,7 @@ cd rust/conformance
 npm install            # ws + playwright-core (drives the installed Edge/Chrome)
 (cd ../.. && npm ci)   # the Node reference server's own dependencies
 (cd .. && cargo build)
-node run.js            # or: --only protocol | persistence | ui | scrollback
+node run.js            # or: --only protocol | persistence | ui | features | shells | heavy | scrollback
 node run.js --server rust   # the Rust side only (what CI runs)
 ```
 
@@ -211,8 +263,34 @@ and a free port — the real config directory and port 17337 are never touched.
   delete, a restart (exactly the open tabs come back, each with a shell),
   closing the last tab. On the Node server the same checks assert the
   fallback (no past sessions; an exited shell's tab stays).
+- `features.js` (F01–F18) — the past-session transcript; `/perf` (limits,
+  an unwritable log, the page's `?perf=1`); the idle timeout (wire and page);
+  config keys end to end (`machine_label`, `audit_log`, `scrollback_bytes`,
+  `persist_sessions = false`); the small wire cases of the Node suites; OSC 7;
+  a shell that cannot be started; and the process itself — starts that must
+  be refused (invalid TOML, empty token, port taken), Ctrl+C (exit 0, final
+  snapshot, no shell left, the tabs back at the next start), Ctrl+C in the
+  middle of a restore, Ctrl+C with a client that has stopped reading.
+  Ctrl+C is delivered for real, by `ctrl-c.ps1` (attach to the server's
+  console, `GenerateConsoleCtrlEvent`).
+- `shells.js` (W01–W08) — a server configured with Windows PowerShell 5.1
+  and one with cmd.exe: Japanese from the Unicode console API, as UTF-8
+  bytes from native programs (`type`, `findstr`, a child cmd), typed into
+  the page; in the page; in a restored and in a reopened session.
+- `heavy.js` (H01–H10) — 20 000 lines on the wire and 5 000 in the page; a
+  client that stops reading while its session prints ~30 MiB; 900 resizes
+  (usable and not) from two clients while the shell prints, and 40 window
+  resizes in the page; and AT-PTY-2 (BT-008 FR-13): a history past the cap
+  through a hard kill and a restore, and a restore marker with a screen
+  clear behind it, both in the real page on the real console — plus the
+  awkward history ends (cut inside a title sequence, inside a control string
+  in the alternate screen, a half-typed line, a trailing line break).
 - `scrollback-parity.js` — the Node trim function and the Rust binary on the
   same inputs (the Node suite's cases plus seeded random streams).
+
+Where the Rust server differs from the Node server on purpose, the check
+says so in its title and asserts each side's behaviour; the list of those
+differences is BT-006 FR-24.
 
 A known bug of the reference shows as `FAIL (known)` for Node only when the
 check itself ruled out everything else. For Issue #73: the session reported
@@ -222,6 +300,24 @@ console output encoding is switched to UTF-8. A timeout, a read error or any
 other failure of the same check is a plain FAIL, and on a machine where the
 Node session is already at code page 65001 (a PowerShell profile, a UTF-8
 system) the check expects PASS from Node too.
+
+Known FAILs as of this branch (a Japanese Windows machine):
+
+| Check | Server | What |
+|---|---|---|
+| P12, U04, W02–W04, W06–W08 | Node | Issue #73: UTF-8 bytes of a native program are garbled (PowerShell 7, Windows PowerShell 5.1, cmd.exe) |
+| F16 | Node | Ctrl+C in the middle of a restore: the Node server does not stop (node-pty: `conpty_console_list_agent: AttachConsole failed`). No Issue yet |
+| H06 | both | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. No Issue yet (BT-009, open items) |
+| H10 | both | The restore marker is drawn near the top of the last screen, over one history line, instead of below the last line: `ESC[r` in the marker's prefix homes the cursor. No Issue yet (BT-009, open items) |
+
+H06 and H10 are defects of the shared page and of the marker bytes both
+servers send; the checks pin their exact shape and turn into an unexpected
+PASS when they are fixed.
+
+Not run by the harness: a start with no config file at all (it would create
+one in the real config directory and bind port 17337), and the POSIX-only
+cases of the Node suites (file modes, `/bin/sh`) — the Rust server has no
+POSIX PTY yet.
 
 `selftest.js` checks that judgement itself against described sessions (read
 error, no output, failing control, code page 65001, …); `run.js` runs it
@@ -250,6 +346,10 @@ where both were run.
 ## Not in this slice
 
 The updater and trial mode, the session guard, the tray and autostart, the
-launcher/slots, the tabs UI, `/perf`, the idle timeout
-(`idle_timeout_minutes` is read by the Node server only), and the POSIX PTY
-(the crate builds a stub there, so on Linux and macOS no shell can start).
+launcher/slots, the release pipeline (designed in `RELEASE-DESIGN.md`, not
+built), and the POSIX PTY (the crate builds a stub there, so on Linux and
+macOS no shell can start).
+
+Waiting for a check on a real machine by the owner (BT-009 FR-7, AC-4): the
+scroll rendering of a full-screen TUI (Codex). The procedure is
+`MANUAL-CHECK-TUI.md`.
