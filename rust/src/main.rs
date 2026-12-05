@@ -68,18 +68,54 @@ fn trim_stdin(cap: usize) -> ! {
     std::process::exit(0);
 }
 
-/// A future that resolves on Ctrl+C. The listener is REGISTERED when this
-/// function returns (not when the future is first polled, as with
-/// `tokio::signal::ctrl_c()`), and a registration failure is returned
-/// instead of being mistaken for an interrupt. Call inside the runtime.
+/// A future that resolves when the process is asked to stop: Ctrl+C, and
+/// the other ways an operating system ends a console program — Ctrl+Break,
+/// the console window closing, a logoff, a system shutdown (Windows);
+/// SIGTERM and SIGHUP (Unix).
+///
+/// All of them must lead to `shutdown`, which saves the open tabs BEFORE
+/// the shells end. A shell that ends while its session is still listed has
+/// exited as far as the coordinator can tell, and an exit closes the tab
+/// (BT-003 FR-32): without this, a reboot could turn every open tab into a
+/// past session instead of restoring it (FR-33).
+///
+/// The listeners are REGISTERED when this function returns (not when the
+/// future is first polled, as with `tokio::signal::ctrl_c()`), and a
+/// registration failure is returned instead of being mistaken for a
+/// request to stop. Call inside the runtime.
 fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>> {
     #[cfg(windows)]
-    let mut signal = tokio::signal::windows::ctrl_c()?;
+    {
+        use tokio::signal::windows;
+        let mut ctrl_c = windows::ctrl_c()?;
+        let mut ctrl_break = windows::ctrl_break()?;
+        let mut close = windows::ctrl_close()?;
+        let mut logoff = windows::ctrl_logoff()?;
+        let mut shutdown = windows::ctrl_shutdown()?;
+        Ok(async move {
+            tokio::select! {
+                _ = ctrl_c.recv() => {}
+                _ = ctrl_break.recv() => {}
+                _ = close.recv() => {}
+                _ = logoff.recv() => {}
+                _ = shutdown.recv() => {}
+            }
+        })
+    }
     #[cfg(unix)]
-    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    Ok(async move {
-        signal.recv().await;
-    })
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+            }
+        })
+    }
 }
 
 /// Bind the listener. The second value is another handle on the same
@@ -123,7 +159,8 @@ async fn main() {
     // the default handler ending the process with the shells left behind.
     // A listener that cannot be registered refuses the start (no shell
     // exists yet), with the reason.
-    let interrupt = interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C: {e}")));
+    let interrupt =
+        interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C and stop requests: {e}")));
     tokio::pin!(interrupt);
 
     let disk = DiskQueue::start();

@@ -2136,6 +2136,11 @@ function connect() {
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
+    // The server behind this address may not be the one that answered
+    // before (the Node server replaced by the Rust one): "no past
+    // sessions here" is asked again, or the × would go on discarding
+    // sessions through DELETE on a server that keeps them.
+    if (pastSupported === false) pastSupported = null;
     resetOutputQueue(); // the reattach replays scrollback; queued bytes are stale
     setStatus("disconnected", false);
     planReconnect();
@@ -2622,7 +2627,15 @@ async function closeTab(id) {
 tabsEl.addEventListener("click", (ev) => {
   const tab = ev.target.closest(".tab");
   if (!tab) return;
-  if (ev.target.closest(".tclose")) { closeTab(tab.dataset.id); return; }
+  if (ev.target.closest(".tclose")) {
+    closeTab(tab.dataset.id);
+    // A pointer click on the ×: the tab under it goes away, and the
+    // focus would be handed to another tab, where typing reaches no
+    // shell. Give it to the terminal. (A keyboard "click" — detail 0 —
+    // keeps the focus in the tab strip.)
+    if (ev.detail > 0) ime.focus({ preventScroll: true });
+    return;
+  }
   switchToSession(tab.dataset.id);
   ime.focus({ preventScroll: true });
 });
@@ -2843,9 +2856,11 @@ const renameBtn = document.getElementById("rename");
 const renameInput = document.getElementById("renameinput");
 const newBtn = document.getElementById("new");
 let renaming = false;
+let renameId = null; // the session the open rename input is for
 function beginRename() {
   if (!sessionId || renaming) return;
   renaming = true;
+  renameId = sessionId;
   renameInput.value = currentUserName || "";
   tabsEl.hidden = true;
   newBtn.hidden = true;
@@ -2862,17 +2877,24 @@ async function endRename(commit) {
   tabsEl.hidden = false;
   newBtn.hidden = false;
   renameBtn.hidden = false;
-  if (commit && sessionId) {
+  // The name is for the session the input was opened on. The page may
+  // have moved to another tab meanwhile (that session's tab was closed
+  // elsewhere, or its shell exited): the name must not land on that one.
+  const id = renameId;
+  renameId = null;
+  if (commit && id && id === sessionId) {
     try {
-      const res = await fetch("/sessions/" + encodeURIComponent(sessionId) + "?token=" + encodeURIComponent(token), {
+      const res = await fetch("/sessions/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: value }),
       });
       if (res.ok) {
         const info = await res.json();
-        currentUserName = info.user_name || null;
-        updateTitle();
+        if (sessionId === id) {
+          currentUserName = info.user_name || null;
+          updateTitle();
+        }
         refreshSessions();
       }
     } catch (e) { /* the list poll reconciles the title either way */ }
