@@ -1,0 +1,11 @@
+[package]
+name = "bt-install"
+version = "0.5.0"
+edition = "2021"
+publish = false
+description = "browser-terminal: the install layout and the selection record (std only; shared by the launcher and the product)"
+license = "MIT"
+
+# No dependencies, on purpose: the launcher links this crate and must stay
+# std-only (BT-001 FR-1). `launcher/tests/e2e.rs` checks it.
+[dependencies]

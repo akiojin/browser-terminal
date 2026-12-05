@@ -1,0 +1,29 @@
+[package]
+name = "bt-launcher"
+version = "0.5.0"
+edition = "2021"
+publish = false
+description = "browser-terminal: the fixed launcher (bt, btw)"
+license = "MIT"
+
+# Std only (BT-001 FR-1): the one dependency is the std-only crate shared
+# with the product. `tests/e2e.rs` checks this file.
+[dependencies]
+bt-install = { path = "../install" }
+
+[[bin]]
+name = "bt"
+path = "src/bin/bt.rs"
+
+[[bin]]
+name = "btw"
+path = "src/bin/btw.rs"
+
+# Test only, never shipped: the stand-in product the end-to-end tests start
+# through the launcher. A bin target so that every `cargo test` invocation
+# rebuilds it (an example is skipped by `cargo test --test e2e`).
+[[bin]]
+name = "product-stub"
+path = "tests/stub/product_stub.rs"
+test = false
+doc = false
