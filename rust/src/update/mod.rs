@@ -9,7 +9,16 @@
 //! * [`release`] — which release a channel offers
 //! * [`manifest`] — the signed manifest: nothing unsigned or ill-fitting
 //!   gets any further
+//! * [`stage`] — the verified binary, into a free slot and nowhere else
+//! * [`journal`] — the transaction record: every run, on several axes
+//! * [`permit`] — the handover permit, and the commit as a
+//!   compare-and-swap of the selection record
+//! * [`process`] — a process named by pid and creation time
 
+pub mod journal;
 pub mod manifest;
+pub mod permit;
+pub mod process;
 pub mod release;
+pub mod stage;
 pub mod version;
