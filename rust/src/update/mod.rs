@@ -9,6 +9,7 @@
 //! * [`release`] — which release a channel offers
 //! * [`manifest`] — the signed manifest: nothing unsigned or ill-fitting
 //!   gets any further
+//! * [`check`] — the three above in order: an offer with its URL, or why not
 //! * [`stage`] — the verified binary, into a free slot and nowhere else
 //! * [`journal`] — the transaction record: every run, on several axes
 //! * [`lock`] — the trial lock and the host lock: who is alive
@@ -20,6 +21,7 @@
 //!   predecessor's Job (WMI mediator + relay)
 //! * [`verdict`] — the four stages, judging and settling kept apart
 
+pub mod check;
 pub mod job;
 pub mod journal;
 pub mod lock;
