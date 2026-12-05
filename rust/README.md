@@ -1,4 +1,4 @@
-# browser-terminal — Rust implementation (Phase 1, slices 1 and 2, UI slice)
+# browser-terminal — Rust implementation (Phase 1; Phase 2: launcher and selection record)
 
 The server core of the Rust replacement (v0.5.0): a local HTTP/WebSocket
 server that runs real shells on PTYs and serves the repo's `src/ui.html`
@@ -8,7 +8,7 @@ work as the Node server's do. The page shows the sessions as tabs; a closed
 tab is kept as a past session (Issue #72). Task briefs: `PHASE1-TASK.md`
 (slice 1), `PHASE1-SLICE2-TASK.md` (slice 2), `PHASE1-TABS-TASK.md` (UI
 slice), `PHASE1-REMAINDER-TASK.md` (the remainder: past-session transcript,
-idle timeout, `/perf`, the other Windows shells, the heavy checks; the
+`/perf`, the other Windows shells, the heavy checks; the
 release design is `RELEASE-DESIGN.md`). Specs: `../specs/` (BT-003, BT-006,
 BT-008, BT-009).
 
@@ -21,7 +21,7 @@ until the later phases land.
 cd rust
 cargo build
 cargo test
-cargo run -- --config <path-to-config.toml>
+cargo run -- --config <path-to-config.toml>      # the product (`default-run`)
 ```
 
 Without `--config` the server reads the same file as the Node server
@@ -35,7 +35,8 @@ directory and a free port.
 
 | Module | What it owns |
 |---|---|
-| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). A client whose backlog of live output passes 16 MiB (it stopped reading) is dropped; the others are unaffected. What it is sent on attach is exempt while it waits, whatever its size. |
+| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). |
+| `outbox` | One client's outgoing queue. A client that stops reading is neither dropped nor does it lose anything: up to 16 MiB of live output wait in memory, the rest in a file of its own under `backlog/` in the config directory, and all of it is delivered in order once it reads again (BT-006 FR-25). What it is sent on attach waits in memory, whatever its size. |
 | `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). |
 | `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`, and the agent API (`/api/sessions`, `/api/exec`, `/api/transcript`) when `api_enabled = true`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
@@ -46,8 +47,17 @@ directory and a free port.
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
 | `osc7` | Working-directory reports from the shell. |
-| `idle` | The idle timeout's arithmetic: the config value, when a session is idle, how often to look. |
 | `perf` | `POST /perf`: the line format and the append to `perf.log`. |
+| `install` | The product's side of the install: how it was launched (the launcher's environment variables), the launch probe, the housekeeping at start. |
+| `launcher_swap` | Replacing the launcher's entry binaries, one at a time, and recovering from an interrupted replacement. |
+
+Two more crates in the same workspace (`cargo build` / `cargo test` cover
+all three):
+
+| Crate | What it is |
+|---|---|
+| `launcher` (`bt-launcher`) | The fixed launcher: `bt` and `btw.exe`. Std only. |
+| `install` (`bt-install`) | What the launcher and the product share: the install layout, the launcher-to-product contract, the selection record. Std only, no dependencies. |
 
 Multiple sessions are supported: the coordinator keeps a keyed collection
 and every command names its session.
@@ -171,18 +181,42 @@ are the events the Node server records; it writes no line for a start as
 such or for a session being created or deleted, and neither does this
 server.
 
-## Idle timeout and /perf
+## No idle timeout; a client that stops reading; /perf
 
-`idle_timeout_minutes` (default 0 = off; fractions allowed; read the way the
-Node server reads it) closes a session that has had neither input nor
-output for that long. Input is WebSocket input and `/api/exec`; a resize,
-the list and the transcript do not count. The sweep runs every half
-timeout, clamped to 1–30 s. The session's history and its clients get
-`[session closed: idle timeout]`, the audit log gets `session closed: idle
-timeout`, and the start prints `session idle timeout: N minute(s)` — all as
-the Node server does. One difference (BT-003 FR-34): the closed session is
-kept as a past session (`{"type":"closed","reason":"idle"}` to its
-clients); the Node server discards it.
+There is no idle timeout (owner's decision of 2026-12-05, BT-003 FR-34: it
+is not something a terminal does, and it was off by default and unused). A
+session ends when its tab is closed, its shell exits or it is deleted —
+never for being quiet. `idle_timeout_minutes` may be in a config file the
+Node server wrote: it is read past, whatever its value. A new config file
+still gets the line `idle_timeout_minutes = 0`, as the Node server writes
+it. The Node server closes and discards an idle session when the key is
+positive; that difference is intended (BT-006 FR-24).
+
+A client that stops reading is kept, and loses nothing (owner's decision of
+2026-12-05, BT-006 FR-25). Up to 16 MiB of live output wait for it in
+memory; what comes after that is appended to a file of its own,
+`backlog/<pid>-<n>.backlog` in the config directory. When the client reads
+again it gets everything — memory first, then the file — in the order it
+was sent, binary and control messages alike, and is an ordinary client
+again once it has caught up (the file is then empty). The other clients,
+the other sessions and the HTTP routes never wait for it, and the server's
+memory grows by the limit at most. The file goes when the connection ends
+and when the server stops; files a killed server left behind are removed
+at the next start, after the bind. There is no limit on the file's size.
+
+One case still ends such a connection: the file cannot be written or read
+back (a full disk, a directory that cannot be made, a damaged file). The
+console then gets `a client's waiting output could not be kept on disk …`
+and that client is closed; holding everything in memory instead would put
+every session at risk. And when its session is closed or deleted, or the
+server stops, the client gets the notice behind what it has not read, with
+five seconds to take it.
+
+What this does NOT do: carry a broken connection's unsent output over to a
+new connection. A client that connects again gets the replay (the
+scrollback, capped at `scrollback_bytes`), as before. Continuing exactly
+where a broken connection left off needs the client to tell the server how
+far it got, which the protocol has no message for (BT-006, open items).
 
 `POST /perf` appends the posted JSON object as one line, `server_ts` first,
 to `perf.log` in the CONFIG directory (BT-006 FR-15; the Node server writes
@@ -269,8 +303,10 @@ and a free port — the real config directory and port 17337 are never touched.
   delete, a restart (exactly the open tabs come back, each with a shell),
   closing the last tab. On the Node server the same checks assert the
   fallback (no past sessions; an exited shell's tab stays).
-- `features.js` (F01–F18) — the past-session transcript; `/perf` (limits,
-  an unwritable log, the page's `?perf=1`); the idle timeout (wire and page);
+- `features.js` (F01–F19; F07 and F08 are gone with the idle timeout) — the
+  past-session transcript; `/perf` (limits, an unwritable log, the page's
+  `?perf=1`); no idle timeout (a silent session stays, on the wire and in the
+  page, with `idle_timeout_minutes` set);
   config keys end to end (`machine_label`, `audit_log`, `scrollback_bytes`,
   `persist_sessions = false`); the small wire cases of the Node suites; OSC 7;
   a shell that cannot be started; and the process itself — starts that must
@@ -278,7 +314,9 @@ and a free port — the real config directory and port 17337 are never touched.
   snapshot, no shell left, the tabs back at the next start), Ctrl+C in the
   middle of a restore (seen to arrive while sessions still answer 503), a
   burst of Ctrl+C while the server is stopping, Ctrl+C with a client that
-  has stopped reading while its shell prints MiBs (seen by a second client).
+  has stopped reading while its shell prints MiBs (seen by a second client);
+  backlog files left by a killed server (removed after the bind, never by a
+  refused start).
   Ctrl+C is delivered for real, by `ctrl-c.ps1` (attach to the server's
   console, `GenerateConsoleCtrlEvent`); for the moments that matter the
   helper is armed ahead of time and fires within milliseconds.
@@ -287,7 +325,9 @@ and a free port — the real config directory and port 17337 are never touched.
   bytes from native programs (`type`, `findstr`, a child cmd), typed into
   the page; in the page; in a restored and in a reopened session.
 - `heavy.js` (H01–H10) — 20 000 lines on the wire and 5 000 in the page; a
-  client that stops reading while its session prints ~30 MiB; 900 resizes
+  client that stops reading while its session prints ~30 MiB (it stays
+  connected, the rest waits on disk, and once it reads again it has the same
+  bytes as the client that read, by hash); 900 resizes
   (usable and not) from two clients while the shell prints, and 40 window
   resizes in the page; and AT-PTY-2 (BT-008 FR-13): a history past the cap
   through a hard kill and a restore, and a restore marker with a screen
@@ -315,9 +355,9 @@ Known FAILs as of this branch (a Japanese Windows machine):
 | Check | Server | What |
 |---|---|---|
 | P12, U04, W02–W04, W06–W08 | Node | Issue #73: UTF-8 bytes of a native program are garbled (PowerShell 7, Windows PowerShell 5.1, cmd.exe) |
-| F16 | Node | Ctrl+C in the middle of a restore: the Node server does not stop (node-pty: `conpty_console_list_agent: AttachConsole failed`). No Issue yet |
-| H06 | both | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. No Issue yet (BT-009, open items) |
-| H10 | both | The restore marker is drawn near the top of the last screen, over one history line, instead of below the last line: `ESC[r` in the marker's prefix homes the cursor. No Issue yet (BT-009, open items) |
+| F16 | Node | Ctrl+C in the middle of a restore: the Node server does not stop (node-pty: `conpty_console_list_agent: AttachConsole failed`). Kept as an Issue, not fixed in Phase 1 (owner's decision of 2026-12-05; the owner files it) |
+| H06 | both | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. Issue #84 (BT-009, open items) |
+| H10 | both | The restore marker is drawn near the top of the last screen, over one history line, instead of below the last line: `ESC[r` in the marker's prefix homes the cursor. Issue #80 (BT-009, open items) |
 
 H06 and H10 are defects of the shared page and of the marker bytes both
 servers send; the checks pin their exact shape and turn into an unexpected
@@ -336,9 +376,169 @@ Exit codes of `run.js`: 0 all verdicts as expected, 1 an unexpected verdict,
 2 the run itself broke (the partial results are still written to the report,
 marked incomplete).
 
+## Launcher, slots and the selection record (BT-001; Phase 2, first part)
+
+Task brief: `PHASE2-LAUNCHER-TASK.md`. Spikes: S1, S3, S4 on
+`feature/rust-phase05-spikes`.
+
+```
+<install>/bt(.exe)                         console launcher
+<install>/btw.exe                          Windows only: GUI-subsystem launcher
+<install>/slots/{a,b,c}/browser-terminal(.exe)
+<install>/selection                        the selection record
+<install>/launcher.log                     launch traces, append-only
+<install>/launcher-swap.lock               empty; held during a launcher replacement
+```
+
+### The selection record (`install/src/selection.rs`)
+
+Two lines, each ended by a line feed: the confirmed slot, then the previous
+slot (empty when there is none) — `a\nb\n`, `a\n\n`. Anything else is
+malformed and an error: nothing is trimmed (no CR, no spaces, no `-`), and
+a record without its final line feed is a record cut short.
+
+- **Writing** (`selection::write`): the whole content into
+  `selection.tmp.<pid>` in the same directory, flushed, then renamed over
+  `selection` — on Windows with POSIX semantics
+  (`FileRenameInfoEx`, `REPLACE_IF_EXISTS | POSIX_SEMANTICS`), so an open
+  reader does not block it; on a file system without that, the classic
+  replacing rename. The rename is retried 10 times / 1800 ms, on errors 5,
+  32 and 33 only. Still refused then: `Err`, the record is what it was.
+- **Reading** (`selection::read`): on Windows the name can be absent for a
+  few milliseconds inside a rename, so "not found" is read again, on the
+  schedule used for sharing violations: 8 times / 1300 ms (20, 40, 80, 160,
+  250, … ms). A record that is really missing costs that long. Elsewhere a
+  rename is atomic for lookups and nothing is retried. Every reader has to
+  use `read`; `read_once` is one bare observation.
+- **The slot rules** as functions: `free_slots` (where a candidate may be
+  written), `committed(candidate)`, `rolled_back()`.
+- **Leftovers**: a writer killed before its rename leaves its temporary
+  file. The launcher never removes anything; the product does at its start
+  (`sweep_temp_files`, files older than a minute).
+
+### The launcher (`launcher/`)
+
+283 lines, std only, no network, no async runtime. It reads the record,
+starts the confirmed version, starts the previous one **only if the system
+refuses to create the confirmed process**, and passes arguments and the exit
+code through. It interprets no argument and never starts a second version
+after one has started — a crash or a non-zero exit is the product's result.
+
+| | Unix `bt` | Windows `bt.exe` | Windows `btw.exe` |
+|---|---|---|---|
+| how it gets out of the way | becomes the product (`execv`) | waits, relays stdio and the exit code | starts the product (no window, no stdio) and exits 0 |
+| Ctrl+C | inherited "ignore" is reset before the exec | inherited "ignore" is cleared; `bt.exe` itself survives Ctrl+C / Ctrl+Break to pass on the product's exit code | inherited "ignore" is cleared |
+
+What the product is told (environment): `BT_LAUNCHER_VERSION`,
+`BT_LAUNCHER_ENTRY` (`bt` / `btw`), `BT_LAUNCH_ID`, `BT_LAUNCH_SLOT`,
+`BT_LAUNCH_REASON` (`confirmed`, or
+`previous:confirmed-refused:os_error=<n>`).
+
+The launcher's own exit codes — everything else is the product's:
+
+| code | meaning |
+|---|---|
+| 125 | the selection record is missing, unreadable or malformed; nothing was started |
+| 126 | the system refused to create every version the record allows; nothing was started |
+
+`launcher.log` (next to the launcher, append-only, never read to decide
+anything) gets one line before each attempt, one for a refusal, and on
+Windows one for the start and one for the exit:
+
+```
+2026-12-05T13:12:06.080Z launcher=0.5.0 entry=bt pid=55908 id=1a2465550bf-da64 phase=before slot=a reason=confirmed
+```
+
+Never the arguments. Nobody trims this file yet.
+
+### The launch probe
+
+`browser-terminal --launch-probe <file>` (first argument, exactly one
+value) writes what the launcher told it to `<file>` and exits 0 — no
+config, no bind, no shell. Since the launcher interprets nothing,
+`bt --launch-probe <file>` is how an entry binary is checked without
+starting the product for real (`install::probe_entry`).
+
+### Replacing the launcher (`--replace-launcher`)
+
+```
+bt --replace-launcher <dir with the new bt / btw.exe> [--expect-launcher-version <v>]
+```
+
+One entry at a time (`btw.exe` first), the procedure spike S4 proved with
+its three rules — see the head of `src/launcher_swap.rs`. In short: refuse
+while the other entry does not start the product or has a pending `.old`;
+rename the entry to `.old`, copy the new build, start the product through
+it (probe), remove `.old`. A new build that does not start the product is
+taken out again. `.old` that cannot be removed because the old entry is
+still running (always the case for `bt.exe` when the command runs through
+it) is a completed replacement; a later start removes the file.
+
+**When no entry works.** Windows has two entries and the procedure keeps
+one of them working at every moment. Unix has only `bt`: a replacement
+killed between the rename and the end of the copy leaves `bt` missing or
+incomplete (with `bt.old` beside it). The product does not need an entry
+to run — start it from its slot (the slot named on the first line of
+`<install>/selection`):
+
+```
+<install>/slots/<slot>/browser-terminal --replace-launcher <dir>
+```
+
+That run puts `bt.old` back first and then replaces `bt` as usual; it
+needs nothing but the new build in `<dir>`, and it says per entry what it
+did.
+
+Starting the product from the slot without arguments (the server) also
+looks after `bt.old` — in the background, once the server is listening,
+and it can fail (another replacement running, a file that cannot be
+moved). It prints what it did; go on with `bt --replace-launcher <dir>`
+only after this line:
+
+```
+install: bt: an interrupted replacement was undone (…); the earlier launcher is back — run the replacement again
+```
+
+`… could not be undone: …` or `install: launcher replacement not checked:
+…` mean that `bt` is not back; use the command above instead. The same
+two ways work on Windows.
+
+A new build that was refused while somebody was running it cannot be
+removed on Windows; it is renamed to `<entry>.rejected` (`.rejected.1`, …
+if that one is still running too) so that it is never the entry, and
+removed at a later start or replacement. For the moment in between, a
+note `<entry>.refused` marks the build in place as refused: nothing keeps
+such a build.
+
+At its start (after the bind, off the serving path) the product finishes
+what a killed replacement left: an entry with `.old` that starts the
+product is kept and `.old` removed; one that does not is removed and `.old`
+put back. Both the command and this recovery hold `launcher-swap.lock`.
+
+### Tests
+
+- `install`: the format (every malformed shape), the slot rules, cut-off
+  writes at each stage, the write limit under an exclusive holder (Windows),
+  one writer against six readers, the sweep.
+- `launcher/tests/e2e.rs`: the real `bt` / `btw.exe` starting a stand-in
+  product (`launcher/tests/stub/`, a real program that reports what it was
+  given and can exit with a code, crash or wait) — arguments, exit codes,
+  stdio, every kind of refusal, no second start, record errors, launches
+  during commits, a real Ctrl+C in a real console (Windows).
+- `tests/launcher_e2e.rs`: nothing stood in for — the real launcher, the
+  real product in a slot. Two launcher builds with different versions are
+  built by the test itself (`cargo build -p bt-launcher` with
+  `BT_LAUNCHER_BUILD_VERSION`, into `target/launcher-test-builds/`).
+  Replacement complete, through the entry being replaced, while the old
+  entry runs a product, killed at each of the five stages for each entry
+  (debug builds: `BT_DEBUG_SWAP_DIE_AT=<entry>:<stage>` ends the command
+  there), and the recovery at the product's start.
+
 ## Development-only flags
 
 - `--dev-trim-scrollback <cap>` — trim stdin to stdout and exit (parity check).
+- `BT_DEBUG_SWAP_DIE_AT=<entry>:<stage>` (debug builds only) — end
+  `--replace-launcher` at that stage (tests).
 
 (`--dev-restore-from` of slice 1 is gone: restoring is what a normal start
 does, from the store in the config directory.)
@@ -354,10 +554,15 @@ where both were run.
 
 ## Not in this slice
 
-The updater and trial mode, the session guard, the tray and autostart, the
-launcher/slots, the release pipeline (designed in `RELEASE-DESIGN.md`, not
-built), and the POSIX PTY (the crate builds a stub there, so on Linux and
-macOS no shell can start).
+The updater and trial mode (check, stage, trial start, the four-step
+verdict — nothing writes the selection record yet except tests), the
+session guard, the tray and autostart, the two-sided launch record (BT-001
+rules A–C) and the relay, installing (nothing creates the layout above
+outside the tests), trimming `launcher.log`, the release pipeline (designed
+in `RELEASE-DESIGN.md`, not built), and the POSIX PTY (the crate builds a
+stub there, so on Linux and macOS no shell can start).
+
+Not in 0.5.0 by decision: the idle timeout (see above).
 
 Waiting for a check on a real machine by the owner (BT-009 FR-7, AC-4): the
 scroll rendering of a full-screen TUI (Codex). The procedure is

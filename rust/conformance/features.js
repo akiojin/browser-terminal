@@ -5,9 +5,10 @@
 //
 //   F01-F02  the agent API reads a past session's transcript (Issue #82)
 //   F03-F05  POST /perf and perf.log (BT-006 FR-15)
-//   F06-F08  the idle timeout (idle_timeout_minutes)
+//   F06      the idle timeout is not part of 0.5.0 (idle_timeout_minutes is read past)
 //   F09-F13  config keys end to end, small wire cases, a missing shell
 //   F14-F17  the process: a refused start, Ctrl+C, Ctrl+C during a restore
+//   F19      leftover backlog files of a killed server (BT-006 FR-25)
 //
 // Where the two servers differ ON PURPOSE the check says so in its title
 // and asserts each side's own behaviour; the list of those differences is
@@ -306,151 +307,63 @@ const PERF_CHECKS = [
   },
 ];
 
-// --- F06-F08: the idle timeout -------------------------------------------------
+// --- F06: the idle timeout is not part of 0.5.0 --------------------------------
 
-// 0.05 minutes = 3 s; the sweep then runs every 1.5 s.
+// Owner's decision of 2026-12-05 (BT-003 FR-34, BT-006 FR-24): the Rust
+// server has no idle timeout. The key may be in a config file the Node
+// server wrote; it is read past. 0.05 minutes = 3 s for the reference.
 const IDLE_CONFIG = ['idle_timeout_minutes = 0.05'];
 const IDLE_MS = 3000;
 
 const IDLE_CHECKS = [
   {
-    id: 'F06', title: 'idle timeout: a session with no input and no output is closed — note, audit line, sockets closed; kept as a past session (Rust, BT-003 FR-34) / discarded (Node)',
-    async run({ s }) {
-      assert(outputHas(s, 'session idle timeout: 0.05 minute(s)'), `the timeout is announced at start: ${s.output()}`);
+    id: 'F06', title: 'idle_timeout_minutes is set: the Rust server has no idle timeout (not in 0.5.0, BT-003 FR-34) — a silent session, on the wire and in the page, stays open, nothing is announced, noted or logged. Node (reference): closes it',
+    async run({ s, browser }) {
       const c = await wsOpen(s, {});
       await c.waitFor((x) => x.hello());
       const id = c.hello().id;
       await run(c, "echo ('id'+'le-'+(6*7))", 'idle-42');
       await c.idle(800);
       const quietFrom = c.lastFrameAt;
-      assert(await c.waitFor((x) => x.closed, 15000), 'the socket was never closed');
-      const waited = Date.now() - quietFrom;
-      assert(waited >= IDLE_MS - 200, `closed after only ${waited} ms of quiet (timeout ${IDLE_MS} ms)`);
-      const binary = c.frames.filter((f) => f.kind === 'binary');
-      assertEq(binary[binary.length - 1].data.toString('utf8'), IDLE_NOTE, 'the last output is the note, on its own');
-      assertEq((await (await request(s, 'GET', '/sessions')).json()).map((x) => x.id), [], '/sessions');
-      assert(outputHas(s, `closing idle session shell-1 (${id})`), 'the console names the session it closed');
-      const audit = await pollFor(() => readAudit(s.dir), (l) => l.some((x) => x.text === 'session closed: idle timeout'), 5000);
-      assert(audit.ok, 'no audit line');
-      const line = audit.value.find((x) => x.text === 'session closed: idle timeout');
-      assertEq([line.session, line.via, AUDIT_LINE.test(line.raw)], ['shell-1', 'server', true], 'the audit line');
-      const last = c.frames[c.frames.length - 1];
       if (s.kind === 'node') {
-        assertEq(last.kind, 'binary', 'the note is the last message');
-        const gone = await wsOpen(s, { session: id });
-        await gone.waitFor((x) => x.closed, 5000);
-        assertEq(JSON.parse(gone.frames[0].data).code, 'no_such_session', 'attaching again');
-        const saved = await pollFor(() => readStore(s.dir), (st) => st.sessions.length === 0, 5000);
-        assert(saved.ok, 'the session is still in the store');
-        return `closed after ${waited} ms of quiet; discarded (Node)`;
+        assert(outputHas(s, 'session idle timeout: 0.05 minute(s)'), `the timeout is announced at start: ${s.output()}`);
+        assert(await c.waitFor((x) => x.closed, 15000), 'the reference never closed the silent session');
+        const waited = Date.now() - quietFrom;
+        assert(waited >= IDLE_MS - 200, `closed after only ${waited} ms of quiet (timeout ${IDLE_MS} ms)`);
+        assert(c.output().endsWith(IDLE_NOTE), 'the last output is the note');
+        assertEq((await (await request(s, 'GET', '/sessions')).json()).map((x) => x.id), [], '/sessions');
+        return `Node: closed and discarded after ${waited} ms of quiet`;
       }
-      // Rust: the tab is closed, not discarded. The page is told why.
-      assertEq([last.kind, last.data], ['text', '{"type":"closed","reason":"idle"}'], 'the last message says why the socket closes');
-      const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
-      assertEq(past.map((x) => [x.id, x.name]), [[id, 'shell-1']], 'kept as a past session');
-      const saved = await pollFor(() => readStore(s.dir),
-        (st) => st.sessions.length === 0 && (st.store.past_sessions || []).length === 1, 5000);
-      assert(saved.ok, 'the store does not hold it as a past session');
-      const kept = Buffer.from(saved.value.store.past_sessions[0].scrollback, 'base64').toString('utf8');
-      assert(kept.endsWith(IDLE_NOTE) && kept.includes('idle-42'), 'the kept history ends with the note');
-      assert(!kept.includes('[process exited]'), 'no exit note on top: the shell was ended, it did not exit');
-      // It can be reopened, and the reopened tab idles out again in turn.
-      const again = await (await request(s, 'POST', `/past-sessions/${id}/reopen`)).json();
-      const c2 = await wsOpen(s, { session: again.id });
-      assert(await c2.waitFor((x) => x.output().includes('idle-42')), 'the reopened tab shows the history');
-      assert(await c2.waitFor((x) => x.closed, 15000), 'the reopened tab never idled out');
-      assertEq((await (await request(s, 'GET', '/past-sessions')).json()).sessions.map((x) => x.id), [again.id], 'the past sessions');
-      assertEq((await request(s, 'DELETE', `/past-sessions/${again.id}`)).status, 200, 'clean up');
-      return `closed after ${waited} ms of quiet; past session, reopened and closed again`;
-    },
-  },
-  {
-    id: 'F07', title: 'idle timeout: a session that keeps printing is not idle; it is closed only after it falls silent; two sessions idle out independently',
-    async run({ s }) {
-      const busy = await wsOpen(s, { name: 'busy' });
-      const still = await wsOpen(s, { name: 'still' });
-      await busy.waitFor((x) => x.hello());
-      await still.waitFor((x) => x.hello());
-      const started = Date.now();
-      // Nine ticks, one a second: three timeouts long.
-      busy.input("1..9 | % { echo ('ti'+'ck'+$_); Start-Sleep -Milliseconds 1000 }\r");
-      assert(await still.waitFor((x) => x.closed, 15000), 'the silent session was never closed');
-      assertEq(busy.closed, false, 'the printing session is still open when the silent one closes');
-      assert(await busy.waitFor((x) => x.plain().includes('tick9'), 20000), `the loop did not finish: ${JSON.stringify(busy.plain().slice(-120))}`);
-      const ran = Date.now() - started;
-      assert(ran >= 8000, `the loop ran ${ran} ms`);
-      assertEq(busy.closed, false, 'still open at the last tick, three timeouts in');
-      assert(await busy.waitFor((x) => x.closed, 15000), 'it was never closed after falling silent');
-      assert(busy.output().includes('[session closed: idle timeout]'), 'it got the note');
-      assertEq((await (await request(s, 'GET', '/sessions')).json()).length, 0, 'no session is left');
-      if (s.kind === 'rust') {
-        const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
-        assertEq(past.map((x) => x.name).sort(), ['busy', 'still'], 'both are past sessions');
-        for (const p of past) await request(s, 'DELETE', `/past-sessions/${p.id}`);
-      }
-      return `the printing session lived ${ran} ms, then idled out`;
-    },
-  },
-  {
-    id: 'F08', title: 'E2E idle timeout: the page\'s tabs close one by one; with none left it shows "no session" and starts no shell on its own (Rust). Node: the session is replaced by a fresh one',
-    async run({ s, browser }) {
+      // The page, on a session of its own, left alone just the same.
       const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (e) => errors.push(String(e.message)));
       try {
         await page.goto(`${s.base}/?token=${s.token}`);
-        const first = await ui.attached(page, null, null);
-        if (s.kind === 'node') {
-          // The reference discards the session; the page's recovery path
-          // then opens a fresh one. Only that much is asserted there.
-          const deadline = Date.now() + 20000;
-          let listed = true;
-          while (listed && Date.now() < deadline) {
-            listed = (await ui.openSessions(s)).some((x) => x.id === first);
-            if (listed) await sleep(300);
-          }
-          assert(!listed, 'the idle session is still listed');
-          // The page did not stay disconnected: it is attached to another
-          // session, and that one is listed and alive. (That one idles out
-          // in its turn, so the two are read together until they agree.)
-          let fresh = null;
-          while (!fresh && Date.now() < deadline) {
-            const now = await page.evaluate(() => sessionId);
-            const open = await ui.openSessions(s);
-            if (now && now !== first && open.some((x) => x.id === now && x.alive !== false)) fresh = now;
-            else await sleep(200);
-          }
-          assert(fresh, 'the page never attached to a fresh session after its own was discarded');
-          assertEq(errors, [], 'page errors');
-          return `Node: the idle session was discarded; the page went on in a fresh one (${fresh})`;
-        }
-        await ui.runInTab(page, "echo ('fi'+'rst')", 'first');
-        await page.click('#new');
-        const second = await ui.attached(page, null, first);
+        const own = await ui.attached(page, null, null);
+        await ui.runInTab(page, "echo ('pa'+'ge-'+(6*7))", 'page-42');
+        // Four timeouts long, well past the reference's sweep.
+        await sleep(4 * IDLE_MS);
+        assertEq(c.closed, false, 'the silent session\'s socket is still open');
+        assert(Date.now() - quietFrom >= 4 * IDLE_MS, 'the session was silent for four timeouts');
+        assert(!c.output().includes('idle timeout'), 'no note was sent');
+        assertEq(c.frames.filter((f) => f.kind === 'text' && /"closed"/.test(f.data)).length, 0, 'no closed message');
+        assertEq((await (await request(s, 'GET', '/sessions')).json()).map((x) => [x.id, x.alive]).sort(),
+          [[id, true], [own, true]].sort(), 'both sessions are still listed, alive');
+        assertEq((await (await request(s, 'GET', '/past-sessions')).json()).sessions, [], 'nothing became a past session');
+        assert(!/idle/i.test(s.output()), `the console says nothing about an idle timeout: ${s.output()}`);
+        assertEq(readAudit(s.dir).filter((x) => /idle/.test(x.text)), [], 'no audit line');
+        // Both still take input: the shells are the ones that were started.
+        await run(c, "echo ('st'+'ill-'+(7*6))", 'still-42');
+        assertEq(await page.evaluate(() => sessionId), own, 'the page is still on its session');
         await ui.waitTabs(page, (t) => t.length === 2);
-        // Nobody touches the page: both idle out, the tabs go.
-        await ui.waitTabs(page, (t) => t.length === 0, 25000);
-        await page.waitForFunction(() => sessionId === null && ws === null, null, { timeout: 5000 });
-        assert(await ui.waitRows(page, (r) => r.some((l) => l.startsWith('No open session.')), 5000),
-          'the screen says there is no open session');
-        await sleep(6000); // past the list poll and the reconnect delays
-        assertEq(await ui.openSessions(s), [], 'no shell was started on its own');
-        const past = await ui.pastSessions(s);
-        assertEq(past.map((x) => x.id).sort(), [first, second].sort(), 'both sessions are past sessions');
-        // The dialog offers them; the first one still shows what was typed.
-        await page.click('#past');
-        const dlg = await ui.waitPastDialog(page, (d) => d.open && d.rows.length === 2);
-        assertEq(dlg.rows.map((r) => r.id).sort(), [first, second].sort(), 'the dialog');
-        await page.click(`#pastlist .prow[data-id="${first}"] button`);
-        const reopened = await ui.attached(page, null, null);
-        const deadline = Date.now() + 15000;
-        let lines = [];
-        while (Date.now() < deadline && !(lines = await ui.allLines(page)).includes('first')) await sleep(200);
-        assert(lines.includes('first'), 'the reopened tab shows its history');
-        assert(lines.some((l) => l === '[session closed: idle timeout]'), 'the history says why the session ended');
+        await ui.runInTab(page, "echo ('pa'+'ge-still')", 'page-still');
+        const lines = await ui.allLines(page);
+        assert(lines.includes('page-42') && !lines.some((l) => l.includes('idle timeout')), 'the page shows its history and no note');
         assertEq(errors, [], 'page errors');
-        return `two tabs idled out, no session; ${first} reopened as ${reopened}`;
+        assertEq((await request(s, 'DELETE', `/sessions/${own}`)).status, 200, 'clean up');
+        return `Rust: two silent sessions (wire, page) stayed open for ${Date.now() - quietFrom} ms with idle_timeout_minutes = 0.05`;
       } finally {
         await context.close();
       }
@@ -1085,12 +998,65 @@ const PROCESS_CHECKS = [
         assert(st.sessions[0].bytes.length <= 256 * 1024 + 4096, `the saved history is capped (${st.sessions[0].bytes.length} bytes)`);
         assert(st.sessions[0].bytes.includes('flood flood'), 'the saved history is the flood');
         await noChildren(pid, 'after Ctrl+C under load');
+        // What waited on disk for the client that did not read went with the server.
+        assertEq(fs.existsSync(path.join(server.dir, 'backlog')), false, 'no backlog/ is left after the stop');
         c.ws.terminate();
         reader.ws.terminate();
         return `exit 0 in ${Date.now() - started} ms with ${(got / 1048576).toFixed(1)} MiB printed past a client that had stopped reading`;
       } finally {
         await stopServer(server);
       }
+    },
+  },
+  {
+    id: 'F19', title: 'backlog files left behind by a server that was killed (BT-006 FR-25): the Rust server removes them at its next start, after the bind — a start that is refused removes nothing, other files there are left alone, a directory left empty goes too; a working server and a Ctrl+C leave nothing behind. Node: not its directory, nothing is touched',
+    async run({ s }) {
+      const kind = s.kind;
+      const LEFT = ['4242-1.backlog', '4242-2.backlog', 'notes.txt'];
+      const plant = (names) => (dir) => {
+        fs.mkdirSync(path.join(dir, 'backlog'));
+        for (const name of names) fs.writeFileSync(path.join(dir, 'backlog', name), name === 'notes.txt' ? 'keep' : Buffer.alloc(4096, 7));
+      };
+      const listing = (dir) => (fs.existsSync(path.join(dir, 'backlog')) ? fs.readdirSync(path.join(dir, 'backlog')).sort() : null);
+      // A start that is refused (the port is taken) changes nothing.
+      const refused = await startServer(kind, { wait: false, prepare: plant(LEFT), port: s.port });
+      try {
+        const info = await ended(refused);
+        assert(info, `the refused start did not end:\n${refused.output()}`);
+        assertEq(info.code, 1, 'the refused start: exit code');
+        assertEq(listing(refused.dir), LEFT, 'the refused start: backlog/');
+      } finally {
+        await stopServer(refused);
+      }
+      // A start that goes through removes the backlog files, and only them.
+      const after = kind === 'rust' ? ['notes.txt'] : LEFT;
+      const server = await startServer(kind, { prepare: plant(LEFT) });
+      try {
+        assertEq(listing(server.dir), after, 'after the start: backlog/');
+        assertEq(fs.readFileSync(path.join(server.dir, 'backlog', 'notes.txt'), 'utf8'), 'keep', 'the other file');
+        const c = await wsOpen(server, {});
+        await c.waitFor((x) => x.hello());
+        await run(c, "echo ('back'+'log-'+(6*7))", 'backlog-42');
+        assertEq(listing(server.dir), after, 'with a client that reads: backlog/');
+        const info = await interruptServer(server, 20000);
+        assert(info, 'the server did not end on Ctrl+C');
+        assertEq(info.code, 0, 'exit code');
+        assertEq(listing(server.dir), after, 'after Ctrl+C: backlog/');
+        c.ws.terminate();
+      } finally {
+        await stopServer(server);
+      }
+      // Only leftovers in there: the emptied directory goes too.
+      const only = await startServer(kind, { prepare: plant(LEFT.slice(0, 2)) });
+      try {
+        assertEq(listing(only.dir), kind === 'rust' ? null : LEFT.slice(0, 2), 'a directory of leftovers only');
+        assertEq((await request(only, 'GET', '/sessions')).status, 200, 'the server answers');
+      } finally {
+        await stopServer(only);
+      }
+      // The server that holds the port never noticed.
+      assertEq((await request(s, 'GET', '/sessions')).status, 200, 'the running server still answers');
+      return kind === 'rust' ? 'leftovers removed after the bind only; notes.txt kept; an emptied backlog/ removed' : 'Node: backlog/ is not touched';
     },
   },
 ];
@@ -1149,7 +1115,7 @@ async function runFeatures(kind, log = console.log) {
   return results;
 }
 
-module.exports = { runFeatures, selected, EXIT_NOTE, IDLE_NOTE, STOPPED_NOTE, RESTORE_TEXT, transcript, exec, transcriptWhen, restart };
+module.exports = { runFeatures, selected, EXIT_NOTE, STOPPED_NOTE, RESTORE_TEXT, transcript, exec, transcriptWhen, restart };
 
 if (require.main === module) {
   const kind = process.argv[2] || 'rust';

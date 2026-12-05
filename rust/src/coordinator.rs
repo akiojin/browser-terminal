@@ -23,7 +23,6 @@
 
 use crate::audit::AuditLog;
 use crate::disk::DiskQueue;
-use crate::idle;
 use crate::osc7::Osc7Tracker;
 use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
@@ -36,19 +35,15 @@ use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot};
 
 /// Appended to the stream when the shell exits.
 pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
 
 /// Sent to a session's clients when the server closes it at shutdown.
 pub const SERVER_STOPPED_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: server stopped]\x1b[0m\r\n";
-/// What a session's clients (and its kept history) get when it is closed
-/// for idling (`destroySession(s, 'idle timeout')` in `src/server.js`).
-pub const IDLE_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: idle timeout]\x1b[0m\r\n";
 
 /// Output and cwd changes are saved at most this long after they happen
 /// (structural changes — create, rename, kill, close, exit — are saved at
@@ -98,199 +93,15 @@ impl StoreTarget {
 const INITIAL_COLS: u16 = 80;
 const INITIAL_ROWS: u16 = 24;
 
-/// One WebSocket message for a client, or the instruction to close it.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Outbound {
-    Text(String),
-    Binary(Vec<u8>),
-    Close,
-}
-
-impl Outbound {
-    fn size(&self) -> usize {
-        match self {
-            Outbound::Text(t) => t.len(),
-            Outbound::Binary(b) => b.len(),
-            Outbound::Close => 0,
-        }
-    }
-}
-
-/// How many bytes may wait for one client before it is dropped. A client
-/// that stops reading would otherwise make the server buffer the session's
-/// whole output for it, without bound. Far above any replay (the scrollback
-/// cap is 256 KiB by default), so a healthy client never gets near it.
-pub const MAX_CLIENT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+pub use crate::outbox::{
+    client_channel, client_channel_in, client_channel_with_limit, BacklogDir, ClientRx, ClientTx, ClosingSignal, Outbound,
+    OverflowSignal, MAX_CLIENT_BACKLOG_BYTES,
+};
 
 /// Labels `shell-N` are adopted into the label counter only up to this N
 /// (2^53, where the Node server's counter stops counting exactly). A name
 /// is client-supplied; a huge N must not be able to exhaust the counter.
 const MAX_ADOPTED_LABEL_NUMBER: u64 = 1 << 53;
-
-struct ClientShared {
-    /// What waits in the queue. One lock for both numbers: the sender's
-    /// decision and the receiver's bookkeeping always see a consistent
-    /// pair, however the two tasks interleave.
-    backlog: Mutex<Backlog>,
-    overflowed: AtomicBool,
-    notify: Notify,
-    /// Raised when `Close` is queued (see [`ClosingSignal`]).
-    closing: Notify,
-}
-
-/// Bytes queued and not yet taken by the socket task.
-#[derive(Default)]
-struct Backlog {
-    /// Live output and notices: what the limit applies to.
-    live: usize,
-    /// What the client was sent on attach (hello, replay). It is owed to
-    /// the client whatever its size, so it does not count against the
-    /// limit: a replay may be larger than the limit, and live output
-    /// arriving before the client has read it must not get it dropped.
-    on_attach: usize,
-}
-
-/// The coordinator's end of one client's queue. Sending never blocks; a
-/// client whose backlog would pass the limit is marked overflowed, its
-/// socket task is told, and every later send is refused.
-#[derive(Clone)]
-pub struct ClientTx {
-    tx: mpsc::UnboundedSender<Queued>,
-    shared: Arc<ClientShared>,
-    limit: usize,
-}
-
-/// A queued message, and whether it is one of those sent on attach.
-type Queued = (Outbound, bool);
-
-/// The socket task's end.
-pub struct ClientRx {
-    rx: mpsc::UnboundedReceiver<Queued>,
-    shared: Arc<ClientShared>,
-}
-
-pub fn client_channel() -> (ClientTx, ClientRx) {
-    client_channel_with_limit(MAX_CLIENT_BACKLOG_BYTES)
-}
-
-pub fn client_channel_with_limit(limit: usize) -> (ClientTx, ClientRx) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let shared = Arc::new(ClientShared {
-        backlog: Mutex::new(Backlog::default()),
-        overflowed: AtomicBool::new(false),
-        notify: Notify::new(),
-        closing: Notify::new(),
-    });
-    (ClientTx { tx, shared: shared.clone(), limit }, ClientRx { rx, shared })
-}
-
-impl ClientTx {
-    /// Queue a message. `false` means the client is gone or was dropped
-    /// for its backlog, and should be forgotten.
-    pub fn send(&self, msg: Outbound) -> bool {
-        self.queue(msg, false)
-    }
-
-    /// Queue one of the messages a client is owed on attach (hello, the
-    /// replay, `replay_end`): never refused for size. The session's
-    /// scrollback bounds what this can add.
-    fn send_on_attach(&self, msg: Outbound) -> bool {
-        self.queue(msg, true)
-    }
-
-    fn queue(&self, msg: Outbound, on_attach: bool) -> bool {
-        if self.shared.overflowed.load(Ordering::Acquire) {
-            return false;
-        }
-        let size = msg.size();
-        {
-            let mut backlog = self.shared.backlog.lock().unwrap();
-            if on_attach {
-                backlog.on_attach += size;
-            } else {
-                // A single message larger than the limit still goes to a
-                // client that has nothing waiting.
-                let waiting = backlog.live > 0 || backlog.on_attach > 0;
-                if waiting && backlog.live.saturating_add(size) > self.limit {
-                    drop(backlog);
-                    self.shared.overflowed.store(true, Ordering::Release);
-                    self.shared.notify.notify_one();
-                    return false;
-                }
-                backlog.live += size;
-            }
-        }
-        // `Close` is also announced outside the queue: a socket task
-        // stuck in a send to a peer that stopped reading never gets to
-        // take it from the queue.
-        let closing = msg == Outbound::Close;
-        let queued = self.tx.send((msg, on_attach)).is_ok();
-        if closing {
-            self.shared.closing.notify_one();
-        }
-        queued
-    }
-}
-
-impl ClientRx {
-    fn taken(&self, (msg, on_attach): Queued) -> Outbound {
-        let mut backlog = self.shared.backlog.lock().unwrap();
-        if on_attach {
-            backlog.on_attach -= msg.size();
-        } else {
-            backlog.live -= msg.size();
-        }
-        msg
-    }
-
-    pub async fn recv(&mut self) -> Option<Outbound> {
-        let queued = self.rx.recv().await?;
-        Some(self.taken(queued))
-    }
-
-    pub fn try_recv(&mut self) -> Option<Outbound> {
-        let queued = self.rx.try_recv().ok()?;
-        Some(self.taken(queued))
-    }
-
-    /// A handle on this client's overflow signal, usable while the queue
-    /// itself is being read.
-    pub fn overflow_signal(&self) -> OverflowSignal {
-        OverflowSignal(self.shared.clone())
-    }
-
-    /// A handle on this client's closing signal, usable while the queue
-    /// itself is being read.
-    pub fn closing_signal(&self) -> ClosingSignal {
-        ClosingSignal(self.shared.clone())
-    }
-}
-
-/// Tells the socket task that the coordinator has queued `Close` for its
-/// client (the session was deleted, the server is shutting down, the
-/// attach was refused). What is queued before the `Close` is still to be
-/// delivered, in order — but the task must not wait for a peer that does
-/// not read: it gets a deadline from this moment on.
-pub struct ClosingSignal(Arc<ClientShared>);
-
-impl ClosingSignal {
-    /// Resolves once `Close` has been queued. The signal is kept until
-    /// seen, and is raised once per `Close`.
-    pub async fn raised(&self) {
-        self.0.closing.notified().await
-    }
-}
-
-/// Tells the socket task that the coordinator dropped its client.
-pub struct OverflowSignal(Arc<ClientShared>);
-
-impl OverflowSignal {
-    /// Resolves once the coordinator has dropped this client for its
-    /// backlog. Safe to wait on repeatedly (the signal is kept until seen).
-    pub async fn raised(&self) {
-        self.0.notify.notified().await
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttachTarget {
@@ -358,8 +169,6 @@ pub struct PastList {
 enum ClosedBy {
     /// The user closed the tab (`POST /sessions/:id/close`).
     Tab,
-    /// The idle timeout closed it (`idle_timeout_minutes`).
-    Idle,
     /// The session's shell ended on its own: the user's `exit`, the
     /// program finishing, a crash (BT-003 FR-32).
     Exit,
@@ -461,9 +270,6 @@ pub struct CoreConfig {
     /// Where the sessions are saved; `None` when persistence is off.
     pub store: Option<StoreTarget>,
     pub audit: Option<AuditLog>,
-    /// Close a session that saw no input and no output for this long
-    /// (`idle_timeout_minutes`); `None`: never.
-    pub idle_timeout: Option<Duration>,
 }
 
 struct Session {
@@ -485,9 +291,6 @@ struct Session {
     transcript: Transcript,
     /// When this session last saw input or output in this server run.
     last_active: Option<chrono::DateTime<chrono::Local>>,
-    /// The last input or output, or the creation: what the idle timeout
-    /// counts from (`lastActivityAt` in `src/server.js`).
-    last_activity: Instant,
     /// The product ended this session's shell ([`Core::quiesce`]), not the
     /// shell itself and not the user. The tab stays open and is restored
     /// with a fresh shell (BT-003 FR-33).
@@ -498,7 +301,6 @@ impl Session {
     /// Input or output just happened.
     fn touch(&mut self) {
         self.last_active = Some(chrono::Local::now());
-        self.last_activity = Instant::now();
     }
 
     fn record(&self) -> Record {
@@ -775,7 +577,6 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
-            last_activity: Instant::now(),
             stopped_by_product: false,
         };
         let fresh = new.restored.is_none();
@@ -996,7 +797,6 @@ impl Core {
         let reason = match by {
             ClosedBy::Tab => "tab",
             ClosedBy::Exit => "exit",
-            ClosedBy::Idle => "idle",
         };
         if by == ClosedBy::Exit {
             // Nobody asked for this tab to go: say where it went.
@@ -1023,45 +823,6 @@ impl Core {
         if let Some(pty) = session.pty.take() {
             pty.kill();
         }
-    }
-
-    /// How often the idle sweep runs (`sweepIntervalMs`); `None` without
-    /// a timeout.
-    pub fn idle_sweep_interval(&self) -> Option<Duration> {
-        self.cfg.idle_timeout.map(idle::sweep_interval)
-    }
-
-    /// Close every session with a shell that has seen no input and no
-    /// output for the idle timeout at `now`. Returns how many.
-    ///
-    /// As with the Node server the clients get the note and the audit log
-    /// a line. Unlike there the session is not discarded: its tab closes
-    /// and it is kept as a past session (BT-003 FR-34) — nobody asked for
-    /// its history to go.
-    pub fn sweep_idle(&mut self, now: Instant) -> usize {
-        let Some(timeout) = self.cfg.idle_timeout else { return 0 };
-        let mut closed = 0;
-        while let Some(index) =
-            self.sessions.iter().position(|s| s.alive && idle::is_idle(s.last_activity, now, timeout))
-        {
-            let session = &mut self.sessions[index];
-            println!("closing idle session {} ({})", session.name, session.id);
-            session.scrollback.extend_from_slice(IDLE_NOTE);
-            session.broadcast(&Outbound::Binary(IDLE_NOTE.to_vec()));
-            let name = session.name.clone();
-            self.audit(&name, "server", "session closed: idle timeout");
-            self.close_tab(index, ClosedBy::Idle);
-            closed += 1;
-        }
-        closed
-    }
-
-    /// Test hook: make the session look as if its last activity was
-    /// `ago` in the past.
-    #[cfg(test)]
-    fn age(&mut self, id: &str, ago: Duration) {
-        let session = self.session_mut(id).expect("session");
-        session.last_activity = Instant::now().checked_sub(ago).expect("a clock that old");
     }
 
     /// Remove the past sessions that have outlived their retention at
@@ -1410,11 +1171,6 @@ impl Coordinator {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
         tokio::spawn(async move {
-            // The idle sweep, at the Node server's pace. (Without a
-            // timeout the interval is never polled.)
-            let sweeping = core.idle_sweep_interval();
-            let mut sweep = tokio::time::interval(sweeping.unwrap_or(Duration::from_secs(3600)));
-            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 // Commands, and the delayed save when one is pending.
                 let due = core.persist_due().map(tokio::time::Instant::from_std);
@@ -1422,10 +1178,6 @@ impl Coordinator {
                     cmd = rx.recv() => cmd,
                     _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
                         core.persist_timer_fired();
-                        continue;
-                    }
-                    _ = sweep.tick(), if sweeping.is_some() => {
-                        core.sweep_idle(Instant::now());
                         continue;
                     }
                 };
@@ -1614,7 +1366,6 @@ mod tests {
             home: PathBuf::from("/home/test"),
             store,
             audit,
-            idle_timeout: None,
         };
         Rig { core: Core::new(cfg, backend.clone(), tx), rx, backend }
     }
@@ -2091,11 +1842,11 @@ mod tests {
         }
         // One write is queued for all of them …
         let counter = writes.clone();
-        p.disk.run(move || drop(counter.fetch_add(1, Ordering::SeqCst)));
+        p.disk.run(move || drop(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
         release.send(()).unwrap();
         // … and it writes the newest state.
         assert_eq!(p.saved()[0].user_name.as_deref(), Some("name-49"));
-        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
         // The generation it replaced is the one from before the burst.
         let bak = store::read_store(&store::backup_path(&p.store())).plan.sessions;
         assert_eq!(bak[0].user_name, None);
@@ -2392,166 +2143,6 @@ mod tests {
         let gone = rig.core.create(None).unwrap();
         rig.emit(1, PtyEvent::Exited);
         assert_eq!(rig.core.exec(&gone.id, "x"), ExecOutcome::NoSuchSession);
-    }
-
-    // --- idle timeout ---------------------------------------------------------
-
-    const IDLE: Duration = Duration::from_secs(60);
-
-    fn idle_rig(p: &Persisted) -> Rig {
-        let mut rig = p.rig();
-        rig.core.cfg.idle_timeout = Some(IDLE);
-        rig.core.execute_startup_restore(Some(store::read_store(&p.store())));
-        rig
-    }
-
-    #[test]
-    fn an_idle_session_is_closed_at_its_deadline_and_kept_as_a_past_session() {
-        let p = Persisted::new();
-        let mut rig = idle_rig(&p);
-        let mut a = rig.attach_new();
-        let id = a.session();
-        let busy = rig.attach_new();
-        rig.output(0, b"PS> ");
-        a.drain();
-
-        // Just before the deadline nothing happens.
-        rig.core.age(&id, IDLE - Duration::from_millis(50));
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
-        assert_eq!(rig.list().len(), 2);
-
-        rig.core.age(&id, IDLE);
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 1);
-        // The clients see why, are told the tab closed, and are closed.
-        let got = a.drain();
-        assert_eq!(got.len(), 3, "{got:?}");
-        assert_eq!(got[0], Outbound::Binary(IDLE_NOTE.to_vec()));
-        assert_eq!(text_json(&got[1]), serde_json::json!({"type": "closed", "reason": "idle"}));
-        assert_eq!(got[2], Outbound::Close);
-        assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
-        // The other session is untouched; this one is a past session whose
-        // history ends with the note.
-        assert_eq!(rig.list().into_iter().map(|s| s.id).collect::<Vec<_>>(), [busy.session()]);
-        p.disk.flush();
-        let stored = store::read_store(&p.store()).plan;
-        assert_eq!(stored.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [busy.session()]);
-        let mut history = b"PS> ".to_vec();
-        history.extend_from_slice(IDLE_NOTE);
-        assert_eq!((stored.past.len(), stored.past[0].id.as_str()), (1, id.as_str()));
-        assert_eq!(stored.past[0].scrollback, history);
-        assert!(p.audit_lines().contains(&"session=shell-1\tvia=server\tsession closed: idle timeout".to_string()));
-
-        // The killed shell's end arrives later: nothing more happens, and
-        // the history does not get an exit note on top.
-        rig.emit(0, PtyEvent::Exited);
-        assert_eq!(rig.core.list_past().sessions.len(), 1);
-        p.disk.flush();
-        assert_eq!(store::read_store(&p.store()).plan.past[0].scrollback, history);
-        // A second sweep finds nothing left to close.
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
-    }
-
-    #[test]
-    fn output_and_input_keep_a_session_from_idling_and_a_resize_does_not() {
-        let p = Persisted::new();
-        let mut rig = idle_rig(&p);
-        let late = IDLE + Duration::from_secs(5);
-        let a = rig.attach_new();
-        let id = a.session();
-
-        rig.core.age(&id, late);
-        rig.output(0, b"still building\r\n");
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0, "output is activity");
-
-        rig.core.age(&id, late);
-        rig.core.input(&id, b"x".to_vec());
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0, "typing is activity");
-
-        rig.core.age(&id, late);
-        assert!(matches!(rig.core.exec(&id, "echo"), ExecOutcome::Sent { .. }));
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0, "an API command is activity");
-
-        rig.core.age(&id, late);
-        rig.core.handle(Command::Resize { session: id.clone(), cols: 100, rows: 30 });
-        rig.core.list();
-        assert_eq!(rig.core.transcript(&id, 0.0).map(|v| v.alive), Some(true));
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 1, "resizing, listing and reading are not");
-    }
-
-    #[test]
-    fn without_a_timeout_nothing_is_ever_closed_for_idling() {
-        let mut rig = rig();
-        assert_eq!(rig.core.idle_sweep_interval(), None);
-        let a = rig.attach_new();
-        rig.core.age(&a.session(), Duration::from_secs(365 * 24 * 3600));
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
-        assert_eq!(rig.list().len(), 1);
-    }
-
-    #[test]
-    fn the_sweep_runs_as_often_as_the_node_server_sweeps() {
-        let p = Persisted::new();
-        let mut rig = idle_rig(&p);
-        assert_eq!(rig.core.idle_sweep_interval(), Some(Duration::from_secs(30)));
-        rig.core.cfg.idle_timeout = Some(Duration::from_secs(3));
-        assert_eq!(rig.core.idle_sweep_interval(), Some(Duration::from_millis(1500)));
-        rig.core.cfg.idle_timeout = Some(Duration::from_millis(500));
-        assert_eq!(rig.core.idle_sweep_interval(), Some(Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn a_tab_without_a_shell_is_not_closed_for_idling() {
-        let p = Persisted::new();
-        let mut rig = idle_rig(&p);
-        let a = rig.attach_new();
-        let id = a.session();
-        // The product ended the shell (update handoff): the tab waits for
-        // the next start, however long that takes.
-        rig.core.quiesce();
-        rig.emit(0, PtyEvent::Exited);
-        rig.core.age(&id, IDLE * 10);
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
-        assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id, false)]);
-        assert!(rig.core.list_past().sessions.is_empty());
-    }
-
-    #[test]
-    fn every_idle_session_is_closed_in_one_sweep_and_restored_ones_start_fresh() {
-        let p = Persisted::new();
-        let mut rig = idle_rig(&p);
-        let ids: Vec<String> = (0..3).map(|_| rig.attach_new().session()).collect();
-        rig.core.age(&ids[0], IDLE);
-        rig.core.age(&ids[2], IDLE * 2);
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 2);
-        assert_eq!(rig.list().into_iter().map(|s| s.id).collect::<Vec<_>>(), [ids[1].clone()]);
-        let lines = p.audit_lines();
-        assert_eq!(lines.iter().filter(|l| l.ends_with("session closed: idle timeout")).count(), 2);
-
-        // A restart: the remaining tab comes back with a full timeout
-        // ahead of it — the time the server was down does not count.
-        rig.core.shutdown();
-        p.disk.flush();
-        let mut rig = idle_rig(&p);
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 0);
-        assert_eq!(rig.list().len(), 1);
-        assert_eq!(rig.core.list_past().sessions.len(), 2);
-    }
-
-    #[test]
-    fn an_idle_close_reaches_a_client_that_stopped_reading_as_a_close() {
-        let p = Persisted::new();
-        let mut rig = idle_rig(&p);
-        // A client with a tiny allowance that never reads.
-        let (tx, mut slow) = client_channel_with_limit(8);
-        let attached = rig.core.attach(AttachTarget::New { name: None }, tx).unwrap();
-        rig.output(0, &[b'x'; 64]);
-        rig.output(0, &[b'x'; 64]);
-        assert!(rig.core.sessions[0].clients.is_empty(), "it fell behind and was dropped");
-        // The session idles out all the same, and is kept.
-        rig.core.age(&attached.session, IDLE);
-        assert_eq!(rig.core.sweep_idle(Instant::now()), 1);
-        assert_eq!(rig.core.list_past().sessions.len(), 1);
-        while slow.try_recv().is_some() {}
     }
 
     #[test]
@@ -3255,30 +2846,6 @@ mod tests {
     }
 
     #[test]
-    fn a_client_queue_refuses_what_would_pass_its_limit() {
-        let (tx, mut rx) = client_channel_with_limit(10);
-        assert!(tx.send(Outbound::Binary(vec![0; 8])));
-        // 8 waiting + 8 more > 10: refused, and refused from then on.
-        assert!(!tx.send(Outbound::Binary(vec![0; 8])));
-        assert!(!tx.send(Outbound::Text("x".into())));
-        assert!(!tx.send(Outbound::Close));
-        assert_eq!(rx.try_recv(), Some(Outbound::Binary(vec![0; 8])));
-        assert_eq!(rx.try_recv(), None);
-    }
-
-    #[test]
-    fn a_reading_client_is_never_refused_and_one_oversized_message_still_goes() {
-        let (tx, mut rx) = client_channel_with_limit(10);
-        for _ in 0..100 {
-            assert!(tx.send(Outbound::Binary(vec![0; 8])));
-            assert!(rx.try_recv().is_some());
-        }
-        // Nothing waiting: a replay larger than the limit is delivered.
-        assert!(tx.send(Outbound::Binary(vec![0; 50])));
-        assert_eq!(rx.try_recv(), Some(Outbound::Binary(vec![0; 50])));
-    }
-
-    #[test]
     fn a_replay_larger_than_the_limit_reaches_a_client_that_has_not_read_its_hello() {
         // Attach queues hello and replay back to back; the socket task
         // reads neither until attach has returned.
@@ -3288,11 +2855,12 @@ mod tests {
         rig.output(0, &vec![b'x'; 5000]);
         first.drain();
         let (tx, mut rx) = client_channel_with_limit(100);
+        let watch = tx.clone();
         assert!(rig.core.attach(AttachTarget::Existing(id), tx).is_some());
         // Live output that arrives before the client has read anything
-        // must not get it dropped for the replay it is owed either.
+        // waits in memory with the replay it is owed.
         rig.output(0, b"live");
-        assert_eq!(rig.core.sessions[0].clients.len(), 2);
+        assert_eq!(watch.on_disk(), 0);
         let got: Vec<Outbound> = std::iter::from_fn(|| rx.try_recv()).collect();
         assert!(matches!(got[0], Outbound::Text(_)));
         assert!(matches!(&got[1], Outbound::Binary(b) if b.len() >= 5000));
@@ -3300,50 +2868,12 @@ mod tests {
         // The replay has been taken: its allowance is gone with it, and
         // the plain limit (100 bytes) applies to live output again.
         rig.output(0, &[b'y'; 60]);
-        assert_eq!(rig.core.sessions[0].clients.len(), 2, "60 bytes waiting is within the limit");
-        rig.output(0, &[b'y'; 60]);
-        assert_eq!(rig.core.sessions[0].clients.len(), 1, "120 bytes nobody reads is over it");
-    }
-
-    #[test]
-    fn the_attach_allowance_lasts_only_while_the_replay_waits() {
-        let (tx, mut rx) = client_channel_with_limit(100);
-        assert!(tx.send_on_attach(Outbound::Text("hello".into())));
-        assert!(tx.send_on_attach(Outbound::Binary(vec![0; 5000])));
-        // While the replay waits, live output up to the limit fits on top.
-        assert!(tx.send(Outbound::Binary(vec![1; 100])));
-        assert!(rx.try_recv().is_some()); // hello
-        assert!(rx.try_recv().is_some()); // replay
-        // 100 live bytes still wait; the replay's allowance is gone.
-        assert!(!tx.send(Outbound::Binary(vec![1; 1])), "over the plain limit");
-    }
-
-    #[test]
-    fn taking_the_replay_while_live_output_is_queued_never_drops_the_client() {
-        // The socket task takes the replay at the very moment the
-        // coordinator queues live output. Whichever way the two interleave,
-        // 50 live bytes are within a limit of 100: the send must succeed.
-        for round in 0..3000 {
-            let (tx, mut rx) = client_channel_with_limit(100);
-            assert!(tx.send_on_attach(Outbound::Binary(vec![0; 5000])));
-            let start = Arc::new(std::sync::Barrier::new(2));
-            let taker = {
-                let start = start.clone();
-                std::thread::spawn(move || {
-                    start.wait();
-                    assert!(rx.try_recv().is_some());
-                    rx
-                })
-            };
-            start.wait();
-            let sent = tx.send(Outbound::Binary(vec![1; 50]));
-            let mut rx = taker.join().unwrap();
-            assert!(sent, "round {round}: dropped for a replay that was being taken");
-            assert_eq!(rx.try_recv(), Some(Outbound::Binary(vec![1; 50])));
-            // Both counters are back at zero: the limit is the plain one.
-            assert!(tx.send(Outbound::Binary(vec![1; 100])));
-            assert!(!tx.send(Outbound::Binary(vec![1; 1])));
-        }
+        assert_eq!(watch.on_disk(), 0, "60 bytes waiting is within the limit");
+        rig.output(0, &[b'z'; 60]);
+        assert!(watch.on_disk() > 0, "120 bytes nobody reads: the rest waits on disk");
+        assert_eq!(rig.core.sessions[0].clients.len(), 2, "and the client stays");
+        let got: Vec<Outbound> = std::iter::from_fn(|| rx.try_recv()).collect();
+        assert_eq!(got, [Outbound::Binary(vec![b'y'; 60]), Outbound::Binary(vec![b'z'; 60])]);
     }
 
     #[tokio::test]
@@ -3363,35 +2893,88 @@ mod tests {
         assert!(queued.contains(&Outbound::Binary(b"x".to_vec())));
     }
 
-    #[tokio::test]
-    async fn the_socket_task_is_told_about_an_overflow() {
-        let (tx, rx) = client_channel_with_limit(4);
-        assert!(tx.send(Outbound::Binary(vec![0; 4])));
-        assert!(!tx.send(Outbound::Binary(vec![0; 4])));
-        // The signal was raised before anybody waited for it; it is kept.
-        let signal = rx.overflow_signal();
-        tokio::time::timeout(Duration::from_secs(5), signal.raised()).await.expect("overflow signal");
-    }
-
     #[test]
-    fn a_stalled_client_is_dropped_without_hurting_the_others() {
+    fn a_client_that_stops_reading_is_kept_and_misses_nothing_once_it_reads_again() {
         let mut rig = rig_with_cap(1 << 20);
         let mut healthy = rig.attach_new();
         let id = healthy.session();
         healthy.drain();
-        // A second client with a tiny limit that never reads.
+        // A second client with a tiny allowance in memory that does not read.
         let (tx, mut stalled) = client_channel_with_limit(16);
+        let watch = tx.clone();
+        assert!(rig.core.attach(AttachTarget::Existing(id.clone()), tx).is_some());
+        let mut expected = Vec::new();
+        for n in 0..200_u32 {
+            let line = format!("line {n:04}\r\n").into_bytes();
+            rig.output(0, &line);
+            // The client that reads is served as if the other were not there.
+            assert_eq!(healthy.drain(), [Outbound::Binary(line.clone())]);
+            expected.push(Outbound::Binary(line));
+        }
+        assert_eq!(rig.core.sessions[0].clients.len(), 2, "the stalled client is still attached");
+        assert!(watch.on_disk() > 1000, "what memory does not hold waits on disk ({} bytes)", watch.on_disk());
+        // A notice sent meanwhile keeps its place in the stream.
+        assert!(rig.core.rename(&id, Some("renamed".into())).is_some());
+        rig.output(0, b"after the rename");
+        // It reads again: hello and replay, then every line, in order, the
+        // notice where it was sent, and the output after it.
+        let got: Vec<Outbound> = std::iter::from_fn(|| stalled.try_recv()).collect();
+        let first_live = got.iter().position(|m| m == &expected[0]).expect("the first line");
+        assert_eq!(&got[first_live..first_live + 200], &expected[..]);
+        assert!(matches!(&got[first_live + 200], Outbound::Text(t) if t.contains("renamed")), "{:?}", got[first_live + 200]);
+        assert_eq!(got[first_live + 201], Outbound::Binary(b"after the rename".to_vec()));
+        assert_eq!(got.len(), first_live + 202);
+        assert_eq!(watch.on_disk(), 0);
+        // Caught up, it is an ordinary client again.
+        rig.output(0, b"still flowing");
+        assert_eq!(stalled.try_recv(), Some(Outbound::Binary(b"still flowing".to_vec())));
+    }
+
+    #[test]
+    fn closing_or_stopping_a_session_reaches_a_client_whose_output_waits_on_disk_in_order() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let (tx, mut stalled) = client_channel_with_limit(8);
+        let watch = tx.clone();
+        let attached = rig.core.attach(AttachTarget::New { name: None }, tx).unwrap();
+        rig.output(0, &[b'x'; 64]);
+        rig.output(0, &[b'y'; 64]);
+        assert!(watch.on_disk() > 0);
+        // The tab is closed while the client is behind: the session is
+        // kept as a past session, and the client is told so AFTER the
+        // output it had not read.
+        assert!(rig.core.close(&attached.session));
+        assert_eq!(rig.core.list_past().sessions.len(), 1);
+        let got: Vec<Outbound> = std::iter::from_fn(|| stalled.try_recv()).collect();
+        let n = got.len();
+        assert_eq!(got[n - 4], Outbound::Binary(vec![b'x'; 64]));
+        assert_eq!(got[n - 3], Outbound::Binary(vec![b'y'; 64]));
+        assert_eq!(text_json(&got[n - 2]), serde_json::json!({"type": "closed", "reason": "tab"}));
+        assert_eq!(got[n - 1], Outbound::Close);
+    }
+
+    #[test]
+    fn a_client_whose_backlog_cannot_be_kept_is_dropped_without_hurting_the_others() {
+        let mut rig = rig_with_cap(1 << 20);
+        let mut healthy = rig.attach_new();
+        let id = healthy.session();
+        healthy.drain();
+        // A second client that never reads, and nowhere to keep its
+        // backlog: a file stands where the directory should be.
+        let base = std::env::temp_dir().join(format!("bt-coordinator-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("backlog"), b"").unwrap();
+        let (tx, mut stalled) = client_channel_in(&BacklogDir::new(base.join("backlog")), 16);
         assert!(rig.core.attach(AttachTarget::Existing(id), tx).is_some());
         for _ in 0..10 {
             rig.output(0, b"0123456789");
             healthy.drain();
         }
-        assert_eq!(rig.core.sessions[0].clients.len(), 1, "the stalled client was forgotten");
-        // It got its hello and what fit; nothing was queued past the limit.
-        let got: usize = std::iter::from_fn(|| stalled.try_recv()).map(|m| m.size()).sum();
-        assert!(got < 400, "queued {got} bytes for a client that never read");
+        assert_eq!(rig.core.sessions[0].clients.len(), 1, "the client that could not be kept was forgotten");
+        assert_eq!(stalled.try_recv(), None, "nothing more is handed to it");
         rig.output(0, b"still flowing");
         assert_eq!(healthy.drain(), [Outbound::Binary(b"still flowing".to_vec())]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // --- scrollback cap -----------------------------------------------------

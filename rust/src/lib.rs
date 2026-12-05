@@ -16,16 +16,24 @@
 //! * [`audit`] — the audit log
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
-//! * [`idle`] — the idle timeout's decisions
 //! * [`perf`] — `perf.log`, the page's performance snapshots
+//! * [`outbox`] — one client's outgoing queue: memory first, then a file
 //! * [`osc7`] — working-directory reports from the shell
+//! * [`install`] — how this process was launched, the launch probe, and
+//!   the housekeeping the fixed launcher leaves to the product
+//! * [`launcher_swap`] — replacing the launcher's entry binaries
+//!
+//! The fixed launcher itself is the crate `launcher`; what it shares with
+//! the product (the install layout, the selection record) is `install`.
 
 pub mod audit;
 pub mod config;
 pub mod coordinator;
 pub mod disk;
-pub mod idle;
+pub mod install;
+pub mod launcher_swap;
 pub mod osc7;
+pub mod outbox;
 pub mod perf;
 pub mod pty;
 pub mod restore;

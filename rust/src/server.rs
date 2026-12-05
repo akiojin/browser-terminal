@@ -18,7 +18,7 @@
 
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
-use crate::coordinator::{client_channel, AttachTarget, Coordinator, ExecOutcome, Outbound, ReopenError};
+use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, Outbound, ReopenError};
 use crate::perf::{perf_line, PerfLog, MAX_PERF_BODY_BYTES};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -81,6 +81,9 @@ pub struct AppState {
     /// Where `POST /perf` appends; `None`: the route answers 500, as an
     /// unwritable file does.
     pub perf: Option<PerfLog>,
+    /// Where the output of a client that stopped reading waits (see
+    /// [`crate::outbox`]).
+    pub backlog: BacklogDir,
 }
 
 impl AppState {
@@ -498,7 +501,8 @@ async fn ws_upgrade(
     };
     let coordinator = state.coordinator.clone();
     let audit = state.audit.clone();
-    upgrade.on_upgrade(move |socket| serve_socket(socket, coordinator, target, audit))
+    let backlog = state.backlog.clone();
+    upgrade.on_upgrade(move |socket| serve_socket(socket, coordinator, target, audit, backlog))
 }
 
 /// How long the closing frame may take before the socket is just dropped.
@@ -570,16 +574,22 @@ fn parse_text_frame(text: &str) -> ClientFrame {
     ClientFrame::Input(text.as_bytes().to_vec())
 }
 
-async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: AttachTarget, audit: Option<AuditLog>) {
+async fn serve_socket(
+    mut socket: WebSocket,
+    coordinator: Coordinator,
+    target: AttachTarget,
+    audit: Option<AuditLog>,
+    backlog: BacklogDir,
+) {
     // What this connection is typing, for the audit log: completed lines
     // of TEXT-frame input (binary frames are not recorded — BT-006 FR-9).
     let mut typed = LineAudit::default();
-    let (tx, mut outbound) = client_channel();
+    let (tx, mut outbound) = client_channel_in(&backlog, MAX_CLIENT_BACKLOG_BYTES);
     let overflow = outbound.overflow_signal();
     let closing = outbound.closing_signal();
-    // Set when the client is given up on because it does not read (dropped
-    // for its backlog, or not done in time after a `Close`): nothing more
-    // is sent to it — not even a close frame.
+    // Set when the client is given up on (what waits for it could not be
+    // kept on disk, or it was not done in time after a `Close`): nothing
+    // more is sent to it — not even a close frame.
     let mut stalled = false;
     // Set when the coordinator queues `Close`: by when the rest of the
     // queue must have been delivered.
@@ -590,8 +600,8 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
     let attached = coordinator.attach(target, tx).await;
     loop {
         tokio::select! {
-            // The coordinator gave up on this client: its backlog passed
-            // the limit (a reader that stopped reading). Drop it.
+            // This client was given up on: what waits for it could not be
+            // kept (its backlog file failed). Drop it.
             _ = overflow.raised() => { stalled = true; break }
             _ = closing.raised(), if deadline.is_none() => {
                 deadline = Some(tokio::time::Instant::now() + CLOSING_GRACE);
@@ -604,7 +614,7 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
                     Some(Outbound::Close) | None => break,
                 };
                 // A send to a client that stopped reading can wait forever.
-                // What ends it — the overflow signal, or the deadline that
+                // What ends it — the failure signal, or the deadline that
                 // starts when its session is deleted — is watched here too:
                 // this loop does not get back to its own select while the
                 // send is pending.
@@ -719,7 +729,6 @@ mod tests {
                 home: std::env::temp_dir(),
                 store: None,
                 audit: None,
-                idle_timeout: None,
             },
             backend.clone(),
         );
@@ -734,7 +743,6 @@ mod tests {
                 api_enabled: false,
                 persist_sessions: false,
                 audit_log: None,
-                idle_timeout_minutes: 0.0,
             },
             coordinator: coordinator.clone(),
             ui: UiSource::Embedded,
@@ -742,13 +750,14 @@ mod tests {
             ready: Arc::new(AtomicBool::new(true)),
             audit: None,
             perf: None,
+            backlog: BacklogDir::temporary(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await });
 
         // A session whose scrollback is REPLAY bytes, with nobody attached.
-        let (tx, first) = client_channel();
+        let (tx, first) = crate::coordinator::client_channel();
         let attached = coordinator.attach(AttachTarget::New { name: None }, tx).await.expect("session");
         coordinator.detach(attached.session.clone(), attached.client);
         drop(first);
@@ -833,7 +842,6 @@ mod tests {
                 home: std::env::temp_dir(),
                 store: None,
                 audit: None,
-                idle_timeout: None,
             },
             backend.clone(),
         );
@@ -851,7 +859,6 @@ mod tests {
                 api_enabled,
                 persist_sessions: false,
                 audit_log: None,
-                idle_timeout_minutes: 0.0,
             },
             coordinator,
             ui: UiSource::Embedded,
@@ -859,6 +866,7 @@ mod tests {
             ready: ready.clone(),
             audit: None,
             perf: Some(PerfLog::in_dir(&dir, DiskQueue::start())),
+            backlog: BacklogDir::temporary(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

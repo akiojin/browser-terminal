@@ -25,9 +25,6 @@ pub struct Config {
     pub persist_sessions: bool,
     /// Where the audit log goes instead of `audit.log` in the config dir.
     pub audit_log: Option<String>,
-    /// `idle_timeout_minutes` as a number (see [`crate::idle`]): 0, or
-    /// anything that is no positive number, means no idle timeout.
-    pub idle_timeout_minutes: f64,
 }
 
 #[derive(Debug)]
@@ -103,7 +100,6 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         // On unless the key is there and is anything but `true`.
         persist_sessions: raw.get("persist_sessions").is_none_or(|v| v == &toml::Value::Boolean(true)),
         audit_log: string("audit_log").filter(|s| !s.is_empty()),
-        idle_timeout_minutes: crate::idle::minutes_from_toml(raw.get("idle_timeout_minutes")),
     };
     if cfg.token.is_empty() {
         return Err("config has an empty token".to_string());
@@ -139,7 +135,6 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
                 api_enabled: false,
                 persist_sessions: true,
                 audit_log: None,
-                idle_timeout_minutes: 0.0,
             };
             let text = format!(
                 "port = {}\ntoken = \"{}\"\nbind = \"{}\"\napi_enabled = false\ntray_enabled = true\n\
@@ -201,7 +196,6 @@ mod tests {
         assert!(!cfg.api_enabled);
         assert!(cfg.persist_sessions);
         assert_eq!(cfg.audit_log, None);
-        assert_eq!(cfg.idle_timeout_minutes, 0.0);
     }
 
     #[test]

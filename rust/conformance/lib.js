@@ -265,6 +265,25 @@ function readAudit(dir) {
   });
 }
 
+// The files under backlog/ in a server's config directory: where the Rust
+// server keeps what waits for a client that stopped reading (BT-006 FR-25).
+function backlogFiles(dir) {
+  try {
+    return fs.readdirSync(path.join(dir, 'backlog')).filter((f) => f.endsWith('.backlog'));
+  } catch (_) {
+    return [];
+  }
+}
+
+// Their size in bytes, together.
+function backlogBytes(dir) {
+  let total = 0;
+  for (const f of backlogFiles(dir)) {
+    try { total += fs.statSync(path.join(dir, 'backlog', f)).size; } catch (_) { /* just gone */ }
+  }
+  return total;
+}
+
 // Poll `read()` until `pred(value)` holds; the last value read at the deadline.
 async function pollFor(read, pred, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
@@ -483,6 +502,6 @@ async function checkIssue73(kind, exec, expected) {
 
 module.exports = {
   REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY, restoreFixture,
-  sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
+  sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readAudit, pollFor, backlogFiles, backlogBytes,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

@@ -19,7 +19,7 @@ Check ids: P/A/R `protocol.js`, X/T `persistence.js`, U `ui.js`, F
 |---|---|---|
 | 1 | `POST /perf`: not in Rust, no check | ported; F03, F04, F05 + unit tests |
 | 2 | AT-PTY-2 (repaint / marker and a later clear) on real ConPTY against Rust | H07, H08 — through the real page, not a simulated repaint |
-| 3 | Idle timeout: not in Rust, no check | ported; F06, F07, F08 + unit tests |
+| 3 | Idle timeout: not in Rust, no check | NOT ported, by the owner's decision of 2026-12-05 (not in 0.5.0; BT-003 FR-34). F06 checks that the key is read past: a silent session stays, on the wire and in the page |
 | 4 | Restore of a stream cut inside an OSC; newline-terminated tail, end to end | H09 |
 | 5 | A shell that cannot be started | F13 |
 | 6 | `scrollback_bytes` end to end (replay and transcript) | F09, H01 |
@@ -32,7 +32,8 @@ Check ids: P/A/R `protocol.js`, X/T `persistence.js`, U `ui.js`, F
 
 Beyond the Node suites (asked for by the task, not a port): the past-session
 transcript (F01, F02), the other Windows shells (W01–W08), large output, a
-client that stops reading, resize storms (H01–H05).
+client that stops reading and loses nothing (H02; the backlog files, F19),
+resize storms (H01–H05).
 
 Still PART or open after this work:
 
@@ -90,7 +91,7 @@ page and the marker bytes).
 | ws: valid resize applies; irregular ignored (366-376) | resize | H | P10 (rows 0, rows "x"); U adds -1, missing, 1e9 | |
 | ws: line for audit produced output (380-381) | | H | P22 | |
 | ws: backspace-edited line `echo abc\x7f\x7fZ` -> `aZ` (387-388) | DEL passes to shell | U | `audit.rs typed_input_becomes_lines` (audit buffer) | shell-side editing is the shell's own |
-| ws: server unaffected by `ws.terminate()` (392-396) | abrupt client | H | F12; H02 (a client that stops reading) |  |
+| ws: server unaffected by `ws.terminate()` (392-396) | abrupt client | H | F12; H02 (a client that stops reading: kept, and served everything once it reads again — BT-006 FR-25) |  |
 | ws: second client same id, replay, fan-out (400-404) | reattach | H | P14, P15 | |
 | ws: unknown session -> no_such_session + close (407-410) | | H | P16 | |
 | ws: `name=` honoured (413-414) | | H | P20 | |
@@ -129,7 +130,7 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 |---|---|---|---|---|
 | osc7: * / osc7 tracker: * (31-43) | OSC 7 parsing, split sequences | U | `osc7.rs payload_parsing`, `tracker_finds_sequences_with_either_terminator`, `tracker_joins_a_sequence_split_across_chunks` | |
 | proc: / lsof: (48-55) | OS cwd readers | NA | — | not in Rust (see §1 cwd row) |
-| idle: * / sweep: * (60-71) | `idleTimeoutMs`, `isIdle`, `sweepIntervalMs` | U | `idle.rs *` (the Node suite's values) |  |
+| idle: * / sweep: * (60-71) | `idleTimeoutMs`, `isIdle`, `sweepIntervalMs` | NA (not in 0.5.0) | — | the idle timeout is not part of the Rust server (BT-003 FR-34, owner's decision of 2026-12-05) |
 | plist: / unit: / plan: (76-104) | service helper | NA | — | autostart/service helper: BT-005 (Phase 3) |
 | ui: cwd label / title: / machine label: / basename: / option: / ui: element present (109-179) | ui.html helpers | NA | — | page-only (no server) |
 | config: machine_label parsed / absent (191-194) | config parse | U | `config.rs machine_label_overrides_the_hostname`, `missing_keys_take_the_defaults` | |
@@ -140,14 +141,14 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 | trim: * (259-290) | scrollback cut point | H+U | S01 (same cases); `scrollback.rs` (one test per case) | |
 | trim: replayed alt state / frame matches live (292-308) | trimmed bytes through TermCore | H (composed) | S01 proves identical bytes; the TermCore half is page-only | |
 | trim: irregular scanner paths (315-356) | DCS/SOS/PM/APC, charset, ESC #, doubled ESC, RIS, fallbacks, null/empty | H+U | S01; `scrollback.rs string_sequences_are_consumed_like_osc` … `empty_buffer_is_tolerated` | `null` buffer: JS-only |
-| integration: server started; idle timeout announced (406-408) | `idle_timeout_minutes = 0.05`; log `session idle timeout` | H | F06 |  |
+| integration: server started; idle timeout announced (406-408) | `idle_timeout_minutes = 0.05`; log `session idle timeout` | H (intended difference) | F06 | Rust announces nothing: it has no idle timeout (BT-006 FR-24 item 4) |
 | integration: /perf 401 / 200 / one line / server_ts / body kept / bad JSON 400 / nothing appended (412-435) | POST /perf | H | F03 |  |
 | integration: gate /?perf=1, /, /?perf=0, authorized /?perf=1 200 (441-454) | gate | H | P03; F05 (the page opened with `?perf=1` and the token) |  |
 | integration: session created, cwd == homedir (456-461) | | H | A02, P07 | |
 | integration: bogus id -> no_such_session, closed (465-478) | | H | P16 | |
 | integration: destroying a session closes its socket (482-499) | DELETE with `?token=` query | H | P19; F11 (`?token=`) |  |
 | integration: cwd follows `cd /` in the list (501-513) | OS readback | NA/GAP | — | as §1 |
-| integration: idle session closed; `closing idle session` logged (516-523) | idle sweep | H | F06 (wire, audit, console), F07 (a busy session is not idle; two sessions independently), F08 (the page); U `coordinator.rs` idle tests | intended difference: kept as a past session (BT-003 FR-34) |
+| integration: idle session closed; `closing idle session` logged (516-523) | idle sweep | H (intended difference) | F06 | Node closes the silent session; Rust keeps it open, on the wire and in the page, with no note, no `closed` message, no audit line (BT-003 FR-34, AC-21) |
 
 ## 4. tests/session-persistence.test.js
 

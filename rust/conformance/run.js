@@ -144,9 +144,9 @@ async function main() {
     ['protocol', 'Protocol checks (HTTP + WebSocket, agent API, audit log)', runProtocol],
     ['persistence', 'Persistence and restore (the real store path, real restarts)', runPersistence],
     ['ui', 'UI checks (Playwright, headless, the real ui.html)', runUi],
-    ['features', 'Feature checks (past-session transcript, /perf, idle timeout, config keys, wire cases, start and stop of the process)', runFeatures],
+    ['features', 'Feature checks (past-session transcript, /perf, no idle timeout, config keys, wire cases, start and stop of the process)', runFeatures],
     ['shells', 'Shell checks (Windows PowerShell 5.1 and cmd.exe: Japanese output, #73)', runShells],
-    ['heavy', 'Heavy checks (large output, a client that stops reading, resize storm, restore of a long history — AT-PTY-2)', runHeavy],
+    ['heavy', 'Heavy checks (large output, a client that stops reading and loses nothing, resize storm, restore of a long history — AT-PTY-2)', runHeavy],
   ]) {
     if (!want(name)) continue;
     if (WINDOWS_ONLY.includes(name) && process.platform !== 'win32') {

@@ -5,6 +5,20 @@
 //!   store) and `audit.log` live there.
 //! * `--ui` — serve this file as the page instead of the build's default
 //!   (debug: the repo's `src/ui.html` from disk; release: the embedded copy).
+//! * `--launch-probe <file>` — answer "the launch works" into that file and
+//!   exit, starting nothing. It has to be the first argument. The launcher
+//!   interprets no arguments, so this is how an entry binary is checked
+//!   (BT-001; spike S4).
+//! * `--replace-launcher <dir>` — replace the install's entry binaries
+//!   (`bt`, `btw.exe`) with the builds in that directory, one at a time,
+//!   and exit (BT-001 FR-9). With `--expect-launcher-version <v>` the new
+//!   entries must report that version. If no entry works any more (Unix
+//!   has only `bt`, and a replacement killed half-way can leave it
+//!   missing), run this from the slot directly:
+//!   `<install>/slots/<slot>/browser-terminal --replace-launcher <dir>`.
+//!   (Started from the slot without arguments, the server also puts an
+//!   interrupted replacement's earlier launcher back — in the background
+//!   after the bind; its `install: …` line says whether that worked.)
 //! * `--dev-trim-scrollback <cap>` — DEVELOPMENT ONLY. Trim stdin to stdout
 //!   with the scrollback algorithm and exit (Node/Rust parity check,
 //!   BT-003 NFR-1).
@@ -23,11 +37,12 @@
 //! the disk thread finish — and only then release the port.
 
 use browser_terminal::audit::{audit_log_path, AuditLog};
-use browser_terminal::coordinator::{Coordinator, CoreConfig, StoreTarget};
+use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTarget};
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, UiSource};
-use browser_terminal::{config, idle, pty, scrollback, store, VERSION};
+use browser_terminal::{config, install, launcher_swap, pty, scrollback, store, VERSION};
+use bt_install::layout;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -38,10 +53,13 @@ struct Args {
     config: Option<PathBuf>,
     ui: Option<PathBuf>,
     dev_trim_scrollback: Option<usize>,
+    replace_launcher: Option<PathBuf>,
+    expect_launcher_version: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { config: None, ui: None, dev_trim_scrollback: None };
+    let mut args =
+        Args { config: None, ui: None, dev_trim_scrollback: None, replace_launcher: None, expect_launcher_version: None };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -51,6 +69,8 @@ fn parse_args() -> Result<Args, String> {
             "--dev-trim-scrollback" => {
                 args.dev_trim_scrollback = Some(value()?.parse().map_err(|_| "--dev-trim-scrollback needs a byte count")?)
             }
+            "--replace-launcher" => args.replace_launcher = Some(value()?.into()),
+            "--expect-launcher-version" => args.expect_launcher_version = Some(value()?),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -67,6 +87,55 @@ fn trim_stdin(cap: usize) -> ! {
     std::io::stdin().read_to_end(&mut input).unwrap_or_else(|e| fail(e));
     std::io::stdout().write_all(scrollback::trim_scrollback(&input, cap)).unwrap_or_else(|e| fail(e));
     std::process::exit(0);
+}
+
+/// `--launch-probe <file>`, if that is how the process was started.
+fn answer_launch_probe() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(layout::PROBE_ARG)) {
+        return;
+    }
+    let (Some(file), None) = (args.next(), args.next()) else {
+        fail(format!("{} needs exactly one value: the file to answer into", layout::PROBE_ARG));
+    };
+    match install::answer_probe(std::path::Path::new(&file)) {
+        Ok(()) => std::process::exit(0),
+        Err(e) => fail(format!("cannot answer the launch probe: {e}")),
+    }
+}
+
+/// `--replace-launcher <dir>`: replace the entry binaries of the install
+/// this product runs from, then exit — 0 when every entry is the new build.
+fn replace_launcher(new_builds: &std::path::Path, expect_version: Option<&str>) -> ! {
+    let Some((install_dir, _slot)) = install::current_install() else {
+        fail("--replace-launcher works only from an installed copy (<install>/slots/<a|b|c>/browser-terminal)");
+    };
+    println!("replacing the launcher in {}", install_dir.display());
+    let probe = |entry: &std::path::Path| install::probe_entry(entry, install::PROBE_TIMEOUT);
+    // Debug builds only: end the process at a named stage, for the tests
+    // that cut a replacement off (`BT_DEBUG_SWAP_DIE_AT=bt.exe:mid-copy`).
+    let at = |entry: &str, stage: launcher_swap::Stage| {
+        if cfg!(debug_assertions) && std::env::var("BT_DEBUG_SWAP_DIE_AT").ok() == Some(format!("{entry}:{}", stage.name())) {
+            std::process::exit(99);
+        }
+        true
+    };
+    let swap = launcher_swap::Swap {
+        install: &install_dir,
+        new_builds,
+        entries: layout::ENTRY_FILES,
+        expect_version,
+        probe: &probe,
+        at: &at,
+    };
+    let (done, failed) = launcher_swap::replace_all(&swap);
+    for (entry, outcome) in &done {
+        println!("  {entry}: {outcome}");
+    }
+    match failed {
+        None => std::process::exit(0),
+        Some((entry, error)) => fail(format!("  {entry}: NOT replaced: {error}")),
+    }
 }
 
 /// A future that resolves when the process is asked to stop: Ctrl+C, and
@@ -157,12 +226,26 @@ fn bind(addr: &str) -> std::io::Result<(tokio::net::TcpListener, std::net::TcpLi
     Ok((tokio::net::TcpListener::from_std(listener)?, hold))
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    answer_launch_probe();
     let args = parse_args().unwrap_or_else(|e| fail(e));
     if let Some(cap) = args.dev_trim_scrollback {
         trim_stdin(cap);
     }
+    if let Some(new_builds) = &args.replace_launcher {
+        replace_launcher(new_builds, args.expect_launcher_version.as_deref());
+    }
+    if args.expect_launcher_version.is_some() {
+        fail("--expect-launcher-version goes with --replace-launcher");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| fail(format!("failed to start the runtime: {e}")));
+    runtime.block_on(serve(args))
+}
+
+async fn serve(args: Args) {
 
     let cfg_path = args.config.unwrap_or_else(config::default_config_path);
     let loaded = config::load_or_create(&cfg_path)
@@ -183,6 +266,13 @@ async fn main() {
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let (listener, port_hold) = bind(&addr).unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
 
+    // Where the output of a client that stopped reading waits (BT-006
+    // FR-25). A file found there now was left by a server that did not get
+    // to stop (a crash, a kill): its connections are gone, nobody can ask
+    // for it. Only after the bind — a start that is refused changes nothing.
+    let backlog = BacklogDir::in_config_dir(&config_dir);
+    backlog.clear();
+
     // Ctrl+C is taken over before the first shell exists as well: from the
     // moment a shell runs, an interrupt must lead to `shutdown`, never to
     // the default handler ending the process with the shells left behind.
@@ -192,7 +282,6 @@ async fn main() {
         interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C and stop requests: {e}")));
     tokio::pin!(interrupt);
 
-    let idle_timeout = idle::timeout(cfg.idle_timeout_minutes);
     let disk = DiskQueue::start();
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
     let coordinator = Coordinator::start(
@@ -203,7 +292,6 @@ async fn main() {
             home: config::home_dir(),
             store: cfg.persist_sessions.then(|| StoreTarget::new(store_file, disk.clone())),
             audit: Some(audit.clone()),
-            idle_timeout,
         },
         pty::native_backend(),
     );
@@ -213,8 +301,20 @@ async fn main() {
     if cfg.api_enabled {
         println!("agent API: enabled");
     }
-    if idle_timeout.is_some() {
-        println!("session idle timeout: {} minute(s)", cfg.idle_timeout_minutes);
+    // How this process was launched (the launcher's version; a start from
+    // the previous generation says so and why — BT-001 FR-8, FR-9).
+    for line in install::LaunchInfo::from_env().map(|launch| launch.startup_lines()).unwrap_or_default() {
+        println!("{line}");
+    }
+    // What the launcher leaves to the product: only now, after the bind (a
+    // start that is refused has changed nothing), and off the serving
+    // path — checking an entry starts processes.
+    if let Some((install_dir, _slot)) = install::current_install() {
+        std::thread::spawn(move || {
+            for line in install::startup_housekeeping(&install_dir) {
+                println!("{line}");
+            }
+        });
     }
 
     // The executing half of the restore, exactly once. It is queued here,
@@ -240,6 +340,7 @@ async fn main() {
         ready,
         audit: Some(audit),
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
+        backlog: backlog.clone(),
     });
     let serve = axum::serve(listener, router(state)).into_future();
     let served = tokio::select! {
@@ -255,6 +356,9 @@ async fn main() {
     // The snapshot and the last audit lines are on the disk thread's
     // queue: let it finish before the process ends.
     let _ = tokio::task::spawn_blocking(move || disk.flush()).await;
+    // The connections end with the process: what still waited on disk for
+    // a client that did not read goes with them.
+    backlog.clear();
     // Only now is the port given up: a successor that could bind before
     // the snapshot is on disk would restore the store as it was before it,
     // and its first save would then replace the snapshot.

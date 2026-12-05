@@ -11,11 +11,12 @@
 // ConPTY's): on another platform the suite has nothing to run.
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const {
-  sleep, startServer, stopServer, request, wsOpen, pollFor, readStore,
+  sleep, startServer, stopServer, request, wsOpen, pollFor, readStore, backlogFiles, backlogBytes,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass,
 } = require('./lib');
 const { run } = require('./protocol');
@@ -223,7 +224,7 @@ const OUTPUT_CHECKS = [
     },
   },
   {
-    id: 'H02', title: 'a client that stops reading while its session prints tens of MiB: the other client and the API are not held up; the server\'s memory stays bounded and it drops the client (Rust: 16 MiB backlog). Node: keeps everything for it',
+    id: 'H02', title: 'a client that stops reading while its session prints tens of MiB: the other client and the API are not held up; once it reads again it gets every byte the reading client got, in order, and stays connected. Rust: the server\'s memory stays bounded — what passes 16 MiB waits in a file under backlog/, which empties when the client has caught up and is gone with the client (BT-006 FR-25). Node: keeps everything in memory',
     async run({ s }) {
       const reader = await wsOpen(s, {});
       await reader.waitFor((x) => x.hello());
@@ -231,9 +232,32 @@ const OUTPUT_CHECKS = [
       await reader.idle(1500);
       const stalled = await wsOpen(s, { session: id });
       await stalled.waitFor((x) => x.frames.some((f) => f.kind === 'binary'));
+      await Promise.all([reader.idle(1500), stalled.idle(1500)]);
       const before = workingSet(s.child.pid);
       assert(before !== null, 'the server\'s working set could not be read before the load');
       let samples = 0;
+      // From here on both clients are owed the same bytes. The reader's
+      // are hashed as they come (and dropped); the stalled client's are
+      // compared with them at the end.
+      const binLen = (c) => c.frames.reduce((n, f) => n + (f.kind === 'binary' ? f.data.length : 0), 0);
+      const stalledFrom = binLen(stalled);
+      reader.frames.length = 0;
+      const readerHash = crypto.createHash('sha256');
+      let got = 0;
+      let tail = '';
+      let sawEnd = false;
+      const fold = () => {
+        for (const f of reader.frames) {
+          if (f.kind !== 'binary') continue;
+          readerHash.update(f.data);
+          got += f.data.length;
+          // END-BULK may be split across frames: keep a short tail.
+          const text = tail + f.data.toString('latin1');
+          if (text.includes('END-BULK')) sawEnd = true;
+          tail = text.slice(-64);
+        }
+        reader.frames.length = 0;
+      };
       stalled.ws._socket.pause();
       // ~28 MiB out of the shell, far more than a socket buffer holds.
       const script = "process.stdout.write(('z'.repeat(199)+'\\n').repeat(140000)); console.log('E'+'ND-BULK')";
@@ -241,59 +265,69 @@ const OUTPUT_CHECKS = [
       reader.input(`cd $env:BT_CONF_DIR; & '${NODE}' bulk.js\r`);
       let peak = before;
       let slowest = 0;
-      let got = 0;
+      let onDisk = 0;
       const deadline = Date.now() + 240000;
-      // The reader only counts: what it has read is dropped as it goes.
-      const seenEnd = () => {
-        let end = false;
-        for (const f of reader.frames) {
-          if (f.kind !== 'binary') continue;
-          got += f.data.length;
-          if (f.data.includes('END-BULK')) end = true;
-        }
-        reader.frames.length = 0;
-        return end;
-      };
-      let tail = '';
       let done = false;
       while (!done && Date.now() < deadline) {
-        // END-BULK may be split across frames: keep a short tail.
-        for (const f of reader.frames) if (f.kind === 'binary') tail = (tail + f.data.toString('latin1')).slice(-64);
-        done = seenEnd() || tail.includes('END-BULK');
+        fold();
+        done = sawEnd;
         const t = Date.now();
         assertEq((await sessionsOf(s)).length, 1, 'sessions listed while a client is stalled');
         slowest = Math.max(slowest, Date.now() - t);
         const now = workingSet(s.child.pid);
         if (now !== null) { samples += 1; peak = Math.max(peak, now); }
+        onDisk = Math.max(onDisk, backlogBytes(s.dir));
         await sleep(250);
       }
       assert(done, `the reading client never saw the end (${got} bytes read)`);
       assert(got > 20 * 1048576, `the shell printed tens of MiB (${got} bytes read)`);
       assert(slowest < 3000, `/sessions took ${slowest} ms while a client was stalled`);
+      const held = binLen(stalled) - stalledFrom;
+      assert(held < 4 * 1048576, `the stalled client was reading after all (${held} bytes since it stopped)`);
+      assertEq(stalled.closed, false, 'the client that stopped reading is still connected');
       // The session works for the client that reads.
       await run(reader, "echo ('aft'+'er-bulk')", 'after-bulk');
+      await reader.idle(1500);
+      fold();
       assert(samples >= 3, `the server's working set could be read only ${samples} time(s) during the load: its growth is not known`);
       const grew = peak - before;
-      // The stalled client reads again.
-      stalled.ws._socket.resume();
-      await stalled.waitFor((x) => x.closed, s.kind === 'rust' ? 30000 : 8000);
-      const received = stalled.bytes().length;
-      const note = `the reader got ${(got / 1048576).toFixed(1)} MiB; working set +${(grew / 1048576).toFixed(0)} MiB at the peak; the stalled client got ${(received / 1048576).toFixed(1)} MiB`;
+      onDisk = Math.max(onDisk, backlogBytes(s.dir));
       if (s.kind === 'rust') {
-        assert(stalled.closed, `the server did not drop the client that had stopped reading (${note})`);
-        assert(!stalled.output().includes('END-BULK'), 'the dropped client was not sent everything after all');
-        assert(received <= 16 * 1048576 + 8 * 1048576, `at most the backlog limit was kept for it (${received} bytes)`);
         assert(grew < 96 * 1048576, `the server's memory stayed bounded (+${grew} bytes)`);
-        // It can come back: a new attach is served the capped replay.
-        const back = await wsOpen(s, { session: id });
-        assert(await back.waitFor((x) => x.plain().includes('after-bulk'), 10000), 'a new attach after the drop is served');
-        back.close();
+        assert(onDisk > 4 * 1048576, `what memory does not hold was never seen on disk (at most ${onDisk} bytes under backlog/)`);
+        assertEq(backlogFiles(s.dir).length, 1, 'one backlog file: the stalled client\'s');
       } else {
-        assert(await stalled.waitFor((x) => x.output().includes('END-BULK'), 60000), 'Node did not deliver the backlog once the client read again');
-        stalled.close();
+        assertEq(onDisk, 0, 'the reference keeps nothing on disk');
       }
+      // The stalled client reads again: everything it is owed arrives.
+      stalled.ws._socket.resume();
+      const caughtUp = await pollFor(() => binLen(stalled) - stalledFrom, (n) => n >= got, 120000);
+      assertEq(stalled.closed, false, 'the client is still connected after catching up');
+      assert(caughtUp.ok, `the client that read again got ${caughtUp.value} of ${got} bytes`);
+      await stalled.idle(1500);
+      const theirs = stalled.bytes().subarray(stalledFrom);
+      assertEq(theirs.length, got, 'the bytes it got since it stopped reading');
+      assertEq(crypto.createHash('sha256').update(theirs).digest('hex'), readerHash.digest('hex'),
+        'they are the bytes the reading client got, in order');
+      // Caught up, it is an ordinary client: it sees what is typed now.
+      stalled.frames.length = 0;
+      await run(reader, "echo ('caught'+'-up')", 'caught-up');
+      assert(await stalled.waitFor((x) => x.plain().includes('caught-up'), 10000), 'live output reaches it again');
+      if (s.kind === 'rust') {
+        assertEq(backlogBytes(s.dir), 0, 'nothing waits on disk once the client has caught up');
+      }
+      stalled.close();
+      if (s.kind === 'rust') {
+        const gone = await pollFor(() => backlogFiles(s.dir), (f) => f.length === 0, 5000);
+        assert(gone.ok, `the backlog file outlived its client: ${gone.value.join(', ')}`);
+      }
+      // A new attach is served the capped replay, as ever.
+      const back = await wsOpen(s, { session: id });
+      assert(await back.waitFor((x) => x.plain().includes('caught-up'), 10000), 'a new attach is served the replay');
+      back.close();
       reader.close();
-      return note;
+      return `the reader got ${(got / 1048576).toFixed(1)} MiB; working set +${(grew / 1048576).toFixed(0)} MiB at the peak; ` +
+        `on disk at most ${(onDisk / 1048576).toFixed(1)} MiB; the stalled client got all of it after reading again`;
     },
   },
   {
@@ -439,7 +473,7 @@ const RESIZE_CHECKS = [
         const replay = c.plain();
         c.close();
         assert(missing.every((v) => replay.includes(`gr-${v} `)), 'the server still holds the lines the page lost');
-        throw new KnownIssue(`page (both servers, no Issue yet): growing the window from ${small.rows} to ${big.rows} rows lost gr-${missing[0]}…gr-${missing[missing.length - 1]} ` +
+        throw new KnownIssue(`page (both servers, Issue #84): growing the window from ${small.rows} to ${big.rows} rows lost gr-${missing[0]}…gr-${missing[missing.length - 1]} ` +
           `(${missing.length} lines) from the page's history; the server still holds them (a reload brings them back)`);
       } finally {
         await context.close();
@@ -671,7 +705,7 @@ const TAIL_CHECKS = [
         assert(last - marks[0] < grid.rows, 'the marker is within one screen of the last line');
         assert(missing.length >= 1 && missing.length <= 2, `one history line (two if the marker wraps) is drawn over: ${JSON.stringify(missing)}`);
         assertEq(lines[marks[0] - 1], `pos-${missing[0] - 1} x`, 'the row above the marker');
-        throw new KnownIssue(`marker bytes (both servers, no Issue yet): the marker is drawn ${last - marks[0]} rows ABOVE the last history line, over pos-${missing.join(', pos-')} ` +
+        throw new KnownIssue(`marker bytes (both servers, Issue #80): the marker is drawn ${last - marks[0]} rows ABOVE the last history line, over pos-${missing.join(', pos-')} ` +
           '— ESC[r in the marker\'s prefix homes the cursor before the marker text is written');
       } finally {
         await context.close();
