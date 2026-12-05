@@ -20,19 +20,51 @@ pub fn minutes_from_toml(value: Option<&toml::Value>) -> f64 {
         Some(toml::Value::Integer(i)) => *i as f64,
         Some(toml::Value::Float(f)) => *f,
         Some(toml::Value::Boolean(b)) => f64::from(u8::from(*b)),
-        Some(toml::Value::String(s)) => {
-            let text = s.trim();
-            if text.is_empty() {
-                0.0
-            } else if text.bytes().any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E') {
-                // Rust reads "inf" and "nan" spellings JavaScript does not.
-                f64::NAN
-            } else {
-                text.parse().unwrap_or(f64::NAN)
-            }
-        }
+        Some(toml::Value::String(s)) => js_number(s),
         Some(_) => f64::NAN,
     }
+}
+
+/// `Number(text)`: what JavaScript makes of a string. Empty (or blank) is
+/// 0; a decimal literal with an optional sign, fraction and exponent;
+/// `Infinity` with an optional sign; an unsigned `0x`, `0o` or `0b`
+/// integer. Everything else is NaN.
+fn js_number(text: &str) -> f64 {
+    let text = text.trim();
+    if text.is_empty() {
+        return 0.0;
+    }
+    let radix = match text.get(..2) {
+        Some("0x" | "0X") => Some(16),
+        Some("0o" | "0O") => Some(8),
+        Some("0b" | "0B") => Some(2),
+        _ => None,
+    };
+    if let Some(radix) = radix {
+        let digits = &text[2..];
+        if digits.is_empty() {
+            return f64::NAN;
+        }
+        let mut value = 0.0_f64;
+        for c in digits.chars() {
+            match c.to_digit(radix) {
+                Some(d) => value = value * f64::from(radix) + f64::from(d),
+                None => return f64::NAN,
+            }
+        }
+        return value;
+    }
+    match text {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+    // Rust's own parser reads "inf", "nan" and "infinity" in any case,
+    // which JavaScript does not: no letter but the exponent's passes.
+    if text.bytes().any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E') {
+        return f64::NAN;
+    }
+    text.parse().unwrap_or(f64::NAN)
 }
 
 /// The timeout for `idle_timeout_minutes` (`idleTimeoutMs`): rounded to
@@ -87,6 +119,21 @@ mod tests {
         assert_eq!(read("idle_timeout_minutes = nan"), None);
         assert_eq!(read("idle_timeout_minutes = \"inf\""), None);
         assert_eq!(read("idle_timeout_minutes = \"1e1\""), Some(Duration::from_secs(600)));
+        assert_eq!(read("idle_timeout_minutes = \"nan\""), None);
+        assert_eq!(read("idle_timeout_minutes = \"Infinity\""), None);
+        assert_eq!(read("idle_timeout_minutes = \"infinity\""), None);
+        assert_eq!(read("idle_timeout_minutes = \".5\""), Some(Duration::from_secs(30)));
+        assert_eq!(read("idle_timeout_minutes = \"+2.\""), Some(Duration::from_secs(120)));
+        // The other number spellings Number() reads: hex, octal, binary.
+        assert_eq!(read("idle_timeout_minutes = \"0x10\""), Some(Duration::from_secs(16 * 60)));
+        assert_eq!(read("idle_timeout_minutes = \"0X1f\""), Some(Duration::from_secs(31 * 60)));
+        assert_eq!(read("idle_timeout_minutes = \"0o17\""), Some(Duration::from_secs(15 * 60)));
+        assert_eq!(read("idle_timeout_minutes = \"0b11\""), Some(Duration::from_secs(3 * 60)));
+        // …and what it does not: a sign before a prefix, a bare prefix, a
+        // digit outside the base, a separator, a unit.
+        for bad in ["-0x10", "+0x10", "0x", "0b12", "0o8", "0x1.8", "1_000", "5m", "1e", "日本語", "0x１"] {
+            assert_eq!(read(&format!("idle_timeout_minutes = \"{bad}\"")), None, "{bad}");
+        }
         // Too small to be a millisecond: off, as with the Node server.
         assert_eq!(read("idle_timeout_minutes = 0.000001"), None);
         // Absurdly large: a timeout that never comes, not a crash.

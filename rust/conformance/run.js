@@ -84,8 +84,18 @@ function parseArgs(argv) {
   return opts;
 }
 
+// Suites that drive Windows shells and the Windows console.
+const WINDOWS_ONLY = ['shells', 'heavy'];
+
 async function main() {
   const { only, server } = parseArgs(process.argv.slice(2));
+  // Asked for by name where it cannot run: say so, instead of a run that
+  // checks nothing and reports no unexpected verdict.
+  if (only && WINDOWS_ONLY.includes(only) && process.platform !== 'win32') {
+    console.error(`the ${only} suite runs on Windows only (this is ${process.platform}): nothing was checked`);
+    process.exit(2);
+  }
+  const skipped = [];
   const want = (name) => !only || only === name;
   const kinds = server === 'both' ? ['node', 'rust'] : [server];
   // Needed by the Rust side and by the scrollback parity (the Rust binary
@@ -139,6 +149,13 @@ async function main() {
     ['heavy', 'Heavy checks (large output, a client that stops reading, resize storm, restore of a long history — AT-PTY-2)', runHeavy],
   ]) {
     if (!want(name)) continue;
+    if (WINDOWS_ONLY.includes(name) && process.platform !== 'win32') {
+      // A full run goes on with what can run here, and says what did not.
+      console.log(`== ${name}: SKIPPED (Windows only) ==`);
+      sections.push([`### ${title}`, '', `SKIPPED: this suite runs on Windows only (this is ${process.platform}).`].join('\n'));
+      skipped.push(name);
+      continue;
+    }
     const res = { node: [], rust: [] };
     for (const kind of kinds) {
       await attempt(`${name} (${kind} server)`, async () => {
@@ -189,6 +206,7 @@ async function main() {
       : 'Rust: not run',
     ...(both.length ? [`Node+Rust together: ${count('both')}`] : []),
     unexpected.length ? `UNEXPECTED: ${unexpected.map((r) => `${r.id}(${r.who})`).join(', ')}` : 'no unexpected verdicts',
+    ...(skipped.length ? [`SKIPPED (Windows only): ${skipped.join(', ')}`] : []),
   ].join(' · ');
   const incomplete = runError
     ? ['', `**RUN INCOMPLETE** — ${runError.what} broke; the verdicts below are partial and prove nothing about what did not run.`,

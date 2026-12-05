@@ -51,20 +51,81 @@ impl PerfLog {
         let (done, wait) = oneshot::channel();
         let path = self.path.clone();
         self.disk.run(move || {
-            let written = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .and_then(|mut file| file.write_all(line.as_bytes()));
-            let _ = done.send(written.is_ok());
+            let _ = done.send(append_line(&path, &line).is_ok());
         });
         wait.await.unwrap_or(false)
     }
 }
 
+/// Append `line` (which ends with its line feed) to the file at `path`.
+///
+/// A write that broke off halfway — a full disk — leaves a piece of a
+/// line with no line feed at the end of the file. The next line must not
+/// be glued to that piece: it then starts on a line of its own, and the
+/// piece stays as the one unreadable line it is.
+fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    if file.metadata()?.len() > 0 {
+        let mut last = [0_u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            bytes.push(b'\n');
+        }
+    }
+    bytes.extend_from_slice(line.as_bytes());
+    // One write: the line of another process cannot land inside this one.
+    file.write_all(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_after_a_piece_left_by_a_failed_write_starts_on_its_own_line() {
+        let dir = std::env::temp_dir().join(format!("bt-perf-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("perf.log");
+        // A whole line, then the piece a write that broke off left behind.
+        std::fs::write(&path, "{\"server_ts\":\"a\",\"n\":1}\n{\"server_ts\":").unwrap();
+        append_line(&path, "{\"server_ts\":\"b\",\"n\":2}\n").unwrap();
+        append_line(&path, "{\"server_ts\":\"c\",\"n\":3}\n").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, [
+            "{\"server_ts\":\"a\",\"n\":1}",
+            "{\"server_ts\":",
+            "{\"server_ts\":\"b\",\"n\":2}",
+            "{\"server_ts\":\"c\",\"n\":3}",
+        ]);
+        assert!(text.ends_with('\n'));
+        // The whole lines read alone; only the piece does not.
+        let readable = lines.iter().filter(|l| serde_json::from_str::<Value>(l).is_ok()).count();
+        assert_eq!(readable, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_line_of_a_new_or_empty_file_gets_no_line_feed_before_it() {
+        let dir = std::env::temp_dir().join(format!("bt-perf-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = dir.join("fresh.log");
+        append_line(&fresh, "{\"n\":1}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "{\"n\":1}\n");
+        let empty = dir.join("empty.log");
+        std::fs::write(&empty, "").unwrap();
+        append_line(&empty, "{\"n\":1}\n").unwrap();
+        append_line(&empty, "{\"n\":2}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&empty).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
+        // A directory in the file's place: an error, nothing written.
+        let taken = dir.join("taken.log");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(append_line(&taken, "{\"n\":1}\n").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn object(text: &str) -> Map<String, Value> {
         match serde_json::from_str(text).unwrap() {

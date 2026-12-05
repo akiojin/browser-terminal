@@ -175,6 +175,72 @@ async function interruptServer(s, timeoutMs = 20000, event = 0) {
   return Promise.race([s.exited, sleep(timeoutMs).then(() => null)]);
 }
 
+// A Ctrl+C that is ready BEFORE the process it is meant for exists: the
+// helper is started and waits (see ctrl-c.ps1), so `fire(pid)` raises the
+// event within a few milliseconds instead of after a PowerShell start.
+//
+//   const arm = armInterrupt({ count: 2, gapMs: 15 });
+//   assert(await arm.armed);
+//   … start the server, wait for the moment …
+//   const sent = await arm.fire(server.child.pid);
+//   // { status, raised: [{ at: <ms since the epoch>, alive: true }, …], output }
+//
+// `raised` has one entry per event that was raised; `alive` says whether
+// the target still existed just before that one. `cancel()` puts an unused
+// helper away.
+function armInterrupt({ count = 1, gapMs = 0, event = 0 } = {}) {
+  if (process.platform !== 'win32') {
+    return {
+      armed: Promise.resolve(true),
+      cancel() {},
+      async fire(pid) {
+        const raised = [];
+        for (let i = 0; i < count; i++) {
+          if (i > 0 && gapMs > 0) await sleep(gapMs);
+          let alive = true;
+          try { process.kill(pid, 0); } catch (_) { alive = false; }
+          try { process.kill(pid, 'SIGINT'); } catch (_) { /* gone */ }
+          raised.push({ at: Date.now(), alive });
+        }
+        return { status: 0, raised, output: '' };
+      },
+    };
+  }
+  const trigger = path.join(os.tmpdir(), `bt-conf-ctrlc-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const child = spawn('powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'ctrl-c.ps1'),
+      '0', String(event), trigger, String(count), String(gapMs)],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  let onData = () => {};
+  const take = (d) => { output += d; onData(); };
+  child.stdout.on('data', take);
+  child.stderr.on('data', take);
+  const done = new Promise((resolve) => {
+    child.on('error', (e) => { output += `\nspawn error: ${e.message}`; resolve({ status: -1, raised: [], output }); });
+    child.on('exit', (status) => {
+      try { fs.rmSync(trigger, { force: true }); } catch (_) { /* gone */ }
+      const raised = [...output.matchAll(/^RAISED (\d+) alive=(True|False)\s*$/gm)].map((m) => ({ at: Number(m[1]), alive: m[2] === 'True' }));
+      resolve({ status, raised, output });
+    });
+  });
+  const armed = new Promise((resolve) => {
+    onData = () => { if (output.includes('ARMED')) resolve(true); };
+    done.then(() => resolve(false));
+    setTimeout(() => resolve(output.includes('ARMED')), 60000).unref();
+  });
+  return {
+    armed,
+    cancel() { try { child.kill(); } catch (_) { /* gone */ } },
+    fire(pid) {
+      // Appears whole: written beside, then renamed.
+      fs.writeFileSync(`${trigger}.tmp`, String(pid));
+      fs.renameSync(`${trigger}.tmp`, trigger);
+      return done;
+    },
+  };
+}
+
 // --- the config directory, as a check reads it ---------------------------------
 
 // The sessions in the store file, or null while it cannot be read (it is
@@ -417,6 +483,6 @@ async function checkIssue73(kind, exec, expected) {
 
 module.exports = {
   REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, RESTORE_HISTORY, restoreFixture,
-  sleep, startServer, stopServer, interruptServer, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
+  sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

@@ -111,6 +111,24 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
                 _ = logoff.recv() => {}
                 _ = shutdown.recv() => {}
             }
+            // The listeners stay for as long as the process lives. With
+            // none left, the next Ctrl+C would go to the system's default
+            // handler, which ends the process on the spot (exit code
+            // 0xC000013A) — in the middle of the final snapshot, with the
+            // shells still running. A second Ctrl+C while the server is
+            // stopping (an impatient user, a key that repeats) is heard
+            // here and changes nothing: the stop already under way goes on.
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = ctrl_c.recv() => {}
+                        _ = ctrl_break.recv() => {}
+                        _ = close.recv() => {}
+                        _ = logoff.recv() => {}
+                        _ = shutdown.recv() => {}
+                    }
+                }
+            });
         })
     }
     #[cfg(unix)]

@@ -16,7 +16,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const {
   sleep, startServer, stopServer, request, wsOpen, pollFor, readStore,
-  assert, assertEq, runChecks, KnownIssue, UnexpectedPass,
+  assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass,
 } = require('./lib');
 const { run } = require('./protocol');
 const ui = require('./ui');
@@ -32,12 +32,26 @@ function workingSet(pid) {
   return m ? Number(m[1].replace(/[,.]/g, '')) * 1024 : null;
 }
 
-const sessionsOf = async (s) => (await request(s, 'GET', '/sessions')).json();
+// The list, within `ms` at most (an answer that never comes is a failed check, not a hang).
+const sessionsOf = async (s, ms = 30000) => {
+  try {
+    return await (await request(s, 'GET', '/sessions', { signal: AbortSignal.timeout(Math.max(1, ms)) })).json();
+  } catch (e) {
+    throw new CheckError(`/sessions did not answer within ${ms} ms: ${e && e.message}`);
+  }
+};
 const transcriptText = async (s, id) => {
   const res = await request(s, 'GET', `/api/transcript?session=${id}`);
   assertEq(res.status, 200, 'transcript status');
   return (await res.json()).text;
 };
+
+const CLEAR_SCREEN = '\x1b[2J';
+
+// The lines of a stream with its control sequences taken out.
+function plainLines(bytes) {
+  return bytes.toString('utf8').replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g, '').split(/\r?\n/).map((l) => l.trim());
+}
 
 // The numbers n of the lines reading `<prefix><n> <fill…>` among `lines`.
 function numbered(lines, prefix) {
@@ -150,10 +164,13 @@ const OUTPUT_CHECKS = [
       // Mid-flood: the list answers, and a late client attaches.
       assert(await c.waitFor((x) => x.plain().includes('fl-2000 '), 60000), 'the flood did not start');
       let slowest = 0;
+      // The whole flood has three minutes; no single answer may take longer
+      // than what is left of them.
+      const floodDeadline = Date.now() + 180000;
       const poll = (async () => {
-        while (!c.plain().includes('END-FLOOD') && slowest < 60000) {
+        while (!c.plain().includes('END-FLOOD') && Date.now() < floodDeadline) {
           const t = Date.now();
-          const list = await sessionsOf(s);
+          const list = await sessionsOf(s, floodDeadline - t);
           slowest = Math.max(slowest, Date.now() - t);
           assertEq(list.length, 1, 'sessions listed during the flood');
           await sleep(200);
@@ -167,8 +184,7 @@ const OUTPUT_CHECKS = [
       assert(c.plain().includes('END-FLOOD'), 'the flood did not end within the time allowed');
       assert(slowest < 3000, `/sessions took ${slowest} ms during the flood`);
       await c.idle(1000);
-      const lines = Buffer.concat(c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data))
-        .toString('utf8').replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g, '').split(/\r?\n/).map((l) => l.trim());
+      const lines = plainLines(Buffer.concat(c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)));
       const nums = numbered(lines, 'fl-');
       const seen = new Set(nums);
       const missing = [];
@@ -181,6 +197,16 @@ const OUTPUT_CHECKS = [
       assert(firsts.every((n, i) => i === 0 || n > firsts[i - 1]), 'the lines arrived in order');
       // The late client got the end too.
       assert(await late.waitFor((x) => x.plain().includes('END-FLOOD'), 20000), 'the late client did not get the end of the flood');
+      // And everything between: from the first line of its replay to the
+      // last line of the flood, nothing is missing where the replay ends
+      // and the live output begins.
+      await late.idle(1000);
+      const lateSeen = new Set(numbered(plainLines(late.bytes()), 'fl-'));
+      assert(lateSeen.size > 0, 'the late client got no whole line of the flood');
+      const lateFirst = Math.min(...lateSeen);
+      const lateMissing = [];
+      for (let i = lateFirst; i < FLOOD_LINES; i++) if (!lateSeen.has(i)) lateMissing.push(i);
+      assertEq(lateMissing.slice(0, 10), [], `lines the late client never got (its replay starts at fl-${lateFirst})`);
       // Capped where it is kept.
       const text = await transcriptText(s, id);
       assert(text.includes('END-FLOOD'), 'the transcript holds the end of the flood');
@@ -206,6 +232,8 @@ const OUTPUT_CHECKS = [
       const stalled = await wsOpen(s, { session: id });
       await stalled.waitFor((x) => x.frames.some((f) => f.kind === 'binary'));
       const before = workingSet(s.child.pid);
+      assert(before !== null, 'the server\'s working set could not be read before the load');
+      let samples = 0;
       stalled.ws._socket.pause();
       // ~28 MiB out of the shell, far more than a socket buffer holds.
       const script = "process.stdout.write(('z'.repeat(199)+'\\n').repeat(140000)); console.log('E'+'ND-BULK')";
@@ -235,7 +263,8 @@ const OUTPUT_CHECKS = [
         const t = Date.now();
         assertEq((await sessionsOf(s)).length, 1, 'sessions listed while a client is stalled');
         slowest = Math.max(slowest, Date.now() - t);
-        peak = Math.max(peak, workingSet(s.child.pid) || 0);
+        const now = workingSet(s.child.pid);
+        if (now !== null) { samples += 1; peak = Math.max(peak, now); }
         await sleep(250);
       }
       assert(done, `the reading client never saw the end (${got} bytes read)`);
@@ -243,6 +272,7 @@ const OUTPUT_CHECKS = [
       assert(slowest < 3000, `/sessions took ${slowest} ms while a client was stalled`);
       // The session works for the client that reads.
       await run(reader, "echo ('aft'+'er-bulk')", 'after-bulk');
+      assert(samples >= 3, `the server's working set could be read only ${samples} time(s) during the load: its growth is not known`);
       const grew = peak - before;
       // The stalled client reads again.
       stalled.ws._socket.resume();
@@ -387,6 +417,9 @@ const RESIZE_CHECKS = [
         await sleep(2500);
         assertEq((await kept()).size, n, 'lines after the window shrank');
         const small = await gridOf(page);
+        // The first line on the small screen: the history ends right above it.
+        const top = numbered((await ui.rows(page)).map((l) => l.trim()), 'gr-')[0];
+        assert(Number.isInteger(top), 'no numbered line on the screen before the window grows');
         await page.setViewportSize({ width: 1200, height: 900 });
         await sleep(2500);
         const big = await gridOf(page);
@@ -398,6 +431,7 @@ const RESIZE_CHECKS = [
         // lines, as many as rows were pulled back, just above the old screen.
         assert(missing.every((v, i) => i === 0 || v === missing[i - 1] + 1), `the lost lines are one run: ${JSON.stringify(missing)}`);
         assertEq(missing.length, big.rows - small.rows, 'lines lost = rows the window grew by');
+        assertEq(missing[missing.length - 1], top - 1, 'the lost run ends right above what was the top of the screen (the rows pulled back)');
         // The server lost nothing.
         const id = await page.evaluate(() => sessionId);
         const c = await wsOpen(s, { session: id });
@@ -470,6 +504,7 @@ const RESTORE_CHECKS = [
         await sleep(600);
         const replay = w.frames.find((f) => f.kind === 'binary').data.toString('utf8');
         assertEq(count(replay, MARKER_TEXT), 1, 'markers in the replay');
+        assert(replay.indexOf('FINAL_CMD_B') >= 0, 'the last command is in the replay');
         assert(replay.indexOf('FINAL_CMD_B') < replay.indexOf(MARKER_TEXT), 'the last command is before the marker in the replay');
         assertEq([w.hello().restored, w.count('replay_end')], [true, 0], 'second attach: restored, no replay_end');
         w.close();
@@ -504,7 +539,12 @@ const RESTORE_CHECKS = [
       const record = await hardRestart(ctx, id, 'POST_FINAL_CMD');
       const saved = record.bytes.toString('utf8');
       assertEq(count(saved, MARKER_TEXT), 1, 'markers in the store (the third start adds its own to the replay)');
-      const clearAfter = /\x1b\[2J/.test(saved.slice(saved.indexOf(MARKER_TEXT)));
+      // The clear is what this check is about: it must have reached the
+      // saved stream, after the first marker and before era 2's output.
+      const fromMarker = saved.slice(saved.indexOf(MARKER_TEXT));
+      const clearAt = fromMarker.indexOf(CLEAR_SCREEN);
+      assert(clearAt >= 0, 'no screen clear after the first marker in the saved history');
+      assert(fromMarker.indexOf('POST_RESTORE_CMD') > clearAt, 'the screen clear is not before era 2\'s output in the saved history');
       // Era 3, in the page.
       const { context, page, errors } = await openPage(ctx.browser, ctx.s, id, { width: 900, height: 560 });
       try {
@@ -524,9 +564,10 @@ const RESTORE_CHECKS = [
         const replay = w.frames.find((f) => f.kind === 'binary').data.toString('utf8');
         w.close();
         assertEq(count(replay, MARKER_TEXT), 2, 'markers in the replay');
+        assert(replay.indexOf('PREV_FINAL_CMD') >= 0 && replay.indexOf('POST_FINAL_CMD') >= 0, 'the last commands of both eras are in the replay');
         assert(replay.indexOf('PREV_FINAL_CMD') < replay.indexOf(MARKER_TEXT), 'era 1 is before the first marker');
         assert(replay.indexOf('POST_FINAL_CMD') > replay.indexOf(MARKER_TEXT) && replay.indexOf('POST_FINAL_CMD') < replay.lastIndexOf(MARKER_TEXT), 'era 2 is between the markers');
-        return `two markers in the page; a screen clear after the first marker in the saved history: ${clearAfter}`;
+        return 'two markers in the page; the screen clear is in the saved history, after the first marker and before era 2';
       } finally {
         await context.close();
       }

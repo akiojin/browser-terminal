@@ -20,6 +20,7 @@ const {
   assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, KnownIssue, UnexpectedPass, CheckError,
 } = require('./lib');
 const ui = require('./ui');
+const { selected } = require('./features');
 
 const SYSTEM32 = `${process.env.SystemRoot || 'C:\\Windows'}\\System32`;
 // The odd casing is deliberate — the shell is recognised by its file
@@ -164,8 +165,17 @@ async function openPage(browser, s, id) {
 
 // Type `lines` into the page and read the marked output from what the
 // page holds (scrollback and screen).
+//
+// Every use gets tags of its own: the page also holds what earlier checks
+// printed in the same session (a restored history, the wire checks'
+// commands), and a marker found there would answer for this command.
+let pageExecs = 0;
+
 function pageExec(page, read, toLines) {
-  return async (command, tag, after) => {
+  pageExecs += 1;
+  const mine = `p${pageExecs}`;
+  return async (command, plainTag, after) => {
+    const tag = `${plainTag}${mine}`;
     for (const line of toLines(command, tag, after)) {
       await ui.type(page, line);
       await sleep(150);
@@ -389,7 +399,8 @@ async function runShells(kind, log = console.log) {
   const only = process.env.BT_ONLY ? new RegExp(process.env.BT_ONLY) : null;
   try {
     for (const [all, shell] of [[PS51_CHECKS, PS51], [CMD_CHECKS, CMD]]) {
-      const checks = only ? all.filter((c) => only.test(c.id)) : all;
+      // Each check builds on the one before (the session, the directory).
+      const checks = selected(all, only, true);
       if (checks.length === 0) continue;
       const ctx = { s: await startServer(kind, { config: [`shell = '${configured(kind, shell)}'`] }), browser };
       try {

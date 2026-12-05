@@ -19,7 +19,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const {
-  REPO, sleep, startServer, stopServer, interruptServer, request, wsOpen, readStore, readAudit, pollFor,
+  REPO, sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, readStore, readAudit, pollFor,
   assert, assertEq, runChecks, CheckError, KnownIssue,
 } = require('./lib');
 const { run, AUDIT_LINE } = require('./protocol');
@@ -87,8 +87,13 @@ const TRANSCRIPT_CHECKS = [
       // (The reference does not put its exit note into the transcript;
       // the Rust server's kept history ends with it.)
       const note = s.kind === 'rust' ? '[process exited]' : 'exit';
-      const after = await transcriptWhen(s, id, (b) => b.alive === false && b.text.includes(note),
-        'the transcript never showed the exit');
+      // The newest seq the session was seen to have while it was alive: an
+      // agent may hold that one instead of the one `exit` was accepted with.
+      let newestAlive = held;
+      const after = await transcriptWhen(s, id, (b) => {
+        if (b.alive) newestAlive = Math.max(newestAlive, b.seq);
+        return b.alive === false && b.text.includes(note);
+      }, 'the transcript never showed the exit');
       assertEq(Object.keys(after), TRANSCRIPT_KEYS, 'keys, in order');
       assertEq([after.session, after.name, after.alive], [id, 'reader', false], 'session / name / alive');
       assert(after.text.includes('tr82-42'), 'the earlier output is still there');
@@ -110,10 +115,16 @@ const TRANSCRIPT_CHECKS = [
       assertEq((await (await request(s, 'GET', '/api/sessions')).json()).map((x) => x.id), [], '/api/sessions');
       const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
       assertEq(past.map((x) => x.id), [id], 'the past sessions');
-      assert(after.seq > held, `the kept history is numbered above everything the session had (seq ${after.seq} > ${held})`);
+      assert(after.seq > newestAlive, `the kept history is numbered above everything the session had (seq ${after.seq} > ${newestAlive}, the newest seen alive; the agent held ${held})`);
+      // An agent that holds the newest live seq still reads the end.
+      const fromNewest = (await transcript(s, id, newestAlive)).body;
+      assert(fromNewest.text.includes('[process exited]'), `since=${newestAlive} (the newest seq seen alive) reads the kept history: ${JSON.stringify(fromNewest.text.slice(-80))}`);
+      assertEq(fromNewest.seq, after.seq, 'and is told the same seq');
       // Still the token, and still nothing for the wrong id.
       assertEq((await request(s, 'GET', `/api/transcript?session=${id}`, { auth: 'none' })).status, 401, 'without the token');
-      assertEq((await transcript(s, id.toUpperCase())).status, 404, 'ids are exact');
+      // (An id of digits only has no other spelling; ids are hex.)
+      const shouted = id.toUpperCase() !== id ? id.toUpperCase() : `${id.slice(0, -1)}${id.endsWith('0') ? '1' : '0'}`;
+      assertEq((await transcript(s, shouted)).status, 404, 'ids are exact');
       assertEq((await transcript(s, `${id}x`)).status, 404, 'a longer id');
       assertEq((await transcript(s, encodeURIComponent(`../${id}`))).status, 404, 'a path-like id');
       return `past session ${id}: transcript seq ${after.seq} (the agent held ${held}), ${after.text.length} chars`;
@@ -277,6 +288,12 @@ const PERF_CHECKS = [
         assert(key in snap, `the snapshot has ${key}`);
       }
       assert(snap.frames.count > 0, 'frames were counted');
+      // Periodic: a second window follows the first while the page stays open.
+      const periodic = () => perfLines(file).slice(start).map((x) => JSON.parse(x)).filter((x) => x.final === false);
+      const twice = await pollFor(periodic, (l) => l.length >= 2, 15000);
+      assert(twice.ok, `only ${twice.value.length} periodic snapshot(s) within 15 s more: the page does not go on posting`);
+      const gap = Date.parse(twice.value[1].clientTs) - Date.parse(twice.value[0].clientTs);
+      assert(gap >= 3000 && gap <= 12000, `the two snapshots are one window apart (${gap} ms)`);
       // Leaving the page sends the last window (sendBeacon).
       const seen = perfLines(file).length;
       await page.goto('about:blank');
@@ -394,7 +411,19 @@ const IDLE_CHECKS = [
             if (listed) await sleep(300);
           }
           assert(!listed, 'the idle session is still listed');
-          return 'Node: the idle session was discarded';
+          // The page did not stay disconnected: it is attached to another
+          // session, and that one is listed and alive. (That one idles out
+          // in its turn, so the two are read together until they agree.)
+          let fresh = null;
+          while (!fresh && Date.now() < deadline) {
+            const now = await page.evaluate(() => sessionId);
+            const open = await ui.openSessions(s);
+            if (now && now !== first && open.some((x) => x.id === now && x.alive !== false)) fresh = now;
+            else await sleep(200);
+          }
+          assert(fresh, 'the page never attached to a fresh session after its own was discarded');
+          assertEq(errors, [], 'page errors');
+          return `Node: the idle session was discarded; the page went on in a fresh one (${fresh})`;
         }
         await ui.runInTab(page, "echo ('fi'+'rst')", 'first');
         await page.click('#new');
@@ -664,7 +693,7 @@ const BAD_SHELL_CHECKS = [
     async run({ s, browser }) {
       assertEq((await request(s, 'GET', '/version')).status, 200, 'the server serves');
       const res = await request(s, 'POST', '/api/sessions', { body: { name: 'x' } });
-      if (s.kind === 'node' && res.status === 200) {
+      if (s.kind === 'node' && res.status === 200 && process.platform !== 'win32') {
         // Where its PTY library forks first (POSIX), the reference creates
         // the session and finds out afterwards. On Windows it refuses at
         // once, as the Rust server does everywhere.
@@ -740,9 +769,14 @@ function dirListing(dir) {
 function childrenOf(pid) {
   if (process.platform !== 'win32') return [];
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { $_.Name + ':' + $_.ProcessId }`],
+    `$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { $_.Name + ':' + $_.ProcessId }; 'QUERY-OK'`],
   { encoding: 'utf8', windowsHide: true, timeout: 30000 });
-  return String(r.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = String(r.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  // An empty answer counts only when the query itself ran to its end.
+  if (r.error || r.status !== 0 || lines[lines.length - 1] !== 'QUERY-OK') {
+    throw new CheckError(`the processes under pid ${pid} could not be listed (exit ${r.status}): ${r.error || r.stderr || r.stdout}`);
+  }
+  return lines.slice(0, -1);
 }
 
 async function noChildren(pid, what) {
@@ -756,9 +790,13 @@ async function noChildren(pid, what) {
   }
 }
 
-// A store of `n` live sessions, each with a history of its own.
-function manyFixture(n) {
+// A store of `n` live sessions, each with a history of its own — of
+// about `padBytes` more than its two lines when that is given (a store
+// that takes a while to restore and to save).
+function manyFixture(n, padBytes = 0) {
   const sessions = [];
+  let pad = '';
+  for (let k = 0; pad.length < padBytes; k++) pad += `filler-${k} ${'f'.repeat(60)}\r\n`;
   for (let i = 1; i <= n; i++) {
     sessions.push({
       id: `feed00${String(i).padStart(2, '0')}`,
@@ -767,7 +805,7 @@ function manyFixture(n) {
       cwd: null,
       created_at: '2026-12-01T09:00:00.000+09:00',
       alive: true,
-      scrollback: Buffer.from(`PS> echo history-of-${i}\r\nhistory-of-${i}\r\nPS> `, 'utf8').toString('base64'),
+      scrollback: Buffer.from(`PS> echo history-of-${i}\r\nhistory-of-${i}\r\n${pad}PS> `, 'utf8').toString('base64'),
     });
   }
   return JSON.stringify({ version: 1, sessions }, null, 2) + '\n';
@@ -882,48 +920,110 @@ const PROCESS_CHECKS = [
     },
   },
   {
-    id: 'F16', title: 'Ctrl+C in the middle of a restore (6 sessions), at three moments and twice in a row: exit 0, the store whole, every session still a tab, no shell left behind; the next start restores all six',
+    id: 'F16', title: 'Ctrl+C in the middle of a restore (6 sessions), at three moments, and in bursts (during the restore and after it): exit 0, the store whole, every session still a tab, no shell left behind; the next start restores all six. (Rust: the Ctrl+C is seen to arrive while sessions still answer 503. Node restores before it listens: its earliest moment is the listening line)',
     async run({ s }) {
       const kind = s.kind;
       const ids = [1, 2, 3, 4, 5, 6].map((i) => `feed000${i}`);
-      const first = await startServer(kind, { wait: false, api: true, prepare: (dir) => fs.writeFileSync(path.join(dir, 'sessions.json'), manyFixture(6)) });
-      const { dir, port } = first;
-      let server = first;
+      let dir;
+      let port;
+      let server = null;
       const notes = [];
+      const known = [];
       try {
-        // [delay after the listening line, how many Ctrl+C]
-        const rounds = [[0, 1], [150, 1], [600, 1], [0, 2]];
-        for (const [n, [delay, presses]] of rounds.entries()) {
-          if (n > 0) server = await startServer(kind, { wait: false, dir, port });
-          const deadline = Date.now() + 20000;
-          while (!server.output().includes('listening') && !server.exitInfo() && Date.now() < deadline) await sleep(10);
-          assert(server.output().includes('listening'), `round ${n + 1}: the server did not start:\n${server.output()}`);
-          await sleep(delay);
+        // [delay after the listening line, how many Ctrl+C, the gap between them]
+        // A stop is over within milliseconds, so "Ctrl+C again while the
+        // server is stopping" is a burst: eight, 2 ms apart, of which the
+        // server must have been there for two at least.
+        const rounds = [[0, 1, 0], [40, 1, 0], [600, 1, 0], [0, 8, 2], [600, 8, 2]];
+        for (const [n, [delay, presses, gapMs]] of rounds.entries()) {
+          const round = `round ${n + 1} (+${delay} ms${presses > 1 ? `, a burst of ${presses}` : ''})`;
+          // The helper waits, ready, before the server exists: the Ctrl+C
+          // then lands within milliseconds of the moment chosen.
+          const arm = armInterrupt({ count: presses, gapMs });
+          let sent;
+          let info;
+          // When the restore was over, as a client sees it: the Rust server
+          // answers 503 until then. Each probe is kept with the time it was sent.
+          const probes = [];
+          try {
+            assert(await arm.armed, `${round}: the Ctrl+C helper did not get ready`);
+            server = await startServer(kind, n === 0
+              ? { wait: false, api: true, prepare: (d) => fs.writeFileSync(path.join(d, 'sessions.json'), manyFixture(6, 180 * 1024)) }
+              : { wait: false, dir, port });
+            ({ dir, port } = server);
+            const deadline = Date.now() + 20000;
+            while (!server.output().includes('listening') && !server.exitInfo() && Date.now() < deadline) await sleep(2);
+            assert(server.output().includes('listening'), `${round}: the server did not start:\n${server.output()}`);
+            let probing = true;
+            const target = server;
+            const prober = (async () => {
+              while (probing && !target.exitInfo()) {
+                const at = Date.now();
+                try {
+                  const res = await request(target, 'GET', '/sessions', { signal: AbortSignal.timeout(2000) });
+                  await res.arrayBuffer();
+                  probes.push({ at, status: res.status });
+                } catch (_) { /* not accepting (yet, or any more) */ }
+                await sleep(3);
+              }
+            })();
+            await sleep(delay);
+            sent = await arm.fire(server.child.pid);
+            info = await Promise.race([server.exited, sleep(20000).then(() => null)]);
+            probing = false;
+            await prober;
+          } finally {
+            arm.cancel();
+          }
           const pid = server.child.pid;
-          if (presses === 2) interruptServer(server, 1).catch(() => {});
-          const info = await interruptServer(server, 30000);
+          assertEq(sent.status, 0, `${round}: the Ctrl+C helper's exit code (${sent.output.trim()})`);
+          assertEq(sent.raised.length, presses, `${round}: Ctrl+C events raised`);
+          assert(sent.raised[0].alive, `${round}: the server was gone before the Ctrl+C`);
           if (!info && kind === 'node' && process.platform === 'win32' && /conpty_console_list_agent[\s\S]*AttachConsole failed/.test(server.output())) {
             // A defect of the reference, seen by its own symptom: node-pty's
             // helper for killing a ConPTY shell fails while the shells of a
-            // restore are still starting, and the server never exits.
-            throw new KnownIssue(`Node: Ctrl+C ${delay} ms after the start of a 6-session restore — node-pty's kill helper failed ` +
-              '(conpty_console_list_agent: AttachConsole failed) and the server did not exit within 30 s');
+            // restore are still starting, and the server never exits. The
+            // round is noted and the rest goes on from a hard kill.
+            known.push(`+${delay} ms${presses > 1 ? ` x${presses}` : ''}`);
+            await stopServer(server, { keep: true });
+            await sleep(1500);
+            continue;
           }
-          assert(info, `round ${n + 1}: the server did not end on Ctrl+C (sent ${delay} ms after it started listening):\n${server.output()}`);
-          assertEq(info.code, 0, `round ${n + 1}: exit code`);
+          assert(info, `${round}: the server did not end on Ctrl+C:\n${server.output()}`);
+          assertEq(info.code, 0, `${round}: exit code`);
+          // Two in a row means two the server was there for.
+          const heard = sent.raised.filter((r) => r.alive).length;
+          if (presses > 1) assert(heard >= 2, `${round}: the server had already ended before the second Ctrl+C (${sent.raised[1].at - sent.raised[0].at} ms after the first): the round did not test a repeated Ctrl+C`);
+          // Where in the restore the Ctrl+C fell.
+          const raisedAt = sent.raised[0].at;
+          const before = probes.filter((p) => p.at <= raisedAt);
+          const after = probes.filter((p) => p.at > raisedAt);
+          let where;
+          if (kind === 'node') {
+            where = 'at the listening line';
+          } else {
+            const last = before[before.length - 1];
+            const during = before.length > 0 && before.every((p) => p.status === 503) && raisedAt - last.at <= 250;
+            if (delay === 0) {
+              assert(during, `${round}: the Ctrl+C did not fall inside the restore — answers before it: ${JSON.stringify(before.slice(-5).map((p) => [p.at - raisedAt, p.status]))}`);
+            }
+            where = during
+              ? `during the restore (503 ${raisedAt - last.at} ms before${after.some((p) => p.status === 503) ? ' and after' : ''} the Ctrl+C)`
+              : 'after the restore';
+          }
           const st = readStore(dir);
-          assert(st, `round ${n + 1}: the store is not readable`);
-          assertEq(st.sessions.map((r) => [r.id, r.alive]), ids.map((id) => [id, true]), `round ${n + 1}: every session is still an open tab, in order`);
+          assert(st, `${round}: the store is not readable`);
+          assertEq(st.sessions.map((r) => [r.id, r.alive]), ids.map((id) => [id, true]), `${round}: every session is still an open tab, in order`);
           for (const [i, r] of st.sessions.entries()) {
-            assert(r.bytes.toString('utf8').startsWith(`PS> echo history-of-${i + 1}\r\nhistory-of-${i + 1}\r\n`), `round ${n + 1}: ${r.id} kept its history`);
+            assert(r.bytes.toString('utf8').startsWith(`PS> echo history-of-${i + 1}\r\nhistory-of-${i + 1}\r\n`), `${round}: ${r.id} kept its history`);
           }
-          assertEq((st.store.past_sessions || []).length, 0, `round ${n + 1}: no tab became a past session`);
-          assertEq(dirListing(dir).filter((x) => /\.tmp$|corrupt/.test(x)), [], `round ${n + 1}: no temporary or quarantined file`);
-          await noChildren(pid, `round ${n + 1}`);
+          assertEq((st.store.past_sessions || []).length, 0, `${round}: no tab became a past session`);
+          assertEq(dirListing(dir).filter((x) => /\.tmp$|corrupt/.test(x)), [], `${round}: no temporary or quarantined file`);
+          await noChildren(pid, round);
           const marks = st.sessions.map((r) => markersIn(r.bytes));
-          assert(marks.every((m) => m === marks[0]), `round ${n + 1}: the sessions disagree on how often they were restored: ${marks}`);
-          assert(marks[0] <= n + 1, `round ${n + 1}: ${marks[0]} markers after ${n + 1} starts`);
-          notes.push(`+${delay}ms${presses === 2 ? ' x2' : ''}: ${marks[0]} marker(s)`);
+          assert(marks.every((m) => m === marks[0]), `${round}: the sessions disagree on how often they were restored: ${marks}`);
+          assert(marks[0] <= n + 1, `${round}: ${marks[0]} markers after ${n + 1} starts`);
+          notes.push(`+${delay}ms${presses > 1 ? ` x${presses} (${heard} while it was still there)` : ''}: ${where}, ${marks[0]} marker(s)`);
         }
         // A start that is left alone: all six, each with a shell.
         const before = markersIn(readStore(dir).sessions[0].bytes);
@@ -937,13 +1037,18 @@ const PROCESS_CHECKS = [
           c.close();
         }
       } finally {
-        await stopServer(server);
+        if (server) await stopServer(server);
+      }
+      if (known.length) {
+        throw new KnownIssue(`Node: Ctrl+C at the start of a 6-session restore (${known.join('; ')}) — node-pty's kill helper failed ` +
+          '(conpty_console_list_agent: AttachConsole failed) and the server did not exit within 20 s' +
+          (notes.length ? `. The other rounds and the final start were as required: ${notes.join('; ')}` : '. No round ended as required; the final start restored all six'));
       }
       return notes.join('; ');
     },
   },
   {
-    id: 'F17', title: 'Ctrl+C while a client has stopped reading and its shell floods output: the server still exits 0 promptly, with a good final snapshot and no shell left',
+    id: 'F17', title: 'Ctrl+C while a client has stopped reading and its shell floods output (seen by a second client: MiBs of it): the server still exits 0 promptly, with a good final snapshot and no shell left',
     async run({ s }) {
       const kind = s.kind;
       const server = await startServer(kind, {});
@@ -951,10 +1056,25 @@ const PROCESS_CHECKS = [
         const c = await wsOpen(server, {});
         await c.waitFor((x) => x.hello());
         await c.idle(1500);
+        // A second client on the same session reads: the witness of the load.
+        const reader = await wsOpen(server, { session: c.hello().id });
+        await reader.waitFor((x) => x.frames.some((f) => f.kind === 'binary'));
         // Stop reading at the socket, then let the shell print without end.
         c.ws._socket.pause();
-        c.ws.send(JSON.stringify({ type: 'input', data: "while ($true) { 'flood ' * 200 }\r" }));
-        await sleep(4000);
+        const stalledAt = c.bytes().length;
+        reader.frames.length = 0;
+        reader.input("while ($true) { 'flood ' * 200 }\r");
+        const NEED = 3 * 1048576;
+        let got = 0;
+        const deadline = Date.now() + 90000;
+        while (got < NEED && Date.now() < deadline) {
+          for (const f of reader.frames) if (f.kind === 'binary') got += f.data.length;
+          reader.frames.length = 0;
+          await sleep(100);
+        }
+        assert(got >= NEED, `the load never built up: the reading client got ${got} bytes of the flood`);
+        const leaked = c.bytes().length - stalledAt;
+        assert(leaked < 1048576, `the stalled client was reading after all (${leaked} bytes since it stopped)`);
         const pid = server.child.pid;
         const started = Date.now();
         const info = await interruptServer(server, 30000);
@@ -963,9 +1083,11 @@ const PROCESS_CHECKS = [
         const st = readStore(server.dir);
         assert(st && st.sessions.length === 1 && st.sessions[0].alive === true, 'the final snapshot holds the session');
         assert(st.sessions[0].bytes.length <= 256 * 1024 + 4096, `the saved history is capped (${st.sessions[0].bytes.length} bytes)`);
+        assert(st.sessions[0].bytes.includes('flood flood'), 'the saved history is the flood');
         await noChildren(pid, 'after Ctrl+C under load');
         c.ws.terminate();
-        return `exit 0 in ${Date.now() - started} ms under load`;
+        reader.ws.terminate();
+        return `exit 0 in ${Date.now() - started} ms with ${(got / 1048576).toFixed(1)} MiB printed past a client that had stopped reading`;
       } finally {
         await stopServer(server);
       }
@@ -973,14 +1095,26 @@ const PROCESS_CHECKS = [
   },
 ];
 
+// The checks of a group that BT_ONLY selects; in a chain, with every check
+// before the last selected one.
+function selected(all, only, chain) {
+  if (!only) return all;
+  if (!chain) return all.filter((c) => only.test(c.id));
+  let last = -1;
+  all.forEach((c, i) => { if (only.test(c.id)) last = i; });
+  return all.slice(0, last + 1);
+}
+
 // Run the feature checks against `kind`.
 async function runFeatures(kind, log = console.log) {
   const results = [];
   const browser = await ui.launchBrowser();
   // BT_ONLY=<regex> (a development aid): only the checks whose id matches.
   const only = process.env.BT_ONLY ? new RegExp(process.env.BT_ONLY) : null;
-  const group = async (all, opts, extra = {}) => {
-    const checks = only ? all.filter((c) => only.test(c.id)) : all;
+  // In a `chain` group a check builds on the ones before it (the session
+  // F01 made, the perf.log F03 wrote): those run too.
+  const group = async (all, opts, extra = {}, chain = false) => {
+    const checks = selected(all, only, chain);
     if (checks.length === 0) return;
     const ctx = { s: await startServer(kind, opts), browser, ...extra };
     try {
@@ -990,12 +1124,12 @@ async function runFeatures(kind, log = console.log) {
     }
   };
   try {
-    await group(TRANSCRIPT_CHECKS, { api: true });
+    await group(TRANSCRIPT_CHECKS, { api: true }, {}, true);
     // A working directory that is not the config directory: where
     // perf.log lands is then visible.
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'bt-conf-cwd-'));
     try {
-      await group(PERF_CHECKS, { cwd });
+      await group(PERF_CHECKS, { cwd }, {}, true);
     } finally {
       // The server's handle on its working directory goes a moment after it.
       for (let i = 0; i < 20; i++) {
@@ -1015,7 +1149,7 @@ async function runFeatures(kind, log = console.log) {
   return results;
 }
 
-module.exports = { runFeatures, EXIT_NOTE, IDLE_NOTE, STOPPED_NOTE, RESTORE_TEXT, transcript, exec, transcriptWhen, restart };
+module.exports = { runFeatures, selected, EXIT_NOTE, IDLE_NOTE, STOPPED_NOTE, RESTORE_TEXT, transcript, exec, transcriptWhen, restart };
 
 if (require.main === module) {
   const kind = process.argv[2] || 'rust';

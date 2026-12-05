@@ -200,6 +200,12 @@ Ctrl+C" attribute it may have inherited (a parent started with
 `CREATE_NEW_PROCESS_GROUP`, some launchers and CI runners): without that,
 Ctrl+C never reached it.
 
+A further Ctrl+C while the server is stopping changes nothing: the stop
+under way goes on to its end and the exit code stays 0. (The listeners for
+it are kept until the process ends; with none left, Windows would end the
+process on the spot — exit code 0xC000013A — in the middle of the final
+snapshot. The harness's F16 found exactly that.)
+
 ## The UI page
 
 - **Development** (debug build): `GET /` reads `../src/ui.html` from disk on
@@ -270,9 +276,12 @@ and a free port — the real config directory and port 17337 are never touched.
   a shell that cannot be started; and the process itself — starts that must
   be refused (invalid TOML, empty token, port taken), Ctrl+C (exit 0, final
   snapshot, no shell left, the tabs back at the next start), Ctrl+C in the
-  middle of a restore, Ctrl+C with a client that has stopped reading.
+  middle of a restore (seen to arrive while sessions still answer 503), a
+  burst of Ctrl+C while the server is stopping, Ctrl+C with a client that
+  has stopped reading while its shell prints MiBs (seen by a second client).
   Ctrl+C is delivered for real, by `ctrl-c.ps1` (attach to the server's
-  console, `GenerateConsoleCtrlEvent`).
+  console, `GenerateConsoleCtrlEvent`); for the moments that matter the
+  helper is armed ahead of time and fires within milliseconds.
 - `shells.js` (W01–W08) — a server configured with Windows PowerShell 5.1
   and one with cmd.exe: Japanese from the Unicode console API, as UTF-8
   bytes from native programs (`type`, `findstr`, a child cmd), typed into
