@@ -199,6 +199,7 @@ fn bind(addr: &str) -> std::io::Result<(tokio::net::TcpListener, std::net::TcpLi
 
 fn main() {
     answer_launch_probe();
+    browser_terminal::update::spawn::answer_internal_modes();
     let args = parse_args().unwrap_or_else(|e| fail(e));
     if let Some(cap) = args.dev_trim_scrollback {
         trim_stdin(cap);
