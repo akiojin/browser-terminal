@@ -154,20 +154,35 @@ pub struct ShellCommand {
 /// quotes on purpose, so it survives command-line quoting untouched.
 pub const POWERSHELL_UTF8_INIT: &str = "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new()";
 
-fn is_powershell(program: &str) -> bool {
+/// Run once inside a cmd.exe session at start (`/K`): makes the console
+/// code page UTF-8, for the same reason (Issue #73). In cmd the setting
+/// stays for the session; nothing there puts it back, as PowerShell does.
+pub const CMD_UTF8_INIT: &str = "chcp 65001>nul";
+
+/// The program's file name without `.exe`, lower case.
+fn shell_stem(program: &str) -> String {
     let name = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
-    let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    stem == "pwsh" || stem == "powershell"
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
 /// Arguments for the session shell on Windows. The Node server passes
-/// `-NoLogo`; PowerShell additionally gets the UTF-8 output setting.
+/// `-NoLogo` to whatever the shell is; here PowerShell (7 and Windows
+/// PowerShell 5.1) and cmd.exe get their UTF-8 output setting instead
+/// (cmd has no use for `-NoLogo`).
 pub fn windows_shell_args(program: &str) -> Vec<String> {
-    if is_powershell(program) {
-        ["-NoLogo", "-NoExit", "-Command", POWERSHELL_UTF8_INIT].map(String::from).to_vec()
-    } else {
-        vec!["-NoLogo".to_string()]
+    match shell_stem(program).as_str() {
+        "pwsh" | "powershell" => ["-NoLogo", "-NoExit", "-Command", POWERSHELL_UTF8_INIT].map(String::from).to_vec(),
+        "cmd" => ["/K", CMD_UTF8_INIT].map(String::from).to_vec(),
+        _ => vec!["-NoLogo".to_string()],
     }
+}
+
+/// The program as it goes onto the command line: with backslashes.
+/// Windows opens `C:/Windows/System32/cmd.exe` all the same, but the
+/// program reads its own command line — and cmd.exe takes the `/Windows…`
+/// of a forward-slash path for switches, prints a syntax error and exits.
+pub fn windows_program_path(program: &str) -> String {
+    program.replace('/', "\\")
 }
 
 /// Resolve the Windows shell like `resolveWindowsShellPath` in
@@ -216,6 +231,7 @@ pub fn shell_command(config_shell: Option<&str>) -> ShellCommand {
             |p| std::path::Path::new(p).exists(),
             std::env::var("SystemRoot").ok().as_deref(),
         );
+        let program = windows_program_path(&program);
         let args = windows_shell_args(&program);
         ShellCommand { program, args }
     } else {
@@ -322,7 +338,52 @@ mod tests {
             let args = windows_shell_args(program);
             assert_eq!(args, ["-NoLogo", "-NoExit", "-Command", POWERSHELL_UTF8_INIT], "{program}");
         }
-        assert_eq!(windows_shell_args("C:\\Windows\\System32\\cmd.exe"), ["-NoLogo"]);
+        // Windows PowerShell 5.1, by its stock path, in any spelling.
+        for program in [
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "C:/Windows/System32/WindowsPowerShell/v1.0/PowerShell.EXE",
+        ] {
+            assert_eq!(windows_shell_args(program)[3], POWERSHELL_UTF8_INIT, "{program}");
+        }
+    }
+
+    #[test]
+    fn a_forward_slash_path_goes_onto_the_command_line_with_backslashes() {
+        assert_eq!(windows_program_path("C:/Windows/System32/Cmd.EXE"), "C:\\Windows\\System32\\Cmd.EXE");
+        assert_eq!(windows_program_path("C:\\Windows/System32\\cmd.exe"), "C:\\Windows\\System32\\cmd.exe");
+        assert_eq!(windows_program_path("//server/share/pwsh.exe"), "\\\\server\\share\\pwsh.exe");
+        // Nothing to change: as it is.
+        assert_eq!(windows_program_path("powershell"), "powershell");
+        assert_eq!(windows_program_path("C:\\Program Files\\PowerShell\\7\\pwsh.exe"), "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+        assert_eq!(windows_program_path(""), "");
+    }
+
+    #[test]
+    fn cmd_gets_the_utf8_code_page() {
+        for program in ["C:\\Windows\\System32\\cmd.exe", "cmd", "CMD.EXE", "C:/Windows/System32/cmd.exe"] {
+            assert_eq!(windows_shell_args(program), ["/K", CMD_UTF8_INIT], "{program}");
+        }
+        // As one argument it reaches cmd quoted, which /K takes as the
+        // command; the redirection keeps "Active code page: 65001" off the
+        // screen.
+        assert_eq!(CMD_UTF8_INIT, "chcp 65001>nul");
+    }
+
+    #[test]
+    fn a_shell_that_is_neither_gets_what_the_node_server_passes() {
+        // Not PowerShell, not cmd — including names that merely contain
+        // them, a directory called cmd.exe, and no name at all.
+        for program in [
+            "C:\\tools\\nu.exe",
+            "C:\\Program Files\\Git\\bin\\bash.exe",
+            "C:\\tools\\pwsh-preview.exe",
+            "C:\\tools\\mycmd.exe",
+            "C:\\cmd.exe\\shell.exe",
+            "cmd.exe.bak",
+            "",
+        ] {
+            assert_eq!(windows_shell_args(program), ["-NoLogo"], "{program}");
+        }
     }
 
     #[test]

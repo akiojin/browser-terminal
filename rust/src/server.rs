@@ -18,7 +18,8 @@
 
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
-use crate::coordinator::{client_channel, AttachTarget, Coordinator, ExecOutcome, Outbound, ReopenError};
+use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, Outbound, ReopenError};
+use crate::perf::{perf_line, PerfLog, MAX_PERF_BODY_BYTES};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -77,6 +78,69 @@ pub struct AppState {
     /// served before that.
     pub ready: Arc<AtomicBool>,
     pub audit: Option<AuditLog>,
+    /// Where `POST /perf` appends; `None`: the route answers 500, as an
+    /// unwritable file does.
+    pub perf: Option<PerfLog>,
+    /// Where the output of a client that stopped reading waits (see
+    /// [`crate::outbox`]).
+    pub backlog: BacklogDir,
+    /// The WebSocket connections being served.
+    pub sockets: Sockets,
+}
+
+/// How long the end of the server waits for the socket tasks to deliver
+/// what is queued and close: the grace a client that does not read gets,
+/// the closing frame, and a moment more.
+pub const SOCKET_DRAIN_TIMEOUT: Duration =
+    Duration::from_millis(CLOSING_GRACE.as_millis() as u64 + CLOSE_FRAME_TIMEOUT.as_millis() as u64 + 1000);
+
+/// Counts the WebSocket connections being served, so that the end of the
+/// server can wait until they are done.
+#[derive(Clone, Default)]
+pub struct Sockets(Arc<SocketsInner>);
+
+#[derive(Default)]
+struct SocketsInner {
+    open: std::sync::atomic::AtomicUsize,
+    none_left: tokio::sync::Notify,
+}
+
+/// One connection being served; dropping it says the connection is done.
+struct OpenSocket(Sockets);
+
+impl Sockets {
+    fn enter(&self) -> OpenSocket {
+        self.0.open.fetch_add(1, Ordering::AcqRel);
+        OpenSocket(self.clone())
+    }
+
+    /// How many connections are being served.
+    pub fn open(&self) -> usize {
+        self.0.open.load(Ordering::Acquire)
+    }
+
+    /// Resolves when no connection is being served.
+    pub async fn drained(&self) {
+        loop {
+            let waiting = self.0.none_left.notified();
+            tokio::pin!(waiting);
+            // Registered before the look: a connection that ends between
+            // the look and the wait is not missed.
+            waiting.as_mut().enable();
+            if self.open() == 0 {
+                return;
+            }
+            waiting.await;
+        }
+    }
+}
+
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        if self.0 .0.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0 .0.none_left.notify_waiters();
+        }
+    }
 }
 
 impl AppState {
@@ -306,6 +370,39 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         }
     }
 
+    // POST /perf — the page's performance snapshots (it sends them only
+    // with ?perf=1). Each one is appended as a JSON line to perf.log in
+    // the config directory (BT-006 FR-15), stamped with the server's
+    // clock. No session is involved: it answers before the restore too.
+    if method == Method::POST && path == "/perf" {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        // A declared length over the limit is refused unread, and so is a
+        // body that turns out longer than it said (or said nothing).
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if declared > MAX_PERF_BODY_BYTES as u64 {
+            return empty(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_PERF_BODY_BYTES).await else {
+            return empty(StatusCode::PAYLOAD_TOO_LARGE);
+        };
+        let body = if bytes.is_empty() { Some(json!({})) } else { serde_json::from_slice(&bytes).ok() };
+        let Some(Value::Object(body)) = body else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let line = perf_line(&crate::coordinator::now_rfc3339(), &body);
+        return match &state.perf {
+            Some(log) if log.append(line).await => send_json(StatusCode::OK, &json!({ "ok": true })),
+            _ => empty(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+    }
+
     // ---- Past sessions (BT-003 FR-30) ----
     // Closed tabs: kept, listed here, never restored on their own. Like
     // every route that shows or touches sessions: the token first, then
@@ -461,7 +558,13 @@ async fn ws_upgrade(
     };
     let coordinator = state.coordinator.clone();
     let audit = state.audit.clone();
-    upgrade.on_upgrade(move |socket| serve_socket(socket, coordinator, target, audit))
+    let backlog = state.backlog.clone();
+    // Counted from here: the connection exists before its task first runs.
+    let open = state.sockets.enter();
+    upgrade.on_upgrade(move |socket| async move {
+        serve_socket(socket, coordinator, target, audit, backlog).await;
+        drop(open);
+    })
 }
 
 /// How long the closing frame may take before the socket is just dropped.
@@ -533,16 +636,22 @@ fn parse_text_frame(text: &str) -> ClientFrame {
     ClientFrame::Input(text.as_bytes().to_vec())
 }
 
-async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: AttachTarget, audit: Option<AuditLog>) {
+async fn serve_socket(
+    mut socket: WebSocket,
+    coordinator: Coordinator,
+    target: AttachTarget,
+    audit: Option<AuditLog>,
+    backlog: BacklogDir,
+) {
     // What this connection is typing, for the audit log: completed lines
     // of TEXT-frame input (binary frames are not recorded — BT-006 FR-9).
     let mut typed = LineAudit::default();
-    let (tx, mut outbound) = client_channel();
+    let (tx, mut outbound) = client_channel_in(&backlog, MAX_CLIENT_BACKLOG_BYTES);
     let overflow = outbound.overflow_signal();
     let closing = outbound.closing_signal();
-    // Set when the client is given up on because it does not read (dropped
-    // for its backlog, or not done in time after a `Close`): nothing more
-    // is sent to it — not even a close frame.
+    // Set when the client is given up on (what waits for it could not be
+    // kept on disk, or it was not done in time after a `Close`): nothing
+    // more is sent to it — not even a close frame.
     let mut stalled = false;
     // Set when the coordinator queues `Close`: by when the rest of the
     // queue must have been delivered.
@@ -553,8 +662,8 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
     let attached = coordinator.attach(target, tx).await;
     loop {
         tokio::select! {
-            // The coordinator gave up on this client: its backlog passed
-            // the limit (a reader that stopped reading). Drop it.
+            // This client was given up on: what waits for it could not be
+            // kept (its backlog file failed). Drop it.
             _ = overflow.raised() => { stalled = true; break }
             _ = closing.raised(), if deadline.is_none() => {
                 deadline = Some(tokio::time::Instant::now() + CLOSING_GRACE);
@@ -567,7 +676,7 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
                     Some(Outbound::Close) | None => break,
                 };
                 // A send to a client that stopped reading can wait forever.
-                // What ends it — the overflow signal, or the deadline that
+                // What ends it — the failure signal, or the deadline that
                 // starts when its session is deleted — is watched here too:
                 // this loop does not get back to its own select while the
                 // send is pending.
@@ -631,6 +740,7 @@ async fn serve_socket(mut socket: WebSocket, coordinator: Coordinator, target: A
 mod tests {
     use super::*;
     use crate::coordinator::CoreConfig;
+    use crate::disk::DiskQueue;
     use crate::pty::{EventSink, KillHandle, Pty, PtyBackend, PtyEvent, ShellCommand, SpawnSpec};
     use std::io::{Read, Write};
     use std::sync::Mutex;
@@ -662,6 +772,28 @@ mod tests {
             self.0.lock().unwrap().push(sink);
             Ok(Box::new(QuietPty))
         }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_server_can_wait_for_the_open_connections() {
+        let sockets = Sockets::default();
+        // None open: nothing to wait for.
+        tokio::time::timeout(Duration::from_secs(5), sockets.drained()).await.expect("no connection");
+        let first = sockets.enter();
+        let second = sockets.enter();
+        assert_eq!(sockets.open(), 2);
+        assert!(tokio::time::timeout(Duration::from_millis(50), sockets.drained()).await.is_err());
+        drop(first);
+        assert!(tokio::time::timeout(Duration::from_millis(50), sockets.drained()).await.is_err(), "one is still open");
+        // The last one ends while somebody waits.
+        let waiter = tokio::spawn({
+            let sockets = sockets.clone();
+            async move { sockets.drained().await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("drained").unwrap();
+        assert_eq!(sockets.open(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -701,13 +833,16 @@ mod tests {
             version: "test",
             ready: Arc::new(AtomicBool::new(true)),
             audit: None,
+            perf: None,
+            backlog: BacklogDir::temporary(),
+            sockets: Sockets::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await });
 
         // A session whose scrollback is REPLAY bytes, with nobody attached.
-        let (tx, first) = client_channel();
+        let (tx, first) = crate::coordinator::client_channel();
         let attached = coordinator.attach(AttachTarget::New { name: None }, tx).await.expect("session");
         coordinator.detach(attached.session.clone(), attached.client);
         drop(first);
@@ -779,6 +914,7 @@ mod tests {
         addr: std::net::SocketAddr,
         ready: Arc<AtomicBool>,
         backend: Arc<QuietBackend>,
+        dir: PathBuf,
     }
 
     async fn test_server(api_enabled: bool, ready: bool) -> TestServer {
@@ -795,6 +931,8 @@ mod tests {
             backend.clone(),
         );
         let ready = Arc::new(AtomicBool::new(ready));
+        let dir = std::env::temp_dir().join(format!("bt-server-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
         let state = Arc::new(AppState {
             cfg: Config {
                 port: 0,
@@ -812,11 +950,14 @@ mod tests {
             version: "test",
             ready: ready.clone(),
             audit: None,
+            perf: Some(PerfLog::in_dir(&dir, DiskQueue::start())),
+            backlog: BacklogDir::temporary(),
+            sockets: Sockets::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await });
-        TestServer { addr, ready, backend }
+        TestServer { addr, ready, backend, dir }
     }
 
     impl TestServer {
@@ -919,6 +1060,118 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn perf_snapshots_are_appended_to_the_config_directory() {
+        // Before the restore as well: no session is involved.
+        let server = test_server(false, false).await;
+        let log = server.dir.join("perf.log");
+        let auth = "Authorization: Bearer t\r\n";
+
+        // The token first, whatever the body.
+        assert_eq!(server.status("POST", "/perf", "", r#"{"kind":"bt-perf"}"#).await, 401);
+        assert_eq!(server.status("POST", "/perf?token=wrong", "", "{}").await, 401);
+        assert!(!log.exists());
+
+        // The page's way: the token in the query string.
+        assert_eq!(
+            server.request("POST", "/perf?token=t", "", r#"{"kind":"bt-perf","n":1}"#).await,
+            (200, r#"{"ok":true}"#.to_string())
+        );
+        assert_eq!(server.post("/perf", r#"{"z":1,"a":"日本語"}"#).await.0, 200);
+        // An empty body is an empty snapshot (readJsonBody).
+        assert_eq!(server.post("/perf", "").await.0, 200);
+
+        // What is not a JSON object is refused and writes nothing.
+        for bad in ["[1,2,3]", "42", "null", "\"text\"", "true", "{", "{\"a\":1}x", "\u{feff}{}"] {
+            assert_eq!(server.post("/perf", bad).await.0, 400, "{bad}");
+        }
+        // Over 64 KiB: refused.
+        let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(70 * 1024));
+        assert_eq!(server.post("/perf", &big).await.0, 413);
+        // Exactly at the limit is fine.
+        let fits = format!(r#"{{"pad":"{}"}}"#, "x".repeat(64 * 1024 - 10));
+        assert_eq!(fits.len(), 64 * 1024);
+        assert_eq!(server.post("/perf", &fits).await.0, 200);
+        // Other methods are not this route.
+        assert_eq!(server.status("GET", "/perf", auth, "").await, 404);
+        assert_eq!(server.status("DELETE", "/perf", auth, "").await, 404);
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(text.ends_with('\n'));
+        let stamp = |line: &str| {
+            let rest = line.strip_prefix("{\"server_ts\":\"").expect("the stamp comes first");
+            let (ts, rest) = rest.split_once('"').unwrap();
+            chrono::DateTime::parse_from_rfc3339(ts).expect("RFC 3339");
+            rest.to_string()
+        };
+        assert_eq!(stamp(lines[0]), r#","kind":"bt-perf","n":1}"#);
+        assert_eq!(stamp(lines[1]), r#","z":1,"a":"日本語"}"#);
+        assert_eq!(stamp(lines[2]), "}");
+        assert!(stamp(lines[3]).starts_with(r#","pad":"xxx"#));
+        // No shell was started for any of it.
+        assert!(server.backend.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn perf_answers_500_when_the_log_cannot_be_written() {
+        let server = test_server(false, true).await;
+        // A directory where the file should be: appends fail.
+        std::fs::create_dir_all(server.dir.join("perf.log")).unwrap();
+        assert_eq!(server.post("/perf", r#"{"kind":"bt-perf"}"#).await.0, 500);
+        // The checks before the write are unchanged.
+        assert_eq!(server.status("POST", "/perf", "", "{}").await, 401);
+        assert_eq!(server.post("/perf", "[]").await.0, 400);
+        // It recovers once the file can be written.
+        std::fs::remove_dir(server.dir.join("perf.log")).unwrap();
+        assert_eq!(server.post("/perf", r#"{"kind":"bt-perf"}"#).await.0, 200);
+        // The server itself is unharmed.
+        assert_eq!(server.get("/sessions").await.0, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_perf_body_that_lies_about_its_length_or_stops_halfway_is_not_written() {
+        let server = test_server(false, true).await;
+        let addr = server.addr;
+        let log = server.dir.join("perf.log");
+        // Declares 100 bytes, sends 10, and goes away.
+        tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            write!(
+                stream,
+                "POST /perf?token=t HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 100\r\n\r\n{{\"kind\":1,"
+            )
+            .unwrap();
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        })
+        .await
+        .unwrap();
+        // No declared length, chunked, more than the limit.
+        let status = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            write!(stream, "POST /perf?token=t HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+            // Exactly one byte past the limit and then nothing more: the
+            // server has read all of it when it answers, so its close
+            // cannot become a reset that costs the client the answer.
+            let chunk = "y".repeat(16 * 1024);
+            for _ in 0..4 {
+                write!(stream, "{:x}\r\n{chunk}\r\n", chunk.len()).unwrap();
+            }
+            stream.write_all(b"1\r\ny\r\n").unwrap();
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            response.split(' ').nth(1).and_then(|code| code.parse::<u16>().ok())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, Some(413));
+        // The server still answers, and nothing was written.
+        assert_eq!(server.post("/perf", "{}").await.0, 200);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_agent_api_creates_types_and_reads_back() {
         let server = test_server(true, true).await;
         // The token: a header, or `token` in a POST body — a POST does not
@@ -963,13 +1216,25 @@ mod tests {
         assert_eq!(server.get("/api/transcript").await.0, 404);
 
         // A shell that exits closes its tab (BT-003 FR-32): the session is
-        // a past session from then on, and the agent API has no such
-        // session. (410 is for an open tab without a shell.)
+        // a past session from then on. Nothing can be typed into it (404;
+        // 410 is for an open tab without a shell), but its kept history is
+        // still read (BT-006 FR-23, Issue #82).
         (server.backend.0.lock().unwrap()[0])(PtyEvent::Exited);
         assert_eq!(server.post("/api/exec", &exec).await.0, 404);
-        assert_eq!(server.get(&format!("/api/transcript?session={id}&since=2")).await.0, 404);
+        let (status, body) = server.get(&format!("/api/transcript?session={id}&since=2")).await;
+        assert_eq!(status, 200);
+        assert!(
+            body.starts_with(&format!(
+                r#"{{"session":"{id}","name":"agent","seq":3,"alive":false,"text":"PS> echo hi\r\nhi\r\n"#
+            )),
+            "{body}"
+        );
         let (_, past) = server.get("/past-sessions").await;
         assert!(past.contains(&format!(r#""id":"{id}""#)), "{past}");
+        // Deleted for good: no such session anywhere.
+        assert_eq!(server.status("DELETE", &format!("/past-sessions/{id}"), "Authorization: Bearer t
+", "").await, 200);
+        assert_eq!(server.get(&format!("/api/transcript?session={id}")).await.0, 404);
     }
 
     #[test]
