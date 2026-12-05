@@ -16,12 +16,14 @@
 //! * [`permit`] — the handover permit, and the commit as a
 //!   compare-and-swap of the selection record
 //! * [`process`] — a process named by pid and creation time
+//! * [`http`] — fetching over HTTPS with the system's own stack
 //! * [`job`] — the Job a process was started in, and the Job the product owns
 //! * [`spawn`] — starting a successor that is neither a child nor in the
 //!   predecessor's Job (WMI mediator + relay)
 //! * [`verdict`] — the four stages, judging and settling kept apart
 
 pub mod check;
+pub mod http;
 pub mod job;
 pub mod journal;
 pub mod lock;

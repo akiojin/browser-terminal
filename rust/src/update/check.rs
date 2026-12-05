@@ -245,4 +245,77 @@ mod tests {
         let checked = check(&memory, API, &installed("0.5.0", Channel::Stable), &[]).unwrap();
         assert_eq!(checked, Checked::Refused { version: v("0.5.1"), why: Refusal::NoTrustedSignature });
     }
+
+    /// The whole way over real HTTP (the system's stack, a server on this
+    /// machine): check, then stage — and the three ways a release can be
+    /// wrong on the wire (BT-002 AC-2), each ending with the install as
+    /// it was.
+    #[cfg(windows)]
+    #[test]
+    fn over_real_http_a_good_release_is_staged_and_a_bad_one_changes_nothing() {
+        use super::super::http::tests::with_a_server::{ok, serve};
+        use super::super::http::System;
+        use super::super::stage::testing::Install;
+        use super::super::stage::{stage, StageError};
+        use bt_install::selection::Slot;
+
+        let binary: Vec<u8> = (0..150_000u32).map(|n| (n % 241) as u8).collect();
+        let exe = format!("browser-terminal-0.5.1-{TARGET}.exe");
+        let manifest = serde_json::to_vec_pretty(&manifest_json("0.5.1", binary.len() as u64, &sha256_hex(&binary))).unwrap();
+        let system = System { plain_loopback: true, timeout_ms: 5_000 };
+        let here = installed("0.5.0", Channel::Stable);
+
+        // `wrong`: what is wrong with this release.
+        let run = |wrong: &str| -> (Install, Result<Checked, String>, Option<Result<Slot, StageError>>) {
+            let manifest_sent = if wrong == "manifest tampered" { String::from_utf8(manifest.clone()).unwrap().replace("0.5.0-rc.1", "0.4.0-rc.1").into_bytes() } else { manifest.clone() };
+            let sig = signature_file(&manifest, &[if wrong == "signed by a stranger" { 9 } else { KEY }]);
+            let binary_sent = if wrong == "download truncated" { binary[..100_000].to_vec() } else { binary.clone() };
+            // The truncated download is cut by the server mid-body: it
+            // announces the full length.
+            let binary_head = ok(&binary);
+            let answers = vec![
+                ("/dl/exe", binary_head, binary_sent),
+                ("/dl/manifest", ok(&manifest_sent), manifest_sent.clone()),
+                ("/dl/sig", ok(&sig), sig.clone()),
+            ];
+            // The API answer needs the server's address: a first server
+            // for the files, a second for the API.
+            let (files, _) = serve(answers);
+            let entry = release_json(
+                "v0.5.1",
+                false,
+                false,
+                &[(&exe, &format!("{files}/dl/exe"), binary.len() as u64), ("browser-terminal-0.5.1.manifest.json", &format!("{files}/dl/manifest"), manifest_sent.len() as u64), ("browser-terminal-0.5.1.manifest.json.sig", &format!("{files}/dl/sig"), sig.len() as u64)],
+            );
+            let api_body = entry.to_string().into_bytes();
+            let (api, _) = serve(vec![("/repos/akiojin/browser-terminal/releases/latest", ok(&api_body), api_body.clone())]);
+            let install = Install::new();
+            let checked = check(&system, &api, &here, &keys());
+            let staged = match &checked {
+                Ok(Checked::Available { offer, url }) => Some(stage(&install.0, &offer.artifact, url, &system, &|_| true).map(|s| s.slot)),
+                _ => None,
+            };
+            (install, checked, staged)
+        };
+
+        let (install, _, staged) = run("nothing");
+        assert!(matches!(staged, Some(Ok(Slot::C))), "{staged:?}");
+        assert_eq!(std::fs::read(bt_install::layout::product_path(&install.0, Slot::C)).unwrap(), binary);
+
+        let untouched = Install::new().files();
+        let (install, checked, staged) = run("signed by a stranger");
+        assert_eq!(checked.unwrap(), Checked::Refused { version: v("0.5.1"), why: Refusal::NoTrustedSignature });
+        assert!(staged.is_none());
+        assert_eq!(install.files(), untouched);
+
+        let (install, checked, staged) = run("manifest tampered");
+        assert!(matches!(checked.unwrap(), Checked::Refused { why: Refusal::BadSignature { .. }, .. }));
+        assert!(staged.is_none());
+        assert_eq!(install.files(), untouched);
+
+        let (install, checked, staged) = run("download truncated");
+        assert!(matches!(checked.unwrap(), Checked::Available { .. }));
+        assert!(matches!(&staged, Some(Err(StageError::Download(why))) if why.contains("broke off after 100000 of 150000 bytes")), "{staged:?}");
+        assert_eq!(install.files(), untouched);
+    }
 }
