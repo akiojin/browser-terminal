@@ -2,7 +2,7 @@
 // Rust server, verdicts side by side.
 //
 //   node run.js                 everything, both servers
-//   node run.js --only protocol | persistence | ui | scrollback
+//   node run.js --only protocol | persistence | ui | features | shells | heavy | scrollback
 //   node run.js --server rust   only the Rust side (what CI runs: the Node
 //                               reference needs node-pty and stays local);
 //                               the cross-implementation checks are skipped
@@ -23,6 +23,9 @@ const { runProtocol } = require('./protocol');
 const { runUi } = require('./ui');
 const { runScrollbackParity } = require('./scrollback-parity');
 const { runPersistence, runRoundTrip, runPastDowngrade } = require('./persistence');
+const { runFeatures } = require('./features');
+const { runShells } = require('./shells');
+const { runHeavy } = require('./heavy');
 const { runSelftest } = require('./selftest');
 
 const OUT_DIR = path.join(__dirname, 'out');
@@ -33,7 +36,7 @@ function cell(r) {
   return r.verdict === 'PASS' ? 'PASS (unexpected)' : '**FAIL**';
 }
 
-function table(title, node, rust) {
+function table(title, node, rust, everyNote = false) {
   const lines = [`### ${title}`, '', '| # | Check | Node (reference) | Rust |', '|---|---|---|---|'];
   for (const [i, n] of node.entries()) {
     const r = rust[i];
@@ -43,7 +46,7 @@ function table(title, node, rust) {
   for (const [i, n] of node.entries()) {
     const r = rust[i];
     for (const [who, x] of [['Node', n], ['Rust', r]]) {
-      if (x && x.detail && (x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once|this server has no past sessions|shell pid|reopened as|2 tabs restored)/.test(x.detail))) {
+      if (x && x.detail && (everyNote || x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once|this server has no past sessions|shell pid|reopened as|2 tabs restored)/.test(x.detail))) {
         notes.push(`- ${x.id} ${who}: ${x.detail.split('\n')[0]}`);
       }
     }
@@ -52,7 +55,7 @@ function table(title, node, rust) {
   return lines.join('\n');
 }
 
-const SUITES = ['protocol', 'persistence', 'ui', 'scrollback'];
+const SUITES = ['protocol', 'persistence', 'ui', 'features', 'shells', 'heavy', 'scrollback'];
 const SERVERS = ['node', 'rust', 'both'];
 
 function usage(problem) {
@@ -131,6 +134,9 @@ async function main() {
     ['protocol', 'Protocol checks (HTTP + WebSocket, agent API, audit log)', runProtocol],
     ['persistence', 'Persistence and restore (the real store path, real restarts)', runPersistence],
     ['ui', 'UI checks (Playwright, headless, the real ui.html)', runUi],
+    ['features', 'Feature checks (past-session transcript, /perf, idle timeout, config keys, wire cases, start and stop of the process)', runFeatures],
+    ['shells', 'Shell checks (Windows PowerShell 5.1 and cmd.exe: Japanese output, #73)', runShells],
+    ['heavy', 'Heavy checks (large output, a client that stops reading, resize storm, restore of a long history — AT-PTY-2)', runHeavy],
   ]) {
     if (!want(name)) continue;
     const res = { node: [], rust: [] };
@@ -143,7 +149,7 @@ async function main() {
     }
     // With only one side collected, the table still shows it.
     const rows = res.node.length ? res.node : res.rust;
-    if (rows.length) sections.push(table(title, rows.map((r, i) => res.node[i] || { ...r, verdict: null }), res.rust));
+    if (rows.length) sections.push(table(title, rows.map((r, i) => res.node[i] || { ...r, verdict: null }), res.rust, ['features', 'shells', 'heavy'].includes(name)));
 
     // The store across implementations (BT-003 NFR-2, BT-008 FR-15): needs both.
     if (name === 'persistence' && server === 'both') await attempt('store round trip', async () => {
@@ -177,7 +183,10 @@ async function main() {
       ? `Node (reference): ${count('node')}` +
         `, ${all.filter((r) => r.who === 'node' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`
       : 'Node (reference): not run',
-    kinds.includes('rust') ? `Rust: ${count('rust')}` : 'Rust: not run',
+    kinds.includes('rust')
+      ? `Rust: ${count('rust')}` +
+        `, ${all.filter((r) => r.who === 'rust' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`
+      : 'Rust: not run',
     ...(both.length ? [`Node+Rust together: ${count('both')}`] : []),
     unexpected.length ? `UNEXPECTED: ${unexpected.map((r) => `${r.id}(${r.who})`).join(', ')}` : 'no unexpected verdicts',
   ].join(' · ');
