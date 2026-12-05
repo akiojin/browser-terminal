@@ -2535,7 +2535,7 @@ function renderTabs() {
     closeEl.className = "tclose";
     closeEl.textContent = "×";
     closeEl.setAttribute("aria-label", "Close " + label);
-    closeEl.tabIndex = s.id === stopId ? 0 : -1; // Delete on a focused tab closes any tab
+    closeEl.tabIndex = -1; // not a tab stop: by keyboard, Delete on the focused tab closes it
     closeEl.title = pastSupported
       ? "Close this tab: ends the session (it is kept in Past sessions)"
       : "Close this tab: ends the session";

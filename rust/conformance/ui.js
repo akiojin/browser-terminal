@@ -398,6 +398,11 @@ const UI_CHECKS = [
       // The attach did not take the focus away from the tab strip (the
       // steal was the leak's second half).
       assertEq(await focusedTab(), id, 'the focused tab after a keyboard switch');
+      // One tab stop for the whole strip: the selected tab. The other
+      // tabs are reached by the arrow keys, and no × is a stop of its own.
+      const stops = await page.evaluate(() => Array.from(document.querySelectorAll('#tabs *'))
+        .filter((el) => el.tabIndex >= 0).map((el) => [el.className, el.dataset.id || null]));
+      assertEq(stops, [['tab active', id]], 'the tab stops in the tab strip');
 
       // The strip by arrow keys: the focus moves without switching, Enter
       // selects. Nothing of it reaches a terminal either.
