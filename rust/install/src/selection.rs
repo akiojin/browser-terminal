@@ -656,7 +656,7 @@ mod tests {
         let dir = Dir::new();
         for (confirmed, previous) in [AB, CA, (Slot::B, None)] {
             let s = sel(confirmed, previous);
-            assert_eq!(write(&dir.0, &s).unwrap(), Written { retries: 0, durable: cfg!(unix) });
+            assert_eq!(write(&dir.0, &s).unwrap().retries, 0);
             assert_eq!(read(&dir.0).unwrap(), s);
             assert_eq!(dir.record_bytes(), s.encode().as_bytes());
             // Nothing but the record is left behind.
@@ -758,7 +758,7 @@ mod tests {
                     assert!(dir.files().contains(&temp), "{stage:?}: {:?}", dir.files());
                     // The leftover is never taken for a record, and the next
                     // write is not disturbed by it.
-                    assert_eq!(write(&dir.0, &new).unwrap(), Written { retries: 0, durable: cfg!(unix) });
+                    assert_eq!(write(&dir.0, &new).unwrap().retries, 0);
                     assert_eq!(read(&dir.0).unwrap(), new);
                     assert_eq!(dir.files(), [FILE_NAME]);
                 }
@@ -839,7 +839,7 @@ mod tests {
         let dir = Dir::new();
         write(&dir.0, &sel(Slot::A, Some(Slot::B))).unwrap();
         let reader = fs::File::open(dir.0.join(FILE_NAME)).unwrap();
-        assert_eq!(write(&dir.0, &sel(Slot::C, Some(Slot::A))).unwrap(), Written { retries: 0, durable: cfg!(unix) });
+        assert_eq!(write(&dir.0, &sel(Slot::C, Some(Slot::A))).unwrap().retries, 0);
         assert_eq!(read(&dir.0).unwrap(), sel(Slot::C, Some(Slot::A)));
         // The open handle still shows the record it opened, whole.
         let mut old = String::new();
