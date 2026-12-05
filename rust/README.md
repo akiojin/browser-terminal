@@ -1,4 +1,4 @@
-# browser-terminal — Rust implementation (Phase 1, slices 1 and 2, UI slice)
+# browser-terminal — Rust implementation (Phase 1; Phase 2: launcher and selection record)
 
 The server core of the Rust replacement (v0.5.0): a local HTTP/WebSocket
 server that runs real shells on PTYs and serves the repo's `src/ui.html`
@@ -44,6 +44,16 @@ directory and a free port.
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
 | `osc7` | Working-directory reports from the shell. |
+| `install` | The product's side of the install: how it was launched (the launcher's environment variables), the launch probe, the housekeeping at start. |
+| `launcher_swap` | Replacing the launcher's entry binaries, one at a time, and recovering from an interrupted replacement. |
+
+Two more crates in the same workspace (`cargo build` / `cargo test` cover
+all three):
+
+| Crate | What it is |
+|---|---|
+| `launcher` (`bt-launcher`) | The fixed launcher: `bt` and `btw.exe`. Std only. |
+| `install` (`bt-install`) | What the launcher and the product share: the install layout, the launcher-to-product contract, the selection record. Std only, no dependencies. |
 
 Multiple sessions are supported: the coordinator keeps a keyed collection
 and every command names its session.
@@ -231,9 +241,133 @@ Exit codes of `run.js`: 0 all verdicts as expected, 1 an unexpected verdict,
 2 the run itself broke (the partial results are still written to the report,
 marked incomplete).
 
+## Launcher, slots and the selection record (BT-001; Phase 2, first part)
+
+Task brief: `PHASE2-LAUNCHER-TASK.md`. Spikes: S1, S3, S4 on
+`feature/rust-phase05-spikes`.
+
+```
+<install>/bt(.exe)                         console launcher
+<install>/btw.exe                          Windows only: GUI-subsystem launcher
+<install>/slots/{a,b,c}/browser-terminal(.exe)
+<install>/selection                        the selection record
+<install>/launcher.log                     launch traces, append-only
+<install>/launcher-swap.lock               empty; held during a launcher replacement
+```
+
+### The selection record (`install/src/selection.rs`)
+
+Two lines, each ended by a line feed: the confirmed slot, then the previous
+slot (empty when there is none) — `a\nb\n`, `a\n\n`. Anything else is
+malformed and an error: nothing is trimmed (no CR, no spaces, no `-`), and
+a record without its final line feed is a record cut short.
+
+- **Writing** (`selection::write`): the whole content into
+  `selection.tmp.<pid>` in the same directory, flushed, then renamed over
+  `selection` — on Windows with POSIX semantics
+  (`FileRenameInfoEx`, `REPLACE_IF_EXISTS | POSIX_SEMANTICS`), so an open
+  reader does not block it; on a file system without that, the classic
+  replacing rename. The rename is retried 10 times / 1800 ms, on errors 5,
+  32 and 33 only. Still refused then: `Err`, the record is what it was.
+- **Reading** (`selection::read`): on Windows the name can be absent for a
+  few milliseconds inside a rename, so "not found" is read again, on the
+  schedule used for sharing violations: 8 times / 1300 ms (20, 40, 80, 160,
+  250, … ms). A record that is really missing costs that long. Elsewhere a
+  rename is atomic for lookups and nothing is retried. Every reader has to
+  use `read`; `read_once` is one bare observation.
+- **The slot rules** as functions: `free_slots` (where a candidate may be
+  written), `committed(candidate)`, `rolled_back()`.
+- **Leftovers**: a writer killed before its rename leaves its temporary
+  file. The launcher never removes anything; the product does at its start
+  (`sweep_temp_files`, files older than a minute).
+
+### The launcher (`launcher/`)
+
+283 lines, std only, no network, no async runtime. It reads the record,
+starts the confirmed version, starts the previous one **only if the system
+refuses to create the confirmed process**, and passes arguments and the exit
+code through. It interprets no argument and never starts a second version
+after one has started — a crash or a non-zero exit is the product's result.
+
+| | Unix `bt` | Windows `bt.exe` | Windows `btw.exe` |
+|---|---|---|---|
+| how it gets out of the way | becomes the product (`execv`) | waits, relays stdio and the exit code | starts the product (no window, no stdio) and exits 0 |
+| Ctrl+C | inherited "ignore" is reset before the exec | inherited "ignore" is cleared; `bt.exe` itself survives Ctrl+C / Ctrl+Break to pass on the product's exit code | inherited "ignore" is cleared |
+
+What the product is told (environment): `BT_LAUNCHER_VERSION`,
+`BT_LAUNCHER_ENTRY` (`bt` / `btw`), `BT_LAUNCH_ID`, `BT_LAUNCH_SLOT`,
+`BT_LAUNCH_REASON` (`confirmed`, or
+`previous:confirmed-refused:os_error=<n>`).
+
+The launcher's own exit codes — everything else is the product's:
+
+| code | meaning |
+|---|---|
+| 125 | the selection record is missing, unreadable or malformed; nothing was started |
+| 126 | the system refused to create every version the record allows; nothing was started |
+
+`launcher.log` (next to the launcher, append-only, never read to decide
+anything) gets one line before each attempt, one for a refusal, and on
+Windows one for the start and one for the exit:
+
+```
+2026-12-05T13:12:06.080Z launcher=0.5.0 entry=bt pid=55908 id=1a2465550bf-da64 phase=before slot=a reason=confirmed
+```
+
+Never the arguments. Nobody trims this file yet.
+
+### The launch probe
+
+`browser-terminal --launch-probe <file>` (first argument, exactly one
+value) writes what the launcher told it to `<file>` and exits 0 — no
+config, no bind, no shell. Since the launcher interprets nothing,
+`bt --launch-probe <file>` is how an entry binary is checked without
+starting the product for real (`install::probe_entry`).
+
+### Replacing the launcher (`--replace-launcher`)
+
+```
+bt --replace-launcher <dir with the new bt / btw.exe> [--expect-launcher-version <v>]
+```
+
+One entry at a time (`btw.exe` first), the procedure spike S4 proved with
+its three rules — see the head of `src/launcher_swap.rs`. In short: refuse
+while the other entry does not start the product or has a pending `.old`;
+rename the entry to `.old`, copy the new build, start the product through
+it (probe), remove `.old`. A new build that does not start the product is
+taken out again. `.old` that cannot be removed because the old entry is
+still running (always the case for `bt.exe` when the command runs through
+it) is a completed replacement; a later start removes the file.
+
+At its start (after the bind, off the serving path) the product finishes
+what a killed replacement left: an entry with `.old` that starts the
+product is kept and `.old` removed; one that does not is removed and `.old`
+put back. Both the command and this recovery hold `launcher-swap.lock`.
+
+### Tests
+
+- `install`: the format (every malformed shape), the slot rules, cut-off
+  writes at each stage, the write limit under an exclusive holder (Windows),
+  one writer against six readers, the sweep.
+- `launcher/tests/e2e.rs`: the real `bt` / `btw.exe` starting a stand-in
+  product (`launcher/tests/stub/`, a real program that reports what it was
+  given and can exit with a code, crash or wait) — arguments, exit codes,
+  stdio, every kind of refusal, no second start, record errors, launches
+  during commits, a real Ctrl+C in a real console (Windows).
+- `tests/launcher_e2e.rs`: nothing stood in for — the real launcher, the
+  real product in a slot. Two launcher builds with different versions are
+  built by the test itself (`cargo build -p bt-launcher` with
+  `BT_LAUNCHER_BUILD_VERSION`, into `target/launcher-test-builds/`).
+  Replacement complete, through the entry being replaced, while the old
+  entry runs a product, killed at each of the five stages for each entry
+  (debug builds: `BT_DEBUG_SWAP_DIE_AT=<entry>:<stage>` ends the command
+  there), and the recovery at the product's start.
+
 ## Development-only flags
 
 - `--dev-trim-scrollback <cap>` — trim stdin to stdout and exit (parity check).
+- `BT_DEBUG_SWAP_DIE_AT=<entry>:<stage>` (debug builds only) — end
+  `--replace-launcher` at that stage (tests).
 
 (`--dev-restore-from` of slice 1 is gone: restoring is what a normal start
 does, from the store in the config directory.)
@@ -249,7 +383,10 @@ where both were run.
 
 ## Not in this slice
 
-The updater and trial mode, the session guard, the tray and autostart, the
-launcher/slots, the tabs UI, `/perf`, the idle timeout
+The updater and trial mode (check, stage, trial start, the four-step
+verdict — nothing writes the selection record yet except tests), the
+session guard, the tray and autostart, the two-sided launch record (BT-001
+rules A–C) and the relay, installing (nothing creates the layout above
+outside the tests), trimming `launcher.log`, `/perf`, the idle timeout
 (`idle_timeout_minutes` is read by the Node server only), and the POSIX PTY
 (the crate builds a stub there, so on Linux and macOS no shell can start).
