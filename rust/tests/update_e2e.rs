@@ -1058,7 +1058,8 @@ fn a_candidate_that_never_answers_is_ended_and_the_old_version_resumes() {
     let (code, answer) = world.apply();
     assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
     wait_for("the old version to resume", Duration::from_secs(90), || host.output().contains("update: service resumed as v0.5.0"));
-    assert!(host.output().contains("update: not applied: the candidate was not ready"), "{}", host.output());
+    assert!(host.output().contains("update: not applied: the candidate was not ready"), "{}
+candidate: {}", host.output(), world.trial_log());
     assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD));
     assert_eq!(world.sessions(), before);
     assert_eq!(world.shell_starts(), 4);

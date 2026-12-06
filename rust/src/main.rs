@@ -97,8 +97,15 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+/// Set in a candidate on trial: the install whose `update/trial.log`
+/// takes the reason when it cannot go on (it has no console).
+static ON_TRIAL_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 fn fail(message: impl std::fmt::Display) -> ! {
     eprintln!("{message}");
+    if let Some(install) = ON_TRIAL_IN.get() {
+        trial::log(install, &format!("cannot go on: {message}"));
+    }
     std::process::exit(1);
 }
 
@@ -333,7 +340,10 @@ async fn serve(args: Args) {
             fail("--trial works only from an installed copy (<install>/slots/<a|b|c>/browser-terminal)");
         };
         match lock::begin_trial(&installed.dir) {
-            Ok(Some(held)) => trial_lock = Some(held),
+            Ok(Some(held)) => {
+                trial_lock = Some(held);
+                let _ = ON_TRIAL_IN.set(installed.dir.clone());
+            }
             Ok(None) => fail("another candidate is on trial in this install"),
             Err(e) => fail(format!("cannot take the trial lock: {e}")),
         }
@@ -379,7 +389,10 @@ async fn serve(args: Args) {
     let reading = cfg.persist_sessions.then(|| store::read_store(&store_file));
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
-    let (listener, port_hold) = bind(&addr).unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
+    // A candidate is started the moment its predecessor has let go of the
+    // port: it asks for a moment rather than once.
+    let bound = if on_trial { bind_again(&addr).await } else { bind(&addr) };
+    let (listener, port_hold) = bound.unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
     let mut port_hold = Some(port_hold);
 
     // Where the output of a client that stopped reading waits (BT-006
