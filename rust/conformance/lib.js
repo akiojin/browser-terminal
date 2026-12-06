@@ -156,6 +156,8 @@ async function startServer(kind, {
   }
   // windowsHide: with no inherited stdio the server gets a console of its
   // own (CREATE_NO_WINDOW) — the one interruptServer sends Ctrl+C to.
+  // (Taken before the process exists: anything it starts is younger.)
+  const spawnedAt = Date.now();
   const child = spawn(cmd, args, { env, cwd: cwd || dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
@@ -164,7 +166,7 @@ async function startServer(kind, {
   const exited = new Promise((r) => child.on('exit', (code, signal) => { exitInfo = { code, signal }; r(exitInfo); }));
   child.on('error', (e) => { out += `\nspawn error: ${e.message}`; exitInfo = exitInfo || { code: -1 }; });
   const s = {
-    kind, dir, port, home, cwd: cwd || dir, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
+    kind, dir, port, home, cwd: cwd || dir, token: TOKEN, child, spawnedAt, exited, output: () => out, base: `http://127.0.0.1:${port}`,
     startup: { statuses: [], firstList: null },
     exitInfo: () => exitInfo,
   };
