@@ -120,6 +120,40 @@ pub fn pty_probe(backend: &dyn PtyBackend, timeout: Duration) -> bool {
     found
 }
 
+/// The orphan rule (FR-31): nobody serves — the predecessor is gone and
+/// this candidate is not confirmed. Before it leaves, the candidate
+/// starts the confirmed version through the fixed entry and waits until
+/// it answers. The selection record is not touched. Returns the pid that
+/// answers.
+///
+/// The caller has given up the port and the trial lock before this: the
+/// version it starts needs both.
+pub fn return_to_confirmed(install: &Path, args: &[String], address: &str, token: &str) -> Result<u32, String> {
+    let entry = install.join(bt_install::layout::ENTRY_FILES[0]);
+    let spec = super::spawn::Spec {
+        program: entry.to_string_lossy().into_owned(),
+        args: args.to_vec(),
+        // The launcher says how it started the product; what this
+        // process was told about its own start does not carry over.
+        env: std::env::vars().filter(|(name, _)| !name.starts_with("BT_LAUNCH")).collect(),
+        current_dir: std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+    };
+    let mediator = std::env::current_exe().map_err(|e| e.to_string())?;
+    super::spawn::start_successor(&mediator, &spec, &install.join(UPDATE_DIR).join("return.spec.json"))
+        .map_err(|e| format!("the confirmed version could not be started: {e}"))?;
+    let me = std::process::id() as u64;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        let Ok(reply) = super::local::request(address, "GET", "/version", token, None, Duration::from_secs(2)) else { continue };
+        let pid = reply.json().and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64));
+        if let Some(pid) = pid.filter(|pid| reply.status == 200 && *pid != me) {
+            return Ok(pid as u32);
+        }
+    }
+    Err("the confirmed version was started but did not answer within 30 s".to_string())
+}
+
 /// What the server answers with while this process is on trial.
 #[derive(Debug)]
 pub struct TrialState {

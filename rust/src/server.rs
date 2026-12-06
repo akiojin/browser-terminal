@@ -86,6 +86,12 @@ pub struct AppState {
     pub backlog: BacklogDir,
     /// The WebSocket connections being served.
     pub sockets: Sockets,
+    /// Set in a candidate started on trial (BT-002 FR-20): while it is on
+    /// trial only `/version` and its ready report answer.
+    pub trial: Option<Arc<crate::update::trial::TrialState>>,
+    /// The install this product runs from, for the update endpoints;
+    /// `None` when it is not an installed copy.
+    pub update: Option<Arc<crate::update::resident::UpdateHost>>,
 }
 
 /// How long the end of the server waits for the socket tasks to deliver
@@ -146,6 +152,10 @@ impl Drop for OpenSocket {
 impl AppState {
     fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    fn on_trial(&self) -> bool {
+        self.trial.as_ref().is_some_and(|trial| trial.on_trial())
     }
 }
 
@@ -298,6 +308,52 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     // Not before the restore at start has been executed (after the token
     // check: an unauthorized caller learns nothing about the state).
     let not_ready = || empty(StatusCode::SERVICE_UNAVAILABLE);
+
+    // A candidate on trial (BT-002 FR-20): which version it is, and its
+    // ready report. Everything else is 503 — saying that an update is
+    // under way, so that a page keeps its session id and asks again.
+    if state.on_trial() {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        if method == Method::GET && path == "/version" {
+            return send_json(StatusCode::OK, &VersionInfo { name: "browser-terminal", version: state.version, pid: std::process::id() });
+        }
+        if method == Method::GET && path == crate::update::handover::TRIAL_ROUTE {
+            if let Some(trial) = &state.trial {
+                return send_json(StatusCode::OK, &trial.report);
+            }
+        }
+        return updating();
+    }
+
+    // ---- Updates (BT-002 FR-11): the host is asked, the host does it ----
+    if path.starts_with("/update/") {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        use crate::update::resident;
+        let host = state.update.as_deref();
+        if method == Method::GET && path == "/update/status" {
+            return send_json(StatusCode::OK, &resident::status(host).await);
+        }
+        if method == Method::POST && (path == "/update/check" || path == "/update/apply") {
+            let Some(host) = host else {
+                return send_json(StatusCode::CONFLICT, &json!({ "state": "error", "error": "not an installed copy: there is nothing to update" }));
+            };
+            if !state.ready() {
+                return not_ready();
+            }
+            let (code, answer) = if path == "/update/check" {
+                resident::check(host, &state.cfg).await
+            } else {
+                let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+                resident::apply(host, &state.cfg, &state.coordinator, &body).await
+            };
+            return send_json(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &answer);
+        }
+        return empty(StatusCode::NOT_FOUND);
+    }
 
     // GET / — the UI page (or the token form, with 401, when unauthorized)
     if method == Method::GET && path == "/" {
@@ -852,6 +908,8 @@ mod tests {
             perf: None,
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
+            trial: None,
+            update: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -970,6 +1028,8 @@ mod tests {
             perf: Some(PerfLog::in_dir(&dir, DiskQueue::start())),
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
+            trial: None,
+            update: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

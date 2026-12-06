@@ -18,8 +18,11 @@
 //! * [`permit`] — the handover permit, and the commit as a
 //!   compare-and-swap of the selection record
 //! * [`process`] — a process named by pid and creation time
+//! * [`cli`] — `browser-terminal update …`: the command line asks, the host does
+//! * [`handover`] — the predecessor's side: the candidate on trial, then the permit
 //! * [`http`] — fetching over HTTPS with the system's own stack
 //! * [`job`] — the Job a process was started in, and the Job the product owns
+//! * [`resident`] — what the host's local endpoint does when asked to apply
 //! * [`spawn`] — starting a successor that is neither a child nor in the
 //!   predecessor's Job (WMI mediator + relay)
 //! * [`trial`] — the candidate's side: on trial, then committing itself
@@ -27,6 +30,8 @@
 
 pub mod build;
 pub mod check;
+pub mod cli;
+pub mod handover;
 pub mod http;
 pub mod job;
 pub mod journal;
@@ -36,6 +41,7 @@ pub mod manifest;
 pub mod permit;
 pub mod process;
 pub mod release;
+pub mod resident;
 pub mod spawn;
 pub mod stage;
 pub mod trial;

@@ -319,6 +319,9 @@ pub enum Command {
     FinalSaved { saved: bool },
     /// The handover did not happen: take up service again.
     UpdateResume { reply: oneshot::Sender<()> },
+    /// The old host is about to give up its port: every attached page is
+    /// told that this is an update, and its connection is closed.
+    UpdateDisconnect { reply: oneshot::Sender<()> },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -1431,6 +1434,14 @@ impl Core {
                 self.update_resume();
                 let _ = reply.send(());
             }
+            Command::UpdateDisconnect { reply } => {
+                for session in &mut self.sessions {
+                    session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
+                    session.broadcast(&Outbound::Close);
+                    session.clients.clear();
+                }
+                let _ = reply.send(());
+            }
             Command::Shutdown { reply } => {
                 self.shutdown();
                 let _ = reply.send(());
@@ -1494,6 +1505,12 @@ impl Coordinator {
     /// The handover did not happen: take up service again.
     pub async fn update_resume(&self) {
         self.ask(|reply| Command::UpdateResume { reply }).await;
+    }
+
+    /// Tell every attached page that this is an update, and close its
+    /// connection (BT-002 FR-32).
+    pub async fn update_disconnect(&self) {
+        self.ask(|reply| Command::UpdateDisconnect { reply }).await;
     }
 
     fn send(&self, cmd: Command) {

@@ -19,6 +19,12 @@
 //!   (Started from the slot without arguments, the server also puts an
 //!   interrupted replacement's earlier launcher back — in the background
 //!   after the bind; its `install: …` line says whether that worked.)
+//! * `--trial <order>` — start as the candidate of an update (BT-002): on
+//!   trial, changing nothing, until the predecessor hands over. Only the
+//!   updater starts the product this way.
+//! * `update status | check | apply [--end-sessions <ticket>]` — ask the
+//!   running product about updates (see `browser_terminal::update::cli`).
+//!   It has to be the first argument.
 //! * `--dev-trim-scrollback <cap>` — DEVELOPMENT ONLY. Trim stdin to stdout
 //!   with the scrollback algorithm and exit (Node/Rust parity check,
 //!   BT-003 NFR-1).
@@ -41,7 +47,11 @@ use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTa
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
-use browser_terminal::{config, install, launcher_swap, pty, scrollback, store, VERSION};
+use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, ServiceOutcome};
+use browser_terminal::update::resident::{HandoverRequest, UpdateHost, LAUNCHER_COMPAT};
+use browser_terminal::update::trial::{Candidate, Ending, TrialState};
+use browser_terminal::update::{build, handover, lock, now_ms, trial};
+use browser_terminal::{config, install, launcher_swap, pty, scrollback, store};
 use bt_install::layout;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
@@ -55,11 +65,20 @@ struct Args {
     dev_trim_scrollback: Option<usize>,
     replace_launcher: Option<PathBuf>,
     expect_launcher_version: Option<String>,
+    /// `--trial <order>`: this process is the candidate of an update.
+    trial: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args =
-        Args { config: None, ui: None, dev_trim_scrollback: None, replace_launcher: None, expect_launcher_version: None };
+        Args {
+        config: None,
+        ui: None,
+        dev_trim_scrollback: None,
+        replace_launcher: None,
+        expect_launcher_version: None,
+        trial: None,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -71,6 +90,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--replace-launcher" => args.replace_launcher = Some(value()?.into()),
             "--expect-launcher-version" => args.expect_launcher_version = Some(value()?),
+            "--trial" => args.trial = Some(value()?.into()),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -229,6 +249,7 @@ fn bind(addr: &str) -> std::io::Result<(tokio::net::TcpListener, std::net::TcpLi
 fn main() {
     answer_launch_probe();
     browser_terminal::update::spawn::answer_internal_modes();
+    browser_terminal::update::cli::answer_update_command();
     let args = parse_args().unwrap_or_else(|e| fail(e));
     if let Some(cap) = args.dev_trim_scrollback {
         trim_stdin(cap);
@@ -246,10 +267,89 @@ fn main() {
     runtime.block_on(serve(args))
 }
 
-async fn serve(args: Args) {
+/// Bind `addr`, trying again for a moment: the port a candidate just gave
+/// back is free a moment after its process is gone.
+async fn bind_again(addr: &str) -> std::io::Result<(tokio::net::TcpListener, std::net::TcpListener)> {
+    let mut last = None;
+    for _ in 0..100 {
+        match bind(addr) {
+            Ok(bound) => return Ok(bound),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(last.expect("at least one attempt"))
+}
 
-    let cfg_path = args.config.unwrap_or_else(config::default_config_path);
-    let loaded = config::load_or_create(&cfg_path)
+/// The install this product runs from, and what this process is in it.
+struct Installed {
+    dir: PathBuf,
+    slot: bt_install::selection::Slot,
+    /// The lock this process holds: the trial lock (a candidate) or the
+    /// host lock (ordinary service). `None`: another instance of the same
+    /// install is the host.
+    lock: Option<lock::Held>,
+}
+
+fn stamp() -> String {
+    now_ms().to_string()
+}
+
+/// How the serving ended.
+enum Stop {
+    /// Ctrl+C, or the listener failed.
+    Asked(std::io::Result<()>),
+    /// The permit is issued: the next version takes over.
+    HandedOver,
+    /// A candidate that was not confirmed.
+    GaveUp { why: String, predecessor_gone: bool },
+}
+
+async fn serve(args: Args) {
+    let version = build::version();
+    let cfg_path = args.config.clone().unwrap_or_else(config::default_config_path);
+
+    // Who is alive in this install decides first (BT-002 FR-22). A
+    // candidate takes the trial lock before anything else and keeps it; an
+    // ordinary start leaves at once while a trial is under way, and closes
+    // the runs nobody is carrying out any more when nobody is alive.
+    let mut installed = install::current_install().map(|(dir, slot)| Installed { dir, slot, lock: None });
+    let mut candidate = None;
+    if let Some(order_file) = &args.trial {
+        let Some(installed) = installed.as_mut() else {
+            fail("--trial works only from an installed copy (<install>/slots/<a|b|c>/browser-terminal)");
+        };
+        match lock::begin_trial(&installed.dir) {
+            Ok(Some(held)) => installed.lock = Some(held),
+            Ok(None) => fail("another candidate is on trial in this install"),
+            Err(e) => fail(format!("cannot take the trial lock: {e}")),
+        }
+        let order = trial::read_order(order_file, installed.slot).unwrap_or_else(|e| fail(e));
+        candidate = Some(Candidate::new(installed.dir.clone(), installed.slot, order));
+    } else if let Some(installed) = installed.as_mut() {
+        match lock::ordinary_start(&installed.dir) {
+            Ok(lock::Start::Withdraw) => {
+                println!("an update is being tried in this install; this start does nothing");
+                std::process::exit(0);
+            }
+            Ok(lock::Start::AlreadyServing) => {
+                println!("update: another instance of this install is its host; this one applies no updates")
+            }
+            Ok(lock::Start::Serve { host, .. }) => {
+                installed.lock = Some(host);
+                match handover::settle_at_start(&installed.dir, installed.slot, &stamp()) {
+                    Ok(settled) => settled.lines.iter().for_each(|line| println!("{line}")),
+                    Err(e) => eprintln!("update: the update record could not be read: {e}"),
+                }
+            }
+            Err(e) => eprintln!("update: the install's locks cannot be used: {e}"),
+        }
+    }
+    let on_trial = candidate.is_some();
+
+    // A candidate neither creates nor changes the config (FR-18): without
+    // one there is no trial.
+    let loaded = if on_trial { config::load_existing(&cfg_path) } else { config::load_or_create(&cfg_path) }
         .unwrap_or_else(|e| fail(format!("failed to load config {}: {e}", cfg_path.display())));
     if loaded.created {
         eprintln!("created config at {}", cfg_path.display());
@@ -266,15 +366,19 @@ async fn serve(args: Args) {
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let (listener, port_hold) = bind(&addr).unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
+    let mut port_hold = Some(port_hold);
 
     // Where the output of a client that stopped reading waits (BT-006
     // FR-25). What a server that did not get to stop (a crash, a kill)
     // left there is removed: its connections are gone, nobody can ask for
     // it. A running server's files — one started with another config file
     // in this directory — are told apart by the lock it holds, and stay.
-    // Only after the bind — a start that is refused changes nothing.
+    // Only after the bind — a start that is refused changes nothing. A
+    // candidate on trial removes nothing: that waits for the commit.
     let backlog = BacklogDir::in_config_dir(&config_dir);
-    backlog.remove_orphans();
+    if !on_trial {
+        backlog.remove_orphans();
+    }
 
     // Ctrl+C is taken over before the first shell exists as well: from the
     // moment a shell runs, an interrupt must lead to `shutdown`, never to
@@ -293,70 +397,230 @@ async fn serve(args: Args) {
             scrollback_cap: cfg.scrollback_bytes,
             machine: config::resolve_machine_label(&cfg),
             home: config::home_dir(),
-            store: cfg.persist_sessions.then(|| StoreTarget::new(store_file, disk.clone())),
+            store: cfg.persist_sessions.then(|| StoreTarget::new(store_file.clone(), disk.clone())),
             audit: Some(audit.clone()),
         },
         pty::native_backend(),
     );
 
-    println!("browser-terminal v{VERSION} listening on http://{addr}/?token=<redacted>");
+    println!("browser-terminal v{version} listening on http://{addr}/?token=<redacted>");
     println!("config: {}", cfg_path.display());
     if cfg.api_enabled {
         println!("agent API: enabled");
     }
     // How this process was launched (the launcher's version; a start from
     // the previous generation says so and why — BT-001 FR-8, FR-9).
-    for line in install::LaunchInfo::from_env().map(|launch| launch.startup_lines()).unwrap_or_default() {
+    let launch = install::LaunchInfo::from_env();
+    for line in launch.as_ref().map(|launch| launch.startup_lines()).unwrap_or_default() {
         println!("{line}");
     }
-    // What the launcher leaves to the product: only now, after the bind (a
+    // What the launcher leaves to the product: only after the bind (a
     // start that is refused has changed nothing), and off the serving
-    // path — checking an entry starts processes.
-    if let Some((install_dir, _slot)) = install::current_install() {
-        std::thread::spawn(move || {
-            for line in install::startup_housekeeping(&install_dir) {
-                println!("{line}");
+    // path — checking an entry starts processes. A candidate does it once
+    // it is committed.
+    let install_dir = installed.as_ref().map(|installed| installed.dir.clone());
+    let keep_house = move || {
+        if let Some(install_dir) = install_dir {
+            std::thread::spawn(move || {
+                for line in install::startup_housekeeping(&install_dir) {
+                    println!("{line}");
+                }
+            });
+        }
+    };
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let (gave_up_tx, mut gave_up) = tokio::sync::mpsc::channel::<(String, bool)>(1);
+    let mut trial_state = None;
+    if let Some(candidate) = candidate.clone() {
+        // On trial (BT-002 FR-16 – FR-21): the restore stays a plan, no
+        // shell is started, nothing of the user's is written. What this
+        // process found goes into its ready report.
+        println!(
+            "update: on trial for {} -> {} (run {})",
+            candidate.order.from_version, candidate.order.to_version, candidate.order.run_id
+        );
+        let pty_ok = tokio::task::spawn_blocking(|| {
+            trial::pty_probe(pty::native_backend().as_ref(), std::time::Duration::from_secs(10))
+        })
+        .await
+        .unwrap_or(false);
+        let state = Arc::new(TrialState::new(
+            &candidate.order,
+            candidate.process,
+            trial::store_report(reading.as_ref()),
+            pty_ok,
+            browser_terminal::update::job::ambient(),
+        ));
+        trial_state = Some(state.clone());
+        build::die_at("candidate:ready");
+        // From here to the commit — or to giving up — on a thread of its
+        // own; then, in this order (FR-29): the selection record is on
+        // disk and read back (the commit did that), the restore is
+        // executed, and only then service opens and saves are allowed.
+        let (coordinator, ready, backlog) = (coordinator.clone(), ready.clone(), backlog.clone());
+        let (store_file, persist) = (store_file.clone(), cfg.persist_sessions);
+        tokio::spawn(async move {
+            let trial_run = candidate.clone();
+            let ending = tokio::task::spawn_blocking(move || trial_run.run()).await;
+            match ending {
+                Ok(Ending::Committed(committed)) => {
+                    println!("update: committed; the selection record is now {:?}", committed.selection.encode().trim());
+                    let (install_dir, run_id) = (candidate.install.clone(), candidate.order.run_id.clone());
+                    let _ = handover::record_commit_reached(&install_dir, &run_id, &stamp());
+                    // The host lock, next to the trial lock this process
+                    // keeps; both for as long as the process lives.
+                    if let Ok(Some(host)) = lock::become_host(&install_dir) {
+                        std::mem::forget(host);
+                    }
+                    build::die_at("candidate:before-restore");
+                    // The predecessor is gone: what it saved last is what
+                    // is restored. Exactly once.
+                    let reading = persist.then(|| store::read_store(&store_file));
+                    if coordinator.begin_restore(reading).await.is_ok() {
+                        backlog.remove_orphans();
+                        ready.store(true, Ordering::Release);
+                        state.open_service();
+                        let _ = handover::record_committed(&install_dir, &run_id, &stamp());
+                        println!("update: now serving as v{}", build::version());
+                        keep_house();
+                    }
+                }
+                Ok(Ending::GaveUp { why, predecessor_gone }) => {
+                    let _ = gave_up_tx.send((why, predecessor_gone)).await;
+                }
+                Err(e) => {
+                    let _ = gave_up_tx.send((e.to_string(), false)).await;
+                }
+            }
+        });
+    } else {
+        keep_house();
+        // The executing half of the restore, exactly once. It is queued
+        // here, before the first request can be served, so it runs ahead
+        // of anything a client can cause; `ready` turns only when it has
+        // been executed, and until then sessions answer 503.
+        let restored = coordinator.begin_restore(reading);
+        tokio::spawn({
+            let ready = ready.clone();
+            async move {
+                if restored.await.is_ok() {
+                    ready.store(true, Ordering::Release);
+                }
             }
         });
     }
 
-    // The executing half of the restore, exactly once. It is queued here,
-    // before the first request can be served, so it runs ahead of anything
-    // a client can cause; `ready` turns only when it has been executed, and
-    // until then sessions answer 503.
-    let ready = Arc::new(AtomicBool::new(false));
-    let restored = coordinator.begin_restore(reading);
-    tokio::spawn({
-        let ready = ready.clone();
-        async move {
-            if restored.await.is_ok() {
-                ready.store(true, Ordering::Release);
-            }
-        }
+    let (handover_tx, mut handover_rx) = tokio::sync::mpsc::channel::<HandoverRequest>(1);
+    let update_host = installed.as_ref().map(|installed| {
+        Arc::new(UpdateHost::new(
+            installed.dir.clone(),
+            installed.slot,
+            // A candidate is the host from its commit on.
+            on_trial || installed.lock.as_ref().is_some_and(|held| held.name == lock::HOST_LOCK),
+            launch.as_ref().map(|_| LAUNCHER_COMPAT),
+            handover_tx,
+        ))
     });
-
     let sockets = Sockets::default();
     let state = Arc::new(AppState {
-        cfg,
+        cfg: cfg.clone(),
         coordinator: coordinator.clone(),
-        ui: args.ui.map(UiSource::File).unwrap_or_else(UiSource::default_for_build),
-        version: VERSION,
+        ui: args.ui.clone().map(UiSource::File).unwrap_or_else(UiSource::default_for_build),
+        version,
         ready,
         audit: Some(audit),
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
         backlog: backlog.clone(),
         sockets: sockets.clone(),
+        trial: trial_state.clone(),
+        update: update_host,
     });
-    let serve = axum::serve(listener, router(state)).into_future();
-    let served = tokio::select! {
-        result = serve => result,
-        _ = &mut interrupt => Ok(()),
+
+    // What the candidate of a handover is started with, after `--trial`.
+    let mut candidate_args = Vec::new();
+    for (flag, value) in [("--config", &args.config), ("--ui", &args.ui)] {
+        if let Some(value) = value {
+            candidate_args.extend([flag.to_string(), value.to_string_lossy().into_owned()]);
+        }
+    }
+    let address = browser_terminal::update::local::address(&cfg.bind, cfg.port);
+
+    type Serving = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+    let mut serving: Serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
+    let stop = loop {
+        let request = tokio::select! {
+            result = &mut serving => break Stop::Asked(result),
+            _ = &mut interrupt => break Stop::Asked(Ok(())),
+            Some((why, predecessor_gone)) = gave_up.recv() => break Stop::GaveUp { why, predecessor_gone },
+            Some(request) = handover_rx.recv() => request,
+        };
+        // An update handover (BT-004 FR-13): the sessions are saved and
+        // their shells have ended. The pages are told, the port is given
+        // up, and the candidate is started on trial.
+        let installed = installed.as_ref().expect("update requests come from an installed copy");
+        println!("update: handing over to v{} (run {})", request.to_version, request.run_id);
+        // The answer to the request that asked for this goes out first.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        coordinator.update_disconnect().await;
+        let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, sockets.drained()).await;
+        // Whatever was saved is on disk before the candidate reads it.
+        let flushing = disk.clone();
+        let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
+        serving = Box::pin(std::future::pending());
+        port_hold = None;
+        let plan = handover::Plan {
+            install: installed.dir.clone(),
+            own_slot: installed.slot,
+            staged: request.staged,
+            run_id: request.run_id.clone(),
+            from_version: version.to_string(),
+            to_version: request.to_version,
+            address: address.clone(),
+            token: cfg.token.clone(),
+            candidate_args: candidate_args.clone(),
+            timing: browser_terminal::update::verdict::TIMING,
+        };
+        let handed = tokio::task::spawn_blocking(move || {
+            let mut journal = Journal::open(&plan.install, &stamp()).map_err(|e| format!("the update record cannot be read: {e}"))?;
+            handover::hand_over(&plan, &mut journal)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match handed {
+            Ok(_) => break Stop::HandedOver,
+            Err(why) => {
+                // Not handed over: this version stays. The port again, a
+                // shell for every tab again, and the outcome on record.
+                eprintln!("update: not applied: {why}");
+                let (listener, hold) =
+                    bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
+                port_hold = Some(hold);
+                serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
+                coordinator.update_resume().await;
+                let (install_dir, run_id) = (installed.dir.clone(), request.run_id);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut journal) = Journal::open(&install_dir, &stamp()) {
+                        let _ = journal.update(&run_id, now_ms(), |run| {
+                            run.phase = Phase::Closed;
+                            run.service_outcome = ServiceOutcome::Running;
+                            run.recovery_outcome = RecoveryOutcome::Recovered;
+                        });
+                    }
+                })
+                .await;
+                println!("update: service resumed as v{version}");
+            }
+        }
     };
+    let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
+
     // Stop the shells before the process goes, on every path: a session
     // must not outlive the server that owns it. `shutdown` runs after a
     // restore still in progress (the coordinator handles its commands one
     // at a time), takes the final snapshot of the sessions, and answers
-    // only after the shells have been killed.
+    // only after the shells have been killed. (On trial there are no
+    // sessions and nothing is saved: the restore was never executed.)
     coordinator.shutdown().await;
     // The clients have been queued the note and the close. Give the socket
     // tasks the time to deliver them — and what a client had not read yet
@@ -369,13 +633,30 @@ async fn serve(args: Args) {
     let _ = tokio::task::spawn_blocking(move || disk.flush()).await;
     // This server's backlog files go with it: the connections they were
     // kept for have ended, or were given their time above.
-    backlog.remove_own();
+    if !still_on_trial {
+        backlog.remove_own();
+    }
     // Only now is the port given up: a successor that could bind before
     // the snapshot is on disk would restore the store as it was before it,
     // and its first save would then replace the snapshot.
+    drop(serving);
     drop(port_hold);
-    if let Err(e) = served {
-        fail(format!("server error: {e}"));
+    match stop {
+        Stop::Asked(Err(e)) => fail(format!("server error: {e}")),
+        Stop::Asked(Ok(())) | Stop::HandedOver => std::process::exit(0),
+        Stop::GaveUp { why, predecessor_gone } => {
+            eprintln!("update: this candidate was not confirmed: {why}");
+            if let Some(installed) = installed.filter(|_| predecessor_gone) {
+                // The orphan rule (FR-31): nobody serves. The trial is
+                // over — the lock and the port are given back — and the
+                // confirmed version is started and waited for.
+                drop(installed.lock);
+                match trial::return_to_confirmed(&installed.dir, &candidate_args, &address, &cfg.token) {
+                    Ok(pid) => println!("update: the confirmed version answers again (pid {pid})"),
+                    Err(e) => eprintln!("update: {e}"),
+                }
+            }
+            std::process::exit(1);
+        }
     }
-    std::process::exit(0);
 }
