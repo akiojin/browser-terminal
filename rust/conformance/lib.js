@@ -103,7 +103,7 @@ function writePosixHome(home) {
 // check can assert that no shorter list was ever served.
 async function startServer(kind, {
   restore = false, api = false, dir = null, port = null, shell = POSIX_SHELL, envShell = POSIX_SHELL,
-  config = [], rawConfig = null, prepare = null, cwd = null, wait = true,
+  config = [], rawConfig = null, prepare = null, cwd = null, wait = true, env: extraEnv = {},
 } = {}) {
   const fresh = dir === null;
   if (fresh) {
@@ -139,7 +139,7 @@ async function startServer(kind, {
   // BT_CONF_DIR reaches the session shells through the server's
   // environment, so a check can `cd $env:BT_CONF_DIR` with an ASCII-only
   // command whatever the temp path looks like.
-  const env = { ...process.env, BT_NO_TRAY: '1', BT_CONF_DIR: dir };
+  const env = { ...process.env, BT_NO_TRAY: '1', BT_CONF_DIR: dir, ...extraEnv };
   if (POSIX) {
     const locale = process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8';
     Object.assign(env, {

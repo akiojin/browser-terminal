@@ -586,6 +586,12 @@ impl ClientRx {
         OverflowSignal(self.shared.clone())
     }
 
+    /// How many bytes wait for this client, in memory and on disk.
+    pub fn waiting_bytes(&self) -> u64 {
+        let state = self.shared.state.lock().unwrap();
+        (state.live + state.on_attach) as u64 + state.spill.as_ref().map_or(0, Spill::unread)
+    }
+
     /// A handle on this client's closing signal, usable while the queue
     /// itself is being read.
     pub fn closing_signal(&self) -> ClosingSignal {
@@ -611,6 +617,7 @@ impl Drop for ClientRx {
 /// attach was refused). What is queued before the `Close` is still to be
 /// delivered, in order — but the task must not wait for a peer that does
 /// not read: it gets a deadline from this moment on.
+#[derive(Clone)]
 pub struct ClosingSignal(Arc<Shared>);
 
 impl ClosingSignal {
@@ -623,6 +630,7 @@ impl ClosingSignal {
 
 /// Tells the socket task that its client was given up on: what waits for
 /// it could not be kept (its backlog file failed).
+#[derive(Clone)]
 pub struct OverflowSignal(Arc<Shared>);
 
 impl OverflowSignal {

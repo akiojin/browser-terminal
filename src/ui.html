@@ -2103,6 +2103,38 @@ function headerControlFocused() {
 // on the server compares it to see whether the user has moved on.
 let attachGen = 0;
 
+// --- delivery that goes on where it stopped (BT-006 FR-26) -------------------
+// A server that can do it (the Rust server) numbers the frames it sends:
+// it says so with {"type":"stream","from":N} as the first frame of a
+// connection. The page counts the frames, tells the server how far it got
+// ({"type":"ack","seq":N}), and after a broken connection asks to go on
+// from its count (/ws?...&client=<id>&since=N). The server then sends
+// what follows — no replay, and the screen is kept as it is. A server
+// that does not know any of this (the Node server) ignores the two
+// parameters and the acks, and sends no "stream" frame: everything is as
+// before.
+const streamClient = (() => {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+})();
+let streamSession = null;  // the session the count belongs to; null: no count to go on from
+let streamSeq = 0;         // frames received on the numbered stream
+let streamAcked = 0;       // the count last told to the server
+let streamAckTimer = null;
+let streamDecoder = null;  // survives the connection: a character may be split across frames
+function sendStreamAck(sock) {
+  if (streamAckTimer) { clearTimeout(streamAckTimer); streamAckTimer = null; }
+  if (ws === sock && sock.readyState === WebSocket.OPEN && streamSeq > streamAcked) {
+    sock.send(JSON.stringify({ type: "ack", seq: streamSeq }));
+    streamAcked = streamSeq;
+  }
+}
+function scheduleStreamAck(sock) {
+  if (streamSeq - streamAcked >= 32) sendStreamAck(sock);
+  else if (!streamAckTimer) streamAckTimer = setTimeout(() => { streamAckTimer = null; sendStreamAck(sock); }, 50);
+}
+
 function dropSocket() {
   // Let go of the current connection without any recovery: no retry, no
   // fallback to another session.
@@ -2121,6 +2153,7 @@ function showNoSession() {
   dropSocket();
   resetRecovery();
   sessionId = null;
+  streamSession = null;
   currentLabel = "";
   currentUserName = null;
   resetOutputQueue();
@@ -2142,12 +2175,20 @@ function connect() {
   dropSocket();
   const q = new URLSearchParams({ token });
   q.set("session", sessionId || "new");
+  // The count belongs to one session, and to the screen as it is now.
+  if (!sessionId || streamSession !== sessionId) streamSession = null;
+  q.set("client", streamClient);
+  if (streamSession) q.set("since", String(streamSeq));
+  // Whether this connection's frames are numbered (the server says so).
+  let numbered = false;
   const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?" + q);
   ws = sock;
   sock.binaryType = "arraybuffer";
   // Fresh decoder per connection: a shared one would leak an unfinished
   // multi-byte sequence from the previous connection into this replay.
-  const decoder = new TextDecoder("utf-8");
+  // (A connection that goes on where the last one stopped takes that
+  // one's decoder instead: see the "stream" frame.)
+  let decoder = new TextDecoder("utf-8");
   setStatus(serverUpdating() ? UPDATING_STATUS : "connecting…", null);
   sock.onopen = () => { setStatus("connected", true); const m = measure(); sendResize(m.cols, m.rows); requestRender();
     // Do not steal focus from a header control (Issue #78): when a
@@ -2164,13 +2205,47 @@ function connect() {
     // sessions here" is asked again, or the × would go on discarding
     // sessions through DELETE on a server that keeps them.
     if (pastSupported === false) pastSupported = null;
-    resetOutputQueue(); // the reattach replays scrollback; queued bytes are stale
+    // A reattach replays the scrollback: queued bytes are stale then (the
+    // hello discards them). With a count to go on from they are not: the
+    // server will send only what follows them.
+    if (!streamSession) resetOutputQueue();
     if (serverUpdating()) setStatus(UPDATING_STATUS, null);
     else setStatus("disconnected", false);
     planReconnect();
   };
   sock.onerror = () => { if (ws === sock && !serverUpdating()) setStatus("error", false); };
   sock.onmessage = (ev) => {
+    if (typeof ev.data === "string" && ev.data.startsWith('{"type":"stream"')) {
+      // The first frame of a numbered stream (it has no number itself).
+      let from = -1;
+      try { from = Number(JSON.parse(ev.data).from); } catch (e) {}
+      if (from === 0) {
+        // A new attach: the hello is frame 1, the replay follows.
+        numbered = true;
+        streamSession = null; // known with the hello
+        streamSeq = 0;
+        streamAcked = 0;
+        streamDecoder = decoder;
+      } else if (from > 0 && from === streamSeq && streamSession && streamSession === sessionId) {
+        // Going on where the last connection stopped: what follows is
+        // what this page has not seen yet. The screen stays as it is.
+        numbered = true;
+        streamAcked = streamSeq;
+        if (streamDecoder) decoder = streamDecoder;
+        inputGuardUntil = 0;
+        resetRecovery();
+        errorAlertArmed = false;
+        setStatus("connected — " + (currentLabel || ""), true);
+        refreshSessions();
+        requestRender();
+      } else {
+        // Not what this page asked for: start over with a new attach.
+        streamSession = null;
+        connect();
+      }
+      return;
+    }
+    if (numbered) { streamSeq++; scheduleStreamAck(sock); }
     if (typeof ev.data === "string") {
       try {
         const msg = JSON.parse(ev.data);
@@ -2179,6 +2254,8 @@ function connect() {
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
+          // The numbering (if any) belongs to this session from here on.
+          streamSession = numbered ? msg.id : null;
           currentLabel = msg.name || "";
           currentUserName = msg.user_name || null;
           setMachine(msg.machine);

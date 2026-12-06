@@ -36,6 +36,7 @@ pub mod install;
 pub mod launcher_swap;
 pub mod osc7;
 pub mod outbox;
+pub mod resume;
 pub mod perf;
 pub mod pty;
 pub mod restore;
