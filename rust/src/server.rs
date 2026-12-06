@@ -240,6 +240,12 @@ fn send_json(code: StatusCode, value: &impl serde::Serialize) -> Response {
     (code, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+/// 503 while an update handover is under way, saying so (BT-002 FR-32):
+/// the page does not count it as a failure of the server.
+fn updating() -> Response {
+    send_json(StatusCode::SERVICE_UNAVAILABLE, &json!({ "updating": true }))
+}
+
 fn html(code: StatusCode, body: impl Into<Body>) -> Response {
     (code, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body.into()).into_response()
 }
@@ -338,6 +344,9 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
             if !state.ready() {
                 return not_ready();
             }
+            if state.coordinator.updating() {
+                return updating();
+            }
             if !state.coordinator.kill(id).await {
                 return empty(StatusCode::NOT_FOUND);
             }
@@ -435,11 +444,13 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         return match route {
             PastRoute::List => send_json(StatusCode::OK, &state.coordinator.list_past().await),
             // Close a tab: the shell ends, the session becomes a past session.
+            PastRoute::Close(_) if state.coordinator.updating() => updating(),
             PastRoute::Close(id) => done(state.coordinator.close(id).await),
             // Reopen: the kept history as a new tab with a fresh shell.
             PastRoute::Reopen(id) => match state.coordinator.reopen(id).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
                 Err(ReopenError::NoSuchSession) => empty(StatusCode::NOT_FOUND),
+                Err(ReopenError::Updating) => updating(),
                 Err(ReopenError::Shell(message)) => {
                     send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message }))
                 }
@@ -475,6 +486,9 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         // POST /api/sessions — create a session without attaching to it
         if path == "/api/sessions" {
             let name = Some(js_text(body.get("name"))).filter(|n| !n.is_empty());
+            if state.coordinator.updating() {
+                return updating();
+            }
             return match state.coordinator.create(name).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
                 Err(message) => send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message })),
@@ -485,6 +499,7 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         let session = body.get("session").and_then(Value::as_str).unwrap_or_default().to_string();
         return match state.coordinator.exec(session, js_text(body.get("command"))).await {
             ExecOutcome::NoSuchSession => empty(StatusCode::NOT_FOUND),
+            ExecOutcome::Updating => updating(),
             ExecOutcome::Exited => send_json(StatusCode::GONE, &json!({ "error": "session has exited" })),
             ExecOutcome::Sent { session, seq } => {
                 send_json(StatusCode::OK, &ExecReply { ok: true, session: &session, seq })
