@@ -881,6 +881,7 @@ const PROCESS_CHECKS = [
         // server is stopping" is a burst: eight, 2 ms apart, of which the
         // server must have been there for two at least.
         const rounds = [[0, 1, 0], [40, 1, 0], [600, 1, 0], [0, 8, 2], [600, 8, 2]];
+        const PLANNED_ROUNDS = rounds.length;
         let inside = 0;
         const late = [];
         for (const [n, [delay, presses, gapMs]] of rounds.entries()) {
@@ -988,6 +989,14 @@ const PROCESS_CHECKS = [
           assert(marks.every((m) => m === marks[0]), `${round}: the sessions disagree on how often they were restored: ${marks}`);
           assert(marks[0] <= n + 1, `${round}: ${marks[0]} markers after ${n + 1} starts`);
           notes.push(`+${delay}ms${presses > 1 ? ` x${presses} (${heard} while it was still there)` : ''}: ${where}, ${marks[0]} marker(s)`);
+          // Whether a Ctrl+C at +0 ms falls inside the restore is a race
+          // between this machine's restore (some tens of ms) and the
+          // delivery of the event, and on a fast or busy machine the
+          // planned rounds can all lose it (seen on CI: the restore over
+          // 4 ms and 14 ms before the event). The requirement below is
+          // about the server, not about that race: so the race is run
+          // again, a few times at the most, until one round is inside.
+          if (kind === 'rust' && inside === 0 && n === rounds.length - 1 && rounds.length < PLANNED_ROUNDS + 4) rounds.push([0, 1, 0]);
         }
         if (kind === 'rust') {
           assert(inside >= 1, `no Ctrl+C fell inside the restore — answers before it: ${late.join('; ')}`);
