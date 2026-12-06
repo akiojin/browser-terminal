@@ -48,7 +48,8 @@ fn try_take(install: &Path, name: &'static str) -> io::Result<Option<Held>> {
     }
 }
 
-/// A candidate's first act: the trial lock, kept until the process ends.
+/// A candidate's first act: the trial lock, kept until the trial is over
+/// — it serves as the host, or it has given up.
 /// `Ok(None)`: another candidate is on trial; this one does not start.
 ///
 /// (An ordinary start asks "is a trial under way?" by taking this lock
@@ -64,7 +65,7 @@ pub fn begin_trial(install: &Path) -> io::Result<Option<Held>> {
 }
 
 /// A candidate that has committed goes into ordinary service: the host
-/// lock, in addition to the trial lock it keeps. `Ok(None)`: the
+/// lock, taken before it lets go of the trial lock. `Ok(None)`: the
 /// predecessor still holds it — it has not gone yet.
 pub fn become_host(install: &Path) -> io::Result<Option<Held>> {
     try_take(install, HOST_LOCK)

@@ -31,6 +31,19 @@ pub const PERMIT_WAIT: Duration = Duration::from_secs(60);
 /// How long the predecessor may take to leave once it issued the permit.
 pub const PREDECESSOR_EXIT_WAIT: Duration = Duration::from_secs(30);
 
+pub const LOG_FILE: &str = "trial.log";
+
+/// The candidate's own log (FR-40): an append-only file next to the
+/// update record, which it does not write before its commit. A candidate
+/// has no console; this is where its side of a trial can be read.
+pub fn log(install: &Path, line: &str) {
+    use std::io::Write;
+    let path = install.join(UPDATE_DIR).join(LOG_FILE);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{} pid={} {line}", now_ms(), std::process::id());
+    }
+}
+
 /// What the predecessor tells the candidate it starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

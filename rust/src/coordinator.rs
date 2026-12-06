@@ -632,6 +632,7 @@ impl Core {
             }
             let (id, cwd) = (self.sessions[index].id.clone(), PathBuf::from(&self.sessions[index].cwd));
             let worker = self.spawn_shell(&id, &cwd).or_else(|_| self.spawn_shell(&id, &self.cfg.home));
+            let cap = self.cfg.scrollback_cap;
             let session = &mut self.sessions[index];
             match worker {
                 Ok(worker) => {
@@ -641,6 +642,7 @@ impl Core {
                     // history and to the pages that are attached.
                     let suffix = restore_suffix(&session.scrollback);
                     session.scrollback.extend_from_slice(&suffix);
+                    session.transcript.feed(&suffix, cap.saturating_mul(4));
                     session.restored_replay = true;
                     session.broadcast(&Outbound::Binary(suffix));
                 }
@@ -2158,14 +2160,18 @@ mod tests {
         p.disk.flush();
         // The disk thread is busy; meanwhile the sessions change 50 times.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
-        p.disk.run(move || drop(blocked.recv()));
+        p.disk.run(move || {
+            let _ = blocked.recv();
+        });
         let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for n in 0..50 {
             rig.core.rename(&a.session(), Some(format!("name-{n}")));
         }
         // One write is queued for all of them …
         let counter = writes.clone();
-        p.disk.run(move || drop(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        p.disk.run(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
         release.send(()).unwrap();
         // … and it writes the newest state.
         assert_eq!(p.saved()[0].user_name.as_deref(), Some("name-49"));

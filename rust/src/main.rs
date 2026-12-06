@@ -315,12 +315,16 @@ async fn serve(args: Args) {
     // the runs nobody is carrying out any more when nobody is alive.
     let mut installed = install::current_install().map(|(dir, slot)| Installed { dir, slot, lock: None });
     let mut candidate = None;
+    // The trial lock, for as long as this process is on trial: from its
+    // first act to the moment it serves (then the host lock takes its
+    // place), or to the moment it gives up.
+    let mut trial_lock = None;
     if let Some(order_file) = &args.trial {
         let Some(installed) = installed.as_mut() else {
             fail("--trial works only from an installed copy (<install>/slots/<a|b|c>/browser-terminal)");
         };
         match lock::begin_trial(&installed.dir) {
-            Ok(Some(held)) => installed.lock = Some(held),
+            Ok(Some(held)) => trial_lock = Some(held),
             Ok(None) => fail("another candidate is on trial in this install"),
             Err(e) => fail(format!("cannot take the trial lock: {e}")),
         }
@@ -346,6 +350,7 @@ async fn serve(args: Args) {
         }
     }
     let on_trial = candidate.is_some();
+    let trial_lock = Arc::new(std::sync::Mutex::new(trial_lock));
 
     // A candidate neither creates nor changes the config (FR-18): without
     // one there is no trial.
@@ -436,9 +441,15 @@ async fn serve(args: Args) {
         // On trial (BT-002 FR-16 – FR-21): the restore stays a plan, no
         // shell is started, nothing of the user's is written. What this
         // process found goes into its ready report.
-        println!(
-            "update: on trial for {} -> {} (run {})",
-            candidate.order.from_version, candidate.order.to_version, candidate.order.run_id
+        trial::log(
+            &candidate.install,
+            &format!(
+                "on trial as v{version} in slot {} for {} -> {} (run {})",
+                candidate.slot.name(),
+                candidate.order.from_version,
+                candidate.order.to_version,
+                candidate.order.run_id
+            ),
         );
         let pty_ok = tokio::task::spawn_blocking(|| {
             trial::pty_probe(pty::native_backend().as_ref(), std::time::Duration::from_secs(10))
@@ -460,16 +471,21 @@ async fn serve(args: Args) {
         // executed, and only then service opens and saves are allowed.
         let (coordinator, ready, backlog) = (coordinator.clone(), ready.clone(), backlog.clone());
         let (store_file, persist) = (store_file.clone(), cfg.persist_sessions);
+        let trial_lock = trial_lock.clone();
         tokio::spawn(async move {
             let trial_run = candidate.clone();
             let ending = tokio::task::spawn_blocking(move || trial_run.run()).await;
             match ending {
                 Ok(Ending::Committed(committed)) => {
-                    println!("update: committed; the selection record is now {:?}", committed.selection.encode().trim());
                     let (install_dir, run_id) = (candidate.install.clone(), candidate.order.run_id.clone());
+                    trial::log(
+                        &install_dir,
+                        &format!("committed; the selection record is now {:?}", committed.selection.encode().trim()),
+                    );
                     let _ = handover::record_commit_reached(&install_dir, &run_id, &stamp());
-                    // The host lock, next to the trial lock this process
-                    // keeps; both for as long as the process lives.
+                    // The host lock, for as long as the process lives —
+                    // taken while the trial lock is still held, so that
+                    // there is no moment in which the install looks empty.
                     if let Ok(Some(host)) = lock::become_host(&install_dir) {
                         std::mem::forget(host);
                     }
@@ -481,8 +497,10 @@ async fn serve(args: Args) {
                         backlog.remove_orphans();
                         ready.store(true, Ordering::Release);
                         state.open_service();
+                        // The trial is over: the next one can begin.
+                        drop(trial_lock.lock().unwrap().take());
                         let _ = handover::record_committed(&install_dir, &run_id, &stamp());
-                        println!("update: now serving as v{}", build::version());
+                        trial::log(&install_dir, &format!("restored; now serving as v{}", build::version()));
                         keep_house();
                     }
                 }
@@ -645,16 +663,19 @@ async fn serve(args: Args) {
         Stop::Asked(Err(e)) => fail(format!("server error: {e}")),
         Stop::Asked(Ok(())) | Stop::HandedOver => std::process::exit(0),
         Stop::GaveUp { why, predecessor_gone } => {
-            eprintln!("update: this candidate was not confirmed: {why}");
+            if let Some(installed) = &installed {
+                trial::log(&installed.dir, &format!("not confirmed: {why} (predecessor gone: {predecessor_gone})"));
+            }
             if let Some(installed) = installed.filter(|_| predecessor_gone) {
                 // The orphan rule (FR-31): nobody serves. The trial is
                 // over — the lock and the port are given back — and the
                 // confirmed version is started and waited for.
-                drop(installed.lock);
-                match trial::return_to_confirmed(&installed.dir, &candidate_args, &address, &cfg.token) {
-                    Ok(pid) => println!("update: the confirmed version answers again (pid {pid})"),
-                    Err(e) => eprintln!("update: {e}"),
-                }
+                drop(trial_lock.lock().unwrap().take());
+                let outcome = match trial::return_to_confirmed(&installed.dir, &candidate_args, &address, &cfg.token) {
+                    Ok(pid) => format!("the confirmed version answers again (pid {pid})"),
+                    Err(e) => e,
+                };
+                trial::log(&installed.dir, &outcome);
             }
             std::process::exit(1);
         }
