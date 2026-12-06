@@ -17,6 +17,8 @@
 //! * [`audit`] — the audit log
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
+//! * [`perf`] — `perf.log`, the page's performance snapshots
+//! * [`outbox`] — one client's outgoing queue: memory first, then a file
 //! * [`osc7`] — working-directory reports from the shell
 //! * [`install`] — how this process was launched, the launch probe, and
 //!   the housekeeping the fixed launcher leaves to the product
@@ -32,6 +34,8 @@ pub mod disk;
 pub mod install;
 pub mod launcher_swap;
 pub mod osc7;
+pub mod outbox;
+pub mod perf;
 pub mod pty;
 pub mod restore;
 pub mod scrollback;

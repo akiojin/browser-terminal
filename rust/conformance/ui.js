@@ -768,7 +768,12 @@ async function runUi(kind, log = console.log) {
   }
 }
 
-module.exports = { runUi, UI_CHECKS };
+module.exports = {
+  runUi, UI_CHECKS,
+  // The page-driving helpers, for the other suites' UI checks.
+  launchBrowser, rows, allLines, waitRows, type, tabs, waitTabs, attached, runInTab, closeTab, pastDialog, waitPastDialog,
+  openSessions, pastSessions, count, RESTORE_LINE, REOPEN_LINE,
+};
 
 if (require.main === module) {
   const kind = process.argv[2] || 'rust';

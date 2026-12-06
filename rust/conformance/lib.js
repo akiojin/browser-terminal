@@ -10,7 +10,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const WebSocket = require('ws');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -88,6 +88,13 @@ function writePosixHome(home) {
 //   shell    POSIX: the `shell` of a fresh config; `null` leaves the key
 //            out, so the server falls back to $SHELL (`envShell`)
 //   envShell POSIX: the SHELL the server is started with
+//   config   extra lines for the config of a fresh directory (TOML)
+//   rawConfig  the whole config text of a fresh directory, as it is
+//   port     with a fresh directory: start on this port (one that is taken, say)
+//   prepare  called with the fresh directory before the server starts
+//   cwd      the server's working directory (default: the config directory)
+//   wait     false: resolve as soon as the process is started, without
+//            waiting for it to serve (for checks about the start itself)
 //
 // Resolves once the server serves its sessions: after the listening line,
 // /sessions is polled until it answers 200. A server may answer 503 while
@@ -96,31 +103,34 @@ function writePosixHome(home) {
 // check can assert that no shorter list was ever served.
 async function startServer(kind, {
   restore = false, api = false, dir = null, port = null, shell = POSIX_SHELL, envShell = POSIX_SHELL,
+  config = [], rawConfig = null, prepare = null, cwd = null, wait = true,
 } = {}) {
   const fresh = dir === null;
   if (fresh) {
     // The real path: the cwd a server reads back from the OS has no
     // symlink in it (macOS: /var -> /private/var).
     dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`)));
-    port = await freePort();
+    if (port === null) port = await freePort();
   }
   // Where a new session starts: the user's home on Windows, a home of the
   // run's own on POSIX.
   const home = POSIX ? path.join(dir, 'home') : os.homedir();
   const cfgPath = path.join(dir, 'config.toml');
   if (fresh) {
-    fs.writeFileSync(cfgPath, [
+    fs.writeFileSync(cfgPath, rawConfig !== null ? rawConfig : [
       `port = ${port}`,
       `token = "${TOKEN}"`,
       'bind = "127.0.0.1"',
       `api_enabled = ${api ? 'true' : 'false'}`,
       'tray_enabled = false',
       ...(POSIX && shell ? [`shell = "${shell}"`] : []),
+      ...config,
       '',
     ].join('\n'));
     if (POSIX) writePosixHome(home);
     fs.writeFileSync(path.join(dir, 'jp.txt'), JP_TEXT + '\r\n', 'utf8');
     if (restore) fs.writeFileSync(path.join(dir, 'sessions.json'), restoreFixture());
+    if (prepare) await prepare(dir);
   }
 
   const [cmd, args] = kind === 'node'
@@ -144,7 +154,9 @@ async function startServer(kind, {
     // Nothing of the caller's shell setup reaches the session shells.
     for (const name of ['ENV', 'BASH_ENV', 'PROMPT_COMMAND', 'PS1', 'TERM_PROGRAM', 'XDG_CONFIG_HOME']) delete env[name];
   }
-  const child = spawn(cmd, args, { env, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  // windowsHide: with no inherited stdio the server gets a console of its
+  // own (CREATE_NO_WINDOW) — the one interruptServer sends Ctrl+C to.
+  const child = spawn(cmd, args, { env, cwd: cwd || dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
@@ -152,9 +164,11 @@ async function startServer(kind, {
   const exited = new Promise((r) => child.on('exit', (code, signal) => { exitInfo = { code, signal }; r(exitInfo); }));
   child.on('error', (e) => { out += `\nspawn error: ${e.message}`; exitInfo = exitInfo || { code: -1 }; });
   const s = {
-    kind, dir, port, home, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
+    kind, dir, port, home, cwd: cwd || dir, token: TOKEN, child, exited, output: () => out, base: `http://127.0.0.1:${port}`,
     startup: { statuses: [], firstList: null },
+    exitInfo: () => exitInfo,
   };
+  if (!wait) return s;
   const deadline = Date.now() + 30000;
   while (!out.includes('listening') && !exitInfo && Date.now() < deadline) await sleep(50);
   while (out.includes('listening') && !exitInfo && Date.now() < deadline) {
@@ -192,6 +206,97 @@ async function stopServer(s, { keep = false } = {}) {
   }
 }
 
+// Ask the server to stop the way a user does: Ctrl+C on its console
+// (Windows), SIGINT elsewhere. Resolves with the exit info once the
+// process has ended, or null when it has not ended within `timeoutMs`
+// (it is left running: the caller decides). Throws when the Ctrl+C could
+// not be delivered at all.
+async function interruptServer(s, timeoutMs = 20000, event = 0) {
+  if (process.platform === 'win32') {
+    const r = spawnSync('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'ctrl-c.ps1'), String(s.child.pid), String(event)],
+      { windowsHide: true, encoding: 'utf8', timeout: 30000 });
+    // Ctrl+Break (event 1) cannot be ignored: it ends the helper too (0xC000013A).
+    if (r.status !== 0 && !(event === 1 && r.status === 0xC000013A)) {
+      // The helper finds no console when the server is already on its
+      // way out (a second Ctrl+C): that is not a failure to deliver.
+      if (await Promise.race([s.exited, sleep(5000).then(() => null)])) return s.exitInfo();
+      throw new Error(`Ctrl+C could not be sent to pid ${s.child.pid} (exit ${r.status}): ${r.stderr || r.stdout || r.error}`);
+    }
+  } else {
+    s.child.kill('SIGINT');
+  }
+  return Promise.race([s.exited, sleep(timeoutMs).then(() => null)]);
+}
+
+// A Ctrl+C that is ready BEFORE the process it is meant for exists: the
+// helper is started and waits (see ctrl-c.ps1), so `fire(pid)` raises the
+// event within a few milliseconds instead of after a PowerShell start.
+//
+//   const arm = armInterrupt({ count: 2, gapMs: 15 });
+//   assert(await arm.armed);
+//   … start the server, wait for the moment …
+//   const sent = await arm.fire(server.child.pid);
+//   // { status, raised: [{ at: <ms since the epoch>, alive: true }, …], output }
+//
+// `raised` has one entry per event that was raised; `alive` says whether
+// the target still existed just before that one. `cancel()` puts an unused
+// helper away.
+function armInterrupt({ count = 1, gapMs = 0, event = 0 } = {}) {
+  if (process.platform !== 'win32') {
+    return {
+      armed: Promise.resolve(true),
+      cancel() {},
+      async fire(pid) {
+        const raised = [];
+        for (let i = 0; i < count; i++) {
+          if (i > 0 && gapMs > 0) await sleep(gapMs);
+          let alive = true;
+          try { process.kill(pid, 0); } catch (_) { alive = false; }
+          // Only a signal that was delivered counts as raised.
+          try { process.kill(pid, 'SIGINT'); } catch (_) { continue; /* gone */ }
+          raised.push({ at: Date.now(), alive });
+        }
+        return { status: 0, raised, output: '' };
+      },
+    };
+  }
+  const trigger = path.join(os.tmpdir(), `bt-conf-ctrlc-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const child = spawn('powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'ctrl-c.ps1'),
+      '0', String(event), trigger, String(count), String(gapMs)],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  let onData = () => {};
+  const take = (d) => { output += d; onData(); };
+  child.stdout.on('data', take);
+  child.stderr.on('data', take);
+  const done = new Promise((resolve) => {
+    child.on('error', (e) => { output += `\nspawn error: ${e.message}`; resolve({ status: -1, raised: [], output }); });
+    // 'close', not 'exit': only then has all of the helper's output arrived.
+    child.on('close', (status) => {
+      try { fs.rmSync(trigger, { force: true }); } catch (_) { /* gone */ }
+      const raised = [...output.matchAll(/^RAISED (\d+) alive=(True|False)\s*$/gm)].map((m) => ({ at: Number(m[1]), alive: m[2] === 'True' }));
+      resolve({ status, raised, output });
+    });
+  });
+  const armed = new Promise((resolve) => {
+    onData = () => { if (output.includes('ARMED')) resolve(true); };
+    done.then(() => resolve(false));
+    setTimeout(() => resolve(output.includes('ARMED')), 60000).unref();
+  });
+  return {
+    armed,
+    cancel() { try { child.kill(); } catch (_) { /* gone */ } },
+    fire(pid) {
+      // Appears whole: written beside, then renamed.
+      fs.writeFileSync(`${trigger}.tmp`, String(pid));
+      fs.renameSync(`${trigger}.tmp`, trigger);
+      return done;
+    },
+  };
+}
+
 // --- the config directory, as a check reads it ---------------------------------
 
 // The sessions in the store file, or null while it cannot be read (it is
@@ -216,7 +321,32 @@ function readAudit(dir) {
   });
 }
 
-// Poll `read()` until `pred(value)` holds; the last value read at the deadline.
+// The backlog files in a server's config directory: where the Rust server
+// keeps what waits for a client that stopped reading (BT-006 FR-25). Each
+// server has a directory of its own under backlog/; the paths are relative
+// to backlog/.
+function backlogFiles(dir) {
+  const root = path.join(dir, 'backlog');
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(root); } catch (_) { return out; }
+  for (const name of names) {
+    let files = [];
+    try { files = fs.readdirSync(path.join(root, name)); } catch (_) { continue; /* a file, or just gone */ }
+    for (const f of files) if (f.endsWith('.backlog')) out.push(path.join(name, f));
+  }
+  return out;
+}
+
+// Their size in bytes, together.
+function backlogBytes(dir) {
+  let total = 0;
+  for (const f of backlogFiles(dir)) {
+    try { total += fs.statSync(path.join(dir, 'backlog', f)).size; } catch (_) { /* just gone */ }
+  }
+  return total;
+}
+
 async function pollFor(read, pred, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -502,6 +632,6 @@ async function checkIssue73(kind, exec, expected, posix = POSIX) {
 
 module.exports = {
   REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, POSIX, POSIX_SHELL, LOGIN_MARKER, PROMPT_RE, sh, RESTORE_HISTORY, restoreFixture,
-  sleep, startServer, stopServer, request, wsOpen, stripAnsi, readStore, readAudit, pollFor,
+  sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readAudit, pollFor, backlogFiles, backlogBytes,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

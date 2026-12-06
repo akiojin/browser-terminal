@@ -7,7 +7,9 @@ to `sessions.json` and restored at start, the agent API and the audit log
 work as the Node server's do. The page shows the sessions as tabs; a closed
 tab is kept as a past session (Issue #72). Task briefs: `PHASE1-TASK.md`
 (slice 1), `PHASE1-SLICE2-TASK.md` (slice 2), `PHASE1-TABS-TASK.md` (UI
-slice). Specs: `../specs/` (BT-003, BT-006,
+slice), `PHASE1-REMAINDER-TASK.md` (the remainder: past-session transcript,
+`/perf`, the other Windows shells, the heavy checks; the
+release design is `RELEASE-DESIGN.md`). Specs: `../specs/` (BT-003, BT-006,
 BT-008, BT-009).
 
 The Node implementation under `../src` is untouched and stays the product
@@ -33,7 +35,8 @@ directory and a free port.
 
 | Module | What it owns |
 |---|---|
-| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). A client whose backlog of live output passes 16 MiB (it stopped reading) is dropped; the others are unaffected. What it is sent on attach is exempt while it waits, whatever its size. |
+| `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). |
+| `outbox` | One client's outgoing queue. A client that stops reading is neither dropped nor does it lose anything: up to 16 MiB of live output wait in memory, the rest in a file of its own under `backlog/` in the config directory, and all of it is delivered in order once it reads again (BT-006 FR-25). What it is sent on attach waits in memory, whatever its size. |
 | `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). `pty::unix` is the Linux / macOS implementation (see "POSIX" below). |
 | `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`, and the agent API (`/api/sessions`, `/api/exec`, `/api/transcript`) when `api_enabled = true`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
@@ -44,6 +47,7 @@ directory and a free port.
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
 | `osc7` | Working-directory reports from the shell. |
+| `perf` | `POST /perf`: the line format and the append to `perf.log`. |
 | `install` | The product's side of the install: how it was launched (the launcher's environment variables), the launch probe, the housekeeping at start. |
 | `launcher_swap` | Replacing the launcher's entry binaries, one at a time, and recovering from an interrupted replacement. |
 
@@ -161,6 +165,14 @@ and `GET /api/transcript?session=<id>&since=<seq>`. The token goes in the
 (POST). Disabled, every route answers 404 (a malformed POST body: 400), as
 with the Node server.
 
+`GET /api/transcript` also answers for a past session (BT-006 FR-23, Issue
+#82): `alive` is false and `text` is the kept scrollback, stripped — so an
+agent that sent `exit` can still read the last output and the exit note.
+The kept history is one entry: its `seq` is the session's last `seq` plus
+one in the run that closed it, 1 after a restart, 0 when there is no
+history. A deleted or reopened past session is 404, and `/api/exec` is 404
+for a past session as before.
+
 `audit.log` (or the config's `audit_log` path) gets one line per event,
 `<local time>\tsession=<label>\tvia=<ws|api|server>\t<text>`: every input
 line completed in a WebSocket text frame, every API command, the restore
@@ -168,6 +180,72 @@ outcome of each start, and a session closed by a server shutdown. These
 are the events the Node server records; it writes no line for a start as
 such or for a session being created or deleted, and neither does this
 server.
+
+## No idle timeout; a client that stops reading; /perf
+
+There is no idle timeout (owner's decision of 2026-12-05, BT-003 FR-34: it
+is not something a terminal does, and it was off by default and unused). A
+session ends when its tab is closed, its shell exits or it is deleted —
+never for being quiet. `idle_timeout_minutes` may be in a config file the
+Node server wrote: it is read past, whatever its value. A new config file
+still gets the line `idle_timeout_minutes = 0`, as the Node server writes
+it. The Node server closes and discards an idle session when the key is
+positive; that difference is intended (BT-006 FR-24).
+
+A client that stops reading is kept, and loses nothing (owner's decision of
+2026-12-05, BT-006 FR-25). Up to 16 MiB of live output wait for it in
+memory; what comes after that is appended to files of its own,
+`backlog/<pid>-<random>/<client>-<piece>.backlog` in the config directory
+(pieces of about 8 MiB; one that has been read is deleted, so a client that
+reads but stays behind does not make the disk grow). When the client reads
+again it gets everything — memory first, then the file — in the order it
+was sent, binary and control messages alike, and is an ordinary client
+again once it has caught up (the file is then empty). The other clients,
+the other sessions and the HTTP routes never wait for it, and the server's
+memory grows by the limit at most. The files go when the connection ends
+and when the server stops. Each server keeps `owner.lock` in its own
+directory under `backlog/` locked while it lives: at a start, after the
+bind, the directories whose lock nobody holds (a killed server's) are
+removed, and nothing else — not a running server's (another config file in
+the same directory), not a file that merely ends in `.backlog`. There is no
+limit on how much may wait on disk.
+
+One case still ends such a connection: the file cannot be written or read
+back (a full disk, a directory that cannot be made, a damaged file). The
+console then gets `a client's waiting output could not be kept on disk …`
+and that client is closed; holding everything in memory instead would put
+every session at risk. And when its session is closed or deleted, or the
+server stops, the client gets the notice behind what it has not read, with
+five seconds to take it; a stopping server waits for its connections to be
+done with that (a client that reads is done at once) before it exits.
+
+What this does NOT do: carry a broken connection's unsent output over to a
+new connection. A client that connects again gets the replay (the
+scrollback, capped at `scrollback_bytes`), as before. Continuing exactly
+where a broken connection left off needs the client to tell the server how
+far it got, which the protocol has no message for (BT-006, open items).
+
+`POST /perf` appends the posted JSON object as one line, `server_ts` first,
+to `perf.log` in the CONFIG directory (BT-006 FR-15; the Node server writes
+to its working directory). 401 without the token, 413 above 64 KiB
+(declared or actual), 400 for anything but a JSON object (an empty body is
+`{}`), 500 when the file cannot be written; it answers before the restore
+has finished, as the Node server's does. The page posts only with
+`?perf=1`.
+
+## Stopping the server
+
+Ctrl+C (and Ctrl+Break, and closing the console) saves the open tabs, tells
+the clients, ends the shells and exits 0. The server clears the "ignore
+Ctrl+C" attribute it may have inherited (a parent started with
+`CREATE_NEW_PROCESS_GROUP`, some launchers and CI runners): without that,
+Ctrl+C never reached it.
+
+A further Ctrl+C while the server is stopping changes nothing: the stop
+under way goes on to its end and the exit code stays 0. (The listeners for
+it are kept until the process ends; with none left, Windows would end the
+process on the spot — exit code 0xC000013A — in the middle of the final
+snapshot. The harness's F16 found exactly that.)
 
 ## The UI page
 
@@ -182,8 +260,19 @@ server.
 PowerShell sessions start with
 `-NoLogo -NoExit -Command [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new()`,
 which makes the console output code page UTF-8 for the session (spike S5:
-this persists across prompts, `chcp 65001` does not). Other shells get
-`-NoLogo` as with the Node server and are not covered.
+this persists across prompts, `chcp 65001` does not). That covers
+PowerShell 7 (`pwsh`) and Windows PowerShell 5.1 (`powershell`) alike.
+
+cmd.exe starts with `/K "chcp 65001>nul"`: in cmd the code page set by
+`chcp` does hold for the session, and `type`, `findstr` and child processes
+then print UTF-8 as it is. Side effects, all accepted: cmd's start banner is
+not shown, cmd's own messages are in English (code page 65001 has no
+localized message table), and the screen starts a few rows down. Any other
+shell gets `-NoLogo`, as with the Node server, and is not covered.
+
+The shell's path goes onto the command line with backslashes whatever the
+config says: given `C:/Windows/System32/cmd.exe`, cmd.exe would read the
+`/Windows…` of its own path as switches.
 
 ## POSIX (Linux, macOS)
 
@@ -225,7 +314,7 @@ cd rust/conformance
 npm install            # ws + playwright-core (drives the installed Edge/Chrome)
 (cd ../.. && npm ci)   # the Node reference server's own dependencies
 (cd .. && cargo build)
-node run.js            # or: --only protocol | persistence | ui | scrollback | posix
+node run.js            # or: --only protocol | persistence | ui | features | shells | heavy | scrollback | posix
 node run.js --server rust   # the Rust side only
 ```
 
@@ -261,6 +350,37 @@ and a free port — the real config directory and port 17337 are never touched.
   delete, a restart (exactly the open tabs come back, each with a shell),
   closing the last tab. On the Node server the same checks assert the
   fallback (no past sessions; an exited shell's tab stays).
+- `features.js` (F01–F19; F07 and F08 are gone with the idle timeout) — the
+  past-session transcript; `/perf` (limits, an unwritable log, the page's
+  `?perf=1`); no idle timeout (a silent session stays, on the wire and in the
+  page, with `idle_timeout_minutes` set);
+  config keys end to end (`machine_label`, `audit_log`, `scrollback_bytes`,
+  `persist_sessions = false`); the small wire cases of the Node suites; OSC 7;
+  a shell that cannot be started; and the process itself — starts that must
+  be refused (invalid TOML, empty token, port taken), Ctrl+C (exit 0, final
+  snapshot, no shell left, the tabs back at the next start), Ctrl+C in the
+  middle of a restore (seen to arrive while sessions still answer 503), a
+  burst of Ctrl+C while the server is stopping, Ctrl+C with a client that
+  has stopped reading while its shell prints MiBs (seen by a second client);
+  backlog files left by a killed server (removed after the bind, never by a
+  refused start).
+  Ctrl+C is delivered for real, by `ctrl-c.ps1` (attach to the server's
+  console, `GenerateConsoleCtrlEvent`); for the moments that matter the
+  helper is armed ahead of time and fires within milliseconds.
+- `shells.js` (W01–W08) — a server configured with Windows PowerShell 5.1
+  and one with cmd.exe: Japanese from the Unicode console API, as UTF-8
+  bytes from native programs (`type`, `findstr`, a child cmd), typed into
+  the page; in the page; in a restored and in a reopened session.
+- `heavy.js` (H01–H10) — 20 000 lines on the wire and 5 000 in the page; a
+  client that stops reading while its session prints ~30 MiB (it stays
+  connected, the rest waits on disk, and once it reads again it has the same
+  bytes as the client that read, by hash); 900 resizes
+  (usable and not) from two clients while the shell prints, and 40 window
+  resizes in the page; and AT-PTY-2 (BT-008 FR-13): a history past the cap
+  through a hard kill and a restore, and a restore marker with a screen
+  clear behind it, both in the real page on the real console — plus the
+  awkward history ends (cut inside a title sequence, inside a control string
+  in the alternate screen, a half-typed line, a trailing line break).
 - `scrollback-parity.js` — the Node trim function and the Rust binary on the
   same inputs (the Node suite's cases plus seeded random streams).
 - `posix.js` — Linux and macOS only: the shell is a login + interactive shell
@@ -271,6 +391,10 @@ and a free port — the real config directory and port 17337 are never touched.
   before an exit is not lost; a shell that cannot be started leaves no live
   session and the server keeps serving.
 
+Where the Rust server differs from the Node server on purpose, the check
+says so in its title and asserts each side's behaviour; the list of those
+differences is BT-006 FR-24.
+
 A known bug of the reference shows as `FAIL (known)` for Node only when the
 check itself ruled out everything else. For Issue #73: the session reported
 a non-UTF-8 console output code page, `type` exited 0, the line is garbled,
@@ -280,6 +404,25 @@ other failure of the same check is a plain FAIL, and on a machine where the
 Node session is already at code page 65001 (a PowerShell profile, a UTF-8
 system) the check expects PASS from Node too. POSIX has no console code
 page: there the same check is `cat jp.txt`, and it expects PASS from both.
+
+Known FAILs as of this branch (a Japanese Windows machine):
+
+| Check | Server | What |
+|---|---|---|
+| P12, U04, W02–W04, W06–W08 | Node | Issue #73: UTF-8 bytes of a native program are garbled (PowerShell 7, Windows PowerShell 5.1, cmd.exe) |
+| F16 | Node | Ctrl+C in the middle of a restore: the Node server does not stop (node-pty: `conpty_console_list_agent: AttachConsole failed`). Kept as an Issue, not fixed in Phase 1 (owner's decision of 2026-12-05; the owner files it) |
+| H06 | both | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. Issue #84 (BT-009, open items) |
+| H10 | both | The restore marker is drawn near the top of the last screen, over one history line, instead of below the last line: `ESC[r` in the marker's prefix homes the cursor. Issue #80 (BT-009, open items) |
+
+H06 and H10 are defects of the shared page and of the marker bytes both
+servers send; the checks pin their exact shape and turn into an unexpected
+PASS when they are fixed.
+
+Not run by the harness: a start with no config file at all (it would create
+one in the real config directory and bind port 17337). On Linux and macOS
+`features.js`, `shells.js` and `heavy.js` are skipped (the report names
+them): the last two are about Windows shells and the Windows console;
+`features.js` types PowerShell and has no bash form yet.
 
 `selftest.js` checks that judgement itself against described sessions (read
 error, no output, failing control, code page 65001, …) and the POSIX form of
@@ -472,5 +615,11 @@ The updater and trial mode (check, stage, trial start, the four-step
 verdict — nothing writes the selection record yet except tests), the
 session guard, the tray and autostart, the two-sided launch record (BT-001
 rules A–C) and the relay, installing (nothing creates the layout above
-outside the tests), trimming `launcher.log`, `/perf`, the idle timeout
-(`idle_timeout_minutes` is read by the Node server only).
+outside the tests), trimming `launcher.log`, and the release pipeline (designed
+in `RELEASE-DESIGN.md`, not built).
+
+Not in 0.5.0 by decision: the idle timeout (see above).
+
+Waiting for a check on a real machine by the owner (BT-009 FR-7, AC-4): the
+scroll rendering of a full-screen TUI (Codex). The procedure is
+`MANUAL-CHECK-TUI.md`.

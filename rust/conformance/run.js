@@ -2,7 +2,7 @@
 // Rust server, verdicts side by side.
 //
 //   node run.js                 everything, both servers
-//   node run.js --only protocol | persistence | ui | scrollback | posix
+//   node run.js --only protocol | persistence | ui | features | shells | heavy | scrollback | posix
 //   node run.js --server rust   only the Rust side (what CI runs on Windows:
 //                               the Node reference needs node-pty there and
 //                               stays local); the cross-implementation
@@ -10,7 +10,9 @@
 //
 // Windows drives PowerShell sessions; Linux and macOS drive bash (lib.js,
 // `sh`). The `posix` suite — login shell, cwd read back from the OS, file
-// modes — exists only there and is left out of a Windows run.
+// modes — exists only there and is left out of a Windows run; the suites
+// that drive Windows shells and the Windows console (WINDOWS_ONLY below)
+// are left out of a POSIX run, and the report says so.
 //
 // Exit code 0 only when every verdict is the expected one. A check may
 // confirm a known bug of the reference server (its symptom, under its
@@ -28,6 +30,9 @@ const { runProtocol } = require('./protocol');
 const { runUi } = require('./ui');
 const { runScrollbackParity } = require('./scrollback-parity');
 const { runPersistence, runRoundTrip, runPastDowngrade } = require('./persistence');
+const { runFeatures } = require('./features');
+const { runShells } = require('./shells');
+const { runHeavy } = require('./heavy');
 const { runSelftest } = require('./selftest');
 const { runPosix } = require('./posix');
 
@@ -39,7 +44,7 @@ function cell(r) {
   return r.verdict === 'PASS' ? 'PASS (unexpected)' : '**FAIL**';
 }
 
-function table(title, node, rust) {
+function table(title, node, rust, everyNote = false) {
   const lines = [`### ${title}`, '', '| # | Check | Node (reference) | Rust |', '|---|---|---|---|'];
   for (const [i, n] of node.entries()) {
     const r = rust[i];
@@ -49,7 +54,7 @@ function table(title, node, rust) {
   for (const [i, n] of node.entries()) {
     const r = rust[i];
     for (const [who, x] of [['Node', n], ['Rust', r]]) {
-      if (x && x.detail && (x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once|this server has no past sessions|shell pid|reopened as|2 tabs restored|login shell|cwd |sessions\.json |session_create_failed|no live session)/.test(x.detail))) {
+      if (x && x.detail && (everyNote || x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once|this server has no past sessions|shell pid|reopened as|2 tabs restored|login shell|cwd |sessions\.json |session_create_failed|no live session)/.test(x.detail))) {
         notes.push(`- ${x.id} ${who}: ${x.detail.split('\n')[0]}`);
       }
     }
@@ -58,7 +63,7 @@ function table(title, node, rust) {
   return lines.join('\n');
 }
 
-const SUITES = ['protocol', 'persistence', 'ui', 'scrollback', 'posix'];
+const SUITES = ['protocol', 'persistence', 'ui', 'features', 'shells', 'heavy', 'scrollback', 'posix'];
 const SERVERS = ['node', 'rust', 'both'];
 
 function usage(problem) {
@@ -87,10 +92,24 @@ function parseArgs(argv) {
   return opts;
 }
 
+// Suites that drive Windows shells and the Windows console. `features` is
+// among them for what its checks type and send (PowerShell pipelines, OSC 7
+// with drive paths, Ctrl+C through the console helper), not for what they
+// are about: it has no bash form yet, so on Linux and macOS it is skipped
+// and the report says so.
+const WINDOWS_ONLY = ['features', 'shells', 'heavy'];
+
 async function main() {
   const { only, server } = parseArgs(process.argv.slice(2));
   // Asked for by name where it cannot run: an error, not an empty green run.
   if (only === 'posix' && !POSIX) usage('the posix suite runs on Linux and macOS only');
+  // Asked for by name where it cannot run: say so, instead of a run that
+  // checks nothing and reports no unexpected verdict.
+  if (only && WINDOWS_ONLY.includes(only) && process.platform !== 'win32') {
+    console.error(`the ${only} suite runs on Windows only (this is ${process.platform}): nothing was checked`);
+    process.exit(2);
+  }
+  const skipped = [];
   const want = (name) => !only || only === name;
   const kinds = server === 'both' ? ['node', 'rust'] : [server];
   // Needed by the Rust side and by the scrollback parity (the Rust binary
@@ -139,20 +158,36 @@ async function main() {
     ['protocol', 'Protocol checks (HTTP + WebSocket, agent API, audit log)', runProtocol],
     ['persistence', 'Persistence and restore (the real store path, real restarts)', runPersistence],
     ['ui', 'UI checks (Playwright, headless, the real ui.html)', runUi],
+    ['features', 'Feature checks (past-session transcript, /perf, no idle timeout, config keys, wire cases, start and stop of the process)', runFeatures],
+    ['shells', 'Shell checks (Windows PowerShell 5.1 and cmd.exe: Japanese output, #73)', runShells],
+    ['heavy', 'Heavy checks (large output, a client that stops reading and loses nothing, resize storm, restore of a long history — AT-PTY-2)', runHeavy],
     ...(POSIX ? [['posix', 'POSIX-only checks (login shell, cwd from the OS, file modes, shell start and exit)', runPosix]] : []),
   ]) {
     if (!want(name)) continue;
+    if (WINDOWS_ONLY.includes(name) && process.platform !== 'win32') {
+      // A full run goes on with what can run here, and says what did not.
+      console.log(`== ${name}: SKIPPED (Windows only) ==`);
+      sections.push([`### ${title}`, '', `SKIPPED: this suite runs on Windows only (this is ${process.platform}).`].join('\n'));
+      skipped.push(name);
+      continue;
+    }
     const res = { node: [], rust: [] };
     for (const kind of kinds) {
       await attempt(`${name} (${kind} server)`, async () => {
         console.log(`== ${name}: ${kind} server ==`);
         res[kind] = await runner(kind, log);
+        // A suite asked for by name that ran nothing (BT_ONLY matched no
+        // check of it) is not a pass.
+        if (only && res[kind].length === 0) {
+          throw new Error(`no check of the ${name} suite was run` +
+            (process.env.BT_ONLY ? ` (BT_ONLY=${process.env.BT_ONLY} matches none)` : ''));
+        }
         for (const r of res[kind]) all.push({ ...r, who: kind });
       });
     }
     // With only one side collected, the table still shows it.
     const rows = res.node.length ? res.node : res.rust;
-    if (rows.length) sections.push(table(title, rows.map((r, i) => res.node[i] || { ...r, verdict: null }), res.rust));
+    if (rows.length) sections.push(table(title, rows.map((r, i) => res.node[i] || { ...r, verdict: null }), res.rust, ['features', 'shells', 'heavy'].includes(name)));
 
     // The store across implementations (BT-003 NFR-2, BT-008 FR-15): needs both.
     if (name === 'persistence' && server === 'both') await attempt('store round trip', async () => {
@@ -186,9 +221,13 @@ async function main() {
       ? `Node (reference): ${count('node')}` +
         `, ${all.filter((r) => r.who === 'node' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`
       : 'Node (reference): not run',
-    kinds.includes('rust') ? `Rust: ${count('rust')}` : 'Rust: not run',
+    kinds.includes('rust')
+      ? `Rust: ${count('rust')}` +
+        `, ${all.filter((r) => r.who === 'rust' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`
+      : 'Rust: not run',
     ...(both.length ? [`Node+Rust together: ${count('both')}`] : []),
     unexpected.length ? `UNEXPECTED: ${unexpected.map((r) => `${r.id}(${r.who})`).join(', ')}` : 'no unexpected verdicts',
+    ...(skipped.length ? [`SKIPPED (Windows only): ${skipped.join(', ')}`] : []),
   ].join(' · ');
   const incomplete = runError
     ? ['', `**RUN INCOMPLETE** — ${runError.what} broke; the verdicts below are partial and prove nothing about what did not run.`,
