@@ -185,6 +185,13 @@ impl Trial {
         Trial { run_id: run_id.into(), timing, stage: Stage::Started, started_at_ms: now_ms, candidate: None, ready_at_ms: None, predecessor_gone_at_ms: None }
     }
 
+    /// The candidate's own continuation. It holds the predecessor's
+    /// permit, and the predecessor issues that only after it judged
+    /// Stable: the trial is taken up at that stage.
+    pub fn resume_at_stable(run_id: impl Into<String>, timing: Timing, now_ms: u64) -> Trial {
+        Trial { stage: Stage::Stable, ..Trial::start(run_id, timing, now_ms) }
+    }
+
     pub fn stage(&self) -> Stage {
         self.stage
     }

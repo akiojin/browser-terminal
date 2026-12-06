@@ -25,6 +25,9 @@ pub struct Config {
     pub persist_sessions: bool,
     /// Where the audit log goes instead of `audit.log` in the config dir.
     pub audit_log: Option<String>,
+    /// `update_channel = "rc"` opts in to release candidates (BT-002
+    /// FR-2); anything else is the stable channel.
+    pub update_channel: Option<String>,
 }
 
 #[derive(Debug)]
@@ -100,6 +103,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         // On unless the key is there and is anything but `true`.
         persist_sessions: raw.get("persist_sessions").is_none_or(|v| v == &toml::Value::Boolean(true)),
         audit_log: string("audit_log").filter(|s| !s.is_empty()),
+        update_channel: string("update_channel").filter(|s| !s.is_empty()),
     };
     if cfg.token.is_empty() {
         return Err("config has an empty token".to_string());
@@ -135,6 +139,7 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
                 api_enabled: false,
                 persist_sessions: true,
                 audit_log: None,
+                update_channel: None,
             };
             let text = format!(
                 "port = {}\ntoken = \"{}\"\nbind = \"{}\"\napi_enabled = false\ntray_enabled = true\n\
@@ -146,6 +151,15 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Read the config without creating or changing anything: a candidate on
+/// trial (BT-002 FR-18). A config that is not there is an error — the
+/// trial then never reports ready.
+pub fn load_existing(path: &Path) -> Result<Loaded, String> {
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    Ok(Loaded { cfg: parse_config(&text)?, dir, created: false })
 }
 
 /// The name this machine goes by in the UI header: `machine_label` when set

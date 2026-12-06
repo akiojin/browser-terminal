@@ -25,6 +25,50 @@ impl ProcessId {
     pub fn is_running(&self) -> bool {
         created_at(self.pid) == Some(self.created)
     }
+
+    /// End exactly this process, if it is running. Returns whether it is
+    /// gone afterwards. A later process with the same number is not
+    /// touched.
+    pub fn kill(&self) -> bool {
+        if self.is_running() {
+            end(self);
+        }
+        for _ in 0..100 {
+            if !self.is_running() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+#[cfg(windows)]
+fn end(process: &ProcessId) {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+    // SAFETY: a handle this function opens and closes; out-pointers to
+    // locals. The creation time is checked on the SAME handle the process
+    // is ended through, so the number cannot change hands in between.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, process.pid);
+        if handle.is_null() {
+            return;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0
+            && (((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64) == process.created
+        {
+            TerminateProcess(handle, 1);
+        }
+        CloseHandle(handle);
+    }
+}
+
+#[cfg(not(windows))]
+fn end(process: &ProcessId) {
+    let _ = std::process::Command::new("kill").args(["-9", &process.pid.to_string()]).status();
 }
 
 /// The creation time of the running process `pid`; `None` when there is no
