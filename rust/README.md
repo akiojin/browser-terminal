@@ -682,8 +682,16 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
   this tree at compatibility level 1 starting the newly committed version;
   the binary of the first *released* launcher can only be frozen into the
   test once it exists.
-- Power loss at each step is covered by kills at the same boundaries and
-  by the selection record's own write tests, not by cutting power.
+- Power loss. The selection record is written to a temporary file,
+  flushed, and renamed over the old one; a writer cut off at any point
+  leaves the old record or the new one, never a torn one
+  (`install/src/selection.rs`, tested at each point). On NTFS the rename
+  itself cannot be written through, so after the commit the candidate
+  flushes the record file once more and reads it back before it restores
+  or saves anything. If a power loss still loses the rename, the old
+  record names the old version: the next start is the old version, it
+  restores from the store, and the run is closed as failed. None of this
+  was tested by actually cutting power.
 
 ## Development-only flags
 

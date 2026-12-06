@@ -31,6 +31,17 @@ pub const PERMIT_WAIT: Duration = Duration::from_secs(60);
 /// How long the predecessor may take to leave once it issued the permit.
 pub const PREDECESSOR_EXIT_WAIT: Duration = Duration::from_secs(30);
 
+/// After a commit whose rename is not known to be on disk (Windows: the
+/// POSIX-semantics rename cannot be written through): flush the record
+/// file itself once more, which on NTFS takes the pending change of its
+/// directory entry along. Best effort — `false` when it could not be done.
+/// What a power loss can still do is bring the *old* record back: the next
+/// start is then the old version, and the run is settled as failed.
+pub fn flush_selection(install: &Path) -> bool {
+    let record = install.join(bt_install::selection::FILE_NAME);
+    std::fs::OpenOptions::new().write(true).open(record).and_then(|file| file.sync_all()).is_ok()
+}
+
 pub const LOG_FILE: &str = "trial.log";
 
 /// The candidate's own log (FR-40): an append-only file next to the

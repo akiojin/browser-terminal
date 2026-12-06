@@ -488,9 +488,16 @@ async fn serve(args: Args) {
             match ending {
                 Ok(Ending::Committed(committed)) => {
                     let (install_dir, run_id) = (candidate.install.clone(), candidate.order.run_id.clone());
+                    // Before anything of the user's is written: the commit
+                    // as far onto the disk as it can be put.
+                    let on_disk = committed.durable || trial::flush_selection(&install_dir);
                     trial::log(
                         &install_dir,
-                        &format!("committed; the selection record is now {:?}", committed.selection.encode().trim()),
+                        &format!(
+                            "committed; the selection record is now {:?}{}",
+                            committed.selection.encode().trim(),
+                            if on_disk { "" } else { " (it could not be flushed: a power loss now may bring the old record back)" }
+                        ),
                     );
                     let _ = handover::record_commit_reached(&install_dir, &run_id, &stamp());
                     // The host lock, for as long as the process lives —
