@@ -23,6 +23,7 @@
 
 use crate::audit::AuditLog;
 use crate::disk::DiskQueue;
+use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, TicketSession, Token};
 use crate::osc7::Osc7Tracker;
 use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
@@ -35,6 +36,7 @@ use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -44,6 +46,21 @@ pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
 
 /// Sent to a session's clients when the server closes it at shutdown.
 pub const SERVER_STOPPED_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: server stopped]\x1b[0m\r\n";
+
+/// Sent to every attached page when an update handover begins (the guard
+/// turned to Quiescing), and again right before the old host closes the
+/// connection (BT-002 FR-32). A page that does not know it ignores it.
+pub const UPDATING_MSG: &str = r#"{"type":"updating"}"#;
+
+/// The handover did not happen after all: service is back.
+pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
+
+/// The environment variable a session's shell is started with: the
+/// session's id.
+pub const SESSION_ID_ENV: &str = "BROWSER_TERMINAL_SESSION";
+
+/// The refusal of a creation or a reopen while a handover is under way.
+pub const UPDATING_REFUSAL: &str = "the server is updating";
 
 /// Output and cwd changes are saved at most this long after they happen
 /// (structural changes — create, rename, kill, close, exit — are saved at
@@ -88,6 +105,22 @@ impl StoreTarget {
             }
         });
     }
+
+    /// The final save of a handover (BT-004 FR-11, FR-12): this snapshot,
+    /// written by itself, and `done` is told whether it is on disk.
+    fn save_and_report(&self, snapshot: Snapshot, done: impl FnOnce(bool) + Send + 'static) {
+        // A snapshot still waiting is older than this one: the write
+        // queued for it finds nothing and this one is written after it.
+        self.pending.lock().unwrap().take();
+        let path = self.path.clone();
+        self.disk.run(move || {
+            let saved = store::save_snapshot(&path, &snapshot.open, &snapshot.past);
+            if let Err(e) = &saved {
+                eprintln!("session persistence: the final save failed: {e}");
+            }
+            done(saved.is_ok());
+        });
+    }
 }
 
 const INITIAL_COLS: u16 = 80;
@@ -128,6 +161,25 @@ pub enum ExecOutcome {
     /// Typed. `seq` is the transcript position at that moment: what the
     /// command prints is what the transcript holds after it.
     Sent { session: String, seq: u64 },
+    /// An update handover is under way: no input is taken (BT-004 FR-9).
+    Updating,
+}
+
+/// How going on with a ticket ended (BT-004 FR-9 – FR-13).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandoverStep {
+    /// The set of sessions is not the one the ticket was for. Nothing was
+    /// changed; this is the ticket to confirm again.
+    Reconfirm(Ticket),
+    /// A handover is already under way.
+    AlreadyUnderWay,
+    /// "failed: final save". Service is back to normal and no session was
+    /// ended.
+    FinalSaveFailed,
+    /// The sessions are saved and their shells have ended. The tabs are
+    /// still open tabs. Next: give up the port and start the candidate —
+    /// or [`Coordinator::update_resume`].
+    Saved,
 }
 
 /// A session as `/sessions` lists it (field order is the wire order).
@@ -180,6 +232,8 @@ pub enum ReopenError {
     NoSuchSession,
     /// No shell could be started; the session stays a past session.
     Shell(String),
+    /// An update handover is under way: nothing is created.
+    Updating,
 }
 
 /// The first message of every attach (field order is the wire order).
@@ -255,6 +309,19 @@ pub enum Command {
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
     PtyOutput { id: String, data: Vec<u8> },
     PtyExited { id: String },
+    /// A request to apply an update: the ticket for the sessions as they
+    /// are. Changes nothing (BT-004 FR-8).
+    UpdateTicket { reply: oneshot::Sender<Ticket> },
+    /// Going on with a ticket. The answer comes when the handover has got
+    /// as far as it gets here: see [`HandoverStep`].
+    UpdateProceed { token: Token, reply: oneshot::Sender<HandoverStep> },
+    /// The disk thread's report on the final save.
+    FinalSaved { saved: bool },
+    /// The handover did not happen: take up service again.
+    UpdateResume { reply: oneshot::Sender<()> },
+    /// The old host is about to give up its port: every attached page is
+    /// told that this is an update, and its connection is closed.
+    UpdateDisconnect { reply: oneshot::Sender<()> },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -295,6 +362,9 @@ struct Session {
     /// shell itself and not the user. The tab stays open and is restored
     /// with a fresh shell (BT-003 FR-33).
     stopped_by_product: bool,
+    /// The shell has reported its working directory at least once (OSC 7).
+    /// One that never does is restored where it started (BT-004 FR-15).
+    cwd_tracked: bool,
 }
 
 impl Session {
@@ -405,6 +475,14 @@ pub struct Core {
     /// saved in this run, because the first save would move that file over
     /// the backup and the second would drop it (Issue #61).
     saves_blocked: bool,
+    /// The session guard (BT-004): the ticket's generation, and whether a
+    /// handover is under way.
+    guard: Guard,
+    /// Who waits for the handover to reach Saved.
+    handover_reply: Option<oneshot::Sender<HandoverStep>>,
+    /// The guard is not Running. For the handlers, which answer 503
+    /// without asking the actor.
+    updating: Arc<AtomicBool>,
 }
 
 /// 8 hex characters, the Node server's id format.
@@ -427,7 +505,164 @@ impl Core {
             restore_executed: false,
             persist_due: None,
             saves_blocked: false,
+            guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
+            handover_reply: None,
+            updating: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Whether an update handover is under way, readable from any thread.
+    pub fn updating_flag(&self) -> Arc<AtomicBool> {
+        self.updating.clone()
+    }
+
+    // ------------------------------------------------ the session guard
+
+    /// The ticket for the sessions as they are now (BT-004 FR-5, FR-8).
+    pub fn ticket(&self) -> Ticket {
+        let persist = self.cfg.store.is_some() && !self.saves_blocked;
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|s| TicketSession {
+                id: s.id.clone(),
+                name: s.user_name.clone().unwrap_or_else(|| s.name.clone()),
+                alive: s.alive,
+                cwd_tracked: s.cwd_tracked,
+            })
+            .collect();
+        self.guard.ticket(persist, sessions)
+    }
+
+    fn broadcast_all(&mut self, msg: &Outbound) {
+        for session in &mut self.sessions {
+            session.broadcast(msg);
+        }
+    }
+
+    /// Going on with a ticket (BT-004 FR-9, FR-10). The comparison and the
+    /// turn to Quiescing are this one call; the save and the end of the
+    /// shells follow from it, one event at a time.
+    fn update_proceed(&mut self, token: &Token, reply: oneshot::Sender<HandoverStep>) {
+        match self.guard.proceed(token) {
+            Proceed::Reconfirm => {
+                let _ = reply.send(HandoverStep::Reconfirm(self.ticket()));
+            }
+            Proceed::AlreadyUnderWay => {
+                let _ = reply.send(HandoverStep::AlreadyUnderWay);
+            }
+            Proceed::Quiescing => {
+                self.updating.store(true, Ordering::Release);
+                self.handover_reply = Some(reply);
+                // The pages attached to the sessions are told (PR #77).
+                self.broadcast_all(&Outbound::Text(UPDATING_MSG.to_string()));
+                self.audit("server", "server", "update: sessions confirmed; taking the final save");
+                self.final_save();
+            }
+        }
+    }
+
+    /// The final save of the handover. Its result arrives as
+    /// [`Command::FinalSaved`].
+    fn final_save(&mut self) {
+        // The delayed save is overtaken by this one.
+        self.persist_due = None;
+        if self.cfg.store.is_none() {
+            // Saving is off: there is nothing to save, and the ticket said so.
+            return self.final_saved(true);
+        }
+        if !self.restore_executed || self.saves_blocked {
+            // Nothing may be written in this run: the history the
+            // confirmation promised to restore cannot be saved.
+            return self.final_saved(false);
+        }
+        self.expire_past(chrono::Utc::now());
+        let snapshot = Snapshot { open: self.sessions.iter().map(Session::record).collect(), past: self.past.clone() };
+        let events = self.events.clone();
+        if let Some(target) = &self.cfg.store {
+            target.save_and_report(snapshot, move |saved| {
+                let _ = events.send(Command::FinalSaved { saved });
+            });
+        }
+    }
+
+    fn final_saved(&mut self, saved: bool) {
+        match self.guard.final_save(saved) {
+            Some(FinalSave::Saved) => {
+                // Saved: now the shells end (FR-13). The tabs stay tabs.
+                self.quiesce();
+                self.handover_shells_ended();
+            }
+            Some(FinalSave::FailedBackToRunning) => {
+                // Back to normal; no session was ended (FR-12, NFR-2).
+                self.updating.store(false, Ordering::Release);
+                self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
+                self.audit("server", "server", &format!("update: {}", crate::guard::FINAL_SAVE_FAILED));
+                // What arrived meanwhile is saved as usual.
+                self.schedule_persist();
+                if let Some(reply) = self.handover_reply.take() {
+                    let _ = reply.send(HandoverStep::FinalSaveFailed);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// After Saved: once no shell is left, the waiting caller is answered.
+    fn handover_shells_ended(&mut self) {
+        if self.guard.state() != GuardState::Saved || self.sessions.iter().any(|s| s.alive) {
+            return;
+        }
+        if let Some(reply) = self.handover_reply.take() {
+            let _ = reply.send(HandoverStep::Saved);
+        }
+    }
+
+    /// The handover did not happen (the candidate did not come up): this
+    /// process stays and takes up service again. Every tab whose shell the
+    /// handover ended gets a fresh one, with the restore marker, under the
+    /// id it has.
+    fn update_resume(&mut self) {
+        if self.guard.accepts_work() {
+            return;
+        }
+        self.guard.resume();
+        self.updating.store(false, Ordering::Release);
+        for index in 0..self.sessions.len() {
+            if !std::mem::take(&mut self.sessions[index].stopped_by_product) || self.sessions[index].alive {
+                continue;
+            }
+            let (id, cwd) = (self.sessions[index].id.clone(), PathBuf::from(&self.sessions[index].cwd));
+            let worker = self.spawn_shell(&id, &cwd).or_else(|_| self.spawn_shell(&id, &self.cfg.home));
+            let cap = self.cfg.scrollback_cap;
+            let session = &mut self.sessions[index];
+            match worker {
+                Ok(worker) => {
+                    session.pty = Some(worker);
+                    session.alive = true;
+                    // What follows is a new shell's output: say so, in the
+                    // history and to the pages that are attached.
+                    let suffix = restore_suffix(&session.scrollback);
+                    session.scrollback.extend_from_slice(&suffix);
+                    session.transcript.feed(&suffix, cap.saturating_mul(4));
+                    session.restored_replay = true;
+                    // The next attach is a restored session's first one:
+                    // its replay is sealed before the new console draws.
+                    session.restored_pending_seal = true;
+                    session.broadcast(&Outbound::Binary(suffix));
+                }
+                Err(e) => {
+                    let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
+                    eprintln!("{line}");
+                    self.audit("server", "server", &line);
+                }
+            }
+        }
+        // The set of sessions is not what any earlier ticket was for.
+        self.guard.creation_accepted();
+        self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
+        self.audit("server", "server", "update: not applied; service resumed");
+        self.persist_now();
     }
 
     fn audit(&self, session: &str, via: &str, line: &str) {
@@ -440,7 +675,10 @@ impl Core {
     /// here, in order with every other state change; writing it is the
     /// disk thread's work.
     fn persist_now(&mut self) {
-        if !self.restore_executed || self.saves_blocked {
+        if !self.restore_executed || self.saves_blocked || !self.guard.accepts_work() {
+            // (During a handover the final save is the last one: what it
+            // holds is what was confirmed, and what the next version
+            // reads — BT-004 FR-11.)
             return;
         }
         // Retention is evaluated when the store is saved (BT-003 FR-27).
@@ -452,7 +690,12 @@ impl Core {
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
     /// arrives in bursts, and one save covers a burst.
     fn schedule_persist(&mut self) {
-        if self.restore_executed && !self.saves_blocked && self.cfg.store.is_some() && self.persist_due.is_none() {
+        if self.restore_executed
+            && !self.saves_blocked
+            && self.guard.accepts_work()
+            && self.cfg.store.is_some()
+            && self.persist_due.is_none()
+        {
             self.persist_due = Some(Instant::now() + PERSIST_DELAY);
         }
     }
@@ -495,7 +738,10 @@ impl Core {
             program: self.cfg.shell.program.clone(),
             args: self.cfg.shell.args.clone(),
             cwd: cwd.to_path_buf(),
-            env: vec![("TERM".to_string(), "xterm-256color".to_string())],
+            // The session's id: a command line tool run inside this shell
+            // can tell that it is in a session an update would end
+            // (BT-004 FR-19).
+            env: vec![("TERM".to_string(), "xterm-256color".to_string()), (SESSION_ID_ENV.to_string(), id.to_string())],
             cols: INITIAL_COLS,
             rows: INITIAL_ROWS,
         };
@@ -514,6 +760,12 @@ impl Core {
     /// Create a session (`createSession` in `src/server.js`). Returns its
     /// index, or the spawn error for a non-restored session.
     fn create_session(&mut self, new: NewSession) -> Result<usize, String> {
+        if !self.guard.accepts_work() {
+            return Err(UPDATING_REFUSAL.to_string());
+        }
+        // Accepted: the generation moves before the shell has started
+        // (BT-004 FR-6).
+        self.guard.creation_accepted();
         self.session_counter = self.session_counter.saturating_add(1);
         let name = match new.name.filter(|n| !n.is_empty()) {
             Some(name) => name,
@@ -578,6 +830,7 @@ impl Core {
             transcript: Transcript::default(),
             last_active: None,
             stopped_by_product: false,
+            cwd_tracked: false,
         };
         let fresh = new.restored.is_none();
         if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
@@ -614,6 +867,9 @@ impl Core {
     /// `POST /api/exec`: type `command` and Enter into the session.
     fn exec(&mut self, id: &str, command: &str) -> ExecOutcome {
         let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return ExecOutcome::NoSuchSession };
+        if !self.guard.accepts_work() {
+            return ExecOutcome::Updating;
+        }
         let Some(pty) = session.pty.as_ref().filter(|_| session.alive) else { return ExecOutcome::Exited };
         self.audit(&session.name, "api", command);
         pty.send(PtyOp::Write(format!("{command}\r").into_bytes()));
@@ -626,6 +882,9 @@ impl Core {
 
     /// Input from an attached client.
     fn input(&mut self, id: &str, data: Vec<u8>) {
+        if !self.guard.accepts_work() {
+            return; // Quiescing: input is refused (BT-004 FR-9)
+        }
         let Some(session) = self.session_mut(id) else { return };
         if let Some(pty) = session.pty.as_ref() {
             pty.send(PtyOp::Write(data));
@@ -668,6 +927,12 @@ impl Core {
             let _ = client.send(Outbound::Text(json(&ErrorMsg { kind: "error", code, message })));
             let _ = client.send(Outbound::Close);
         };
+        if !self.guard.accepts_work() && matches!(target, AttachTarget::New { .. }) {
+            // Not a failure of the session: the page tries again when the
+            // update is through.
+            error("updating", UPDATING_REFUSAL);
+            return None;
+        }
         let index = match target {
             AttachTarget::New { name } => match self.create_session(NewSession { name, ..Default::default() }) {
                 Ok(index) => index,
@@ -718,7 +983,16 @@ impl Core {
     fn pty_output(&mut self, id: &str, data: Vec<u8>) {
         let cap = self.cfg.scrollback_cap;
         let Some(session) = self.session_mut(id) else { return };
+        if session.stopped_by_product {
+            // The handover ended this shell after the final save. What a
+            // console still writes while it is torn down (ConPTY repaints
+            // and clears) is not part of the history that was saved: the
+            // tab is restored — here or by the next version — from exactly
+            // that.
+            return;
+        }
         if let Some(cwd) = session.osc7.feed(&data) {
+            session.cwd_tracked = true;
             if cwd != session.cwd {
                 session.cwd = cwd;
                 let msg = Outbound::Text(json(&CwdMsg { kind: "cwd", cwd: &session.cwd }));
@@ -757,11 +1031,17 @@ impl Core {
         // The stream has ended: release the worker (and its thread) now
         // instead of holding it until the session is deleted.
         session.pty = None;
-        if session.stopped_by_product {
+        // A shell that ends while a handover is under way was going to be
+        // ended by it: its tab stays a tab, whoever was first.
+        if session.stopped_by_product || !self.guard.accepts_work() {
+            session.stopped_by_product = true;
             // Still an open tab; saved as one that gets a shell again.
             self.persist_now();
+            self.handover_shells_ended();
             return;
         }
+        self.guard.process_exited();
+        let session = &mut self.sessions[index];
         session.scrollback.extend_from_slice(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
         self.close_tab(index, ClosedBy::Exit);
@@ -769,8 +1049,12 @@ impl Core {
 
     /// Remove a session, close its clients and kill its shell.
     fn destroy(&mut self, id: &str) -> bool {
+        if !self.guard.accepts_work() {
+            return false; // the set that was confirmed stays as it is
+        }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
         let mut session = self.sessions.remove(index);
+        self.guard.session_destroyed();
         // A killed session must not come back at the next start.
         self.persist_now();
         // A tab left open on a destroyed session would sit silent forever;
@@ -786,6 +1070,9 @@ impl Core {
     /// attached clients, and keep the session — name, cwd, timestamps and
     /// the scrollback tail — as a past session. Saved at once.
     fn close(&mut self, id: &str) -> bool {
+        if !self.guard.accepts_work() {
+            return false;
+        }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
         self.close_tab(index, ClosedBy::Tab);
         true
@@ -794,6 +1081,7 @@ impl Core {
     /// Move the session at `index` to the past sessions.
     fn close_tab(&mut self, index: usize, by: ClosedBy) {
         let mut session = self.sessions.remove(index);
+        self.guard.session_destroyed();
         let reason = match by {
             ClosedBy::Tab => "tab",
             ClosedBy::Exit => "exit",
@@ -892,6 +1180,9 @@ impl Core {
     /// events of the shell that was killed at close may still be on their
     /// way, addressed to the old id, and must find no session.
     fn reopen(&mut self, id: &str) -> Result<SessionInfo, ReopenError> {
+        if !self.guard.accepts_work() {
+            return Err(ReopenError::Updating);
+        }
         let position = self.past.iter().position(|p| p.id == id).ok_or(ReopenError::NoSuchSession)?;
         let record = self.past[position].clone();
         let text = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
@@ -947,10 +1238,18 @@ impl Core {
     fn shutdown(&mut self) {
         self.persist_now();
         self.persist_due = None;
+        // The end of a handover: the sessions are saved as open tabs and
+        // the next version restores them. The pages are told that this is
+        // an update, right before the close (BT-002 FR-32).
+        let handing_over = self.guard.state() == GuardState::Saved;
         for mut session in std::mem::take(&mut self.sessions) {
-            // Attached clients see why the session ended, then the close.
-            session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
-            self.audit(&session.name, "server", "session closed: server stopped");
+            if handing_over {
+                session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
+            } else {
+                // Attached clients see why the session ended, then the close.
+                session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
+                self.audit(&session.name, "server", "session closed: server stopped");
+            }
             session.broadcast(&Outbound::Close);
             if let Some(pty) = session.pty.take() {
                 pty.kill();
@@ -1149,6 +1448,23 @@ impl Core {
             }
             Command::PtyOutput { id, data } => self.pty_output(&id, data),
             Command::PtyExited { id } => self.pty_exited(&id),
+            Command::UpdateTicket { reply } => {
+                let _ = reply.send(self.ticket());
+            }
+            Command::UpdateProceed { token, reply } => self.update_proceed(&token, reply),
+            Command::FinalSaved { saved } => self.final_saved(saved),
+            Command::UpdateResume { reply } => {
+                self.update_resume();
+                let _ = reply.send(());
+            }
+            Command::UpdateDisconnect { reply } => {
+                for session in &mut self.sessions {
+                    session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
+                    session.broadcast(&Outbound::Close);
+                    session.clients.clear();
+                }
+                let _ = reply.send(());
+            }
             Command::Shutdown { reply } => {
                 self.shutdown();
                 let _ = reply.send(());
@@ -1163,6 +1479,7 @@ impl Core {
 #[derive(Clone)]
 pub struct Coordinator {
     tx: mpsc::UnboundedSender<Command>,
+    updating: Arc<AtomicBool>,
 }
 
 impl Coordinator {
@@ -1170,6 +1487,7 @@ impl Coordinator {
     pub fn start(cfg: CoreConfig, backend: Arc<dyn PtyBackend>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
+        let updating = core.updating_flag();
         tokio::spawn(async move {
             loop {
                 // Commands, and the delayed save when one is pending.
@@ -1187,7 +1505,35 @@ impl Coordinator {
                 }
             }
         });
-        Coordinator { tx }
+        Coordinator { tx, updating }
+    }
+
+    /// An update handover is under way: creations and input are refused.
+    pub fn updating(&self) -> bool {
+        self.updating.load(Ordering::Acquire)
+    }
+
+    /// A request to apply an update: the ticket. `None`: the server is
+    /// stopping.
+    pub async fn update_ticket(&self) -> Option<Ticket> {
+        self.ask(|reply| Command::UpdateTicket { reply }).await
+    }
+
+    /// Go on with a ticket. Answers when the sessions are saved and their
+    /// shells have ended — or with why not.
+    pub async fn update_proceed(&self, token: Token) -> HandoverStep {
+        self.ask(|reply| Command::UpdateProceed { token, reply }).await.unwrap_or(HandoverStep::AlreadyUnderWay)
+    }
+
+    /// The handover did not happen: take up service again.
+    pub async fn update_resume(&self) {
+        self.ask(|reply| Command::UpdateResume { reply }).await;
+    }
+
+    /// Tell every attached page that this is an update, and close its
+    /// connection (BT-002 FR-32).
+    pub async fn update_disconnect(&self) {
+        self.ask(|reply| Command::UpdateDisconnect { reply }).await;
     }
 
     fn send(&self, cmd: Command) {
@@ -1520,7 +1866,7 @@ mod tests {
     #[test]
     fn the_shell_is_spawned_as_configured() {
         let mut rig = rig();
-        rig.attach_new();
+        let id = rig.attach_new().session();
         let spawns = rig.backend.spawns.lock().unwrap();
         assert_eq!(
             spawns[0].spec,
@@ -1528,7 +1874,7 @@ mod tests {
                 program: "shell.exe".into(),
                 args: vec!["-NoLogo".into()],
                 cwd: PathBuf::from("/home/test"),
-                env: vec![("TERM".into(), "xterm-256color".into())],
+                env: vec![("TERM".into(), "xterm-256color".into()), ("BROWSER_TERMINAL_SESSION".into(), id)],
                 cols: 80,
                 rows: 24,
             }
@@ -1835,14 +2181,18 @@ mod tests {
         p.disk.flush();
         // The disk thread is busy; meanwhile the sessions change 50 times.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
-        p.disk.run(move || drop(blocked.recv()));
+        p.disk.run(move || {
+            let _ = blocked.recv();
+        });
         let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for n in 0..50 {
             rig.core.rename(&a.session(), Some(format!("name-{n}")));
         }
         // One write is queued for all of them …
         let counter = writes.clone();
-        p.disk.run(move || drop(counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        p.disk.run(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
         release.send(()).unwrap();
         // … and it writes the newest state.
         assert_eq!(p.saved()[0].user_name.as_deref(), Some("name-49"));
@@ -2662,6 +3012,269 @@ mod tests {
         let rig = p.started();
         assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id, true)]);
         assert!(rig.core.list_past().sessions.is_empty());
+    }
+
+    // --- the session guard (BT-004) ------------------------------------
+
+    fn token_of(ticket: &Ticket) -> Token {
+        Token::parse(&ticket.token()).unwrap()
+    }
+
+    /// Go on with `ticket`; the answer, if it has come already.
+    fn proceed(rig: &mut Rig, ticket: &Ticket) -> oneshot::Receiver<HandoverStep> {
+        let (reply, answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: token_of(ticket), reply });
+        answer
+    }
+
+    /// Wait for the disk thread's report on the final save and deliver it.
+    fn deliver_final_save(rig: &mut Rig, p: &Persisted) {
+        p.disk.flush();
+        rig.pump();
+    }
+
+    /// BT-004 AC-1, AC-4, FR-13; Issue #81: the ticket lists the sessions,
+    /// going on with it saves them, ends the shells and leaves every tab an
+    /// open tab — and the answer comes only when the shells are gone.
+    #[test]
+    fn going_on_with_the_ticket_saves_then_ends_the_shells_and_keeps_the_tabs() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut a = rig.attach_new();
+        let mut b = rig.attach_new();
+        rig.output(0, b"PS> work\r\n");
+        rig.output(1, b"\x1b]7;file:///srv/app\x07$ ");
+        (a.drain(), b.drain());
+
+        let ticket = rig.core.ticket();
+        assert!(ticket.persist);
+        assert_eq!(
+            ticket.sessions.iter().map(|s| (s.name.as_str(), s.alive, s.cwd_tracked)).collect::<Vec<_>>(),
+            [("shell-1", true, false), ("shell-2", true, true)]
+        );
+        assert_eq!(ticket.confirmation().len(), 3, "{:?}", ticket.confirmation());
+        // The request changed nothing.
+        assert!(!rig.core.updating_flag().load(Ordering::Acquire));
+        rig.core.input(&a.session(), b"still typing".to_vec());
+        assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"still typing".to_vec())]);
+
+        let mut answer = proceed(&mut rig, &ticket);
+        // Quiescing, in that same step: the pages are told, creation and
+        // input are refused, and no shell has been touched yet.
+        assert!(rig.core.updating_flag().load(Ordering::Acquire));
+        assert_eq!(a.drain(), [Outbound::Text(UPDATING_MSG.into())]);
+        assert_eq!(b.drain(), [Outbound::Text(UPDATING_MSG.into())]);
+        rig.core.input(&a.session(), b"too late".to_vec());
+        assert_eq!(rig.core.exec(&a.session(), "dir"), ExecOutcome::Updating);
+        assert_eq!(rig.core.create(None), Err(UPDATING_REFUSAL.to_string()));
+        assert!(!rig.core.close(&a.session()) && !rig.core.destroy(&b.session()));
+        let mut refused = rig.attach_new();
+        assert!(refused.attached.is_none());
+        assert_eq!(text_json(&refused.drain()[0])["code"], "updating");
+        assert_eq!(rig.ops(0, 1).len(), 1, "a shell was touched before the save: {:?}", rig.ops(0, 1));
+        assert!(answer.try_recv().is_err());
+
+        // The save is on disk: now the shells are ended.
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(rig.ops(0, 2)[1], PtyOp::Kill);
+        assert_eq!(rig.ops(1, 1), [PtyOp::Kill]);
+        assert!(answer.try_recv().is_err(), "answered while shells were still running");
+        rig.emit(0, PtyEvent::Exited);
+        assert!(answer.try_recv().is_err());
+        rig.emit(1, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+
+        // Tabs, not past sessions; nobody was told a tab closed.
+        assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [false, false]);
+        assert!(rig.core.list_past().sessions.is_empty());
+        assert_eq!((a.drain(), b.drain()), (vec![], vec![]));
+        let saved = p.saved();
+        assert_eq!(saved.iter().map(|s| (s.name.as_str(), s.alive)).collect::<Vec<_>>(), [("shell-1", true), ("shell-2", true)]);
+        assert_eq!(saved[0].scrollback, b"PS> work\r\n");
+        assert_eq!(saved[1].cwd.as_deref(), Some("/srv/app"));
+
+        // The old host leaves: the pages get the update signal and the
+        // close — not "server stopped".
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::Shutdown { reply });
+        assert_eq!(a.drain(), [Outbound::Text(UPDATING_MSG.into()), Outbound::Close]);
+        assert!(!p.audit_lines().iter().any(|l| l.contains("server stopped")));
+        // The next version restores both, each with a fresh shell.
+        let next = p.started();
+        assert_eq!(next.list().iter().map(|s| (s.name.clone(), s.alive)).collect::<Vec<_>>(), [("shell-1".into(), true), ("shell-2".into(), true)]);
+        assert!(next.core.list_past().sessions.is_empty());
+    }
+
+    /// AC-2: a creation, a close, a kill or an exit while the confirmation
+    /// is shown — going on asks again and changes nothing.
+    #[test]
+    fn a_ticket_for_another_set_of_sessions_asks_again() {
+        type Change = fn(&mut Rig, &str);
+        let changes: [(&str, Change); 4] = [
+            ("creation", |rig, _| drop(rig.attach_new())),
+            ("close", |rig, id| assert!(rig.core.close(id))),
+            ("kill", |rig, id| assert!(rig.core.destroy(id))),
+            ("exit", |rig, _| rig.emit(0, PtyEvent::Exited)),
+        ];
+        for (what, change) in changes {
+            let mut rig = rig();
+            let mut a = rig.attach_new();
+            rig.attach_new();
+            let old = rig.core.ticket();
+            change(&mut rig, &a.session());
+            a.drain();
+            let fresh = match proceed(&mut rig, &old).try_recv().unwrap() {
+                HandoverStep::Reconfirm(ticket) => ticket,
+                other => panic!("{what}: {other:?}"),
+            };
+            assert_ne!(fresh.generation, old.generation, "{what}");
+            assert_eq!(fresh, rig.core.ticket(), "{what}");
+            assert!(!rig.core.updating_flag().load(Ordering::Acquire), "{what}");
+            assert!(!a.drain().contains(&Outbound::Text(UPDATING_MSG.into())), "{what}");
+            // Service as usual, and the fresh ticket goes through.
+            assert!(rig.core.create(None).is_ok(), "{what}");
+            let fresh = rig.core.ticket();
+            let _answer = proceed(&mut rig, &fresh);
+            assert!(rig.core.updating_flag().load(Ordering::Acquire), "{what}");
+        }
+        // A ticket of another run of the product never matches.
+        let (mut one, other) = (rig(), rig());
+        assert!(matches!(proceed(&mut one, &other.core.ticket()).try_recv().unwrap(), HandoverStep::Reconfirm(_)));
+    }
+
+    /// AC-3: a rename or output while the confirmation is shown changes
+    /// nothing about what was confirmed.
+    #[test]
+    fn a_rename_and_output_leave_the_ticket_valid() {
+        let mut rig = rig();
+        let a = rig.attach_new();
+        let ticket = rig.core.ticket();
+        rig.core.rename(&a.session(), Some("build".into()));
+        rig.output(0, b"lots of output\r\n\x1b]7;file://host/tmp\x07");
+        rig.core.handle(Command::Resize { session: a.session(), cols: 100, rows: 30 });
+        assert_eq!(rig.core.ticket().generation, ticket.generation);
+        let _answer = proceed(&mut rig, &ticket);
+        assert!(rig.core.updating_flag().load(Ordering::Acquire));
+    }
+
+    /// AC-5, NFR-2: the final save fails — back to Running, "failed: final
+    /// save", and not one session was ended.
+    #[test]
+    fn a_failed_final_save_resumes_service_and_ends_no_session() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut a = rig.attach_new();
+        p.disk.flush();
+        // The store cannot be written: a directory sits where its
+        // temporary file goes.
+        let blocked: Vec<PathBuf> = ["tmp", "new"].iter().map(|ext| p.store().with_extension(format!("json.{ext}"))).collect();
+        for path in &blocked {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::remove_file(p.store()).unwrap();
+        std::fs::create_dir_all(p.store()).unwrap();
+
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        a.drain();
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
+        assert!(!rig.core.updating_flag().load(Ordering::Acquire));
+        assert_eq!(a.drain(), [Outbound::Text(RESUMED_MSG.into())]);
+        // The shell was never touched and takes input again.
+        rig.core.input(&a.session(), b"dir\r".to_vec());
+        assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"dir\r".to_vec())]);
+        assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true]);
+        assert!(rig.core.create(None).is_ok());
+        assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
+        std::fs::remove_dir_all(p.store()).unwrap();
+    }
+
+    /// AC-8: with nothing alive there is nothing to confirm — but the same
+    /// comparison is made, so a session born in between asks.
+    #[test]
+    fn with_no_session_alive_the_ticket_goes_straight_through_unless_one_is_born() {
+        let mut rig = rig();
+        let ticket = rig.core.ticket();
+        assert!(!ticket.needs_confirmation());
+        rig.attach_new();
+        assert!(matches!(proceed(&mut rig, &ticket).try_recv().unwrap(), HandoverStep::Reconfirm(t) if t.needs_confirmation()));
+
+        let mut rig = rig_with_cap(1024);
+        let ticket = rig.core.ticket();
+        // Saving is off and no shell runs: Saved at once.
+        assert_eq!(proceed(&mut rig, &ticket).try_recv().unwrap(), HandoverStep::Saved);
+        assert_eq!(proceed(&mut rig, &ticket).try_recv().unwrap(), HandoverStep::AlreadyUnderWay);
+    }
+
+    /// AC-6: what the confirmation says follows the ticket.
+    #[test]
+    fn the_ticket_says_when_history_is_not_restored() {
+        let mut rig = rig(); // saving is off
+        rig.attach_new();
+        let ticket = rig.core.ticket();
+        assert!(!ticket.persist);
+        assert!(ticket.confirmation().iter().any(|l| l.contains("History is not restored")), "{:?}", ticket.confirmation());
+    }
+
+    /// A shell that ends by itself after going on was confirmed does not
+    /// turn its tab into a past session.
+    #[test]
+    fn a_shell_that_exits_during_the_handover_keeps_its_tab() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        rig.emit(0, PtyEvent::Exited); // before the final save is reported
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        assert!(rig.core.list_past().sessions.is_empty());
+        let saved = p.saved();
+        assert_eq!((saved.len(), saved[0].id.clone(), saved[0].alive), (1, a.session(), true));
+    }
+
+    /// The candidate did not come up: the old host takes up service again
+    /// and every tab gets a shell back, under its id, with the marker.
+    #[test]
+    fn resuming_after_a_handover_gives_every_tab_a_fresh_shell() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut a = rig.attach_new();
+        let id = a.session();
+        rig.output(0, b"PS> work\r\n");
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        a.drain();
+        // What the console writes while it is torn down is not history:
+        // not shown, not kept, and nothing is saved after the final save.
+        rig.output(0, b"\x1b[2J\x1b[Hgone");
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        assert_eq!(a.drain(), []);
+        assert!(rig.core.persist_due().is_none());
+        rig.core.persist_timer_fired();
+        assert_eq!(p.saved()[0].scrollback, b"PS> work\r\n");
+
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        assert!(!rig.core.updating_flag().load(Ordering::Acquire));
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 2);
+        assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id.clone(), true)]);
+        let got = a.drain();
+        assert_eq!(got[0], Outbound::Binary(crate::restore::restore_suffix(b"PS> work\r\n")), "{got:?}");
+        assert_eq!(got[1], Outbound::Text(RESUMED_MSG.into()));
+        // The fresh shell serves the same tab.
+        rig.core.input(&id, b"dir\r".to_vec());
+        assert_eq!(rig.ops(1, 1), [PtyOp::Write(b"dir\r".to_vec())]);
+        rig.output(1, b"new output");
+        assert_eq!(a.drain(), [Outbound::Binary(b"new output".to_vec())]);
+        // The old ticket is not good any more.
+        assert!(matches!(proceed(&mut rig, &ticket).try_recv().unwrap(), HandoverStep::Reconfirm(_)));
+        rig.core.persist_timer_fired();
+        let saved = p.saved();
+        assert!(saved[0].alive && String::from_utf8_lossy(&saved[0].scrollback).ends_with("new output"));
     }
 
     #[test]

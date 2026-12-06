@@ -1,0 +1,1190 @@
+//! Self-update end to end (Windows), with nothing stood in for but the
+//! release service and the shell: a real install directory, the real
+//! launcher entries, the real product binary as "old" and "new" version,
+//! real WMI, real ConPTY sessions.
+//!
+//! * The release service is a server in this test, on this machine; the
+//!   product (a debug build) is pointed at it and told which key to trust.
+//! * "Another version" is the product binary with a version trailer
+//!   appended (see `update::build`): another file, another hash.
+//! * The shell is a stub that adds a line to a file every time it is
+//!   started (BT-008 AT-TRIAL) and echoes what it is sent.
+//!
+//! What is covered: two updates in a row with tabs open (BT-002 AC-1,
+//! Issue #81), the trial changing nothing and starting no shell
+//! (AT-TRIAL), releases that do not verify (AC-2), the session guard over
+//! the endpoint and the command line (BT-004), and a kill at every stage
+//! boundary of the handover (BT-008 fault injection).
+#![cfg(windows)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use browser_terminal::update::journal::Journal;
+use browser_terminal::update::local::{self, Reply};
+use browser_terminal::update::process::ProcessId;
+use browser_terminal::update::trial::{self, Order};
+use bt_install::layout::{self, ENTRY_FILES};
+use bt_install::selection::{self, Selection, Slot};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const PRODUCT: &str = env!("CARGO_BIN_EXE_browser-terminal");
+const TARGET: &str = browser_terminal::update::build::TARGET;
+const KEY: u8 = 1;
+const STRANGER: u8 = 9;
+const OLD: &str = "0.5.0";
+
+fn target_dir() -> PathBuf {
+    Path::new(PRODUCT).parent().unwrap().parent().unwrap().to_path_buf()
+}
+
+/// The launcher entries, built once (the same build `launcher_e2e` uses).
+fn launcher_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let target = target_dir().join("launcher-test-builds").join("L1-test");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let built = Command::new(cargo)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["build", "--quiet", "-p", "bt-launcher", "--bin", "bt", "--bin", "btw", "--target-dir"])
+            .arg(&target)
+            .env("BT_LAUNCHER_BUILD_VERSION", "L1-test")
+            .output()
+            .expect("run cargo to build the launcher");
+        assert!(built.status.success(), "building the launcher failed:\n{}", String::from_utf8_lossy(&built.stderr));
+        target.join("debug")
+    })
+    .clone()
+}
+
+/// The shell stub: one line into `BT_TEST_SHELL_COUNT` per start, then it
+/// echoes every line it is sent.
+fn stub_shell() -> PathBuf {
+    static STUB: OnceLock<PathBuf> = OnceLock::new();
+    STUB.get_or_init(|| {
+        let dir = target_dir().join("update-test-stub");
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("stub.rs");
+        fs::write(
+            &source,
+            r#"use std::io::{BufRead, Write};
+fn main() {
+    let session = std::env::var("BROWSER_TERMINAL_SESSION").unwrap_or_default();
+    if let Ok(file) = std::env::var("BT_TEST_SHELL_COUNT") {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+        writeln!(f, "{} {}", std::process::id(), session).unwrap();
+    }
+    println!("stub shell for {session}");
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        println!("got: {line}");
+    }
+}
+"#,
+        )
+        .unwrap();
+        let exe = dir.join("stubshell.exe");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let built = Command::new(rustc).arg("--edition=2021").arg("-o").arg(&exe).arg(&source).output().expect("run rustc to build the shell stub");
+        assert!(built.status.success(), "building the shell stub failed:\n{}", String::from_utf8_lossy(&built.stderr));
+        exe
+    })
+    .clone()
+}
+
+/// The product binary as `version`.
+fn versioned(version: &str) -> Vec<u8> {
+    let mut bytes = fs::read(PRODUCT).unwrap();
+    bytes.extend_from_slice(format!("\nBT-DEBUG-VERSION:{version}\n").as_bytes());
+    bytes
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ------------------------------------------------------- the release service
+
+/// What is wrong with a published release, if anything.
+#[derive(Clone, Copy, PartialEq)]
+enum Wrong {
+    Nothing,
+    SignedByAStranger,
+    ManifestChangedAfterSigning,
+    BinaryCutShort,
+}
+
+/// A stand-in for the release service: `/repos/…/releases/latest` and the
+/// files of the release it names.
+struct Releases {
+    base: String,
+    files: Arc<Mutex<HashMap<String, (usize, Vec<u8>)>>>,
+}
+
+impl Releases {
+    fn start() -> Releases {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let files: Arc<Mutex<HashMap<String, (usize, Vec<u8>)>>> = Arc::default();
+        let served = files.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let served = served.clone();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                        request.push(byte[0]);
+                    }
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let found = served.lock().unwrap().get(&path).cloned();
+                    match found {
+                        // `announced` may be more than is sent: a download cut short.
+                        Some((announced, body)) => {
+                            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {announced}\r\nConnection: close\r\n\r\n").as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                        None => {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                });
+            }
+        });
+        Releases { base, files }
+    }
+
+    /// Publish `version` as the latest release. Returns the binary's hash.
+    fn publish(&self, version: &str, wrong: Wrong) -> String {
+        let binary = versioned(version);
+        let sha256 = sha256_hex(&binary);
+        let exe = format!("browser-terminal-{version}-{TARGET}.exe");
+        let manifest = serde_json::to_vec_pretty(&json!({
+            "schema": 1,
+            "product": "browser-terminal",
+            "version": version,
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "store_format": 1,
+            "min_update_from": "0.5.0-rc.1",
+            "launcher_compat": 1,
+            "artifacts": [{ "name": exe, "os": "windows", "arch": TARGET.split('-').next().unwrap(), "target": TARGET, "size": binary.len(), "sha256": sha256 }],
+        }))
+        .unwrap();
+        let key = signing_key(if wrong == Wrong::SignedByAStranger { STRANGER } else { KEY });
+        let mut message = b"browser-terminal-manifest-v1\n".to_vec();
+        message.extend_from_slice(&manifest);
+        let key_id = hex(&Sha256::digest(key.verifying_key().to_bytes())[..8]);
+        let sig = serde_json::to_vec(&json!({ "schema": 1, "signatures": [{ "key_id": key_id, "sig": base64::engine::general_purpose::STANDARD.encode(key.sign(&message).to_bytes()) }] })).unwrap();
+        let manifest_sent = if wrong == Wrong::ManifestChangedAfterSigning {
+            String::from_utf8(manifest.clone()).unwrap().replace("0.5.0-rc.1", "0.4.0-rc.1").into_bytes()
+        } else {
+            manifest.clone()
+        };
+        let sent = if wrong == Wrong::BinaryCutShort { binary[..binary.len() / 2].to_vec() } else { binary.clone() };
+        let (m, s) = (format!("browser-terminal-{version}.manifest.json"), format!("browser-terminal-{version}.manifest.json.sig"));
+        let url = |name: &str| format!("{}/dl/{version}/{name}", self.base);
+        let asset = |name: &str, size: usize| json!({ "name": name, "browser_download_url": url(name), "size": size, "id": 1 });
+        let release = json!({ "tag_name": format!("v{version}"), "name": version, "draft": false, "prerelease": version.contains("-rc."),
+            "assets": [asset(&exe, binary.len()), asset(&m, manifest_sent.len()), asset(&s, sig.len())] })
+        .to_string()
+        .into_bytes();
+        let mut files = self.files.lock().unwrap();
+        files.insert(format!("/dl/{version}/{exe}"), (binary.len(), sent));
+        files.insert(format!("/dl/{version}/{m}"), (manifest_sent.len(), manifest_sent));
+        files.insert(format!("/dl/{version}/{s}"), (sig.len(), sig));
+        files.insert("/repos/akiojin/browser-terminal/releases/latest".to_string(), (release.len(), release));
+        sha256
+    }
+}
+
+// ------------------------------------------------------------------ a page
+
+/// A page attached to a session: the text messages it was sent, and
+/// whether its connection was closed.
+struct Page {
+    status: u16,
+    texts: Arc<Mutex<Vec<String>>>,
+    closed: Arc<Mutex<bool>>,
+}
+
+impl Page {
+    fn types(&self) -> Vec<String> {
+        self.texts.lock().unwrap().iter().filter_map(|t| serde_json::from_str::<Value>(t).ok()).filter_map(|v| v["type"].as_str().map(String::from)).collect()
+    }
+
+    fn closed(&self) -> bool {
+        *self.closed.lock().unwrap()
+    }
+}
+
+// ----------------------------------------------------------------- the world
+
+/// A host process started through the console entry, with what it printed.
+struct Host {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Host {
+    fn output(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+
+    fn exit_code(&mut self, within: Duration) -> Option<i32> {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+}
+
+/// One machine's worth: an install, a config directory, a release service.
+struct World {
+    root: PathBuf,
+    install: PathBuf,
+    config_dir: PathBuf,
+    config: PathBuf,
+    count: PathBuf,
+    port: u16,
+    token: String,
+    releases: Releases,
+    /// Every product process seen answering, to end them all at the end.
+    seen: Mutex<Vec<u32>>,
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn wait_for(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn kill_product(pid: u32) {
+    let _ = Command::new("taskkill").args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {}", layout::PRODUCT_FILE)]).output();
+}
+
+impl World {
+    fn new() -> World {
+        World::with_shell(Some(stub_shell()))
+    }
+
+    /// `shell`: what the sessions run; `None`: the machine's own shell.
+    fn with_shell(shell: Option<PathBuf>) -> World {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!("bt 更新 e2e-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&root);
+        let (install, config_dir) = (root.join("install"), root.join("config dir"));
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        for entry in ENTRY_FILES {
+            fs::copy(launcher_dir().join(entry), install.join(entry)).unwrap();
+        }
+        let product = layout::product_path(&install, Slot::A);
+        fs::create_dir_all(product.parent().unwrap()).unwrap();
+        fs::write(&product, versioned(OLD)).unwrap();
+        selection::write(&install, &Selection::new(Slot::A, None).unwrap()).unwrap();
+
+        let (port, token) = (free_port(), "e2e-token-0123456789abcdef".to_string());
+        let config = config_dir.join("config.toml");
+        fs::write(
+            &config,
+            format!(
+                "port = {port}\ntoken = \"{token}\"\nbind = \"127.0.0.1\"\napi_enabled = true\npersist_sessions = true\n{}",
+                shell.map(|shell| format!("shell = '{}'\n", shell.display())).unwrap_or_default()
+            ),
+        )
+        .unwrap();
+        World { count: root.join("shell starts.txt"), root, install, config_dir, config, port, token, releases: Releases::start(), seen: Mutex::default() }
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        vec![
+            ("BT_DEBUG_UPDATE_API".into(), self.releases.base.clone()),
+            ("BT_DEBUG_UPDATE_KEYS".into(), hex(&signing_key(KEY).verifying_key().to_bytes())),
+            ("BT_TEST_SHELL_COUNT".into(), self.count.to_string_lossy().into_owned()),
+        ]
+    }
+
+    /// Start the product through the console entry, as a user would.
+    fn start_host(&self, extra: &[(&str, &str)]) -> Host {
+        let mut child = Command::new(self.install.join("bt.exe"))
+            .arg("--config")
+            .arg(&self.config)
+            .envs(self.env())
+            .envs(extra.iter().copied())
+            .env_remove("BT_DEBUG_UPDATE_DIE_AT")
+            .envs(extra.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        for stream in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
+            let lines = lines.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+        Host { child, lines }
+    }
+
+    fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<Value>) -> std::io::Result<Reply> {
+        let body = body.map(|b| b.to_string().into_bytes());
+        local::request(&self.address(), method, path, &self.token, body.as_deref(), Duration::from_secs(120))
+    }
+
+    fn get(&self, path: &str) -> Reply {
+        self.request("GET", path, None).unwrap_or_else(|e| panic!("GET {path}: {e}"))
+    }
+
+    fn post(&self, path: &str, body: Value) -> Reply {
+        self.request("POST", path, Some(body)).unwrap_or_else(|e| panic!("POST {path}: {e}"))
+    }
+
+    /// Who answers: `(version, pid)`, if anybody does.
+    fn who(&self) -> Option<(String, u32)> {
+        let reply = self.request("GET", "/version", None).ok()?;
+        let answer = reply.json().filter(|_| reply.status == 200)?;
+        let pid = answer["pid"].as_u64()? as u32;
+        let mut seen = self.seen.lock().unwrap();
+        if !seen.contains(&pid) {
+            seen.push(pid);
+        }
+        Some((answer["version"].as_str()?.to_string(), pid))
+    }
+
+    /// Wait until `version` serves sessions; returns its pid.
+    fn wait_serving(&self, version: &str) -> u32 {
+        let mut pid = 0;
+        wait_for(&format!("v{version} to serve sessions"), Duration::from_secs(90), || {
+            let Some((answering, answering_pid)) = self.who() else { return false };
+            pid = answering_pid;
+            answering == version && self.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
+        });
+        pid
+    }
+
+    fn wait_nobody_answers(&self) {
+        wait_for("the port to be free", Duration::from_secs(60), || self.who().is_none());
+    }
+
+    fn sessions(&self) -> Vec<(String, String, bool)> {
+        let reply = self.get("/sessions");
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        let mut list: Vec<(String, String, bool)> = reply
+            .json()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["id"].as_str().unwrap().to_string(), s["name"].as_str().unwrap().to_string(), s["alive"].as_bool().unwrap()))
+            .collect();
+        list.sort();
+        list
+    }
+
+    fn create_session(&self, name: &str) -> String {
+        let reply = self.post("/api/sessions", json!({ "name": name }));
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        reply.json().unwrap()["id"].as_str().unwrap().to_string()
+    }
+
+    fn transcript(&self, session: &str) -> String {
+        self.get(&format!("/api/transcript?session={session}&since=0")).json().map(|v| v["text"].as_str().unwrap_or_default().to_string()).unwrap_or_default()
+    }
+
+    /// Type a line into a session and wait until the stub has echoed it.
+    fn type_line(&self, session: &str, line: &str) {
+        assert_eq!(self.post("/api/exec", json!({ "session": session, "command": line })).status, 200);
+        wait_for("the shell's echo", Duration::from_secs(20), || self.transcript(session).contains(&format!("got: {line}")));
+    }
+
+    /// How many shells were started, ever — once the number has stood
+    /// still for a moment (a shell writes its line a moment after the
+    /// session that started it is listed).
+    fn shell_starts(&self) -> usize {
+        let read = || fs::read_to_string(&self.count).map(|t| t.lines().count()).unwrap_or(0);
+        let (mut count, mut since) = (read(), Instant::now());
+        while since.elapsed() < Duration::from_millis(1200) {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = read();
+            if now != count {
+                (count, since) = (now, Instant::now());
+            }
+        }
+        count
+    }
+
+    fn selection(&self) -> (Slot, Option<Slot>) {
+        let record = selection::read(&self.install).unwrap();
+        (record.confirmed(), record.previous())
+    }
+
+    /// Every file under the config directory, with its bytes.
+    fn config_files(&self) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.insert(format!("{}/", path.strip_prefix(base).unwrap().display()), Vec::new());
+                    walk(&path, base, out);
+                } else {
+                    out.insert(path.strip_prefix(base).unwrap().display().to_string(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.config_dir, &self.config_dir, &mut out);
+        out
+    }
+
+    fn slot_has_product(&self, slot: Slot) -> bool {
+        layout::product_path(&self.install, slot).exists()
+    }
+
+    /// The headline of the latest run in the update record.
+    fn headline(&self) -> String {
+        let journal = Journal::open(&self.install, "e2e").unwrap();
+        journal.latest().map(|run| run.headline(browser_terminal::update::now_ms()).to_string()).unwrap_or_default()
+    }
+
+    fn trial_log(&self) -> String {
+        fs::read_to_string(self.install.join("update").join("trial.log")).unwrap_or_default()
+    }
+
+    /// `browser-terminal update …`, run from the confirmed slot.
+    fn cli(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        Command::new(layout::product_path(&self.install, self.selection().0))
+            .arg("update")
+            .args(args)
+            .arg("--config")
+            .arg(&self.config)
+            .envs(self.env())
+            .envs(extra.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Attach a page to a session over a WebSocket.
+    fn attach(&self, session: &str) -> Page {
+        let mut stream = TcpStream::connect(self.address()).unwrap();
+        let request = format!(
+            "GET /ws?token={}&session={session} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            self.token,
+            self.address()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        let status: u16 = String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let (texts, closed): (Arc<Mutex<Vec<String>>>, Arc<Mutex<bool>>) = Default::default();
+        if status == 101 {
+            let (texts, closed) = (texts.clone(), closed.clone());
+            std::thread::spawn(move || {
+                // Server frames are not masked.
+                loop {
+                    let mut header = [0u8; 2];
+                    if stream.read_exact(&mut header).is_err() {
+                        break;
+                    }
+                    let mut length = (header[1] & 0x7f) as u64;
+                    if length == 126 {
+                        let mut ext = [0u8; 2];
+                        if stream.read_exact(&mut ext).is_err() {
+                            break;
+                        }
+                        length = u16::from_be_bytes(ext) as u64;
+                    } else if length == 127 {
+                        let mut ext = [0u8; 8];
+                        if stream.read_exact(&mut ext).is_err() {
+                            break;
+                        }
+                        length = u64::from_be_bytes(ext);
+                    }
+                    let mut payload = vec![0u8; length as usize];
+                    if stream.read_exact(&mut payload).is_err() {
+                        break;
+                    }
+                    match header[0] & 0x0f {
+                        1 => texts.lock().unwrap().push(String::from_utf8_lossy(&payload).into_owned()),
+                        8 => break,
+                        _ => {}
+                    }
+                }
+                *closed.lock().unwrap() = true;
+            });
+        }
+        Page { status, texts, closed }
+    }
+
+    /// Ask the host to apply, the way a client does: first for what there
+    /// is to confirm, then with the ticket. Returns the last answer.
+    fn apply(&self) -> (u16, Value) {
+        let first = self.post("/update/apply", json!({}));
+        let answer = first.json().unwrap_or(Value::Null);
+        if answer["state"] != "confirm" {
+            return (first.status, answer);
+        }
+        let second = self.post("/update/apply", json!({ "version": answer["version"], "ticket": answer["ticket"]["token"] }));
+        (second.status, second.json().unwrap_or(Value::Null))
+    }
+
+    /// A host with two tabs, each having seen some work.
+    fn host_with_two_tabs(&self, extra: &[(&str, &str)]) -> (Host, Vec<(String, String, bool)>) {
+        let host = self.start_host(extra);
+        self.wait_serving(OLD);
+        let (build, logs) = (self.create_session("build"), self.create_session("logs"));
+        self.type_line(&build, "cargo build");
+        self.type_line(&logs, "tail -f log");
+        let sessions = self.sessions();
+        assert_eq!(sessions.iter().map(|(_, name, alive)| (name.as_str(), *alive)).collect::<Vec<_>>().len(), 2);
+        assert_eq!(self.shell_starts(), 2);
+        (host, sessions)
+    }
+
+    /// The restore marker count of every session's history.
+    fn markers(&self) -> Vec<usize> {
+        self.sessions().iter().map(|(id, _, _)| self.transcript(id).matches("session restored").count()).collect()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.who();
+        for pid in self.seen.lock().unwrap().iter() {
+            kill_product(*pid);
+        }
+        for _ in 0..50 {
+            // Anything that came up meanwhile.
+            if let Some((_, pid)) = self.who() {
+                kill_product(pid);
+            }
+            if fs::remove_dir_all(&self.root).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+// ============================================================ the happy path
+
+/// BT-002 AC-1 and Issue #81: two versions in a row, by self-update alone,
+/// with tabs open — and the tabs are still open tabs afterwards, each with
+/// a fresh shell and one marker per update. AT-TRIAL 2: exactly as many
+/// shells are started as sessions are restored.
+#[test]
+fn two_updates_in_a_row_keep_the_tabs_open() {
+    let world = World::new();
+    let (mut host, before) = world.host_with_two_tabs(&[]);
+    let old_pid = world.who().unwrap().1;
+    let page = world.attach(&before[0].0);
+    assert_eq!(page.status, 101);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+
+    // The command line, in its two steps (BT-004 FR-17). The first lists
+    // the sessions with a ticket and ends nothing.
+    let listed = world.cli(&["apply"], &[]);
+    let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert_eq!(listed.status.code(), Some(3), "{text}\n{}", String::from_utf8_lossy(&listed.stderr));
+    assert!(text.contains("2 sessions will be ended, together with every process running in them."), "{text}");
+    assert!(text.contains("build") && text.contains("logs"), "{text}");
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 2);
+    let ticket = text.lines().last().unwrap().rsplit(' ').next().unwrap().to_string();
+
+    // The second goes on with exactly those sessions.
+    let applied = world.cli(&["apply", "--end-sessions", &ticket], &[]);
+    assert_eq!(applied.status.code(), Some(0), "{}\n{}\n{}", String::from_utf8_lossy(&applied.stdout), String::from_utf8_lossy(&applied.stderr), host.output());
+
+    let new_pid = world.wait_serving("0.5.1");
+    assert_ne!(new_pid, old_pid);
+    // The page was told that this is an update, and then closed.
+    wait_for("the page's connection to close", Duration::from_secs(10), || page.closed());
+    assert!(page.types().iter().filter(|t| *t == "updating").count() >= 1, "{:?}", page.types());
+    assert!(!page.types().contains(&"closed".to_string()), "the page was told its tab closed: {:?}", page.types());
+    // The old version left by itself, with success.
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+
+    // The same tabs — ids, names — each alive again, none a past session.
+    assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
+    assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
+    // Exactly one shell per restored session, and one marker each.
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.markers(), [1, 1]);
+    let history: String = before.iter().map(|(id, _, _)| world.transcript(id)).collect();
+    assert!(history.contains("got: cargo build") && history.contains("got: tail -f log"), "{history}");
+    // The new version is the confirmed one, the old one the way back.
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.headline(), "updated to 0.5.1");
+    let status = world.cli(&["status"], &[]);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("last update (0.5.0 -> 0.5.1): updated to 0.5.1"), "{}", String::from_utf8_lossy(&status.stdout));
+    // The restored shells work.
+    world.type_line(&before[1].0, "after the update");
+
+    // And once more, from the version that was just installed.
+    world.releases.publish("0.5.2", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    let third_pid = world.wait_serving("0.5.2");
+    assert_ne!(third_pid, new_pid);
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    assert_eq!(world.shell_starts(), 6);
+    assert_eq!(world.markers(), [2, 2]);
+    assert_eq!(world.selection(), (Slot::C, Some(Slot::B)));
+    assert_eq!(world.headline(), "updated to 0.5.2");
+    // Nothing newer: nothing happens.
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (200, Some("up_to_date")), "{answer}");
+}
+
+// ====================================================== releases that do not verify
+
+/// BT-002 AC-2: a release signed by an unknown key, a manifest changed
+/// after signing, a download cut short — each is refused, and the running
+/// binary, the selection record and the sessions are as they were.
+#[test]
+fn a_release_that_does_not_verify_changes_nothing() {
+    let world = World::new();
+    let (_host, before) = world.host_with_two_tabs(&[]);
+    let pid = world.who().unwrap().1;
+    for (wrong, state, why) in [
+        (Wrong::SignedByAStranger, "refused", "trusts"),
+        (Wrong::ManifestChangedAfterSigning, "refused", "signature"),
+        (Wrong::BinaryCutShort, "failed", "broke off"),
+    ] {
+        world.releases.publish("0.5.1", wrong);
+        let (code, answer) = world.apply();
+        assert_eq!((code, answer["state"].as_str()), (200, Some(state)), "{answer}");
+        assert!(answer["error"].as_str().unwrap().contains(why), "{answer}");
+        assert_eq!(world.selection(), (Slot::A, None));
+        assert!(!world.slot_has_product(Slot::B) && !world.slot_has_product(Slot::C), "something was left in a free slot");
+        assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+        assert_eq!(world.sessions(), before);
+        assert_eq!(world.shell_starts(), 2);
+        // The command line says the same, with a failure exit code.
+        let cli = world.cli(&["apply"], &[]);
+        assert_eq!(cli.status.code(), Some(1), "{}", String::from_utf8_lossy(&cli.stdout));
+        assert!(String::from_utf8_lossy(&cli.stderr).contains(why), "{}", String::from_utf8_lossy(&cli.stderr));
+    }
+    // A build is told which keys to trust at build time: without the
+    // test's key, the very same good release is refused.
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let check = world.post("/update/check", json!({})).json().unwrap();
+    assert_eq!(check["state"], "available", "{check}");
+}
+
+// ================================================================ the guard
+
+/// BT-004 AC-2, AC-3, AC-9: a ticket is good for the sessions it lists.
+#[test]
+fn a_ticket_is_good_only_for_the_sessions_it_lists() {
+    let world = World::new();
+    let (_host, before) = world.host_with_two_tabs(&[]);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+
+    let first = world.post("/update/apply", json!({})).json().unwrap();
+    assert_eq!(first["state"], "confirm", "{first}");
+    assert_eq!(first["ticket"]["needs_confirmation"], true);
+    assert_eq!(first["ticket"]["sessions"].as_array().unwrap().len(), 2);
+    let old_ticket = first["ticket"]["token"].as_str().unwrap().to_string();
+
+    // Output and a rename do not make the ticket stale…
+    world.type_line(&before[0].0, "still working");
+    assert_eq!(world.request("PATCH", &format!("/sessions/{}", before[0].0), Some(json!({ "name": "renamed" }))).unwrap().status, 200);
+    // …a new session does: going on asks again, and ends nothing.
+    let third = world.create_session("third");
+    let again = world.post("/update/apply", json!({ "version": "0.5.1", "ticket": old_ticket })).json().unwrap();
+    assert_eq!((again["state"].as_str(), again["changed"].as_bool()), (Some("confirm"), Some(true)), "{again}");
+    assert_eq!(again["ticket"]["sessions"].as_array().unwrap().len(), 3);
+    assert_eq!(world.sessions().len(), 3);
+    assert!(world.sessions().iter().all(|(_, _, alive)| *alive));
+    assert_eq!(world.shell_starts(), 3);
+    assert_eq!(world.selection(), (Slot::A, None));
+
+    // The command line with the old ticket: listed again, exit code 3.
+    let stale = world.cli(&["apply", "--end-sessions", &old_ticket], &[]);
+    let text = String::from_utf8_lossy(&stale.stdout).into_owned();
+    assert_eq!(stale.status.code(), Some(3), "{text}");
+    assert!(text.contains("the sessions changed since that ticket was given; nothing was ended"), "{text}");
+    // Run inside one of the sessions, it says so first (FR-19).
+    let inside = world.cli(&["apply"], &[("BROWSER_TERMINAL_SESSION", &third)]);
+    let text = String::from_utf8_lossy(&inside.stdout).into_owned();
+    assert!(text.starts_with("WARNING: this command is running inside a session that the update will end."), "{text}");
+    // There is no --force.
+    let forced = world.cli(&["apply", "--force"], &[]);
+    assert_eq!(forced.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&forced.stderr).contains("there is no --force"));
+    assert_eq!(world.sessions().len(), 3);
+
+    // Something that is not a ticket is not one.
+    assert_eq!(world.post("/update/apply", json!({ "version": "0.5.1", "ticket": "let me in" })).status, 400);
+    // Without the token, nothing answers.
+    let unauthorized = local::request(&world.address(), "POST", "/update/apply", "wrong", Some(b"{}"), Duration::from_secs(10)).unwrap();
+    assert_eq!(unauthorized.status, 401);
+}
+
+/// BT-002 FR-12, AC-7: with no product running the command line stages
+/// the new version and stops there — nothing is started, nothing selected.
+#[test]
+fn without_a_running_product_the_command_line_only_stages() {
+    let world = World::new();
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let staged = world.cli(&["apply"], &[("BT_LAUNCHER_VERSION", "L1-test"), ("BT_LAUNCHER_ENTRY", "bt"), ("BT_LAUNCH_ID", "x"), ("BT_LAUNCH_SLOT", "a"), ("BT_LAUNCH_REASON", "confirmed")]);
+    let text = String::from_utf8_lossy(&staged.stdout).into_owned();
+    assert_eq!(staged.status.code(), Some(0), "{text}\n{}", String::from_utf8_lossy(&staged.stderr));
+    assert!(text.contains("v0.5.1 is staged in slot b.") && text.contains("nothing was started and nothing was selected"), "{text}");
+    assert!(world.slot_has_product(Slot::B));
+    assert_eq!(world.selection(), (Slot::A, None));
+    assert!(world.who().is_none(), "something was started");
+    assert!(!world.config_dir.join("sessions.json").exists());
+
+    // Started later, the product is still the old version; applying then
+    // tries and confirms the new one.
+    let _host = world.start_host(&[]);
+    world.wait_serving(OLD);
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+}
+
+// ================================================================ the trial
+
+/// A candidate, started as the updater starts it, by this test standing
+/// in for the predecessor (which stays alive and never issues a permit).
+fn start_candidate(world: &World, run_id: &str, sha256: &str) -> Child {
+    let order = Order {
+        format: 1,
+        run_id: run_id.to_string(),
+        candidate_slot: "b".into(),
+        candidate_sha256: sha256.to_string(),
+        predecessor: ProcessId::current(),
+        predecessor_slot: "a".into(),
+        from_version: OLD.into(),
+        to_version: "0.5.1".into(),
+    };
+    trial::write_order(&world.install, &order).unwrap();
+    Command::new(layout::product_path(&world.install, Slot::B))
+        .arg("--trial")
+        .arg(trial::order_path(&world.install))
+        .arg("--config")
+        .arg(&world.config)
+        .envs(world.env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// BT-008 AT-TRIAL: on trial the candidate starts no shell, leaves every
+/// file of the config directory byte for byte as it was, lists no session,
+/// attaches nobody — and says "an update is under way", not "no such
+/// session". A damaged store is reported as a plan and left where it is.
+/// Killed before the commit, it leaves a store the current version
+/// restores from, one marker per session.
+#[test]
+fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
+    let world = World::new();
+    // Two saved sessions, left by a host that was killed.
+    let (mut host, before) = world.host_with_two_tabs(&[]);
+    std::thread::sleep(Duration::from_millis(1500)); // the delayed save
+    kill_product(world.who().unwrap().1);
+    let _ = host.exit_code(Duration::from_secs(10));
+    world.wait_nobody_answers();
+    let binary = versioned("0.5.1");
+    fs::create_dir_all(layout::product_path(&world.install, Slot::B).parent().unwrap()).unwrap();
+    fs::write(layout::product_path(&world.install, Slot::B), &binary).unwrap();
+
+    let files = world.config_files();
+    assert!(files.contains_key("sessions.json"));
+    let mut candidate = start_candidate(&world, "run-trial", &sha256_hex(&binary));
+    wait_for("the candidate to answer", Duration::from_secs(60), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
+
+    // Its ready report: the restore as a plan.
+    let report = world.get("/trial");
+    assert_eq!(report.status, 200);
+    let report = report.json().unwrap();
+    assert_eq!(report["run_id"], "run-trial");
+    assert_eq!(report["process"]["pid"].as_u64(), Some(candidate.id() as u64));
+    assert_eq!((report["bound"].as_bool(), report["pty_ok"].as_bool()), (Some(true), Some(true)), "{report}");
+    assert_eq!(report["store"], json!({ "readable": { "sessions": 2 } }), "{report}");
+
+    // Everything else: 503, saying that an update is under way.
+    for (method, path) in [
+        ("GET", "/sessions".to_string()),
+        ("GET", "/past-sessions".to_string()),
+        ("GET", "/".to_string()),
+        ("GET", "/api/sessions".to_string()),
+        ("POST", "/api/sessions".to_string()),
+        ("POST", "/api/exec".to_string()),
+        ("POST", "/perf".to_string()),
+        ("POST", "/update/apply".to_string()),
+        ("GET", "/update/status".to_string()),
+        ("DELETE", format!("/sessions/{}", before[0].0)),
+        ("PATCH", format!("/sessions/{}", before[0].0)),
+        ("POST", format!("/sessions/{}/close", before[0].0)),
+        ("GET", format!("/api/transcript?session={}", before[0].0)),
+    ] {
+        let reply = world.request(method, &path, Some(json!({ "name": "x", "session": before[0].0, "command": "dir" }))).unwrap();
+        assert_eq!((reply.status, reply.json()), (503, Some(json!({ "updating": true }))), "{method} {path}");
+    }
+    // A page that comes back for its session is put off, not told that
+    // the session is gone; nobody gets a new one either.
+    for session in [before[0].0.as_str(), "new"] {
+        let page = world.attach(session);
+        assert_eq!(page.status, 503, "{session}");
+    }
+    // Without the token: nothing, as always.
+    assert_eq!(local::request(&world.address(), "GET", "/trial", "wrong", None, Duration::from_secs(10)).unwrap().status, 401);
+
+    // Long enough for a delayed save to have happened, had there been one.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(world.shell_starts(), 2, "a shell was started on trial");
+    assert_eq!(world.config_files(), files, "the config directory changed on trial");
+    assert_eq!(world.selection(), (Slot::A, None));
+    candidate.kill().unwrap();
+    candidate.wait().unwrap();
+    world.wait_nobody_answers();
+    assert_eq!(world.config_files(), files, "the config directory changed when the candidate was killed");
+
+    // A damaged store: reported as "would have to be set aside" — and
+    // not set aside, not renamed, not touched.
+    let good = fs::read(world.config_dir.join("sessions.json")).unwrap();
+    fs::write(world.config_dir.join("sessions.json"), b"{ damaged").unwrap();
+    let damaged = world.config_files();
+    let mut candidate = start_candidate(&world, "run-damaged", &sha256_hex(&binary));
+    wait_for("the candidate to answer", Duration::from_secs(60), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
+    let report = world.get("/trial").json().unwrap();
+    assert!(report["store"]["needs_setting_aside"]["why"].as_str().is_some_and(|why| why.contains("parse")), "{report}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(world.config_files(), damaged);
+    candidate.kill().unwrap();
+    candidate.wait().unwrap();
+    world.wait_nobody_answers();
+
+    // No config: no trial, and none is created.
+    let moved = world.root.join("config.toml.away");
+    fs::rename(&world.config, &moved).unwrap();
+    let mut candidate = start_candidate(&world, "run-no-config", &sha256_hex(&binary));
+    let status = candidate.wait().unwrap();
+    assert!(!status.success());
+    assert!(!world.config.exists(), "a candidate created a config");
+    fs::rename(&moved, &world.config).unwrap();
+
+    // The candidates are gone; the current version starts on the same
+    // directory and restores both sessions, one marker each.
+    fs::write(world.config_dir.join("sessions.json"), &good).unwrap();
+    let _ = fs::remove_file(trial::order_path(&world.install));
+    let _host = world.start_host(&[]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.markers(), [1, 1]);
+}
+
+// ========================================================== fault injection
+
+/// Apply an update with the process that reaches `point` dying there.
+/// Returns the world, the host and the sessions as they were.
+fn update_dying_at(point: &str) -> (World, Host, Vec<(String, String, bool)>) {
+    let world = World::new();
+    let (host, before) = world.host_with_two_tabs(&[("BT_DEBUG_UPDATE_DIE_AT", point)]);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{point}: {answer}");
+    (world, host, before)
+}
+
+/// The candidate dies before it is ready: the old version never left. It
+/// takes the port again, every tab gets a shell again under its id, and
+/// the record says the update failed and the old version is back.
+#[test]
+fn a_candidate_that_dies_on_trial_leaves_the_old_version_serving() {
+    let (world, host, before) = update_dying_at("candidate:ready");
+    let old_pid = host.child.id();
+    wait_for("the old version to resume", Duration::from_secs(60), || host.output().contains("update: service resumed as v0.5.0"));
+    let (version, pid) = world.who().unwrap();
+    assert_eq!(version, OLD);
+    assert_ne!(pid, 0);
+    let _ = old_pid;
+    assert_eq!(world.sessions(), before, "{}", host.output());
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(world.selection(), (Slot::A, None));
+    let headline = world.headline();
+    assert!(headline.starts_with("update to 0.5.1 failed; service running; 0.5.0 is back"), "{headline}");
+    assert!(host.output().contains("update: not applied: the candidate ended while it was on trial"), "{}", host.output());
+    // Nothing of the handover is left for anyone to act on.
+    assert!(!trial::order_path(&world.install).exists());
+    // It works, and can be asked again.
+    world.type_line(&before[0].0, "after the failed update");
+    let first = world.post("/update/apply", json!({})).json().unwrap();
+    assert_eq!(first["state"], "confirm", "{first}");
+}
+
+/// BT-002 AC-5, NFR-3: the candidate is killed after the old version left
+/// and before the commit. Nobody serves — and the selection record still
+/// names the old version, so the next start is the old version, with the
+/// sessions restored and the run closed as failed.
+#[test]
+fn a_candidate_killed_before_the_commit_changes_no_selection_and_the_next_start_recovers() {
+    for point in ["candidate:permit-taken", "candidate:before-commit"] {
+        let (world, mut host, before) = update_dying_at(point);
+        assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{point}: {}", host.output());
+        world.wait_nobody_answers();
+        assert_eq!(world.selection(), (Slot::A, None), "{point}");
+
+        let next = world.start_host(&[]);
+        world.wait_serving(OLD);
+        assert_eq!(world.sessions(), before, "{point}: {}", next.output());
+        assert_eq!(world.shell_starts(), 4, "{point}");
+        assert_eq!(world.markers(), [1, 1], "{point}");
+        let headline = world.headline();
+        assert!(headline.starts_with("update to 0.5.1 failed; service failed; 0.5.0 is back"), "{point}: {headline}");
+        assert!(next.output().contains("update: 0.5.0 -> 0.5.1: update to 0.5.1 failed"), "{point}: {}", next.output());
+    }
+}
+
+/// BT-002 FR-36, AC-8: killed right after the commit. The selection names
+/// the new version; the next start is the new version, it restores the
+/// sessions — once — and the record says committed with a failed service,
+/// never "updated".
+#[test]
+fn a_candidate_killed_after_the_commit_is_what_starts_next_and_the_record_says_so() {
+    for point in ["candidate:after-commit", "candidate:before-restore"] {
+        let (world, mut host, before) = update_dying_at(point);
+        assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{point}: {}", host.output());
+        world.wait_nobody_answers();
+        assert_eq!(world.selection(), (Slot::B, Some(Slot::A)), "{point}");
+        assert_eq!(world.shell_starts(), 2, "{point}: a shell was started before the restore");
+
+        let next = world.start_host(&[]);
+        world.wait_serving("0.5.1");
+        assert_eq!(world.sessions(), before, "{point}: {}", next.output());
+        assert_eq!(world.shell_starts(), 4, "{point}");
+        assert_eq!(world.markers(), [1, 1], "{point}");
+        let headline = world.headline();
+        assert!(headline.starts_with("update to 0.5.1 committed; service failed"), "{point}: {headline}");
+        assert!(!headline.contains("updated to"), "{point}: {headline}");
+    }
+}
+
+/// BT-002 FR-31: the old version dies before it issued the permit. The
+/// candidate does not confirm itself; it starts the confirmed version
+/// through the fixed entry, waits for its answer, and leaves. The
+/// selection record is not touched.
+#[test]
+fn a_predecessor_that_dies_before_the_permit_is_replaced_by_the_confirmed_version() {
+    for point in ["predecessor:after-start", "predecessor:after-ready", "predecessor:before-permit"] {
+        let (world, mut host, before) = update_dying_at(point);
+        assert_eq!(host.exit_code(Duration::from_secs(60)), Some(97), "{point}: {}", host.output());
+        // The candidate notices, and the old version comes back by itself.
+        let pid = world.wait_serving(OLD);
+        assert_ne!(pid, host.child.id());
+        assert_eq!(world.selection(), (Slot::A, None), "{point}");
+        assert_eq!(world.sessions(), before, "{point}: {}", world.trial_log());
+        assert_eq!(world.shell_starts(), 4, "{point}");
+        assert_eq!(world.markers(), [1, 1], "{point}");
+        wait_for("the candidate's last line", Duration::from_secs(30), || world.trial_log().contains("the confirmed version answers again"));
+        assert!(world.trial_log().contains("not confirmed: the predecessor ended without a handover permit"), "{point}: {}", world.trial_log());
+        let headline = world.headline();
+        assert!(headline.starts_with("update to 0.5.1 failed; service failed; 0.5.0 is back"), "{point}: {headline}");
+    }
+}
+
+/// The old version dies the moment the permit is on disk: that is all the
+/// candidate needs. It confirms itself and serves.
+#[test]
+fn a_predecessor_that_dies_right_after_the_permit_is_succeeded() {
+    let (world, mut host, before) = update_dying_at("predecessor:after-permit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(97), "{}", host.output());
+    world.wait_serving("0.5.1");
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(world.headline(), "updated to 0.5.1");
+}
+
+/// The candidate comes up and never answers: the old version waits as
+/// long as Ready may take, ends it, and takes up service again.
+#[test]
+fn a_candidate_that_never_answers_is_ended_and_the_old_version_resumes() {
+    let world = World::new();
+    let (host, before) = world.host_with_two_tabs(&[("BT_DEBUG_UPDATE_HANG_AT", "candidate:ready")]);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    wait_for("the old version to resume", Duration::from_secs(90), || host.output().contains("update: service resumed as v0.5.0"));
+    assert!(host.output().contains("update: not applied: the candidate was not ready"), "{}", host.output());
+    assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD));
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.selection(), (Slot::A, None));
+    // The candidate is gone: nothing holds the trial lock, the slot can
+    // be staged into again.
+    let first = world.post("/update/apply", json!({})).json().unwrap();
+    assert_eq!(first["state"], "confirm", "{first}");
+}
+
+/// BT-004 AC-5, NFR-2: the final save cannot be written. Nothing is
+/// ended: the same shells, the same server, "failed: final save" — and
+/// once the store can be written again, the update goes through.
+#[test]
+fn a_final_save_that_fails_ends_no_session() {
+    let world = World::new();
+    let (_host, before) = world.host_with_two_tabs(&[]);
+    let pid = world.who().unwrap().1;
+    let page = world.attach(&before[0].0);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    // The save writes `sessions.json.tmp` first: a directory of that name
+    // is in its way.
+    std::thread::sleep(Duration::from_millis(1500)); // the delayed save of the typing
+    let in_the_way = world.config_dir.join("sessions.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str(), answer["error"].as_str()), (200, Some("failed"), Some("failed: final save")), "{answer}");
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 2, "a shell was ended and started again");
+    assert_eq!(world.selection(), (Slot::A, None));
+    // The page was told, and told again that it is over; it stays attached.
+    wait_for("the page to hear that service resumed", Duration::from_secs(10), || page.types().contains(&"resumed".to_string()));
+    assert!(page.types().contains(&"updating".to_string()) && !page.closed(), "{:?}", page.types());
+    // The shells are the ones that were there: they still answer.
+    world.type_line(&before[0].0, "still here");
+    let cli = world.cli(&["apply"], &[]);
+    assert_eq!(cli.status.code(), Some(3), "{}", String::from_utf8_lossy(&cli.stderr));
+    let headline = world.headline();
+    assert!(headline.starts_with("update to 0.5.1 failed; service running"), "{headline}");
+
+    fs::remove_dir(&in_the_way).unwrap();
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.sessions(), before);
+}
+
+/// The product holds its shells in a Job of its own: killed outright, it
+/// leaves no shell behind — and the next version, started
+/// through the mediator, is not in that Job (every update test above
+/// would lose its candidate with the old version otherwise).
+#[test]
+fn a_killed_host_leaves_no_shell_behind() {
+    let world = World::new();
+    let (mut host, _before) = world.host_with_two_tabs(&[]);
+    let shells: Vec<u32> = fs::read_to_string(&world.count).unwrap().lines().map(|line| line.split(' ').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(shells.len(), 2);
+    let running = |pid: u32| {
+        let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&listed.stdout).contains("stubshell.exe")
+    };
+    assert!(shells.iter().all(|pid| running(*pid)), "the shells are not running to begin with");
+    kill_product(world.who().unwrap().1);
+    let _ = host.exit_code(Duration::from_secs(10));
+    wait_for("the shells to end with the host", Duration::from_secs(15), || !shells.iter().any(|pid| running(*pid)));
+}
+
+// ============================================================== the real page
+
+/// Run the browser side (`conformance/update-ui.js`): a real browser on
+/// the real page, two tabs, the update applied while they are open.
+fn page_across_an_update(world: &World, mode: &[&str]) {
+    let conformance = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance");
+    assert!(
+        conformance.join("node_modules").join("playwright-core").exists(),
+        "this test drives a browser: run `npm ci` in rust/conformance first"
+    );
+    let ran = Command::new("node")
+        .current_dir(&conformance)
+        .arg("update-ui.js")
+        .args([format!("http://{}", world.address()).as_str(), world.token.as_str(), "0.5.1"])
+        .args(mode)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run node");
+    assert!(
+        ran.status.success(),
+        "the page did not come through the update:
+{}
+{}
+candidate: {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr),
+        world.trial_log()
+    );
+}
+
+/// Issue #81 with the real page (BT-002 FR-32, FR-33): the page says an
+/// update is under way, keeps its tabs, and comes back by itself to the
+/// tab it was on — history, restore line once, a shell that answers.
+#[test]
+#[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
+fn the_page_keeps_its_tabs_across_an_update() {
+    let world = World::with_shell(None);
+    let mut host = world.start_host(&[]);
+    world.wait_serving(OLD);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    page_across_an_update(&world, &[]);
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some("0.5.1"));
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.headline(), "updated to 0.5.1");
+}
+
+/// The same when the update fails on trial: the old version takes the
+/// port again and the page comes back to it, tabs and all.
+#[test]
+#[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
+fn the_page_keeps_its_tabs_when_the_update_fails() {
+    let world = World::with_shell(None);
+    let host = world.start_host(&[("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready")]);
+    world.wait_serving(OLD);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    page_across_an_update(&world, &["failed"]);
+    assert!(host.output().contains("update: service resumed as v0.5.0"), "{}", host.output());
+    assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD));
+    assert_eq!(world.selection(), (Slot::A, None));
+}

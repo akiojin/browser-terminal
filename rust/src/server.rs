@@ -86,6 +86,12 @@ pub struct AppState {
     pub backlog: BacklogDir,
     /// The WebSocket connections being served.
     pub sockets: Sockets,
+    /// Set in a candidate started on trial (BT-002 FR-20): while it is on
+    /// trial only `/version` and its ready report answer.
+    pub trial: Option<Arc<crate::update::trial::TrialState>>,
+    /// The install this product runs from, for the update endpoints;
+    /// `None` when it is not an installed copy.
+    pub update: Option<Arc<crate::update::resident::UpdateHost>>,
 }
 
 /// How long the end of the server waits for the socket tasks to deliver
@@ -146,6 +152,10 @@ impl Drop for OpenSocket {
 impl AppState {
     fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    fn on_trial(&self) -> bool {
+        self.trial.as_ref().is_some_and(|trial| trial.on_trial())
     }
 }
 
@@ -240,6 +250,12 @@ fn send_json(code: StatusCode, value: &impl serde::Serialize) -> Response {
     (code, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+/// 503 while an update handover is under way, saying so (BT-002 FR-32):
+/// the page does not count it as a failure of the server.
+fn updating() -> Response {
+    send_json(StatusCode::SERVICE_UNAVAILABLE, &json!({ "updating": true }))
+}
+
 fn html(code: StatusCode, body: impl Into<Body>) -> Response {
     (code, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body.into()).into_response()
 }
@@ -293,6 +309,52 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     // check: an unauthorized caller learns nothing about the state).
     let not_ready = || empty(StatusCode::SERVICE_UNAVAILABLE);
 
+    // A candidate on trial (BT-002 FR-20): which version it is, and its
+    // ready report. Everything else is 503 — saying that an update is
+    // under way, so that a page keeps its session id and asks again.
+    if state.on_trial() {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        if method == Method::GET && path == "/version" {
+            return send_json(StatusCode::OK, &VersionInfo { name: "browser-terminal", version: state.version, pid: std::process::id() });
+        }
+        if method == Method::GET && path == crate::update::handover::TRIAL_ROUTE {
+            if let Some(trial) = &state.trial {
+                return send_json(StatusCode::OK, &trial.report);
+            }
+        }
+        return updating();
+    }
+
+    // ---- Updates (BT-002 FR-11): the host is asked, the host does it ----
+    if path.starts_with("/update/") {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        use crate::update::resident;
+        let host = state.update.as_deref();
+        if method == Method::GET && path == "/update/status" {
+            return send_json(StatusCode::OK, &resident::status(host).await);
+        }
+        if method == Method::POST && (path == "/update/check" || path == "/update/apply") {
+            let Some(host) = host else {
+                return send_json(StatusCode::CONFLICT, &json!({ "state": "error", "error": "not an installed copy: there is nothing to update" }));
+            };
+            if !state.ready() {
+                return not_ready();
+            }
+            let (code, answer) = if path == "/update/check" {
+                resident::check(host, &state.cfg).await
+            } else {
+                let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+                resident::apply(host, &state.cfg, &state.coordinator, &body).await
+            };
+            return send_json(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &answer);
+        }
+        return empty(StatusCode::NOT_FOUND);
+    }
+
     // GET / — the UI page (or the token form, with 401, when unauthorized)
     if method == Method::GET && path == "/" {
         if !authed {
@@ -337,6 +399,9 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
             }
             if !state.ready() {
                 return not_ready();
+            }
+            if state.coordinator.updating() {
+                return updating();
             }
             if !state.coordinator.kill(id).await {
                 return empty(StatusCode::NOT_FOUND);
@@ -435,11 +500,13 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         return match route {
             PastRoute::List => send_json(StatusCode::OK, &state.coordinator.list_past().await),
             // Close a tab: the shell ends, the session becomes a past session.
+            PastRoute::Close(_) if state.coordinator.updating() => updating(),
             PastRoute::Close(id) => done(state.coordinator.close(id).await),
             // Reopen: the kept history as a new tab with a fresh shell.
             PastRoute::Reopen(id) => match state.coordinator.reopen(id).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
                 Err(ReopenError::NoSuchSession) => empty(StatusCode::NOT_FOUND),
+                Err(ReopenError::Updating) => updating(),
                 Err(ReopenError::Shell(message)) => {
                     send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message }))
                 }
@@ -475,6 +542,9 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         // POST /api/sessions — create a session without attaching to it
         if path == "/api/sessions" {
             let name = Some(js_text(body.get("name"))).filter(|n| !n.is_empty());
+            if state.coordinator.updating() {
+                return updating();
+            }
             return match state.coordinator.create(name).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
                 Err(message) => send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message })),
@@ -485,6 +555,7 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         let session = body.get("session").and_then(Value::as_str).unwrap_or_default().to_string();
         return match state.coordinator.exec(session, js_text(body.get("command"))).await {
             ExecOutcome::NoSuchSession => empty(StatusCode::NOT_FOUND),
+            ExecOutcome::Updating => updating(),
             ExecOutcome::Exited => send_json(StatusCode::GONE, &json!({ "error": "session has exited" })),
             ExecOutcome::Sent { session, seq } => {
                 send_json(StatusCode::OK, &ExecReply { ok: true, session: &session, seq })
@@ -827,6 +898,7 @@ mod tests {
                 api_enabled: false,
                 persist_sessions: false,
                 audit_log: None,
+                update_channel: None,
             },
             coordinator: coordinator.clone(),
             ui: UiSource::Embedded,
@@ -836,6 +908,8 @@ mod tests {
             perf: None,
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
+            trial: None,
+            update: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -944,6 +1018,7 @@ mod tests {
                 api_enabled,
                 persist_sessions: false,
                 audit_log: None,
+                update_channel: None,
             },
             coordinator,
             ui: UiSource::Embedded,
@@ -953,6 +1028,8 @@ mod tests {
             perf: Some(PerfLog::in_dir(&dir, DiskQueue::start())),
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
+            trial: None,
+            update: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

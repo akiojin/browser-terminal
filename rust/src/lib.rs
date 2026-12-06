@@ -30,6 +30,7 @@ pub mod audit;
 pub mod config;
 pub mod coordinator;
 pub mod disk;
+pub mod guard;
 pub mod install;
 pub mod launcher_swap;
 pub mod osc7;
@@ -41,6 +42,7 @@ pub mod scrollback;
 pub mod server;
 pub mod store;
 pub mod transcript;
+pub mod update;
 
 /// The version `/version` reports.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
