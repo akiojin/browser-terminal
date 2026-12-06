@@ -8,11 +8,11 @@
 //   R03  a connection the server has not seen break yet is taken over
 //   R04  tens of MiB wait (on disk) for a client whose connection broke,
 //        and reach it complete
-//   R05  a client that does not come back in time is given up on: its
-//        files go, a later connection is attached anew
-//   R06  closing the session gives up on it at once
+//   R05  a client that stays away is kept: no time limit, no size limit
+//   R06  closing the session lets go of it at once
 //   R07  E2E: the page's connection breaks while its session prints; the
 //        page goes on without a replay and misses no line
+//   R08  stopping the server lets go of it; after the restart, a new attach
 //
 // The Node server knows none of this: it ignores `client`, `since` and
 // the acks, numbers nothing, and answers every connection with the hello
@@ -24,19 +24,17 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const {
-  sleep, request, wsOpen, pollFor, backlogFiles, backlogBytes, stripAnsi, assert, assertEq,
+  sleep, startServer, stopServer, interruptServer, request, wsOpen, pollFor, backlogFiles, backlogBytes, stripAnsi, assert, assertEq,
 } = require('./lib');
 const { run } = require('./protocol');
 const ui = require('./ui');
 
 // What the group's server is started with.
 const RESUME_SCROLLBACK = 4096;
-const RESUME_RETENTION_SECS = 25;
-const RESUME_OPTS = {
-  api: true,
-  config: [`scrollback_bytes = ${RESUME_SCROLLBACK}`],
-  env: { BT_RESUME_RETENTION_SECS: String(RESUME_RETENTION_SECS) },
-};
+// How long R05's client stays away. (There is no limit to measure against:
+// the check shows that nothing is given up on in that time.)
+const RESUME_AWAY_SECS = 45;
+const RESUME_OPTS = { api: true, config: [`scrollback_bytes = ${RESUME_SCROLLBACK}`] };
 
 const newId = () => crypto.randomBytes(16).toString('hex');
 const binLen = (c) => c.frames.reduce((n, f) => n + (f.kind === 'binary' ? f.data.length : 0), 0);
@@ -302,41 +300,53 @@ const RESUME_CHECKS = [
     },
   },
   {
-    id: 'R05', title: `a client whose connection broke and that does not come back within the time it is kept for (here ${RESUME_RETENTION_SECS} s) is given up on: its backlog file goes, the session lives on, and a later connection with its count is attached anew (hello, the capped replay)`,
+    id: 'R05', title: `a client whose connection broke is kept for as long as its session lives — there is no time limit and no size limit (BT-006 FR-26): after ${RESUME_AWAY_SECS} s away, with tens of MiB waiting for it on disk, its backlog is still there, and its next connection gets all of it`,
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
       if (s.kind === 'node') { obs.close(); return nodeIgnores(s, c, id, client); }
+      const cFrom = binLen(c);
+      const oFrom = binLen(obs);
       ack(c, numbered(c).length);
       await sleep(200);
       const brokenAt = Date.now();
       c.ws.terminate();
       const had = numbered(c).length;
+      const first = c.bytes().subarray(cFrom);
       bulk(s, obs, 'R5');
-      const spilled = await pollFor(() => { obs.frames.length = 0; return backlogBytes(s.dir); }, (n) => n > 1048576, 120000);
-      assert(spilled.ok, 'nothing waited on disk for the absent client');
-      assert(Date.now() - brokenAt < RESUME_RETENTION_SECS * 1000 - 3000, 'the load took too long: the time was over before anything was seen on disk');
-      // Its time passes.
-      const gone = await pollFor(() => backlogFiles(s.dir), (f) => f.length === 0, RESUME_RETENTION_SECS * 1000 + 15000);
-      assert(gone.ok, `the backlog file of a client that never came back is still there: ${gone.value.join(', ')}`);
-      const waited = Date.now() - brokenAt;
-      assert(waited >= (RESUME_RETENTION_SECS - 1) * 1000, `it was given up on after ${waited} ms: before its time`);
-      // (the rest of the load runs out)
-      await obs.idle(3000, 240000);
-      obs.frames.length = 0;
-      // The session is as alive as ever, and the late connection is a new attach.
+      assert(await obs.waitFor((x) => x.plain().includes('END-R5'), 240000), 'the bulk output never ended');
+      await obs.idle(1500);
+      const waiting = backlogBytes(s.dir);
+      assert(waiting > 1048576, `what memory does not hold for the absent client is not on disk (${waiting} bytes)`);
+      // It stays away. Nothing is given up on meanwhile: what waits on
+      // disk for it does not change.
+      while (Date.now() - brokenAt < RESUME_AWAY_SECS * 1000) {
+        await sleep(5000);
+        assertEq(backlogBytes(s.dir), waiting, `what waits on disk, ${Math.round((Date.now() - brokenAt) / 1000)} s after the connection broke`);
+      }
       const c2 = await wsOpen(s, { session: id, client, since: had });
-      assert(await c2.waitFor((x) => x.hello()), 'no hello for the late connection');
-      assertEq([streamFrom(c2), c2.hello().id, c2.hello().alive], [0, id, true], 'the late connection');
-      await c2.idle(1500);
-      assert(binLen(c2) <= RESUME_SCROLLBACK, `the replay of a new attach is capped (${binLen(c2)} bytes)`);
-      await run(c2, "echo ('aft'+'er-expiry')", 'after-expiry');
-      c2.close(); obs.close();
-      return `given up on after ${(waited / 1000).toFixed(0)} s; its file removed; the late connection attached anew`;
+      assert(await c2.waitFor((x) => x.frames.length > 0), 'nothing on the late connection');
+      assertEq([streamFrom(c2), c2.count('session')], [had, 0], 'the late connection goes on: no new attach');
+      const acker = setInterval(() => { if (!c2.closed) ack(c2, had + numbered(c2).length); }, 50);
+      try {
+        const want = obs.bytes().subarray(oFrom);
+        const got = await pollFor(() => first.length + binLen(c2), (n) => n >= want.length, 180000);
+        assert(got.ok, `the late connection got ${got.value} of ${want.length} bytes`);
+        await c2.idle(1500);
+        const theirs = Buffer.concat([first, c2.bytes()]);
+        assertEq([theirs.length, sha(theirs)], [want.length, sha(want)], 'the bytes of both connections together, against the observer\'s');
+        const away = Math.round((Date.now() - brokenAt) / 1000);
+        c2.close(); obs.close();
+        const gone = await pollFor(() => backlogFiles(s.dir), (f) => f.length === 0, 8000);
+        assert(gone.ok, `backlog files left with no client connected: ${gone.value.join(', ')}`);
+        return `away for ${away} s with ${(waiting / 1048576).toFixed(1)} MiB waiting on disk; ${(want.length / 1048576).toFixed(1)} MiB reached the late connection complete`;
+      } finally {
+        clearInterval(acker);
+      }
     },
   },
   {
-    id: 'R06', title: 'closing the session gives up on a client whose connection is broken at once: its backlog file goes, and its next connection is told there is no such session',
+    id: 'R06', title: 'closing the session lets go of a client whose connection is broken at once: its backlog file goes, and its next connection is told there is no such session',
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
@@ -429,6 +439,46 @@ const RESUME_CHECKS = [
         await context.close();
         for (const x of sockets) x.destroy();
         await new Promise((resolve) => relay.close(resolve));
+      }
+    },
+  },
+  {
+    id: 'R08', title: 'stopping the server lets go of a client whose connection is broken: Ctrl+C with tens of MiB waiting for it on disk still exits 0, and no backlog file is left; after the restart its next connection is a new attach (hello, the capped replay)',
+    async run({ s }) {
+      const server = await startServer(s.kind, { ...RESUME_OPTS, restore: true });
+      try {
+        const client = newId();
+        const { c, obs, id } = await pair(server, client);
+        if (s.kind === 'node') { obs.close(); return await nodeIgnores(server, c, id, client); }
+        ack(c, numbered(c).length);
+        await sleep(200);
+        c.ws.terminate();
+        const had = numbered(c).length;
+        bulk(server, obs, 'R8');
+        const spilled = await pollFor(() => { obs.frames.length = 0; return backlogBytes(server.dir); }, (n) => n > 1048576, 120000);
+        assert(spilled.ok, 'nothing waited on disk for the absent client');
+        const started = Date.now();
+        const info = await interruptServer(server, 30000);
+        assert(info, `the server did not end on Ctrl+C:\n${server.output()}`);
+        assertEq(info.code, 0, 'exit code');
+        assertEq([backlogFiles(server.dir), fs.existsSync(path.join(server.dir, 'backlog'))], [[], false], 'backlog/ after the stop');
+        const took = Date.now() - started;
+        obs.ws.terminate();
+        // The next server knows nothing of the client: a new attach.
+        const { kind, dir, port } = server;
+        await stopServer(server, { keep: true });
+        const next = await startServer(kind, { ...RESUME_OPTS, restore: true, dir, port });
+        try {
+          const c2 = await wsOpen(next, { session: id, client, since: had });
+          assert(await c2.waitFor((x) => x.hello()), 'no hello after the restart');
+          assertEq([streamFrom(c2), c2.hello().id, c2.hello().restored], [0, id, true], 'after the restart');
+          c2.close();
+        } finally {
+          await stopServer(next);
+        }
+        return `exit 0 in ${took} ms with ${(spilled.value / 1048576).toFixed(1)} MiB waiting on disk for an absent client; nothing left; a new attach after the restart`;
+      } finally {
+        await stopServer(server);
       }
     },
   },

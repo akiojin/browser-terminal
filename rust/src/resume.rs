@@ -16,11 +16,13 @@
 //! parked client over and is sent what follows — no replay, nothing
 //! missing, nothing twice.
 //!
-//! A parked client is kept for [`RETENTION`] at most, and while what waits
-//! for it is below [`MAX_PARKED_BYTES`]; it goes at once when its session
-//! closes, when what waits for it cannot be kept on disk, and when the
-//! server stops. Then (and after a restart of the server) the page is
-//! attached anew, with the replay of the scrollback, as before.
+//! A parked client is kept for as long as its session lives: there is no
+//! time limit and no limit on how much may wait for it (the owner's
+//! decision of 2026-12-06 — nothing is to be lost). It is let go of only
+//! when its session closes, when the server stops, and when what waits for
+//! it cannot be kept on disk. Then — and after a restart of the server, or
+//! a reload of the page — the page is attached anew, with the replay of
+//! the scrollback, as before.
 
 use crate::outbox::{ClientRx, ClosingSignal, Outbound, OverflowSignal};
 use std::collections::{HashMap, VecDeque};
@@ -28,17 +30,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Notify};
 
-/// How long a client whose connection broke is waited for.
-pub const RETENTION: Duration = Duration::from_secs(30 * 60);
-/// How much may wait (memory and disk together) for a client whose
-/// connection broke before it is given up on.
-pub const MAX_PARKED_BYTES: u64 = 1024 * 1024 * 1024;
 /// How many bytes may be sent ahead of the page's acknowledgement. Reached,
 /// nothing more is taken from the queue until the page acknowledges (the
 /// queue then holds it: memory, then disk — FR-25).
 pub const MAX_UNACKED_BYTES: usize = 8 * 1024 * 1024;
-/// How often the size of what waits for a parked client is looked at.
-const SIZE_CHECK: Duration = Duration::from_secs(5);
 /// A client id the page may present: 16 to 64 of `[A-Za-z0-9_-]`.
 pub fn valid_client_id(id: &str) -> bool {
     (16..=64).contains(&id.len())
@@ -135,20 +130,13 @@ enum Entry {
 }
 
 /// The clients that can be resumed, by the id their page chose.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Resumable(Arc<Inner>);
 
+#[derive(Default)]
 struct Inner {
     entries: Mutex<HashMap<String, Entry>>,
     next_connection: std::sync::atomic::AtomicU64,
-    retention: Duration,
-    max_bytes: u64,
-}
-
-impl Default for Resumable {
-    fn default() -> Self {
-        Self::new(RETENTION, MAX_PARKED_BYTES)
-    }
 }
 
 /// What a live connection holds for its client id.
@@ -161,32 +149,6 @@ pub struct Registration {
 }
 
 impl Resumable {
-    /// A registry that keeps a client whose connection broke for
-    /// `retention` at most, and while at most `max_bytes` wait for it.
-    pub fn new(retention: Duration, max_bytes: u64) -> Self {
-        Resumable(Arc::new(Inner {
-            entries: Mutex::new(HashMap::new()),
-            next_connection: Default::default(),
-            retention,
-            max_bytes,
-        }))
-    }
-
-    /// As [`Resumable::default`], unless the environment says otherwise:
-    /// `BT_RESUME_RETENTION_SECS` and `BT_RESUME_MAX_BYTES` are for the
-    /// conformance harness, which cannot wait half an hour.
-    pub fn from_env() -> Self {
-        let number = |key: &str| {
-            std::env::var(key)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        };
-        Self::new(
-            number("BT_RESUME_RETENTION_SECS").map_or(RETENTION, Duration::from_secs),
-            number("BT_RESUME_MAX_BYTES").unwrap_or(MAX_PARKED_BYTES),
-        )
-    }
-
     /// The client `id` for a new connection that says it has everything up
     /// to frame `since` of session `session`: taken from where it was
     /// parked, or handed over by the connection that still serves it (one
@@ -294,22 +256,12 @@ impl Registration {
         }
     }
 
-    /// The connection broke: keep the client for its next one. `detach`
-    /// is called if it is given up on before that. Returns the client back
-    /// when the id has been taken by a newer connection meanwhile (the
-    /// caller detaches it).
+    /// The connection broke: keep the client for its next one, for as
+    /// long as its session lives. `detach` is called if it is let go of
+    /// before that (its session closed, the server stops, what waits for
+    /// it could not be kept). Returns the client back when the id has been
+    /// taken by a newer connection meanwhile (the caller detaches it).
     pub fn park(self, parked: Parked, detach: impl Fn(&Parked) + Send + 'static) -> Option<Parked> {
-        let (retention, max_bytes) = (self.registry.0.retention, self.registry.0.max_bytes);
-        self.park_for(parked, retention, max_bytes, detach)
-    }
-
-    pub fn park_for(
-        self,
-        parked: Parked,
-        retention: Duration,
-        max_bytes: u64,
-        detach: impl Fn(&Parked) + Send + 'static,
-    ) -> Option<Parked> {
         let registry = self.registry.clone();
         let id = self.id.clone();
         let connection = self.connection;
@@ -331,31 +283,15 @@ impl Registration {
                 },
             );
         }
-        // Watches over the parked client: it is given up on when its time
-        // is over, when too much waits for it, when its session closes or
-        // the server stops (`Close` is queued), and when what waits for it
-        // cannot be kept.
+        // Watches over the parked client. It is let go of when its session
+        // closes or the server stops (`Close` is queued) and when what
+        // waits for it cannot be kept — and for no other reason: not time,
+        // not size.
         tokio::spawn(async move {
-            let deadline = tokio::time::sleep(retention);
-            tokio::pin!(deadline);
-            let why = loop {
-                tokio::select! {
-                    _ = released.notified() => return,
-                    _ = &mut deadline => break "it did not come back in time",
-                    _ = closing.raised() => break "its session closed",
-                    _ = overflow.raised() => break "what waited for it could not be kept",
-                    _ = tokio::time::sleep(SIZE_CHECK.min(retention)) => {
-                        let entries = registry.0.entries.lock().unwrap();
-                        match entries.get(&id) {
-                            Some(Entry::Parked { connection: c, parked, .. }) if *c == connection => {
-                                if parked.outbound.waiting_bytes() > max_bytes {
-                                    break "too much waited for it";
-                                }
-                            }
-                            _ => return,
-                        }
-                    }
-                }
+            let why = tokio::select! {
+                _ = released.notified() => return,
+                _ = closing.raised() => "its session closed",
+                _ = overflow.raised() => "what waited for it could not be kept",
             };
             let mut entries = registry.0.entries.lock().unwrap();
             if matches!(entries.get(&id), Some(Entry::Parked { connection: c, .. }) if *c == connection)
@@ -573,61 +509,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_parked_client_is_given_up_on_in_time_and_when_its_session_closes() {
+    async fn a_parked_client_is_kept_until_its_session_closes_or_it_cannot_be_kept() {
         let registry = Resumable::default();
-        // Its time is over.
+        // Time does not end it, nor how much waits for it (BT-006 FR-26:
+        // no limit of either kind).
         let (n, detach) = counter();
         let c = client("s1", 1);
-        assert!(registry
-            .register(ID, &detach)
-            .park_for(
-                c.parked,
-                Duration::from_millis(40),
-                u64::MAX,
-                detach.clone()
-            )
-            .is_none());
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!((n.load(Ordering::SeqCst), registry.parked()), (1, 0));
-        assert!(!c.tx.send(text("late")), "its queue is gone with it");
-        // Its session closes (the coordinator queues Close).
-        let (n, detach) = counter();
-        let c = client("s1", 2);
-        assert!(registry
-            .register(ID, &detach)
-            .park_for(c.parked, Duration::from_secs(600), u64::MAX, detach.clone())
-            .is_none());
+        assert!(registry.register(ID, &detach).park(c.parked, detach.clone()).is_none());
+        assert!(c.tx.send(Outbound::Binary(vec![1; 4 << 20])), "far more than the queue holds in memory");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!((n.load(Ordering::SeqCst), registry.parked()), (0, 1));
+        assert!(c.tx.send(text("still attached")));
+        // Its session closes, or the server stops (the coordinator queues
+        // Close): let go of at once.
         c.tx.send(Outbound::Close);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!((n.load(Ordering::SeqCst), registry.parked()), (1, 0));
-        // Too much waits for it.
+        assert!(!c.tx.send(text("late")), "its queue is gone with it");
+        assert!(registry.take(ID, "s1", 0, &detach).await.is_none());
+
+        // What waits for it cannot be kept on disk: let go of.
         let (n, detach) = counter();
-        let c = client("s1", 3);
-        assert!(registry
-            .register(ID, &detach)
-            .park_for(c.parked, Duration::from_millis(50), 100, detach.clone())
-            .is_none());
-        assert!(c.tx.send(Outbound::Binary(vec![1; 500])));
-        // (the size is looked at every min(5 s, retention); here the
-        // retention ends it at the same moment — either way it goes)
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let blocker = std::env::temp_dir().join(format!("bt-resume-test-{}-{}", std::process::id(), line!()));
+        std::fs::write(&blocker, b"a file where the directory should be").unwrap();
+        let dir = crate::outbox::BacklogDir::new(blocker.join("backlog"));
+        let (tx, outbound) = crate::outbox::client_channel_in(&dir, 10);
+        let parked = Parked {
+            session: "s1".to_string(),
+            name: "tab".to_string(),
+            client: 2,
+            overflow: outbound.overflow_signal(),
+            closing: outbound.closing_signal(),
+            outbound,
+            unacked: Unacked::default(),
+        };
+        assert!(registry.register(ID, &detach).park(parked, detach.clone()).is_none());
+        assert!(tx.send(Outbound::Binary(vec![1; 8])));
+        let _ = tx.send(Outbound::Binary(vec![2; 8])); // past the limit: to disk, which fails
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!((n.load(Ordering::SeqCst), registry.parked()), (1, 0));
-        // Taken in time: never detached, and the watcher ends.
+        let _ = std::fs::remove_file(&blocker);
+
+        // Taken: never detached, and nothing watches over it any more.
         let (n, detach) = counter();
         let c = client("s1", 4);
-        assert!(registry
-            .register(ID, &detach)
-            .park_for(
-                c.parked,
-                Duration::from_millis(100),
-                u64::MAX,
-                detach.clone()
-            )
-            .is_none());
-        let taken = registry.take(ID, "s1", 0, &detach).await.expect("in time");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(registry.register(ID, &detach).park(c.parked, detach.clone()).is_none());
+        let taken = registry.take(ID, "s1", 0, &detach).await.expect("parked");
+        c.tx.send(Outbound::Close); // its connection's business now
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(n.load(Ordering::SeqCst), 0);
-        assert!(c.tx.send(text("still attached")));
         drop(taken);
     }
 

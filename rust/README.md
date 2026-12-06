@@ -218,10 +218,12 @@ it sent until it is acknowledged. When the connection breaks without a
 goodbye, the client stays attached: what it is owed goes on waiting as
 above. The page's next connection (`&since=<its count>`) is sent
 `{"type":"stream","from":<count>}` and then what follows — no hello, no
-replay, the screen stays. A client is kept like that for 30 minutes and up
-to 1 GiB (both provisional, the owner's to decide), and let go of when its
-session closes or the server stops; after that, after a page reload and
-after a server restart a connection is a new attach with the replay of the
+replay, the screen stays. A client is kept like that for as long as its
+session lives: there is no time limit and no size limit (the owner's
+decision of 2026-12-06). It is let go of only when its session closes, when
+the server stops, and when what waits for it cannot be kept on disk. After
+that, after a page reload and after a server restart (both outside what
+0.5.0 covers) a connection is a new attach with the replay of the
 scrollback, as before. The Node server ignores all of it and the page
 behaves towards it as it always did.
 

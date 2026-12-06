@@ -9,7 +9,7 @@
 //   F09-F13  config keys end to end, small wire cases, a missing shell
 //   F14-F17  the process: a refused start, Ctrl+C, Ctrl+C during a restore
 //   F19      leftover backlog files of a killed server (BT-006 FR-25)
-//   R01-R07  delivery that goes on across a broken connection (BT-006 FR-26; resume.js)
+//   R01-R08  delivery that goes on across a broken connection (BT-006 FR-26; resume.js)
 //
 // Where the two servers differ ON PURPOSE the check says so in its title
 // and asserts each side's own behaviour; the list of those differences is
