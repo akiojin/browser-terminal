@@ -179,6 +179,44 @@ fn is_authorized(state: &AppState, headers: &HeaderMap, query: Option<&str>) -> 
 /// The largest request body read (a rename, an API command).
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// How long a refused body is read on for (see [`too_large`]).
+const REFUSED_BODY_READ: Duration = Duration::from_secs(2);
+
+/// 413, after the rest of the body has been read and dropped — as far as
+/// it comes within [`REFUSED_BODY_READ`] and [`MAX_BODY_BYTES`]: a client
+/// that sends more, or slower, or stops halfway, is answered then all the
+/// same (and may see its connection reset instead of the answer).
+async fn too_large(body: &mut Body) -> Response {
+    let rest = async {
+        let mut read = 0usize;
+        while let Some(Ok(data)) = next_data(body).await {
+            read += data.len();
+            if read > MAX_BODY_BYTES {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(REFUSED_BODY_READ, rest).await;
+    empty(StatusCode::PAYLOAD_TOO_LARGE)
+}
+
+/// The next piece of a request body; `None` at its end.
+async fn next_data(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
+    use axum::body::HttpBody;
+    loop {
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await?;
+        match frame {
+            // (Trailers are not data: read past.)
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    return Some(Ok(data));
+                }
+            }
+            Err(e) => return Some(Err(e)),
+        }
+    }
+}
+
 /// A request body as JSON (`readJsonBody`): an empty body is `{}`.
 /// `None`: unreadable or not JSON — the caller answers 400.
 async fn read_json_body(req: Request) -> Option<Value> {
@@ -443,20 +481,36 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         if !authed {
             return empty(StatusCode::UNAUTHORIZED);
         }
-        // A declared length over the limit is refused unread, and so is a
-        // body that turns out longer than it said (or said nothing).
+        // A declared length over the limit is refused, and so is a body
+        // that turns out longer than it said (or said nothing).
+        //
+        // Refused — but what the client is still sending is taken off the
+        // connection first (`too_large`): an answer sent while the client
+        // is still sending, on a connection that is then closed with the
+        // rest unread, reaches the client as a reset connection instead
+        // of the 413 (one time in some dozens for a body just over the
+        // limit, most times for a larger one). The Node server reads the
+        // rest as well.
         let declared = req
             .headers()
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0);
+        let mut body = req.into_body();
         if declared > MAX_PERF_BODY_BYTES as u64 {
-            return empty(StatusCode::PAYLOAD_TOO_LARGE);
+            return too_large(&mut body).await;
         }
-        let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_PERF_BODY_BYTES).await else {
-            return empty(StatusCode::PAYLOAD_TOO_LARGE);
-        };
+        let mut bytes = Vec::new();
+        while let Some(data) = next_data(&mut body).await {
+            // A body that ends in an error (the client went away halfway)
+            // is refused like one that is too long, as before.
+            let Ok(data) = data else { return empty(StatusCode::PAYLOAD_TOO_LARGE) };
+            bytes.extend_from_slice(&data);
+            if bytes.len() > MAX_PERF_BODY_BYTES {
+                return too_large(&mut body).await;
+            }
+        }
         let body = if bytes.is_empty() { Some(json!({})) } else { serde_json::from_slice(&bytes).ok() };
         let Some(Value::Object(body)) = body else {
             return empty(StatusCode::BAD_REQUEST);

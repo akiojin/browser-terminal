@@ -693,26 +693,44 @@ function dirListing(dir) {
   return fs.readdirSync(dir).sort();
 }
 
-// The processes whose parent is `pid` (Windows; [] elsewhere): what a
+// The processes the server `s` started (Windows; [] elsewhere): what a
 // server that ended must not leave behind.
-function childrenOf(pid) {
+//
+// Windows keeps only the NUMBER of a process's parent, and numbers are
+// reused: a process whose parent ended long ago (csrss.exe and
+// winlogon.exe, started by a session manager that is gone) shows up as a
+// child of whatever process gets that number next — this server, on an
+// unlucky run. So a child also has to be younger than the server: created
+// after the server was started (a second of slack for the clocks' steps).
+function childrenOf(s) {
   if (process.platform !== 'win32') return [];
+  const pid = s.child.pid;
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    `$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { $_.Name + ':' + $_.ProcessId }; 'QUERY-OK'`],
+    `$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { $_.Name + ':' + $_.ProcessId + '@' + ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }; 'QUERY-OK'`],
   { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   const lines = String(r.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   // An empty answer counts only when the query itself ran to its end.
   if (r.error || r.status !== 0 || lines[lines.length - 1] !== 'QUERY-OK') {
     throw new CheckError(`the processes under pid ${pid} could not be listed (exit ${r.status}): ${r.error || r.stderr || r.stdout}`);
   }
-  return lines.slice(0, -1);
+  return ownChildren(lines.slice(0, -1), s.spawnedAt);
 }
 
-async function noChildren(pid, what) {
+// Of `name:pid@created-ms` lines, those created since `spawnedAt`. A line
+// without a readable time is kept: unknown is not "older".
+function ownChildren(lines, spawnedAt) {
+  return lines.filter((line) => {
+    const created = Number((/@(\d+)$/.exec(line) || [])[1]);
+    return !(created < spawnedAt - 1000);
+  });
+}
+
+async function noChildren(s, what) {
+  const pid = s.child.pid;
   const deadline = Date.now() + 10000;
   let left = [];
   for (;;) {
-    left = childrenOf(pid);
+    left = childrenOf(s);
     if (left.length === 0) return;
     if (Date.now() >= deadline) throw new CheckError(`${what}: processes left behind by pid ${pid}: ${left.join(', ')}`);
     await sleep(500);
@@ -762,7 +780,7 @@ const PROCESS_CHECKS = [
           assert(info, `${what}: the process did not end:\n${refused.output()}`);
           assertEq(info.code, 1, `${what}: exit code`);
           assert(refused.output().includes(message), `${what}: the output names the reason (${message}): ${refused.output()}`);
-          await noChildren(refused.child.pid, what);
+          await noChildren(refused, what);
           if (kind === 'node' && message === 'failed to bind') {
             // The reference restores before it binds: by the time the
             // start is refused it has started shells and written the audit
@@ -805,7 +823,6 @@ const PROCESS_CHECKS = [
       const shellPid = Number(pidLine[1]);
       // Printed right before the stop: inside the save delay.
       await run(c, "echo ('last-'+'words-'+(40+2))", 'last-words-42');
-      const serverPid = s.child.pid;
       const info = await interruptServer(s);
       assert(info, `the server did not end on Ctrl+C:\n${s.output()}`);
       assertEq(info.code, 0, 'exit code');
@@ -827,7 +844,7 @@ const PROCESS_CHECKS = [
       assert(!st.sessions[0].bytes.toString('utf8').includes('server stopped'), 'the note is not part of the saved history');
       assertEq(st.store.past_sessions === undefined || st.store.past_sessions.length === 0, true, 'no tab became a past session');
       assertEq(dirListing(s.dir).filter((n) => /\.tmp$|corrupt/.test(n)), [], 'no temporary or quarantined file');
-      await noChildren(serverPid, 'after Ctrl+C');
+      await noChildren(s, 'after Ctrl+C');
       let alive = true;
       for (let i = 0; i < 20 && alive; i++) {
         try { process.kill(shellPid, 0); await sleep(250); } catch (_) { alive = false; }
@@ -966,7 +983,7 @@ const PROCESS_CHECKS = [
           }
           assertEq((st.store.past_sessions || []).length, 0, `${round}: no tab became a past session`);
           assertEq(dirListing(dir).filter((x) => /\.tmp$|corrupt/.test(x)), [], `${round}: no temporary or quarantined file`);
-          await noChildren(pid, round);
+          await noChildren(server, round);
           const marks = st.sessions.map((r) => markersIn(r.bytes));
           assert(marks.every((m) => m === marks[0]), `${round}: the sessions disagree on how often they were restored: ${marks}`);
           assert(marks[0] <= n + 1, `${round}: ${marks[0]} markers after ${n + 1} starts`);
@@ -1042,7 +1059,7 @@ const PROCESS_CHECKS = [
         assert(st && st.sessions.length === 1 && st.sessions[0].alive === true, 'the final snapshot holds the session');
         assert(st.sessions[0].bytes.length <= 256 * 1024 + 4096, `the saved history is capped (${st.sessions[0].bytes.length} bytes)`);
         assert(st.sessions[0].bytes.includes('flood flood'), 'the saved history is the flood');
-        await noChildren(pid, 'after Ctrl+C under load');
+        await noChildren(server, 'after Ctrl+C under load');
         // What waited on disk for the client that did not read went with the server.
         assertEq(fs.existsSync(path.join(server.dir, 'backlog')), false, 'no backlog/ is left after the stop');
         c.ws.terminate();
@@ -1089,7 +1106,11 @@ const PROCESS_CHECKS = [
       const ALL = ['4242-0badc0de/', '4242-0badc0de/1-1.backlog', '4242-0badc0de/1-2.backlog', '4242-0badc0de/owner.lock',
         '4243-0badc0de/', '4243-0badc0de/1-1.backlog', 'mine/', 'mine/1-1.backlog', 'mine/owner.lock', 'notes.backlog', 'notes.txt'];
       const KEPT = ALL.filter((x) => !x.startsWith('4242-'));
-      // A start that is refused (the port is taken) changes nothing.
+      // A start that is refused (the port is taken) changes nothing. The
+      // port is taken by this group's server — if an earlier check stopped
+      // it and failed before starting it again, say that, not "the refused
+      // start did not end".
+      assert(!s.exitInfo(), 'the server of this group is not running (an earlier check stopped it and did not get to start it again): its port is free, so no start would be refused');
       const refused = await startServer(kind, { wait: false, prepare: plant({ ...DEAD, ...OTHER }, LOOSE), port: s.port });
       try {
         const info = await ended(refused);
@@ -1186,7 +1207,7 @@ async function runFeatures(kind, log = console.log) {
   return results;
 }
 
-module.exports = { runFeatures, selected, EXIT_NOTE, STOPPED_NOTE, RESTORE_TEXT, transcript, exec, transcriptWhen, restart };
+module.exports = { runFeatures, selected, ownChildren, EXIT_NOTE, STOPPED_NOTE, RESTORE_TEXT, transcript, exec, transcriptWhen, restart };
 
 if (require.main === module) {
   const kind = process.argv[2] || 'rust';
