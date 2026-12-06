@@ -72,6 +72,10 @@ jobs:
         run: |
           npm ci
           node run.js --server rust
+      - name: self-update with the real page (Issue #81)
+        if: runner.os == 'Windows'
+        working-directory: rust
+        run: cargo test --locked --test update_e2e -- --ignored
       - name: upload the conformance report
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4

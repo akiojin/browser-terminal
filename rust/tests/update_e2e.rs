@@ -294,6 +294,11 @@ fn kill_product(pid: u32) {
 
 impl World {
     fn new() -> World {
+        World::with_shell(Some(stub_shell()))
+    }
+
+    /// `shell`: what the sessions run; `None`: the machine's own shell.
+    fn with_shell(shell: Option<PathBuf>) -> World {
         static N: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("bt 更新 e2e-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
@@ -312,7 +317,10 @@ impl World {
         let config = config_dir.join("config.toml");
         fs::write(
             &config,
-            format!("port = {port}\ntoken = \"{token}\"\nbind = \"127.0.0.1\"\napi_enabled = true\npersist_sessions = true\nshell = '{}'\n", stub_shell().display()),
+            format!(
+                "port = {port}\ntoken = \"{token}\"\nbind = \"127.0.0.1\"\napi_enabled = true\npersist_sessions = true\n{}",
+                shell.map(|shell| format!("shell = '{}'\n", shell.display())).unwrap_or_default()
+            ),
         )
         .unwrap();
         World { count: root.join("shell starts.txt"), root, install, config_dir, config, port, token, releases: Releases::start(), seen: Mutex::default() }
@@ -1038,4 +1046,66 @@ fn a_predecessor_that_dies_right_after_the_permit_is_succeeded() {
     assert_eq!(world.shell_starts(), 4);
     assert_eq!(world.markers(), [1, 1]);
     assert_eq!(world.headline(), "updated to 0.5.1");
+}
+
+// ============================================================== the real page
+
+/// Run the browser side (`conformance/update-ui.js`): a real browser on
+/// the real page, two tabs, the update applied while they are open.
+fn page_across_an_update(world: &World, mode: &[&str]) {
+    let conformance = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance");
+    assert!(
+        conformance.join("node_modules").join("playwright-core").exists(),
+        "this test drives a browser: run `npm ci` in rust/conformance first"
+    );
+    let ran = Command::new("node")
+        .current_dir(&conformance)
+        .arg("update-ui.js")
+        .args([format!("http://{}", world.address()).as_str(), world.token.as_str(), "0.5.1"])
+        .args(mode)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run node");
+    assert!(
+        ran.status.success(),
+        "the page did not come through the update:
+{}
+{}
+candidate: {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr),
+        world.trial_log()
+    );
+}
+
+/// Issue #81 with the real page (BT-002 FR-32, FR-33): the page says an
+/// update is under way, keeps its tabs, and comes back by itself to the
+/// tab it was on — history, restore line once, a shell that answers.
+#[test]
+#[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
+fn the_page_keeps_its_tabs_across_an_update() {
+    let world = World::with_shell(None);
+    let mut host = world.start_host(&[]);
+    world.wait_serving(OLD);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    page_across_an_update(&world, &[]);
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some("0.5.1"));
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.headline(), "updated to 0.5.1");
+}
+
+/// The same when the update fails on trial: the old version takes the
+/// port again and the page comes back to it, tabs and all.
+#[test]
+#[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
+fn the_page_keeps_its_tabs_when_the_update_fails() {
+    let world = World::with_shell(None);
+    let host = world.start_host(&[("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready")]);
+    world.wait_serving(OLD);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    page_across_an_update(&world, &["failed"]);
+    assert!(host.output().contains("update: service resumed as v0.5.0"), "{}", host.output());
+    assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD));
+    assert_eq!(world.selection(), (Slot::A, None));
 }

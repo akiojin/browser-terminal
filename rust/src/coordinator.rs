@@ -598,6 +598,8 @@ impl Core {
                 self.updating.store(false, Ordering::Release);
                 self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
                 self.audit("server", "server", &format!("update: {}", crate::guard::FINAL_SAVE_FAILED));
+                // What arrived meanwhile is saved as usual.
+                self.schedule_persist();
                 if let Some(reply) = self.handover_reply.take() {
                     let _ = reply.send(HandoverStep::FinalSaveFailed);
                 }
@@ -644,6 +646,9 @@ impl Core {
                     session.scrollback.extend_from_slice(&suffix);
                     session.transcript.feed(&suffix, cap.saturating_mul(4));
                     session.restored_replay = true;
+                    // The next attach is a restored session's first one:
+                    // its replay is sealed before the new console draws.
+                    session.restored_pending_seal = true;
                     session.broadcast(&Outbound::Binary(suffix));
                 }
                 Err(e) => {
@@ -670,7 +675,10 @@ impl Core {
     /// here, in order with every other state change; writing it is the
     /// disk thread's work.
     fn persist_now(&mut self) {
-        if !self.restore_executed || self.saves_blocked {
+        if !self.restore_executed || self.saves_blocked || !self.guard.accepts_work() {
+            // (During a handover the final save is the last one: what it
+            // holds is what was confirmed, and what the next version
+            // reads — BT-004 FR-11.)
             return;
         }
         // Retention is evaluated when the store is saved (BT-003 FR-27).
@@ -682,7 +690,12 @@ impl Core {
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
     /// arrives in bursts, and one save covers a burst.
     fn schedule_persist(&mut self) {
-        if self.restore_executed && !self.saves_blocked && self.cfg.store.is_some() && self.persist_due.is_none() {
+        if self.restore_executed
+            && !self.saves_blocked
+            && self.guard.accepts_work()
+            && self.cfg.store.is_some()
+            && self.persist_due.is_none()
+        {
             self.persist_due = Some(Instant::now() + PERSIST_DELAY);
         }
     }
@@ -970,6 +983,14 @@ impl Core {
     fn pty_output(&mut self, id: &str, data: Vec<u8>) {
         let cap = self.cfg.scrollback_cap;
         let Some(session) = self.session_mut(id) else { return };
+        if session.stopped_by_product {
+            // The handover ended this shell after the final save. What a
+            // console still writes while it is torn down (ConPTY repaints
+            // and clears) is not part of the history that was saved: the
+            // tab is restored — here or by the next version — from exactly
+            // that.
+            return;
+        }
         if let Some(cwd) = session.osc7.feed(&data) {
             session.cwd_tracked = true;
             if cwd != session.cwd {
@@ -3225,9 +3246,16 @@ mod tests {
         let ticket = rig.core.ticket();
         let mut answer = proceed(&mut rig, &ticket);
         deliver_final_save(&mut rig, &p);
+        a.drain();
+        // What the console writes while it is torn down is not history:
+        // not shown, not kept, and nothing is saved after the final save.
+        rig.output(0, b"\x1b[2J\x1b[Hgone");
         rig.emit(0, PtyEvent::Exited);
         assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
-        a.drain();
+        assert_eq!(a.drain(), []);
+        assert!(rig.core.persist_due().is_none());
+        rig.core.persist_timer_fired();
+        assert_eq!(p.saved()[0].scrollback, b"PS> work\r\n");
 
         let (reply, _done) = oneshot::channel();
         rig.core.handle(Command::UpdateResume { reply });
@@ -3235,7 +3263,7 @@ mod tests {
         assert_eq!(rig.backend.spawns.lock().unwrap().len(), 2);
         assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id.clone(), true)]);
         let got = a.drain();
-        assert!(matches!(&got[0], Outbound::Binary(marker) if String::from_utf8_lossy(marker).contains(RESTORE_BOUNDARY)), "{got:?}");
+        assert_eq!(got[0], Outbound::Binary(crate::restore::restore_suffix(b"PS> work\r\n")), "{got:?}");
         assert_eq!(got[1], Outbound::Text(RESUMED_MSG.into()));
         // The fresh shell serves the same tab.
         rig.core.input(&id, b"dir\r".to_vec());

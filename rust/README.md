@@ -541,6 +541,139 @@ put back. Both the command and this recovery hold `launcher-swap.lock`.
   (debug builds: `BT_DEBUG_SWAP_DIE_AT=<entry>:<stage>` ends the command
   there), and the recovery at the product's start.
 
+## Self-update (BT-002, BT-004; Phase 2)
+
+An installed copy (`<install>/slots/<a|b|c>/browser-terminal`, started
+through `bt` / `btw`) updates itself. The running product is the only one
+that does it; the command line and the page ask it over the local,
+token-protected endpoints.
+
+```
+browser-terminal update status [--config <path>]
+browser-terminal update check
+browser-terminal update apply                          # stage; list the sessions and a ticket (exit code 3)
+browser-terminal update apply --end-sessions <ticket>  # go on, ending exactly those sessions
+                              [--accept-store-format]  # where the way back to the old version ends
+```
+
+`update` has to be the first argument. There is no `--force`: ending
+sessions takes the ticket that lists them, and a ticket is good only while
+the set of sessions is the one it was given for (BT-004). With no live
+session there is nothing to confirm and `apply` goes straight on. With no
+product running, `apply` stages the new version into a free slot and stops
+— nothing is started, nothing is selected. Exit codes: 0 done or nothing
+to do, 1 not applied, 2 usage, 3 confirmation needed.
+
+| Endpoint | |
+|---|---|
+| `GET /update/status` | this version, and how the last update went (the record's headline) |
+| `POST /update/check` | what the channel offers; changes nothing |
+| `POST /update/apply` `{}` | check, verify, stage; answers `confirm` with the ticket (`state`: `up_to_date`, `refused`, `failed`, `busy`, `error` otherwise) |
+| `POST /update/apply` `{version, ticket, accept_store_format?}` | 202 `handing_over` — or `confirm` again with `changed: true` when the ticket is old |
+
+What happens on `apply`, in order:
+
+1. **Check and stage.** The channel's release (`update_channel` in the
+   config: `stable`, the default, or `rc`) is read, its manifest is
+   verified against the keys built into this binary (fail closed: no key,
+   no update), the binary for this target is downloaded into a free slot
+   and verified by size and SHA-256. Nothing else has changed so far.
+2. **The sessions.** The ticket is checked, the pages are told
+   `{"type":"updating"}`, the final save is taken, and only when it is on
+   disk are the shells ended. The tabs stay open tabs (Issue #81). From
+   the final save on this process saves nothing more, and what a console
+   still writes while it is torn down is not history. A final save that
+   fails ends nothing: `failed: final save`, service as before.
+3. **The handover.** The old version closes the pages' connections, gives
+   up the port, writes the order (`<install>/update/trial.json`) and
+   starts the new version from its slot with `--trial <order>` through
+   the WMI mediator (`update::spawn`), so that it does not die with the
+   old one's job.
+4. **The trial.** The candidate takes the trial lock, reads the config
+   (never creates one) and the store without changing either, binds the
+   port, checks that a console can be started, and answers only
+   `GET /version` and `GET /trial` (its ready report); everything else is
+   `503 {"updating":true}`, and a page asking for its session is put off,
+   never told `no_such_session`. No shell is started; no file of the
+   config directory is touched.
+5. **The verdict.** The old version reads the ready report (Ready),
+   watches it stay that way (Stable), records the permit in the update
+   record and issues it — single use, with an expiry — and leaves with
+   exit code 0. The candidate takes the permit, waits until the old
+   process is gone (Confirmed), and commits: the selection record is
+   swapped by compare-and-set and read back (Commit).
+6. **After the commit**, in this order: the host lock, the restore —
+   exactly once, a fresh shell per tab under its id, with the restore
+   marker — and only then service opens and saves are allowed. The trial
+   lock is given up; the next update can begin.
+
+If it does not come to the permit — the candidate does not start, dies,
+or is not ready in time — the old version ends it, withdraws the order,
+takes the port again and gives every tab a fresh shell again
+(`{"type":"resumed"}` to pages still attached); the record says the update
+failed and the old version is back. If the old version dies before the
+permit, the candidate does not confirm itself: it gives back the lock and
+the port, starts the confirmed version through the fixed entry, waits for
+its answer, and leaves (the orphan rule). The selection record changes in
+exactly one place, the commit; a kill anywhere before it leaves the old
+version selected, a kill anywhere after it leaves the new one selected,
+and the next ordinary start closes the run in the record
+(`update: 0.5.0 -> 0.5.1: …` on its console) — "updated" only when the new
+version actually served.
+
+Files under `<install>/update/`: `journal.json` (the record of the runs),
+`trial.json` (the order of the handover under way), `permit.json`,
+`trial.lock` / `host.lock`, `trial.log` (the candidate's own lines — it
+has no console).
+
+The page (`src/ui.html`, shared with the Node server, which never sends
+any of this): on `{"type":"updating"}` — or a `503 {"updating":true}` from
+`/sessions` — the status reads "updating", the page keeps its session id
+and keeps asking for it about once a second, and the failed attempts do
+not count towards giving up or towards picking another session. That
+lasts at most three minutes; after that the ordinary recovery applies.
+
+### Tests
+
+- Unit tests next to each module of `src/update/` and the guard tests in
+  `src/coordinator.rs`.
+- `tests/update_e2e.rs` (Windows): a real install — the launcher entries,
+  the product binary as old and as new version, WMI, ConPTY — against a
+  release service on the same machine and a shell stub that counts its
+  starts. Two updates in a row with tabs open; the trial (no shell, the
+  config directory byte for byte, 503 instead of `no_such_session`, a
+  damaged store reported and left alone, no config — no trial); releases
+  that do not verify (unknown key, manifest changed after signing,
+  download cut short); the ticket over the endpoint and the command line;
+  staging with no product running; and a kill of either side at each
+  boundary of the handover.
+- The same file, `--ignored`: the real page in a real browser across an
+  update and across a failed one (`conformance/update-ui.js`; needs
+  `npm ci` in `conformance/`). CI runs them after the conformance harness.
+
+### Debug builds only
+
+A debug build takes its version from a trailer appended to the binary
+(`\nBT-DEBUG-VERSION:<v>\n`), extra trusted keys from
+`BT_DEBUG_UPDATE_KEYS`, the release service's address from
+`BT_DEBUG_UPDATE_API` (plain HTTP to loopback is allowed then), and ends
+itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
+`BT_DEBUG_UPDATE_HANG_AT`). None of it exists in a release build.
+
+### Open points (for the owner)
+
+- No trusted key is built in yet (`update::build::EMBEDDED_KEYS` is
+  empty): a release build refuses every update until the release keys
+  exist (RELEASE-DESIGN.md).
+- The observation times of the verdict (`update::verdict::TIMING`) and
+  the permit's lifetime are provisional.
+- Fetching is implemented for Windows (WinHTTP); on other systems the
+  updater builds and refuses.
+- The product does not yet own a job object of its own, and an ordinary
+  start of the product outside the launcher is not refused (BT-002 FR-13).
+- Power loss at each step is covered by kills at the same boundaries and
+  by the selection record's own write tests, not by cutting power.
+
 ## Development-only flags
 
 - `--dev-trim-scrollback <cap>` — trim stdin to stdout and exit (parity check).
@@ -554,16 +687,16 @@ does, from the store in the config directory.)
 
 The `rust` job of `.github/workflows/ci.yml` runs `cargo build` and
 `cargo test` on windows-latest and ubuntu-latest, and on Windows the
-conformance harness's Rust side (`node run.js --server rust`). The Node
+conformance harness's Rust side (`node run.js --server rust`) and then the
+self-update checks that drive a browser
+(`cargo test --test update_e2e -- --ignored`). The Node
 reference runs of the harness stay local: they need the Node server's
 native dependencies and the comparison only means something on a machine
 where both were run.
 
 ## Not in this slice
 
-The updater and trial mode (check, stage, trial start, the four-step
-verdict — nothing writes the selection record yet except tests), the
-session guard, the tray and autostart, the two-sided launch record (BT-001
+The tray and autostart, the two-sided launch record (BT-001
 rules A–C) and the relay, installing (nothing creates the layout above
 outside the tests), trimming `launcher.log`, the release pipeline (designed
 in `RELEASE-DESIGN.md`, not built), and the POSIX PTY (the crate builds a
