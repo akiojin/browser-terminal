@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct ProcessId {
     pub pid: u32,
     /// When the process was created, in the system's own unit (Windows:
-    /// FILETIME; Linux: start time in clock ticks since boot).
+    /// FILETIME; Linux: start time in clock ticks since boot; macOS:
+    /// microseconds since the epoch).
     pub created: u64,
 }
 
@@ -95,7 +96,27 @@ pub fn created_at(pid: u32) -> Option<u64> {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS: the start time the kernel keeps for the process.
+#[cfg(target_os = "macos")]
+pub fn created_at(pid: u32) -> Option<u64> {
+    // SAFETY: the struct is plain data; the call writes at most `size` bytes.
+    let info = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let n = libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size);
+        if n != size {
+            return None;
+        }
+        info
+    };
+    // A process that has ended and is not reaped yet is not running.
+    if info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn created_at(pid: u32) -> Option<u64> {
     // Linux: field 22 of /proc/<pid>/stat, after the command name (which
     // may itself contain spaces and parentheses).
@@ -108,7 +129,7 @@ pub fn created_at(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
-#[cfg(all(test, any(windows, target_os = "linux")))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
