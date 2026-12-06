@@ -210,6 +210,23 @@ removed, and nothing else — not a running server's (another config file in
 the same directory), not a file that merely ends in `.backlog`. There is no
 limit on how much may wait on disk.
 
+**A connection that breaks** (BT-006 FR-26, Issue #91): the page gives
+itself an id (`/ws?...&client=<id>`); the server then numbers the frames it
+sends (`{"type":"stream","from":0}` first, the hello is frame 1), the page
+says how far it got (`{"type":"ack","seq":N}`), and the server keeps what
+it sent until it is acknowledged. When the connection breaks without a
+goodbye, the client stays attached: what it is owed goes on waiting as
+above. The page's next connection (`&since=<its count>`) is sent
+`{"type":"stream","from":<count>}` and then what follows — no hello, no
+replay, the screen stays. A client is kept like that for as long as its
+session lives: there is no time limit and no size limit (the owner's
+decision of 2026-12-06). It is let go of only when its session closes, when
+the server stops, and when what waits for it cannot be kept on disk. After
+that, after a page reload and after a server restart (both outside what
+0.5.0 covers) a connection is a new attach with the replay of the
+scrollback, as before. The Node server ignores all of it and the page
+behaves towards it as it always did.
+
 One case still ends such a connection: the file cannot be written or read
 back (a full disk, a directory that cannot be made, a damaged file). The
 console then gets `a client's waiting output could not be kept on disk …`

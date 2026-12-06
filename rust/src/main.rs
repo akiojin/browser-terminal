@@ -749,6 +749,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
         backlog: backlog.clone(),
         sockets: sockets.clone(),
+        resumable: Default::default(),
         trial: trial_state.clone(),
         update: update_host.clone(),
     });

@@ -186,6 +186,13 @@ async function runSelftest(log = () => {}) {
   const posixMarked = markerCommand('cmd /d /c type jp.txt', 'E73', undefined, true);
   if (posixMarked !== "echo 'E''73<'; cat jp.txt; echo 'E''73:'$?") failures.push(`POSIX marker command: ${posixMarked}`);
   if (/E73[<:]/.test(posixMarked)) failures.push('the POSIX marker command contains a marker');
+  // Processes left behind by a server: only those younger than it. A
+  // process whose long-gone parent had the number the server has now
+  // (csrss.exe, winlogon.exe) is not the server's.
+  const { ownChildren } = require('./features');
+  const t = 1796540000000;
+  const kept = ownChildren([`csrss.exe:5756@${t - 3600000}`, `winlogon.exe:6712@${t - 1001}`, `conhost.exe:10@${t - 900}`, `pwsh.exe:11@${t + 40}`, 'odd.exe:12'], t);
+  if (kept.join() !== `conhost.exe:10@${t - 900},pwsh.exe:11@${t + 40},odd.exe:12`) failures.push(`children of a server: ${kept.join()}`);
   // The echoed command line is never taken for output or for a marker.
   const echoOnly = readMarked([ECHO('E73', 'x'), 'E73<', 'E73:0'], 'E73');
   if (echoOnly.printed !== undefined) failures.push(`echo taken for output: ${JSON.stringify(echoOnly)}`);
