@@ -72,6 +72,10 @@ jobs:
         run: |
           npm ci
           node run.js --server rust
+      - name: self-update with the real page (Issue #81)
+        if: runner.os == 'Windows'
+        working-directory: rust
+        run: cargo test --locked --test update_e2e -- --ignored
       - name: the Node reference server's dependencies
         if: runner.os != 'Windows'
         run: npm ci

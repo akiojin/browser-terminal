@@ -59,7 +59,7 @@ impl Install {
         let dir = std::env::temp_dir().join(format!("bt 入口 試験-{unique}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::copy(BT, dir.join(BT_FILE)).unwrap();
+        copy_program(Path::new(BT), &dir.join(BT_FILE));
         #[cfg(windows)]
         fs::copy(BTW, dir.join("btw.exe")).unwrap();
         let install = Install { report: std::env::temp_dir().join(format!("bt-stub-report-{unique}.txt")), dir };
@@ -76,7 +76,7 @@ impl Install {
     fn put_product(&self, slot: Slot) {
         let path = layout::product_path(&self.dir, slot);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::copy(stub(), path).unwrap();
+        copy_program(&stub(), &path);
     }
 
     fn select(&self, confirmed: Slot, previous: Option<Slot>) {
@@ -862,4 +862,17 @@ fn the_launcher_stays_small() {
         lines += fs::read_to_string(file).unwrap().lines().count();
     }
     assert!(lines <= 300, "the launcher is {lines} lines; BT-001 FR-1 asks for about 300 at most");
+}
+
+/// Copy a program that is about to be started. On Unix through `cp`: a
+/// handle open for writing to such a file must never exist in this
+/// process, which runs tests on several threads — a child another test
+/// forks meanwhile inherits it until its exec, and starting the program
+/// fails with "text file busy" (seen on CI as a confirmed version refused
+/// with os_error=26).
+fn copy_program(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success(), "cp {} {}", from.display(), to.display());
+    #[cfg(not(unix))]
+    fs::copy(from, to).unwrap();
 }

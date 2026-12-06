@@ -44,13 +44,33 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// The last part of some output, for a failure message.
+fn tail(bytes: &[u8]) -> String {
+    text(&bytes[bytes.len().saturating_sub(200)..])
+}
+
+/// Sends `SIGKILL` to a process when dropped — also when the test fails.
+struct KillOnDrop(libc::pid_t);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: a signal to a process this test started.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
 /// Read events until `Exited`: (output, events after Exited). Panics at
 /// the deadline.
 fn read_to_exit(rx: &mpsc::Receiver<PtyEvent>, timeout: Duration) -> (Vec<u8>, usize) {
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     loop {
+        // Looked at every time round: with output that never pauses the
+        // channel always has something, and `recv_timeout` never times out.
         let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            panic!("no Exited within {timeout:?}; {} bytes of output, ending {:?}", bytes.len(), tail(&bytes));
+        }
         match rx.recv_timeout(left) {
             Ok(PtyEvent::Output(data)) => bytes.extend(data),
             Ok(PtyEvent::Exited) => {
@@ -66,7 +86,11 @@ fn read_to_exit(rx: &mpsc::Receiver<PtyEvent>, timeout: Duration) -> (Vec<u8>, u
 fn read_until(rx: &mpsc::Receiver<PtyEvent>, seen: &mut Vec<u8>, needle: &str, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !text(seen).contains(needle) {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            panic!("no {needle:?} within {timeout:?}; {} bytes of output, ending {:?}", seen.len(), tail(seen));
+        }
+        match rx.recv_timeout(left) {
             Ok(PtyEvent::Output(data)) => seen.extend(data),
             other => panic!("waiting for {needle:?}: got {other:?} after {:?}", text(seen)),
         }
@@ -356,18 +380,67 @@ fn a_shell_that_closes_its_terminal_is_a_session_until_it_exits() {
     assert!(started.elapsed() >= Duration::from_secs(1), "Exited after {:?}, before the shell ended", started.elapsed());
 }
 
+/// The pid a script printed as `<name>=<pid>;`.
+fn printed_pid(rx: &mpsc::Receiver<PtyEvent>, seen: &mut Vec<u8>, name: &str) -> libc::pid_t {
+    let key = format!("{name}=");
+    loop {
+        let so_far = text(seen);
+        if let Some(rest) = so_far.split(&key).nth(1) {
+            if let Some((digits, _)) = rest.split_once(';') {
+                return digits.parse().unwrap_or_else(|_| panic!("the pid in {so_far:?}"));
+            }
+        }
+        let wanted = seen.len() + 1;
+        let deadline = Instant::now() + LONG;
+        while seen.len() < wanted {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(PtyEvent::Output(data)) => seen.extend(data),
+                other => panic!("waiting for {key}: got {other:?} after {so_far:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn the_exit_is_reported_although_a_background_program_never_stops_writing() {
-    // (The writer is stopped after three seconds whatever happens: nothing
-    // is left running on the machine.)
+    // The writer ignores the hangup and is not stopped by anything but
+    // this test — after the exit has been reported (or the test failed).
     let (sink, rx) = collecting_sink();
     let _pty = UnixPtyBackend
-        .spawn(&sh_spec("trap '' HUP; (yes noise & sleep 3; kill $!) & sleep 0.3; echo leaving"), sink)
+        .spawn(&sh_spec("trap '' HUP; yes noise & echo \"writer=$!;\"; sleep 0.3; echo leaving"), sink)
         .unwrap();
+    let mut seen = Vec::new();
+    let _writer = KillOnDrop(printed_pid(&rx, &mut seen, "writer"));
     let started = Instant::now();
-    let (output, _) = read_to_exit(&rx, LONG);
-    assert!(text(&output).contains("leaving"));
+    let (output, _) = read_to_exit(&rx, Duration::from_secs(10));
+    seen.extend(output);
+    assert!(text(&seen).contains("leaving"));
     assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+}
+
+#[test]
+fn a_write_is_not_left_waiting_once_the_exit_has_been_reported() {
+    // The shell is gone; a program it left behind holds the terminal and
+    // reads nothing. Input far beyond what a terminal buffers must not
+    // wait for room that never comes: the write returns (with an error,
+    // or because the terminal went with the shell).
+    let (sink, rx) = collecting_sink();
+    let mut pty = UnixPtyBackend
+        .spawn(&sh_spec("stty raw -echo; trap '' HUP; sleep 600 & echo \"holder=$!;\""), sink)
+        .unwrap();
+    let mut seen = Vec::new();
+    let _holder = KillOnDrop(printed_pid(&rx, &mut seen, "holder"));
+    read_to_exit(&rx, LONG);
+    let (done, finished) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let result = pty.write(&vec![b'x'; 8 << 20]);
+        let _ = done.send(result.is_ok());
+        pty
+    });
+    // (Whether it is an error depends on the system: one drops the input
+    // of a terminal whose session is gone, another refuses it.)
+    finished.recv_timeout(LONG).expect("the write is still waiting");
+    drop(writer.join().unwrap());
 }
 
 #[test]
@@ -438,6 +511,16 @@ fn no_session_inherits_another_sessions_terminal() {
     // SAFETY: pipe writes two descriptors into the array.
     assert_eq!(unsafe { libc::pipe(planted.as_mut_ptr()) }, 0);
     let planted = planted.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    // Moved to numbers nothing else would have: a planted descriptor that
+    // got through must not pass for one the listing itself opened.
+    let planted = planted.map(|fd| {
+        use std::os::fd::AsRawFd;
+        // SAFETY: duplicates a descriptor this test owns (not close-on-exec).
+        let high = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD, 200) };
+        assert!(high >= 200, "F_DUPFD: {}", io::Error::last_os_error());
+        // SAFETY: a new descriptor nobody else owns.
+        unsafe { OwnedFd::from_raw_fd(high) }
+    });
     let (sink_a, rx_a) = collecting_sink();
     let mut first = UnixPtyBackend.spawn(&interactive_spec(), sink_a).unwrap();
     let mut seen = Vec::new();
@@ -446,7 +529,15 @@ fn no_session_inherits_another_sessions_terminal() {
     let (sink_b, rx_b) = collecting_sink();
     let _second = UnixPtyBackend.spawn(&sh_spec(&format!("ls {fd_dir} | tr '\\n' ' '")), sink_b).unwrap();
     let listed = text(&read_to_exit(&rx_b, LONG).0);
-    let fds: Vec<u32> = listed.split_whitespace().filter_map(|f| f.parse().ok()).collect();
+    let fds: Vec<i32> = listed.split_whitespace().filter_map(|f| f.parse().ok()).collect();
+    // The listing worked: the three standard descriptors are in it.
+    assert!([0, 1, 2].iter().all(|fd| fds.contains(fd)), "the descriptors could not be listed: {listed:?}");
+    {
+        use std::os::fd::AsRawFd;
+        for fd in &planted {
+            assert!(!fds.contains(&fd.as_raw_fd()), "the planted descriptor {} was inherited: {listed:?}", fd.as_raw_fd());
+        }
+    }
     assert!(fds.iter().all(|&fd| fd <= 4), "inherited descriptors: {listed:?}");
     drop(planted);
     // And the first session does end when its shell exits.

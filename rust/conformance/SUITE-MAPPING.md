@@ -232,6 +232,27 @@ The whole file runs in-process: it cuts `TERM-CORE` / `UI-HELPERS` out of `src/u
 - `tests/tray-update-inplace.test.js` — out of scope: in-place update via the tray; BT-002 (Phase 2).
 - `tests/update-core.test.js` — out of scope: updater; BT-002 (Phase 2).
 
+## 8. Self-update (no Node counterpart)
+
+The Node server's updater (`tests/update-core.test.js`,
+`tests/tray-update-inplace.test.js`) replaces files in place and is a
+different design; nothing of it maps. The Rust updater's checks are Rust
+tests, not harness checks, because they need an install directory, two
+versions of the product and a release service:
+
+- `rust/tests/update_e2e.rs` — BT-002 AC-1 (two updates in a row), AC-2
+  (releases that do not verify), AC-5/AC-8 and BT-008's fault injection (a
+  kill of either side at each boundary), FR-12 (staging only), FR-16 – FR-21
+  and BT-008 AT-TRIAL (the trial changes nothing, starts no shell), FR-31
+  (the orphan rule); BT-004 AC-2, AC-3, AC-7, AC-9, AC-10 (the ticket, over
+  the endpoint and the command line).
+- `rust/conformance/update-ui.js`, started by the two `--ignored` tests of
+  the same file — Issue #81 and BT-002 FR-32/FR-33 with the real page: the
+  "updating" status, the tabs kept under their ids, the page back by
+  itself on the tab it was on, history and a working shell; once for an
+  update and once for one that fails on trial. The restore line's
+  rendering is reported, not asserted, as in U17.
+
 ---
 
 ## Duplicates

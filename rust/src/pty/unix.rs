@@ -269,20 +269,28 @@ fn kill(shell: &Arc<Shell>) {
 
 /// [`kill`], and when the `SIGKILL` is due.
 fn kill_at(shell: &Arc<Shell>) -> Instant {
-    shell.signal(libc::SIGHUP);
     let mut kill_at = shell.kill_at.lock().unwrap();
     if let Some(at) = *kill_at {
+        // Asked before. No second hangup: a shell that is saving its
+        // history on the first one may be back at the default action, and
+        // would be cut short by another.
         return at;
     }
+    shell.signal(libc::SIGHUP);
     let at = Instant::now() + KILL_GRACE;
     *kill_at = Some(at);
-    let shell = shell.clone();
-    let name = format!("pty-kill-{}", shell.pid);
-    // Without the thread the SIGHUP has still been sent.
-    let _ = start_thread(name, move || {
-        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    let timer = {
+        let shell = shell.clone();
+        start_thread(format!("pty-kill-{}", shell.pid), move || {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            shell.signal(libc::SIGKILL);
+        })
+    };
+    if timer.is_err() {
+        // Nothing would send the SIGKILL later: the grace is given up,
+        // the end of the shell is not.
         shell.signal(libc::SIGKILL);
-    });
+    }
     at
 }
 
@@ -337,25 +345,86 @@ pub fn process_cwd(_pid: libc::pid_t) -> Option<PathBuf> {
     None
 }
 
+/// `poll` until one of `fds` is ready or `deadline` has passed. The time
+/// left is taken from the deadline again after every interruption by a
+/// signal, so interruptions cannot stretch the wait.
+fn poll_until(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {
+    loop {
+        let millis = match deadline {
+            None => -1,
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    0
+                } else {
+                    // Rounded up: a remaining fraction of a millisecond
+                    // must not turn into a busy loop.
+                    left.as_millis().min(i32::MAX as u128 - 1) as libc::c_int + 1
+                }
+            }
+        };
+        // SAFETY: `fds` is valid for its length.
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        if r != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 /// Wait until `fd` (and, when given, `other`) is readable or at its end.
-/// `Ok((fd_ready, other_ready))`; both false on a timeout.
-fn wait_readable(fd: RawFd, other: Option<RawFd>, timeout: Option<Duration>) -> io::Result<(bool, bool)> {
+/// `Ok((fd_ready, other_ready))`; both false when `deadline` passed first.
+fn wait_readable(fd: RawFd, other: Option<RawFd>, deadline: Option<Instant>) -> io::Result<(bool, bool)> {
     let events = libc::POLLIN;
     let mut fds = [
         libc::pollfd { fd, events, revents: 0 },
         libc::pollfd { fd: other.unwrap_or(-1), events, revents: 0 },
     ];
     let count = if other.is_some() { 2 } else { 1 };
-    let millis = match timeout {
-        None => -1,
-        // Rounded up: a remaining fraction of a millisecond must not turn
-        // into a busy loop.
-        Some(t) => t.as_millis().min(i32::MAX as u128 - 1) as libc::c_int + 1,
-    };
-    // SAFETY: `fds` is valid for `count` entries.
-    retry(|| unsafe { libc::poll(fds.as_mut_ptr(), count, millis) })?;
+    poll_until(&mut fds[..count], deadline)?;
     // An error or a hangup counts as ready: the read that follows sees it.
     Ok((fds[0].revents != 0, fds[1].revents != 0))
+}
+
+/// Write all of `data` to the terminal, which is in non-blocking mode.
+/// When the terminal takes no more (nothing reads the other side), wait
+/// for room — or for `stopped` to become readable (its other end closed:
+/// the session's exit has been reported), which ends the write with an
+/// error. Without that, a write to a terminal whose shell is gone but
+/// which a program left behind still holds, unread, would wait for ever,
+/// and with it the worker thread and the terminal itself.
+fn write_until_stopped(mut terminal: &File, stopped: RawFd, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        match terminal.write(data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut fds = [
+                    libc::pollfd { fd: terminal.as_raw_fd(), events: libc::POLLOUT, revents: 0 },
+                    libc::pollfd { fd: stopped, events: libc::POLLIN, revents: 0 },
+                ];
+                poll_until(&mut fds, None)?;
+                if fds[1].revents != 0 {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the session has ended"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl on a descriptor this function's caller owns.
+    unsafe {
+        let flags = retry(|| libc::fcntl(fd, libc::F_GETFL))?;
+        retry(|| libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
+    }
+    Ok(())
 }
 
 /// The reader thread: deliver the output to its end, then report the exit
@@ -363,8 +432,16 @@ fn wait_readable(fd: RawFd, other: Option<RawFd>, timeout: Option<Duration>) -> 
 /// an abandoned attempt is read to its end and publishes nothing).
 ///
 /// `exited` becomes readable (its other end is closed) once the shell has
-/// been reaped.
-fn pump(mut output: File, exited: UnixStream, committed: mpsc::Receiver<()>, sink: EventSink) {
+/// been reaped. `_reported` is the other way round: this function's end
+/// closes it, which is what a write still waiting for room is ended by
+/// (see [`write_until_stopped`]).
+fn pump(
+    mut output: File,
+    exited: UnixStream,
+    _reported: UnixStream,
+    committed: mpsc::Receiver<()>,
+    sink: EventSink,
+) {
     let live = committed.recv().is_ok();
     let fd = output.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
@@ -379,6 +456,8 @@ fn pump(mut output: File, exited: UnixStream, committed: mpsc::Receiver<()>, sin
                 return true;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Non-blocking mode, and nothing there after all: not the end.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
             Err(_) => return false,
         }
     };
@@ -393,11 +472,10 @@ fn pump(mut output: File, exited: UnixStream, committed: mpsc::Receiver<()>, sin
         let ready = match drain_until {
             None => wait_readable(fd, Some(exited.as_raw_fd()), None),
             Some(until) => {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                if Instant::now() >= until {
                     break;
                 }
-                wait_readable(fd, None, Some(left))
+                wait_readable(fd, None, Some(until))
             }
         };
         match ready {
@@ -429,12 +507,14 @@ fn pump(mut output: File, exited: UnixStream, committed: mpsc::Receiver<()>, sin
 
 pub struct UnixPty {
     master: File,
+    /// Readable once the reader has reported the exit.
+    reported: UnixStream,
     shell: Arc<Shell>,
 }
 
 impl Pty for UnixPty {
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        self.master.write_all(data)
+        write_until_stopped(&self.master, self.reported.as_raw_fd(), data)
     }
 
     fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
@@ -540,10 +620,15 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
         e
     };
     let (exit_signal, exited) = UnixStream::pair().map_err(|e| abandon(&shell, e))?;
+    let (report_signal, reported) = UnixStream::pair().map_err(|e| abandon(&shell, e))?;
+    // Non-blocking, for the writes (the reader waits with `poll` anyway).
+    // The mode belongs to the terminal's open file, so the reader's
+    // duplicate has it too.
+    set_nonblocking(master.as_raw_fd()).map_err(|e| abandon(&shell, e))?;
     let output = master.try_clone().map_err(|e| abandon(&shell, e))?;
 
     let (commit, committed) = mpsc::channel::<()>();
-    start_thread(format!("pty-read-{pid}"), move || pump(output, exited, committed, sink))
+    start_thread(format!("pty-read-{pid}"), move || pump(output, exited, report_signal, committed, sink))
         .map_err(|e| abandon(&shell, e))?;
 
     // Waiter: reap the shell, then tell the reader (by closing this end).
@@ -563,7 +648,7 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
     }
 
     let _ = commit.send(());
-    Ok(UnixPty { master, shell })
+    Ok(UnixPty { master, reported, shell })
 }
 
 #[cfg(test)]
@@ -591,7 +676,7 @@ mod tests {
         drop(writer);
         let (exit_signal, exited) = UnixStream::pair().unwrap();
         drop(exit_signal);
-        pump(File::from(OwnedFd::from(reader)), exited, committed, sink);
+        pump(File::from(OwnedFd::from(reader)), exited, UnixStream::pair().unwrap().0, committed, sink);
         assert!(rx.try_recv().is_err(), "an abandoned attempt published an event");
     }
 
@@ -604,7 +689,7 @@ mod tests {
         drop(writer);
         let (exit_signal, exited) = UnixStream::pair().unwrap();
         drop(exit_signal);
-        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, committed, sink));
+        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, UnixStream::pair().unwrap().0, committed, sink));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         commit.send(()).unwrap();
         thread.join().unwrap();
@@ -624,7 +709,7 @@ mod tests {
         writer.write_all(b"last words").unwrap();
         drop(writer);
         let (exit_signal, exited) = UnixStream::pair().unwrap();
-        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, committed, sink));
+        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, UnixStream::pair().unwrap().0, committed, sink));
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)).ok(), Some(PtyEvent::Output(b"last words".to_vec())));
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "Exited while the shell still runs");
         drop(exit_signal);
@@ -646,28 +731,39 @@ mod tests {
         let flood = {
             let stop = stop.clone();
             std::thread::spawn(move || {
+                // A write that waits for room gives up after a moment and
+                // looks at `stop` again: the test can always end it.
+                writer.set_write_timeout(Some(Duration::from_millis(200))).unwrap();
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    if writer.write_all(&[b'x'; 4096]).is_err() {
-                        break;
+                    match writer.write(&[b'x'; 4096]) {
+                        Ok(_) => {}
+                        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                        Err(_) => break,
                     }
                 }
             })
         };
-        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, committed, sink));
+        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, UnixStream::pair().unwrap().0, committed, sink));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(PtyEvent::Output(_))));
         drop(exit_signal);
+        // One deadline for the whole wait: output that keeps arriving does
+        // not extend it.
         let seen = Instant::now();
+        let deadline = seen + Duration::from_secs(5);
         let exited = loop {
-            match rx.recv_timeout(Duration::from_secs(10)) {
+            if Instant::now() >= deadline {
+                break None;
+            }
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(PtyEvent::Output(_)) => {}
                 other => break other.ok(),
             }
         };
-        assert_eq!(exited, Some(PtyEvent::Exited));
-        assert!(seen.elapsed() < Duration::from_secs(5), "took {:?}", seen.elapsed());
-        thread.join().unwrap();
+        // The writer is stopped before anything is asserted.
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         flood.join().unwrap();
+        assert_eq!(exited, Some(PtyEvent::Exited), "no Exited within {:?} while output kept arriving", seen.elapsed());
+        thread.join().unwrap();
     }
 
     #[test]

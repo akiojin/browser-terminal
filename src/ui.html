@@ -1990,19 +1990,37 @@ let reconnectAttempts = 0; // consecutive failures, drives the backoff
 let sameIdTried = false;   // the current id already had its one retry
 let deadSession = false;   // the server said this id is gone
 let fallbackCount = 0;     // consecutive list fallbacks (loop brake)
+// The server said it is being updated (a Rust server's self-update): it
+// goes away for a moment and its successor brings every open tab back
+// under the same id. Until then a failed connect is not a lost session:
+// the page keeps its id and keeps asking, the failures are not counted
+// towards giving up, and no other session is picked or started in its
+// place. The signal is believed for a limited time only — an update that
+// never ends falls back to the ordinary recovery.
+const UPDATING_STATUS = "updating — the server is being updated; this tab comes back by itself";
+let updatingUntil = 0;
+function serverUpdating() { return performance.now() < updatingUntil; }
+function noteUpdating() {
+  updatingUntil = performance.now() + 180000;
+  setStatus(UPDATING_STATUS, null);
+}
 function resetRecovery() {
   reconnectAttempts = 0;
   sameIdTried = false;
   deadSession = false;
   fallbackCount = 0;
+  updatingUntil = 0;
 }
 function planReconnect() {
   if (reconnectTimer) return;
-  if (fallbackCount > 3) return; // exhausted: the Reconnect button retries manually
-  const delay = reconnectDelayMs(reconnectAttempts);
+  const updating = serverUpdating();
+  if (!updating && fallbackCount > 3) return; // exhausted: the Reconnect button retries manually
+  const delay = updating ? Math.min(1000, reconnectDelayMs(reconnectAttempts)) : reconnectDelayMs(reconnectAttempts);
   reconnectAttempts++;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    // During an update: the same id, as often as it takes.
+    if (serverUpdating() && sessionId) { deadSession = false; connect(); return; }
     if (deadSession || sameIdTried) fallbackAttach();
     else { sameIdTried = true; connect(); }
   }, delay);
@@ -2015,11 +2033,16 @@ async function fallbackAttach() {
   const forId = sessionId;
   const gen = attachGen;
   let list = null;
+  let updating = false;
   try {
     const res = await fetch("/sessions?token=" + encodeURIComponent(token));
     if (res.ok) list = await res.json();
+    // 503 {"updating":true}: the server is there, and is being updated
+    // (this page did not hear it said — it was not connected then).
+    else if (res.status === 503) updating = !!((await res.json().catch(() => null)) || {}).updating;
   } catch (e) { /* server unreachable: keep backing off */ }
   if (gen !== attachGen) return;
+  if (updating) { fallbackCount--; noteUpdating(); }
   if (!list) { planReconnect(); return; }
   deadSession = false;
   sameIdTried = false;
@@ -2125,7 +2148,7 @@ function connect() {
   // Fresh decoder per connection: a shared one would leak an unfinished
   // multi-byte sequence from the previous connection into this replay.
   const decoder = new TextDecoder("utf-8");
-  setStatus("connecting…", null);
+  setStatus(serverUpdating() ? UPDATING_STATUS : "connecting…", null);
   sock.onopen = () => { setStatus("connected", true); const m = measure(); sendResize(m.cols, m.rows); requestRender();
     // Do not steal focus from a header control (Issue #78): when a
     // session switch is driven from a tab by keyboard, keystrokes still
@@ -2142,10 +2165,11 @@ function connect() {
     // sessions through DELETE on a server that keeps them.
     if (pastSupported === false) pastSupported = null;
     resetOutputQueue(); // the reattach replays scrollback; queued bytes are stale
-    setStatus("disconnected", false);
+    if (serverUpdating()) setStatus(UPDATING_STATUS, null);
+    else setStatus("disconnected", false);
     planReconnect();
   };
-  sock.onerror = () => { if (ws === sock) setStatus("error", false); };
+  sock.onerror = () => { if (ws === sock && !serverUpdating()) setStatus("error", false); };
   sock.onmessage = (ev) => {
     if (typeof ev.data === "string") {
       try {
@@ -2211,6 +2235,18 @@ function connect() {
           currentUserName = msg.user_name || null;
           updateTitle();
           refreshSessions();
+        } else if (msg.type === "updating") {
+          // The server is being updated; the socket closes next.
+          noteUpdating();
+        } else if (msg.type === "resumed") {
+          // The update did not happen: the same server serves again, and
+          // this session has a new shell.
+          updatingUntil = 0;
+          setStatus("connected — " + (currentLabel || ""), true);
+          refreshSessions();
+        } else if (msg.type === "error" && msg.code === "updating") {
+          // Asked for a session while the server was handing over.
+          noteUpdating();
         } else if (msg.type === "error") {
           if (msg.code === "no_such_session" || msg.message === "no such session") deadSession = true;
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg, { alert: errorAlertArmed }));
