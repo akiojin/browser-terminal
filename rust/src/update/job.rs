@@ -114,6 +114,22 @@ impl OwnJob {
     }
 }
 
+/// The product's own Job (spike S2): created by this process, holding
+/// this process and whatever it starts from here on — the shells and
+/// their consoles. It ends them when the process ends, however it ends;
+/// no session outlives the host that owned it. The next version is not
+/// started as a child but through the mediator, outside of it.
+///
+/// Call it after [`ambient`] has been measured. `Err`: this process could
+/// not be put into a Job of its own (it sits in one that does not allow
+/// nesting); the product runs without.
+#[cfg(windows)]
+pub fn own_the_process() -> std::io::Result<OwnJob> {
+    let job = OwnJob::create(super::verdict::JOB_KILL_ON_CLOSE)?;
+    job.assign_current()?;
+    Ok(job)
+}
+
 #[cfg(windows)]
 impl Drop for OwnJob {
     fn drop(&mut self) {

@@ -1048,6 +1048,85 @@ fn a_predecessor_that_dies_right_after_the_permit_is_succeeded() {
     assert_eq!(world.headline(), "updated to 0.5.1");
 }
 
+/// The candidate comes up and never answers: the old version waits as
+/// long as Ready may take, ends it, and takes up service again.
+#[test]
+fn a_candidate_that_never_answers_is_ended_and_the_old_version_resumes() {
+    let world = World::new();
+    let (host, before) = world.host_with_two_tabs(&[("BT_DEBUG_UPDATE_HANG_AT", "candidate:ready")]);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    wait_for("the old version to resume", Duration::from_secs(90), || host.output().contains("update: service resumed as v0.5.0"));
+    assert!(host.output().contains("update: not applied: the candidate was not ready"), "{}", host.output());
+    assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD));
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.selection(), (Slot::A, None));
+    // The candidate is gone: nothing holds the trial lock, the slot can
+    // be staged into again.
+    let first = world.post("/update/apply", json!({})).json().unwrap();
+    assert_eq!(first["state"], "confirm", "{first}");
+}
+
+/// BT-004 AC-5, NFR-2: the final save cannot be written. Nothing is
+/// ended: the same shells, the same server, "failed: final save" — and
+/// once the store can be written again, the update goes through.
+#[test]
+fn a_final_save_that_fails_ends_no_session() {
+    let world = World::new();
+    let (_host, before) = world.host_with_two_tabs(&[]);
+    let pid = world.who().unwrap().1;
+    let page = world.attach(&before[0].0);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    // The save writes `sessions.json.tmp` first: a directory of that name
+    // is in its way.
+    std::thread::sleep(Duration::from_millis(1500)); // the delayed save of the typing
+    let in_the_way = world.config_dir.join("sessions.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str(), answer["error"].as_str()), (200, Some("failed"), Some("failed: final save")), "{answer}");
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 2, "a shell was ended and started again");
+    assert_eq!(world.selection(), (Slot::A, None));
+    // The page was told, and told again that it is over; it stays attached.
+    wait_for("the page to hear that service resumed", Duration::from_secs(10), || page.types().contains(&"resumed".to_string()));
+    assert!(page.types().contains(&"updating".to_string()) && !page.closed(), "{:?}", page.types());
+    // The shells are the ones that were there: they still answer.
+    world.type_line(&before[0].0, "still here");
+    let cli = world.cli(&["apply"], &[]);
+    assert_eq!(cli.status.code(), Some(3), "{}", String::from_utf8_lossy(&cli.stderr));
+    let headline = world.headline();
+    assert!(headline.starts_with("update to 0.5.1 failed; service running"), "{headline}");
+
+    fs::remove_dir(&in_the_way).unwrap();
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.sessions(), before);
+}
+
+/// The product holds its shells in a Job of its own: killed outright, it
+/// leaves no shell behind — and the next version, started
+/// through the mediator, is not in that Job (every update test above
+/// would lose its candidate with the old version otherwise).
+#[test]
+fn a_killed_host_leaves_no_shell_behind() {
+    let world = World::new();
+    let (mut host, _before) = world.host_with_two_tabs(&[]);
+    let shells: Vec<u32> = fs::read_to_string(&world.count).unwrap().lines().map(|line| line.split(' ').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(shells.len(), 2);
+    let running = |pid: u32| {
+        let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&listed.stdout).contains("stubshell.exe")
+    };
+    assert!(shells.iter().all(|pid| running(*pid)), "the shells are not running to begin with");
+    kill_product(world.who().unwrap().1);
+    let _ = host.exit_code(Duration::from_secs(10));
+    wait_for("the shells to end with the host", Duration::from_secs(15), || !shells.iter().any(|pid| running(*pid)));
+}
+
 // ============================================================== the real page
 
 /// Run the browser side (`conformance/update-ui.js`): a real browser on

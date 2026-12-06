@@ -602,6 +602,12 @@ What happens on `apply`, in order:
    exit code 0. The candidate takes the permit, waits until the old
    process is gone (Confirmed), and commits: the selection record is
    swapped by compare-and-set and read back (Commit).
+The product puts itself into a Job of its own at start (kill on close):
+its shells end with it however it ends. The candidate is started outside
+of that Job — through the mediator — and reports the Job it finds itself
+in; one held in somebody else's kill-on-close Job without breakaway is
+not confirmed.
+
 6. **After the commit**, in this order: the host lock, the restore —
    exactly once, a fresh shell per tab under its id, with the restore
    marker — and only then service opens and saves are allowed. The trial
@@ -645,8 +651,9 @@ lasts at most three minutes; after that the ordinary recovery applies.
   damaged store reported and left alone, no config — no trial); releases
   that do not verify (unknown key, manifest changed after signing,
   download cut short); the ticket over the endpoint and the command line;
-  staging with no product running; and a kill of either side at each
-  boundary of the handover.
+  staging with no product running; a final save that fails; a candidate
+  that never answers; and a kill of either side at each boundary of the
+  handover.
 - The same file, `--ignored`: the real page in a real browser across an
   update and across a failed one (`conformance/update-ui.js`; needs
   `npm ci` in `conformance/`). CI runs them after the conformance harness.
@@ -669,8 +676,12 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
   the permit's lifetime are provisional.
 - Fetching is implemented for Windows (WinHTTP); on other systems the
   updater builds and refuses.
-- The product does not yet own a job object of its own, and an ordinary
-  start of the product outside the launcher is not refused (BT-002 FR-13).
+- An ordinary start of the product outside the launcher is not refused
+  (BT-002 FR-13).
+- "First launcher x new product" is checked with the launcher built from
+  this tree at compatibility level 1 starting the newly committed version;
+  the binary of the first *released* launcher can only be frozen into the
+  test once it exists.
 - Power loss at each step is covered by kills at the same boundaries and
   by the selection record's own write tests, not by cutting power.
 

@@ -474,6 +474,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(windows)] // elsewhere the PTY is a stub: no terminal can be started
     #[test]
     fn the_fixed_program_runs_in_a_real_terminal() {
         assert!(pty_probe(crate::pty::native_backend().as_ref(), Duration::from_secs(20)));

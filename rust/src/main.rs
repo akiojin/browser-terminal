@@ -309,6 +309,15 @@ async fn serve(args: Args) {
     let version = build::version();
     let cfg_path = args.config.clone().unwrap_or_else(config::default_config_path);
 
+    // The Job this process was started in — a candidate reports it — and
+    // then a Job of its own: the shells it starts end with it, however it
+    // ends. Held until the process goes.
+    let ambient_job = browser_terminal::update::job::ambient();
+    #[cfg(windows)]
+    let _own_job = browser_terminal::update::job::own_the_process()
+        .inspect_err(|e| eprintln!("the product could not be put into a job of its own ({e}); shells may outlive a killed server"))
+        .ok();
+
     // Who is alive in this install decides first (BT-002 FR-22). A
     // candidate takes the trial lock before anything else and keeps it; an
     // ordinary start leaves at once while a trial is under way, and closes
@@ -461,10 +470,11 @@ async fn serve(args: Args) {
             candidate.process,
             trial::store_report(reading.as_ref()),
             pty_ok,
-            browser_terminal::update::job::ambient(),
+            ambient_job,
         ));
         trial_state = Some(state.clone());
         build::die_at("candidate:ready");
+        build::hang_at("candidate:ready");
         // From here to the commit — or to giving up — on a thread of its
         // own; then, in this order (FR-29): the selection record is on
         // disk and read back (the commit did that), the restore is
