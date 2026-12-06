@@ -971,9 +971,23 @@ mod tests {
             );
             tokio::task::spawn_blocking(move || {
                 let mut stream = std::net::TcpStream::connect(addr).unwrap();
-                stream.write_all(request.as_bytes()).unwrap();
-                let mut response = String::new();
-                stream.read_to_string(&mut response).unwrap();
+                // A server that refuses a request by its head (a body over
+                // the limit) answers and closes without reading the rest:
+                // the write may then fail, and the read may end in a reset
+                // after the answer (macOS) instead of a clean end.
+                let _ = stream.write_all(request.as_bytes());
+                let mut response = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => response.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) if !response.is_empty() => break,
+                        Err(e) => panic!("no answer to {:?}: {e}", request.lines().next()),
+                    }
+                }
+                let response = String::from_utf8(response).expect("UTF-8 response");
                 let status = response.split(' ').nth(1).and_then(|code| code.parse().ok()).expect("status line");
                 let body = response.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
                 (status, body)
