@@ -514,24 +514,26 @@ const API_CHECKS = [
     },
   },
   {
-    id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 410 (Node) / 404, its tab being closed (Rust)',
+    id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 410 (Node) / 404, its tab being closed (Rust; its transcript still answers)',
     async run({ s, other }) {
       assertEq((await request(s, 'POST', '/api/exec', { body: { session: 'deadbeef', command: 'x' } })).status, 404, 'unknown session');
       assertEq((await request(s, 'POST', '/api/exec', { body: '{not json' })).status, 400, 'bad JSON');
       assertEq((await request(s, 'POST', '/api/sessions', { body: '{not json' })).status, 400, 'bad JSON (sessions)');
       assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'exit' } })).status, 200, 'exit');
       if (s.kind === 'rust') {
-        // The exit closes the tab (BT-003 FR-32): no such session any more.
-        let status = 200;
-        for (let i = 0; i < 100 && status !== 404; i++) {
-          status = (await transcript(s, other)).status;
-          if (status !== 404) await sleep(200);
+        // The exit closes the tab (BT-003 FR-32): no such session any
+        // more for exec. Its transcript still answers (BT-006 FR-23; the
+        // details are F01).
+        let past = [];
+        for (let i = 0; i < 100 && !past.some((x) => x.id === other); i++) {
+          past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
+          if (!past.some((x) => x.id === other)) await sleep(200);
         }
-        assertEq(status, 404, 'the transcript of the session whose shell exited');
-        assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } })).status, 404, 'exec into it');
-        const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
         assert(past.some((x) => x.id === other), 'the session is kept as a past session');
-        return 'the exit closed the tab: 404, and the session is a past session';
+        assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } })).status, 404, 'exec into it');
+        const view = await transcript(s, other);
+        assertEq([view.status, view.body.alive], [200, false], 'the transcript of the session whose shell exited');
+        return 'the exit closed the tab: exec 404, the transcript still answers, and the session is a past session';
       }
       let view = null;
       for (let i = 0; i < 100; i++) {
