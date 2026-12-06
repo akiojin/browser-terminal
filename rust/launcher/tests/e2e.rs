@@ -870,15 +870,15 @@ fn the_launcher_stays_small() {
 /// forks meanwhile inherits it until its exec, and starting the program
 /// fails with "text file busy" (seen on CI as a confirmed version refused
 /// with os_error=26).
+///
+/// What is there is removed first: `cp` onto an existing file keeps that
+/// file's mode, and a test that took the execute bit away would not get
+/// it back (`fs::copy` sets the source's mode).
 fn copy_program(from: &Path, to: &Path) {
     #[cfg(unix)]
-    {
-        // A new file, not new contents of the old one: `cp` onto a file
-        // that exists keeps that file's mode — a product made
-        // not-executable would stay so after it is "put" again.
-        let _ = fs::remove_file(to);
-        assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success(), "cp {} {}", from.display(), to.display());
-    }
+    let _ = fs::remove_file(to);
+    #[cfg(unix)]
+    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success(), "cp {} {}", from.display(), to.display());
     #[cfg(not(unix))]
     fs::copy(from, to).unwrap();
 }
