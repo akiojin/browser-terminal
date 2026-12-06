@@ -611,6 +611,7 @@ impl Drop for ClientRx {
 /// attach was refused). What is queued before the `Close` is still to be
 /// delivered, in order — but the task must not wait for a peer that does
 /// not read: it gets a deadline from this moment on.
+#[derive(Clone)]
 pub struct ClosingSignal(Arc<Shared>);
 
 impl ClosingSignal {
@@ -623,6 +624,7 @@ impl ClosingSignal {
 
 /// Tells the socket task that its client was given up on: what waits for
 /// it could not be kept (its backlog file failed).
+#[derive(Clone)]
 pub struct OverflowSignal(Arc<Shared>);
 
 impl OverflowSignal {

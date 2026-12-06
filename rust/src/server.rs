@@ -16,6 +16,9 @@
 //! still-empty list would make an open tab drop the sessions it holds and
 //! create fresh shells. `/` and `/version` answer from the start.
 
+use crate::coordinator::Attached;
+use crate::resume::{valid_client_id, Parked, Registration, Resumable, Unacked};
+use std::collections::VecDeque;
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
 use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, Outbound, ReopenError};
@@ -86,6 +89,8 @@ pub struct AppState {
     pub backlog: BacklogDir,
     /// The WebSocket connections being served.
     pub sockets: Sockets,
+    /// The clients a later connection can go on with (FR-26).
+    pub resumable: Resumable,
     /// Set in a candidate started on trial (BT-002 FR-20): while it is on
     /// trial only `/version` and its ready report answer.
     pub trial: Option<Arc<crate::update::trial::TrialState>>,
@@ -684,10 +689,12 @@ async fn ws_upgrade(
     let coordinator = state.coordinator.clone();
     let audit = state.audit.clone();
     let backlog = state.backlog.clone();
+    let resumable = state.resumable.clone();
+    let resume = ResumeRequest::from_query(uri.query());
     // Counted from here: the connection exists before its task first runs.
     let open = state.sockets.enter();
     upgrade.on_upgrade(move |socket| async move {
-        serve_socket(socket, coordinator, target, audit, backlog).await;
+        serve_socket(socket, coordinator, target, audit, backlog, resumable, resume).await;
         drop(open);
     })
 }
@@ -715,6 +722,8 @@ async fn at(deadline: Option<tokio::time::Instant>) {
 enum ClientFrame {
     Input(Vec<u8>),
     Resize { cols: u16, rows: u16 },
+    /// The page has every frame up to this number (FR-26).
+    Ack(u64),
     /// A well-formed control message that asks for nothing (unknown type,
     /// input without a string, resize with unusable numbers).
     Ignored,
@@ -752,6 +761,10 @@ fn parse_text_frame(text: &str) -> ClientFrame {
                             _ => ClientFrame::Ignored,
                         }
                     }
+                    "ack" => match ctrl.get("seq").and_then(Value::as_u64) {
+                        Some(seq) => ClientFrame::Ack(seq),
+                        None => ClientFrame::Ignored,
+                    },
                     _ => ClientFrame::Ignored,
                 };
             }
@@ -761,60 +774,159 @@ fn parse_text_frame(text: &str) -> ClientFrame {
     ClientFrame::Input(text.as_bytes().to_vec())
 }
 
+/// What a page asked for with `client=` (and `since=`) on `/ws`: a
+/// numbered stream that a later connection can go on with (FR-26).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeRequest {
+    /// The id the page chose for itself.
+    pub client: String,
+    /// The number of the last frame the page has, when it wants to go on
+    /// where it was.
+    pub since: Option<u64>,
+}
+
+impl ResumeRequest {
+    fn from_query(query: Option<&str>) -> Option<Self> {
+        let client = query_param(query, "client").filter(|id| valid_client_id(id))?;
+        let since = query_param(query, "since").and_then(|n| n.parse::<u64>().ok());
+        Some(ResumeRequest { client, since })
+    }
+}
+
+/// How a connection ended.
+enum End {
+    /// The page closed it, or the server did (`Close` was queued): the
+    /// client is done with this session.
+    Closed,
+    /// It broke: the page did not say goodbye.
+    Broken,
+    /// The client was given up on (see `stalled` below).
+    Stalled,
+    /// A newer connection of the same page asked for the client.
+    HandedOver(tokio::sync::oneshot::Sender<Parked>),
+}
+
+/// The next request of a newer connection for this connection's client.
+async fn handover_request(registration: &mut Option<Registration>) -> tokio::sync::oneshot::Sender<Parked> {
+    match registration {
+        Some(registration) => match registration.handover.recv().await {
+            Some(reply) => reply,
+            // The id is no longer this connection's: nobody will ask.
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_socket(
     mut socket: WebSocket,
     coordinator: Coordinator,
     target: AttachTarget,
     audit: Option<AuditLog>,
     backlog: BacklogDir,
+    resumable: Resumable,
+    resume: Option<ResumeRequest>,
 ) {
     // What this connection is typing, for the audit log: completed lines
     // of TEXT-frame input (binary frames are not recorded — BT-006 FR-9).
     let mut typed = LineAudit::default();
-    let (tx, mut outbound) = client_channel_in(&backlog, MAX_CLIENT_BACKLOG_BYTES);
-    let overflow = outbound.overflow_signal();
-    let closing = outbound.closing_signal();
-    // Set when the client is given up on (what waits for it could not be
-    // kept on disk, or it was not done in time after a `Close`): nothing
-    // more is sent to it — not even a close frame.
-    let mut stalled = false;
+    let detach = {
+        let coordinator = coordinator.clone();
+        move |parked: &Parked| coordinator.detach(parked.session.clone(), parked.client)
+    };
+    // A page that was here before, and says how far it got: go on from
+    // there with the client its last connection left behind.
+    let mut taken = None;
+    if let (Some(ResumeRequest { client, since: Some(since) }), AttachTarget::Existing(session)) = (&resume, &target) {
+        taken = resumable.take(client, session, *since, &detach).await;
+    }
+    let mut registration = resume.as_ref().map(|r| resumable.register(&r.client, &detach));
+    // Frames to send again (sent on the last connection, never
+    // acknowledged), before anything new.
+    let mut resend: VecDeque<Outbound> = VecDeque::new();
+    let (attached, mut outbound, overflow, closing, mut unacked, from) = match taken {
+        Some((parked, again)) => {
+            resend.extend(again);
+            let from = parked.unacked.acked();
+            let attached = Attached { session: parked.session, name: parked.name, client: parked.client };
+            (Some(attached), parked.outbound, parked.overflow, parked.closing, parked.unacked, from)
+        }
+        None => {
+            let (tx, outbound) = client_channel_in(&backlog, MAX_CLIENT_BACKLOG_BYTES);
+            let overflow = outbound.overflow_signal();
+            let closing = outbound.closing_signal();
+            // The coordinator queues hello / replay / replay_end (or the
+            // error and the close) on `tx` before it answers, so they are
+            // the first things this loop forwards, in that order.
+            let attached = coordinator.attach(target, tx).await;
+            (attached, outbound, overflow, closing, Unacked::default(), 0)
+        }
+    };
     // Set when the coordinator queues `Close`: by when the rest of the
     // queue must have been delivered.
     let mut deadline: Option<tokio::time::Instant> = None;
-    // The coordinator queues hello / replay / replay_end (or the error and
-    // the close) on `tx` before it answers, so they are the first things
-    // this loop forwards, in that order.
-    let attached = coordinator.attach(target, tx).await;
+    let mut end = End::Broken;
+    // A numbered stream starts by saying where it starts: 0 for a new
+    // attach (the hello is frame 1), the page's own number when it goes on.
+    // This frame itself has no number.
+    let announced = match &registration {
+        Some(_) => {
+            let frame = Message::Text(format!(r#"{{"type":"stream","from":{from}}}"#).into());
+            matches!(tokio::time::timeout(CLOSE_FRAME_TIMEOUT, socket.send(frame)).await, Ok(Ok(())))
+        }
+        None => true,
+    };
     loop {
+        if !announced {
+            break; // the connection was gone before its first frame
+        }
+        let numbered = registration.is_some();
         tokio::select! {
             // This client was given up on: what waits for it could not be
             // kept (its backlog file failed). Drop it.
-            _ = overflow.raised() => { stalled = true; break }
+            _ = overflow.raised() => { end = End::Stalled; break }
             _ = closing.raised(), if deadline.is_none() => {
                 deadline = Some(tokio::time::Instant::now() + CLOSING_GRACE);
             }
-            _ = at(deadline) => { stalled = true; break }
-            out = outbound.recv() => {
+            _ = at(deadline) => { end = End::Stalled; break }
+            reply = handover_request(&mut registration) => { end = End::HandedOver(reply); break }
+            // Nothing more is sent ahead of the page's acknowledgements
+            // than the limit: the rest waits in the queue (FR-25).
+            out = async {
+                match resend.pop_front() {
+                    Some(frame) => (Some(frame), true),
+                    None => (outbound.recv().await, false),
+                }
+            }, if !numbered || !resend.is_empty() || unacked.has_room() => {
+                let (out, again) = out;
+                let Some(out) = out.filter(|out| *out != Outbound::Close) else { end = End::Closed; break };
+                if numbered && !again {
+                    // Kept until the page says it has it: a frame handed to
+                    // a connection that breaks may never arrive.
+                    unacked.push(out.clone());
+                }
                 let message = match out {
-                    Some(Outbound::Text(text)) => Message::Text(text.into()),
-                    Some(Outbound::Binary(bytes)) => Message::Binary(Bytes::from(bytes)),
-                    Some(Outbound::Close) | None => break,
+                    Outbound::Text(text) => Message::Text(text.into()),
+                    Outbound::Binary(bytes) => Message::Binary(Bytes::from(bytes)),
+                    Outbound::Close => unreachable!("filtered above"),
                 };
                 // A send to a client that stopped reading can wait forever.
-                // What ends it — the failure signal, or the deadline that
-                // starts when its session is deleted — is watched here too:
-                // this loop does not get back to its own select while the
-                // send is pending.
+                // What ends it — the failure signal, the deadline that
+                // starts when its session is deleted, a newer connection of
+                // the same page — is watched here too: this loop does not
+                // get back to its own select while the send is pending.
                 let send = socket.send(message);
                 tokio::pin!(send);
                 let sent = loop {
                     tokio::select! {
                         sent = &mut send => break sent.is_ok(),
-                        _ = overflow.raised() => { stalled = true; break false }
+                        _ = overflow.raised() => { end = End::Stalled; break false }
                         _ = closing.raised(), if deadline.is_none() => {
                             deadline = Some(tokio::time::Instant::now() + CLOSING_GRACE);
                         }
-                        _ = at(deadline) => { stalled = true; break false }
+                        _ = at(deadline) => { end = End::Stalled; break false }
+                        reply = handover_request(&mut registration) => { end = End::HandedOver(reply); break false }
                     }
                 };
                 if !sent {
@@ -836,6 +948,7 @@ async fn serve_socket(
                             coordinator.input(attached.session.clone(), data)
                         }
                         ClientFrame::Resize { cols, rows } => coordinator.resize(attached.session.clone(), cols, rows),
+                        ClientFrame::Ack(seq) => unacked.ack(seq),
                         ClientFrame::Ignored => {}
                     },
                     // A binary frame is raw input (decoded as UTF-8, like
@@ -844,20 +957,51 @@ async fn serve_socket(
                         let text = String::from_utf8_lossy(&data).into_owned();
                         coordinator.input(attached.session.clone(), text.into_bytes());
                     }
-                    Message::Close(_) => break,
+                    Message::Close(_) => { end = End::Closed; break }
                     Message::Ping(_) | Message::Pong(_) => {}
                 }
             }
         }
     }
-    if let Some(attached) = attached {
-        coordinator.detach(attached.session, attached.client);
-    }
-    // Say goodbye, but never wait on it for long: a peer that stopped
-    // reading must not keep this task, its queue and its socket alive.
-    // Dropping the socket closes the connection either way.
-    if !stalled {
-        let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, socket.send(Message::Close(None))).await;
+    // What becomes of the client. A connection that broke — and only
+    // that: not one the page closed, not one whose session is closing,
+    // not a client that was given up on — leaves it behind for the page's
+    // next connection, still attached to its session (FR-26).
+    let leave_behind = |attached: Attached| Parked {
+        session: attached.session,
+        name: attached.name,
+        client: attached.client,
+        outbound,
+        overflow,
+        closing,
+        unacked,
+    };
+    match (end, attached, registration) {
+        (End::HandedOver(reply), Some(attached), _) => {
+            if let Err(parked) = reply.send(leave_behind(attached)) {
+                detach(&parked); // the connection that asked is gone already
+            }
+        }
+        (End::Broken, Some(attached), Some(registration)) if deadline.is_none() => {
+            if let Some(parked) = registration.park(leave_behind(attached), detach.clone()) {
+                detach(&parked); // the page has attached anew meanwhile
+            }
+        }
+        (end, attached, registration) => {
+            if let Some(registration) = registration {
+                registration.end();
+            }
+            if let Some(attached) = attached {
+                coordinator.detach(attached.session, attached.client);
+            }
+            // Say goodbye, but never wait on it for long: a peer that
+            // stopped reading must not keep this task, its queue and its
+            // socket alive. Dropping the socket closes the connection
+            // either way.
+            if !matches!(end, End::Stalled) {
+                let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, socket.send(Message::Close(None))).await;
+            }
+        }
     }
 }
 
@@ -962,6 +1106,7 @@ mod tests {
             perf: None,
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
+            resumable: Resumable::default(),
             trial: None,
             update: None,
         });
@@ -1082,6 +1227,7 @@ mod tests {
             perf: Some(PerfLog::in_dir(&dir, DiskQueue::start())),
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
+            resumable: Resumable::default(),
             trial: None,
             update: None,
         });

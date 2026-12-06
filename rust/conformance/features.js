@@ -9,6 +9,7 @@
 //   F09-F13  config keys end to end, small wire cases, a missing shell
 //   F14-F17  the process: a refused start, Ctrl+C, Ctrl+C during a restore
 //   F19      leftover backlog files of a killed server (BT-006 FR-25)
+//   R01-R08  delivery that goes on across a broken connection (BT-006 FR-26; resume.js)
 //
 // Where the two servers differ ON PURPOSE the check says so in its title
 // and asserts each side's own behaviour; the list of those differences is
@@ -25,6 +26,7 @@ const {
 } = require('./lib');
 const { run, AUDIT_LINE } = require('./protocol');
 const ui = require('./ui');
+const { RESUME_CHECKS, RESUME_OPTS } = require('./resume');
 
 const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
 const IDLE_NOTE = '\r\n\x1b[33m[session closed: idle timeout]\x1b[0m\r\n';
@@ -1210,6 +1212,7 @@ async function runFeatures(kind, log = console.log) {
     await group(CWD_CHECKS, {});
     await group(BAD_SHELL_CHECKS, { api: true, config: [`shell = '${MISSING_SHELL}'`] });
     await group(PROCESS_CHECKS, {});
+    await group(RESUME_CHECKS, RESUME_OPTS);
   } finally {
     await browser.close().catch(() => {});
   }
