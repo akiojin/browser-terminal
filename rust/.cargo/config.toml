@@ -1,0 +1,5 @@
+# What `cargo test` and `cargo run` start shows no tray icon (BT-005): the
+# tests start the product many times. To see the tray, run the built
+# binary itself, or unset this.
+[env]
+BT_NO_TRAY = "1"

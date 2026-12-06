@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use browser_terminal::autostart;
 use browser_terminal::update::journal::Journal;
 use browser_terminal::update::local::{self, Reply};
 use browser_terminal::update::process::ProcessId;
@@ -331,7 +332,42 @@ impl World {
             ("BT_DEBUG_UPDATE_API".into(), self.releases.base.clone()),
             ("BT_DEBUG_UPDATE_KEYS".into(), hex(&signing_key(KEY).verifying_key().to_bytes())),
             ("BT_TEST_SHELL_COUNT".into(), self.count.to_string_lossy().into_owned()),
+            // No icon on the desktop the tests run on; the tray's requests
+            // are made through `BT_DEBUG_TRAY_PICKS` where a test has any.
+            ("BT_NO_TRAY".into(), "1".into()),
+            // Start at login is registered under a key of this world's
+            // own, never under the one the system reads.
+            ("BT_DEBUG_AUTOSTART_KEY".into(), self.autostart().key),
         ]
+    }
+
+    /// Where this world's products register start at login.
+    fn autostart(&self) -> autostart::Place {
+        let name = self.root.file_name().unwrap().to_string_lossy().replace(' ', "-");
+        autostart::Place { key: format!(r"Software\browser-terminal-test\{name}\Run"), value: autostart::VALUE_NAME.to_string() }
+    }
+
+    /// `browser-terminal autostart …`, run from the confirmed slot.
+    fn autostart_command(&self, args: &[&str]) -> (Option<i32>, String) {
+        let ran = Command::new(layout::product_path(&self.install, self.selection().0))
+            .arg("autostart")
+            .args(args)
+            .envs(self.env())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (ran.status.code(), format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)).trim().to_string())
+    }
+
+    /// Pick an item of the tray's menu in a host started with
+    /// `BT_DEBUG_TRAY_PICKS` naming [`World::picks`].
+    fn pick(&self, item: &str) {
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(self.picks()).unwrap();
+        writeln!(file, "{item}").unwrap();
+    }
+
+    fn picks(&self) -> PathBuf {
+        self.root.join("tray picks.txt")
     }
 
     /// Start the product through the console entry, as a user would.
@@ -590,6 +626,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
+        autostart::registry::remove_key(self.autostart().key.trim_end_matches(r"\Run"));
         let _ = self.who();
         for pid in self.seen.lock().unwrap().iter() {
             kill_product(*pid);
@@ -605,6 +642,164 @@ impl Drop for World {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+}
+
+// ============================================================ tray and start at login
+
+/// BT-005 FR-8 – FR-11, AC-4: start at login names the install's fixed
+/// entry — `btw.exe`, nothing else — and an update, candidate and all,
+/// leaves the registration exactly as it is.
+#[test]
+fn start_at_login_names_the_fixed_entry_and_an_update_leaves_it_alone() {
+    let world = World::new();
+    let place = world.autostart();
+    assert_eq!(world.autostart_command(&[]), (Some(0), "autostart: off".to_string()));
+    assert_eq!(world.autostart_command(&["on"]), (Some(0), "autostart: on".to_string()));
+    let registered = autostart::registry::read(&place).unwrap().expect("something is registered");
+    // The entry of the install — whose path holds a space and Japanese —,
+    // quoted, with nothing after it: no script host, no slot, no version.
+    assert_eq!(registered, format!("\"{}\"", world.install.join("btw.exe").display()));
+    assert!(world.install.join("btw.exe").is_file());
+
+    let _host = world.start_host(&[]);
+    world.wait_serving(OLD);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (status, answer) = world.apply();
+    assert_eq!((status, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.selection().0, Slot::B);
+
+    // The same value, byte for byte, and it still names what starts the
+    // version the install has now selected.
+    assert_eq!(autostart::registry::read(&place).unwrap().as_deref(), Some(registered.as_str()));
+    assert_eq!(world.autostart_command(&["status"]), (Some(0), "autostart: on".to_string()));
+    // The new version takes it away as the old one put it there.
+    assert_eq!(world.autostart_command(&["off"]), (Some(0), "autostart: off".to_string()));
+    assert_eq!(autostart::registry::read(&place), Ok(None));
+    assert_eq!(world.autostart_command(&["sometimes"]).0, Some(2));
+}
+
+/// BT-005 FR-1, FR-3, FR-4: the tray's Stop, Start and Quit. Stop ends the
+/// serving as any stop does — the tabs are saved, the shells end, the port
+/// is given back — and the process stays; the settings can be changed
+/// meanwhile; Start serves again from the same process with the tabs
+/// restored; Quit ends it.
+#[test]
+fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
+    let world = World::new();
+    let picks = world.picks();
+    let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    let pid = world.who().unwrap().1;
+
+    world.pick("stop");
+    world.wait_nobody_answers();
+    assert_eq!(host.exit_code(Duration::from_secs(2)), None, "the process ended with the server\n{}", host.output());
+    wait_for("the stop to be said", Duration::from_secs(10), || host.output().contains("stopped; the tray stays"));
+
+    // Stopped, the menu still changes the settings: the channel is a line
+    // in the config file.
+    let config_before = fs::read_to_string(&world.config).unwrap();
+    world.pick("channel");
+    wait_for("the channel to be written", Duration::from_secs(10), || {
+        fs::read_to_string(&world.config).is_ok_and(|text| text.contains("update_channel = \"rc\""))
+    });
+    world.pick("channel");
+    wait_for("the channel to be taken back", Duration::from_secs(10), || {
+        fs::read_to_string(&world.config).is_ok_and(|text| text == config_before)
+    });
+    // And start at login is the registration.
+    world.pick("autostart");
+    wait_for("start at login to be registered", Duration::from_secs(10), || {
+        autostart::registry::read(&world.autostart()).is_ok_and(|found| found.is_some())
+    });
+    world.pick("autostart");
+    wait_for("start at login to be removed", Duration::from_secs(10), || autostart::registry::read(&world.autostart()) == Ok(None));
+    assert!(world.who().is_none(), "a setting started the server");
+
+    world.pick("start");
+    assert_eq!(world.wait_serving(OLD), pid, "another process serves");
+    // The same tabs, open, each with a new shell that answers.
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.markers(), [1, 1]);
+    world.type_line(&before[0].0, "after the start");
+
+    // Still the install's host: it can apply an update after a stop.
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let checked = world.post("/update/check", json!({})).json().unwrap();
+    assert_eq!(checked["state"], "available", "{checked}");
+
+    // A second round, then Quit while it serves.
+    world.pick("stop");
+    world.wait_nobody_answers();
+    world.pick("start");
+    assert_eq!(world.wait_serving(OLD), pid);
+    assert_eq!(world.sessions(), before);
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    assert!(world.who().is_none());
+
+    // Quit while stopped ends the process as well. (A new process reads
+    // the picks from the start of the file: a new file.)
+    fs::remove_file(&picks).unwrap();
+    let mut host = world.start_host(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    world.wait_serving(OLD);
+    world.pick("stop");
+    world.wait_nobody_answers();
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+}
+
+/// BT-005 FR-4 and BT-004: an update picked in the tray is the request the
+/// local endpoint takes, with its rules. With tabs open it stages the new
+/// version and ends nothing — the menu has no "end my sessions"; without
+/// any, it is applied.
+#[test]
+fn an_update_picked_in_the_tray_never_ends_open_sessions() {
+    let world = World::new();
+    let picks = world.picks();
+    let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    let pid = world.who().unwrap().1;
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    // The first pick asks the channel, the next one applies what it
+    // offers: picked until the new version is staged — as far as it goes.
+    let mut last = Instant::now() - Duration::from_secs(10);
+    wait_for("the picked update to be staged", Duration::from_secs(60), || {
+        if last.elapsed() > Duration::from_secs(2) {
+            world.pick("update");
+            last = Instant::now();
+        }
+        world.slot_has_product(Slot::B)
+    });
+    // Picked again and again: still nothing is ended.
+    for _ in 0..3 {
+        world.pick("update");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 2);
+    assert_eq!(world.selection().0, Slot::A);
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+
+    // Without tabs there is nothing to confirm: the pick applies it.
+    let world = World::new();
+    let picks = world.picks();
+    let mut host = world.start_host(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    world.wait_serving(OLD);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let mut last = Instant::now() - Duration::from_secs(10);
+    wait_for("the picked update to be applied", Duration::from_secs(120), || {
+        if last.elapsed() > Duration::from_secs(2) && world.who().is_some_and(|(version, _)| version == OLD) {
+            world.pick("update");
+            last = Instant::now();
+        }
+        world.who().is_some_and(|(version, _)| version == "0.5.1")
+    });
+    world.wait_serving("0.5.1");
+    assert_eq!(world.selection().0, Slot::B);
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
 }
 
 // ============================================================ the happy path

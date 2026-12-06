@@ -2,6 +2,8 @@ node_modules/
 *.log
 !verify.log
 config.toml
+# (cargo's own settings for the Rust workspace are not a user's config)
+!rust/.cargo/config.toml
 browser-terminal.toml
 .DS_Store
 dist/
