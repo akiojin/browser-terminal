@@ -794,6 +794,12 @@ fn without_a_running_product_the_command_line_only_stages() {
 /// A candidate, started as the updater starts it, by this test standing
 /// in for the predecessor (which stays alive and never issues a permit).
 fn start_candidate(world: &World, run_id: &str, sha256: &str) -> Child {
+    start_candidate_with(world, run_id, sha256, Stdio::null())
+}
+
+/// [`start_candidate`], saying where what the candidate prints goes (the
+/// updater starts it with nowhere).
+fn start_candidate_with(world: &World, run_id: &str, sha256: &str, stderr: Stdio) -> Child {
     let order = Order {
         format: 1,
         run_id: run_id.to_string(),
@@ -813,7 +819,7 @@ fn start_candidate(world: &World, run_id: &str, sha256: &str) -> Child {
         .envs(world.env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .unwrap()
 }
@@ -911,6 +917,34 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     let status = candidate.wait().unwrap();
     assert!(!status.success());
     assert!(!world.config.exists(), "a candidate created a config");
+    assert!(world.trial_log().contains("cannot go on: failed to load config") && world.trial_log().contains("it cannot be read: "), "{}", world.trial_log());
+
+    // A config that was edited into something that does not parse: the
+    // parser quotes the line it stumbled over — here the one with the
+    // token. The candidate's log, which stays on disk, says that the
+    // config could not be used and nothing of what is in it.
+    let secret = "edited-token-fedcba9876543210";
+    for broken in [format!("port = {}\ntoken = \"{secret}\" trailing\n", world.port), format!("token = \"{secret}\"\ntoken = \"{secret}\"\n")] {
+        fs::write(&world.config, &broken).unwrap();
+        let before = world.trial_log().len();
+        let candidate = start_candidate_with(&world, "run-bad-config", &sha256_hex(&binary), Stdio::piped());
+        let ended = candidate.wait_with_output().unwrap();
+        assert!(!ended.status.success());
+        let said = String::from_utf8_lossy(&ended.stderr).into_owned();
+        assert!(said.contains("failed to load config"), "{said}");
+        let logged = world.trial_log()[before..].to_string();
+        assert!(logged.contains("cannot go on: failed to load config") && logged.contains("it is not a valid config"), "{logged}");
+        assert!(!logged.contains(secret) && !logged.contains("token"), "the log quotes the config: {logged}");
+        assert_eq!(fs::read_to_string(&world.config).unwrap(), broken, "the candidate changed the config");
+    }
+    // Nowhere in what the updater keeps.
+    for entry in fs::read_dir(world.install.join("update")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            assert!(!String::from_utf8_lossy(&fs::read(&path).unwrap()).contains(secret), "{} holds the token", path.display());
+        }
+    }
+    fs::remove_file(&world.config).unwrap();
     fs::rename(&moved, &world.config).unwrap();
 
     // The candidates are gone; the current version starts on the same

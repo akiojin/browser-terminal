@@ -156,10 +156,44 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
 /// Read the config without creating or changing anything: a candidate on
 /// trial (BT-002 FR-18). A config that is not there is an error — the
 /// trial then never reports ready.
-pub fn load_existing(path: &Path) -> Result<Loaded, String> {
+pub fn load_existing(path: &Path) -> Result<Loaded, LoadError> {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    Ok(Loaded { cfg: parse_config(&text)?, dir, created: false })
+    let text = fs::read_to_string(path).map_err(|e| LoadError::Unreadable(e.to_string()))?;
+    Ok(Loaded { cfg: parse_config(&text).map_err(LoadError::Invalid)?, dir, created: false })
+}
+
+/// Why [`load_existing`] has no config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// The file could not be read. The reason is the system's: it says
+    /// nothing of what the file holds.
+    Unreadable(String),
+    /// The file was read and is not a config. The reason QUOTES THE FILE —
+    /// the parser shows the line it stumbled over, and that line can be
+    /// the one with the token. For a person at a console; never for a
+    /// file that stays (see [`LoadError::without_content`]).
+    Invalid(String),
+}
+
+impl LoadError {
+    /// The reason with nothing of the file's content in it: what may be
+    /// written to a log that is kept.
+    pub fn without_content(&self) -> String {
+        match self {
+            LoadError::Unreadable(why) => format!("it cannot be read: {why}"),
+            LoadError::Invalid(_) => {
+                "it is not a valid config (what is wrong with it quotes the file and is not written here)".to_string()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Unreadable(why) | LoadError::Invalid(why) => f.write_str(why),
+        }
+    }
 }
 
 /// The name this machine goes by in the UI header: `machine_label` when set
@@ -186,6 +220,39 @@ pub fn authorized(cfg: &Config, authorization: Option<&str>, query_token: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parser quotes the line it could not read — with the token, if
+    /// that is the line. What goes to a kept log quotes nothing.
+    #[test]
+    fn a_config_that_cannot_be_used_is_reported_without_its_content_for_a_log() {
+        let dir = std::env::temp_dir().join(format!("bt-config-load-error-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let secret = "s3cret-token-0123456789";
+        let broken = [
+            format!("port = 18000\ntoken = \"{secret}\" trailing\n"),
+            format!("port = 18000\ntoken = \"{secret}\nbind = \"127.0.0.1\"\n"),
+            format!("token = \"{secret}\"\n[unclosed\n"),
+            format!("token = \"{secret}\"\ntoken = \"{secret}\"\n"),
+        ];
+        for text in &broken {
+            fs::write(&path, text).unwrap();
+            let error = load_existing(&path).unwrap_err();
+            assert!(matches!(error, LoadError::Invalid(_)), "{text:?}: {error:?}");
+            let logged = error.without_content();
+            assert!(!logged.contains(secret) && !logged.contains("token"), "{text:?}: {logged}");
+            assert!(logged.starts_with("it is not a valid config"), "{logged}");
+        }
+        // The premise: the full reason does quote the file.
+        fs::write(&path, &broken[0]).unwrap();
+        assert!(load_existing(&path).unwrap_err().to_string().contains(secret));
+
+        fs::remove_file(&path).unwrap();
+        let missing = load_existing(&path).unwrap_err();
+        assert!(matches!(missing, LoadError::Unreadable(_)), "{missing:?}");
+        assert!(missing.without_content().starts_with("it cannot be read: "), "{missing:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_a_node_written_config() {

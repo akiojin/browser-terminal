@@ -101,12 +101,25 @@ fn parse_args() -> Result<Args, String> {
 /// takes the reason when it cannot go on (it has no console).
 static ON_TRIAL_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// End the process with `message` on its console.
+///
+/// Nothing is written to a file here: a message may quote what it read
+/// (a config's line, with its token). What a candidate leaves in its log
+/// is said separately — [`fail_on_trial`].
 fn fail(message: impl std::fmt::Display) -> ! {
     eprintln!("{message}");
-    if let Some(install) = ON_TRIAL_IN.get() {
-        trial::log(install, &format!("cannot go on: {message}"));
-    }
     std::process::exit(1);
+}
+
+/// [`fail`], for a start that may be a candidate's: `message` goes to the
+/// console, and — on trial — `kept` to `update/trial.log`, which stays on
+/// disk. `kept` must hold nothing read from the user's files: a path, an
+/// address, the system's error.
+fn fail_on_trial(message: impl std::fmt::Display, kept: impl std::fmt::Display) -> ! {
+    if let Some(install) = ON_TRIAL_IN.get() {
+        trial::log(install, &format!("cannot go on: {kept}"));
+    }
+    fail(message)
 }
 
 fn trim_stdin(cap: usize) -> ! {
@@ -347,7 +360,9 @@ async fn serve(args: Args) {
             Ok(None) => fail("another candidate is on trial in this install"),
             Err(e) => fail(format!("cannot take the trial lock: {e}")),
         }
-        let order = trial::read_order(order_file, installed.slot).unwrap_or_else(|e| fail(e));
+        // (The order is the updater's own file: versions, slots, process
+        // ids, a hash.)
+        let order = trial::read_order(order_file, installed.slot).unwrap_or_else(|e| fail_on_trial(&e, &e));
         candidate = Some(Candidate::new(installed.dir.clone(), installed.slot, order));
     } else if let Some(installed) = installed.as_mut() {
         match lock::ordinary_start(&installed.dir) {
@@ -373,8 +388,17 @@ async fn serve(args: Args) {
 
     // A candidate neither creates nor changes the config (FR-18): without
     // one there is no trial.
-    let loaded = if on_trial { config::load_existing(&cfg_path) } else { config::load_or_create(&cfg_path) }
-        .unwrap_or_else(|e| fail(format!("failed to load config {}: {e}", cfg_path.display())));
+    let loaded = if on_trial {
+        // What is wrong with a config quotes the config: the console gets
+        // it, the log only that it could not be used.
+        config::load_existing(&cfg_path).unwrap_or_else(|e| {
+            let failed = format!("failed to load config {}", cfg_path.display());
+            fail_on_trial(format!("{failed}: {e}"), format!("{failed}: {}", e.without_content()))
+        })
+    } else {
+        config::load_or_create(&cfg_path)
+            .unwrap_or_else(|e| fail(format!("failed to load config {}: {e}", cfg_path.display())))
+    };
     if loaded.created {
         eprintln!("created config at {}", cfg_path.display());
     }
@@ -392,7 +416,10 @@ async fn serve(args: Args) {
     // A candidate is started the moment its predecessor has let go of the
     // port: it asks for a moment rather than once.
     let bound = if on_trial { bind_again(&addr).await } else { bind(&addr) };
-    let (listener, port_hold) = bound.unwrap_or_else(|e| fail(format!("failed to bind {addr}: {e}")));
+    let (listener, port_hold) = bound.unwrap_or_else(|e| {
+        let failed = format!("failed to bind {addr}: {e}");
+        fail_on_trial(&failed, &failed)
+    });
     let mut port_hold = Some(port_hold);
 
     // Where the output of a client that stopped reading waits (BT-006
@@ -413,7 +440,10 @@ async fn serve(args: Args) {
     // A listener that cannot be registered refuses the start (no shell
     // exists yet), with the reason.
     let interrupt =
-        interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C and stop requests: {e}")));
+        interrupt_listener().unwrap_or_else(|e| {
+            let failed = format!("failed to listen for Ctrl+C and stop requests: {e}");
+            fail_on_trial(&failed, &failed)
+        });
     tokio::pin!(interrupt);
 
     let disk = DiskQueue::start();
