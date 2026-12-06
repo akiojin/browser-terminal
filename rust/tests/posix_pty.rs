@@ -309,6 +309,68 @@ fn a_shell_that_ignores_the_hangup_is_killed_after_the_grace() {
 }
 
 #[test]
+fn ending_waits_until_a_shell_that_ignores_the_hangup_is_gone() {
+    // What the server does before its process exits: when this returns the
+    // shell IS gone — nothing is left to a thread that would die with the
+    // process.
+    let (sink, rx) = collecting_sink();
+    let pty = UnixPtyBackend.spawn(&sh_spec("trap '' HUP; echo armed; while :; do sleep 1; done"), sink).unwrap();
+    let pid = pty.pid() as libc::pid_t;
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "armed", LONG);
+    let started = Instant::now();
+    (pty.end_handle())();
+    assert!(started.elapsed() >= browser_terminal::pty::unix::KILL_GRACE, "ended by the hangup it ignores?");
+    assert!(started.elapsed() < browser_terminal::pty::unix::KILL_GRACE + Duration::from_secs(5));
+    // Reaped: the pid is no child of this process any more.
+    let mut status = 0;
+    // SAFETY: asks about a child of this process; reaps nothing that exists.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1, "the shell was still there");
+    let (_, after_exit) = read_to_exit(&rx, LONG);
+    assert_eq!(after_exit, 0);
+}
+
+#[test]
+fn ending_a_shell_that_obeys_the_hangup_does_not_wait_out_the_grace() {
+    let (sink, rx) = collecting_sink();
+    let pty = UnixPtyBackend.spawn(&sh_spec("echo up; sleep 300"), sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "up", LONG);
+    let started = Instant::now();
+    (pty.end_handle())();
+    assert!(started.elapsed() < browser_terminal::pty::unix::KILL_GRACE, "waited {:?}", started.elapsed());
+    read_to_exit(&rx, LONG);
+}
+
+#[test]
+fn a_shell_that_closes_its_terminal_is_a_session_until_it_exits() {
+    // The stream ends at once; the shell runs on for a second.
+    let (sink, rx) = collecting_sink();
+    let started = Instant::now();
+    let _pty = UnixPtyBackend
+        .spawn(&sh_spec("echo closing; exec 0</dev/null 1>/dev/null 2>&1; sleep 1"), sink)
+        .unwrap();
+    let (output, after_exit) = read_to_exit(&rx, LONG);
+    assert!(text(&output).contains("closing"));
+    assert_eq!(after_exit, 0);
+    assert!(started.elapsed() >= Duration::from_secs(1), "Exited after {:?}, before the shell ended", started.elapsed());
+}
+
+#[test]
+fn the_exit_is_reported_although_a_background_program_never_stops_writing() {
+    // (The writer is stopped after three seconds whatever happens: nothing
+    // is left running on the machine.)
+    let (sink, rx) = collecting_sink();
+    let _pty = UnixPtyBackend
+        .spawn(&sh_spec("trap '' HUP; (yes noise & sleep 3; kill $!) & sleep 0.3; echo leaving"), sink)
+        .unwrap();
+    let started = Instant::now();
+    let (output, _) = read_to_exit(&rx, LONG);
+    assert!(text(&output).contains("leaving"));
+    assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+}
+
+#[test]
 fn kill_ends_a_shell_that_reads_nothing_while_writes_pile_up() {
     // A program that never reads its input, a worker fed far more than
     // a terminal buffers, and a kill that must not wait for any of it.

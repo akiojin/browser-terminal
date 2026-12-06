@@ -17,8 +17,11 @@
 //! loses nothing. A program the shell left running in the background keeps
 //! the slave open, though, and the end would never come: so once the shell
 //! itself has exited (a waiter thread sees that), the reader reads on only
-//! while output keeps arriving, for at most [`DRAIN_AFTER_EXIT`], and then
-//! reports the exit. node-pty does the same with the same bound.
+//! while output keeps arriving, for at most [`DRAIN_AFTER_EXIT`] from the
+//! moment the exit was seen, and then reports the exit. node-pty does the
+//! same with the same bound. The other way round — the stream ends while
+//! the shell still runs, because it closed its terminal — is not an exit:
+//! the reader then waits for the shell itself.
 //!
 //! No file descriptor of this process reaches a shell (a shell holding
 //! another session's master would keep that session's stream from ever
@@ -31,7 +34,7 @@
 //! branch used the `portable-pty` crate for this; nothing of it is reused —
 //! the terminal is opened directly here, as on Windows (spike S5).
 
-use super::{CwdReader, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec};
+use super::{CwdReader, EndHandle, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -39,7 +42,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -144,7 +146,9 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
 
 /// One past the highest descriptor number the child has to look at: a
 /// margin above the highest one open now (other threads may open more
-/// until the fork), never more than the process may have.
+/// until the fork), never more than the process may have. However high
+/// that highest one is, it is covered: only the fallback, for a system
+/// that cannot list the open descriptors, is capped.
 ///
 /// The margin matters because the walk happens between fork and exec, and
 /// in that window the child holds a copy of everything the process has
@@ -162,15 +166,15 @@ fn descriptor_limit() -> RawFd {
             1024
         }
     };
-    let limit = limit.min(AT_MOST) as RawFd;
+    let limit = limit.min(RawFd::MAX as libc::rlim_t) as RawFd;
     let listing = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
     let highest = std::fs::read_dir(listing).ok().and_then(|entries| {
         entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<RawFd>().ok()).max()
     });
     match highest {
         Some(highest) => highest.saturating_add(MARGIN).min(limit),
-        // No listing (no /proc): the whole range.
-        None => limit,
+        // No listing (no /proc): the whole range, as far as a walk can go.
+        None => limit.min(AT_MOST as RawFd),
     }
 }
 
@@ -200,7 +204,9 @@ struct Shell {
     /// False once the process has been reaped. Signals and the cwd lookup
     /// hold this lock, and so does the reaping itself.
     unreaped: Mutex<bool>,
-    kill_requested: AtomicBool,
+    /// Set by the first kill: when the shell is ended by `SIGKILL` if the
+    /// hangup has not ended it.
+    kill_at: Mutex<Option<Instant>>,
 }
 
 impl Shell {
@@ -228,6 +234,24 @@ impl Shell {
         *unreaped = false;
     }
 
+    fn reaped(&self) -> bool {
+        !*self.unreaped.lock().unwrap()
+    }
+
+    /// Wait for the shell to be reaped, until `deadline` at the latest;
+    /// whether it was.
+    fn reaped_by(&self, deadline: Instant) -> bool {
+        loop {
+            if self.reaped() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn cwd(&self) -> Option<PathBuf> {
         let unreaped = self.unreaped.lock().unwrap();
         if !*unreaped {
@@ -240,17 +264,45 @@ impl Shell {
 /// End the shell: `SIGHUP` now, `SIGKILL` if it is still there after
 /// [`KILL_GRACE`]. Returns at once.
 fn kill(shell: &Arc<Shell>) {
+    kill_at(shell);
+}
+
+/// [`kill`], and when the `SIGKILL` is due.
+fn kill_at(shell: &Arc<Shell>) -> Instant {
     shell.signal(libc::SIGHUP);
-    if shell.kill_requested.swap(true, Ordering::SeqCst) {
-        return;
+    let mut kill_at = shell.kill_at.lock().unwrap();
+    if let Some(at) = *kill_at {
+        return at;
     }
+    let at = Instant::now() + KILL_GRACE;
+    *kill_at = Some(at);
     let shell = shell.clone();
     let name = format!("pty-kill-{}", shell.pid);
     // Without the thread the SIGHUP has still been sent.
     let _ = start_thread(name, move || {
-        std::thread::sleep(KILL_GRACE);
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
         shell.signal(libc::SIGKILL);
     });
+    at
+}
+
+/// How long [`end`] waits for a shell it has sent `SIGKILL` to be reaped.
+/// (The signal cannot be ignored; this only bounds the wait for the
+/// bookkeeping.)
+const REAP_AFTER_KILL: Duration = Duration::from_secs(1);
+
+/// End the shell and wait until it is gone: for a server that is about to
+/// exit, where the thread [`kill`] leaves behind would die with the process
+/// before its `SIGKILL` — and a shell that ignores the hangup would outlive
+/// the server. Blocks until the shell has been reaped, for [`KILL_GRACE`]
+/// counted from the first kill at the most, then sends the `SIGKILL` itself.
+fn end(shell: &Arc<Shell>) {
+    let at = kill_at(shell);
+    if shell.reaped_by(at) {
+        return;
+    }
+    shell.signal(libc::SIGKILL);
+    shell.reaped_by(Instant::now() + REAP_AFTER_KILL);
 }
 
 /// The working directory of a process of this user, read from the OS: what
@@ -330,37 +382,45 @@ fn pump(mut output: File, exited: UnixStream, committed: mpsc::Receiver<()>, sin
             Err(_) => return false,
         }
     };
+    // Output as it comes, to the end of the stream. Once the shell is gone
+    // (`drain_until` is set the moment that is seen — also while output is
+    // still arriving, or a background program that never stops writing
+    // would keep the exit from ever being reported) only what still
+    // arrives within the bound is taken: something else holds the terminal.
+    let mut drain_until: Option<Instant> = None;
     let mut ended = false;
-    // While the shell runs: output as it comes.
-    loop {
-        match wait_readable(fd, Some(exited.as_raw_fd()), None) {
-            // Output first: what is readable now was written before the exit.
-            Ok((true, _)) => {
-                if !read_some(&mut output) {
-                    ended = true;
+    while !ended {
+        let ready = match drain_until {
+            None => wait_readable(fd, Some(exited.as_raw_fd()), None),
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     break;
                 }
+                wait_readable(fd, None, Some(left))
             }
-            Ok((false, true)) => break,
-            Ok((false, false)) => {}
-            Err(_) => {
-                ended = true;
-                break;
+        };
+        match ready {
+            Ok((readable, gone)) => {
+                if gone && drain_until.is_none() {
+                    drain_until = Some(Instant::now() + DRAIN_AFTER_EXIT);
+                }
+                if readable {
+                    // What is readable now is read even if the exit was
+                    // seen in the same moment: it was written before it.
+                    ended = !read_some(&mut output);
+                } else if drain_until.is_some() && !gone {
+                    break; // the bound passed with nothing more arriving
+                }
             }
+            Err(_) => ended = true,
         }
     }
-    // The shell is gone but the stream has not ended: something else holds
-    // the terminal. Take what still arrives, within the bound.
-    let deadline = Instant::now() + DRAIN_AFTER_EXIT;
-    while !ended {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match wait_readable(fd, None, Some(left)) {
-            Ok((true, _)) => ended = !read_some(&mut output),
-            _ => break,
-        }
+    // The stream can end while the shell still runs (it closed its
+    // terminal, `exec >/dev/null` and so on). That is not the exit: the
+    // session ends when its shell does.
+    if drain_until.is_none() {
+        let _ = wait_readable(exited.as_raw_fd(), None, None);
     }
     if live {
         sink(PtyEvent::Exited);
@@ -390,6 +450,11 @@ impl Pty for UnixPty {
     fn kill_handle(&self) -> KillHandle {
         let shell = self.shell.clone();
         Arc::new(move || kill(&shell))
+    }
+
+    fn end_handle(&self) -> EndHandle {
+        let shell = self.shell.clone();
+        Arc::new(move || end(&shell))
     }
 
     fn cwd_reader(&self) -> Option<CwdReader> {
@@ -465,7 +530,7 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
     let pid = child.id() as libc::pid_t;
     // The process is waited for by the waiter below, not through `Child`.
     drop(child);
-    let shell = Arc::new(Shell { pid, unreaped: Mutex::new(true), kill_requested: AtomicBool::new(false) });
+    let shell = Arc::new(Shell { pid, unreaped: Mutex::new(true), kill_at: Mutex::new(None) });
 
     // The shell is running now. If a thread below cannot be started the
     // session is not usable: the shell is ended and reaped here.
@@ -537,7 +602,8 @@ mod tests {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         writer.write_all(b"tail").unwrap();
         drop(writer);
-        let (_exit_signal, exited) = UnixStream::pair().unwrap();
+        let (exit_signal, exited) = UnixStream::pair().unwrap();
+        drop(exit_signal);
         let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, committed, sink));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         commit.send(()).unwrap();
@@ -545,6 +611,63 @@ mod tests {
         assert_eq!(rx.try_recv().ok(), Some(PtyEvent::Output(b"tail".to_vec())));
         assert_eq!(rx.try_recv().ok(), Some(PtyEvent::Exited));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_end_of_the_stream_alone_is_not_the_exit() {
+        // The shell closed its terminal and runs on: output, the end of
+        // the stream — and `Exited` only once the shell itself is gone.
+        let (sink, rx) = collecting_sink();
+        let (commit, committed) = mpsc::channel::<()>();
+        commit.send(()).unwrap();
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"last words").unwrap();
+        drop(writer);
+        let (exit_signal, exited) = UnixStream::pair().unwrap();
+        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, committed, sink));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).ok(), Some(PtyEvent::Output(b"last words".to_vec())));
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "Exited while the shell still runs");
+        drop(exit_signal);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).ok(), Some(PtyEvent::Exited));
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn output_that_never_stops_does_not_hold_back_the_exit() {
+        // The shell is gone, and something that kept the terminal writes
+        // without a pause: the stream is readable every time the reader
+        // looks. The exit is reported within the bound all the same.
+        let (sink, rx) = collecting_sink();
+        let (commit, committed) = mpsc::channel::<()>();
+        commit.send(()).unwrap();
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let (exit_signal, exited) = UnixStream::pair().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flood = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if writer.write_all(&[b'x'; 4096]).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let thread = std::thread::spawn(move || pump(File::from(OwnedFd::from(reader)), exited, committed, sink));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(PtyEvent::Output(_))));
+        drop(exit_signal);
+        let seen = Instant::now();
+        let exited = loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(PtyEvent::Output(_)) => {}
+                other => break other.ok(),
+            }
+        };
+        assert_eq!(exited, Some(PtyEvent::Exited));
+        assert!(seen.elapsed() < Duration::from_secs(5), "took {:?}", seen.elapsed());
+        thread.join().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        flood.join().unwrap();
     }
 
     #[test]

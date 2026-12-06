@@ -51,6 +51,16 @@ pub trait Pty: Send {
     /// time, without access to the PTY itself and without blocking — in
     /// particular while a `write` on the PTY is stuck.
     fn kill_handle(&self) -> KillHandle;
+    /// For a server about to exit, called after the kill: returns only when
+    /// the program is gone for certain. Where a kill is complete the moment
+    /// it is made (Windows) there is nothing to wait for; where the kill is
+    /// a request with a forced end after a grace period (POSIX: `SIGHUP`,
+    /// then `SIGKILL`) this waits that period out — the process must not
+    /// exit before the forced end, or a shell that ignores the request
+    /// outlives the server.
+    fn end_handle(&self) -> EndHandle {
+        Arc::new(|| {})
+    }
     /// A detached way to ask the operating system for the shell's current
     /// working directory, where the platform has one (Linux, macOS). Like
     /// the kill handle it is callable from any thread and does not block
@@ -63,6 +73,9 @@ pub trait Pty: Send {
 }
 
 pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
+
+/// See [`Pty::end_handle`]. May block for the platform's kill grace period.
+pub type EndHandle = Arc<dyn Fn() + Send + Sync>;
 
 /// Reads a shell's current working directory from the operating system;
 /// `None` when it cannot be read (the shell is gone, or the lookup failed).
@@ -116,6 +129,7 @@ pub enum PtyOp {
 pub struct PtyWorker {
     tx: mpsc::Sender<PtyOp>,
     kill: KillHandle,
+    end: EndHandle,
     cwd: Option<CwdReader>,
     pid: u32,
 }
@@ -124,6 +138,7 @@ impl PtyWorker {
     pub fn start(mut pty: Box<dyn Pty>) -> Self {
         let pid = pty.pid();
         let kill = pty.kill_handle();
+        let end = pty.end_handle();
         let cwd = pty.cwd_reader();
         let (tx, rx) = mpsc::channel::<PtyOp>();
         std::thread::Builder::new()
@@ -141,7 +156,7 @@ impl PtyWorker {
                 }
             })
             .expect("spawn pty worker thread");
-        PtyWorker { tx, kill, cwd, pid }
+        PtyWorker { tx, kill, end, cwd, pid }
     }
 
     /// The shell's working directory as the operating system has it now;
@@ -154,6 +169,14 @@ impl PtyWorker {
     /// block; the shell has been told to die when this returns.
     pub fn kill(&self) {
         (self.kill)();
+    }
+
+    /// End the shell and return once it is gone for certain: what a server
+    /// does last, before its process exits (see [`Pty::end_handle`]). Does
+    /// not go through the queue; may block for the kill grace period,
+    /// counted from the first kill.
+    pub fn end(&self) {
+        (self.end)();
     }
 
     pub fn send(&self, op: PtyOp) {

@@ -681,10 +681,15 @@ impl Core {
             return false;
         }
         let Some(cwd) = session.pty.as_ref().and_then(PtyWorker::cwd) else { return false };
-        let cwd = cwd.to_string_lossy().into_owned();
+        // A directory whose name is not UTF-8 cannot be told to a client
+        // or written to the store as it is, and a lossy copy would name a
+        // DIFFERENT directory (a restore would start there, or fail): the
+        // last directory that could be told stays.
+        let Some(cwd) = cwd.to_str() else { return false };
         if cwd.is_empty() || cwd == session.cwd {
             return false;
         }
+        let cwd = cwd.to_owned();
         session.cwd = cwd;
         let msg = Outbound::Text(json(&CwdMsg { kind: "cwd", cwd: &session.cwd }));
         session.broadcast(&msg);
@@ -1139,6 +1144,7 @@ impl Core {
     fn shutdown(&mut self) {
         self.persist_now();
         self.persist_due = None;
+        let mut shells = Vec::new();
         for mut session in std::mem::take(&mut self.sessions) {
             // Attached clients see why the session ended, then the close.
             session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
@@ -1146,7 +1152,16 @@ impl Core {
             session.broadcast(&Outbound::Close);
             if let Some(pty) = session.pty.take() {
                 pty.kill();
+                shells.push(pty);
             }
+        }
+        // Every shell has been told to go; now wait until each IS gone.
+        // The process exits right after this, and where a kill is a
+        // request with a forced end after a grace period (POSIX) nothing
+        // would be left to force it. The periods run side by side: all the
+        // kills were made above.
+        for pty in &shells {
+            pty.end();
         }
     }
 
