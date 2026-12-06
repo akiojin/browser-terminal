@@ -116,6 +116,20 @@ fn generate_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+/// Write a freshly created config. It holds the token, so on POSIX it is
+/// readable by its owner only, as the Node server writes it (mode 0600).
+fn write_new_private(path: &Path, text: &str) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    options.open(path)?.write_all(text.as_bytes())
+}
+
 /// Read the config, creating it (with a fresh token, in the Node server's
 /// layout) when it does not exist yet.
 ///
@@ -146,7 +160,7 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
                  persist_sessions = true\nscrollback_bytes = {}\nidle_timeout_minutes = 0\n",
                 cfg.port, cfg.token, cfg.bind, cfg.scrollback_bytes
             );
-            fs::write(path, text).map_err(|e| e.to_string())?;
+            write_new_private(path, &text).map_err(|e| e.to_string())?;
             Ok(Loaded { cfg, dir, created: true })
         }
         Err(e) => Err(e.to_string()),
@@ -355,6 +369,18 @@ mod tests {
         assert!(!second.created);
         assert_eq!(second.cfg, first.cfg);
         assert_eq!(second.dir, dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_created_config_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bt-config-test-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("config.toml");
+        load_or_create(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

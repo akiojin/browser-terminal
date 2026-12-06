@@ -38,17 +38,18 @@ jobs:
       - run: npm ci
       - run: npm run test:coverage
 
-  # The Rust implementation (rust/): build and unit tests on Windows and
-  # Linux, and on Windows — the only platform with a PTY so far — the
-  # conformance harness against the Rust server. The harness's Node
-  # reference runs stay local (see rust/README.md).
+  # The Rust implementation (rust/): build and unit tests on Windows,
+  # Linux and macOS, then the conformance harness. On Windows only its Rust
+  # side runs (the Node reference stays local there, see rust/README.md);
+  # on Linux and macOS both servers run side by side, with the POSIX-only
+  # checks (login shell, cwd from the OS, file modes).
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,7 +64,6 @@ jobs:
         working-directory: rust
         run: cargo test --locked
       - uses: actions/setup-node@v4
-        if: runner.os == 'Windows'
         with:
           node-version: 22
       - name: conformance harness (Rust side)
@@ -76,10 +76,19 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: rust
         run: cargo test --locked --test update_e2e -- --ignored
+      - name: the Node reference server's dependencies
+        if: runner.os != 'Windows'
+        run: npm ci
+      - name: conformance harness (Node reference and Rust, POSIX checks included)
+        if: runner.os != 'Windows'
+        working-directory: rust/conformance
+        run: |
+          npm ci
+          node run.js
       - name: upload the conformance report
-        if: always() && runner.os == 'Windows'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rust-conformance-report
+          name: rust-conformance-report-${{ matrix.os }}
           path: rust/conformance/out/
           if-no-files-found: ignore

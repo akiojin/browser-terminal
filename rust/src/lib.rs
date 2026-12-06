@@ -7,7 +7,8 @@
 //!
 //! Modules:
 //! * [`coordinator`] — the single-owner actor holding all session state
-//! * [`pty`] — the `Pty` trait and the Windows ConPTY implementation
+//! * [`pty`] — the `Pty` trait, with the Windows (ConPTY) and the POSIX
+//!   (openpty) implementations
 //! * [`server`] — axum HTTP + WebSocket, the agent API
 //! * [`config`] — `config.toml` and the token check
 //! * [`scrollback`] — the replay trimming algorithm

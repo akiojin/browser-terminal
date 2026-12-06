@@ -22,21 +22,25 @@ const path = require('path');
 const { chromium } = require('playwright-core');
 const {
   JP_TEXT, sleep, startServer, stopServer, request, assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked,
-  readStore, pollFor, CheckError,
+  readStore, pollFor, CheckError, POSIX, PROMPT_RE, sh,
 } = require('./lib');
 
 const OUT_DIR = path.join(__dirname, 'out');
 
+// BT_CONF_BROWSER names a Chromium-family executable to use instead.
 async function launchBrowser() {
   const errors = [];
-  for (const channel of ['msedge', 'chrome']) {
+  const tries = process.env.BT_CONF_BROWSER
+    ? [['BT_CONF_BROWSER', { executablePath: process.env.BT_CONF_BROWSER }]]
+    : ['msedge', 'chrome'].map((channel) => [channel, { channel }]);
+  for (const [what, how] of tries) {
     try {
-      return await chromium.launch({ channel, headless: true });
+      return await chromium.launch({ ...how, headless: true });
     } catch (e) {
-      errors.push(`${channel}: ${String(e.message).split('\n')[0]}`);
+      errors.push(`${what}: ${String(e.message).split('\n')[0]}`);
     }
   }
-  throw new Error(`no browser to drive (tried Edge and Chrome): ${errors.join('; ')}`);
+  throw new Error(`no browser to drive (tried ${tries.map((t) => t[0]).join(', ')}): ${errors.join('; ')}`);
 }
 
 // The terminal rows as rendered, right-trimmed.
@@ -71,11 +75,15 @@ async function waitRows(page, pred, timeoutMs = 30000) {
   return null;
 }
 
-// Type a command on the page's keyboard and press Enter.
-async function type(page, command) {
-  await page.keyboard.type(command, { delay: 5 });
+// Type a line on the page's keyboard, as it is, and press Enter.
+async function typeRaw(page, line) {
+  await page.keyboard.type(line, { delay: 5 });
   await page.keyboard.press('Enter');
 }
+
+// Type a command (written in the PowerShell dialect, typed in the dialect
+// of the run's shell) and press Enter.
+const type = (page, command) => typeRaw(page, sh(command));
 
 const count = (list, line) => list.filter((l) => l === line).length;
 
@@ -152,7 +160,7 @@ function processAlive(pid) {
 // for the row reading exactly `expected`.
 async function runInTab(page, command, expected) {
   await page.click('#termwrap');
-  assert(await waitRows(page, (r) => r.some((l) => /^PS .*>/.test(l))), 'no PowerShell prompt in the tab');
+  assert(await waitRows(page, (r) => r.some((l) => PROMPT_RE.test(l))), 'no shell prompt in the tab');
   await type(page, command);
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
@@ -225,7 +233,7 @@ const UI_CHECKS = [
       // The token is dropped from the address bar and the session id pinned.
       const url = new URL(page.url());
       assertEq([url.searchParams.get('token'), url.searchParams.get('session')], [null, ctx.id], 'address bar');
-      assert(await waitRows(page, (r) => r.some((l) => /^PS .*>/.test(l))), 'a PowerShell prompt rendered');
+      assert(await waitRows(page, (r) => r.some((l) => PROMPT_RE.test(l))), 'a shell prompt rendered');
       await page.click('#termwrap');
       return `session ${ctx.id}`;
     },
@@ -259,7 +267,7 @@ const UI_CHECKS = [
       const exec = async (command, tag, after) => {
         // Rows are the whole screen; each tag is used once, so the marker
         // row identifies this command's output.
-        await type(page, markerCommand(command, tag, after));
+        await typeRaw(page, markerCommand(command, tag, after));
         let got = null;
         await waitRows(page, (x) => (got = readMarked(x, tag)));
         assert(got, `the command did not complete: ${command}`);
@@ -272,7 +280,7 @@ const UI_CHECKS = [
     id: 'U05', title: 'Japanese typed into the page round-trips and renders exactly',
     async run({ page }) {
       // insertText delivers text the way an IME commit does (input event).
-      await page.keyboard.insertText(`echo ('[' + '${JP_TEXT}' + ']')`);
+      await page.keyboard.insertText(sh(`echo ('[' + '${JP_TEXT}' + ']')`));
       await page.keyboard.press('Enter');
       const r = await waitRows(page, (x) => count(x, `[${JP_TEXT}]`) === 1);
       assert(r, `no row reading exactly "[${JP_TEXT}]"; rows: ${JSON.stringify((await rows(page)).filter(Boolean))}`);
@@ -453,7 +461,7 @@ const UI_CHECKS = [
       ctx.id3 = await attached(page, null, id2);
       await waitTabs(page, (t) => t.length === 3 && t[2].active && t[2].id === ctx.id3);
       await page.click('#termwrap');
-      assert(await waitRows(page, (r) => r.some((l) => /^PS .*>/.test(l))), 'no PowerShell prompt in the third tab');
+      assert(await waitRows(page, (r) => r.some((l) => PROMPT_RE.test(l))), 'no shell prompt in the third tab');
       await type(page, 'exit');
       if ((await pastSessions(s)) === null) {
         // The slice-2 protocol: the session stays listed, exited, and so

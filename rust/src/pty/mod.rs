@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 #[cfg(windows)]
 pub mod conpty;
+#[cfg(unix)]
+pub mod unix;
 
 /// What to start, and how.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,10 +51,35 @@ pub trait Pty: Send {
     /// time, without access to the PTY itself and without blocking — in
     /// particular while a `write` on the PTY is stuck.
     fn kill_handle(&self) -> KillHandle;
+    /// For a server about to exit, called after the kill: returns only when
+    /// the program is gone for certain. Where a kill is complete the moment
+    /// it is made (Windows) there is nothing to wait for; where the kill is
+    /// a request with a forced end after a grace period (POSIX: `SIGHUP`,
+    /// then `SIGKILL`) this waits that period out — the process must not
+    /// exit before the forced end, or a shell that ignores the request
+    /// outlives the server.
+    fn end_handle(&self) -> EndHandle {
+        Arc::new(|| {})
+    }
+    /// A detached way to ask the operating system for the shell's current
+    /// working directory, where the platform has one (Linux, macOS). Like
+    /// the kill handle it is callable from any thread and does not block
+    /// on the PTY. `None`: this platform cannot tell (Windows) — the
+    /// directory then follows only what the shell reports (OSC 7).
+    fn cwd_reader(&self) -> Option<CwdReader> {
+        None
+    }
     fn pid(&self) -> u32;
 }
 
 pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
+
+/// See [`Pty::end_handle`]. May block for the platform's kill grace period.
+pub type EndHandle = Arc<dyn Fn() + Send + Sync>;
+
+/// Reads a shell's current working directory from the operating system;
+/// `None` when it cannot be read (the shell is gone, or the lookup failed).
+pub type CwdReader = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
 pub trait PtyBackend: Send + Sync {
     fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>>;
@@ -64,18 +91,21 @@ pub fn native_backend() -> std::sync::Arc<dyn PtyBackend> {
     {
         std::sync::Arc::new(conpty::ConPtyBackend)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        std::sync::Arc::new(unix::UnixPtyBackend)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         std::sync::Arc::new(Unsupported)
     }
 }
 
-/// Placeholder for the platforms whose PTY is not part of this slice (the
-/// POSIX implementation comes with the 3-OS release work of Phase 1).
-#[cfg(not(windows))]
+/// Placeholder for a platform that is neither Windows nor POSIX.
+#[cfg(not(any(windows, unix)))]
 struct Unsupported;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl PtyBackend for Unsupported {
     fn spawn(&self, _spec: &SpawnSpec, _sink: EventSink) -> io::Result<Box<dyn Pty>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "no PTY implementation for this platform yet"))
@@ -99,6 +129,8 @@ pub enum PtyOp {
 pub struct PtyWorker {
     tx: mpsc::Sender<PtyOp>,
     kill: KillHandle,
+    end: EndHandle,
+    cwd: Option<CwdReader>,
     pid: u32,
 }
 
@@ -106,6 +138,8 @@ impl PtyWorker {
     pub fn start(mut pty: Box<dyn Pty>) -> Self {
         let pid = pty.pid();
         let kill = pty.kill_handle();
+        let end = pty.end_handle();
+        let cwd = pty.cwd_reader();
         let (tx, rx) = mpsc::channel::<PtyOp>();
         std::thread::Builder::new()
             .name(format!("pty-worker-{pid}"))
@@ -122,13 +156,27 @@ impl PtyWorker {
                 }
             })
             .expect("spawn pty worker thread");
-        PtyWorker { tx, kill, pid }
+        PtyWorker { tx, kill, end, cwd, pid }
+    }
+
+    /// The shell's working directory as the operating system has it now;
+    /// `None` where it cannot be read. Does not go through the queue.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        self.cwd.as_ref().and_then(|read| read())
     }
 
     /// End the shell now. Does not wait for queued writes and does not
     /// block; the shell has been told to die when this returns.
     pub fn kill(&self) {
         (self.kill)();
+    }
+
+    /// End the shell and return once it is gone for certain: what a server
+    /// does last, before its process exits (see [`Pty::end_handle`]). Does
+    /// not go through the queue; may block for the kill grace period,
+    /// counted from the first kill.
+    pub fn end(&self) {
+        (self.end)();
     }
 
     pub fn send(&self, op: PtyOp) {
@@ -235,15 +283,30 @@ pub fn shell_command(config_shell: Option<&str>) -> ShellCommand {
         let args = windows_shell_args(&program);
         ShellCommand { program, args }
     } else {
-        let program = config_shell
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| {
-                if std::path::Path::new("/bin/zsh").exists() { "/bin/zsh" } else { "/bin/bash" }.to_string()
-            });
-        ShellCommand { program, args: vec!["-l".into(), "-i".into()] }
+        let program = resolve_posix_shell(config_shell, std::env::var("SHELL").ok().as_deref(), |p| {
+            std::path::Path::new(p).exists()
+        });
+        ShellCommand { program, args: posix_shell_args() }
     }
+}
+
+/// Resolve the POSIX shell like `shellCommand` in `src/server.js`: the
+/// config value, else `$SHELL`, else zsh where it is installed, else bash.
+pub fn resolve_posix_shell(config_shell: Option<&str>, env_shell: Option<&str>, exists: impl Fn(&str) -> bool) -> String {
+    config_shell
+        .filter(|s| !s.is_empty())
+        .or(env_shell.filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .unwrap_or_else(|| if exists("/bin/zsh") { "/bin/zsh" } else { "/bin/bash" }.to_string())
+}
+
+/// Arguments for the session shell on POSIX (`shellArgs` in
+/// `src/shell.js`): login + interactive, so a session reads the same
+/// startup files as a desktop terminal (`~/.zprofile`, `~/.bash_profile`,
+/// `/etc/zprofile`) — where PATH setup such as Homebrew's conventionally
+/// lives.
+pub fn posix_shell_args() -> Vec<String> {
+    vec!["-l".to_string(), "-i".to_string()]
 }
 
 #[cfg(test)]
@@ -384,6 +447,22 @@ mod tests {
         ] {
             assert_eq!(windows_shell_args(program), ["-NoLogo"], "{program}");
         }
+    }
+
+    #[test]
+    fn the_posix_shell_is_the_config_value_then_shell_then_zsh_then_bash() {
+        let any = |_: &str| true;
+        let none = |_: &str| false;
+        assert_eq!(resolve_posix_shell(Some("/opt/fish"), Some("/bin/zsh"), any), "/opt/fish");
+        assert_eq!(resolve_posix_shell(None, Some("/usr/bin/fish"), any), "/usr/bin/fish");
+        assert_eq!(resolve_posix_shell(Some(""), Some(""), any), "/bin/zsh");
+        assert_eq!(resolve_posix_shell(None, None, |p| p == "/bin/zsh"), "/bin/zsh");
+        assert_eq!(resolve_posix_shell(None, None, none), "/bin/bash");
+    }
+
+    #[test]
+    fn a_posix_shell_is_started_as_a_login_and_interactive_shell() {
+        assert_eq!(posix_shell_args(), ["-l", "-i"]);
     }
 
     #[test]

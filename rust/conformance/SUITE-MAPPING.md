@@ -28,7 +28,7 @@ Check ids: P/A/R `protocol.js`, X/T `persistence.js`, U `ui.js`, F
 | 9 | OSC 7 → `{"type":"cwd"}` | F18 |
 | 10 | `/version` equals the build's version | F11 |
 | 11 | Small wire cases (wrong token on `/`, wrong methods, exec without a session, upgrade on another path, empty `session=`, name edge cases, DELETE by query token, malformed frames, abrupt disconnect, 20 KB frame, the console line) | F11, F12 |
-| 12 | POSIX only: login shell reads `~/.bash_profile`; cwd read back from the OS | open — the Rust server has no POSIX PTY yet; nothing to run |
+| 12 | POSIX only: login shell reads `~/.bash_profile`; cwd read back from the OS | filled — `posix.js`, run on Linux and macOS against both servers: O01 (login + interactive shell, the profile is read), O03 (cwd read back from the OS without OSC 7: the list, the message to attached clients, hello, the store), O04 (the store is mode 0600); and O02, O05–O08 beyond the Node suites (own terminal, the shell process ends with its session, output right before an exit, `$SHELL`, a shell that cannot be started) |
 
 Beyond the Node suites (asked for by the task, not a port): the past-session
 transcript (F01, F02), the other Windows shells (W01–W08), large output, a

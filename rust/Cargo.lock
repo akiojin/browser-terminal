@@ -110,6 +110,7 @@ dependencies = [
  "ed25519-dalek",
  "form_urlencoded",
  "gethostname",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
