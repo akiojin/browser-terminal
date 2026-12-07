@@ -47,7 +47,9 @@
 //!
 //! The tray (BT-005): once the server serves, an icon with a menu is put
 //! up from this same process — unless the config says `tray_enabled =
-//! false` or `BT_NO_TRAY` is set. A candidate on trial has none until it
+//! false` or `BT_NO_TRAY` is set. (macOS: the icon lives on the process's
+//! first thread, so everything below runs on a second one — see
+//! `tray::with_main_thread`.) A candidate on trial has none until it
 //! is committed and serves. "Stop server" in its menu ends the serving
 //! exactly as Ctrl+C does and keeps the process and the icon; "Start
 //! server" then starts it again as a fresh start does (the tabs are
@@ -305,13 +307,24 @@ fn main() {
     if args.expect_launcher_version.is_some() {
         fail("--expect-launcher-version goes with --replace-launcher");
     }
+    // From here on the process is the resident product. macOS has its
+    // user interface on the process's first thread — this one — and
+    // nowhere else: there the product runs on a second thread, and this
+    // one is kept for the tray icon. Elsewhere this is a plain call.
+    tray::with_main_thread(move || reside(args));
+}
+
+/// The resident product: serve, and — with the tray's Stop and Start —
+/// serve again, until the process is to end. Ends the process itself.
+fn reside(args: Args) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(format!("failed to start the runtime: {e}")));
     let mut resident = enter(&args);
+    let args = &args;
     loop {
-        match runtime.block_on(serve(&args, &mut resident)) {
+        match runtime.block_on(serve(args, &mut resident)) {
             Served::Exit(code) => {
                 // The icon goes before the process does.
                 resident.tray.close();

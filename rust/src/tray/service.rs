@@ -338,10 +338,15 @@ mod tests {
             let id = uuid::Uuid::new_v4().simple().to_string();
             let dir = std::env::temp_dir().join(format!("bt-tray-service-{id}"));
             std::fs::create_dir_all(dir.join("install")).unwrap();
-            std::fs::write(dir.join("install").join("btw.exe"), b"entry").unwrap();
+            std::fs::write(autostart::entry(&dir.join("install")), b"entry").unwrap();
             std::fs::write(dir.join("config.toml"), "port = 18000\ntoken = \"t0ken\"\n").unwrap();
+            // A registry key (Windows), a LaunchAgents directory (macOS)
+            // of this test's own.
             let root = format!(r"Software\browser-terminal-test-{id}");
-            let place = Place { key: format!(r"{root}\Run"), value: autostart::VALUE_NAME.to_string() };
+            let key = if cfg!(windows) { format!(r"{root}\Run") } else { dir.join("LaunchAgents").to_string_lossy().into_owned() };
+            let place = Place { key, value: autostart::VALUE_NAME.to_string() };
+            #[cfg(not(windows))]
+            let _ = root;
             Fixture {
                 dir,
                 #[cfg(windows)]
@@ -386,7 +391,7 @@ mod tests {
 
     /// AC-1 without the icon: the toggle goes to the registration, and
     /// the check mark is what the registration says.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn start_at_login_is_what_is_registered() {
         let f = Fixture::new();

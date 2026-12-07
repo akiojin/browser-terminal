@@ -9,12 +9,19 @@
 //!   coordinator, the update host, the config file or the registration
 //!   for start at login.
 //!
-//! Windows only so far; elsewhere [`Icon::start`] says so and the product
-//! serves without an icon.
+//! Windows and macOS. They differ in where the icon lives: Windows gives
+//! it a thread of its own; macOS has its user interface on the process's
+//! first thread and nowhere else, so there the product moves to a second
+//! thread and leaves the first to the icon ([`with_main_thread`]). The
+//! model, the service and the native menu are the same code on both.
+//! Linux: [`Icon::start`] says that there is none, and the product serves
+//! without an icon.
 
 pub mod desktop;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod icon;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod model;
 pub mod service;
 
@@ -27,8 +34,23 @@ pub fn switched_off() -> bool {
     std::env::var("BT_NO_TRAY").is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
-// (Elsewhere than on Windows there is no icon to send these to yet.)
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Run `product` — everything the process does — with the process's
+/// first thread arranged as the system's user interface needs it. Call
+/// it from `main`, on the first thread, once.
+///
+/// macOS: `product` runs on a second thread and the first is kept for
+/// the icon ([`Icon::start`] puts it up there); the process ends when
+/// `product` ends it, or when it returns. Elsewhere the icon needs no
+/// thread in particular, and this is `product()`.
+pub fn with_main_thread(product: impl FnOnce() + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    macos::host(product);
+    #[cfg(not(target_os = "macos"))]
+    product();
+}
+
+// (On Linux there is no icon to send these to yet.)
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) enum ToIcon {
     Show(State),
     /// What the native menu holds right now, item by item, in its order.
@@ -39,12 +61,31 @@ pub(crate) enum ToIcon {
 /// The icon, for as long as this value lives (or until [`Icon::close`]).
 pub struct Icon {
     to_icon: mpsc::Sender<ToIcon>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    gone: Option<Gone>,
 }
+
+/// How the icon's end is waited for (each system has one of the two).
+#[allow(dead_code)]
+enum Gone {
+    /// Its thread ends (Windows).
+    Thread(std::thread::JoinHandle<()>),
+    /// The first thread says so (macOS).
+    Said(mpsc::Receiver<()>),
+}
+
+/// How long the first thread is given to take the icon down (macOS). It
+/// answers within a moment, unless the menu is open — then when it
+/// closes; a process that ends takes its icon with it either way.
+#[cfg(target_os = "macos")]
+const TAKEN_DOWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Icon {
     /// Put the icon up, showing `state`. `picked` is called — on the
     /// icon's thread — with each item the user picks.
+    ///
+    /// macOS: the icon's thread is the process's first one, which
+    /// [`with_main_thread`] keeps for it; without that, and while another
+    /// icon is up, this is an error.
     pub fn start(state: &State, picked: impl Fn(ItemId) + Send + Sync + 'static) -> Result<Icon, String> {
         #[cfg(windows)]
         {
@@ -56,12 +97,24 @@ impl Icon {
                 .spawn(move || icon::run(state, Box::new(picked), from_owner, started_tx))
                 .map_err(|e| format!("the tray thread could not be started: {e}"))?;
             match started.recv() {
-                Ok(Ok(())) => Ok(Icon { to_icon, thread: Some(thread) }),
+                Ok(Ok(())) => Ok(Icon { to_icon, gone: Some(Gone::Thread(thread)) }),
                 Ok(Err(why)) => Err(why),
                 Err(_) => Err("the tray thread ended before the icon was up".to_string()),
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let (to_icon, from_owner) = mpsc::channel();
+            let (started_tx, started) = mpsc::channel();
+            let (gone_tx, gone) = mpsc::channel();
+            macos::ask(macos::Wanted { state: state.clone(), picked: Box::new(picked), from_owner, started: started_tx, gone: gone_tx })?;
+            match started.recv() {
+                Ok(Ok(())) => Ok(Icon { to_icon, gone: Some(Gone::Said(gone)) }),
+                Ok(Err(why)) => Err(why),
+                Err(_) => Err("the first thread ended before the icon was up".to_string()),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (state, picked);
             Err("the tray is not implemented on this system yet".to_string())
@@ -90,8 +143,17 @@ impl Icon {
 
     fn take_down(&mut self) {
         let _ = self.to_icon.send(ToIcon::Close);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        match self.gone.take() {
+            Some(Gone::Thread(thread)) => {
+                let _ = thread.join();
+            }
+            #[cfg(target_os = "macos")]
+            Some(Gone::Said(gone)) => {
+                let _ = gone.recv_timeout(TAKEN_DOWN_WITHIN);
+            }
+            #[cfg(not(target_os = "macos"))]
+            Some(Gone::Said(_)) => {}
+            None => {}
         }
     }
 }
