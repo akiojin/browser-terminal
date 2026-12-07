@@ -1,0 +1,242 @@
+//! The icon's thread (Windows): the native menu, built once, and the
+//! message loop the system delivers clicks through.
+//!
+//! The menu is built ONCE, with every item of the model in its place.
+//! From then on a state reaches it only as changes to those items (BT-005
+//! FR-6): nothing is appended, removed or rebuilt.
+
+use super::model::{self, badge, Item, ItemId, State, GROUPS};
+use super::ToIcon;
+use std::sync::mpsc;
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{TrayIcon, TrayIconBuilder};
+
+/// The icons, as the Node version ships them: plain, and with the badge
+/// that says "an update is offered" (FR-7).
+const PLAIN: &[u8] = include_bytes!("../../../assets/tray-icon.png");
+const BADGED: &[u8] = include_bytes!("../../../assets/tray-icon-update.png");
+
+const TOOLTIP: &str = "browser-terminal";
+/// How often the thread looks for a new state while no message arrives.
+const LOOK_EVERY_MS: u32 = 200;
+
+/// A PNG as RGBA, 8 bits a channel.
+fn decode(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let size = reader.output_buffer_size().ok_or("the icon is too large")?;
+    let mut pixels = vec![0u8; size];
+    let frame = reader.next_frame(&mut pixels).map_err(|e| e.to_string())?;
+    pixels.truncate(frame.buffer_size());
+    let rgba: Vec<u8> = match frame.color_type {
+        png::ColorType::Rgba => pixels,
+        png::ColorType::Rgb => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::GrayscaleAlpha => pixels.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&p| [p, p, p, 255]).collect(),
+        other => return Err(format!("an icon of colour type {other:?} is not expected")),
+    };
+    Ok((rgba, frame.width, frame.height))
+}
+
+fn icon(badged: bool) -> Result<tray_icon::Icon, String> {
+    let (rgba, width, height) = decode(if badged { BADGED } else { PLAIN })?;
+    tray_icon::Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())
+}
+
+enum Entry {
+    Plain(MenuItem),
+    Check(CheckMenuItem),
+}
+
+impl Entry {
+    fn new(item: &Item) -> Entry {
+        match item.checked {
+            Some(checked) => Entry::Check(CheckMenuItem::with_id(item.id.name(), &item.title, item.enabled, checked, None)),
+            None => Entry::Plain(MenuItem::with_id(item.id.name(), &item.title, item.enabled, None)),
+        }
+    }
+
+    fn as_item(&self) -> &dyn IsMenuItem {
+        match self {
+            Entry::Plain(item) => item,
+            Entry::Check(item) => item,
+        }
+    }
+
+    /// Bring the native item to `new`. `old` is what it was last brought
+    /// to: only what differs is sent. The check mark is sent always — the
+    /// system flips it on a click by itself, and what it shows has to be
+    /// what is the case, not what was clicked.
+    fn change(&self, old: &Item, new: &Item) {
+        match self {
+            Entry::Plain(item) => {
+                if old.title != new.title {
+                    item.set_text(&new.title);
+                }
+                if old.enabled != new.enabled {
+                    item.set_enabled(new.enabled);
+                }
+            }
+            Entry::Check(item) => {
+                if old.title != new.title {
+                    item.set_text(&new.title);
+                }
+                if old.enabled != new.enabled {
+                    item.set_enabled(new.enabled);
+                }
+                item.set_checked(new.checked.unwrap_or(false));
+            }
+        }
+    }
+
+    fn read(&self, id: ItemId) -> Item {
+        match self {
+            Entry::Plain(item) => Item { id, title: item.text(), enabled: item.is_enabled(), checked: None },
+            Entry::Check(item) => Item { id, title: item.text(), enabled: item.is_enabled(), checked: Some(item.is_checked()) },
+        }
+    }
+}
+
+/// The menu for `state` and its items, in the model's order.
+fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>), String> {
+    let shown = model::items(state);
+    let entries: Vec<Entry> = shown.iter().map(Entry::new).collect();
+    let menu = Menu::new();
+    let separator = || PredefinedMenuItem::separator();
+    for (index, group) in GROUPS.iter().enumerate() {
+        if index > 0 {
+            menu.append(&separator()).map_err(|e| e.to_string())?;
+        }
+        for id in group.iter() {
+            let at = shown.iter().position(|item| item.id == *id).expect("every item is in the model");
+            menu.append(entries[at].as_item()).map_err(|e| e.to_string())?;
+        }
+    }
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(TOOLTIP)
+        .with_icon(icon(badge(state))?)
+        .build()
+        .map_err(|e| format!("the tray icon could not be created: {e}"))?;
+    Ok((tray, entries))
+}
+
+pub(super) fn run(
+    state: State,
+    picked: Box<dyn Fn(ItemId) + Send + Sync>,
+    from_owner: mpsc::Receiver<ToIcon>,
+    started: mpsc::Sender<Result<(), String>>,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, MSG};
+
+    let (tray, entries) = match build(&state) {
+        Ok(built) => built,
+        Err(why) => {
+            let _ = started.send(Err(why));
+            return;
+        }
+    };
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+        if let Some(id) = ItemId::from_name(&event.id.0) {
+            picked(id);
+        }
+    })));
+    let _ = started.send(Ok(()));
+
+    let mut shown = model::items(&state);
+    let mut badged = badge(&state);
+    // The loop wakes for the system's messages (a click, the menu) and,
+    // while there are none, for this timer — then it looks for a state.
+    // SAFETY: a timer of this thread, without a window or a callback.
+    let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, LOOK_EVERY_MS, None) };
+    // SAFETY: MSG is plain data; the system fills it.
+    let mut message: MSG = unsafe { std::mem::zeroed() };
+    'pump: loop {
+        // SAFETY: a valid pointer to a MSG of this thread.
+        if unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } <= 0 {
+            break;
+        }
+        // SAFETY: the message just received.
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        loop {
+            match from_owner.try_recv() {
+                Ok(ToIcon::Show(state)) => {
+                    let new = model::items(&state);
+                    for ((entry, old), new) in entries.iter().zip(&shown).zip(&new) {
+                        entry.change(old, new);
+                    }
+                    shown = new;
+                    if badge(&state) != badged {
+                        badged = badge(&state);
+                        if let Ok(icon) = icon(badged) {
+                            let _ = tray.set_icon(Some(icon));
+                        }
+                    }
+                }
+                Ok(ToIcon::Read(reply)) => {
+                    let _ = reply.send(entries.iter().zip(&shown).map(|(entry, item)| entry.read(item.id)).collect());
+                }
+                Ok(ToIcon::Close) | Err(mpsc::TryRecvError::Disconnected) => break 'pump,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+    }
+    // SAFETY: the timer set above, on this thread.
+    unsafe { KillTimer(std::ptr::null_mut(), timer) };
+    MenuEvent::set_event_handler(None);
+    // Dropping the icon removes it from the tray.
+    drop(tray);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::Update;
+    use super::super::Icon;
+    use super::*;
+
+    #[test]
+    fn both_icons_decode_and_the_badge_is_a_different_picture() {
+        let (plain, width, height) = decode(PLAIN).unwrap();
+        let (badged, badged_width, badged_height) = decode(BADGED).unwrap();
+        assert_eq!(plain.len(), (width * height * 4) as usize);
+        assert_eq!((width, height), (badged_width, badged_height));
+        assert!(width >= 16 && plain != badged);
+        assert!(plain.chunks_exact(4).any(|pixel| pixel[3] != 0), "the icon is fully transparent");
+        icon(false).unwrap();
+        icon(true).unwrap();
+    }
+
+    /// FR-6, AC-1, AC-3 against the native menu: through a round of every
+    /// toggle and an update, the menu holds the same items in the same
+    /// order, and each says what the state says.
+    #[test]
+    fn the_native_menu_keeps_its_items_through_every_state() {
+        let mut state =
+            State { serving: true, has_config: true, autostart: false, autostart_available: true, rc: false, update: Update::UpToDate };
+        let icon = Icon::start(&state, |_| {}).expect("the icon starts");
+        assert_eq!(icon.read().unwrap(), model::items(&state));
+        let steps: [&dyn Fn(&mut State); 9] = [
+            &|s| s.autostart = true,
+            &|s| s.rc = true,
+            &|s| s.update = Update::Checking,
+            &|s| s.update = Update::Available("0.5.1".into()),
+            &|s| s.update = Update::Sessions { version: "0.5.1".into(), alive: 2 },
+            &|s| s.serving = false,
+            &|s| s.update = Update::Unavailable,
+            &|s| s.autostart = false,
+            &|s| (s.serving, s.rc, s.update) = (true, false, Update::UpToDate),
+        ];
+        for step in steps {
+            step(&mut state);
+            icon.show(&state);
+            let native = icon.read().unwrap();
+            assert_eq!(native, model::items(&state), "{state:?}");
+            assert_eq!(native.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL);
+        }
+        icon.close();
+    }
+}
