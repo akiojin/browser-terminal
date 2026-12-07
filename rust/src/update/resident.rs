@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use super::check::{self, Checked};
 use super::journal::{Journal, Phase, Run, ServiceOutcome, UpdateOutcome};
-use super::manifest::{Installed, Offer, STORE_FORMAT};
+use super::manifest::{Channel, Installed, Offer, STORE_FORMAT};
 use super::stage::{self, still_matches, Staged};
 use super::version::Version;
 use super::{build, now_ms};
@@ -48,6 +48,9 @@ pub struct UpdateHost {
     busy: tokio::sync::Mutex<()>,
     /// What the last apply staged, for the call that brings the ticket.
     staged: Mutex<Option<(Offer, Staged)>>,
+    /// The channel chosen while running (the tray's "Developer mode"), in
+    /// place of the one the config had at the start.
+    channel: Mutex<Option<Channel>>,
 }
 
 /// Every launcher shipped so far is compatibility level 1.
@@ -55,14 +58,19 @@ pub const LAUNCHER_COMPAT: u64 = 1;
 
 impl UpdateHost {
     pub fn new(install: PathBuf, slot: Slot, is_host: bool, launcher_compat: Option<u64>, handover: mpsc::Sender<HandoverRequest>) -> UpdateHost {
-        UpdateHost { install, slot, is_host, launcher_compat, handover, busy: tokio::sync::Mutex::new(()), staged: Mutex::new(None) }
+        UpdateHost { install, slot, is_host, launcher_compat, handover, busy: tokio::sync::Mutex::new(()), staged: Mutex::new(None), channel: Mutex::new(None) }
+    }
+
+    /// From now on, ask this channel.
+    pub fn set_channel(&self, channel: Channel) {
+        *self.channel.lock().unwrap() = Some(channel);
     }
 
     fn installed(&self, cfg: &Config) -> Result<Installed<'static>, String> {
         let version = Version::parse(build::version()).ok_or_else(|| format!("this build's version {:?} is not a release version", build::version()))?;
         Ok(Installed {
             version,
-            channel: build::channel(cfg.update_channel.as_deref()),
+            channel: self.channel.lock().unwrap().unwrap_or_else(|| build::channel(cfg.update_channel.as_deref())),
             target: build::TARGET,
             launcher_compat: self.launcher_compat,
             store_format: STORE_FORMAT,

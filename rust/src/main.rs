@@ -25,6 +25,9 @@
 //! * `update status | check | apply [--end-sessions <ticket>]` — ask the
 //!   running product about updates (see `browser_terminal::update::cli`).
 //!   It has to be the first argument.
+//! * `autostart [on|off]` — say whether the install's fixed entry is
+//!   registered to start at login, or register it / remove that
+//!   (BT-005 FR-10). It has to be the first argument.
 //! * `--dev-trim-scrollback <cap>` — DEVELOPMENT ONLY. Trim stdin to stdout
 //!   with the scrollback algorithm and exit (Node/Rust parity check,
 //!   BT-003 NFR-1).
@@ -41,17 +44,27 @@
 //!
 //! On Ctrl+C: stop serving, take the final snapshot, kill the shells, let
 //! the disk thread finish — and only then release the port.
+//!
+//! The tray (BT-005): once the server serves, an icon with a menu is put
+//! up from this same process — unless the config says `tray_enabled =
+//! false` or `BT_NO_TRAY` is set. A candidate on trial has none until it
+//! is committed and serves. "Stop server" in its menu ends the serving
+//! exactly as Ctrl+C does and keeps the process and the icon; "Start
+//! server" then starts it again as a fresh start does (the tabs are
+//! restored); "Quit" is Ctrl+C.
 
 use browser_terminal::audit::{audit_log_path, AuditLog};
 use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTarget};
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
+use browser_terminal::tray::model::ItemId;
+use browser_terminal::tray::service::{Service, Serving};
 use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, ServiceOutcome};
 use browser_terminal::update::resident::{HandoverRequest, UpdateHost, LAUNCHER_COMPAT};
 use browser_terminal::update::trial::{Candidate, Ending, TrialState};
 use browser_terminal::update::{build, handover, lock, now_ms, trial};
-use browser_terminal::{config, install, launcher_swap, pty, scrollback, store};
+use browser_terminal::{autostart, config, install, launcher_swap, pty, scrollback, store, tray};
 use bt_install::layout;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
@@ -270,6 +283,7 @@ fn main() {
     answer_launch_probe();
     browser_terminal::update::spawn::answer_internal_modes();
     browser_terminal::update::cli::answer_update_command();
+    autostart::answer_autostart_command();
     let args = parse_args().unwrap_or_else(|e| fail(e));
     if let Some(cap) = args.dev_trim_scrollback {
         trim_stdin(cap);
@@ -284,7 +298,155 @@ fn main() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(format!("failed to start the runtime: {e}")));
-    runtime.block_on(serve(args))
+    let mut resident = enter(&args);
+    loop {
+        match runtime.block_on(serve(&args, &mut resident)) {
+            Served::Exit(code) => {
+                // The icon goes before the process does.
+                resident.tray.close();
+                std::process::exit(code);
+            }
+            Served::Paused => {
+                if !runtime.block_on(while_stopped(&mut resident)) {
+                    resident.tray.close();
+                    std::process::exit(0);
+                }
+                resident.again = true;
+            }
+        }
+    }
+}
+
+/// What lasts as long as the process: its place in the install and the
+/// locks it holds there, and the tray. The server can stop and start
+/// again in between (the tray's Stop and Start).
+struct Resident {
+    cfg_path: PathBuf,
+    installed: Option<Installed>,
+    /// `--trial`: the candidate this process starts as. Taken by the
+    /// first serving; a later one is an ordinary start.
+    candidate: Option<Candidate>,
+    started_as_candidate: bool,
+    /// The trial lock, for as long as this process is on trial: from its
+    /// first act to the moment it serves (then the host lock takes its
+    /// place), or to the moment it gives up.
+    trial_lock: Arc<std::sync::Mutex<Option<lock::Held>>>,
+    /// The Job this process was started in (a candidate reports it).
+    ambient_job: Option<browser_terminal::update::verdict::JobReport>,
+    tray: Arc<Service>,
+    /// The items picked in the tray's menu.
+    picks: tokio::sync::mpsc::UnboundedReceiver<ItemId>,
+    /// The server has served and stopped before in this process.
+    again: bool,
+}
+
+/// How one serving ended.
+enum Served {
+    /// The process ends, with this code.
+    Exit(i32),
+    /// The server stopped; the process and its tray stay.
+    Paused,
+}
+
+/// The process's first acts, once: a Job of its own, and its place among
+/// whoever is alive in the install.
+fn enter(args: &Args) -> Resident {
+    let cfg_path = args.config.clone().unwrap_or_else(config::default_config_path);
+
+    // The Job this process was started in — a candidate reports it — and
+    // then a Job of its own: the shells it starts end with it, however it
+    // ends. Held until the process goes.
+    let ambient_job = browser_terminal::update::job::ambient();
+    #[cfg(windows)]
+    match browser_terminal::update::job::own_the_process() {
+        Ok(own) => std::mem::forget(own),
+        Err(e) => eprintln!("the product could not be put into a job of its own ({e}); shells may outlive a killed server"),
+    }
+
+    // Who is alive in this install decides first (BT-002 FR-22). A
+    // candidate takes the trial lock before anything else and keeps it; an
+    // ordinary start leaves at once while a trial is under way, and closes
+    // the runs nobody is carrying out any more when nobody is alive.
+    let mut installed = install::current_install().map(|(dir, slot)| Installed { dir, slot, lock: None });
+    let mut candidate = None;
+    let mut trial_lock = None;
+    if let Some(order_file) = &args.trial {
+        let Some(installed) = installed.as_mut() else {
+            fail("--trial works only from an installed copy (<install>/slots/<a|b|c>/browser-terminal)");
+        };
+        match lock::begin_trial(&installed.dir) {
+            Ok(Some(held)) => {
+                trial_lock = Some(held);
+                let _ = ON_TRIAL_IN.set(installed.dir.clone());
+            }
+            Ok(None) => fail("another candidate is on trial in this install"),
+            Err(e) => fail(format!("cannot take the trial lock: {e}")),
+        }
+        // (The order is the updater's own file: versions, slots, process
+        // ids, a hash.)
+        let order = trial::read_order(order_file, installed.slot).unwrap_or_else(|e| fail_on_trial(&e, &e));
+        candidate = Some(Candidate::new(installed.dir.clone(), installed.slot, order));
+    } else if let Some(installed) = installed.as_mut() {
+        match lock::ordinary_start(&installed.dir) {
+            Ok(lock::Start::Withdraw) => {
+                println!("an update is being tried in this install; this start does nothing");
+                std::process::exit(0);
+            }
+            Ok(lock::Start::AlreadyServing) => {
+                println!("update: another instance of this install is its host; this one applies no updates")
+            }
+            Ok(lock::Start::Serve { host, .. }) => {
+                installed.lock = Some(host);
+                match handover::settle_at_start(&installed.dir, installed.slot, &stamp()) {
+                    Ok(settled) => settled.lines.iter().for_each(|line| println!("{line}")),
+                    Err(e) => eprintln!("update: the update record could not be read: {e}"),
+                }
+            }
+            Err(e) => eprintln!("update: the install's locks cannot be used: {e}"),
+        }
+    }
+
+    // The tray's side of things — nothing is shown, and nothing changed,
+    // by this: the icon comes when the server serves (a candidate: when
+    // it is committed, BT-005 FR-11).
+    let install_dir = installed.as_ref().map(|installed| installed.dir.clone());
+    let (tray, picks) = Service::new(cfg_path.clone(), install_dir, autostart::Place::for_this_build());
+    Resident {
+        cfg_path,
+        installed,
+        started_as_candidate: candidate.is_some(),
+        candidate,
+        trial_lock: Arc::new(std::sync::Mutex::new(trial_lock)),
+        ambient_job: Some(ambient_job),
+        tray,
+        picks,
+        again: false,
+    }
+}
+
+/// The server is stopped and the tray is up: wait for "Start server"
+/// (`true`), or for Quit or a request to end the process (`false`). What
+/// the menu offers meanwhile — the token, the settings — is carried out.
+async fn while_stopped(resident: &mut Resident) -> bool {
+    let interrupt =
+        interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C and stop requests: {e}")));
+    tokio::pin!(interrupt);
+    loop {
+        let pick = tokio::select! {
+            _ = &mut interrupt => return false,
+            pick = resident.picks.recv() => pick,
+        };
+        match pick {
+            Some(ItemId::Start) => return true,
+            Some(ItemId::Quit) | None => return false,
+            Some(ItemId::Stop) => {}
+            Some(pick) => {
+                if let Err(why) = resident.tray.handle(pick, None).await {
+                    eprintln!("tray: {why}");
+                }
+            }
+        }
+    }
 }
 
 /// Bind `addr`, trying again for a moment: the port a candidate just gave
@@ -323,68 +485,35 @@ enum Stop {
     HandedOver,
     /// A candidate that was not confirmed.
     GaveUp { why: String, predecessor_gone: bool },
+    /// "Stop server" in the tray: the serving ends, the process stays.
+    Paused,
 }
 
-async fn serve(args: Args) {
+/// The first look for an update, after the server serves, and how often
+/// after that (provisional values). Only with the tray: its badge is
+/// what the answer is for.
+const CHECK_AFTER_START: std::time::Duration = std::time::Duration::from_secs(30);
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// How often the open sessions are counted again while the update item
+/// says how many of them are in the way (only then: `Service::recount`).
+/// The menu has no "about to open" to count at, so the number is kept
+/// right at this pace instead.
+const RECOUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Serve, once: from reading the config to giving up the port. `resident`
+/// says what this process is in its install; a serving after the first
+/// (`resident.again` — the tray's "Start server") is an ordinary start
+/// that, where it cannot begin, leaves the process and its tray as they
+/// are instead of ending them.
+async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let version = build::version();
-    let cfg_path = args.config.clone().unwrap_or_else(config::default_config_path);
-
-    // The Job this process was started in — a candidate reports it — and
-    // then a Job of its own: the shells it starts end with it, however it
-    // ends. Held until the process goes.
-    let ambient_job = browser_terminal::update::job::ambient();
-    #[cfg(windows)]
-    let _own_job = browser_terminal::update::job::own_the_process()
-        .inspect_err(|e| eprintln!("the product could not be put into a job of its own ({e}); shells may outlive a killed server"))
-        .ok();
-
-    // Who is alive in this install decides first (BT-002 FR-22). A
-    // candidate takes the trial lock before anything else and keeps it; an
-    // ordinary start leaves at once while a trial is under way, and closes
-    // the runs nobody is carrying out any more when nobody is alive.
-    let mut installed = install::current_install().map(|(dir, slot)| Installed { dir, slot, lock: None });
-    let mut candidate = None;
-    // The trial lock, for as long as this process is on trial: from its
-    // first act to the moment it serves (then the host lock takes its
-    // place), or to the moment it gives up.
-    let mut trial_lock = None;
-    if let Some(order_file) = &args.trial {
-        let Some(installed) = installed.as_mut() else {
-            fail("--trial works only from an installed copy (<install>/slots/<a|b|c>/browser-terminal)");
-        };
-        match lock::begin_trial(&installed.dir) {
-            Ok(Some(held)) => {
-                trial_lock = Some(held);
-                let _ = ON_TRIAL_IN.set(installed.dir.clone());
-            }
-            Ok(None) => fail("another candidate is on trial in this install"),
-            Err(e) => fail(format!("cannot take the trial lock: {e}")),
-        }
-        // (The order is the updater's own file: versions, slots, process
-        // ids, a hash.)
-        let order = trial::read_order(order_file, installed.slot).unwrap_or_else(|e| fail_on_trial(&e, &e));
-        candidate = Some(Candidate::new(installed.dir.clone(), installed.slot, order));
-    } else if let Some(installed) = installed.as_mut() {
-        match lock::ordinary_start(&installed.dir) {
-            Ok(lock::Start::Withdraw) => {
-                println!("an update is being tried in this install; this start does nothing");
-                std::process::exit(0);
-            }
-            Ok(lock::Start::AlreadyServing) => {
-                println!("update: another instance of this install is its host; this one applies no updates")
-            }
-            Ok(lock::Start::Serve { host, .. }) => {
-                installed.lock = Some(host);
-                match handover::settle_at_start(&installed.dir, installed.slot, &stamp()) {
-                    Ok(settled) => settled.lines.iter().for_each(|line| println!("{line}")),
-                    Err(e) => eprintln!("update: the update record could not be read: {e}"),
-                }
-            }
-            Err(e) => eprintln!("update: the install's locks cannot be used: {e}"),
-        }
-    }
+    let cfg_path = resident.cfg_path.clone();
+    let again = resident.again;
+    let installed = &resident.installed;
+    let candidate = resident.candidate.take();
     let on_trial = candidate.is_some();
-    let trial_lock = Arc::new(std::sync::Mutex::new(trial_lock));
+    let trial_lock = resident.trial_lock.clone();
 
     // A candidate neither creates nor changes the config (FR-18): without
     // one there is no trial.
@@ -396,8 +525,14 @@ async fn serve(args: Args) {
             fail_on_trial(format!("{failed}: {e}"), format!("{failed}: {}", e.without_content()))
         })
     } else {
-        config::load_or_create(&cfg_path)
-            .unwrap_or_else(|e| fail(format!("failed to load config {}: {e}", cfg_path.display())))
+        match config::load_or_create(&cfg_path) {
+            Ok(loaded) => loaded,
+            Err(e) if again => {
+                eprintln!("not started: failed to load config {}: {e}", cfg_path.display());
+                return Served::Paused;
+            }
+            Err(e) => fail(format!("failed to load config {}: {e}", cfg_path.display())),
+        }
     };
     if loaded.created {
         eprintln!("created config at {}", cfg_path.display());
@@ -416,10 +551,17 @@ async fn serve(args: Args) {
     // A candidate is started the moment its predecessor has let go of the
     // port: it asks for a moment rather than once.
     let bound = if on_trial { bind_again(&addr).await } else { bind(&addr) };
-    let (listener, port_hold) = bound.unwrap_or_else(|e| {
-        let failed = format!("failed to bind {addr}: {e}");
-        fail_on_trial(&failed, &failed)
-    });
+    let (listener, port_hold) = match bound {
+        Ok(bound) => bound,
+        Err(e) if again => {
+            eprintln!("not started: failed to bind {addr}: {e}");
+            return Served::Paused;
+        }
+        Err(e) => {
+            let failed = format!("failed to bind {addr}: {e}");
+            fail_on_trial(&failed, &failed)
+        }
+    };
     let mut port_hold = Some(port_hold);
 
     // Where the output of a client that stopped reading waits (BT-006
@@ -513,7 +655,7 @@ async fn serve(args: Args) {
             candidate.process,
             trial::store_report(reading.as_ref()),
             pty_ok,
-            ambient_job,
+            resident.ambient_job.take().expect("a candidate is this process's first serving"),
         ));
         trial_state = Some(state.clone());
         build::die_at("candidate:ready");
@@ -573,7 +715,9 @@ async fn serve(args: Args) {
             }
         });
     } else {
-        keep_house();
+        if !again {
+            keep_house();
+        }
         // The executing half of the restore, exactly once. It is queued
         // here, before the first request can be served, so it runs ahead
         // of anything a client can cause; `ready` turns only when it has
@@ -595,7 +739,7 @@ async fn serve(args: Args) {
             installed.dir.clone(),
             installed.slot,
             // A candidate is the host from its commit on.
-            on_trial || installed.lock.as_ref().is_some_and(|held| held.name == lock::HOST_LOCK),
+            on_trial || resident.started_as_candidate || installed.lock.as_ref().is_some_and(|held| held.name == lock::HOST_LOCK),
             launch.as_ref().map(|_| LAUNCHER_COMPAT),
             handover_tx,
         ))
@@ -613,7 +757,55 @@ async fn serve(args: Args) {
         sockets: sockets.clone(),
         resumable: Default::default(),
         trial: trial_state.clone(),
-        update: update_host,
+        update: update_host.clone(),
+    });
+
+    // The tray (BT-005). Its picks become requests to the coordinator and
+    // the update host — the ones the local endpoint makes (FR-4). The icon
+    // comes up when this process serves: a candidate on trial has none
+    // and looks for no update (FR-11; BT-002 FR-18).
+    let serving_now =
+        Arc::new(Serving { cfg: cfg.clone(), coordinator: coordinator.clone(), update: update_host.filter(|host| host.is_host) });
+    let tray_task = tokio::spawn({
+        let (tray, serving_now, ready, trial_state) = (resident.tray.clone(), serving_now.clone(), state.ready.clone(), trial_state.clone());
+        let icon_wanted = cfg.tray_enabled && !tray::switched_off();
+        async move {
+            while trial_state.as_ref().is_some_and(|trial| trial.on_trial()) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            let can_update = serving_now.update.is_some();
+            tray.serving(can_update);
+            if can_update {
+                // With or without the icon: what the item says is also
+                // what a pick is answered with.
+                let (tray, serving_now) = (tray.clone(), serving_now.clone());
+                tokio::spawn(async move {
+                    // Ends with the server: the coordinator's list is then empty for good.
+                    while tray.state().serving {
+                        tokio::time::sleep(RECOUNT_EVERY).await;
+                        tray.recount(&serving_now).await;
+                    }
+                });
+            }
+            if !icon_wanted {
+                return;
+            }
+            if let Err(why) = tray.show_icon() {
+                eprintln!("tray: {why}");
+                return;
+            }
+            if !can_update {
+                return;
+            }
+            while !ready.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            tokio::time::sleep(CHECK_AFTER_START).await;
+            loop {
+                tray.check(&serving_now).await;
+                tokio::time::sleep(CHECK_EVERY).await;
+            }
+        }
     });
 
     // What the candidate of a handover is started with, after `--trial`.
@@ -625,20 +817,43 @@ async fn serve(args: Args) {
     }
     let address = browser_terminal::update::local::address(&cfg.bind, cfg.port);
 
-    type Serving = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
-    let mut serving: Serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
+    type ServeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+    let mut serving: ServeFuture = Box::pin(axum::serve(listener, router(state.clone())).into_future());
+    enum Event {
+        Handover(HandoverRequest),
+        Picked(ItemId),
+    }
     let stop = loop {
-        let request = tokio::select! {
+        let event = tokio::select! {
             result = &mut serving => break Stop::Asked(result),
             _ = &mut interrupt => break Stop::Asked(Ok(())),
             Some((why, predecessor_gone)) = gave_up.recv() => break Stop::GaveUp { why, predecessor_gone },
-            Some(request) = handover_rx.recv() => request,
+            Some(request) = handover_rx.recv() => Event::Handover(request),
+            Some(pick) = resident.picks.recv() => Event::Picked(pick),
+        };
+        let request = match event {
+            Event::Handover(request) => request,
+            Event::Picked(ItemId::Quit) => break Stop::Asked(Ok(())),
+            Event::Picked(ItemId::Stop) => break Stop::Paused,
+            Event::Picked(ItemId::Start) => continue,
+            Event::Picked(pick) => {
+                // Off this loop: an update asked for here comes back to
+                // it as a handover request.
+                let (tray, serving_now) = (resident.tray.clone(), serving_now.clone());
+                tokio::spawn(async move {
+                    if let Err(why) = tray.handle(pick, Some(&serving_now)).await {
+                        eprintln!("tray: {why}");
+                    }
+                });
+                continue;
+            }
         };
         // An update handover (BT-004 FR-13): the sessions are saved and
         // their shells have ended. The pages are told, the port is given
         // up, and the candidate is started on trial.
         let installed = installed.as_ref().expect("update requests come from an installed copy");
         println!("update: handing over to v{} (run {})", request.to_version, request.run_id);
+        resident.tray.applying(&request.to_version);
         // The answer to the request that asked for this goes out first.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         coordinator.update_disconnect().await;
@@ -672,6 +887,7 @@ async fn serve(args: Args) {
                 // Not handed over: this version stays. The port again, a
                 // shell for every tab again, and the outcome on record.
                 eprintln!("update: not applied: {why}");
+                resident.tray.not_applied();
                 let (listener, hold) =
                     bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
                 port_hold = Some(hold);
@@ -693,6 +909,7 @@ async fn serve(args: Args) {
         }
     };
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
+    tray_task.abort();
 
     // Stop the shells before the process goes, on every path: a session
     // must not outlive the server that owns it. `shutdown` runs after a
@@ -721,13 +938,23 @@ async fn serve(args: Args) {
     drop(serving);
     drop(port_hold);
     match stop {
-        Stop::Asked(Err(e)) => fail(format!("server error: {e}")),
-        Stop::Asked(Ok(())) | Stop::HandedOver => std::process::exit(0),
+        Stop::Asked(Err(e)) => {
+            resident.tray.close();
+            fail(format!("server error: {e}"))
+        }
+        Stop::Asked(Ok(())) | Stop::HandedOver => Served::Exit(0),
+        Stop::Paused => {
+            // The sessions are saved and their shells have ended, as at
+            // any stop; "Start server" restores them.
+            resident.tray.stopped();
+            println!("stopped; the tray stays (Start server starts it again)");
+            Served::Paused
+        }
         Stop::GaveUp { why, predecessor_gone } => {
             if let Some(installed) = &installed {
                 trial::log(&installed.dir, &format!("not confirmed: {why} (predecessor gone: {predecessor_gone})"));
             }
-            if let Some(installed) = installed.filter(|_| predecessor_gone) {
+            if let Some(installed) = installed.as_ref().filter(|_| predecessor_gone) {
                 // The orphan rule (FR-31): nobody serves. The trial is
                 // over — the lock and the port are given back — and the
                 // confirmed version is started and waited for.
@@ -738,7 +965,7 @@ async fn serve(args: Args) {
                 };
                 trial::log(&installed.dir, &outcome);
             }
-            std::process::exit(1);
+            Served::Exit(1)
         }
     }
 }

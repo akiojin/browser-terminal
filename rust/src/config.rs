@@ -28,6 +28,9 @@ pub struct Config {
     /// `update_channel = "rc"` opts in to release candidates (BT-002
     /// FR-2); anything else is the stable channel.
     pub update_channel: Option<String>,
+    /// `tray_enabled = false` starts no tray icon (BT-005); anything else,
+    /// and no key at all, starts one.
+    pub tray_enabled: bool,
 }
 
 #[derive(Debug)]
@@ -104,6 +107,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         persist_sessions: raw.get("persist_sessions").is_none_or(|v| v == &toml::Value::Boolean(true)),
         audit_log: string("audit_log").filter(|s| !s.is_empty()),
         update_channel: string("update_channel").filter(|s| !s.is_empty()),
+        tray_enabled: raw.get("tray_enabled") != Some(&toml::Value::Boolean(false)),
     };
     if cfg.token.is_empty() {
         return Err("config has an empty token".to_string());
@@ -130,6 +134,65 @@ fn write_new_private(path: &Path, text: &str) -> io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
+/// `text` — a config file — with the release-candidate channel switched
+/// on (`update_channel = "rc"`) or off (no such key). Every other line
+/// stays as it is, byte for byte.
+pub fn with_update_channel(text: &str, rc: bool) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let is_key = |line: &str| line.trim_start().strip_prefix("update_channel").is_some_and(|rest| rest.trim_start().starts_with('='));
+    let is_table = |line: &str| line.trim_start().starts_with('[');
+    let wanted = format!("update_channel = \"rc\"{eol}");
+    let mut out = String::new();
+    // The key belongs to the root table: before the first `[table]`.
+    let (mut in_root, mut placed) = (true, false);
+    for line in text.split_inclusive('\n') {
+        if in_root && is_table(line) {
+            if rc && !placed {
+                out.push_str(&wanted);
+                placed = true;
+            }
+            in_root = false;
+        }
+        if in_root && is_key(line) {
+            if rc && !placed {
+                out.push_str(&wanted);
+                placed = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    if rc && !placed {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&wanted);
+    }
+    out
+}
+
+/// Switch the release-candidate channel in the config file at `path` on
+/// or off. The file is replaced only by a text that reads as a config with
+/// exactly that channel and nothing else changed; otherwise it is left.
+pub fn set_update_channel(path: &Path, rc: bool) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    // (What is wrong with a config quotes the config: not repeated here.)
+    let before = parse_config(&text).map_err(|_| format!("{} is not a valid config; it was not changed", path.display()))?;
+    let changed = with_update_channel(&text, rc);
+    let after = parse_config(&changed).map_err(|_| "the changed config would not be valid; the file was not changed".to_string())?;
+    let expected = Config { update_channel: rc.then(|| "rc".to_string()), ..before };
+    if after != expected {
+        return Err("the config could not be changed line by line; set update_channel in the file by hand".to_string());
+    }
+    if changed == text {
+        return Ok(());
+    }
+    let temporary = path.with_extension("toml.new");
+    write_new_private(&temporary, &changed)
+        .and_then(|()| fs::rename(&temporary, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// Read the config, creating it (with a fresh token, in the Node server's
 /// layout) when it does not exist yet.
 ///
@@ -154,6 +217,7 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
                 persist_sessions: true,
                 audit_log: None,
                 update_channel: None,
+                tray_enabled: true,
             };
             let text = format!(
                 "port = {}\ntoken = \"{}\"\nbind = \"{}\"\napi_enabled = false\ntray_enabled = true\n\
@@ -234,6 +298,58 @@ pub fn authorized(cfg: &Config, authorization: Option<&str>, query_token: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tray_is_on_unless_the_config_says_false() {
+        let tray = |extra: &str| parse_config(&format!("token = \"t\"\n{extra}")).unwrap().tray_enabled;
+        assert!(tray(""));
+        assert!(tray("tray_enabled = true\n"));
+        assert!(!tray("tray_enabled = false\n"));
+    }
+
+    /// The tray's "Developer mode": one line comes or goes, the rest of
+    /// the file — comments, tables, line endings — stays.
+    #[test]
+    fn the_channel_is_switched_by_one_line() {
+        let plain = "# mine\nport = 18000\ntoken = \"t\"\n";
+        let on = with_update_channel(plain, true);
+        assert_eq!(on, "# mine\nport = 18000\ntoken = \"t\"\nupdate_channel = \"rc\"\n");
+        assert_eq!(with_update_channel(&on, true), on);
+        assert_eq!(with_update_channel(&on, false), plain);
+        assert_eq!(with_update_channel(plain, false), plain);
+        // An existing value is replaced where it stands.
+        assert_eq!(with_update_channel("update_channel=\"stable\"\ntoken = \"t\"\n", true), "update_channel = \"rc\"\ntoken = \"t\"\n");
+        // Before the first table, never inside it; a table's own key of
+        // that name is not the root's.
+        let tabled = "token = \"t\"\r\n\r\n[other]\r\nupdate_channel = \"x\"\r\n";
+        let on = with_update_channel(tabled, true);
+        assert_eq!(on, "token = \"t\"\r\n\r\nupdate_channel = \"rc\"\r\n[other]\r\nupdate_channel = \"x\"\r\n");
+        assert_eq!(parse_config(&on).unwrap().update_channel.as_deref(), Some("rc"));
+        assert_eq!(with_update_channel(&on, false), tabled);
+        // No newline at the end.
+        assert_eq!(with_update_channel("token = \"t\"", true), "token = \"t\"\nupdate_channel = \"rc\"\n");
+    }
+
+    #[test]
+    fn the_channel_is_written_only_into_a_config_that_reads() {
+        let dir = std::env::temp_dir().join(format!("bt-config-channel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "port = 18000\ntoken = \"t\"\n").unwrap();
+        set_update_channel(&path, true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "port = 18000\ntoken = \"t\"\nupdate_channel = \"rc\"\n");
+        set_update_channel(&path, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "port = 18000\ntoken = \"t\"\n");
+        // A file that does not read is left alone, and the reason quotes
+        // nothing of it.
+        let broken = "token = \"s3cret\" trailing\n";
+        fs::write(&path, broken).unwrap();
+        let why = set_update_channel(&path, true).unwrap_err();
+        assert!(why.contains("not a valid config") && !why.contains("s3cret"), "{why}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        assert!(!path.with_extension("toml.new").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The parser quotes the line it could not read — with the token, if
     /// that is the line. What goes to a kept log quotes nothing.

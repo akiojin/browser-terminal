@@ -23,11 +23,14 @@
 //! * [`install`] — how this process was launched, the launch probe, and
 //!   the housekeeping the fixed launcher leaves to the product
 //! * [`launcher_swap`] — replacing the launcher's entry binaries
+//! * [`tray`] — the tray icon and its menu, in the product's own process
+//! * [`autostart`] — start at login: the registration of the fixed entry
 //!
 //! The fixed launcher itself is the crate `launcher`; what it shares with
 //! the product (the install layout, the selection record) is `install`.
 
 pub mod audit;
+pub mod autostart;
 pub mod config;
 pub mod coordinator;
 pub mod disk;
@@ -44,6 +47,7 @@ pub mod scrollback;
 pub mod server;
 pub mod store;
 pub mod transcript;
+pub mod tray;
 pub mod update;
 
 /// The version `/version` reports.

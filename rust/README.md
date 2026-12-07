@@ -763,6 +763,114 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
   restores from the store, and the run is closed as failed. None of this
   was tested by actually cutting power.
 
+## Tray and start at login (BT-005; Phase 3, Windows)
+
+The product puts up its own tray icon, from its own process: no helper
+process, no script, no script host (`tray-icon` + `muda`; FR-1, FR-2,
+NFR-1). `tray_enabled = false` in the config, or `BT_NO_TRAY` in the
+environment (anything but empty or `0`), starts none. A tray that cannot
+be shown is said on the console and is no reason not to serve.
+
+- **The menu** (`src/tray/model.rs`) is five groups of fixed items, as
+  the Node version has them since Issue #34: *update* / *Open in browser*,
+  *Copy token* / *Start server*, *Stop server* / *Start at login*,
+  *Developer mode* / *Quit*. The native menu is built once
+  (`src/tray/icon.rs`); a state change reaches it as changes to the items
+  that are there — a title, whether it can be picked, a check mark —
+  never as an item added, removed or rebuilt (FR-6, Issue #50). The update
+  item is therefore always there, first: "Check for updates", "Checking
+  for updates…", "Update available: v…", "Updating…".
+- **The badge** (FR-7): the icon is `assets/tray-icon-update.png` while an
+  update is offered, `assets/tray-icon.png` otherwise.
+- **The icon decides nothing** (FR-4). It reports the picked item; what
+  that leads to is in `src/tray/service.rs`, as a request to whoever owns
+  the thing — the coordinator and the update host (the very calls the
+  local endpoint makes), the config file, the registration for start at
+  login — and what the menu shows afterwards is read back from there.
+  A click flips a check mark by itself; it is put back to what is the case.
+- **An update picked in the menu never ends open sessions** (BT-004). With
+  tabs open the new version is staged and the item says "Update available:
+  v… (end N sessions first)"; where the way back to the previous version
+  would end, it points to the command line. Without tabs it is applied.
+  With the icon up, the channel is asked 30 seconds after the server
+  serves and every six hours (provisional values) — only then, and never
+  by a candidate on trial.
+- **Stop server / Start server.** Stop ends the serving exactly as Ctrl+C
+  does — the tabs are saved, the clients told, the shells ended, the port
+  given back — and keeps the process, its place as the install's host,
+  and the icon. Start is a fresh start from the same process: the tabs
+  are restored. A start that cannot begin (the port is taken, the config
+  does not read) says so and leaves the process stopped. Quit is Ctrl+C.
+- **Developer mode** is `update_channel = "rc"` in the config file: that
+  one line comes or goes, the rest of the file stays byte for byte
+  (`config::set_update_channel`), and the running update host asks the
+  new channel from then on.
+- **A candidate on trial has no tray** and looks for no update (FR-11;
+  BT-002 FR-18): its icon comes up when it is committed and serves — the
+  predecessor's goes when that process ends, a moment before or after.
+
+Start at login (`src/autostart.rs`): the user's `Run` key
+(`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value
+`browser-terminal` — the name the Node version used, so there is one
+registration, never two) holds the quoted path of the install's
+`btw.exe` and nothing else (FR-8, FR-9). The entry never moves and
+starts whatever version is selected, so an update has no reason to touch
+the registration and does not (AC-4). It is changed by two things only:
+"Start at login" in the menu, and
+
+```
+browser-terminal autostart            # autostart: on | off
+browser-terminal autostart on | off
+```
+
+(FR-10; from an installed copy — elsewhere there is no entry to register).
+`off` removes this install's registration and leaves another program's
+under the same name alone, saying so; `on` takes the name over.
+
+### Tests
+
+Unit tests: the menu model (every state: the same items in the same
+order), the native menu itself (built for real, taken through a round of
+every toggle and an update, and read back from the system after each
+step), the icons, the registration (under a registry key of the test's
+own, with an install path that holds a space and Japanese), the channel
+line, and what each pick leads to. Real binaries (`tests/update_e2e.rs`):
+
+| Check | Requirement |
+|---|---|
+| `autostart on` registers `"<install>\btw.exe"`; an update — candidate and all — leaves the value byte for byte; the new version reads it as its own and removes it | FR-8 – FR-11, AC-4 |
+| Stop: nobody answers, the process stays; the settings change meanwhile; Start: the same process serves the same tabs, each with a new shell; it is still the host; Quit ends it, also while stopped | FR-1, FR-3, FR-4 |
+| An update picked with tabs open stages and ends nothing, however often it is picked; without tabs it is applied | FR-4, BT-004 |
+
+Debug builds only: `BT_DEBUG_TRAY_PICKS=<file>` — every line appended to
+the file is an item's name, picked as if in the menu (a menu cannot be
+clicked from a test); `BT_DEBUG_AUTOSTART_KEY=<key under HKCU>` — where
+the registration goes instead of the `Run` key. `.cargo/config.toml` sets
+`BT_NO_TRAY` for `cargo test` and `cargo run`; to see the tray, start the
+built binary itself.
+
+### Open points (for the owner)
+
+- **Not checked on a real desktop by a person** — these are the phase's
+  exit: a round of the toggles with the eye on the menu (AC-1), the start
+  after a new login (AC-2, AC-6: Run key → `btw.exe` → the product with
+  no window, alive ten minutes after `btw.exe` ended), the badge as drawn
+  (AC-3), and an update with the icon up, including the moment one icon
+  goes and the other comes (AC-5). What was checked by machine is above.
+- Nothing writes the registration "at install" (FR-8) yet, because
+  nothing installs yet (see "Not in this slice"); until then it is
+  `autostart on` or the menu.
+- The update item is always shown (it checks when nothing is offered).
+  The Node version showed it only while an update was offered — by
+  hiding an item, which the fixed item set of FR-6 rules out here.
+- macOS and Linux: no icon and no start at login yet (LaunchAgent, the
+  PATH entry); the product serves without them and says so when asked.
+- The other verbs of the Node tray's command line (`status`, `open`,
+  `copy-token`, `start`, `stop`; BT-006 FR-8) are not there yet.
+- While stopped by the menu, the process answers no request: `update
+  status` from a command line finds nobody.
+- The first check's delay and the interval are provisional.
+
 ## Development-only flags
 
 - `--dev-trim-scrollback <cap>` — trim stdin to stdout and exit (parity check).
@@ -784,7 +892,7 @@ included.
 
 ## Not in this slice
 
-The tray and autostart, the two-sided launch record (BT-001
+The two-sided launch record (BT-001
 rules A–C) and the relay, installing (nothing creates the layout above
 outside the tests), trimming `launcher.log`, and the release pipeline (designed
 in `RELEASE-DESIGN.md`, not built).

@@ -223,12 +223,12 @@ The whole file runs in-process: it cuts `TERM-CORE` / `UI-HELPERS` out of `src/u
 
 ## 7. Other suites (one line each)
 
-- `tests/tray-cli.test.js` — out of scope: CLI/tray application host; BT-005 (Phase 3), CLI surface BT-006 FR-8.
-- `tests/tray-core.test.js` — out of scope: tray state machine; BT-005 (Phase 3).
-- `tests/tray-gui-startup.test.js` — out of scope: tray GUI startup; BT-005 (Phase 3).
-- `tests/tray-icons.test.js` — out of scope: tray icons; BT-005 (Phase 3).
-- `tests/tray-integration.test.js` — out of scope: tray + server in one process; BT-005 (Phase 3).
-- `tests/tray-protocol.test.js` — out of scope: tray helper protocol; BT-005 (Phase 3).
+- `tests/tray-cli.test.js` — not a harness check: the Rust product has `autostart [on|off]` (Rust tests: `autostart::tests`, `update_e2e` "start at login…"); the other verbs (BT-006 FR-8) are not there yet.
+- `tests/tray-core.test.js` — not a harness check: the menu's items and order are `tray::model::tests`; start at login is `autostart::tests`. The Node state machine around a separate server process has no counterpart (one process).
+- `tests/tray-gui-startup.test.js` — nothing maps: there is no helper to start (BT-005 FR-2); the icon coming up is `tray::icon::tests`.
+- `tests/tray-icons.test.js` — the same pictures (`assets/tray-icon*.png`), decoded in `tray::icon::tests`.
+- `tests/tray-integration.test.js` — not a harness check: tray + server in one process is `update_e2e` "the tray's stop and start…" and "an update picked in the tray…".
+- `tests/tray-protocol.test.js` — nothing maps: there is no helper protocol (BT-005 FR-2). Its group order (Issue #34) is `tray::model::tests`.
 - `tests/tray-update-inplace.test.js` — out of scope: in-place update via the tray; BT-002 (Phase 2).
 - `tests/update-core.test.js` — out of scope: updater; BT-002 (Phase 2).
 
