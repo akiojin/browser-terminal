@@ -11,7 +11,7 @@
 //! Start, Stop and Quit are the process's own business and are handled by
 //! whoever runs the server (`main`).
 
-use super::model::{ItemId, State, Update};
+use super::model::{self, ItemId, State, Update};
 use super::{desktop, Icon};
 use crate::autostart::{self, Place};
 use crate::config::{self, Config};
@@ -40,6 +40,10 @@ pub struct Service {
     state: Mutex<State>,
     icon: Mutex<Option<Icon>>,
     picks: mpsc::UnboundedSender<ItemId>,
+    /// DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_SHOWN=<file>`): the title of the
+    /// update item is written there whenever the menu is sent a state.
+    /// This is how a test reads the menu — there is no icon where tests run.
+    shown: Option<PathBuf>,
 }
 
 impl Service {
@@ -51,7 +55,8 @@ impl Service {
         if let Some(file) = std::env::var_os("BT_DEBUG_TRAY_PICKS").filter(|_| cfg!(debug_assertions)) {
             picks_from_file(file.into(), picks.clone());
         }
-        let service = Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks });
+        let shown = std::env::var_os("BT_DEBUG_TRAY_SHOWN").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
+        let service = Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks, shown });
         service.read_settings();
         (service, picked)
     }
@@ -71,6 +76,35 @@ impl Service {
         };
         if let Some(icon) = self.icon.lock().unwrap().as_ref() {
             icon.show(&state);
+        }
+        if let Some(file) = &self.shown {
+            let _ = std::fs::write(file, &model::items(&state)[0].title);
+        }
+    }
+
+    /// `alive` sessions are open now. Only the update that waits for the
+    /// sessions cares: its item says that number, and with none left the
+    /// update is offered as one that nothing is in the way of. Nothing is
+    /// applied from here — that takes a pick.
+    pub fn sessions_alive(&self, alive: usize) {
+        if !matches!(self.state().update, Update::Sessions { alive: shown, .. } if shown != alive) {
+            return;
+        }
+        self.change(|state| {
+            if let Update::Sessions { version, .. } = &state.update {
+                state.update = if alive == 0 { Update::Available(version.clone()) } else { Update::Sessions { version: version.clone(), alive } };
+            }
+        });
+    }
+
+    /// Count the open sessions again, if the update item says how many
+    /// are in the way. The item was right when it was picked; sessions
+    /// are closed and opened after that, and the number shown is to be
+    /// the one of now whenever the menu is opened.
+    pub async fn recount(&self, serving: &Serving) {
+        if matches!(self.state().update, Update::Sessions { .. }) {
+            let alive = serving.coordinator.list().await.iter().filter(|session| session.alive).count();
+            self.sessions_alive(alive);
         }
     }
 
@@ -166,12 +200,11 @@ impl Service {
             Some("confirm") => {
                 let version = first["version"].as_str().unwrap_or(&version).to_string();
                 let ticket = &first["ticket"];
-                let alive = ticket["sessions"].as_array().map_or(0, |sessions| sessions.iter().filter(|s| s["alive"] == true).count());
+                let alive = |ticket: &Value| ticket["sessions"].as_array().map_or(0, |sessions| sessions.iter().filter(|s| s["alive"] == true).count());
                 if first["fallback_stops"] == true {
                     (Update::Held { version, why: "confirm with: bt update apply".to_string() }, Ok(()))
                 } else if ticket["needs_confirmation"] == true {
-                    let why = format!("end {alive} session{} first", if alive == 1 { "" } else { "s" });
-                    (Update::Held { version, why }, Ok(()))
+                    (Update::Sessions { version, alive: alive(ticket) }, Ok(()))
                 } else {
                     let go_on = json!({ "version": version, "ticket": ticket["token"] });
                     let (_, second) = resident::apply(host, &serving.cfg, &serving.coordinator, &go_on).await;
@@ -179,7 +212,10 @@ impl Service {
                         // The server hands over now; it says how that ended.
                         Some("handing_over") => (Update::Applying(version), Ok(())),
                         // A session was opened in between.
-                        Some("confirm") => (Update::Held { version, why: "end the open sessions first".to_string() }, Ok(())),
+                        Some("confirm") => match alive(&second["ticket"]) {
+                            0 => (Update::Held { version, why: "end the open sessions first".to_string() }, Ok(())),
+                            alive => (Update::Sessions { version, alive }, Ok(())),
+                        },
                         _ => (offered(&version), Err(said(&second))),
                     }
                 }
@@ -235,7 +271,9 @@ impl Service {
             }
             ItemId::Update => match serving {
                 Some(serving) => match self.state().update {
-                    Update::Available(version) | Update::Held { version, .. } => self.apply(serving, version).await,
+                    Update::Available(version) | Update::Held { version, .. } | Update::Sessions { version, .. } => {
+                        self.apply(serving, version).await
+                    }
                     Update::UpToDate => {
                         self.check(serving).await;
                         Ok(())
@@ -383,6 +421,44 @@ mod tests {
         assert!(service.handle(ItemId::Open, None).await.is_err());
         service.handle(ItemId::Update, None).await.unwrap();
         assert_eq!(service.state().update, Update::Unavailable);
+    }
+
+    /// The number in "(end N sessions first)" is the number of sessions
+    /// open now, not the number when the item was picked: it follows the
+    /// sessions, and with none left the update is simply offered.
+    #[test]
+    fn the_sessions_in_the_way_are_counted_as_they_are_now() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        service.serving(true);
+        let held = |alive| Update::Sessions { version: "0.5.1".into(), alive };
+        service.change(|state| state.update = held(11));
+        service.sessions_alive(11);
+        assert_eq!(service.state().update, held(11));
+        service.sessions_alive(3);
+        assert_eq!(service.state().update, held(3));
+        assert_eq!(model::items(&service.state())[0].title, "Update available: v0.5.1 (end 3 sessions first)");
+        // One more was opened meanwhile.
+        service.sessions_alive(4);
+        assert_eq!(service.state().update, held(4));
+        // The last one is closed: nothing is in the way any more.
+        service.sessions_alive(0);
+        assert_eq!(service.state().update, Update::Available("0.5.1".into()));
+        assert_eq!(model::items(&service.state())[0].title, "Update available: v0.5.1");
+        // Only that state is the sessions' business.
+        for other in [
+            Update::Unavailable,
+            Update::UpToDate,
+            Update::Checking,
+            Update::Available("0.5.1".into()),
+            Update::Held { version: "0.5.1".into(), why: "confirm with: bt update apply".into() },
+            Update::Applying("0.5.1".into()),
+        ] {
+            service.change(|state| state.update = other.clone());
+            service.sessions_alive(0);
+            service.sessions_alive(5);
+            assert_eq!(service.state().update, other);
+        }
     }
 
     #[test]

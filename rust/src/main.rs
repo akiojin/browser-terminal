@@ -495,6 +495,12 @@ enum Stop {
 const CHECK_AFTER_START: std::time::Duration = std::time::Duration::from_secs(30);
 const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
+/// How often the open sessions are counted again while the update item
+/// says how many of them are in the way (only then: `Service::recount`).
+/// The menu has no "about to open" to count at, so the number is kept
+/// right at this pace instead.
+const RECOUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Serve, once: from reading the config to giving up the port. `resident`
 /// says what this process is in its install; a serving after the first
 /// (`resident.again` — the tray's "Start server") is an ordinary start
@@ -769,6 +775,18 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
             let can_update = serving_now.update.is_some();
             tray.serving(can_update);
+            if can_update {
+                // With or without the icon: what the item says is also
+                // what a pick is answered with.
+                let (tray, serving_now) = (tray.clone(), serving_now.clone());
+                tokio::spawn(async move {
+                    // Ends with the server: the coordinator's list is then empty for good.
+                    while tray.state().serving {
+                        tokio::time::sleep(RECOUNT_EVERY).await;
+                        tray.recount(&serving_now).await;
+                    }
+                });
+            }
             if !icon_wanted {
                 return;
             }

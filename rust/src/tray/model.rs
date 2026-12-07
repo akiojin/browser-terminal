@@ -81,9 +81,14 @@ pub enum Update {
     /// A newer version is offered. Picking the item applies it.
     Available(String),
     /// A newer version is offered, and applying it waits for something
-    /// the menu does not decide: open sessions that would be ended, or a
-    /// consent only the command line takes. Picking the item asks again.
+    /// the menu does not decide (a consent only the command line takes).
+    /// Picking the item asks again.
     Held { version: String, why: String },
+    /// A newer version is offered, and applying it would end the `alive`
+    /// open sessions — which the menu never does. The number is the one
+    /// of now: it follows the sessions (`Service::recount`), and with
+    /// none left this is `Available` again. Picking the item asks again.
+    Sessions { version: String, alive: usize },
     /// It is being applied.
     Applying(String),
 }
@@ -129,6 +134,9 @@ pub fn items(state: &State) -> Vec<Item> {
                     Update::Checking => ("Checking for updates…".to_string(), false, None),
                     Update::Available(version) => (format!("Update available: v{version}"), true, None),
                     Update::Held { version, why } => (format!("Update available: v{version} ({why})"), true, None),
+                    Update::Sessions { version, alive } => {
+                        (format!("Update available: v{version} (end {alive} session{} first)", if *alive == 1 { "" } else { "s" }), true, None)
+                    }
                     Update::Applying(_) => ("Updating…".to_string(), false, None),
                 },
                 ItemId::Open => ("Open in browser".to_string(), state.serving && state.has_config, None),
@@ -146,7 +154,7 @@ pub fn items(state: &State) -> Vec<Item> {
 
 /// The icon carries the update badge (FR-7): a newer version is offered.
 pub fn badge(state: &State) -> bool {
-    matches!(state.update, Update::Available(_) | Update::Held { .. })
+    matches!(state.update, Update::Available(_) | Update::Held { .. } | Update::Sessions { .. })
 }
 
 /// The items of `new` that differ from `old`: what has to be sent to the
@@ -191,7 +199,8 @@ mod tests {
             Update::UpToDate,
             Update::Checking,
             Update::Available("0.5.1".into()),
-            Update::Held { version: "0.5.1".into(), why: "end 2 sessions first".into() },
+            Update::Held { version: "0.5.1".into(), why: "confirm with: bt update apply".into() },
+            Update::Sessions { version: "0.5.1".into(), alive: 2 },
             Update::Applying("0.5.1".into()),
         ];
         for update in updates {
@@ -258,8 +267,13 @@ mod tests {
         assert_eq!(first(&state), ("Checking for updates…".to_string(), false, false));
         state.update = Update::Available("0.5.1".into());
         assert_eq!(first(&state), ("Update available: v0.5.1".to_string(), true, true));
-        state.update = Update::Held { version: "0.5.1".into(), why: "end 2 sessions first".into() };
+        state.update = Update::Held { version: "0.5.1".into(), why: "confirm with: bt update apply".into() };
+        assert_eq!(first(&state), ("Update available: v0.5.1 (confirm with: bt update apply)".to_string(), true, true));
+        // Open sessions in the way: how many there are now.
+        state.update = Update::Sessions { version: "0.5.1".into(), alive: 2 };
         assert_eq!(first(&state), ("Update available: v0.5.1 (end 2 sessions first)".to_string(), true, true));
+        state.update = Update::Sessions { version: "0.5.1".into(), alive: 1 };
+        assert_eq!(first(&state), ("Update available: v0.5.1 (end 1 session first)".to_string(), true, true));
         state.update = Update::Applying("0.5.1".into());
         assert_eq!(first(&state), ("Updating…".to_string(), false, false));
         state.update = Update::Unavailable;
