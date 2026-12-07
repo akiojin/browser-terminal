@@ -224,7 +224,7 @@ mod tests {
             &|s| s.rc = true,
             &|s| s.update = Update::Checking,
             &|s| s.update = Update::Available("0.5.1".into()),
-            &|s| s.update = Update::Held { version: "0.5.1".into(), why: "end 2 sessions first".into() },
+            &|s| s.update = Update::Sessions { version: "0.5.1".into(), alive: 2 },
             &|s| s.serving = false,
             &|s| s.update = Update::Unavailable,
             &|s| s.autostart = false,

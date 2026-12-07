@@ -750,6 +750,45 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
 }
 
+/// The update item says how many sessions are in the way — as many as are
+/// open now, not as many as there were when it was picked: the number
+/// follows the sessions without another pick, and with the last one
+/// closed the update is offered again, and a pick applies it.
+#[test]
+fn the_trays_count_of_sessions_in_the_way_follows_the_sessions() {
+    let world = World::new();
+    let picks = world.picks();
+    let shown = world.root.join("tray shown.txt");
+    let (mut host, before) = world
+        .host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_TRAY_SHOWN", shown.to_str().unwrap())]);
+    let item = || fs::read_to_string(&shown).unwrap_or_default().trim().to_string();
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let mut last = Instant::now() - Duration::from_secs(10);
+    wait_for("the item to say that two sessions are in the way", Duration::from_secs(60), || {
+        if last.elapsed() > Duration::from_secs(2) {
+            world.pick("update");
+            last = Instant::now();
+        }
+        item() == "Update available: v0.5.1 (end 2 sessions first)"
+    });
+    // No pick from here on: the item follows the sessions by itself.
+    let close = |id: &str| assert_eq!(world.request("DELETE", &format!("/sessions/{id}"), None).unwrap().status, 200);
+    close(&before[0].0);
+    wait_for("the item to say that one session is in the way", Duration::from_secs(10), || {
+        item() == "Update available: v0.5.1 (end 1 session first)"
+    });
+    close(&before[1].0);
+    wait_for("the item to offer the update with nothing in the way", Duration::from_secs(10), || item() == "Update available: v0.5.1");
+    // Nothing was applied meanwhile: that takes a pick.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(world.who().map(|(version, _)| version), Some(OLD.to_string()));
+    world.pick("update");
+    wait_for("the picked update to be applied", Duration::from_secs(120), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
+    world.wait_serving("0.5.1");
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+}
+
 /// BT-005 FR-4 and BT-004: an update picked in the tray is the request the
 /// local endpoint takes, with its rules. With tabs open it stages the new
 /// version and ends nothing — the menu has no "end my sessions"; without
