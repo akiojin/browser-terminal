@@ -1,0 +1,315 @@
+name: Release
+
+# What is published, and when (rust/RELEASE-DESIGN.md §2 – §5):
+#
+# - Every push to develop publishes a release candidate, vX.Y.Z-rc.N
+#   (a prerelease). X.Y.Z is rust/Cargo.toml's version; N is one more than
+#   the highest RC tag of that version. Once vX.Y.Z itself is tagged,
+#   develop stops producing RCs for it: raise Cargo.toml's version to
+#   start the next cycle.
+# - Pushing the tag vX.Y.Z publishes the release itself. The tag must be
+#   Cargo.toml's version.
+#
+# A release is the product for each target (a bare binary), one manifest
+# that lists them all, the manifest's detached signature, SHA256SUMS and
+# its detached signature. Installed products accept an update only when
+# the manifest is signed by a key built into them.
+#
+# The jobs: plan -> build (per target; no secret) -> sign (the only job
+# that reads the signing key) -> publish (draft, fetch back, check again,
+# then make it public).
+#
+# A pull request that changes the release pipeline runs plan and build
+# only (a rehearsal: nothing is signed with the real key, nothing is
+# published).
+on:
+  push:
+    branches: [develop]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/windows-system-dlls.txt
+      - rust/build.rs
+      - rust/rust-toolchain.toml
+      - rust/Cargo.toml
+      - rust/Cargo.lock
+      - rust/src/bin/**
+      - rust/src/update/publish.rs
+      - rust/src/update/manifest.rs
+
+# One release at a time: an RC's number is taken from the tags that
+# exist, so the run before must have published before the next one looks.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('release-rehearsal-{0}', github.ref) || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the version of this run
+        id: plan
+        shell: bash
+        run: |
+          BASE="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' rust/Cargo.toml | head -n 1)"
+          if [ -z "$BASE" ]; then
+            echo "::error::rust/Cargo.toml has no version of the form X.Y.Z"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            if [ "$VERSION" != "$BASE" ]; then
+              echo "::error::the tag is $GITHUB_REF_NAME, but rust/Cargo.toml's version is $BASE"
+              exit 1
+            fi
+            PRERELEASE=false
+          else
+            if git rev-parse -q --verify "refs/tags/v$BASE" >/dev/null; then
+              echo "::notice::v$BASE is released: no release candidate. Raise rust/Cargo.toml's version to start the next cycle."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # The highest N, not the count: a deleted tag must not make a
+            # number come twice.
+            MAX="$(git tag -l "v$BASE-rc.*" | sed -n "s/^v${BASE//./\\.}-rc\.\([1-9][0-9]*\)$/\1/p" | sort -n | tail -n 1)"
+            VERSION="$BASE-rc.$(( ${MAX:-0} + 1 ))"
+            PRERELEASE=true
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::this run makes v$VERSION from $GITHUB_SHA"
+
+  # The product for one target. No secret is in reach of this job: the
+  # manifest it makes and signs here is a rehearsal with a key made on the
+  # spot (it proves the pipeline for this target and is thrown away).
+  build:
+    name: build (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, test: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, test: true }
+          # Built on the arm64 runner; the tests are the arm64 row's.
+          - { target: x86_64-apple-darwin, os: macos-latest, test: false }
+          # The oldest Ubuntu runner there is: the lowest glibc.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, test: true }
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: the toolchain of rust-toolchain.toml, with this target
+        run: |
+          rustup show active-toolchain
+          rustup target add "$TARGET"
+      - name: cargo test
+        if: matrix.test
+        run: cargo test --locked
+      - name: build the product
+        env:
+          BT_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          BT_BUILD_COMMIT: ${{ github.sha }}
+          # Windows: the C runtime is linked in, so that the product needs
+          # no redistributable (BT-001 NFR-1).
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked --target "$TARGET" --bin browser-terminal
+      - name: the product under its release name
+        run: |
+          EXE=""; if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
+          mkdir -p ../dist
+          cp "target/$TARGET/release/browser-terminal$EXE" "../dist/browser-terminal-$VERSION-$TARGET$EXE"
+          echo "PRODUCT=../dist/browser-terminal-$VERSION-$TARGET$EXE" >> "$GITHUB_ENV"
+      - name: the product says the version and commit of this run
+        run: |
+          WANT="browser-terminal $VERSION ($GITHUB_SHA, $TARGET)"
+          GOT="$("$PRODUCT" --version)"
+          echo "$GOT"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::--version says \"$GOT\", expected \"$WANT\""
+            exit 1
+          fi
+      - name: the product imports system libraries only (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          $product = Get-ChildItem ..\dist\*.exe | Select-Object -First 1
+          $imports = & $dumpbin.FullName /dependents $product.FullName | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim().ToLowerInvariant() }
+          if (-not $imports) { Write-Output '::error::no import was read from the product'; exit 1 }
+          # What Windows itself provides. A C runtime that has to be
+          # installed (vcruntime*, msvcp*, ucrtbase, api-ms-win-crt-*) is
+          # not in this list.
+          $system = Get-Content ..\.github\windows-system-dlls.txt | Where-Object { $_ -and -not $_.StartsWith('#') }
+          $bad = @($imports | Where-Object { $_ -notin $system })
+          $imports | ForEach-Object { Write-Output "  $_" }
+          if ($bad.Count) { Write-Output "::error::the product imports $($bad -join ', '), not in .github/windows-system-dlls.txt"; exit 1 }
+      - name: rehearse the manifest and its signature with a key made here
+        run: |
+          cargo build --locked --bin bt-release
+          TOOL="target/debug/bt-release"
+          KEYFILE="$RUNNER_TEMP/rehearsal-key"
+          "$TOOL" keygen "$KEYFILE" > /dev/null
+          export BT_RELEASE_SIGNING_KEY="$(cat "$KEYFILE")"
+          PUBLIC="$("$TOOL" public-key | sed -n 's/^public key \([0-9a-f]\{64\}\).*/\1/p')"
+          mkdir "$RUNNER_TEMP/rehearsal"
+          cp "$PRODUCT" "$RUNNER_TEMP/rehearsal/"
+          "$TOOL" manifest "$RUNNER_TEMP/rehearsal" "$VERSION" "$GITHUB_SHA"
+          "$TOOL" sign "$RUNNER_TEMP/rehearsal" "$VERSION"
+          "$TOOL" verify "$RUNNER_TEMP/rehearsal" "$VERSION" --commit "$GITHUB_SHA" --key "$PUBLIC"
+          rm -f "$KEYFILE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: product-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The manifest and the signatures. The signing key is a secret of the
+  # `release` environment and this is the only job that names it. Nothing
+  # is cached and no action other than GitHub's own runs here.
+  sign:
+    name: sign
+    needs: [plan, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: release
+    outputs:
+      signed: ${{ steps.key.outputs.present }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: is there a signing key
+        id: key
+        env:
+          BT_RELEASE_SIGNING_KEY: ${{ secrets.BT_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -n "$BT_RELEASE_SIGNING_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "::error::the release environment has no BT_RELEASE_SIGNING_KEY: v$VERSION cannot be published"
+            exit 1
+          else
+            echo "::warning::the release environment has no BT_RELEASE_SIGNING_KEY: v$VERSION was built and rehearsed, and is not published"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.key.outputs.present == 'true'
+        with:
+          pattern: product-*
+          path: dist
+          merge-multiple: true
+      - name: the release tool
+        if: steps.key.outputs.present == 'true'
+        working-directory: rust
+        run: cargo build --locked --bin bt-release
+      - name: write the manifest
+        if: steps.key.outputs.present == 'true'
+        run: rust/target/debug/bt-release manifest dist "$VERSION" "$GITHUB_SHA"
+      - name: sign
+        if: steps.key.outputs.present == 'true'
+        env:
+          BT_RELEASE_SIGNING_KEY: ${{ secrets.BT_RELEASE_SIGNING_KEY }}
+        run: rust/target/debug/bt-release sign dist "$VERSION"
+      - name: check it with the keys built into the product
+        if: steps.key.outputs.present == 'true'
+        run: |
+          rust/target/debug/bt-release embedded-keys
+          rust/target/debug/bt-release verify dist "$VERSION" --commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.key.outputs.present == 'true'
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.key.outputs.present == 'true'
+        with:
+          name: release-tool
+          path: rust/target/debug/bt-release
+          if-no-files-found: error
+          retention-days: 1
+
+  # A draft first: nobody sees it (an installed product leaves drafts
+  # out). What was uploaded is fetched back and checked again, and only
+  # then is the release made public.
+  publish:
+    name: publish
+    needs: [plan, sign]
+    if: needs.sign.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-tool
+          path: tool
+      - name: a draft with the signed files
+        run: |
+          # A draft left by a run that stopped here is replaced. A public
+          # release of this tag is never touched.
+          if STATE="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$STATE" != "true" ]; then
+              echo "::error::$TAG is already published"
+              exit 1
+            fi
+            gh release delete "$TAG" --yes
+          fi
+          FLAGS=(--draft --title "$TAG" --target "$GITHUB_SHA" --notes "browser-terminal $VERSION, built from $GITHUB_SHA.")
+          if [ "$PRERELEASE" = "true" ]; then FLAGS+=(--prerelease); fi
+          gh release create "$TAG" "${FLAGS[@]}" dist/*
+      - name: fetch it back and check it again
+        run: |
+          chmod +x tool/bt-release
+          mkdir fetched
+          gh release download "$TAG" --dir fetched
+          tool/bt-release verify fetched "$VERSION" --commit "$GITHUB_SHA"
+      - name: make it public
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          echo "::notice::published $TAG"

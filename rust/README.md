@@ -725,9 +725,9 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
 
 ### Open points (for the owner)
 
-- No trusted key is built in yet (`update::build::EMBEDDED_KEYS` is
-  empty): a release build refuses every update until the release keys
-  exist (RELEASE-DESIGN.md).
+- The two release keys are built in (`update::build::EMBEDDED_KEYS`; see
+  Releases below). Where the spare key's private half is kept is the
+  owner's.
 - The observation times of the verdict (`update::verdict::TIMING`) and
   the permit's lifetime are provisional.
 - Fetching is implemented for Windows (WinHTTP); on other systems the
@@ -874,6 +874,80 @@ conformance harness (`node run.js`; on Linux and macOS with the `posix`
 suite), and on Windows the self-update checks that drive a browser
 (`cargo test --test update_e2e -- --ignored`). The `page` job runs the unit
 tests of the page's terminal emulator (`node tests/term-core.test.js`).
+
+The compiler is the one `rust-toolchain.toml` names.
+
+## Releases (RELEASE-DESIGN §2 – §5)
+
+`.github/workflows/release.yml` publishes:
+
+- on every push to `develop`, a release candidate `vX.Y.Z-rc.N` (a
+  prerelease). `X.Y.Z` is `Cargo.toml`'s version, N one more than the
+  highest RC tag of that version. Once `vX.Y.Z` is tagged, `develop` makes
+  no more RCs of it: raise `Cargo.toml`'s version to start the next cycle;
+- on a pushed tag `vX.Y.Z` (it must be `Cargo.toml`'s version), the release
+  itself, marked latest.
+
+A release holds the product for each target as a bare binary
+(`browser-terminal-<version>-<target>[.exe]`; Windows x86_64, macOS arm64
+and x86_64, Linux x86_64 gnu), one manifest listing them all
+(`browser-terminal-<version>.manifest.json`), its detached signature
+(`.sig`), `SHA256SUMS` (the products and the manifest, in the form
+`sha256sum -c` reads) and `SHA256SUMS.sig`.
+
+The version is given to the build, not written into `Cargo.toml`:
+`BT_RELEASE_VERSION=0.5.0-rc.3` (it must be `Cargo.toml`'s version or an RC
+of it — `build.rs` stops otherwise) and `BT_BUILD_COMMIT`. The product says
+both: `browser-terminal --version` prints
+`browser-terminal <version> (<commit>, <target>)` and starts nothing.
+
+The jobs:
+
+1. **plan** — the version of the run.
+2. **build**, per target, without any secret — `cargo test`, the release
+   build (Windows: C runtime linked in, and the imports checked against
+   `.github/windows-system-dlls.txt`), `--version` compared with the run's
+   version and commit, and a rehearsal of manifest, signature and check
+   with a key made on the spot and thrown away.
+3. **sign**, in the `release` environment — writes the manifest, signs it
+   and `SHA256SUMS` with the secret `BT_RELEASE_SIGNING_KEY`, and checks
+   the result with the keys built into the product (`EMBEDDED_KEYS` in
+   `src/update/build.rs`): what passes is what an installed product
+   accepts. Without the secret an RC run ends here with a warning and
+   publishes nothing; a tag run fails.
+4. **publish** — a draft release with exactly those files, fetched back and
+   checked again, then made public.
+
+`bt-release` (`src/bin/bt-release.rs`, over `src/update/publish.rs`) is the
+tool of steps 2 – 4; it is not shipped. Its checks are the updater's own
+(`manifest::verify_signature`, `manifest::parse`).
+
+```
+bt-release keygen <private-key-file>      a new key; prints the public key
+bt-release public-key                     of the key in BT_RELEASE_SIGNING_KEY
+bt-release embedded-keys                  the keys this build trusts
+bt-release manifest <dir> <version> <commit>
+bt-release sign <dir> <version>           key in BT_RELEASE_SIGNING_KEY
+bt-release verify <dir> <version> [--commit <c>] [--key <hex>]...
+```
+
+**The keys** (two: BT-002 FR-9). The private key is 32 random bytes in
+base64; it is never an argument and never printed. Both public keys are in
+`EMBEDDED_KEYS`:
+
+| | key id | private half |
+|---|---|---|
+| release key | `bdbc6b17610c1919` | the secret `BT_RELEASE_SIGNING_KEY` of the `release` environment; the workflow signs with it |
+| spare key | `e7c5caf8469fba03` | kept offline by the owner; signs only when the release key is lost or leaked |
+
+To replace a key: `cargo run --bin bt-release -- keygen <file outside the
+repository>`, put the file's one line into the secret (release key) or
+keep it offline (spare), and put the printed public key into
+`EMBEDDED_KEYS`. Installed products trust the keys they were built with,
+so a change of keys goes out in a release signed by a key they already
+trust (RELEASE-DESIGN §5.4). `bt-release public-key` (with the private key
+in `BT_RELEASE_SIGNING_KEY`) and `bt-release embedded-keys` print the keys
+to compare.
 
 ## Not in this slice
 

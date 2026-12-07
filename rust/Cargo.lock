@@ -125,6 +125,7 @@ dependencies = [
  "ed25519-dalek",
  "form_urlencoded",
  "gethostname",
+ "getrandom 0.3.4",
  "libc",
  "png",
  "serde",
