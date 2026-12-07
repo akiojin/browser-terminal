@@ -2,13 +2,12 @@
   "name": "bt-conformance",
   "private": true,
   "version": "0.0.0",
-  "description": "Conformance harness: the same checks against the Node server (reference) and the Rust server. Runs on Windows (PowerShell sessions) and on Linux / macOS (bash sessions).",
+  "description": "Conformance harness: black-box checks of the browser-terminal server (the Rust binary). Runs on Windows (PowerShell sessions) and on Linux / macOS (bash sessions).",
   "license": "MIT",
   "scripts": {
     "conformance": "node run.js",
     "protocol": "node run.js --only protocol",
     "ui": "node run.js --only ui",
-    "scrollback": "node run.js --only scrollback",
     "posix": "node run.js --only posix",
     "selftest": "node selftest.js"
   },

@@ -13,10 +13,6 @@
 //   R07  E2E: the page's connection breaks while its session prints; the
 //        page goes on without a replay and misses no line
 //   R08  stopping the server lets go of it; after the restart, a new attach
-//
-// The Node server knows none of this: it ignores `client`, `since` and
-// the acks, numbers nothing, and answers every connection with the hello
-// and the replay of the scrollback. Each check asserts that for it.
 'use strict';
 
 const crypto = require('crypto');
@@ -75,29 +71,12 @@ function bulk(s, obs, tag) {
   obs.input(`cd $env:BT_CONF_DIR; & '${process.execPath}' bulk-${tag}.js\r`);
 }
 
-const nodeNote = 'Node: no numbered stream — `client`, `since` and acks are ignored, every connection gets the hello and the replay';
-
-// What every check asserts of the Node server, with the client it opened.
-async function nodeIgnores(s, c, id, client) {
-  assertEq(streamFrom(c), null, 'Node: the first frame is not a "stream" frame');
-  ack(c, 1);
-  ack(c, 999999);
-  c.ws.terminate();
-  await sleep(500);
-  const again = await wsOpen(s, { session: id, client, since: 1 });
-  assert(await again.waitFor((x) => x.hello()), 'Node: no hello on the next connection');
-  assertEq([streamFrom(again), again.frames[0].kind, again.hello().id], [null, 'text', id], 'Node: the next connection is a new attach');
-  again.close();
-  return nodeNote;
-}
-
 const RESUME_CHECKS = [
   {
     id: 'R01', title: 'a connection breaks while its session prints more than the scrollback holds; the next connection of the same page (client id, the number of the last frame it has) goes on from there: no hello, no replay, and with the first connection\'s bytes exactly what a client that stayed connected got. A connection the page closed itself is not gone on from',
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
-      if (s.kind === 'node') { obs.close(); return nodeIgnores(s, c, id, client); }
       assertEq(c.frames[0], { kind: 'text', data: '{"type":"stream","from":0}', at: c.frames[0].at }, 'the first frame');
       assertEq(JSON.parse(c.frames[1].data).type, 'session', 'frame 1 is the hello');
       const cFrom = binLen(c);
@@ -145,7 +124,6 @@ const RESUME_CHECKS = [
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
-      if (s.kind === 'node') { obs.close(); return nodeIgnores(s, c, id, client); }
       for (let i = 0; i < 6; i++) await run(obs, `echo ('un'+'acked-${i}')`, `unacked-${i}`);
       await c.idle(1000);
       const all = numbered(c);
@@ -224,7 +202,6 @@ const RESUME_CHECKS = [
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
-      if (s.kind === 'node') { obs.close(); return nodeIgnores(s, c, id, client); }
       const cFrom = binLen(c);
       const oFrom = binLen(obs);
       obs.input(slowLines('to', 300, 'END-TO') + '\r');
@@ -261,7 +238,6 @@ const RESUME_CHECKS = [
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
-      if (s.kind === 'node') { obs.close(); return nodeIgnores(s, c, id, client); }
       const cFrom = binLen(c);
       const oFrom = binLen(obs);
       ack(c, numbered(c).length);
@@ -304,7 +280,6 @@ const RESUME_CHECKS = [
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
-      if (s.kind === 'node') { obs.close(); return nodeIgnores(s, c, id, client); }
       const cFrom = binLen(c);
       const oFrom = binLen(obs);
       ack(c, numbered(c).length);
@@ -350,7 +325,6 @@ const RESUME_CHECKS = [
     async run({ s }) {
       const client = newId();
       const { c, obs, id } = await pair(s, client);
-      if (s.kind === 'node') { obs.close(); return nodeIgnores(s, c, id, client); }
       ack(c, numbered(c).length);
       await sleep(200);
       c.ws.terminate();
@@ -420,13 +394,6 @@ const RESUME_CHECKS = [
         await sleep(1000);
         const nums = (await ui.allLines(page)).map((l) => /^pg-(\d+) k+$/.exec(l)).filter(Boolean).map((m) => Number(m[1]));
         assertEq(errors, [], 'page errors');
-        if (s.kind === 'node') {
-          // The reference replays its scrollback into a reset screen.
-          assertEq(streams, [], 'Node: "stream" frames');
-          assert(hellos >= 2, `Node: the page was attached anew (${hellos} hellos)`);
-          assertEq(nums[nums.length - 1], LINES - 1, 'Node: the last line is in the page');
-          return `${nodeNote}; the page shows ${nums.length} of ${LINES} lines after its reconnect`;
-        }
         assertEq(hellos, 1, 'hellos: the page was not attached anew');
         assert(streams.length >= 2 && streams[0] === 0 && streams[streams.length - 1] > 1, `the "stream" frames the page got: ${JSON.stringify(streams)}`);
         assert(acks >= 3, `the page sent ${acks} acks`);
@@ -444,12 +411,11 @@ const RESUME_CHECKS = [
   },
   {
     id: 'R08', title: 'stopping the server lets go of a client whose connection is broken: Ctrl+C with tens of MiB waiting for it on disk still exits 0, and no backlog file is left; after the restart its next connection is a new attach (hello, the capped replay)',
-    async run({ s }) {
-      const server = await startServer(s.kind, { ...RESUME_OPTS, restore: true });
+    async run() {
+      const server = await startServer({ ...RESUME_OPTS, restore: true });
       try {
         const client = newId();
         const { c, obs, id } = await pair(server, client);
-        if (s.kind === 'node') { obs.close(); return await nodeIgnores(server, c, id, client); }
         ack(c, numbered(c).length);
         await sleep(200);
         c.ws.terminate();
@@ -465,9 +431,9 @@ const RESUME_CHECKS = [
         const took = Date.now() - started;
         obs.ws.terminate();
         // The next server knows nothing of the client: a new attach.
-        const { kind, dir, port } = server;
+        const { dir, port } = server;
         await stopServer(server, { keep: true });
-        const next = await startServer(kind, { ...RESUME_OPTS, restore: true, dir, port });
+        const next = await startServer({ ...RESUME_OPTS, restore: true, dir, port });
         try {
           const c2 = await wsOpen(next, { session: id, client, since: had });
           assert(await c2.waitFor((x) => x.hello()), 'no hello after the restart');

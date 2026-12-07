@@ -1,4 +1,5 @@
-// End-to-end tests of the page in a real browser (`npm run test:e2e`).
+// End-to-end tests of the page in a real browser (`npm run test:e2e`),
+// against the Rust server built in rust/ (`cargo build` first).
 // They use the Chrome installed on the machine (no browser download);
 // set PW_CHANNEL to another channel ("msedge", "chromium") to change that.
 const { defineConfig } = require("@playwright/test");

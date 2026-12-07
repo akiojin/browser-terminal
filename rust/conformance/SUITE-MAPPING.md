@@ -1,17 +1,33 @@
-# Node suites → conformance harness: the mapping (BT-008 FR-10, FR-11)
+# Former Node suites → conformance harness: the mapping (BT-008 FR-10, FR-11)
 
-What each assertion group of the existing Node suites verifies, and where
-the same thing is verified against the Rust server. The four integration
-suites of the Node server (`server-api`, `session-features`,
-`session-persistence`, and the server part of `session-store`) are POSIX-only
-and skipped on win32; the harness runs on Windows against both servers.
+What each assertion group of the former Node implementation's suites
+verified, and where the same thing is verified against the Rust server.
+The Node implementation has been removed from the repository: the harness
+checks the Rust server only, and the `tests/…` files and line numbers of
+the Node suites named below are those of the last revision that had them.
+This file is the record that nothing those suites covered was dropped
+unnoticed. (The four integration suites of the Node server — `server-api`,
+`session-features`, `session-persistence`, and the server part of
+`session-store` — were POSIX-only and skipped on win32; the harness runs
+on Windows, Linux and macOS.)
 
 Classes: **H** a harness check (id); **U** a Rust unit test; **NA** not about
 the server core (Node-internal, page-only, or a later phase); **PART** partly
 covered — what is missing is in the note.
 
-Check ids: P/A/R `protocol.js`, X/T `persistence.js`, U `ui.js`, F
-`features.js`, W `shells.js`, H `heavy.js`, S `scrollback-parity.js`.
+Check ids: P/A/R `protocol.js`, X `persistence.js`, U `ui.js`, F
+`features.js` (with R01–R08 of `resume.js`), W `shells.js`, H `heavy.js`,
+O `posix.js`.
+
+Removed with the Node implementation, because they ran both servers side
+by side: S01 (scrollback trim parity of `src/scrollback.js` and the Rust
+binary — the cut point is now pinned by the `scrollback.rs` unit tests
+alone), T01/T02 (the store handed back and forth between the two servers)
+and T03 (a store with past sessions read by the Node server). What they
+showed of the Rust server alone is still checked: a store in the Node
+server's format is restored (the fixture of R01–R05 and X08), a store
+without `past_sessions` that holds an exited tab is restored (X03), and
+what a restored server saved is restored again (X07).
 
 ## Gaps found by the mapping, and what filled them
 
@@ -28,7 +44,7 @@ Check ids: P/A/R `protocol.js`, X/T `persistence.js`, U `ui.js`, F
 | 9 | OSC 7 → `{"type":"cwd"}` | F18 |
 | 10 | `/version` equals the build's version | F11 |
 | 11 | Small wire cases (wrong token on `/`, wrong methods, exec without a session, upgrade on another path, empty `session=`, name edge cases, DELETE by query token, malformed frames, abrupt disconnect, 20 KB frame, the console line) | F11, F12 |
-| 12 | POSIX only: login shell reads `~/.bash_profile`; cwd read back from the OS | filled — `posix.js`, run on Linux and macOS against both servers: O01 (login + interactive shell, the profile is read), O03 (cwd read back from the OS without OSC 7: the list, the message to attached clients, hello, the store), O04 (the store is mode 0600); and O02, O05–O08 beyond the Node suites (own terminal, the shell process ends with its session, output right before an exit, `$SHELL`, a shell that cannot be started) |
+| 12 | POSIX only: login shell reads `~/.bash_profile`; cwd read back from the OS | filled — `posix.js`, run on Linux and macOS: O01 (login + interactive shell, the profile is read), O03 (cwd read back from the OS without OSC 7: the list, the message to attached clients, hello, the store), O04 (the store is mode 0600); and O02, O05–O08 beyond the Node suites (own terminal, the shell process ends with its session, output right before an exit, `$SHELL`, a shell that cannot be started) |
 
 Beyond the Node suites (asked for by the task, not a port): the past-session
 transcript (F01, F02), the other Windows shells (W01–W08), large output, a
@@ -41,9 +57,8 @@ Still PART or open after this work:
 - config: missing config is created; token >= 32 hex; mode 0600; token authorizes (486-497) — NOT RUN by the harness: a start with no config would create one in the real config directory and bind 17337. Mode 0600 is POSIX-only and not set by Rust
 - shellArgs: login startup file is read (242-254) — Rust uses `-l -i` (pty/mod.rs:229); untested. NA on Windows
 
-Known FAILs the checks pin (see `../README.md`): #73 on Node (P12, U04,
-W02–W04, W06–W08); F16 on Node; H06 and H10 on both servers (the shared
-page and the marker bytes).
+Known FAILs the checks pin (see `../README.md`): H06 (the page, Issue
+#84) and H10 (the marker bytes, Issue #80).
 
 ## 1. tests/server-api.test.js
 
@@ -80,8 +95,8 @@ page and the marker bytes).
 | api: strips OSC-ST, charset, ESC-char -> "XYZW" (271-277) | stripAnsi families | U | `transcript.rs strips_what_the_node_server_strips` | |
 | sessions: cwd follows `cd /tmp` via OS readback (281-289) | /proc (Linux) / lsof (macOS) | NA/GAP | — | Rust has no OS readback (only OSC 7). Node has none on win32 either. Whether dropped on purpose for Linux/macOS: not determined |
 | sessions: OSC 7 pushes `{"type":"cwd","cwd":"/usr"}` to attached clients (295-298) | cwd message | H | F18 (wire, list, later hello, the page's label; unusable reports ignored); U `coordinator.rs an_osc7_report_updates_the_cwd_and_notifies_once`, `osc7.rs *` |  |
-| sessions: exited shell alive=false (302-311) | exit | H | P18 (Node: alive false; Rust: tab closed, past session) | intended difference BT-003 FR-32 |
-| api: exec on exited -> 410 (313) | | H | A05 (Node 410 `{"error":"session has exited"}`; Rust 404) | U `coordinator.rs exec_refuses_a_missing_or_exited_session` (410 path = shell ended by the product) |
+| sessions: exited shell alive=false (302-311) | exit | H | P18 (the tab is closed; a past session) | differs from the Node suite on purpose: BT-003 FR-32 |
+| api: exec on exited -> 410 (313) | | H | A05 (404: the exit closed the tab) | U `coordinator.rs exec_refuses_a_missing_or_exited_session` (410 path = shell ended by the product) |
 | kill: exited session destroyed 200, second 404 (314-317) | | H | P19 | |
 | ws: upgrade to `/nope?token=` never opens (322-329) | upgrade on unknown path | H | F11 |  |
 | ws: upgrade without token 401 (333-340) | | H | P06 | |
@@ -105,10 +120,10 @@ page and the marker bytes).
 | config: invalid TOML exits 1, log has `failed to load config` (504-507) |  | H | F14; U `config.rs invalid_toml_is_an_error` |  |
 | config: empty token exits 1, log has `empty token` (512-515) |  | H | F14; U `config.rs empty_or_missing_token_is_an_error` |  |
 | bind: second server on same port exits 1, `failed to bind` (520-526) |  | H | F14 | intended difference: Rust binds before it restores, so a refused start starts no shell (BT-006 FR-24) |
-| signal: SIGINT exits 0 (533-536) |  | H | F15 (Ctrl+C on the console), F16 (during a restore), F17 (with a stalled client under load); U `coordinator.rs shutdown_*` | Windows: Ctrl+C is delivered by `ctrl-c.ps1`. F16 is a known FAIL on Node |
+| signal: SIGINT exits 0 (533-536) |  | H | F15 (Ctrl+C on the console), F16 (during a restore), F17 (with a stalled client under load); U `coordinator.rs shutdown_*` | Windows: Ctrl+C is delivered by `ctrl-c.ps1` |
 | audit: custom relative `audit_log` honoured (541-551) |  | H | F09; U `audit.rs the_log_path_follows_the_config` |  |
-| scrollback: replay trimmed to cap; live saw more (640-655) | `scrollback_bytes = 300` | H | F09; S01; U `coordinator.rs the_replay_is_trimmed_at_a_parser_ground_point…` |  |
-| badshell: server starts; create 200; session alive=false; exec 410 (573-588) | `shell = "/nonexistent/bt-shell"` | H | F13 (wire and the page); U `coordinator.rs a_failed_spawn_*`, `conpty.rs a_missing_program_is_an_error_not_a_session` | intended difference on POSIX (Node: a session without a shell). On Windows the Node server answers 500 as well |
+| scrollback: replay trimmed to cap; live saw more (640-655) | `scrollback_bytes = 300` | H | F09; U `coordinator.rs the_replay_is_trimmed_at_a_parser_ground_point…` |  |
+| badshell: server starts; create 200; session alive=false; exec 410 (573-588) | `shell = "/nonexistent/bt-shell"` | H | F13 (wire and the page); U `coordinator.rs a_failed_spawn_*`, `conpty.rs a_missing_program_is_an_error_not_a_session` | differs from the Node suite on purpose: the session is refused (500 / `session_create_failed`), not created without a shell |
 | perf500: perf.log is a directory -> 500 (609-611) |  | H | F04 |  |
 | transcript: old entries trimmed past 4x cap (618-633) | `scrollback_bytes = 200` | H | F09; H01; U `transcript.rs the_oldest_entries_go_once_the_limit_is_passed` |  |
 
@@ -138,9 +153,9 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 | shellArgs: * (210-215) | spawn args | U+H | `pty/mod.rs powershell_gets_the_utf8_output_setting`, `cmd_gets_the_utf8_code_page`, `a_forward_slash_path_goes_onto_the_command_line_with_backslashes`; W01–W08 (Windows PowerShell 5.1, cmd.exe) | intended difference (#73, BT-006 FR-24) |
 | winShell: * (219-237), shell: bare name (361-367) | Windows shell resolution | U | `pty/mod.rs config_shell_wins_as_is`, `pwsh_is_preferred_then_powershell`, `falls_back_to_the_stock_location_then_the_bare_name` | |
 | shellArgs: login startup file is read (242-254) | bash `-l -i` reads ~/.bash_profile | GAP (POSIX only) | — | Rust uses `-l -i` (pty/mod.rs:229); untested. NA on Windows |
-| trim: * (259-290) | scrollback cut point | H+U | S01 (same cases); `scrollback.rs` (one test per case) | |
-| trim: replayed alt state / frame matches live (292-308) | trimmed bytes through TermCore | H (composed) | S01 proves identical bytes; the TermCore half is page-only | |
-| trim: irregular scanner paths (315-356) | DCS/SOS/PM/APC, charset, ESC #, doubled ESC, RIS, fallbacks, null/empty | H+U | S01; `scrollback.rs string_sequences_are_consumed_like_osc` … `empty_buffer_is_tolerated` | `null` buffer: JS-only |
+| trim: * (259-290) | scrollback cut point | U | `scrollback.rs` (one test per case) | |
+| trim: replayed alt state / frame matches live (292-308) | trimmed bytes through TermCore | U | `scrollback.rs` (the cut point); the TermCore half is page-only | |
+| trim: irregular scanner paths (315-356) | DCS/SOS/PM/APC, charset, ESC #, doubled ESC, RIS, fallbacks, null/empty | U | `scrollback.rs string_sequences_are_consumed_like_osc` … `empty_buffer_is_tolerated` | `null` buffer: JS-only |
 | integration: server started; idle timeout announced (406-408) | `idle_timeout_minutes = 0.05`; log `session idle timeout` | H (intended difference) | F06 | Rust announces nothing: it has no idle timeout (BT-006 FR-24 item 4) |
 | integration: /perf 401 / 200 / one line / server_ts / body kept / bad JSON 400 / nothing appended (412-435) | POST /perf | H | F03 |  |
 | integration: gate /?perf=1, /, /?perf=0, authorized /?perf=1 200 (441-454) | gate | H | P03; F05 (the page opened with `?perf=1` and the token) |  |
@@ -156,7 +171,7 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 |---|---|---|---|---|
 | rename: hello unnamed, shell-1 (147-148) | | H | P07 | |
 | rename: PATCH 200, trimmed, label unchanged (150-154) | | H | P17 | label-unchanged not asserted literally (P17 checks keys + user_name) |
-| rename: list shows user name (156-157) | | H | X03, T01/T02 | |
+| rename: list shows user name (156-157) | | H | X03 | |
 | rename: reattach hello carries the name (160-161) | | H | X04, R02 | only after a restart; same-run reattach: U `coordinator.rs` hello text |
 | rename: capped at 64 chars (165-167) |  | H | F11; U `restore.rs user_names_are_sanitized` |  |
 | rename: `""` clears to null (168-170) |  | H | F11; P17 |  |
@@ -173,7 +188,7 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 | persist: kill ok; killed session not resurrected (245-254) | | H | X01 (killed one not in store), X03 (restored list is exactly the two) | |
 | exited: exit recorded; restores as exited, no shell; scrollback replayed (274-290) | | H | X03, X05 | Rust: store planted (exit closes the tab there); U `a_tab_stored_as_exited_is_still_an_open_tab`, `a_session_restored_as_exited_starts_no_shell…` |
 | dangling: persisted stream ends inside an unterminated OSC; no marker before restart (430-448) | fixture | H | H09 (store fixture ending inside an OSC, a DCS in the alternate screen, a half-typed line) |  |
-| dangling: replayed; marker in raw replay; marker **renders** in TermCore(80,24) (451-462) | #53 | H | H09 (rendered by the real page); R02 | the marker's POSITION is the known FAIL H10 (both servers) |
+| dangling: replayed; marker in raw replay; marker **renders** in TermCore(80,24) (451-462) | #53 | H | H09 (rendered by the real page); R02 | the marker's POSITION is the known FAIL H10 (Issue #80) |
 | repaint: * (485-591) | #53 recurrence | H | H07 (cap-scale history, hard kill, the real page on real ConPTY, a further resize); X04, R02, R05 | AT-PTY-2 (BT-008 FR-13) |
 | clear: * (609-776) | #53 third round | H | H08 (two eras, a screen clear behind the first marker, the real page); X07 | AT-PTY-2 (BT-008 FR-13) |
 | ownline A: tail not newline-terminated; `partial + "\r\n\x07\x1b\\"`; marker renders alone on its line (853-889) | #59 | H | H09 (`half`: rendered alone on its row); R02, R03, X04 |  |
@@ -189,7 +204,7 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 |---|---|---|---|---|
 | name: * (34-42) | sanitizeUserName | U | `restore.rs user_names_are_sanitized`; P17 (`"  build\u0007 box "`) | |
 | cap: * (47-52) | capPersistScrollback 256 KiB | U | `restore.rs oversized_scrollback_is_cut_at_a_parser_ground_point`, `store.rs the_saved_scrollback_is_cut_by_the_scrollback_algorithm` | |
-| serialize / round-trip: * (57-82) | format | U+H | `store.rs the_file_is_written_as_the_node_server_writes_it`, `what_is_saved_reads_back`; X01 (keys, layout), T01/T02 | |
+| serialize / round-trip: * (57-82) | format | U+H | `store.rs the_file_is_written_as_the_node_server_writes_it`, `what_is_saved_reads_back`; X01 (keys, layout) | |
 | parse: corrupt / hostile (87-105) | drops bad records, re-sanitizes | U | `restore.rs an_unusable_store_gives_no_plan`, `malformed_records_are_dropped_not_fatal`, `base64_is_read_as_leniently_as_node_reads_it` | `""` and `{"sessions":"nope"}` not literal cases in Rust (`{"sessions":{}}` is) |
 | parse: sparse record defaults (107-113) | cwd null, alive true | U | `restore.rs plans_the_sessions_of_a_node_store`, `malformed_records_are_dropped_not_fatal` | missing-`alive` default seen only via `"alive":"no"` -> true |
 | save/load: * (118-142) | atomic save, no tmp, empty set, corrupt -> null | U+H | `store.rs a_save_keeps_the_previous_generation_and_leaves_no_tmp`, `a_missing_store_is_not_a_problem`, `reading_a_corrupt_store_changes_nothing_on_disk`; X02 | |
@@ -235,7 +250,7 @@ The whole file runs in-process: it cuts `TERM-CORE` / `UI-HELPERS` out of `src/u
 ## 8. Self-update (no Node counterpart)
 
 The Node server's updater (`tests/update-core.test.js`,
-`tests/tray-update-inplace.test.js`) replaces files in place and is a
+`tests/tray-update-inplace.test.js`) replaced files in place and was a
 different design; nothing of it maps. The Rust updater's checks are Rust
 tests, not harness checks, because they need an install directory, two
 versions of the product and a release service:
@@ -262,15 +277,14 @@ Across harness files / against Rust unit tests:
 - Bad JSON on `/api/sessions` and `/api/exec` -> 400: P21 (API off) and A05 (API on).
 - Token accepted three ways: P02 (/version) and A01 (/api/sessions).
 - Session object shape (`SESSION_KEYS`): P13, P17, A02.
-- hello(restored) -> one binary replay -> `replay_end` text: R02, X04, T01/T02 (`hop`); exactly-once: R05, X07.
-- Marker once / on its own line: R03, X04 (count), X07 (two after two restarts), T01/T02, T03.
-- Fresh shell works after restore: R04, X04, T01/T02.
-- Restored list keeps id/name/user_name/created_at: R01, X03, X08, T01/T02.
-- Exit -> exit note + (Rust) past session: P18, X01, A05, U12.
-- DELETE forgets a session: P19, X01, U13 (Node side).
-- Rename: P17, X01/X02 (status only), T hop 0.
+- hello(restored) -> one binary replay -> `replay_end` text: R02, X04; exactly-once: R05, X07.
+- Marker once / on its own line: R03, X04 (count), X07 (two after two restarts).
+- Fresh shell works after restore: R04, X04.
+- Restored list keeps id/name/user_name/created_at: R01, X03, X08.
+- Exit -> exit note + past session: P18, X01, A05, U12.
+- DELETE forgets a session: P19, X01.
+- Rename: P17, X01/X02 (status only).
 - Audit line format (`AUDIT_LINE`): P22, A06, X06 (and X08/X09 exact lines); the same lines in `store.rs the_outcome_lines_are_the_node_servers`.
 - Resize reaches the shell: P10, U06. Japanese output: P11/P12 vs U03/U04 (wire vs rendered).
 - Reattach replay: P14 (wire) vs U07 (rendered).
-- Scrollback trim cases: Node suite, `scrollback.rs` unit tests and S01 hold the same case list three times.
 - Corrupt store: X08/X09 vs `coordinator.rs a_corrupt_store_*` vs `store.rs` tests.

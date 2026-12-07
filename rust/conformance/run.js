@@ -1,12 +1,8 @@
-// Conformance run: every check against the Node server (reference) and the
-// Rust server, verdicts side by side.
+// Conformance run: every check against the server (the Rust binary built
+// in rust/target/debug).
 //
-//   node run.js                 everything, both servers
-//   node run.js --only protocol | persistence | ui | features | shells | heavy | scrollback | posix
-//   node run.js --server rust   only the Rust side (what CI runs on Windows:
-//                               the Node reference needs node-pty there and
-//                               stays local); the cross-implementation
-//                               checks are skipped
+//   node run.js                 everything
+//   node run.js --only protocol | persistence | ui | features | shells | heavy | posix
 //
 // Windows drives PowerShell sessions; Linux and macOS drive bash (lib.js,
 // `sh`). The `posix` suite — login shell, cwd read back from the OS, file
@@ -15,12 +11,11 @@
 // are left out of a POSIX run, and the report says so.
 //
 // Exit code 0 only when every verdict is the expected one. A check may
-// confirm a known bug of the reference server (its symptom, under its
-// precondition — see KnownIssue in lib.js); that is reported as
-// "FAIL (known)" and does not fail the run. Any other failure, on either
-// side, does. Exit code 2: the run itself broke (bad arguments, a server
-// or the browser did not start); whatever was collected is still written
-// to the report.
+// confirm a known, tracked defect (its symptom, under its precondition —
+// see KnownIssue in lib.js); that is reported as "FAIL (known)" and does
+// not fail the run. Any other failure does. Exit code 2: the run itself
+// broke (bad arguments, the server or the browser did not start); whatever
+// was collected is still written to the report.
 'use strict';
 
 const fs = require('fs');
@@ -28,8 +23,7 @@ const path = require('path');
 const { RUST_EXE, POSIX } = require('./lib');
 const { runProtocol } = require('./protocol');
 const { runUi } = require('./ui');
-const { runScrollbackParity } = require('./scrollback-parity');
-const { runPersistence, runRoundTrip, runPastDowngrade } = require('./persistence');
+const { runPersistence } = require('./persistence');
 const { runFeatures } = require('./features');
 const { runShells } = require('./shells');
 const { runHeavy } = require('./heavy');
@@ -39,52 +33,41 @@ const { runPosix } = require('./posix');
 const OUT_DIR = path.join(__dirname, 'out');
 
 function cell(r) {
-  if (!r || !r.verdict) return '—';
   if (r.verdict === r.expect) return r.verdict === 'PASS' ? 'PASS' : 'FAIL (known)';
   return r.verdict === 'PASS' ? 'PASS (unexpected)' : '**FAIL**';
 }
 
-function table(title, node, rust, everyNote = false) {
-  const lines = [`### ${title}`, '', '| # | Check | Node (reference) | Rust |', '|---|---|---|---|'];
-  for (const [i, n] of node.entries()) {
-    const r = rust[i];
-    lines.push(`| ${n.id} | ${n.title} | ${cell(n)} | ${cell(r)} |`);
-  }
+function table(title, results, everyNote = false) {
+  const lines = [`### ${title}`, '', '| # | Check | Verdict |', '|---|---|---|'];
+  for (const r of results) lines.push(`| ${r.id} | ${r.title} | ${cell(r)} |`);
   const notes = [];
-  for (const [i, n] of node.entries()) {
-    const r = rust[i];
-    for (const [who, x] of [['Node', n], ['Rust', r]]) {
-      if (x && x.detail && (everyNote || x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once|this server has no past sessions|shell pid|reopened as|2 tabs restored|login shell|cwd |sessions\.json |session_create_failed|no live session)/.test(x.detail))) {
-        notes.push(`- ${x.id} ${who}: ${x.detail.split('\n')[0]}`);
-      }
+  for (const x of results) {
+    if (x.detail && (everyNote || x.verdict !== x.expect || x.verdict === 'FAIL' || /^(printed|rendered|19 bytes|replay|"hello"|output after|503 x|200 at once|shell pid|reopened as|2 tabs restored|login shell|cwd |sessions\.json |session_create_failed)/.test(x.detail))) {
+      notes.push(`- ${x.id}: ${x.detail.split('\n')[0]}`);
     }
   }
   if (notes.length) lines.push('', ...notes);
   return lines.join('\n');
 }
 
-const SUITES = ['protocol', 'persistence', 'ui', 'features', 'shells', 'heavy', 'scrollback', 'posix'];
-const SERVERS = ['node', 'rust', 'both'];
+const SUITES = ['protocol', 'persistence', 'ui', 'features', 'shells', 'heavy', 'posix'];
 
 function usage(problem) {
-  console.error(`${problem}\nusage: node run.js [--only ${SUITES.join(' | ')}] [--server ${SERVERS.join(' | ')}]`);
+  console.error(`${problem}\nusage: node run.js [--only ${SUITES.join(' | ')}]`);
   process.exit(2);
 }
 
-// { only: the suite named by --only, or null for all; server: which side }.
-// Anything else is refused: a mistyped suite or server must not turn into
-// a run that checks nothing and exits 0.
+// { only: the suite named by --only, or null for all }. Anything else is
+// refused: a mistyped suite must not turn into a run that checks nothing
+// and exits 0.
 function parseArgs(argv) {
-  const opts = { only: null, server: 'both' };
+  const opts = { only: null };
   for (let i = 0; i < argv.length; i += 2) {
     const [flag, value] = [argv[i], argv[i + 1]];
     if (value === undefined) usage(`${flag} needs a value`);
     if (flag === '--only') {
       if (!SUITES.includes(value)) usage(`unknown suite: ${value}`);
       opts.only = value;
-    } else if (flag === '--server') {
-      if (!SERVERS.includes(value)) usage(`unknown server: ${value}`);
-      opts.server = value;
     } else {
       usage(`unexpected arguments: ${argv.join(' ')}`);
     }
@@ -100,7 +83,7 @@ function parseArgs(argv) {
 const WINDOWS_ONLY = ['features', 'shells', 'heavy'];
 
 async function main() {
-  const { only, server } = parseArgs(process.argv.slice(2));
+  const { only } = parseArgs(process.argv.slice(2));
   // Asked for by name where it cannot run: an error, not an empty green run.
   if (only === 'posix' && !POSIX) usage('the posix suite runs on Linux and macOS only');
   // Asked for by name where it cannot run: say so, instead of a run that
@@ -111,10 +94,7 @@ async function main() {
   }
   const skipped = [];
   const want = (name) => !only || only === name;
-  const kinds = server === 'both' ? ['node', 'rust'] : [server];
-  // Needed by the Rust side and by the scrollback parity (the Rust binary
-  // does the trimming); a Node-only run of the other suites does without.
-  if ((kinds.includes('rust') || want('scrollback')) && !fs.existsSync(RUST_EXE)) {
+  if (!fs.existsSync(RUST_EXE)) {
     console.error(`Rust server not built: ${RUST_EXE}\nRun \`cargo build\` in rust/ first.`);
     process.exit(2);
   }
@@ -141,19 +121,6 @@ async function main() {
     }
   };
 
-  if (want('scrollback')) await attempt('scrollback parity', async () => {
-    console.log('== scrollback trim parity (Node function vs Rust binary) ==');
-    const r = runScrollbackParity();
-    const ok = r.mismatches.length === 0;
-    console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${r.total - r.mismatches.length}/${r.total} inputs trimmed identically`);
-    for (const m of r.mismatches.slice(0, 10)) console.log('  MISMATCH', JSON.stringify(m));
-    sections.push(['### Scrollback trim parity', '',
-      `${r.total - r.mismatches.length}/${r.total} inputs cut identically by \`src/scrollback.js\` and the Rust binary ` +
-      `(${r.trimmed} were cut, ${r.overCap} kept more than the cap — alt-screen entry / sequence retention). ` +
-      `**${ok ? 'PASS' : 'FAIL'}**`].join('\n'));
-    all.push({ id: 'S01', verdict: ok ? 'PASS' : 'FAIL', expect: 'PASS', who: 'both' });
-  });
-
   for (const [name, title, runner] of [
     ['protocol', 'Protocol checks (HTTP + WebSocket, agent API, audit log)', runProtocol],
     ['persistence', 'Persistence and restore (the real store path, real restarts)', runPersistence],
@@ -171,62 +138,26 @@ async function main() {
       skipped.push(name);
       continue;
     }
-    const res = { node: [], rust: [] };
-    for (const kind of kinds) {
-      await attempt(`${name} (${kind} server)`, async () => {
-        console.log(`== ${name}: ${kind} server ==`);
-        res[kind] = await runner(kind, log);
-        // A suite asked for by name that ran nothing (BT_ONLY matched no
-        // check of it) is not a pass.
-        if (only && res[kind].length === 0) {
-          throw new Error(`no check of the ${name} suite was run` +
-            (process.env.BT_ONLY ? ` (BT_ONLY=${process.env.BT_ONLY} matches none)` : ''));
-        }
-        for (const r of res[kind]) all.push({ ...r, who: kind });
-      });
-    }
-    // With only one side collected, the table still shows it.
-    const rows = res.node.length ? res.node : res.rust;
-    if (rows.length) sections.push(table(title, rows.map((r, i) => res.node[i] || { ...r, verdict: null }), res.rust, ['features', 'shells', 'heavy'].includes(name)));
-
-    // The store across implementations (BT-003 NFR-2, BT-008 FR-15): needs both.
-    if (name === 'persistence' && server === 'both') await attempt('store round trip', async () => {
-      console.log('== persistence: the store across implementations ==');
-      const trips = [];
-      for (const [id, order] of [['T01', ['node', 'rust', 'node']], ['T02', ['rust', 'node', 'rust']]]) {
-        const r = await runRoundTrip(id, order, log);
-        trips.push(r);
-        all.push({ ...r, who: 'both' });
+    let results = [];
+    await attempt(name, async () => {
+      console.log(`== ${name} ==`);
+      results = await runner(log);
+      // A suite asked for by name that ran nothing (BT_ONLY matched no
+      // check of it) is not a pass.
+      if (only && results.length === 0) {
+        throw new Error(`no check of the ${name} suite was run` +
+          (process.env.BT_ONLY ? ` (BT_ONLY=${process.env.BT_ONLY} matches none)` : ''));
       }
-      // The store's addition (past sessions) in front of a reader that
-      // does not know it (BT-003 FR-28, AC-14).
-      const downgrade = await runPastDowngrade('T03', log);
-      trips.push(downgrade);
-      all.push({ ...downgrade, who: 'both' });
-      sections.push(['### Store round trip (Node and Rust on the same config directory)', '',
-        '| # | Check | Verdict |', '|---|---|---|',
-        ...trips.map((r) => `| ${r.id} | ${r.title} | ${cell(r)} |`),
-        ...trips.filter((r) => r.detail).map((r) => `- ${r.id}: ${r.detail.split('\n')[0]}`)].join('\n'));
+      all.push(...results);
     });
+    if (results.length) sections.push(table(title, results, ['features', 'shells', 'heavy'].includes(name)));
   }
 
   const unexpected = all.filter((r) => r.verdict !== r.expect);
-  const count = (who) => {
-    const mine = all.filter((r) => r.who === who);
-    return `${mine.filter((r) => r.verdict === 'PASS').length}/${mine.length} PASS`;
-  };
-  const both = all.filter((r) => r.who === 'both');
   const summary = [
-    kinds.includes('node')
-      ? `Node (reference): ${count('node')}` +
-        `, ${all.filter((r) => r.who === 'node' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`
-      : 'Node (reference): not run',
-    kinds.includes('rust')
-      ? `Rust: ${count('rust')}` +
-        `, ${all.filter((r) => r.who === 'rust' && r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`
-      : 'Rust: not run',
-    ...(both.length ? [`Node+Rust together: ${count('both')}`] : []),
-    unexpected.length ? `UNEXPECTED: ${unexpected.map((r) => `${r.id}(${r.who})`).join(', ')}` : 'no unexpected verdicts',
+    `${all.filter((r) => r.verdict === 'PASS').length}/${all.length} PASS` +
+      `, ${all.filter((r) => r.verdict === 'FAIL' && r.expect === 'FAIL').length} known FAIL`,
+    unexpected.length ? `UNEXPECTED: ${unexpected.map((r) => r.id).join(', ')}` : 'no unexpected verdicts',
     ...(skipped.length ? [`SKIPPED (Windows only): ${skipped.join(', ')}`] : []),
   ].join(' · ');
   const incomplete = runError

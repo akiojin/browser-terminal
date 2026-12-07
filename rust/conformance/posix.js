@@ -1,7 +1,7 @@
 // POSIX-only checks (Linux, macOS): what has no counterpart on Windows.
 //
 //   - the session shell is a login + interactive shell on a terminal of
-//     its own (the Node server's `-l -i`), started in the home directory;
+//     its own (`-l -i`), started in the home directory;
 //   - shell resolution: the config's `shell`, else $SHELL;
 //   - the cwd follows the shell without OSC 7: it is read back from the OS
 //     (the list, the message to attached clients, hello, the store);
@@ -97,7 +97,7 @@ const MAIN_CHECKS = [
       const before = cwdMessages(c).length;
       await runRaw(c, 'cd "$BT_CONF_DIR"/cwd-probe-日本 && echo \'CD\'\'done\'', 'CDdone');
       assert(!c.output().includes('\x1b]7;'), 'the shell sent OSC 7 (the check is about a shell that does not)');
-      // The Node server reads it on Linux as it lists; on macOS a moment later.
+      // It may be read a moment after the change, not at once.
       let listed = null;
       const deadline = Date.now() + 15000;
       while (Date.now() < deadline) {
@@ -162,9 +162,6 @@ const MAIN_CHECKS = [
       const text = stripAnsi(c.output());
       const [one, two, note] = [text.indexOf('TAIL-1'), text.indexOf('TAIL-2'), text.indexOf('[process exited]')];
       assert(one >= 0 && two > one && note > two, `TAIL-1, TAIL-2, then the exit note — got positions ${one}, ${two}, ${note}`);
-      // Leave nothing behind for the next group (the Node server keeps an
-      // exited session listed).
-      await request(s, 'DELETE', `/sessions/${c.hello().id}`);
       c.close();
     },
   },
@@ -190,39 +187,26 @@ const ENV_SHELL_CHECKS = [
 const BAD_SHELL = '/nonexistent/bt-conformance-shell';
 const BAD_SHELL_CHECKS = [
   {
-    id: 'O08', title: 'a shell that cannot be started: no live session, and the server keeps serving (Rust: a coded error, then close)',
+    id: 'O08', title: 'a shell that cannot be started: no session, a coded error, then close — and the server keeps serving',
     async run({ s }) {
       const c = await wsOpen(s, { session: 'new' });
-      if (s.kind === 'rust') {
-        assert(await c.waitFor((x) => x.closed, 10000), 'the socket was not closed');
-        assertEq(c.frames.map((f) => f.kind), ['text'], 'frames');
-        const err = JSON.parse(c.frames[0].data);
-        assertEq([err.type, err.code], ['error', 'session_create_failed'], 'the error');
-        assert(typeof err.message === 'string' && err.message.includes(BAD_SHELL), `the message names the shell: ${err.message}`);
-        assertEq(await sessions(s), [], 'no session was created');
-      } else {
-        // The reference keeps a session whose shell never ran (or ended at
-        // once); what matters here is that none is alive.
-        let list = [];
-        const deadline = Date.now() + 10000;
-        while (Date.now() < deadline) {
-          list = await sessions(s);
-          if (list.every((x) => !x.alive)) break;
-          await sleep(250);
-        }
-        assert(list.every((x) => !x.alive), `a session is alive without a shell: ${JSON.stringify(list)}`);
-      }
+      assert(await c.waitFor((x) => x.closed, 10000), 'the socket was not closed');
+      assertEq(c.frames.map((f) => f.kind), ['text'], 'frames');
+      const err = JSON.parse(c.frames[0].data);
+      assertEq([err.type, err.code], ['error', 'session_create_failed'], 'the error');
+      assert(typeof err.message === 'string' && err.message.includes(BAD_SHELL), `the message names the shell: ${err.message}`);
+      assertEq(await sessions(s), [], 'no session was created');
       c.close();
       const res = await request(s, 'GET', '/version');
       assertEq(res.status, 200, '/version after the failed start');
       assertEq((await res.json()).pid, s.child.pid, 'the same server process');
-      return s.kind === 'rust' ? 'session_create_failed, socket closed' : 'no live session (reference behaviour)';
+      return 'session_create_failed, socket closed';
     },
   },
 ];
 
-// Run every POSIX check against `kind`.
-async function runPosix(kind, log = console.log) {
+// Run every POSIX check.
+async function runPosix(log = console.log) {
   const results = [];
   const groups = [
     { checks: MAIN_CHECKS, opts: {} },
@@ -230,7 +214,7 @@ async function runPosix(kind, log = console.log) {
     { checks: BAD_SHELL_CHECKS, opts: { shell: BAD_SHELL } },
   ];
   for (const { checks, opts } of groups) {
-    const s = await startServer(kind, opts);
+    const s = await startServer(opts);
     try {
       results.push(...await runChecks(checks, { s }, log));
     } finally {
@@ -243,10 +227,9 @@ async function runPosix(kind, log = console.log) {
 module.exports = { runPosix, MAIN_CHECKS, ENV_SHELL_CHECKS, BAD_SHELL_CHECKS };
 
 if (require.main === module) {
-  const kind = process.argv[2] || 'rust';
-  runPosix(kind).then((results) => {
+  runPosix().then((results) => {
     const bad = results.filter((r) => r.verdict !== r.expect);
-    console.log(`${kind}: ${results.length - bad.length}/${results.length} as expected`);
+    console.log(`posix: ${results.length - bad.length}/${results.length} as expected`);
     process.exit(bad.length ? 1 : 0);
   }).catch((e) => { console.error(e); process.exit(2); });
 }

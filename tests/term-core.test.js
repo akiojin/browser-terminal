@@ -4,6 +4,10 @@ const fs = require("fs");
 const path = require("path");
 
 const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+// The bytes the server appends to a restored session's history
+// (`RESTORE_BOUNDARY` + `RESTORE_MARKER_TEXT` in rust/src/restore.rs).
+const RESTORE_MARKER = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r" +
+  "\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n";
 const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
 const end = html.indexOf("/* === TERM-CORE-END === */");
 if (begin < 0 || end < 0) { console.error("FAIL: TERM-CORE markers not found"); process.exit(1); }
@@ -998,7 +1002,6 @@ function splitAfter(s, marker) { // [through marker, rest]
 // close, alt-screen exit, scroll-region reset); these feeds pin
 // that the marker line is VISIBLE after each dangling state.
 {
-  const { RESTORE_MARKER } = require("../src/session-store");
   const dangling = {
     "unterminated OSC title": "PS> echo hi\r\nhi\r\nPS> \x1b]0;title from the dead shell",
     "unterminated OSC 7": "PS> \x1b]7;file://host/Users/x",
@@ -1043,7 +1046,6 @@ function splitAfter(s, marker) { // [through marker, rest]
 // pin both halves: an unsealed replay really does lose its tail to
 // a repaint (the bug), and a sealed replay survives it.
 {
-  const { RESTORE_MARKER } = require("../src/session-store");
   const repaint = (rows, prompt) => {
     let s = "\x1b[?25l\x1b[H";
     for (let r = 0; r < rows; r++) {
@@ -1108,7 +1110,6 @@ function splitAfter(s, marker) { // [through marker, rest]
   const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   const { SyncScan, planOutFeed } = new Function(html.slice(hBegin, hEnd) +
     "\nreturn { SyncScan, planOutFeed };")();
-  const { RESTORE_MARKER } = require("../src/session-store");
   const FEED_CAP = 64 * 1024, FEED_EXT = 64 * 1024;
 
   // A synchronous mirror of flushOutput's core loop: action chunks

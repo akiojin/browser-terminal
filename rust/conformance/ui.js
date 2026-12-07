@@ -5,10 +5,6 @@
 // U08 onwards: the session tabs and the past sessions (Issue #72; BT-003
 // FR-21..FR-33) — create, switch (with the input guard of Issue #78),
 // a shell that exits, close, reopen, delete, and a restart.
-// The Node server has no past sessions (the slice-2 protocol); there the
-// same checks assert that the page still works: the button is hidden, the
-// tab of an exited shell stays (marked exited), and the tab's × ends the
-// session through DELETE /sessions/:id.
 //
 // The Japanese checks compare the rendered string itself. Garbled output is
 // still valid UTF-8 (spike S5), so "it decoded" proves nothing.
@@ -144,10 +140,9 @@ async function assertShown(page, id, label, what) {
 }
 
 const openSessions = async (s) => (await request(s, 'GET', '/sessions')).json();
-// The past sessions the server lists; null when it has none of that (404).
+// The past sessions the server lists.
 async function pastSessions(s) {
   const res = await request(s, 'GET', '/past-sessions');
-  if (res.status === 404) { await res.arrayBuffer(); return null; }
   assertEq(res.status, 200, 'GET /past-sessions');
   return (await res.json()).sessions;
 }
@@ -213,11 +208,6 @@ async function waitPastDialog(page, pred, timeoutMs = 15000) {
   throw new CheckError(`the Past sessions dialog never got there: ${JSON.stringify(last)}`);
 }
 
-// A server without past sessions (the Node server: the slice-2 protocol).
-// The page must still work there: the button is hidden, the × ends the
-// session through DELETE /sessions/:id.
-const NO_PAST = 'this server has no past sessions (slice-2 protocol): the page hides the button and × ends the session for good';
-
 const UI_CHECKS = [
   {
     id: 'U01', title: 'the page opens with the token and creates a session',
@@ -259,11 +249,10 @@ const UI_CHECKS = [
   },
   {
     id: 'U04', title: 'Japanese (UTF-8 bytes from a native program, #73) renders as the exact string',
-    // Known Issue #73 on the Node server: the console output code page
-    // stays as it finds it, and the bytes are decoded as CP932 on a
-    // Japanese system. What counts as that known FAIL is decided in
-    // checkIssue73.
-    async run({ page, s }) {
+    // Issue #73: where the console output code page stays as the server
+    // finds it, the bytes are decoded as CP932 on a Japanese system. The
+    // server sets it to UTF-8; what is asserted is in checkIssue73.
+    async run({ page }) {
       const exec = async (command, tag, after) => {
         // Rows are the whole screen; each tag is used once, so the marker
         // row identifies this command's output.
@@ -273,7 +262,7 @@ const UI_CHECKS = [
         assert(got, `the command did not complete: ${command}`);
         return got;
       };
-      return (await checkIssue73(s.kind, exec, JP_TEXT)).replace(/^printed/, 'rendered row');
+      return (await checkIssue73(exec, JP_TEXT)).replace(/^printed/, 'rendered row');
     },
   },
   {
@@ -289,19 +278,40 @@ const UI_CHECKS = [
   {
     id: 'U06', title: 'resizing the window resizes the shell',
     async run({ page }) {
+      // The page takes a new window size after a debounce, and the shell
+      // after the page's message: neither is waited for by a fixed time
+      // (a slow runner was seen to take longer than any that was tried).
+      // The grid is read once it has stopped changing, and the shell is
+      // asked until it says that size.
+      const grid = () => page.evaluate(() => ({ cols: term.cols, rows: term.rows }));
+      const settled = async (differentFrom) => {
+        const deadline = Date.now() + 15000;
+        let last = await grid(), since = Date.now();
+        while (Date.now() < deadline) {
+          await sleep(100);
+          const now = await grid();
+          if (now.cols !== last.cols || now.rows !== last.rows) { last = now; since = Date.now(); }
+          const changed = !differentFrom || now.cols !== differentFrom.cols || now.rows !== differentFrom.rows;
+          if (changed && Date.now() - since >= 700) return now;
+        }
+        return last;
+      };
+      const shellSays = async (tag, size) => {
+        const want = `${tag}=${size.cols};${tag}h=${size.rows}`;
+        for (let n = 0; n < 5; n++) {
+          await type(page, `echo ('${tag}='+[Console]::WindowWidth+';${tag}h='+[Console]::WindowHeight)`);
+          if (await waitRows(page, (x) => x.includes(want), 4000)) return;
+        }
+        assert(false, `no row "${want}"`);
+      };
+      const before = await grid();
       await page.setViewportSize({ width: 1500, height: 900 });
-      await sleep(600); // the page debounces its resize message
-      const wide = await page.evaluate(() => ({ cols: term.cols, rows: term.rows }));
-      await type(page, "echo ('W='+[Console]::WindowWidth+';H='+[Console]::WindowHeight)");
-      const want = `W=${wide.cols};H=${wide.rows}`;
-      assert(await waitRows(page, (x) => x.includes(want)), `no row "${want}"`);
+      const wide = await settled(before);
+      await shellSays('W', wide);
       await page.setViewportSize({ width: 900, height: 600 });
-      await sleep(600);
-      const small = await page.evaluate(() => ({ cols: term.cols, rows: term.rows }));
+      const small = await settled(wide);
       assert(small.cols < wide.cols && small.rows < wide.rows, `the grid shrank: ${JSON.stringify([wide, small])}`);
-      await type(page, "echo ('w2='+[Console]::WindowWidth+';h2='+[Console]::WindowHeight)");
-      const want2 = `w2=${small.cols};h2=${small.rows}`;
-      assert(await waitRows(page, (x) => x.includes(want2)), `no row "${want2}"`);
+      await shellSays('w2', small);
       return `${wide.cols}x${wide.rows} -> ${small.cols}x${small.rows}`;
     },
   },
@@ -309,7 +319,7 @@ const UI_CHECKS = [
     id: 'U07', title: 'reopening the session reattaches: the replay restores the earlier output',
     async run({ page, s, id }) {
       // Not page.reload(): the page drops the token from the address bar,
-      // so a plain reload lands on the token form (on both servers).
+      // so a plain reload lands on the token form.
       await page.goto(`${s.base}/?token=${s.token}&session=${id}`);
       await page.waitForFunction((want) => typeof sessionId !== 'undefined' && sessionId === want && ws && ws.readyState === 1,
         id, { timeout: 30000 });
@@ -324,8 +334,8 @@ const UI_CHECKS = [
       assert(lines.includes(`[${JP_TEXT}]`), 'the Japanese line is back after reopening');
       // How often the line shows is reported, not asserted: the earlier
       // window resizes made ConPTY repaint the screen into the stream, so
-      // the replay legitimately carries the line more than once — on both
-      // servers alike. The side-by-side report shows the two counts.
+      // the replay legitimately carries the line more than once. The
+      // report shows the count.
       return `"hello" lines after the replay: ${count(lines, 'hello')}`;
     },
   },
@@ -463,18 +473,6 @@ const UI_CHECKS = [
       await page.click('#termwrap');
       assert(await waitRows(page, (r) => r.some((l) => PROMPT_RE.test(l))), 'no shell prompt in the third tab');
       await type(page, 'exit');
-      if ((await pastSessions(s)) === null) {
-        // The slice-2 protocol: the session stays listed, exited, and so
-        // does its tab — until its × ends it for good.
-        const list = await waitTabs(page, (t) => t.length === 3 && t[2].state === 'exited');
-        assertEq(list.map((t) => [t.id, t.text, t.state]),
-          [[id, 'shell-1', 'live'], [id2, 'shell-2', 'live'], [ctx.id3, 'shell-3 (exited)', 'exited']], 'the tab bar');
-        assertEq((await openSessions(s)).map((x) => [x.id, x.alive]), [[id, true], [id2, true], [ctx.id3, false]], 'the sessions the server has');
-        await closeTab(page, ctx.id3);
-        await waitTabs(page, (t) => t.length === 2 && t[1].active);
-        await attached(page, id2);
-        return 'this server keeps the tab of an exited shell, marked exited (slice-2 protocol); its × ends it';
-      }
       // Without a reload, and without waiting for the list poll to notice.
       const list = await waitTabs(page, (t) => t.length === 2, 4000);
       assertEq(list.map((t) => [t.id, t.text, t.state, t.active]),
@@ -518,10 +516,6 @@ const UI_CHECKS = [
 
       const past = await pastSessions(s);
       const button = await page.evaluate(() => !document.getElementById('past').hidden);
-      if (past === null) {
-        assertEq(button, false, 'the Past sessions button on a server without past sessions');
-        return NO_PAST;
-      }
       assertEq(button, true, 'the Past sessions button is shown');
       assertEq(past.map((x) => [x.id, x.name]), [[id2, 'shell-2'], [id3, 'shell-3']], 'past sessions, the most recently closed first');
       assert(past[0].bytes > 0 && past[0].closed_at && past[0].created_at && past[0].last_active_at,
@@ -543,8 +537,7 @@ const UI_CHECKS = [
   },
   {
     id: 'U14', title: 'past sessions: the dialog lists the closed sessions with their names and times, with Reopen and Delete',
-    async run({ page, s, id2, id3 }) {
-      if ((await pastSessions(s)) === null) return NO_PAST;
+    async run({ page, id2, id3 }) {
       await page.click('#past');
       const dlg = await waitPastDialog(page, (d) => d.open && d.rows.length === 2);
       assertEq(dlg.rows.map((r) => [r.id, r.name, r.buttons]),
@@ -562,7 +555,6 @@ const UI_CHECKS = [
     id: 'U15', title: 'past sessions: Reopen brings the scrollback back as a new tab with a fresh shell, the marker once on its own line',
     async run(ctx) {
       const { page, s, id, id2, id3 } = ctx;
-      if ((await pastSessions(s)) === null) { ctx.reopened = null; return NO_PAST; }
       await page.click(`#pastlist .prow[data-id="${id2}"] .preopen`);
       ctx.reopened = await attached(page, null, id);
       assert(![id, id2, id3].includes(ctx.reopened), `the reopened tab has an id of its own (got ${ctx.reopened})`);
@@ -592,7 +584,6 @@ const UI_CHECKS = [
     id: 'U16', title: 'past sessions: Delete removes a past session for good — on the second click, not the first; the focus stays with the dialog',
     async run(ctx) {
       const { page, s, id, id3, reopened } = ctx;
-      if ((await pastSessions(s)) === null) return NO_PAST;
       await closeTab(page, reopened);
       await waitTabs(page, (t) => t.length === 1);
       assertEq((await pastSessions(s)).map((x) => x.id), [reopened, id3], 'past sessions after closing the reopened tab');
@@ -650,23 +641,17 @@ const UI_CHECKS = [
       await runInTab(page, "echo ('clo'+'sed')", 'closed');
       await closeTab(page, closed);
       await waitTabs(page, (t) => t.length === 2);
-      const hadPast = (await pastSessions(ctx.s)) !== null;
-      if (hadPast) {
-        const saved = await pollFor(() => readStore(ctx.s.dir),
-          (st) => (st.store.past_sessions || []).some((r) => r.id === closed), 10000);
-        assert(saved.ok, 'the closed session was not saved as a past session');
-      } else {
-        const saved = await pollFor(() => readStore(ctx.s.dir), (st) => !st.sessions.some((r) => r.id === closed), 10000);
-        assert(saved.ok, 'the closed session is still in the store');
-      }
+      const saved = await pollFor(() => readStore(ctx.s.dir),
+        (st) => (st.store.past_sessions || []).some((r) => r.id === closed), 10000);
+      assert(saved.ok, 'the closed session was not saved as a past session');
       const names = (await openSessions(ctx.s)).map((x) => x.name);
       assertEq((await openSessions(ctx.s)).map((x) => x.id), [id, ctx.keep], 'the open tabs before the restart');
 
       // A hard kill and a new process on the same directory and port: the
       // product ends the shells here, not their users — the tabs stay.
-      const { kind, dir, port } = ctx.s;
+      const { dir, port } = ctx.s;
       await stopServer(ctx.s, { keep: true });
-      ctx.s = await startServer(kind, { dir, port });
+      ctx.s = await startServer({ dir, port });
       const s = ctx.s;
       assertEq(s.startup.firstList.map((x) => [x.id, x.name, x.alive]), [[id, names[0], true], [ctx.keep, names[1], true]],
         'the first list /sessions served after the restart');
@@ -688,12 +673,9 @@ const UI_CHECKS = [
       await sleep(1500);
       const markers = count(await allLines(page), RESTORE_LINE);
 
+      // Kept across the restart — as a past session, with no shell (and
+      // GET /past-sessions still answers 200: pastSessions asserts it).
       const past = await pastSessions(s);
-      // The same answer as before the restart: a server that kept past
-      // sessions must still have them (and say so), not a 404.
-      assertEq(past !== null, hadPast, 'GET /past-sessions is answered after the restart as it was before');
-      if (past === null) return `2 tabs restored (restore marker lines rendered: ${markers}); the closed session is gone (slice-2 protocol)`;
-      // Kept across the restart — as a past session, with no shell.
       assertEq(past.map((x) => x.id), [closed], 'past sessions after the restart');
       await page.click('#past');
       const dlg = await waitPastDialog(page, (d) => d.open && d.rows.length === 1);
@@ -726,14 +708,12 @@ const UI_CHECKS = [
       await runInTab(page, "echo ('aga'+'in')", 'again');
       // The last tab's shell exits: the same empty state, by the other way.
       await type(page, 'exit');
-      if ((await pastSessions(s)) !== null) {
-        await waitTabs(page, (t) => t.length === 0, 6000);
-        await page.waitForFunction(() => sessionId === null && ws === null, null, { timeout: 5000 });
-        assert(await waitRows(page, (r) => r.some((l) => l.startsWith('No open session.')), 5000),
-          'the screen says there is no open session after the exit');
-        await sleep(6000);
-        assertEq(await openSessions(s), [], 'the sessions the server has after the last shell exited');
-      }
+      await waitTabs(page, (t) => t.length === 0, 6000);
+      await page.waitForFunction(() => sessionId === null && ws === null, null, { timeout: 5000 });
+      assert(await waitRows(page, (r) => r.some((l) => l.startsWith('No open session.')), 5000),
+        'the screen says there is no open session after the exit');
+      await sleep(6000);
+      assertEq(await openSessions(s), [], 'the sessions the server has after the last shell exited');
       return `no session, then ${list[0].text}`;
     },
   },
@@ -745,10 +725,10 @@ const UI_CHECKS = [
   },
 ];
 
-// Run every UI check against `kind`.
-async function runUi(kind, log = console.log) {
+// Run every UI check.
+async function runUi(log = console.log) {
   // `ctx.s` is replaced when a check restarts the server (U17).
-  const ctx = { s: await startServer(kind) };
+  const ctx = { s: await startServer() };
   let browser;
   try {
     browser = await launchBrowser();
@@ -759,7 +739,7 @@ async function runUi(kind, log = console.log) {
     const results = await runChecks(UI_CHECKS, ctx, log);
     try {
       fs.mkdirSync(OUT_DIR, { recursive: true });
-      await page.screenshot({ path: path.join(OUT_DIR, `ui-${kind}.png`) });
+      await page.screenshot({ path: path.join(OUT_DIR, 'ui.png') });
     } catch (_) { /* evidence only */ }
     return results;
   } finally {
@@ -776,10 +756,9 @@ module.exports = {
 };
 
 if (require.main === module) {
-  const kind = process.argv[2] || 'rust';
-  runUi(kind).then((results) => {
+  runUi().then((results) => {
     const bad = results.filter((r) => r.verdict !== r.expect);
-    console.log(`${kind}: ${results.length - bad.length}/${results.length} as expected`);
+    console.log(`ui: ${results.length - bad.length}/${results.length} as expected`);
     process.exit(bad.length ? 1 : 0);
   }).catch((e) => { console.error(e); process.exit(2); });
 }

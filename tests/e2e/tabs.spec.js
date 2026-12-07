@@ -1,4 +1,5 @@
-// The session tabs in a real browser, against the Node server (or the Rust one):
+// The session tabs in a real browser, against the Rust server (built in
+// rust/: `cargo build`; BT_E2E_SERVER names another binary):
 //  - going back to a tab shows its screen at once, as it was left, and the
 //    screen is never emptied and built again on the page;
 //  - what the session printed meanwhile is there after the switch;
@@ -28,10 +29,10 @@ test.beforeAll(async () => {
   const port = await freePort();
   const cfg = path.join(tmp, "config.toml");
   fs.writeFileSync(cfg, `port = ${port}\ntoken = "${TOKEN}"\nbind = "127.0.0.1"\npersist_sessions = false\n`);
-  // The Node server, or (BT_E2E_SERVER=<path to browser-terminal>) the Rust one: the page is the same.
-  const rust = process.env.BT_E2E_SERVER;
-  const [program, args] = rust ? [rust, ["--config", cfg]] : [process.execPath, [path.join(__dirname, "..", "..", "src", "server.js"), "--config", cfg]];
-  server = spawn(program, args, {
+  const built = path.join(__dirname, "..", "..", "rust", "target", "debug", process.platform === "win32" ? "browser-terminal.exe" : "browser-terminal");
+  const program = process.env.BT_E2E_SERVER || built;
+  if (!fs.existsSync(program)) throw new Error(`the server is not built: ${program} (run \`cargo build\` in rust/, or set BT_E2E_SERVER)`);
+  server = spawn(program, ["--config", cfg], {
     env: { ...process.env, HOME: tmp, BT_NO_TRAY: "1" }, cwd: tmp, stdio: "ignore",
   });
   base = `http://127.0.0.1:${port}`;

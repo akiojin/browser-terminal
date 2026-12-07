@@ -1,7 +1,6 @@
-// Feature checks: what the existing Node suites verified beyond the wire
-// protocol and the store (BT-008 FR-10/FR-11), and what the Rust server
-// adds — each against whichever server `kind` names, the regular path, the
-// irregular ones, and through the real page where a page is involved.
+// Feature checks: what the server does beyond the wire protocol and the
+// store (BT-008 FR-10/FR-11) — the regular path, the irregular ones, and
+// through the real page where a page is involved.
 //
 //   F01-F02  the agent API reads a past session's transcript (Issue #82)
 //   F03-F05  POST /perf and perf.log (BT-006 FR-15)
@@ -10,10 +9,6 @@
 //   F14-F17  the process: a refused start, Ctrl+C, Ctrl+C during a restore
 //   F19      leftover backlog files of a killed server (BT-006 FR-25)
 //   R01-R08  delivery that goes on across a broken connection (BT-006 FR-26; resume.js)
-//
-// Where the two servers differ ON PURPOSE the check says so in its title
-// and asserts each side's own behaviour; the list of those differences is
-// in rust/README.md.
 'use strict';
 
 const fs = require('fs');
@@ -22,14 +17,13 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const {
   REPO, sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, readStore, readAudit, pollFor, backlogBytes,
-  assert, assertEq, runChecks, CheckError, KnownIssue,
+  assert, assertEq, runChecks, CheckError,
 } = require('./lib');
 const { run, AUDIT_LINE } = require('./protocol');
 const ui = require('./ui');
 const { RESUME_CHECKS, RESUME_OPTS } = require('./resume');
 
 const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
-const IDLE_NOTE = '\r\n\x1b[33m[session closed: idle timeout]\x1b[0m\r\n';
 const STOPPED_NOTE = '\r\n\x1b[33m[session closed: server stopped]\x1b[0m\r\n';
 const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/;
 const TRANSCRIPT_KEYS = ['session', 'name', 'seq', 'alive', 'text'];
@@ -69,9 +63,9 @@ async function transcriptWhen(s, id, pred, what, timeoutMs = 30000) {
 
 // A hard kill and a new process on the same directory and port.
 async function restart(ctx) {
-  const { kind, dir, port } = ctx.s;
+  const { dir, port } = ctx.s;
   await stopServer(ctx.s, { keep: true });
-  ctx.s = await startServer(kind, { dir, port });
+  ctx.s = await startServer({ dir, port });
   return ctx.s;
 }
 
@@ -93,9 +87,8 @@ const TRANSCRIPT_CHECKS = [
       const sent = await exec(s, id, 'exit');
       assertEq(sent.status, 200, 'exec exit');
       const held = sent.body.seq;
-      // (The reference does not put its exit note into the transcript;
-      // the Rust server's kept history ends with it.)
-      const note = s.kind === 'rust' ? '[process exited]' : 'exit';
+      // The kept history ends with the exit note.
+      const note = '[process exited]';
       // The newest seq the session was seen to have while it was alive: an
       // agent may hold that one instead of the one `exit` was accepted with.
       let newestAlive = held;
@@ -113,12 +106,7 @@ const TRANSCRIPT_CHECKS = [
       assertEq((await transcript(s, id, after.seq)).body.text, '', 'since = the newest entry reads nothing');
       assertEq((await transcript(s, id, 999999)).body.text, '', 'since far ahead reads nothing');
       ctx.after = after;
-      if (s.kind === 'node') {
-        // The reference keeps the session listed as exited; typing is 410.
-        assertEq((await exec(s, id, 'x')).status, 410, 'exec into the exited session');
-        return `Node: still listed, exited; transcript seq ${after.seq}`;
-      }
-      // Rust: the exit closed the tab (BT-003 FR-32). It is a past session,
+      // The exit closed the tab (BT-003 FR-32). It is a past session,
       // read-only: nothing can be typed, nothing lists it as a session.
       assertEq((await exec(s, id, 'x')).status, 404, 'exec into the past session');
       assertEq((await (await request(s, 'GET', '/api/sessions')).json()).map((x) => x.id), [], '/api/sessions');
@@ -140,14 +128,9 @@ const TRANSCRIPT_CHECKS = [
     },
   },
   {
-    id: 'F02', title: 'past-session transcript: a closed tab reads the same way; it survives a restart; deleted or reopened, the id is gone (Rust). Node: a deleted session is 404',
+    id: 'F02', title: 'past-session transcript: a closed tab reads the same way; it survives a restart; deleted or reopened, the id is gone',
     async run(ctx) {
       const { id, after } = ctx;
-      if (ctx.s.kind === 'node') {
-        assertEq((await request(ctx.s, 'DELETE', `/sessions/${id}`)).status, 200, 'DELETE');
-        assertEq((await transcript(ctx.s, id)).status, 404, 'transcript of the deleted session');
-        return 'Node: no past sessions; a deleted session has no transcript';
-      }
       // A tab closed by the user while its shell runs.
       const other = await (await request(ctx.s, 'POST', '/api/sessions', { body: { name: 'closed-live' } })).json();
       assertEq((await exec(ctx.s, other.id, "echo ('li'+'ve-'+(7*6))")).status, 200, 'exec');
@@ -199,16 +182,16 @@ function perfLines(file) {
   return text.split('\n').filter((l) => l !== '');
 }
 
-// Where each server writes perf.log: the Node server into its working
-// directory; the Rust server into the config directory (BT-006 FR-15).
-const perfLog = (s) => path.join(s.kind === 'rust' ? s.dir : s.cwd, 'perf.log');
-const otherPerfLog = (s) => path.join(s.kind === 'rust' ? s.cwd : s.dir, 'perf.log');
+// Where perf.log is written: the config directory (BT-006 FR-15) — not
+// the working directory, where the former Node implementation put it.
+const perfLog = (s) => path.join(s.dir, 'perf.log');
+const otherPerfLog = (s) => path.join(s.cwd, 'perf.log');
 
 const post = (s, p, body, opts = {}) => request(s, 'POST', p, { body, ...opts });
 
 const PERF_CHECKS = [
   {
-    id: 'F03', title: 'POST /perf: token, 64 KiB limit, a JSON object only; one stamped line per accepted snapshot — in the config directory (Rust, BT-006 FR-15) / the working directory (Node)',
+    id: 'F03', title: 'POST /perf: token, 64 KiB limit, a JSON object only; one stamped line per accepted snapshot — in the config directory (BT-006 FR-15)',
     async run({ s }) {
       const before = (await (await request(s, 'GET', '/sessions')).json()).length;
       assertEq((await post(s, '/perf', { kind: 'bt-perf' }, { auth: 'none' })).status, 401, 'without the token');
@@ -231,8 +214,7 @@ const PERF_CHECKS = [
       const lines = perfLines(perfLog(s));
       assert(lines, `no perf.log at ${perfLog(s)}`);
       assertEq(lines.length, 2, 'lines in perf.log');
-      assertEq(perfLines(otherPerfLog(s)), null,
-        s.kind === 'rust' ? 'nothing is written into the working directory' : 'nothing is written into the config directory');
+      assertEq(perfLines(otherPerfLog(s)), null, 'nothing is written into the working directory');
       const one = JSON.parse(lines[0]);
       assertEq(Object.keys(one), ['server_ts', 'kind', 'renders', 'feeds'], 'the stamp first, then the body in its order');
       assert(RFC3339.test(one.server_ts), `server_ts is a local RFC 3339 time: ${one.server_ts}`);
@@ -242,7 +224,7 @@ const PERF_CHECKS = [
       assertEq([two.server_ts, two.z, two.a, two.note], ['mine', 1, '日本語 テスト', 'two\nlines'], 'values, Japanese and a line break included');
       assert(fs.readFileSync(perfLog(s), 'utf8').endsWith('\n'), 'every line ends with a line feed');
       assertEq((await (await request(s, 'GET', '/sessions')).json()).length, before, 'no session was started for any of it');
-      return `2 lines in ${s.kind === 'rust' ? 'the config directory' : 'the working directory'}`;
+      return '2 lines in the config directory';
     },
   },
   {
@@ -317,15 +299,16 @@ const PERF_CHECKS = [
 
 // --- F06: the idle timeout is not part of 0.5.0 --------------------------------
 
-// Owner's decision of 2026-12-05 (BT-003 FR-34, BT-006 FR-24): the Rust
-// server has no idle timeout. The key may be in a config file the Node
-// server wrote; it is read past. 0.05 minutes = 3 s for the reference.
+// Owner's decision of 2026-12-05 (BT-003 FR-34, BT-006 FR-24): the server
+// has no idle timeout. The key may be in a config file written for the
+// former Node implementation, which closed a session after that long
+// without output; it is read past. 0.05 minutes = 3 s.
 const IDLE_CONFIG = ['idle_timeout_minutes = 0.05'];
 const IDLE_MS = 3000;
 
 const IDLE_CHECKS = [
   {
-    id: 'F06', title: 'idle_timeout_minutes is set: the Rust server has no idle timeout (not in 0.5.0, BT-003 FR-34) — a silent session, on the wire and in the page, stays open, nothing is announced, noted or logged. Node (reference): closes it',
+    id: 'F06', title: 'idle_timeout_minutes is set: the server has no idle timeout (not in 0.5.0, BT-003 FR-34) — a silent session, on the wire and in the page, stays open, nothing is announced, noted or logged',
     async run({ s, browser }) {
       const c = await wsOpen(s, {});
       await c.waitFor((x) => x.hello());
@@ -333,15 +316,6 @@ const IDLE_CHECKS = [
       await run(c, "echo ('id'+'le-'+(6*7))", 'idle-42');
       await c.idle(800);
       const quietFrom = c.lastFrameAt;
-      if (s.kind === 'node') {
-        assert(outputHas(s, 'session idle timeout: 0.05 minute(s)'), `the timeout is announced at start: ${s.output()}`);
-        assert(await c.waitFor((x) => x.closed, 15000), 'the reference never closed the silent session');
-        const waited = Date.now() - quietFrom;
-        assert(waited >= IDLE_MS - 200, `closed after only ${waited} ms of quiet (timeout ${IDLE_MS} ms)`);
-        assert(c.output().endsWith(IDLE_NOTE), 'the last output is the note');
-        assertEq((await (await request(s, 'GET', '/sessions')).json()).map((x) => x.id), [], '/sessions');
-        return `Node: closed and discarded after ${waited} ms of quiet`;
-      }
       // The page, on a session of its own, left alone just the same.
       const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
       const page = await context.newPage();
@@ -351,7 +325,7 @@ const IDLE_CHECKS = [
         await page.goto(`${s.base}/?token=${s.token}`);
         const own = await ui.attached(page, null, null);
         await ui.runInTab(page, "echo ('pa'+'ge-'+(6*7))", 'page-42');
-        // Four timeouts long, well past the reference's sweep.
+        // Four timeouts long.
         await sleep(4 * IDLE_MS);
         assertEq(c.closed, false, 'the silent session\'s socket is still open');
         assert(Date.now() - quietFrom >= 4 * IDLE_MS, 'the session was silent for four timeouts');
@@ -371,7 +345,7 @@ const IDLE_CHECKS = [
         assert(lines.includes('page-42') && !lines.some((l) => l.includes('idle timeout')), 'the page shows its history and no note');
         assertEq(errors, [], 'page errors');
         assertEq((await request(s, 'DELETE', `/sessions/${own}`)).status, 200, 'clean up');
-        return `Rust: two silent sessions (wire, page) stayed open for ${Date.now() - quietFrom} ms with idle_timeout_minutes = 0.05`;
+        return `two silent sessions (wire, page) stayed open for ${Date.now() - quietFrom} ms with idle_timeout_minutes = 0.05`;
       } finally {
         await context.close();
       }
@@ -441,16 +415,15 @@ const NO_PERSIST_CHECKS = [
       const info = await interruptServer(ctx.s);
       assertEq(info && info.code, 0, 'exit code of the graceful stop');
       assert(planted.equals(fs.readFileSync(file)), 'the store file changed at shutdown');
-      const { kind, dir, port } = ctx.s;
-      ctx.s = await startServer(kind, { dir, port });
+      const { dir, port } = ctx.s;
+      ctx.s = await startServer({ dir, port });
       assertEq(ctx.s.startup.firstList, [], 'nothing comes back at the next start');
       assert(planted.equals(fs.readFileSync(file)), 'the store file changed at the next start');
     },
   },
 ];
 
-function buildVersion(kind) {
-  if (kind === 'node') return JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')).version;
+function buildVersion() {
   return /^version\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(REPO, 'rust', 'Cargo.toml'), 'utf8'))[1];
 }
 
@@ -467,7 +440,7 @@ function upgradeStatus(s, p) {
 
 const WIRE_CHECKS = [
   {
-    id: 'F11', title: 'small wire cases of the Node suites: wrong token on /, wrong methods, exec without a session, an upgrade on another path, an empty session=, name edge cases, DELETE by query token, /version is the build\'s version',
+    id: 'F11', title: 'small wire cases: wrong token on /, wrong methods, exec without a session, an upgrade on another path, an empty session=, name edge cases, DELETE by query token, /version is the build\'s version',
     async run({ s }) {
       assert(outputHas(s, 'agent API: enabled'), 'the console says the agent API is on');
       const wrong = await request(s, 'GET', '/', { auth: 'Bearer wrong' });
@@ -478,7 +451,7 @@ const WIRE_CHECKS = [
       assertEq((await request(s, 'POST', '/api/exec', { body: { command: 'true' } })).status, 404, 'exec without `session`');
       assertEq((await request(s, 'GET', '/sessions')).status, 200, 'the server is fine');
       const version = await (await request(s, 'GET', '/version')).json();
-      assertEq(version.version, buildVersion(s.kind), '/version is the version this build was made from');
+      assertEq(version.version, buildVersion(), '/version is the version this build was made from');
 
       const up = await upgradeStatus(s, `/nope?token=${s.token}`);
       assert(up !== 101, `an upgrade on /nope must not open (answered ${up})`);
@@ -619,26 +592,10 @@ const CWD_CHECKS = [
 
 const BAD_SHELL_CHECKS = [
   {
-    id: 'F13', title: 'a shell that cannot be started: the server starts and stays up; a new session is refused with the reason (Rust: 500 / session_create_failed, the page shows it) — Node: a session without a shell',
+    id: 'F13', title: 'a shell that cannot be started: the server starts and stays up; a new session is refused with the reason (500 / session_create_failed, the page shows it)',
     async run({ s, browser }) {
       assertEq((await request(s, 'GET', '/version')).status, 200, 'the server serves');
       const res = await request(s, 'POST', '/api/sessions', { body: { name: 'x' } });
-      if (s.kind === 'node' && res.status === 200 && process.platform !== 'win32') {
-        // Where its PTY library forks first (POSIX), the reference creates
-        // the session and finds out afterwards. On Windows it refuses at
-        // once, as the Rust server does everywhere.
-        const made = await res.json();
-        const deadline = Date.now() + 10000;
-        let dead = false;
-        while (!dead && Date.now() < deadline) {
-          const list = await (await request(s, 'GET', '/api/sessions')).json();
-          dead = list.some((x) => x.id === made.id && x.alive === false);
-          if (!dead) await sleep(200);
-        }
-        assert(dead, 'the session never showed as not alive');
-        assertEq((await exec(s, made.id, 'x')).status, 410, 'exec into it');
-        return 'Node: a session without a shell (alive false, exec 410)';
-      }
       assertEq(res.status, 500, 'POST /api/sessions');
       const reason = (await res.json()).error;
       assert(/^spawn shell failed: /.test(reason), `the reason: ${reason}`);
@@ -766,7 +723,6 @@ const PROCESS_CHECKS = [
   {
     id: 'F14', title: 'a start that must be refused exits 1 with the reason and changes nothing: invalid TOML, an empty token, a port already taken',
     async run({ s }) {
-      const kind = s.kind;
       const plant = (dir) => fs.writeFileSync(path.join(dir, 'sessions.json'), manyFixture(2));
       const cases = [
         ['invalid TOML', { rawConfig: 'this is = = not toml =\n' }, 'failed to load config'],
@@ -776,24 +732,15 @@ const PROCESS_CHECKS = [
       ];
       const notes = [];
       for (const [what, opts, message] of cases) {
-        const refused = await startServer(kind, { wait: false, prepare: plant, ...opts });
+        const refused = await startServer({ wait: false, prepare: plant, ...opts });
         try {
           const info = await ended(refused);
           assert(info, `${what}: the process did not end:\n${refused.output()}`);
           assertEq(info.code, 1, `${what}: exit code`);
           assert(refused.output().includes(message), `${what}: the output names the reason (${message}): ${refused.output()}`);
           await noChildren(refused, what);
-          if (kind === 'node' && message === 'failed to bind') {
-            // The reference restores before it binds: by the time the
-            // start is refused it has started shells and written the audit
-            // line. The Rust server binds first (BT-003 FR-8) — asserted
-            // below. Here only: the stored sessions are still there.
-            const st = readStore(refused.dir);
-            assertEq(st && st.sessions.map((r) => r.id), ['feed0001', 'feed0002'], `${what}: the stored sessions`);
-            notes.push(`${what} (Node restores before binding)`);
-            continue;
-          }
-          // Nothing was restored, moved or written: the store is as planted.
+          // Nothing was restored, moved or written: the store is as planted
+          // (the server binds before it restores, BT-003 FR-8).
           assertEq(fs.readFileSync(path.join(refused.dir, 'sessions.json'), 'utf8'), manyFixture(2), `${what}: the store`);
           assertEq(dirListing(refused.dir), ['config.toml', 'jp.txt', 'sessions.json'], `${what}: the config directory`);
           notes.push(what);
@@ -834,11 +781,8 @@ const PROCESS_CHECKS = [
         assertEq(binary[binary.length - 1].data.toString('utf8'), STOPPED_NOTE, `${who}: the last output is the note`);
       }
       const stopped = readAudit(s.dir).filter((l) => l.text === 'session closed: server stopped');
-      // (The reference ends before its audit lines for the stop are
-      // written; the Rust server lets the disk thread finish first.)
-      if (s.kind === 'rust') {
-        assertEq(stopped.map((l) => [l.session, l.via]), [['shell-1', 'server'], ['second', 'server']], 'the audit lines');
-      }
+      // (The disk thread finishes before the server ends: the lines are there.)
+      assertEq(stopped.map((l) => [l.session, l.via]), [['shell-1', 'server'], ['second', 'server']], 'the audit lines');
       const st = readStore(s.dir);
       assert(st, 'the store is not readable after the stop');
       assertEq(st.sessions.map((r) => [r.id, r.user_name, r.alive]), [[id, 'kept-tab', true], [other.hello().id, null, true]], 'the final snapshot');
@@ -854,8 +798,8 @@ const PROCESS_CHECKS = [
       assert(!alive, `the session's shell (pid ${shellPid}) outlived the server`);
 
       // The next start: both tabs are back, each with a shell.
-      const { kind, dir, port } = s;
-      ctx.s = await startServer(kind, { dir, port });
+      const { dir, port } = s;
+      ctx.s = await startServer({ dir, port });
       assertEq(ctx.s.startup.firstList.map((x) => [x.id, x.user_name, x.alive]),
         [[id, 'kept-tab', true], [other.hello().id, null, true]], 'the restored tabs');
       const back = await wsOpen(ctx.s, { session: id });
@@ -868,15 +812,13 @@ const PROCESS_CHECKS = [
     },
   },
   {
-    id: 'F16', title: 'Ctrl+C in the middle of a restore (6 sessions), at three moments, and in bursts (during the restore and after it): exit 0, the store whole, every session still a tab, no shell left behind; the next start restores all six. (Rust: the Ctrl+C is seen to arrive while sessions still answer 503. Node restores before it listens: its earliest moment is the listening line)',
-    async run({ s }) {
-      const kind = s.kind;
+    id: 'F16', title: 'Ctrl+C in the middle of a restore (6 sessions), at three moments, and in bursts (during the restore and after it): exit 0, the store whole, every session still a tab, no shell left behind; the next start restores all six. (The Ctrl+C is seen to arrive while sessions still answer 503)',
+    async run() {
       const ids = [1, 2, 3, 4, 5, 6].map((i) => `feed000${i}`);
       let dir;
       let port;
       let server = null;
       const notes = [];
-      const known = [];
       try {
         // [delay after the listening line, how many Ctrl+C, the gap between them]
         // A stop is over within milliseconds, so "Ctrl+C again while the
@@ -893,12 +835,12 @@ const PROCESS_CHECKS = [
           const arm = armInterrupt({ count: presses, gapMs });
           let sent;
           let info;
-          // When the restore was over, as a client sees it: the Rust server
+          // When the restore was over, as a client sees it: the server
           // answers 503 until then. Each probe is kept with the time it was sent.
           const probes = [];
           try {
             assert(await arm.armed, `${round}: the Ctrl+C helper did not get ready`);
-            server = await startServer(kind, n === 0
+            server = await startServer(n === 0
               ? { wait: false, api: true, prepare: (d) => fs.writeFileSync(path.join(d, 'sessions.json'), manyFixture(6, 180 * 1024)) }
               : { wait: false, dir, port });
             ({ dir, port } = server);
@@ -936,24 +878,6 @@ const PROCESS_CHECKS = [
           assertEq(sent.status, 0, `${round}: the Ctrl+C helper's exit code (${sent.output.trim()})`);
           assertEq(sent.raised.length, presses, `${round}: Ctrl+C events raised`);
           assert(sent.raised[0].alive, `${round}: the server was gone before the Ctrl+C`);
-          if (!info && kind === 'node' && process.platform === 'win32' && /conpty_console_list_agent[\s\S]*AttachConsole failed/.test(server.output())) {
-            // A defect of the reference, seen by its own symptom: node-pty's
-            // helper for killing a ConPTY shell fails while the shells of a
-            // restore are still starting, and the server never exits. The
-            // round is noted and the rest goes on from a hard kill.
-            known.push(`+${delay} ms${presses > 1 ? ` x${presses}` : ''}`);
-            await stopServer(server, { keep: true });
-            await sleep(1500);
-            continue;
-          }
-          if (info && info.code === 0xC0000005 && kind === 'node' && process.platform === 'win32') {
-            // The same defect of the reference in its other form (seen once
-            // in many runs): instead of hanging, the Node process dies of
-            // an access violation inside node-pty while it ends the shells.
-            known.push(`+${delay} ms${presses > 1 ? ` x${presses}` : ''} (crashed: 0xC0000005)`);
-            await sleep(1500);
-            continue;
-          }
           assert(info, `${round}: the server did not end on Ctrl+C:\n${server.output()}`);
           assertEq(info.code, 0, `${round}: exit code`);
           // Two in a row means two the server was there for.
@@ -963,21 +887,16 @@ const PROCESS_CHECKS = [
           const raisedAt = sent.raised[0].at;
           const before = probes.filter((p) => p.at <= raisedAt);
           const after = probes.filter((p) => p.at > raisedAt);
-          let where;
-          if (kind === 'node') {
-            where = 'at the listening line';
-          } else {
-            const last = before[before.length - 1];
-            const during = before.length > 0 && before.every((p) => p.status === 503) && raisedAt - last.at <= 250;
-            // How long a restore takes is the machine's business: a
-            // round at +0 ms may find it already over (seen on CI, 12 ms
-            // late). What is required is below: one of them was inside.
-            if (during) inside += 1;
-            else if (delay === 0) late.push(`${round}: ${JSON.stringify(before.slice(-5).map((p) => [p.at - raisedAt, p.status]))}`);
-            where = during
-              ? `during the restore (503 ${raisedAt - last.at} ms before${after.some((p) => p.status === 503) ? ' and after' : ''} the Ctrl+C)`
-              : 'after the restore';
-          }
+          const last = before[before.length - 1];
+          const during = before.length > 0 && before.every((p) => p.status === 503) && raisedAt - last.at <= 250;
+          // How long a restore takes is the machine's business: a
+          // round at +0 ms may find it already over (seen on CI, 12 ms
+          // late). What is required is below: one of them was inside.
+          if (during) inside += 1;
+          else if (delay === 0) late.push(`${round}: ${JSON.stringify(before.slice(-5).map((p) => [p.at - raisedAt, p.status]))}`);
+          const where = during
+            ? `during the restore (503 ${raisedAt - last.at} ms before${after.some((p) => p.status === 503) ? ' and after' : ''} the Ctrl+C)`
+            : 'after the restore';
           const st = readStore(dir);
           assert(st, `${round}: the store is not readable`);
           assertEq(st.sessions.map((r) => [r.id, r.alive]), ids.map((id) => [id, true]), `${round}: every session is still an open tab, in order`);
@@ -998,14 +917,12 @@ const PROCESS_CHECKS = [
           // 4 ms and 14 ms before the event). The requirement below is
           // about the server, not about that race: so the race is run
           // again, a few times at the most, until one round is inside.
-          if (kind === 'rust' && inside === 0 && n === rounds.length - 1 && rounds.length < PLANNED_ROUNDS + 4) rounds.push([0, 1, 0]);
+          if (inside === 0 && n === rounds.length - 1 && rounds.length < PLANNED_ROUNDS + 4) rounds.push([0, 1, 0]);
         }
-        if (kind === 'rust') {
-          assert(inside >= 1, `no Ctrl+C fell inside the restore — answers before it: ${late.join('; ')}`);
-        }
+        assert(inside >= 1, `no Ctrl+C fell inside the restore — answers before it: ${late.join('; ')}`);
         // A start that is left alone: all six, each with a shell.
         const before = markersIn(readStore(dir).sessions[0].bytes);
-        server = await startServer(kind, { dir, port });
+        server = await startServer({ dir, port });
         assertEq(server.startup.firstList.map((x) => [x.id, x.alive]), ids.map((id) => [id, true]), 'the final start restores all six');
         for (const id of [ids[0], ids[5]]) {
           const c = await wsOpen(server, { session: id });
@@ -1017,19 +934,13 @@ const PROCESS_CHECKS = [
       } finally {
         if (server) await stopServer(server);
       }
-      if (known.length) {
-        throw new KnownIssue(`Node: Ctrl+C at the start of a 6-session restore (${known.join('; ')}) — node-pty's kill helper failed ` +
-          '(conpty_console_list_agent: AttachConsole failed) and the server did not exit within 20 s' +
-          (notes.length ? `. The other rounds and the final start were as required: ${notes.join('; ')}` : '. No round ended as required; the final start restored all six'));
-      }
       return notes.join('; ');
     },
   },
   {
-    id: 'F17', title: 'Ctrl+C while a client has stopped reading and its shell floods output (seen by a second client: MiBs of it; Rust: once output waits on disk for it): the server still exits 0 — the client that does not read gets its 5 s and no more — with a good final snapshot, no shell and no backlog file left',
-    async run({ s }) {
-      const kind = s.kind;
-      const server = await startServer(kind, {});
+    id: 'F17', title: 'Ctrl+C while a client has stopped reading and its shell floods output (seen by a second client: MiBs of it; once output waits on disk for it): the server still exits 0 — the client that does not read gets its 5 s and no more — with a good final snapshot, no shell and no backlog file left',
+    async run() {
+      const server = await startServer({});
       try {
         const c = await wsOpen(server, {});
         await c.waitFor((x) => x.hello());
@@ -1051,14 +962,11 @@ const PROCESS_CHECKS = [
           await sleep(100);
         }
         assert(got >= NEED, `the load never built up: the reading client got ${got} bytes of the flood`);
-        let onDisk = 0;
-        if (kind === 'rust') {
-          // Stop only once the client that does not read has output
-          // waiting on disk (past the 16 MiB held in memory).
-          const spilled = await pollFor(() => { reader.frames.length = 0; return backlogBytes(server.dir); }, (n) => n > 0, 240000);
-          assert(spilled.ok, 'nothing ever waited on disk for the client that had stopped reading');
-          onDisk = spilled.value;
-        }
+        // Stop only once the client that does not read has output
+        // waiting on disk (past the 16 MiB held in memory).
+        const spilled = await pollFor(() => { reader.frames.length = 0; return backlogBytes(server.dir); }, (n) => n > 0, 240000);
+        assert(spilled.ok, 'nothing ever waited on disk for the client that had stopped reading');
+        const onDisk = spilled.value;
         const leaked = c.bytes().length - stalledAt;
         assert(leaked < 1048576, `the stalled client was reading after all (${leaked} bytes since it stopped)`);
         const pid = server.child.pid;
@@ -1076,16 +984,15 @@ const PROCESS_CHECKS = [
         c.ws.terminate();
         reader.ws.terminate();
         return `exit 0 in ${Date.now() - started} ms with ${(got / 1048576).toFixed(1)} MiB printed past a client that had stopped reading` +
-          (kind === 'rust' ? `; ${onDisk} bytes waited on disk for it when Ctrl+C came` : '');
+          `; ${onDisk} bytes waited on disk for it when Ctrl+C came`;
       } finally {
         await stopServer(server);
       }
     },
   },
   {
-    id: 'F19', title: 'backlog files left behind by a server that was killed (BT-006 FR-25): the Rust server removes that server\'s directory at its next start, after the bind — a start that is refused removes nothing; a file of the same ending that is not a server\'s, another directory and a directory without the lock file are left alone; a backlog/ left empty goes too; a working server and a Ctrl+C leave nothing behind. Node: not its directory, nothing is touched',
+    id: 'F19', title: 'backlog files left behind by a server that was killed (BT-006 FR-25): the server removes that server\'s directory at its next start, after the bind — a start that is refused removes nothing; a file of the same ending that is not a server\'s, another directory and a directory without the lock file are left alone; a backlog/ left empty goes too; a working server and a Ctrl+C leave nothing behind',
     async run({ s }) {
-      const kind = s.kind;
       // What a killed server leaves: its directory <pid>-<8 hex>, the lock
       // file nobody holds any more, backlog files.
       const DEAD = { '4242-0badc0de': ['owner.lock', '1-1.backlog', '1-2.backlog'] };
@@ -1122,7 +1029,7 @@ const PROCESS_CHECKS = [
       // it and failed before starting it again, say that, not "the refused
       // start did not end".
       assert(!s.exitInfo(), 'the server of this group is not running (an earlier check stopped it and did not get to start it again): its port is free, so no start would be refused');
-      const refused = await startServer(kind, { wait: false, prepare: plant({ ...DEAD, ...OTHER }, LOOSE), port: s.port });
+      const refused = await startServer({ wait: false, prepare: plant({ ...DEAD, ...OTHER }, LOOSE), port: s.port });
       try {
         const info = await ended(refused);
         assert(info, `the refused start did not end:\n${refused.output()}`);
@@ -1132,8 +1039,8 @@ const PROCESS_CHECKS = [
         await stopServer(refused);
       }
       // A start that goes through removes the dead server's directory, and only that.
-      const after = kind === 'rust' ? KEPT : ALL;
-      const server = await startServer(kind, { prepare: plant({ ...DEAD, ...OTHER }, LOOSE) });
+      const after = KEPT;
+      const server = await startServer({ prepare: plant({ ...DEAD, ...OTHER }, LOOSE) });
       try {
         assertEq(listing(server.dir), after, 'after the start: backlog/');
         assertEq(fs.readFileSync(path.join(server.dir, 'backlog', 'notes.backlog'), 'utf8'), 'keep', 'the file that is not a server\'s');
@@ -1150,16 +1057,16 @@ const PROCESS_CHECKS = [
         await stopServer(server);
       }
       // Only a dead server's directory in there: the emptied backlog/ goes too.
-      const only = await startServer(kind, { prepare: plant(DEAD, []) });
+      const only = await startServer({ prepare: plant(DEAD, []) });
       try {
-        assertEq(listing(only.dir), kind === 'rust' ? null : ALL.filter((x) => x.startsWith('4242-')), 'a backlog/ of leftovers only');
+        assertEq(listing(only.dir), null, 'a backlog/ of leftovers only');
         assertEq((await request(only, 'GET', '/sessions')).status, 200, 'the server answers');
       } finally {
         await stopServer(only);
       }
       // The server that holds the port never noticed.
       assertEq((await request(s, 'GET', '/sessions')).status, 200, 'the running server still answers');
-      return kind === 'rust' ? 'the dead server\'s directory removed after the bind only; everything else kept; an emptied backlog/ removed' : 'Node: backlog/ is not touched';
+      return 'the dead server\'s directory removed after the bind only; everything else kept; an emptied backlog/ removed';
     },
   },
 ];
@@ -1174,8 +1081,8 @@ function selected(all, only, chain) {
   return all.slice(0, last + 1);
 }
 
-// Run the feature checks against `kind`.
-async function runFeatures(kind, log = console.log) {
+// Run the feature checks.
+async function runFeatures(log = console.log) {
   const results = [];
   const browser = await ui.launchBrowser();
   // BT_ONLY=<regex> (a development aid): only the checks whose id matches.
@@ -1185,7 +1092,7 @@ async function runFeatures(kind, log = console.log) {
   const group = async (all, opts, extra = {}, chain = false) => {
     const checks = selected(all, only, chain);
     if (checks.length === 0) return;
-    const ctx = { s: await startServer(kind, opts), browser, ...extra };
+    const ctx = { s: await startServer(opts), browser, ...extra };
     try {
       results.push(...await runChecks(checks, ctx, log));
     } finally {
@@ -1222,10 +1129,9 @@ async function runFeatures(kind, log = console.log) {
 module.exports = { runFeatures, selected, ownChildren, EXIT_NOTE, STOPPED_NOTE, RESTORE_TEXT, transcript, exec, transcriptWhen, restart };
 
 if (require.main === module) {
-  const kind = process.argv[2] || 'rust';
-  runFeatures(kind).then((results) => {
+  runFeatures().then((results) => {
     const bad = results.filter((r) => r.verdict !== r.expect);
-    console.log(`${kind}: ${results.length - bad.length}/${results.length} as expected`);
+    console.log(`features: ${results.length - bad.length}/${results.length} as expected`);
     process.exit(bad.length ? 1 : 0);
   }).catch((e) => { console.error(e); process.exit(2); });
 }

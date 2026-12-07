@@ -1,8 +1,4 @@
-// Protocol checks: the same assertions against whichever server `kind`
-// names. The Node server is the reference; a check that fails there means
-// the check (or the reference) is wrong, not the Rust server.
-//
-// What is asserted is the wire: status codes, exact message texts, message
+// Protocol checks. What is asserted is the wire: status codes, exact message texts, message
 // order and message boundaries (BT-006 FR-6) — not just "it works".
 'use strict';
 
@@ -175,10 +171,10 @@ const MAIN_CHECKS = [
   },
   {
     id: 'P12', title: 'Japanese as UTF-8 bytes from a native program prints exactly (#73)',
-    // The Node server leaves the console output code page as it finds it
-    // (932 on a Japanese system), so this garbles there: the known Issue
-    // #73. What counts as that known FAIL is decided in checkIssue73.
-    async run({ s, c }) {
+    // A server that leaves the console output code page as it finds it
+    // (932 on a Japanese system) garbles this: Issue #73. The server sets
+    // it to UTF-8 itself; what is asserted is in checkIssue73.
+    async run({ c }) {
       const exec = async (command, tag, after) => {
         await c.idle(800);
         const from = c.frames.length;
@@ -190,7 +186,7 @@ const MAIN_CHECKS = [
         assert(got, `the command did not complete: ${command}`);
         return got;
       };
-      return checkIssue73(s.kind, exec, JP_TEXT);
+      return checkIssue73(exec, JP_TEXT);
     },
   },
   {
@@ -240,9 +236,9 @@ const MAIN_CHECKS = [
       assert(mine.equals(theirs),
         `replay + live up to the marker (${mine.length} bytes) is not the stream up to it (${theirs.length} bytes)`);
       assert(mine.length > replay.length, 'the marker came live, after the replay');
-      // (On POSIX a cwd message may follow as well: the Node server reads
-      // the shell's directory back from the OS a moment after it is asked,
-      // and P11 changed it.)
+      // (On POSIX a cwd message may follow as well: the shell's directory
+      // is read back from the OS a moment after it is asked, and P11
+      // changed it.)
       const isCwd = (f) => { try { return JSON.parse(f.data).type === 'cwd'; } catch (_) { return false; } };
       assert(r.frames.slice(2).every((f) => f.kind === 'binary' || (POSIX && isCwd(f))), 'only live output follows the replay');
       assert(r.plain().includes('btRT42') && r.plain().includes(JP_TEXT), 'replay carries the earlier output');
@@ -294,7 +290,7 @@ const MAIN_CHECKS = [
     },
   },
   {
-    id: 'P18', title: 'shell exit: the exit note ends the stream; the session stays listed as exited (Node) or its tab is closed and it is a past session (Rust, BT-003 v3)',
+    id: 'P18', title: 'shell exit: the exit note ends the stream; the tab is closed and the session is a past session (BT-003 v3)',
     async run(ctx) {
       const { s, c, id } = ctx;
       c.input('exit\r');
@@ -303,50 +299,37 @@ const MAIN_CHECKS = [
       await sleep(1500);
       const tailNote = () => {
         // What precedes the note is implementation detail worth reporting:
-        // direct ConPTY delivers the 19-byte tail node-pty drops (spike S5).
+        // direct ConPTY delivers the shell's last 19 bytes (spike S5; the
+        // former Node implementation, on node-pty, dropped them).
         const before = c.bytes().subarray(0, c.bytes().length - Buffer.byteLength(EXIT_NOTE));
         return `19 bytes before the note: ${JSON.stringify(before.subarray(Math.max(0, before.length - 19)).toString('utf8'))}`;
       };
-      if (s.kind === 'rust') {
-        // An exit closes the tab (BT-003 FR-32): the note, then the reason
-        // for the close, then the close itself.
-        assert(await c.waitFor((x) => x.closed, 5000), 'the socket is closed after the exit');
-        const [note, why] = c.frames.slice(-2);
-        assertEq([note.kind, note.data.toString('utf8')], ['binary', EXIT_NOTE], 'the exit note is the last output, on its own');
-        assertEq([why.kind, why.data], ['text', '{"type":"closed","reason":"exit"}'], 'the last message says why the socket closes');
-        assertEq(await (await request(s, 'GET', '/sessions')).json(), [], 'no longer listed as a session');
-        const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
-        assertEq(past.map((x) => [x.id, x.name]), [[id, 'shell-1']], 'kept as a past session');
-        const gone = await wsOpen(s, { session: id });
-        await gone.waitFor((x) => x.closed, 5000);
-        assertEq(JSON.parse(gone.frames[0].data).code, 'no_such_session', 'attaching to the closed tab');
-        // The next check (DELETE) needs an open session with two sockets:
-        // the past session, reopened. It keeps its label, so the labels
-        // of the later checks are the same on both servers.
-        const res = await request(s, 'POST', `/past-sessions/${id}/reopen`);
-        assertEq(res.status, 200, 'reopen');
-        const info = await res.json();
-        assert(info.id !== id && info.name === 'shell-1', `a new id, the same label: ${JSON.stringify(info)}`);
-        const note19 = tailNote();
-        ctx.id = info.id;
-        ctx.c = await wsOpen(s, { session: info.id });
-        ctx.again = await wsOpen(s, { session: info.id });
-        await ctx.again.waitFor((x) => x.frames.length >= 2);
-        assert(ctx.again.output().includes(EXIT_NOTE), 'the reopened history holds the exit note');
-        return `${note19}; tab closed, past session, reopened as ${info.id}`;
-      }
-      const last = c.frames[c.frames.length - 1];
-      assertEq(last.kind, 'binary', 'last frame kind');
-      assertEq(last.data.toString('utf8'), EXIT_NOTE, 'the exit note is the last message, on its own');
-      assertEq(c.closed, false, 'socket stays open');
-      const list = await (await request(s, 'GET', '/sessions')).json();
-      assertEq([list.length, list[0].alive], [1, false], 'still listed, not alive');
-      const again = await wsOpen(s, { session: id });
-      await again.waitFor((x) => x.frames.length >= 2);
-      assertEq(again.hello().alive, false, 'hello.alive on reattach');
-      assert(again.output().endsWith(EXIT_NOTE), 'replay ends with the exit note');
-      ctx.again = again;
-      return tailNote();
+      // An exit closes the tab (BT-003 FR-32): the note, then the reason
+      // for the close, then the close itself.
+      assert(await c.waitFor((x) => x.closed, 5000), 'the socket is closed after the exit');
+      const [note, why] = c.frames.slice(-2);
+      assertEq([note.kind, note.data.toString('utf8')], ['binary', EXIT_NOTE], 'the exit note is the last output, on its own');
+      assertEq([why.kind, why.data], ['text', '{"type":"closed","reason":"exit"}'], 'the last message says why the socket closes');
+      assertEq(await (await request(s, 'GET', '/sessions')).json(), [], 'no longer listed as a session');
+      const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
+      assertEq(past.map((x) => [x.id, x.name]), [[id, 'shell-1']], 'kept as a past session');
+      const gone = await wsOpen(s, { session: id });
+      await gone.waitFor((x) => x.closed, 5000);
+      assertEq(JSON.parse(gone.frames[0].data).code, 'no_such_session', 'attaching to the closed tab');
+      // The next check (DELETE) needs an open session with two sockets:
+      // the past session, reopened. It keeps its label, which the later
+      // checks (the audit log, P22) rely on.
+      const res = await request(s, 'POST', `/past-sessions/${id}/reopen`);
+      assertEq(res.status, 200, 'reopen');
+      const info = await res.json();
+      assert(info.id !== id && info.name === 'shell-1', `a new id, the same label: ${JSON.stringify(info)}`);
+      const note19 = tailNote();
+      ctx.id = info.id;
+      ctx.c = await wsOpen(s, { session: info.id });
+      ctx.again = await wsOpen(s, { session: info.id });
+      await ctx.again.waitFor((x) => x.frames.length >= 2);
+      assert(ctx.again.output().includes(EXIT_NOTE), 'the reopened history holds the exit note');
+      return `${note19}; tab closed, past session, reopened as ${info.id}`;
     },
   },
   {
@@ -360,11 +343,9 @@ const MAIN_CHECKS = [
       assert(await again.waitFor((x) => x.closed, 5000), 'second socket closed');
       assertEq((await (await request(s, 'GET', '/sessions')).json()).length, 0, 'session list');
       assertEq((await request(s, 'DELETE', `/sessions/${id}`)).status, 404, 'second delete');
-      if (s.kind === 'rust') {
-        // DELETE discards: the session is not kept as a past session
-        // (that is what closing the tab is for).
-        assertEq((await (await request(s, 'GET', '/past-sessions')).json()).sessions, [], 'past sessions after DELETE');
-      }
+      // DELETE discards: the session is not kept as a past session
+      // (that is what closing the tab is for).
+      assertEq((await (await request(s, 'GET', '/past-sessions')).json()).sessions, [], 'past sessions after DELETE');
     },
   },
   {
@@ -523,36 +504,25 @@ const API_CHECKS = [
     },
   },
   {
-    id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 410 (Node) / 404, its tab being closed (Rust; its transcript still answers)',
+    id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 404, its tab being closed (its transcript still answers)',
     async run({ s, other }) {
       assertEq((await request(s, 'POST', '/api/exec', { body: { session: 'deadbeef', command: 'x' } })).status, 404, 'unknown session');
       assertEq((await request(s, 'POST', '/api/exec', { body: '{not json' })).status, 400, 'bad JSON');
       assertEq((await request(s, 'POST', '/api/sessions', { body: '{not json' })).status, 400, 'bad JSON (sessions)');
       assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'exit' } })).status, 200, 'exit');
-      if (s.kind === 'rust') {
-        // The exit closes the tab (BT-003 FR-32): no such session any
-        // more for exec. Its transcript still answers (BT-006 FR-23; the
-        // details are F01).
-        let past = [];
-        for (let i = 0; i < 100 && !past.some((x) => x.id === other); i++) {
-          past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
-          if (!past.some((x) => x.id === other)) await sleep(200);
-        }
-        assert(past.some((x) => x.id === other), 'the session is kept as a past session');
-        assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } })).status, 404, 'exec into it');
-        const view = await transcript(s, other);
-        assertEq([view.status, view.body.alive], [200, false], 'the transcript of the session whose shell exited');
-        return 'the exit closed the tab: exec 404, the transcript still answers, and the session is a past session';
+      // The exit closes the tab (BT-003 FR-32): no such session any
+      // more for exec. Its transcript still answers (BT-006 FR-23; the
+      // details are F01).
+      let past = [];
+      for (let i = 0; i < 100 && !past.some((x) => x.id === other); i++) {
+        past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
+        if (!past.some((x) => x.id === other)) await sleep(200);
       }
-      let view = null;
-      for (let i = 0; i < 100; i++) {
-        view = (await transcript(s, other)).body;
-        if (!view.alive) break;
-        await sleep(200);
-      }
-      assertEq(view.alive, false, 'the transcript reports the exit');
-      const res = await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } });
-      assertEq([res.status, await res.text()], [410, '{"error":"session has exited"}'], 'exec into the exited session');
+      assert(past.some((x) => x.id === other), 'the session is kept as a past session');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } })).status, 404, 'exec into it');
+      const view = await transcript(s, other);
+      assertEq([view.status, view.body.alive], [200, false], 'the transcript of the session whose shell exited');
+      return 'the exit closed the tab: exec 404, the transcript still answers, and the session is a past session';
     },
   },
   {
@@ -641,8 +611,8 @@ const RESTORE_CHECKS = [
   },
 ];
 
-// Run every protocol check against `kind`. Returns [{ id, title, verdict, detail, expect }].
-async function runProtocol(kind, log = console.log) {
+// Run every protocol check. Returns [{ id, title, verdict, detail, expect }].
+async function runProtocol(log = console.log) {
   const results = [];
   const groups = [
     { checks: MAIN_CHECKS, opts: {} },
@@ -650,7 +620,7 @@ async function runProtocol(kind, log = console.log) {
     { checks: API_CHECKS, opts: { api: true } },
   ];
   for (const { checks, opts } of groups) {
-    const s = await startServer(kind, opts);
+    const s = await startServer(opts);
     try {
       const group = await runChecks(checks, { s }, log);
       results.push(...group);
@@ -664,10 +634,9 @@ async function runProtocol(kind, log = console.log) {
 module.exports = { runProtocol, MAIN_CHECKS, RESTORE_CHECKS, API_CHECKS, AUDIT_LINE, RESTORE_BOUNDARY, RESTORE_MARKER, run };
 
 if (require.main === module) {
-  const kind = process.argv[2] || 'rust';
-  runProtocol(kind).then((results) => {
+  runProtocol().then((results) => {
     const bad = results.filter((r) => r.verdict !== r.expect);
-    console.log(`${kind}: ${results.length - bad.length}/${results.length} as expected`);
+    console.log(`protocol:${results.length - bad.length}/${results.length} as expected`);
     process.exit(bad.length ? 1 : 0);
   }).catch((e) => { console.error(e); process.exit(2); });
 }
