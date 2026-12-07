@@ -2529,7 +2529,7 @@ function keyToSeq(e) {
   if (k.length === 1) return null;
   return undefined;
 }
-ime.addEventListener("keydown", (e) => {
+function onTerminalKey(e) {
   if (composing || e.isComposing) return;
   // Ctrl-C copies when there is a selection, like xterm.js.
   if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
@@ -2554,6 +2554,25 @@ ime.addEventListener("keydown", (e) => {
   sendInput(seq);
   if (viewOffset !== 0 && seq !== "") { viewOffset = 0; requestRender(); }
   e.preventDefault();
+}
+ime.addEventListener("keydown", onTerminalKey);
+// A key pressed while nothing on the page has the focus is for the
+// terminal. That state is an everyday one: pressing the mouse on the
+// screen to select text takes the focus away from the input field, and a
+// click that ends a selection does not give it back (it would drop the
+// selection) — the arrow keys and Ctrl+R then went nowhere, and so did
+// text. The field gets the focus here, in time for the text of this very
+// key to land in it, and the key is handled as one pressed there.
+document.addEventListener("keydown", (e) => {
+  const at = document.activeElement;
+  if (at && at !== document.body && at !== document.documentElement) return;
+  if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
+  // Copying (and the other browser shortcuts on a selection) keep the
+  // selection: giving the field the focus would drop it.
+  if ((e.ctrlKey || e.metaKey) && selectionText() && keyToSeq(e) === undefined) return;
+  if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
+  ime.focus({ preventScroll: true });
+  if (document.activeElement === ime) onTerminalKey(e);
 });
 ime.addEventListener("input", () => {
   // Fallback delivery for keyboards that report key "Unidentified" (Gboard etc.)
@@ -3134,6 +3153,9 @@ async function endRename(commit) {
   // elsewhere, or its shell exited): the name must not land on that one.
   const id = renameId;
   renameId = null;
+  // The keyboard is back in the terminal now, not when the request has
+  // been answered: keys pressed meanwhile are for the shell.
+  ime.focus({ preventScroll: true });
   if (commit && id && id === sessionId && value !== renameWas) {
     try {
       const res = await fetch("/sessions/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token), {
@@ -3151,7 +3173,6 @@ async function endRename(commit) {
       }
     } catch (e) { /* the list poll reconciles the title either way */ }
   }
-  ime.focus({ preventScroll: true });
 }
 renameBtn.onclick = beginRename;
 renameInput.addEventListener("keydown", (e) => {
