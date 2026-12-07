@@ -115,6 +115,27 @@ fn output_arrives_and_the_stream_ends_with_one_exited() {
 }
 
 #[test]
+fn a_shell_does_not_inherit_no_color() {
+    // Set in this process, as it is when the server was started from a
+    // tool that sets it for its own children: the shell must not see it.
+    std::env::set_var("NO_COLOR", "1");
+    let (sink, rx) = collecting_sink();
+    let _pty = UnixPtyBackend.spawn(&sh_spec("echo marker-$BT_PTY_TEST-[${NO_COLOR-unset}]"), sink).unwrap();
+    let (bytes, _) = read_to_exit(&rx, LONG);
+    assert_eq!(text(&bytes), "marker-from-env-[unset]\r\n");
+}
+
+#[test]
+fn a_session_that_asks_for_no_color_gets_it() {
+    let (sink, rx) = collecting_sink();
+    let mut spec = sh_spec("echo [${NO_COLOR-unset}]");
+    spec.env.push(("NO_COLOR".into(), "asked".into()));
+    let _pty = UnixPtyBackend.spawn(&spec, sink).unwrap();
+    let (bytes, _) = read_to_exit(&rx, LONG);
+    assert_eq!(text(&bytes), "[asked]\r\n");
+}
+
+#[test]
 fn a_missing_program_is_an_error_not_a_session() {
     let (sink, rx) = collecting_sink();
     let mut spec = sh_spec("");

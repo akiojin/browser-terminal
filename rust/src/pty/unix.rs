@@ -34,7 +34,7 @@
 //! branch used the `portable-pty` crate for this; nothing of it is reused —
 //! the terminal is opened directly here, as on Windows (spike S5).
 
-use super::{CwdReader, EndHandle, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec};
+use super::{CwdReader, EndHandle, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec, NOT_INHERITED};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -563,7 +563,11 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
-            .current_dir(&spec.cwd)
+            .current_dir(&spec.cwd);
+        for name in NOT_INHERITED {
+            command.env_remove(name);
+        }
+        command
             .envs(spec.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
