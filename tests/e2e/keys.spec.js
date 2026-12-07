@@ -165,6 +165,15 @@ test("the history keys reach the program after header buttons, a selection and a
   await select();
   expect((await selected()).length).toBeGreaterThan(0);
   await historyKeysArrive(page, "with text selected on the screen");
+  // A letter as the first key in that state: its own key press gives the
+  // field the focus, and its text lands there — once.
+  await select();
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  const letters = (await got(page)).length;
+  await page.keyboard.press("y");
+  await expect.poll(async () => (await got(page)).slice(letters).join(" ")).toBe("79");
+  await page.waitForTimeout(400);
+  expect((await got(page)).slice(letters).join(" "), "the letter arrives once").toBe("79");
 
   // The view scrolled up with the wheel.
   await page.locator("#termwrap").hover();
