@@ -116,11 +116,26 @@ fn output_arrives_and_the_stream_ends_with_one_exited() {
 
 #[test]
 fn a_shell_does_not_inherit_no_color() {
-    // Set in this process, as it is when the server was started from a
-    // tool that sets it for its own children: the shell must not see it.
-    std::env::set_var("NO_COLOR", "1");
+    // The server was started from a tool that sets NO_COLOR for its own
+    // children: the shell must not see it. The variable has to be in the
+    // spawning process's environment, and this process's environment is
+    // shared with the tests running beside this one, so the test runs
+    // itself again, alone, in a process that is started with it.
+    const INNER: &str = "BT_TEST_STARTED_WITH_NO_COLOR";
+    if std::env::var_os(INNER).is_none() {
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_shell_does_not_inherit_no_color", "--test-threads=1"])
+            .env(INNER, "1")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&again.stdout), String::from_utf8_lossy(&again.stderr));
+        assert!(again.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    assert_eq!(std::env::var("NO_COLOR").as_deref(), Ok("1"), "the precondition of this test");
     let (sink, rx) = collecting_sink();
-    let _pty = UnixPtyBackend.spawn(&sh_spec("echo marker-$BT_PTY_TEST-[${NO_COLOR-unset}]"), sink).unwrap();
+    let _pty = UnixPtyBackend.spawn(&sh_spec("echo \"marker-$BT_PTY_TEST-[${NO_COLOR-unset}]\""), sink).unwrap();
     let (bytes, _) = read_to_exit(&rx, LONG);
     assert_eq!(text(&bytes), "marker-from-env-[unset]\r\n");
 }
@@ -128,7 +143,9 @@ fn a_shell_does_not_inherit_no_color() {
 #[test]
 fn a_session_that_asks_for_no_color_gets_it() {
     let (sink, rx) = collecting_sink();
-    let mut spec = sh_spec("echo [${NO_COLOR-unset}]");
+    // Quoted: `[asked]` bare is a pattern, and a file named `a` in the
+    // working directory would be what `echo` prints.
+    let mut spec = sh_spec("echo \"[${NO_COLOR-unset}]\"");
     spec.env.push(("NO_COLOR".into(), "asked".into()));
     let _pty = UnixPtyBackend.spawn(&spec, sink).unwrap();
     let (bytes, _) = read_to_exit(&rx, LONG);
