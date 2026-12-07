@@ -725,9 +725,9 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
 
 ### Open points (for the owner)
 
-- No trusted key is built in yet (`update::build::EMBEDDED_KEYS` is
-  empty): a release build refuses every update until the release keys
-  exist (RELEASE-DESIGN.md).
+- The two release keys are built in (`update::build::EMBEDDED_KEYS`; see
+  Releases below). Where the spare key's private half is kept is the
+  owner's.
 - The observation times of the verdict (`update::verdict::TIMING`) and
   the permit's lifetime are provisional.
 - Fetching is implemented for Windows (WinHTTP); on other systems the
@@ -932,13 +932,22 @@ bt-release verify <dir> <version> [--commit <c>] [--key <hex>]...
 ```
 
 **The keys** (two: BT-002 FR-9). The private key is 32 random bytes in
-base64; it is never an argument and never printed. To set a key up:
-`cargo run --bin bt-release -- keygen <file outside the repository>`, put
-the file's one line into the secret `BT_RELEASE_SIGNING_KEY` of the
-`release` environment, and add the printed public key to `EMBEDDED_KEYS`.
-The second key is made the same way and kept offline; only its public key
-goes into `EMBEDDED_KEYS`. **No key is embedded yet**, so nothing is
-published yet and an installed build applies no update.
+base64; it is never an argument and never printed. Both public keys are in
+`EMBEDDED_KEYS`:
+
+| | key id | private half |
+|---|---|---|
+| release key | `bdbc6b17610c1919` | the secret `BT_RELEASE_SIGNING_KEY` of the `release` environment; the workflow signs with it |
+| spare key | `e7c5caf8469fba03` | kept offline by the owner; signs only when the release key is lost or leaked |
+
+To replace a key: `cargo run --bin bt-release -- keygen <file outside the
+repository>`, put the file's one line into the secret (release key) or
+keep it offline (spare), and put the printed public key into
+`EMBEDDED_KEYS`. Installed products trust the keys they were built with,
+so a change of keys goes out in a release signed by a key they already
+trust (RELEASE-DESIGN §5.4). `bt-release public-key` (with the private key
+in `BT_RELEASE_SIGNING_KEY`) and `bt-release embedded-keys` print the keys
+to compare.
 
 ## Not in this slice
 
