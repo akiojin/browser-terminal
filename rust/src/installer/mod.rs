@@ -1,8 +1,10 @@
 //! Installing, and the switch from the Node version (BT-007, version 2).
 //!
-//! The switch is one procedure of seven steps (FR-9). The pieces here are
-//! the ones that do not depend on how the procedure is entered:
+//! The installer is the product itself: [`run`] is `browser-terminal
+//! install`, a first install or the switch — one procedure of seven steps
+//! (FR-9). Its pieces, each on its own:
 //!
+//! * [`embedded`] — the launcher's entries, carried inside the product;
 //! * [`place`] — step 2: the entries, the product in a slot, the
 //!   selection record. Files only; nothing is started but the launch probe;
 //! * [`progress`] — the record of how far a switch got and of how things
@@ -13,6 +15,10 @@
 //! * [`quiet`] — "the store has stopped changing" (FR-10, 2);
 //! * [`backup`] — a copy of the store outside the config directory
 //!   (FR-10, 3; FR-18).
+//! * [`probe`] — step 3: the Rust version started for a look at the store,
+//!   changing nothing;
+//! * [`registrations`] — what is registered for the login, looked at
+//!   directly, in every form the Node version can have used.
 //!
 //! Nothing here changes the Node version's files (FR-17) or writes into
 //! the config directory.

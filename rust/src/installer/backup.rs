@@ -43,26 +43,29 @@ pub struct Backup {
 }
 
 /// `path` with everything that exists of it resolved (links, case, short
-/// names), so that two spellings of one place compare equal.
+/// names) and its `..` taken out, so that two spellings of one place
+/// compare equal — also where the place, or a directory on the way to it,
+/// does not exist yet.
 fn resolved(path: &Path) -> io::Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    let mut rest = Vec::new();
-    let mut existing = absolute.as_path();
-    loop {
-        match fs::canonicalize(existing) {
-            Ok(mut base) => {
-                base.extend(rest.iter().rev());
-                return Ok(base);
+    use std::path::Component;
+    let mut real = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::ParentDir => {
+                real.pop();
             }
-            Err(e) => match (existing.parent(), existing.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_owned());
-                    existing = parent;
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                real.push(name);
+                // As far as it exists, the system says what it really is.
+                if let Ok(found) = fs::canonicalize(&real) {
+                    real = found;
                 }
-                _ => return Err(e),
-            },
+            }
+            root => real.push(root),
         }
     }
+    Ok(real)
 }
 
 fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
@@ -191,6 +194,18 @@ mod tests {
         assert_eq!(listing(&config), before);
         // A sibling whose name merely begins like the config directory's is outside.
         take(&config, &root.path().join("設定 dir 2")).unwrap();
+    }
+
+    /// A link into the config directory is the config directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_the_config_directory_is_refused() {
+        let root = Scratch::new("backup-link");
+        let config = config_with_store(root.path());
+        let link = root.path().join("elsewhere");
+        std::os::unix::fs::symlink(&config, &link).unwrap();
+        let refused = take(&config, &link.join("copy")).unwrap_err();
+        assert!(matches!(refused, BackupError::InsideConfigDir(_)), "{refused}");
     }
 
     #[test]
