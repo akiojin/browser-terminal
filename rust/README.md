@@ -749,13 +749,36 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
   restores from the store, and the run is closed as failed. None of this
   was tested by actually cutting power.
 
-## Tray and start at login (BT-005; Phase 3, Windows)
+## Tray and start at login (BT-005; Phase 3, Windows and macOS)
 
 The product puts up its own tray icon, from its own process: no helper
 process, no script, no script host (`tray-icon` + `muda`; FR-1, FR-2,
 NFR-1). `tray_enabled = false` in the config, or `BT_NO_TRAY` in the
 environment (anything but empty or `0`), starts none. A tray that cannot
 be shown is said on the console and is no reason not to serve.
+
+Windows and macOS share the menu's model, the service and the native
+menu's code. They differ in where the icon lives:
+
+- **Windows**: on a thread of its own, with its own message loop
+  (`src/tray/icon.rs`).
+- **macOS** (FR-13, FR-14): the system's user interface answers on the
+  process's first thread and nowhere else. So `main` gives the resident
+  product — the runtime, the server, everything — a second thread
+  (`tray::with_main_thread`, `src/tray/macos.rs`), and the first one
+  waits for the icon. While no icon is wanted (a candidate on trial,
+  `BT_NO_TRAY`, `tray_enabled = false`) it only waits, and the process
+  never becomes an application of the desktop. With the icon it becomes
+  an accessory — no Dock icon, no window, never in front — and runs the
+  event loop there; a state reaches the menu within 200 ms, or when an
+  open menu closes. The process ends when the product's thread ends it
+  (Quit, Ctrl+C, SIGTERM — the same shutdown as everywhere), and also
+  when that thread fails: no process is left with only its icon. The
+  icons are template images (`assets/tray-icon-macos*.png`, black and
+  transparency, 18 points at two pixels a point), which the system draws
+  in the menu bar's colour. "Open in browser" and "Copy token" ask the
+  workspace and the pasteboard directly; no `open`, no `pbcopy`.
+- **Linux**: no icon; the product serves without one.
 
 - **The menu** (`src/tray/model.rs`) is five groups of fixed items, as
   the Node version has them since Issue #34: *update* / *Open in browser*,
@@ -767,7 +790,8 @@ be shown is said on the console and is no reason not to serve.
   item is therefore always there, first: "Check for updates", "Checking
   for updates…", "Update available: v…", "Updating…".
 - **The badge** (FR-7): the icon is `assets/tray-icon-update.png` while an
-  update is offered, `assets/tray-icon.png` otherwise.
+  update is offered, `assets/tray-icon.png` otherwise (macOS:
+  `tray-icon-macos-update.png`, `tray-icon-macos.png`).
 - **The icon decides nothing** (FR-4). It reports the picked item; what
   that leads to is in `src/tray/service.rs`, as a request to whoever owns
   the thing — the coordinator and the update host (the very calls the
@@ -795,14 +819,31 @@ be shown is said on the console and is no reason not to serve.
   BT-002 FR-18): its icon comes up when it is committed and serves — the
   predecessor's goes when that process ends, a moment before or after.
 
-Start at login (`src/autostart.rs`): the user's `Run` key
-(`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value
-`browser-terminal` — the name the Node version used, so there is one
-registration, never two) holds the quoted path of the install's
-`btw.exe` and nothing else (FR-8, FR-9). The entry never moves and
-starts whatever version is selected, so an update has no reason to touch
-the registration and does not (AC-4). It is changed by two things only:
-"Start at login" in the menu, and
+Start at login (`src/autostart.rs`) registers the install's fixed entry
+and nothing else, under the name the Node version used — so there is one
+registration, never two:
+
+- **Windows** (FR-9): the user's `Run` key
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value
+  `browser-terminal`) holds the quoted path of the install's `btw.exe`.
+- **macOS** (FR-12): a LaunchAgent of the user,
+  `~/Library/LaunchAgents/com.browser-terminal.plist`, with three keys:
+  the label, `ProgramArguments` — `<install>/bt`, that one element —,
+  and `RunAtLoad`. No `KeepAlive`: a server that was stopped or quit
+  stays so. It is a file and nothing more — `launchctl` is not called —
+  so `on` starts nothing now and `off` ends nothing that runs; like the
+  `Run` key, it is about the next login. The file is written whole
+  (under another name, then renamed), mode 0644. An agent of the same
+  label that starts something else — the Node version's, another
+  install's, one that is not run at load, one in the binary form — is
+  "another program's" (FR-15); the entry is this install's when it is
+  that file, however the path to it is spelled (the launcher resolves
+  links on the way to itself).
+
+The entry never moves and starts whatever version is selected, so an
+update has no reason to touch the registration and does not (FR-8,
+AC-4). It is changed by two things only: "Start at login" in the menu,
+and
 
 ```
 browser-terminal autostart            # autostart: on | off
@@ -818,9 +859,14 @@ under the same name alone, saying so; `on` takes the name over.
 Unit tests: the menu model (every state: the same items in the same
 order), the native menu itself (built for real, taken through a round of
 every toggle and an update, and read back from the system after each
-step), the icons, the registration (under a registry key of the test's
-own, with an install path that holds a space and Japanese), the channel
-line, and what each pick leads to. Real binaries (`tests/update_e2e.rs`):
+step — on macOS that is `tests/tray_native.rs`, a test with a `main` of
+its own, because the icon needs the first thread; it also checks how the
+process ends when the product's thread returns, exits or panics), the
+icons, the registration (under a registry key, or in a LaunchAgents
+directory, of the test's own, with an install path that holds a space
+and Japanese; on macOS the agent is also read with the system's
+`plutil`), the LaunchAgent's text on every system, the channel line, and
+what each pick leads to. Real binaries, Windows (`tests/update_e2e.rs`):
 
 | Check | Requirement |
 |---|---|
@@ -828,10 +874,20 @@ line, and what each pick leads to. Real binaries (`tests/update_e2e.rs`):
 | Stop: nobody answers, the process stays; the settings change meanwhile; Start: the same process serves the same tabs, each with a new shell; it is still the host; Quit ends it, also while stopped | FR-1, FR-3, FR-4 |
 | An update picked with tabs open stages and ends nothing, however often it is picked; without tabs it is applied | FR-4, BT-004 |
 
+Real binaries, macOS (`tests/macos_e2e.rs`; the icon really appears in
+the menu bar of whoever runs them):
+
+| Check | Requirement |
+|---|---|
+| `bt autostart on` writes the agent; `plutil` reads one program argument, `<install>/bt`; started as a login starts it — that program, no arguments, a login's environment — the product serves; the menu's switch writes and removes the same file, byte for byte; `off` ends nothing that runs | FR-8, FR-10, FR-12, FR-15, NFR-1, AC-8 |
+| With the icon up: Stop — nobody answers, the process stays; Start — it serves again; Quit while stopped — exit code 0; nothing is said about a tray that could not be shown | FR-1 – FR-4, FR-13, AC-9 |
+| SIGTERM while the first thread runs the icon's loop: the ordinary shutdown, exit code 0 | FR-13, AC-9 |
+
 Debug builds only: `BT_DEBUG_TRAY_PICKS=<file>` — every line appended to
 the file is an item's name, picked as if in the menu (a menu cannot be
-clicked from a test); `BT_DEBUG_AUTOSTART_KEY=<key under HKCU>` — where
-the registration goes instead of the `Run` key. `.cargo/config.toml` sets
+clicked from a test); `BT_DEBUG_AUTOSTART_KEY=<key under HKCU>` (macOS:
+`<a directory>`) — where the registration goes instead of the `Run` key
+(the user's LaunchAgents). `.cargo/config.toml` sets
 `BT_NO_TRAY` for `cargo test` and `cargo run`; to see the tray, start the
 built binary itself.
 
@@ -849,8 +905,14 @@ built binary itself.
 - The update item is always shown (it checks when nothing is offered).
   The Node version showed it only while an update was offered — by
   hiding an item, which the fixed item set of FR-6 rules out here.
-- macOS and Linux: no icon and no start at login yet (LaunchAgent, the
-  PATH entry); the product serves without them and says so when asked.
+- Linux: no icon and no start at login; the product serves without them
+  and says so when asked. The PATH entry (FR-8) is the installer's, on
+  every system.
+- macOS: an update is not applied yet (starting a successor is Windows
+  only so far), so AC-4 and AC-5 wait for that there — including whether
+  launchd, when the process it started hands over and ends, leaves the
+  successor alone (`AbandonProcessGroup`). The start after a new login
+  (AC-2) is a person's check.
 - The other verbs of the Node tray's command line (`status`, `open`,
   `copy-token`, `start`, `stop`; BT-006 FR-8) are not there yet.
 - While stopped by the menu, the process answers no request: `update

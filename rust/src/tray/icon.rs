@@ -1,5 +1,6 @@
-//! The icon's thread (Windows): the native menu, built once, and the
-//! message loop the system delivers clicks through.
+//! The icon and its native menu (Windows, macOS), and on Windows the
+//! thread they live on: the message loop the system delivers clicks
+//! through. (On macOS they live on the process's first thread: `macos`.)
 //!
 //! The menu is built ONCE, with every item of the model in its place.
 //! From then on a state reaches it only as changes to those items (BT-005
@@ -13,12 +14,25 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 
 /// The icons, as the Node version ships them: plain, and with the badge
 /// that says "an update is offered" (FR-7).
+///
+/// macOS has pictures of its own: template images — black and
+/// transparency only, which the system draws in the menu bar's colour,
+/// light or dark — at two pixels a point.
+#[cfg(not(target_os = "macos"))]
 const PLAIN: &[u8] = include_bytes!("../../../assets/tray-icon.png");
+#[cfg(not(target_os = "macos"))]
 const BADGED: &[u8] = include_bytes!("../../../assets/tray-icon-update.png");
+#[cfg(target_os = "macos")]
+const PLAIN: &[u8] = include_bytes!("../../../assets/tray-icon-macos.png");
+#[cfg(target_os = "macos")]
+const BADGED: &[u8] = include_bytes!("../../../assets/tray-icon-macos-update.png");
+/// Pixels a point in the pictures (macOS draws by points).
+const PIXELS_A_POINT: f64 = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
 
 const TOOLTIP: &str = "browser-terminal";
-/// How often the thread looks for a new state while no message arrives.
-const LOOK_EVERY_MS: u32 = 200;
+/// How often the icon's thread looks for a new state while the system
+/// has nothing for it.
+pub(super) const LOOK_EVERY_MS: u32 = 200;
 
 /// A PNG as RGBA, 8 bits a channel.
 fn decode(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
@@ -41,7 +55,7 @@ fn decode(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 
 fn icon(badged: bool) -> Result<tray_icon::Icon, String> {
     let (rgba, width, height) = decode(if badged { BADGED } else { PLAIN })?;
-    tray_icon::Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())
+    tray_icon::Icon::from_rgba_with_scale(rgba, width, height, PIXELS_A_POINT).map_err(|e| e.to_string())
 }
 
 enum Entry {
@@ -98,6 +112,66 @@ impl Entry {
     }
 }
 
+/// The icon while it is up: the native items, and what they were last
+/// brought to. It stays on the thread it was put up on.
+pub(super) struct Up {
+    tray: TrayIcon,
+    entries: Vec<Entry>,
+    shown: Vec<Item>,
+    badged: bool,
+}
+
+impl Up {
+    /// Put the icon up, showing `state`. From now on `picked` is called
+    /// — on this thread — with each item the user picks.
+    pub(super) fn put_up(state: &State, picked: Box<dyn Fn(ItemId) + Send + Sync>) -> Result<Up, String> {
+        let (tray, entries) = build(state)?;
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+            if let Some(id) = ItemId::from_name(&event.id.0) {
+                picked(id);
+            }
+        })));
+        Ok(Up { tray, entries, shown: model::items(state), badged: badge(state) })
+    }
+
+    /// Carry out everything the owner has sent. `false`: the icon is to
+    /// go (the owner said so, or is gone).
+    pub(super) fn follow(&mut self, from_owner: &mpsc::Receiver<ToIcon>) -> bool {
+        loop {
+            match from_owner.try_recv() {
+                Ok(ToIcon::Show(state)) => {
+                    let new = model::items(&state);
+                    for ((entry, old), new) in self.entries.iter().zip(&self.shown).zip(&new) {
+                        entry.change(old, new);
+                    }
+                    self.shown = new;
+                    if badge(&state) != self.badged {
+                        self.badged = badge(&state);
+                        if let Ok(icon) = icon(self.badged) {
+                            #[cfg(target_os = "macos")]
+                            let _ = self.tray.set_icon_templated(Some(icon));
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = self.tray.set_icon(Some(icon));
+                        }
+                    }
+                }
+                Ok(ToIcon::Read(reply)) => {
+                    let _ = reply.send(self.entries.iter().zip(&self.shown).map(|(entry, item)| entry.read(item.id)).collect());
+                }
+                Ok(ToIcon::Close) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => return true,
+            }
+        }
+    }
+}
+
+impl Drop for Up {
+    /// Dropping the icon removes it from the tray.
+    fn drop(&mut self) {
+        MenuEvent::set_event_handler(None);
+    }
+}
+
 /// The menu for `state` and its items, in the model's order.
 fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>), String> {
     let shown = model::items(state);
@@ -113,15 +187,19 @@ fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>), String> {
             menu.append(entries[at].as_item()).map_err(|e| e.to_string())?;
         }
     }
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip(TOOLTIP)
-        .with_icon(icon(badge(state))?)
+    let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(TOOLTIP);
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon(badge(state))?);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(icon(badge(state))?);
+    let tray = builder
         .build()
         .map_err(|e| format!("the tray icon could not be created: {e}"))?;
     Ok((tray, entries))
 }
 
+/// The icon's thread (Windows).
+#[cfg(windows)]
 pub(super) fn run(
     state: State,
     picked: Box<dyn Fn(ItemId) + Send + Sync>,
@@ -130,29 +208,22 @@ pub(super) fn run(
 ) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, MSG};
 
-    let (tray, entries) = match build(&state) {
-        Ok(built) => built,
+    let mut up = match Up::put_up(&state, picked) {
+        Ok(up) => up,
         Err(why) => {
             let _ = started.send(Err(why));
             return;
         }
     };
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
-        if let Some(id) = ItemId::from_name(&event.id.0) {
-            picked(id);
-        }
-    })));
     let _ = started.send(Ok(()));
 
-    let mut shown = model::items(&state);
-    let mut badged = badge(&state);
     // The loop wakes for the system's messages (a click, the menu) and,
     // while there are none, for this timer — then it looks for a state.
     // SAFETY: a timer of this thread, without a window or a callback.
     let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, LOOK_EVERY_MS, None) };
     // SAFETY: MSG is plain data; the system fills it.
     let mut message: MSG = unsafe { std::mem::zeroed() };
-    'pump: loop {
+    loop {
         // SAFETY: a valid pointer to a MSG of this thread.
         if unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } <= 0 {
             break;
@@ -162,39 +233,21 @@ pub(super) fn run(
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        loop {
-            match from_owner.try_recv() {
-                Ok(ToIcon::Show(state)) => {
-                    let new = model::items(&state);
-                    for ((entry, old), new) in entries.iter().zip(&shown).zip(&new) {
-                        entry.change(old, new);
-                    }
-                    shown = new;
-                    if badge(&state) != badged {
-                        badged = badge(&state);
-                        if let Ok(icon) = icon(badged) {
-                            let _ = tray.set_icon(Some(icon));
-                        }
-                    }
-                }
-                Ok(ToIcon::Read(reply)) => {
-                    let _ = reply.send(entries.iter().zip(&shown).map(|(entry, item)| entry.read(item.id)).collect());
-                }
-                Ok(ToIcon::Close) | Err(mpsc::TryRecvError::Disconnected) => break 'pump,
-                Err(mpsc::TryRecvError::Empty) => break,
-            }
+        if !up.follow(&from_owner) {
+            break;
         }
     }
     // SAFETY: the timer set above, on this thread.
     unsafe { KillTimer(std::ptr::null_mut(), timer) };
-    MenuEvent::set_event_handler(None);
     // Dropping the icon removes it from the tray.
-    drop(tray);
+    drop(up);
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::super::model::Update;
+    #[cfg(windows)]
     use super::super::Icon;
     use super::*;
 
@@ -206,13 +259,24 @@ mod tests {
         assert_eq!((width, height), (badged_width, badged_height));
         assert!(width >= 16 && plain != badged);
         assert!(plain.chunks_exact(4).any(|pixel| pixel[3] != 0), "the icon is fully transparent");
+        // macOS: a template image — the system draws it by its
+        // transparency alone, in the menu bar's colour, so every pixel
+        // that shows is black — of 18 points.
+        if cfg!(target_os = "macos") {
+            assert_eq!(width as f64 / PIXELS_A_POINT, 18.0);
+            for pixel in plain.chunks_exact(4).chain(badged.chunks_exact(4)).filter(|pixel| pixel[3] != 0) {
+                assert_eq!(pixel[..3], [0, 0, 0]);
+            }
+        }
         icon(false).unwrap();
         icon(true).unwrap();
     }
 
     /// FR-6, AC-1, AC-3 against the native menu: through a round of every
     /// toggle and an update, the menu holds the same items in the same
-    /// order, and each says what the state says.
+    /// order, and each says what the state says. (macOS: the same round
+    /// is `tests/tray_native.rs` — the icon needs the first thread.)
+    #[cfg(windows)]
     #[test]
     fn the_native_menu_keeps_its_items_through_every_state() {
         let mut state =
