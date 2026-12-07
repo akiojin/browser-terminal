@@ -40,6 +40,7 @@ pub mod lock;
 pub mod manifest;
 pub mod permit;
 pub mod process;
+pub mod publish;
 pub mod release;
 pub mod resident;
 pub mod spawn;

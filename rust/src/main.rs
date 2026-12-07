@@ -279,7 +279,18 @@ fn bind(addr: &str) -> std::io::Result<(tokio::net::TcpListener, std::net::TcpLi
     Ok((tokio::net::TcpListener::from_std(listener)?, hold))
 }
 
+/// `--version` as the only argument: one line, and nothing is started
+/// (no host, no install, no config is looked at).
+fn answer_version() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--version") && args.next().is_none() {
+        println!("browser-terminal {} ({}, {})", build::version(), browser_terminal::BUILD_COMMIT, build::TARGET);
+        std::process::exit(0);
+    }
+}
+
 fn main() {
+    answer_version();
     answer_launch_probe();
     browser_terminal::update::spawn::answer_internal_modes();
     browser_terminal::update::cli::answer_update_command();

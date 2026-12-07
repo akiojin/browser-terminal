@@ -8,9 +8,32 @@ use super::manifest::Channel;
 use super::version::Version;
 
 /// The Ed25519 public keys this build accepts manifests from (BT-002
-/// FR-9: two, for rotation). None are embedded yet — how the private keys
-/// are kept is undecided — so a release build applies no update.
-pub const EMBEDDED_KEYS: &[[u8; 32]] = &[];
+/// FR-9: two, for rotation; RELEASE-DESIGN §5.3).
+///
+/// - The first is the release key: its private half is the secret
+///   `BT_RELEASE_SIGNING_KEY` of the `release` environment, and the
+///   release workflow signs with it. Key id `bdbc6b17610c1919`.
+/// - The second is the spare: its private half is kept offline and signs
+///   only when the first is lost or leaked. Key id `e7c5caf8469fba03`.
+///
+/// (A key id is the first 8 bytes of the public key's SHA-256;
+/// `bt-release embedded-keys` prints these keys with their ids.)
+pub const EMBEDDED_KEYS: &[[u8; 32]] = &[
+    // 67f494512c346aff5a27024a04ddd91338d26899c5c541b5505147a68715cc81
+    [
+        0x67, 0xf4, 0x94, 0x51, 0x2c, 0x34, 0x6a, 0xff,
+        0x5a, 0x27, 0x02, 0x4a, 0x04, 0xdd, 0xd9, 0x13,
+        0x38, 0xd2, 0x68, 0x99, 0xc5, 0xc5, 0x41, 0xb5,
+        0x50, 0x51, 0x47, 0xa6, 0x87, 0x15, 0xcc, 0x81,
+    ],
+    // 836f346ff87c357661ae959ccec04a045be54f1dc09c9f8c85d10ca087eb36ce
+    [
+        0x83, 0x6f, 0x34, 0x6f, 0xf8, 0x7c, 0x35, 0x76,
+        0x61, 0xae, 0x95, 0x9c, 0xce, 0xc0, 0x4a, 0x04,
+        0x5b, 0xe5, 0x4f, 0x1d, 0xc0, 0x9c, 0x9f, 0x8c,
+        0x85, 0xd1, 0x0c, 0xa0, 0x87, 0xeb, 0x36, 0xce,
+    ],
+];
 
 /// The target triple of this build, as the manifest names its artifacts.
 pub const TARGET: &str = env!("BT_BUILD_TARGET");
@@ -113,6 +136,16 @@ mod tests {
             assert_eq!(of(bytes), None, "{:?}", String::from_utf8_lossy(bytes));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_different_keys_are_embedded_the_release_key_first() {
+        use crate::update::manifest::key_id;
+        let ids: Vec<String> = EMBEDDED_KEYS.iter().map(key_id).collect();
+        assert_eq!(ids, ["bdbc6b17610c1919", "e7c5caf8469fba03"]);
+        for key in EMBEDDED_KEYS {
+            assert!(ed25519_dalek::VerifyingKey::from_bytes(key).is_ok(), "an embedded key is not a point on the curve");
+        }
     }
 
     #[test]

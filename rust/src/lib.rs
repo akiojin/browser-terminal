@@ -52,5 +52,8 @@ pub mod transcript;
 pub mod tray;
 pub mod update;
 
-/// The version `/version` reports.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version `/version` reports: `Cargo.toml`'s, or the release
+/// candidate's whole version when the build was given one (`build.rs`).
+pub const VERSION: &str = env!("BT_VERSION");
+/// The commit this was built from (`unknown` outside the release build).
+pub const BUILD_COMMIT: &str = env!("BT_BUILD_COMMIT");

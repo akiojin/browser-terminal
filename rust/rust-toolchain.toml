@@ -1,0 +1,6 @@
+# The compiler the product is built and tested with (RELEASE-DESIGN §2.3):
+# a named version, so that a release does not depend on what a runner
+# happens to carry. Raise it on purpose, in a commit of its own.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
