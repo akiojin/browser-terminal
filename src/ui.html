@@ -2681,6 +2681,7 @@ document.addEventListener("copy", (e) => {
   if (inTerm && e.clipboardData) {
     e.clipboardData.setData("text/plain", copyText(s.toString()));
     e.preventDefault();
+    clipNote(""); // a copy got through: a note about one that did not is out of date
   }
   // After a copy, clear the selection so the next Ctrl-C is SIGINT again.
   setTimeout(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }, 0);
