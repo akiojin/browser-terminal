@@ -1811,6 +1811,10 @@ let replayRestored = false; // ... of a session restored after a restart (Issue 
 function keepScreen() {
   // Put the screen on show away under its session.
   if (!screenSession) return;
+  // Lines that reached the scrollback since the last paint: a view
+  // scrolled up moves with them, as a paint would have moved it.
+  if (viewOffset > 0 && term.sbAdded > 0) viewOffset = Math.min(term.scrollback.length, viewOffset + term.sbAdded);
+  term.sbAdded = 0;
   screens.delete(screenSession);
   screens.set(screenSession, { term, viewOffset });
   while (screens.size > SCREENS_KEPT) screens.delete(screens.keys().next().value);
@@ -1818,21 +1822,33 @@ function keepScreen() {
 function showScreen(id) {
   // Put up the screen kept for `id`; an empty one when there is none (or
   // no `id`). What was queued belongs to the screen that is leaving.
+  // The kept screen is taken out before the leaving one is put away:
+  // putting away may push the oldest kept screen out, and that must not
+  // be the one asked for.
+  const cols = term.cols, rows = term.rows;
+  const kept = id && id !== screenSession ? screens.get(id) : null;
+  if (kept) screens.delete(id);
   keepScreen();
   resetOutputQueue();
   awaitingReplay = false;
-  const cols = term.cols, rows = term.rows;
-  const kept = id ? screens.get(id) : null;
-  if (kept) {
-    screens.delete(id);
+  if (id && id === screenSession) {
+    // Its screen is the one on show already.
+  } else if (kept) {
     term = kept.term;
     viewOffset = kept.viewOffset;
-    if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+    if (term.cols !== cols || term.rows !== rows) {
+      // The window changed size meanwhile. Lines move between the grid
+      // and the scrollback then: a view scrolled up stays on its lines.
+      const before = term.scrollback.length;
+      term.resize(cols, rows);
+      if (viewOffset > 0) viewOffset = Math.max(0, Math.min(term.scrollback.length, viewOffset + term.scrollback.length - before));
+    }
+    screenSession = id;
   } else {
     term = newScreen(cols, rows);
     viewOffset = 0;
+    screenSession = null;
   }
-  screenSession = kept ? id : null;
   term.sbAdded = 0;
   wheelAcc = 0; localWheelAcc = 0;
   renderNow();
@@ -1843,8 +1859,8 @@ function forgetScreens(open) {
 }
 function adoptReplay(text, restored) {
   // The replay of an attach: the session's screen, rebuilt from what the
-  // server kept. Read whole into a new screen and shown in one paint; the
-  // view stays where it was scrolled to.
+  // server kept. Read whole into a new screen and shown in one paint; a
+  // view scrolled up stays on the lines it showed.
   const fresh = newScreen(term.cols, term.rows);
   // A restored session's replay carries a restore marker mid-stream,
   // with the previous shell's startup clear (ESC[2J) right behind it:
@@ -1854,9 +1870,32 @@ function adoptReplay(text, restored) {
   fresh.feed(text);
   fresh.replayGuard = false;
   fresh.sbAdded = 0;
+  if (viewOffset > 0) viewOffset = sameView(term, fresh, viewOffset);
   term = fresh;
-  viewOffset = Math.min(viewOffset, term.scrollback.length);
   afterTermFeed(term.syncClosed);
+}
+function sameView(old, fresh, offset) {
+  // The offset in `fresh` (lines above the bottom) that shows the lines
+  // `old` shows at `offset`. The session may have printed more meanwhile,
+  // and the replay may start later than the kept history did, so the
+  // lines are found by their text: the three at the top of the view,
+  // nearest to where the growth of the history alone would put them.
+  // Not found (the view's lines are no longer in the replay, or its top
+  // line is blank): the growth of the history decides.
+  const guess = Math.max(0, Math.min(fresh.scrollback.length, offset + Math.max(0, fresh.scrollback.length - old.scrollback.length)));
+  const top = old.scrollback.length - offset;
+  const want = [];
+  for (let i = top; i < Math.min(top + 3, old.scrollback.length); i++) want.push(old.rowText(old.scrollback[i]));
+  if (!want.length || want[0] === "") return guess;
+  const at = fresh.scrollback.length - guess;
+  let best = -1;
+  for (let i = 0; i + want.length <= fresh.scrollback.length; i++) {
+    if (best >= 0 && Math.abs(i - at) >= Math.abs(best - at)) { if (i > at) break; continue; }
+    let same = true;
+    for (let k = 0; k < want.length && same; k++) same = fresh.rowText(fresh.scrollback[i + k]) === want[k];
+    if (same) best = i;
+  }
+  return best < 0 ? guess : fresh.scrollback.length - best;
 }
 function takeOutput(text) {
   // Output of the attached session, in the order it came.

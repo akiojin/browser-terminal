@@ -123,13 +123,71 @@ test("going back to a tab shows its screen at once and never empties it", async 
 
 test("what a session printed while its tab was not shown is there after the switch", async ({ page }) => {
   await open(page);
-  // Prints "late-marker" in 1.5 s; the command line itself does not hold that text.
-  await run(page, `node -e "setTimeout(()=>console.log('late-'+'marker'),1500)"`);
+  // Prints "late-marker" (the command line itself does not hold that
+  // text) once the flag file is there, and then a file of its own: the
+  // test decides when, and knows when it has happened.
+  const flag = path.join(tmp, "late.flag").replace(/\\/g, "/");
+  await run(page, `node -e "const fs=require('fs');const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);console.log('late-'+'marker');fs.writeFileSync(process.argv[1]+'.done','')}},50)" "${flag}"`);
   await openSecond(page, 1);
-  await page.waitForTimeout(2500);
+  // Only now, with the first tab not shown, is it printed.
+  fs.writeFileSync(flag, "");
+  await expect.poll(() => fs.existsSync(flag + ".done"), { timeout: 20000 }).toBe(true);
   expect(await screenText(page)).not.toContain("late-marker");
   await page.locator("#tabs .tab:not(.active)").click();
   await expect.poll(() => screenText(page), { timeout: 10000 }).toContain("late-marker");
+});
+
+test("a tab chosen while eight others are kept still shows its kept screen at once", async ({ page }) => {
+  test.setTimeout(180000);
+  await open(page);
+  await run(page, "echo oldest-screen-marker");
+  await expect.poll(() => screenText(page)).toContain("oldest-screen-marker");
+  // Eight more: with the ninth on show, the eight before it are kept.
+  for (let n = 1; n <= 8; n++) await openSecond(page, n);
+  const atOnce = await page.evaluate(() => {
+    document.querySelector("#tabs .tab").click();
+    return document.getElementById("term").innerText.includes("oldest-screen-marker");
+  });
+  expect(atOnce, "the kept screen, in the task of the click").toBe(true);
+});
+
+test("a view scrolled up stays on its lines through a switch, new output and a smaller window", async ({ page }) => {
+  await open(page);
+  await run(page, `node -e "for(let i=1;i<=150;i++)console.log('row-'+i+'-')"`);
+  await expect.poll(() => screenText(page)).toContain("row-150-");
+  // Scroll up, and note the line at the top of the view.
+  await page.locator("#termwrap").hover();
+  await page.mouse.wheel(0, -900);
+  const topLine = () => page.evaluate(() => document.querySelector("#term .trow").innerText.trim());
+  await expect.poll(topLine).toMatch(/^row-\d+-$/);
+  await page.waitForTimeout(300);
+  const top = await topLine();
+  expect(await screenText(page)).not.toContain("row-150-");
+
+  // The session prints ten more lines while its tab is not shown.
+  const flag = path.join(tmp, "more.flag").replace(/\\/g, "/");
+  await page.evaluate((line) => sendInput(line + "\r"),
+    `node -e "const fs=require('fs');const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);for(let i=1;i<=10;i++)console.log('more-'+i);fs.writeFileSync(process.argv[1]+'.done','')}},50)" "${flag}"`);
+  await openSecond(page, 1);
+  fs.writeFileSync(flag, "");
+  await expect.poll(() => fs.existsSync(flag + ".done"), { timeout: 20000 }).toBe(true);
+
+  // Back: the same line at the top at once, and still after the replay.
+  await page.locator("#tabs .tab").first().click();
+  expect(await topLine()).toBe(top);
+  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await page.waitForTimeout(800);
+  expect(await topLine(), "after the replay").toBe(top);
+
+  // Away, a smaller window, and back: the view still starts at that line.
+  await page.locator("#tabs .tab").nth(1).click();
+  await expect(page.locator("#tabs .tab").nth(1)).toHaveClass(/active/);
+  await page.setViewportSize({ width: 1100, height: 560 });
+  await page.waitForTimeout(800);
+  await page.locator("#tabs .tab").first().click();
+  expect(await topLine(), "in the smaller window").toBe(top);
+  await page.waitForTimeout(800);
+  expect(await topLine(), "in the smaller window, after the replay").toBe(top);
 });
 
 test("the screens of several tabs stay apart through repeated switches", async ({ page }) => {
