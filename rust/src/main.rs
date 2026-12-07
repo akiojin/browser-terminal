@@ -292,9 +292,11 @@ fn answer_version() {
 fn main() {
     answer_version();
     answer_launch_probe();
+    browser_terminal::installer::probe::answer_switch_probe();
     browser_terminal::update::spawn::answer_internal_modes();
     browser_terminal::update::cli::answer_update_command();
     autostart::answer_autostart_command();
+    browser_terminal::installer::run::answer_install_command();
     let args = parse_args().unwrap_or_else(|e| fail(e));
     if let Some(cap) = args.dev_trim_scrollback {
         trim_stdin(cap);

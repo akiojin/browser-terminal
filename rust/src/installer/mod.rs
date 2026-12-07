@@ -18,10 +18,14 @@
 //! the config directory.
 
 pub mod backup;
+pub mod embedded;
 pub mod node;
 pub mod place;
+pub mod probe;
 pub mod progress;
 pub mod quiet;
+pub mod registrations;
+pub mod run;
 
 #[cfg(test)]
 pub(crate) mod testing {

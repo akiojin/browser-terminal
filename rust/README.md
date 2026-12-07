@@ -843,9 +843,8 @@ built binary itself.
   no window, alive ten minutes after `btw.exe` ended), the badge as drawn
   (AC-3), and an update with the icon up, including the moment one icon
   goes and the other comes (AC-5). What was checked by machine is above.
-- Nothing writes the registration "at install" (FR-8) yet, because
-  nothing installs yet (see "Not in this slice"); until then it is
-  `autostart on` or the menu.
+- The registration is written at install (FR-8) by `browser-terminal
+  install` (below), unless it is told `--no-autostart`.
 - The update item is always shown (it checks when nothing is offered).
   The Node version showed it only while an update was offered — by
   hiding an item, which the fixed item set of FR-6 rules out here.
@@ -856,6 +855,164 @@ built binary itself.
 - While stopped by the menu, the process answers no request: `update
   status` from a command line finds nobody.
 - The first check's delay and the interval are provisional.
+
+## Installing, and the switch from the Node version (BT-007 v2; Windows)
+
+The installer is the product itself (`src/installer/`). The binary of a
+release carries the launcher's entries (`build.rs` builds `bt` / `btw` from
+this tree for the same target and embeds them), so the one file that was
+fetched and checked holds a whole install; a release has no further asset.
+
+```
+browser-terminal install [--dir <install>] [--no-autostart] [--no-start]
+browser-terminal install [--dir <install>] --from-node <tree> [--node <node>] [--yes]
+```
+
+`install` has to be the first argument. `<install>` is
+`%LOCALAPPDATA%\browser-terminal` unless named. The config is always the
+default one (`%APPDATA%\browser-terminal\config.toml`): the fixed entry
+takes no arguments, so what it starts reads the default config. Exit codes:
+0 done, 1 not done, 2 usage.
+
+**A first install** places the entries, this binary as the product in slot
+`a`, and the selection record — the record last, so a placement that was
+cut off is simply done again; an install that is there is never written
+over — starts the product through each entry in probe mode, registers
+`<install>\btw.exe` for the login, and starts it. It refuses, before
+anything is changed, where the Node version is registered for the login or
+something else answers on the configured port.
+
+**The switch** (`--from-node <the Node version's git clone>`) is the seven
+steps of BT-007 FR-9. The config directory and `sessions.json` are used as
+they are; nothing is copied into another format.
+
+1. **Check** — the tree has `src/tray.js`, its `status` is understood and
+   names this config and port, who answers on the port, what is registered
+   for the login. Anything amiss: nothing was changed, nothing was started
+   or stopped. How things are is recorded in `<install>\switch.json`.
+2. **Place** — as a first install does.
+3. **Look** — the placed product is started with `--switch-probe <file>`:
+   it reads the config (never creates one) and the store the Node version
+   wrote, says what a start would restore, starts a console, binds a port
+   the system picks on the loopback, and ends. Nothing in the config
+   directory changes; the Node version goes on serving.
+4. **Stop the Node version** — the sessions are listed and what can be lost
+   is said; `yes` has to be typed (or `--yes` given). The installer waits
+   until `sessions.json` has not been written for 5 s, copies it and its
+   `.bak` to `<install>\backups\before-switch-…`, checks that it was not
+   written meanwhile, runs the Node version's `stop`, and waits until the
+   port can be bound. A Node version that was not running is not started
+   and not stopped.
+5. **Start the Rust version** through `btw.exe`; it has to answer on the
+   configured port as this version (Ready) and still do so two seconds
+   later, as the same process (Stable). It restores from the store itself.
+6. **The login** — the Node version's `autostart off`; then the installer
+   LOOKS whether a registration of the Node version is left (the task
+   `browser-terminal`, the `Run` value by what it holds); only when none
+   is, the fixed entry is registered. Both are never registered.
+7. **Confirm** — the Rust version still answers; the record says `done`.
+
+A failure in steps 2 to 5 puts things back: a Rust version that was started
+is ended, and a Node version that ran at the beginning is started again
+with its own `start` and has to answer (one that did not run is not
+started). The placed files stay. From step 6 on nothing is undone: the
+installer stops with the record as it is. **Running the installer again
+goes on from wherever it stopped** — also after it was killed, and after
+the machine went down between the two halves of step 6 (then neither
+version runs and nothing is registered: the installer starts the Rust
+version, sees it serve, and registers the entry).
+
+The installer never changes a file of the Node version's tree and writes
+nothing into the config directory itself (the Node version's own commands
+remove its wrapper script there; the Rust version, once it serves, writes
+what it always writes).
+
+### After the switch
+
+- **Do not use the Node version's command line any more.** On Windows its
+  `stop` ends whatever holds the port — the Rust version — and its
+  `autostart off` removes the value `browser-terminal` under the `Run` key,
+  which is now the Rust entry's registration. Its `status` reports the Rust
+  version as "running" and as its own autostart: it looks at the port and
+  at the value's name only.
+- The Node version's tree stays where it is until the Rust version has
+  updated itself once and that has been checked (BT-007 FR-16).
+
+### Going back to the Node version (FR-18)
+
+1. `"<install>\slots\<slot>\browser-terminal" autostart off` — first, or
+   both would be registered once the Node version registers itself.
+2. Quit the Rust version (the tray's Quit, or Ctrl+C in its console).
+3. Copy `sessions.json` and `sessions.json.bak` out of the config directory.
+   **The Node version does not read past sessions and drops them at its
+   first save** — from the store, and with the next save from `.bak`. This
+   copy is the only way to get them back, and merging it with what happened
+   under the Node version is manual work.
+4. `node src/tray.js autostart on`, then `node src/tray.js start`, in the
+   Node version's tree.
+
+### By hand
+
+The same steps in the same order, should the installer not be usable: check
+`node src/tray.js status`; create `<install>\slots\a\`, put the product
+there as `browser-terminal.exe`, put `bt.exe` and `btw.exe` (built from
+`launcher/`) into `<install>`, and write the two lines `a` and an empty line
+(LF endings) to `<install>\selection`; run `…\slots\a\browser-terminal.exe
+--switch-probe <a file outside the config directory>` and read the file;
+wait until `sessions.json` has rested for 5 s, copy it and `.bak` away,
+`node src/tray.js stop`, and see that nothing answers on the port; start
+`<install>\btw.exe` and open the page; `node src/tray.js autostart off`,
+check that neither the task `browser-terminal` nor the `Run` value is left,
+then `…\slots\a\browser-terminal.exe autostart on`.
+
+### Tests
+
+- Unit tests next to each module of `src/installer/`: the placement, the
+  record and what follows from it (every state: the next step, never both
+  registrations, a run from any point ends in the same state), the Node
+  version's `status`, the rest of the store, the copy, the registrations
+  (a registry key of the test's own), the look.
+- `tests/installer_e2e.rs`: the placement with the real launcher and the
+  real probe.
+- `tests/switch_e2e.rs` (Windows; needs `node` on the PATH): the installer
+  as a process, against a stand-in for the Node version
+  (`tests/node-stub`: the same commands and lines, a server holding the
+  port, the `Run`-value registration; run by the real `node`). Each test
+  has its own config directory (`APPDATA`), install directory, registry key
+  and task name.
+
+| Check | |
+|---|---|
+| A first install places, registers and serves; again: nothing changes. Refused where the Node version is registered or serving | BT-001, BT-005 FR-8 |
+| The switch: the Rust version serves the Node version's sessions under their ids, the registration is the entry's alone, the Node tree is byte for byte, the store's copy is outside the config directory | FR-9, AC-7, AC-11, AC-14 |
+| The look changes nothing in the config directory while the Node version serves; a store that cannot be read stops the switch untouched | AC-4 |
+| A failure at each of steps 2 – 5 (six points): the Node version answers again, registered as it was; stopped at the beginning: not started; step 1: nothing changed | FR-11, AC-5 |
+| The installer killed after each step (nine points) and run again completes; between the halves of step 6 nothing is registered; machine down there: Rust is started, then registered | FR-12, AC-6, AC-13 |
+| Without consent the Node version is not stopped; one that does not give up the port, and an `autostart off` that leaves a registration, are found by looking | FR-10, FR-9 step 6 |
+
+### Debug builds only
+
+`BT_DEBUG_SWITCH_FAIL_AT=<point>`, `BT_DEBUG_SWITCH_DIE_AT=<point>` (fail or
+end the installer there), `BT_DEBUG_SWITCH_QUIET_MS` (the rest the store
+needs), `BT_DEBUG_NODE_TASK` (the task name looked for). The build takes
+`BT_LAUNCHERS_DIR` (entries built elsewhere; skips building them).
+
+### Open points (for the owner)
+
+- **Not checked against the real Node version** (the tag `node-final`), and
+  not on a real machine: the stand-in follows its source. In particular the
+  scheduled-task form of its registration is only looked for, never
+  created by a test.
+- **The first trust** (RELEASE-DESIGN §6.3.1): the script that checks a
+  download against keys from another channel does not exist yet. Until it
+  does, the binary is checked by hand against `SHA256SUMS`.
+- On Windows the Node version is stopped without a final save; what
+  changes between its last save and the stop is lost (FR-10, NFR-2).
+- Between the two halves of step 6 nothing is registered (FR-12).
+- The embedded entries are not covered by the release workflow's check of
+  imported DLLs (the product is).
+- macOS and Linux: `install` places an install there too; start at login
+  and the switch are Windows only so far.
 
 ## Development-only flags
 
@@ -952,9 +1109,9 @@ to compare.
 ## Not in this slice
 
 The two-sided launch record (BT-001
-rules A–C) and the relay, installing (nothing creates the layout above
-outside the tests), trimming `launcher.log`, and the release pipeline (designed
-in `RELEASE-DESIGN.md`, not built).
+rules A–C) and the relay, trimming `launcher.log`, installing and the switch
+from the Node version on macOS and Linux (Windows: see "Installing"), and the
+script that checks a download before its first run (RELEASE-DESIGN §6.3.1).
 
 Not in 0.5.0 by decision: the idle timeout (see above).
 
