@@ -17,13 +17,23 @@ pub mod conpty;
 #[cfg(unix)]
 pub mod unix;
 
+/// Variables of this process that a session's shell does not inherit.
+///
+/// `NO_COLOR`: a tool that starts the server may set it for its own
+/// children (an editor's task runner, a CI step, a coding agent's shell).
+/// It says nothing about the terminal in the page, which shows colour, and
+/// handed down it turns colour off in every program of every session.
+/// A session that names one of these itself (`SpawnSpec::env`) still gets it.
+pub const NOT_INHERITED: &[&str] = &["NO_COLOR"];
+
 /// What to start, and how.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-    /// Variables set on top of this process's environment.
+    /// Variables set on top of this process's environment (which is
+    /// inherited without [`NOT_INHERITED`]).
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
