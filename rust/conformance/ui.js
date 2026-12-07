@@ -278,19 +278,40 @@ const UI_CHECKS = [
   {
     id: 'U06', title: 'resizing the window resizes the shell',
     async run({ page }) {
+      // The page takes a new window size after a debounce, and the shell
+      // after the page's message: neither is waited for by a fixed time
+      // (a slow runner was seen to take longer than any that was tried).
+      // The grid is read once it has stopped changing, and the shell is
+      // asked until it says that size.
+      const grid = () => page.evaluate(() => ({ cols: term.cols, rows: term.rows }));
+      const settled = async (differentFrom) => {
+        const deadline = Date.now() + 15000;
+        let last = await grid(), since = Date.now();
+        while (Date.now() < deadline) {
+          await sleep(100);
+          const now = await grid();
+          if (now.cols !== last.cols || now.rows !== last.rows) { last = now; since = Date.now(); }
+          const changed = !differentFrom || now.cols !== differentFrom.cols || now.rows !== differentFrom.rows;
+          if (changed && Date.now() - since >= 700) return now;
+        }
+        return last;
+      };
+      const shellSays = async (tag, size) => {
+        const want = `${tag}=${size.cols};${tag}h=${size.rows}`;
+        for (let n = 0; n < 5; n++) {
+          await type(page, `echo ('${tag}='+[Console]::WindowWidth+';${tag}h='+[Console]::WindowHeight)`);
+          if (await waitRows(page, (x) => x.includes(want), 4000)) return;
+        }
+        assert(false, `no row "${want}"`);
+      };
+      const before = await grid();
       await page.setViewportSize({ width: 1500, height: 900 });
-      await sleep(600); // the page debounces its resize message
-      const wide = await page.evaluate(() => ({ cols: term.cols, rows: term.rows }));
-      await type(page, "echo ('W='+[Console]::WindowWidth+';H='+[Console]::WindowHeight)");
-      const want = `W=${wide.cols};H=${wide.rows}`;
-      assert(await waitRows(page, (x) => x.includes(want)), `no row "${want}"`);
+      const wide = await settled(before);
+      await shellSays('W', wide);
       await page.setViewportSize({ width: 900, height: 600 });
-      await sleep(600);
-      const small = await page.evaluate(() => ({ cols: term.cols, rows: term.rows }));
+      const small = await settled(wide);
       assert(small.cols < wide.cols && small.rows < wide.rows, `the grid shrank: ${JSON.stringify([wide, small])}`);
-      await type(page, "echo ('w2='+[Console]::WindowWidth+';h2='+[Console]::WindowHeight)");
-      const want2 = `w2=${small.cols};h2=${small.rows}`;
-      assert(await waitRows(page, (x) => x.includes(want2)), `no row "${want2}"`);
+      await shellSays('w2', small);
       return `${wide.cols}x${wide.rows} -> ${small.cols}x${small.rows}`;
     },
   },
