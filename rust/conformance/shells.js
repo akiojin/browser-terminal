@@ -5,10 +5,9 @@
 //
 // What is compared is the printed (and, in the page, the rendered) string
 // itself: garbled output is still valid UTF-8, so "it decoded" proves
-// nothing. On the Node server — which leaves the console output code page
-// as it finds it — a garbled line is the KNOWN Issue #73 only when the
-// check itself ruled everything else out (see checkIssue73 in lib.js and
-// checkIssue73Cmd below).
+// nothing. The server sets the console output code page to UTF-8 at every
+// shell start; a garbled line (Issue #73) is a failure (see checkIssue73
+// in lib.js and checkIssue73Cmd below).
 //
 // Windows only: on another platform the suite has nothing to run.
 'use strict';
@@ -17,7 +16,7 @@ const path = require('path');
 const fs = require('fs');
 const {
   JP_TEXT, sleep, startServer, stopServer, request, wsOpen, stripAnsi, pollFor, readStore,
-  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, KnownIssue, UnexpectedPass, CheckError,
+  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, CheckError,
 } = require('./lib');
 const ui = require('./ui');
 const { selected } = require('./features');
@@ -27,17 +26,15 @@ const SYSTEM32 = `${process.env.SystemRoot || 'C:\\Windows'}\\System32`;
 // name, in any spelling.
 const PS51 = `${SYSTEM32}\\WindowsPowerShell\\v1.0\\PowerShell.EXE`;
 const CMD = `${SYSTEM32}\\Cmd.EXE`;
-// How the path is written into the config (a TOML literal string).
-//
-// For the Rust server: with forward slashes, which a config may well use.
-// cmd.exe reads its own command line and takes the `/Windows/System32/…`
-// of such a path for switches — the Rust server therefore puts the program
-// on the command line with backslashes, and these checks pass only if it
-// does. The Node server passes the path on as it is: started that way,
-// cmd.exe runs parts of the path as a command (it created directories
-// named `.EXE` and `-NoLogo` in the home directory when this was tried).
-// The reference is therefore given the path with backslashes.
-const configured = (kind, shell) => (kind === 'rust' ? shell.replace(/\\/g, '/') : shell);
+// How the path is written into the config (a TOML literal string): with
+// forward slashes, which a config may well use. cmd.exe reads its own
+// command line and takes the `/Windows/System32/…` of such a path for
+// switches — the server therefore puts the program on the command line
+// with backslashes, and these checks pass only if it does. (Started with
+// the path as it is, cmd.exe runs parts of it as a command: it created
+// directories named `.EXE` and `-NoLogo` in the home directory when this
+// was tried.)
+const configured = (shell) => shell.replace(/\\/g, '/');
 
 const plainFrom = (c, from) => stripAnsi(Buffer.concat(
   c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8'));
@@ -119,35 +116,16 @@ function cmdExec(c) {
 // Issue #73 in a cmd.exe session, judged the way checkIssue73 judges it in
 // PowerShell. `chcp` names the code page in the system's language; the
 // number at the end of its line is what is read.
-async function checkIssue73Cmd(kind, exec, expected, command = 'type jp.txt') {
+async function checkIssue73Cmd(exec, expected, command = 'type jp.txt') {
   const cpLine = (await exec('chcp', 'A73')).printed;
   const m = /(\d+)\s*$/.exec(cpLine || '');
   assert(m, `the session did not report its code page (got ${JSON.stringify(cpLine)})`);
   const codePage = Number(m[1]);
   const { printed, exit } = await exec(command, 'E73');
-  if (kind !== 'node') {
-    assertEq(codePage, 65001, 'code page of the session');
-    assertEq(exit, 0, `exit code of \`${command}\``);
-    assertEq(printed, expected, 'the printed line');
-    return `printed: ${printed} (code page ${codePage})`;
-  }
-  assertEq(exit, 0, `exit code of \`${command}\` (the file must have been read)`);
-  if (codePage === 65001) {
-    assertEq(printed, expected, 'the printed line (session already at code page 65001)');
-    return `printed: ${printed} (code page 65001 without the server's help — #73 not reproducible here)`;
-  }
-  if (printed === expected) throw new UnexpectedPass(`printed correctly at code page ${codePage}: #73 no longer reproduces`);
-  assert(printed !== undefined, `\`${command}\` printed nothing`);
-  assert(!printed.includes('\n') && /[^\x00-\x7f]/.test(printed), `not one garbled line: ${JSON.stringify(printed)}`);
-  // The control: the same command with only the code page switched; then
-  // the code page is put back.
-  await exec('chcp 65001 >nul', 'S73');
-  const control = await exec(command, 'C73');
-  await exec(`chcp ${codePage} >nul`, 'R73');
-  assertEq(control.exit, 0, 'control: exit code at code page 65001');
-  assertEq(control.printed, expected, 'control: the line printed at code page 65001');
-  throw new KnownIssue(`#73 (cmd.exe) at code page ${codePage}: expected "${expected}", got "${printed}" ` +
-    '(exit 0; the same command prints the text once the code page is 65001)');
+  assertEq(codePage, 65001, 'code page of the session');
+  assertEq(exit, 0, `exit code of \`${command}\``);
+  assertEq(printed, expected, 'the printed line');
+  return `printed: ${printed} (code page ${codePage})`;
 }
 
 // --- the page ------------------------------------------------------------------
@@ -209,9 +187,9 @@ const PS51_CHECKS = [
   },
   {
     id: 'W02', title: 'Windows PowerShell 5.1: Japanese as UTF-8 bytes from a native program prints exactly (#73) — `cmd /c type` and findstr',
-    async run({ s, c }) {
+    async run({ c }) {
       const exec = psExec(c);
-      const note = await checkIssue73(s.kind, exec, JP_TEXT);
+      const note = await checkIssue73(exec, JP_TEXT);
       // A second native program, one that writes the bytes itself.
       const again = await exec('findstr /R . jp.txt', 'F51');
       assertEq(again.exit, 0, 'exit code of findstr');
@@ -228,16 +206,7 @@ const PS51_CHECKS = [
       const { context, page, errors } = await openPage(browser, s, id);
       try {
         const exec = pageExec(page, readMarked, (command, tag, after) => [markerCommand(command, tag, after)]);
-        // A known defect of the output is held until the input has been
-        // checked too: it must not hide a broken input.
-        let note = null;
-        let held = null;
-        try {
-          note = (await checkIssue73(s.kind, exec, JP_TEXT)).replace(/^printed/, 'rendered');
-        } catch (e) {
-          if (!(e instanceof KnownIssue)) throw e;
-          held = e;
-        }
+        const note = (await checkIssue73(exec, JP_TEXT)).replace(/^printed/, 'rendered');
         await page.keyboard.insertText(`echo ('[' + '${JP_TEXT}' + ']')`);
         await page.keyboard.press('Enter');
         const deadline = Date.now() + 20000;
@@ -245,7 +214,6 @@ const PS51_CHECKS = [
         while (Date.now() < deadline && !(lines = await ui.allLines(page)).includes(`[${JP_TEXT}]`)) await sleep(100);
         assert(lines.includes(`[${JP_TEXT}]`), `no line reading exactly "[${JP_TEXT}]"`);
         assertEq(errors, [], 'page errors');
-        if (held) throw held;
         return note;
       } finally {
         await context.close();
@@ -259,17 +227,16 @@ const PS51_CHECKS = [
       ctx.c.close();
       const saved = await pollFor(() => readStore(ctx.s.dir), (st) => st.sessions.some((r) => r.id === id), 10000);
       assert(saved.ok, 'the session was not saved');
-      const { kind, dir, port } = ctx.s;
+      const { dir, port } = ctx.s;
       await stopServer(ctx.s, { keep: true });
-      ctx.s = await startServer(kind, { dir, port });
+      ctx.s = await startServer({ dir, port });
       const c = await wsOpen(ctx.s, { session: id });
       await c.waitFor((x) => x.hello());
       assertEq([c.hello().restored, c.hello().alive], [true, true], 'the restored session');
       const exec = psExec(c);
       await exec('cd $env:BT_CONF_DIR', 'D52');
-      const note = await checkIssue73(kind, exec, JP_TEXT);
+      const note = await checkIssue73(exec, JP_TEXT);
       c.close();
-      if (kind !== 'rust') return note;
       // Closed and reopened: one more fresh shell.
       assertEq((await request(ctx.s, 'POST', `/sessions/${id}/close`)).status, 200, 'close');
       const reopened = await (await request(ctx.s, 'POST', `/past-sessions/${id}/reopen`)).json();
@@ -296,10 +263,8 @@ const CMD_CHECKS = [
       assert(await c.waitFor((x) => /[A-Za-z]:\\[^>\r\n]*>\s*$/.test(x.plain()), 20000),
         `no cmd prompt: ${JSON.stringify(c.plain().slice(-200))}`);
       await c.idle(1000);
-      if (ctx.s.kind === 'rust') {
-        // The start command (the code page switch) leaves nothing on the screen.
-        assert(!/code page|コード ページ|chcp/i.test(c.plain()), `the start left text on the screen: ${JSON.stringify(c.plain())}`);
-      }
+      // The start command (the code page switch) leaves nothing on the screen.
+      assert(!/code page|コード ページ|chcp/i.test(c.plain()), `the start left text on the screen: ${JSON.stringify(c.plain())}`);
       const exec = cmdExec(c);
       // %ComSpec% names cmd.exe only in a cmd session (PowerShell would print it literally).
       const shell = (await exec('echo [%ComSpec%]', 'V52')).printed;
@@ -312,9 +277,9 @@ const CMD_CHECKS = [
   },
   {
     id: 'W06', title: 'cmd.exe: Japanese as UTF-8 bytes prints exactly (#73) — `type`, a native program (findstr), and a child cmd',
-    async run({ s, c }) {
+    async run({ c }) {
       const exec = cmdExec(c);
-      const note = await checkIssue73Cmd(s.kind, exec, JP_TEXT);
+      const note = await checkIssue73Cmd(exec, JP_TEXT);
       for (const [command, tag] of [['findstr /R . jp.txt', 'F54'], ['cmd /d /c type jp.txt', 'K54']]) {
         const got = await exec(command, tag);
         assertEq([got.exit, got.printed], [0, JP_TEXT], command);
@@ -334,16 +299,7 @@ const CMD_CHECKS = [
       const { context, page, errors } = await openPage(browser, s, id);
       try {
         const exec = pageExec(page, readCmdMarked, cmdLines);
-        // A known defect of the output is held until the input has been
-        // checked too: it must not hide a broken input.
-        let note = null;
-        let held = null;
-        try {
-          note = (await checkIssue73Cmd(s.kind, exec, JP_TEXT)).replace(/^printed/, 'rendered');
-        } catch (e) {
-          if (!(e instanceof KnownIssue)) throw e;
-          held = e;
-        }
+        const note = (await checkIssue73Cmd(exec, JP_TEXT)).replace(/^printed/, 'rendered');
         await page.keyboard.insertText(`echo [${JP_TEXT}-page]`);
         await page.keyboard.press('Enter');
         const deadline = Date.now() + 20000;
@@ -354,7 +310,6 @@ const CMD_CHECKS = [
         const screen = (await ui.rows(page)).filter(Boolean);
         assert(CMD_PROMPT.test(screen[screen.length - 1]), `the last row is the prompt: ${JSON.stringify(screen.slice(-3))}`);
         assertEq(errors, [], 'page errors');
-        if (held) throw held;
         return note;
       } finally {
         await context.close();
@@ -375,24 +330,23 @@ const CMD_CHECKS = [
         await page.click('#termwrap');
         const exec = pageExec(page, readCmdMarked, cmdLines);
         await exec('cd /d %BT_CONF_DIR%', 'D55');
-        await checkIssue73Cmd(ctx.s.kind, exec, JP_TEXT).catch((e) => { if (!(e instanceof KnownIssue)) throw e; });
+        await checkIssue73Cmd(exec, JP_TEXT);
       } finally {
         await context.close();
       }
       const saved = await pollFor(() => readStore(ctx.s.dir), (st) => st.sessions.length === 2, 10000);
       assert(saved.ok, 'the two sessions were not saved');
-      const { kind, dir, port } = ctx.s;
+      const { dir, port } = ctx.s;
       await stopServer(ctx.s, { keep: true });
-      ctx.s = await startServer(kind, { dir, port });
+      ctx.s = await startServer({ dir, port });
       const c = await wsOpen(ctx.s, { session: id });
       await c.waitFor((x) => x.hello());
       assertEq([c.hello().restored, c.hello().alive], [true, true], 'the restored session');
       await c.idle(1500);
       const exec = cmdExec(c);
       await exec('cd /d %BT_CONF_DIR%', 'D56');
-      const note = await checkIssue73Cmd(kind, exec, JP_TEXT);
+      const note = await checkIssue73Cmd(exec, JP_TEXT);
       c.close();
-      if (kind !== 'rust') return note;
       assertEq((await request(ctx.s, 'POST', `/sessions/${fresh}/close`)).status, 200, 'close');
       const reopened = await (await request(ctx.s, 'POST', `/past-sessions/${fresh}/reopen`)).json();
       const c2 = await wsOpen(ctx.s, { session: reopened.id });
@@ -408,8 +362,8 @@ const CMD_CHECKS = [
   },
 ];
 
-// Run the shell checks against `kind`.
-async function runShells(kind, log = console.log) {
+// Run the shell checks.
+async function runShells(log = console.log) {
   if (process.platform !== 'win32') return [];
   for (const shell of [PS51, CMD]) {
     if (!fs.existsSync(shell)) throw new Error(`shell not found: ${shell}`);
@@ -422,7 +376,7 @@ async function runShells(kind, log = console.log) {
       // Each check builds on the one before (the session, the directory).
       const checks = selected(all, only, true);
       if (checks.length === 0) continue;
-      const ctx = { s: await startServer(kind, { config: [`shell = '${configured(kind, shell)}'`] }), browser };
+      const ctx = { s: await startServer({ config: [`shell = '${configured(shell)}'`] }), browser };
       try {
         results.push(...await runChecks(checks, ctx, log));
       } finally {
@@ -438,10 +392,9 @@ async function runShells(kind, log = console.log) {
 module.exports = { runShells, cmdLines, readCmdMarked, checkIssue73Cmd, CMD_PROMPT };
 
 if (require.main === module) {
-  const kind = process.argv[2] || 'rust';
-  runShells(kind).then((results) => {
+  runShells().then((results) => {
     const bad = results.filter((r) => r.verdict !== r.expect);
-    console.log(`${kind}: ${results.length - bad.length}/${results.length} as expected`);
+    console.log(`shells: ${results.length - bad.length}/${results.length} as expected`);
     process.exit(bad.length ? 1 : 0);
   }).catch((e) => { console.error(e); process.exit(2); });
 }

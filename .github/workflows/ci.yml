@@ -6,43 +6,24 @@ on:
   pull_request:
 
 jobs:
-  test:
-    name: test (${{ matrix.os }}, node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [22]
-        include:
-          - os: ubuntu-latest
-            node: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-      - run: npm ci
-      - run: npm test
-
-  coverage:
-    name: coverage gate (lines >= 90%)
+  # The page the server serves (src/ui.html): the unit tests of its
+  # terminal emulator. They are plain Node scripts with no dependencies.
+  page:
+    name: page (terminal emulator unit tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run test:coverage
+      - run: node tests/term-core.test.js
 
-  # The Rust implementation (rust/): build and unit tests on Windows,
-  # Linux and macOS, then the conformance harness. On Windows only its Rust
-  # side runs (the Node reference stays local there, see rust/README.md);
-  # on Linux and macOS both servers run side by side, with the POSIX-only
-  # checks (login shell, cwd from the OS, file modes).
+  # The product (rust/): build and tests on Windows, Linux and macOS, then
+  # the conformance harness (a Node-run tool that drives the server over
+  # HTTP, WebSocket and a headless browser), with the POSIX-only checks
+  # (login shell, cwd from the OS, file modes) on Linux and macOS.
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -66,25 +47,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: conformance harness (Rust side)
-        if: runner.os == 'Windows'
-        working-directory: rust/conformance
-        run: |
-          npm ci
-          node run.js --server rust
-      - name: self-update with the real page (Issue #81)
-        if: runner.os == 'Windows'
-        working-directory: rust
-        run: cargo test --locked --test update_e2e -- --ignored
-      - name: the Node reference server's dependencies
-        if: runner.os != 'Windows'
-        run: npm ci
-      - name: conformance harness (Node reference and Rust, POSIX checks included)
-        if: runner.os != 'Windows'
+      - name: conformance harness
         working-directory: rust/conformance
         run: |
           npm ci
           node run.js
+      - name: self-update with the real page (Issue #81)
+        if: runner.os == 'Windows'
+        working-directory: rust
+        run: cargo test --locked --test update_e2e -- --ignored
       - name: upload the conformance report
         if: always()
         uses: actions/upload-artifact@v4

@@ -1,4 +1,4 @@
-// Shared plumbing for the conformance harness: start either server on a
+// Shared plumbing for the conformance harness: start the server on a
 // throwaway config directory and a free port, talk to it over HTTP and
 // WebSocket, and record verdicts.
 //
@@ -16,7 +16,6 @@ const WebSocket = require('ws');
 const REPO = path.resolve(__dirname, '..', '..');
 const RUST_EXE = path.join(REPO, 'rust', 'target', 'debug',
   process.platform === 'win32' ? 'browser-terminal.exe' : 'browser-terminal');
-const NODE_ENTRY = path.join(REPO, 'src', 'server.js');
 const UI_HTML = path.join(REPO, 'src', 'ui.html');
 const TOKEN = 'conformance-token';
 // The session shell differs by platform: PowerShell on Windows, bash on
@@ -26,7 +25,7 @@ const TOKEN = 'conformance-token';
 const POSIX = process.platform !== 'win32';
 const POSIX_SHELL = '/bin/bash';
 // What the POSIX shell's profile exports: a session that shows it was
-// started as a login shell (the Node server's `-l`).
+// started as a login shell (`-l`).
 const LOGIN_MARKER = 'profile-was-read';
 // A prompt, at the start of a rendered row.
 const PROMPT_RE = POSIX ? /^bt\$/ : /^PS .*>/;
@@ -43,8 +42,9 @@ function freePort() {
 // The text both Japanese checks print. jp.txt holds it as UTF-8 bytes.
 const JP_TEXT = '日本語 テスト';
 
-// A store in the Node server's sessions.json format: one live session
-// whose history ends mid-line (so the restore marker has to make its own
+// A store in the sessions.json format without `past_sessions` (as the
+// former Node implementation wrote it): one live session whose history
+// ends mid-line (so the restore marker has to make its own
 // line, Issue #59).
 const RESTORE_HISTORY = 'PS> echo before-restart\r\nbefore-restart\r\nPS> half-typed';
 function restoreFixture() {
@@ -78,10 +78,11 @@ function writePosixHome(home) {
   fs.writeFileSync(path.join(home, '.profile'), profile);
 }
 
-// Start `kind` ('node' | 'rust') on a config directory of its own.
+// Start the server (the Rust binary, RUST_EXE) on a config directory of
+// its own.
 //
 //   restore  seed a fresh directory with the restore fixture as its
-//            sessions.json (both servers read their store at start)
+//            sessions.json (the server reads its store at start)
 //   api      api_enabled in the config of a fresh directory
 //   dir/port start on this directory and port again (a restart): the
 //            config and everything else in it are left as they are
@@ -101,7 +102,7 @@ function writePosixHome(home) {
 // it restores (BT-003 FR-10); what was seen on the way is kept in
 // `startup` — the statuses in order, and the first 200's list — so a
 // check can assert that no shorter list was ever served.
-async function startServer(kind, {
+async function startServer({
   restore = false, api = false, dir = null, port = null, shell = POSIX_SHELL, envShell = POSIX_SHELL,
   config = [], rawConfig = null, prepare = null, cwd = null, wait = true,
 } = {}) {
@@ -109,7 +110,7 @@ async function startServer(kind, {
   if (fresh) {
     // The real path: the cwd a server reads back from the OS has no
     // symlink in it (macOS: /var -> /private/var).
-    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `bt-conf-${kind}-`)));
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bt-conf-rust-')));
     if (port === null) port = await freePort();
   }
   // Where a new session starts: the user's home on Windows, a home of the
@@ -133,9 +134,6 @@ async function startServer(kind, {
     if (prepare) await prepare(dir);
   }
 
-  const [cmd, args] = kind === 'node'
-    ? [process.execPath, [NODE_ENTRY, '--config', cfgPath]]
-    : [RUST_EXE, ['--config', cfgPath]];
   // BT_CONF_DIR reaches the session shells through the server's
   // environment, so a check can `cd $env:BT_CONF_DIR` with an ASCII-only
   // command whatever the temp path looks like.
@@ -158,7 +156,7 @@ async function startServer(kind, {
   // own (CREATE_NO_WINDOW) — the one interruptServer sends Ctrl+C to.
   // (Taken before the process exists: anything it starts is younger.)
   const spawnedAt = Date.now();
-  const child = spawn(cmd, args, { env, cwd: cwd || dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const child = spawn(RUST_EXE, ['--config', cfgPath], { env, cwd: cwd || dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
@@ -166,7 +164,7 @@ async function startServer(kind, {
   const exited = new Promise((r) => child.on('exit', (code, signal) => { exitInfo = { code, signal }; r(exitInfo); }));
   child.on('error', (e) => { out += `\nspawn error: ${e.message}`; exitInfo = exitInfo || { code: -1 }; });
   const s = {
-    kind, dir, port, home, cwd: cwd || dir, token: TOKEN, child, spawnedAt, exited, output: () => out, base: `http://127.0.0.1:${port}`,
+    dir, port, home, cwd: cwd || dir, token: TOKEN, child, spawnedAt, exited, output: () => out, base: `http://127.0.0.1:${port}`,
     startup: { statuses: [], firstList: null },
     exitInfo: () => exitInfo,
   };
@@ -190,7 +188,7 @@ async function startServer(kind, {
   }
   if (!s.startup.firstList) {
     try { child.kill('SIGKILL'); } catch (_) { /* gone */ }
-    throw new Error(`${kind} server did not start serving sessions (statuses: ${s.startup.statuses.join(',') || 'none'}):\n${out}`);
+    throw new Error(`the server did not start serving sessions (statuses: ${s.startup.statuses.join(',') || 'none'}):\n${out}`);
   }
   return s;
 }
@@ -323,7 +321,7 @@ function readAudit(dir) {
   });
 }
 
-// The backlog files in a server's config directory: where the Rust server
+// The backlog files in a server's config directory: where the server
 // keeps what waits for a client that stopped reading (BT-006 FR-25). Each
 // server has a directory of its own under backlog/; the paths are relative
 // to backlog/.
@@ -441,8 +439,9 @@ function wsOpen(s, query, { token = s.token } = {}) {
 // --- verdict bookkeeping ------------------------------------------------------
 
 class CheckError extends Error {}
-// A failure that is a KNOWN bug of the reference server, confirmed by the
-// check itself (it saw the bug's own symptom under the bug's own
+// A failure that is a KNOWN, tracked defect (of the page or of bytes the
+// server sends: heavy.js, Issues #80 and #84), confirmed by the check
+// itself (it saw the bug's own symptom under the bug's own
 // precondition). Only this counts as an expected FAIL; a timeout or any
 // other failure of the same check does not.
 class KnownIssue extends Error {}
@@ -487,28 +486,16 @@ async function runChecks(checks, ctx, log) {
 }
 
 // Issue #73: UTF-8 bytes printed by a native program (`cmd /c type jp.txt`)
-// are decoded with the console OUTPUT code page. The Rust server sets that
-// to UTF-8 itself and must always print the text. The Node server does
-// not: it prints correctly only if something else (a PowerShell profile, a
-// UTF-8 system) made the code page 65001, and garbles otherwise.
+// are decoded with the console OUTPUT code page. The server sets that to
+// UTF-8 itself and must always print the text: the session reports code
+// page 65001, `type` exits 0 and prints exactly the expected line.
 //
 // `exec(command, tag, after)` runs, in the session, a begin marker, then
 // `command`, then the end marker `<tag>:<$LASTEXITCODE>`, then `after`. It
 // returns { printed, exit }: what the command printed — the non-empty
 // lines strictly between the two markers, so never the echoed command line
 // or a prompt; undefined when it printed nothing — and the exit code. It
-// throws when the end marker never shows (a plain FAIL).
-//
-// The garbled line counts as the KNOWN issue only when everything else is
-// ruled out by the check itself:
-//   - the session reported a code page other than 65001 (the precondition),
-//   - `type` exited 0 (the file was read; an error message is not mojibake),
-//   - the command printed exactly one line, which is not the expected
-//     text and is not plain ASCII,
-//   - the control: the very same command in the very same session, with
-//     only the console output encoding switched to UTF-8, exits 0 and
-//     prints the expected text. The code page is then the sole cause.
-// Anything else is a plain FAIL.
+// throws when the end marker never shows.
 const TYPE_JP = 'cmd /d /c type jp.txt';
 
 // --- one command, two shells ----------------------------------------------------
@@ -589,9 +576,9 @@ function readMarked(lines, tag) {
   return { printed: between.length ? between.join('\n') : undefined, exit: exit === '' ? null : Number(exit) };
 }
 
-async function checkIssue73(kind, exec, expected, posix = POSIX) {
+async function checkIssue73(exec, expected, posix = POSIX) {
   // POSIX has no console code page: the bytes reach the terminal as they
-  // are, on both servers. The check is that `cat jp.txt` exits 0 and
+  // are. The check is that `cat jp.txt` exits 0 and
   // prints the text.
   if (posix) {
     const { printed, exit } = await exec(TYPE_JP, 'E73');
@@ -605,35 +592,14 @@ async function checkIssue73(kind, exec, expected, posix = POSIX) {
   const codePage = Number(m[1]);
 
   const { printed, exit } = await exec(TYPE_JP, 'E73');
-  if (kind !== 'node') {
-    assertEq(codePage, 65001, 'console output code page of the session');
-    assertEq(exit, 0, 'exit code of `type`');
-    assertEq(printed, expected, 'the printed line');
-    return `printed: ${printed} (code page ${codePage})`;
-  }
-  assertEq(exit, 0, 'exit code of `type` (the file must have been read)');
-  if (codePage === 65001) {
-    assertEq(printed, expected, 'the printed line (session already at code page 65001)');
-    return `printed: ${printed} (code page 65001 without the server's help — #73 not reproducible here)`;
-  }
-  if (printed === expected) {
-    throw new UnexpectedPass(`printed correctly at code page ${codePage}: #73 no longer reproduces`);
-  }
-  assert(printed !== undefined, '`type` printed nothing');
-  assert(!printed.includes('\n') && /[^\x00-\x7f]/.test(printed),
-    `not one garbled line: ${JSON.stringify(printed)}`);
-  // The control. The encoding is put back afterwards.
-  const control = await exec(
-    `$e73=[Console]::OutputEncoding; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); ${TYPE_JP}`,
-    'C73', '[Console]::OutputEncoding=$e73');
-  assertEq(control.exit, 0, 'control: exit code of `type` with UTF-8 console output');
-  assertEq(control.printed, expected, 'control: the line printed with UTF-8 console output');
-  throw new KnownIssue(`#73 at code page ${codePage}: expected "${expected}", got "${printed}" ` +
-    '(exit 0; the same command prints the text once the console output encoding is UTF-8)');
+  assertEq(codePage, 65001, 'console output code page of the session');
+  assertEq(exit, 0, 'exit code of `type`');
+  assertEq(printed, expected, 'the printed line');
+  return `printed: ${printed} (code page ${codePage})`;
 }
 
 module.exports = {
-  REPO, RUST_EXE, NODE_ENTRY, UI_HTML, TOKEN, ESC, JP_TEXT, POSIX, POSIX_SHELL, LOGIN_MARKER, PROMPT_RE, sh, RESTORE_HISTORY, restoreFixture,
+  REPO, RUST_EXE, UI_HTML, TOKEN, ESC, JP_TEXT, POSIX, POSIX_SHELL, LOGIN_MARKER, PROMPT_RE, sh, RESTORE_HISTORY, restoreFixture,
   sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readAudit, pollFor, backlogFiles, backlogBytes,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

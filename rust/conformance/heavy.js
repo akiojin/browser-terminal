@@ -2,10 +2,10 @@
 // stops reading, a storm of resizes, and the restore of a long history —
 // each on the wire and in the real page, on a real console (ConPTY).
 //
-// The restore checks (H07-H09) are the Node suites' repaint / markerClear
-// / dangling-tail tests carried over: there the console's repaint after a
-// resize was a hand-built string fed to the page's terminal model; here
-// the page attaches for real and the console repaints for real.
+// The restore checks (H07-H09) are the repaint / markerClear /
+// dangling-tail cases: the page attaches for real and the console repaints
+// for real (not a hand-built repaint string fed to the page's terminal
+// model, as in the test suite of the former Node implementation).
 //
 // Windows only (the shell commands are PowerShell, the repaint is
 // ConPTY's): on another platform the suite has nothing to run.
@@ -24,6 +24,8 @@ const ui = require('./ui');
 
 const CAP = 256 * 1024; // scrollback_bytes default
 const MARKER_TEXT = 'session restored after restart';
+// The Node.js executable the harness runs on: the sessions run small
+// scripts with it (emit.js, bulk.js) to print a known stream.
 const NODE = process.execPath;
 
 // Working set of a process in bytes (tasklist: "12,345 K").
@@ -93,8 +95,7 @@ async function pageLines(page, pred, timeoutMs = 30000) {
 
 // --- files the sessions print --------------------------------------------------
 
-// emit.js: write a file to stdout in 8 KiB slices, 20 ms apart (the Node
-// suites' emitter).
+// emit.js: write a file to stdout in 8 KiB slices, 20 ms apart.
 const EMIT_JS = `const fs = require('fs');
 const data = fs.readFileSync(process.argv[2]);
 let at = 0;
@@ -147,9 +148,9 @@ async function hardRestart(ctx, id, text) {
     (st) => st && st.sessions.some((r) => r.id === id && r.bytes.includes(text)), 20000);
   assert(saved.ok, `the store never held ${text}`);
   await sleep(1800);
-  const { kind, dir, port } = ctx.s;
+  const { dir, port } = ctx.s;
   await stopServer(ctx.s, { keep: true });
-  ctx.s = await startServer(kind, { dir, port, api: true });
+  ctx.s = await startServer({ dir, port, api: true });
   return readStore(dir).sessions.find((r) => r.id === id);
 }
 
@@ -243,7 +244,7 @@ const OUTPUT_CHECKS = [
     },
   },
   {
-    id: 'H02', title: 'a client that stops reading while its session prints tens of MiB: the other client and the API are not held up; once it reads again it gets every byte the reading client got, in order, and stays connected. Rust: the server\'s memory stays bounded — what passes 16 MiB waits in a file under backlog/, which empties when the client has caught up and is gone with the client (BT-006 FR-25). Node: keeps everything in memory',
+    id: 'H02', title: 'a client that stops reading while its session prints tens of MiB: the other client and the API are not held up; once it reads again it gets every byte the reading client got, in order, and stays connected. The server\'s memory stays bounded — what passes 16 MiB waits in a file under backlog/, which empties when the client has caught up and is gone with the client (BT-006 FR-25)',
     async run({ s }) {
       const reader = await wsOpen(s, {});
       await reader.waitFor((x) => x.hello());
@@ -320,13 +321,9 @@ const OUTPUT_CHECKS = [
       assert(samples >= 3, `the server's working set could be read only ${samples} time(s) during the load: its growth is not known`);
       const grew = peak - before;
       onDisk = Math.max(onDisk, backlogBytes(s.dir));
-      if (s.kind === 'rust') {
-        assert(grew < 96 * 1048576, `the server's memory stayed bounded (+${grew} bytes)`);
-        assert(onDisk > 4 * 1048576, `what memory does not hold was never seen on disk (at most ${onDisk} bytes under backlog/)`);
-        assert(backlogFiles(s.dir).length >= 1, 'the stalled client has a backlog file');
-      } else {
-        assertEq(onDisk, 0, 'the reference keeps nothing on disk');
-      }
+      assert(grew < 96 * 1048576, `the server's memory stayed bounded (+${grew} bytes)`);
+      assert(onDisk > 4 * 1048576, `what memory does not hold was never seen on disk (at most ${onDisk} bytes under backlog/)`);
+      assert(backlogFiles(s.dir).length >= 1, 'the stalled client has a backlog file');
       // The stalled client reads again: everything it is owed arrives.
       stalled.ws._socket.resume();
       const caughtUp = await pollFor(() => binLen(stalled) - stalledFrom, (n) => n >= got, 120000);
@@ -356,28 +353,22 @@ const OUTPUT_CHECKS = [
       stalled.frames.length = 0;
       await run(reader, "echo ('caught'+'-up')", 'caught-up');
       assert(await stalled.waitFor((x) => x.plain().includes('caught-up'), 10000), 'live output reaches it again');
-      if (s.kind === 'rust') {
-        assertEq(backlogBytes(s.dir), 0, 'nothing waits on disk once the client has caught up');
-      }
+      assertEq(backlogBytes(s.dir), 0, 'nothing waits on disk once the client has caught up');
       // Its file goes with it. (The reading client may have fallen behind
       // for a moment under this load too: a client that did keeps one
       // empty file for as long as it is connected.)
       const filesBefore = backlogFiles(s.dir);
       stalled.close();
-      if (s.kind === 'rust') {
-        assert(filesBefore.length >= 1 && filesBefore.length <= 2, `backlog files with two clients connected: ${filesBefore.join(', ')}`);
-        const gone = await pollFor(() => backlogFiles(s.dir), (f) => f.length === filesBefore.length - 1, 5000);
-        assert(gone.ok, `the backlog file outlived its client: ${gone.value.join(', ')} (before it closed: ${filesBefore.join(', ')})`);
-      }
+      assert(filesBefore.length >= 1 && filesBefore.length <= 2, `backlog files with two clients connected: ${filesBefore.join(', ')}`);
+      const gone = await pollFor(() => backlogFiles(s.dir), (f) => f.length === filesBefore.length - 1, 5000);
+      assert(gone.ok, `the backlog file outlived its client: ${gone.value.join(', ')} (before it closed: ${filesBefore.join(', ')})`);
       // A new attach is served the capped replay, as ever.
       const back = await wsOpen(s, { session: id });
       assert(await back.waitFor((x) => x.plain().includes('caught-up'), 10000), 'a new attach is served the replay');
       back.close();
       reader.close();
-      if (s.kind === 'rust') {
-        const none = await pollFor(() => backlogFiles(s.dir), (f) => f.length === 0, 5000);
-        assert(none.ok, `backlog files left with no client connected: ${none.value.join(', ')}`);
-      }
+      const none = await pollFor(() => backlogFiles(s.dir), (f) => f.length === 0, 5000);
+      assert(none.ok, `backlog files left with no client connected: ${none.value.join(', ')}`);
       return `the reader got ${(got / 1048576).toFixed(1)} MiB; working set +${(grew / 1048576).toFixed(0)} MiB at the peak; ` +
         `on disk at most ${(onDisk / 1048576).toFixed(1)} MiB; the stalled client got all of it after reading again`;
     },
@@ -503,7 +494,7 @@ const RESIZE_CHECKS = [
     },
   },
   {
-    id: 'H06', title: 'the page keeps its history when the window grows (KNOWN on both servers — the page is the same: the rows it pulls back from its history are overwritten by the console\'s repaint)',
+    id: 'H06', title: 'the page keeps its history when the window grows (KNOWN, a defect of the page: the rows it pulls back from its history are overwritten by the console\'s repaint)',
     async run({ s, browser }) {
       const { context, page } = await openPage(browser, s, null, { width: 1200, height: 800 });
       try {
@@ -538,7 +529,7 @@ const RESIZE_CHECKS = [
         const replay = c.plain();
         c.close();
         assert(missing.every((v) => replay.includes(`gr-${v} `)), 'the server still holds the lines the page lost');
-        throw new KnownIssue(`page (both servers, Issue #84): growing the window from ${small.rows} to ${big.rows} rows lost gr-${missing[0]}…gr-${missing[missing.length - 1]} ` +
+        throw new KnownIssue(`page (Issue #84): growing the window from ${small.rows} to ${big.rows} rows lost gr-${missing[0]}…gr-${missing[missing.length - 1]} ` +
           `(${missing.length} lines) from the page's history; the server still holds them (a reload brings them back)`);
       } finally {
         await context.close();
@@ -744,7 +735,7 @@ const TAIL_CHECKS = [
     },
   },
   {
-    id: 'H10', title: 'the restore marker is drawn below the last line of the history and over none of it (KNOWN on both servers — the marker bytes are the same: its reset of the scroll region moves the cursor to the top of the screen first)',
+    id: 'H10', title: 'the restore marker is drawn below the last line of the history and over none of it (KNOWN, a defect of the marker bytes: its reset of the scroll region moves the cursor to the top of the screen first)',
     async run({ s, browser }) {
       // A session of its own: the page must be its first attach.
       const id = 'b0000001';
@@ -770,7 +761,7 @@ const TAIL_CHECKS = [
         assert(last - marks[0] < grid.rows, 'the marker is within one screen of the last line');
         assert(missing.length >= 1 && missing.length <= 2, `one history line (two if the marker wraps) is drawn over: ${JSON.stringify(missing)}`);
         assertEq(lines[marks[0] - 1], `pos-${missing[0] - 1} x`, 'the row above the marker');
-        throw new KnownIssue(`marker bytes (both servers, Issue #80): the marker is drawn ${last - marks[0]} rows ABOVE the last history line, over pos-${missing.join(', pos-')} ` +
+        throw new KnownIssue(`marker bytes (Issue #80): the marker is drawn ${last - marks[0]} rows ABOVE the last history line, over pos-${missing.join(', pos-')} ` +
           '— ESC[r in the marker\'s prefix homes the cursor before the marker text is written');
       } finally {
         await context.close();
@@ -787,8 +778,8 @@ function positionStore() {
   }] });
 }
 
-// Run the heavy checks against `kind`.
-async function runHeavy(kind, log = console.log) {
+// Run the heavy checks.
+async function runHeavy(log = console.log) {
   if (process.platform !== 'win32') return [];
   const results = [];
   const browser = await ui.launchBrowser();
@@ -796,7 +787,7 @@ async function runHeavy(kind, log = console.log) {
   const group = async (all, opts) => {
     const checks = only ? all.filter((c) => only.test(c.id)) : all;
     if (checks.length === 0) return;
-    const ctx = { s: await startServer(kind, opts), browser };
+    const ctx = { s: await startServer(opts), browser };
     try {
       results.push(...await runChecks(checks, ctx, log));
     } finally {
@@ -821,10 +812,9 @@ async function runHeavy(kind, log = console.log) {
 module.exports = { runHeavy };
 
 if (require.main === module) {
-  const kind = process.argv[2] || 'rust';
-  runHeavy(kind).then((results) => {
+  runHeavy().then((results) => {
     const bad = results.filter((r) => r.verdict !== r.expect);
-    console.log(`${kind}: ${results.length - bad.length}/${results.length} as expected`);
+    console.log(`heavy: ${results.length - bad.length}/${results.length} as expected`);
     process.exit(bad.length ? 1 : 0);
   }).catch((e) => { console.error(e); process.exit(2); });
 }

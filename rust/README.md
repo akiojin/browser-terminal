@@ -12,8 +12,14 @@ slice), `PHASE1-REMAINDER-TASK.md` (the remainder: past-session transcript,
 release design is `RELEASE-DESIGN.md`). Specs: `../specs/` (BT-003, BT-006,
 BT-008, BT-009).
 
-The Node implementation under `../src` is untouched and stays the product
-until the later phases land.
+"The Node server" below is the former implementation (v0.4 and earlier).
+It was removed from this tree — the last commit that has it is tagged
+`node-final`, and the `src/*.js` files named in this document and in the
+sources' comments are to be read there — and it is named where its file
+formats, wire protocol and behaviour are what this implementation keeps
+to: an install that ran it has its config, `sessions.json` and
+`audit.log`, and they are read as they are. Of `../src` only the page,
+`ui.html`, is left; this server serves it.
 
 ## Build, test, run
 
@@ -24,12 +30,12 @@ cargo test
 cargo run -- --config <path-to-config.toml>      # the product (`default-run`)
 ```
 
-Without `--config` the server reads the same file as the Node server
+Without `--config` the server reads the file the Node server read
 (`%APPDATA%\browser-terminal\config.toml` on Windows) — and therefore wants
 the same port, and reads and WRITES the same `sessions.json` and
-`audit.log` beside it. Do not start it next to a running Node server
-without a config of its own; the conformance harness always uses a temp
-directory and a free port.
+`audit.log` beside it. Do not start a development build next to a running
+product without a config of its own; the conformance harness always uses a
+temp directory and a free port.
 
 ## Layout
 
@@ -145,7 +151,7 @@ server writes. A reader that does not know the key (the Node server, the
 slice-2 build) restores every open tab and drops the past sessions at its
 next save (one generation survives in `sessions.json.bak`).
 
-In the page (`src/ui.html`, shared with the Node server): a tab per open
+In the page (`src/ui.html`): a tab per open
 session, **+** for a new one, **×** to close; "Past sessions" opens the
 dialog with Reopen and Delete. The tab strip works by keyboard (arrow
 keys, Home / End, Enter or Space to select, Delete to close). Activating a
@@ -329,10 +335,8 @@ access, and anything that needs eyes on a real machine.
 ```
 cd rust/conformance
 npm install            # ws + playwright-core (drives the installed Edge/Chrome)
-(cd ../.. && npm ci)   # the Node reference server's own dependencies
 (cd .. && cargo build)
-node run.js            # or: --only protocol | persistence | ui | features | shells | heavy | scrollback | posix
-node run.js --server rust   # the Rust side only
+node run.js            # or: --only protocol | persistence | ui | features | shells | heavy | posix
 ```
 
 On Windows the sessions are PowerShell; on Linux and macOS they are bash
@@ -342,10 +346,12 @@ run's own, so no profile of the user is read). The checks are written once:
 refuses a command it does not know. `BT_CONF_BROWSER` names a Chromium-family
 executable for the UI checks where neither Edge nor Chrome is installed.
 
-`run.js` runs every check against the Node server (the reference) and the
-Rust server and prints the verdicts side by side; the report is also written
-to `conformance/out/report.md`. Each server gets a throwaway config directory
-and a free port — the real config directory and port 17337 are never touched.
+`run.js` runs every check against the built server and prints the
+verdicts; the report is also written to `conformance/out/report.md`. Every
+server it starts gets a throwaway config directory and a free port — the
+real config directory and port 17337 are never touched. (Until the Node
+server was removed the harness ran each check against both, side by side;
+`conformance/SUITE-MAPPING.md` keeps the mapping from the Node suites.)
 
 - `protocol.js` — HTTP and WebSocket: statuses, exact message texts, message
   order and boundaries (hello shape, replay = one binary message, exactly one
@@ -355,18 +361,15 @@ and a free port — the real config directory and port 17337 are never touched.
 - `persistence.js` — the real store path across real restarts (a kill and a
   new process on the same temp config directory): what is saved and when,
   the file format, `.bak`, restore with the marker, exited stays exited,
-  a corrupt store quarantined (with and without a backup), the audit lines.
-  With both servers: the store round trips Node → Rust → Node and
-  Rust → Node → Rust, and a Rust store with a past session is started by
-  the Node server (a reader that does not know `past_sessions`).
+  a corrupt store quarantined (with and without a backup), the audit lines;
+  a store in the Node server's format (a fixture) is restored.
 - `ui.js` — Playwright, headless: opens the real page, creates a session,
   types, and asserts on the text the page rendered, including the exact
   Japanese string. U08 onwards: the session tabs and the past sessions —
   create, switch (no label or stray text reaches a terminal, #78), a shell
   that exits (its tab closes), close (the shell's process ends), reopen,
   delete, a restart (exactly the open tabs come back, each with a shell),
-  closing the last tab. On the Node server the same checks assert the
-  fallback (no past sessions; an exited shell's tab stays).
+  closing the last tab.
 - `features.js` (F01–F19; F07 and F08 are gone with the idle timeout) — the
   past-session transcript; `/perf` (limits, an unwritable log, the page's
   `?perf=1`); no idle timeout (a silent session stays, on the wire and in the
@@ -398,8 +401,6 @@ and a free port — the real config directory and port 17337 are never touched.
   clear behind it, both in the real page on the real console — plus the
   awkward history ends (cut inside a title sequence, inside a control string
   in the alternate screen, a half-typed line, a trailing line break).
-- `scrollback-parity.js` — the Node trim function and the Rust binary on the
-  same inputs (the Node suite's cases plus seeded random streams).
 - `posix.js` — Linux and macOS only: the shell is a login + interactive shell
   on a terminal of its own, in the home directory; `$SHELL` is used when the
   config names no shell; the cwd is read back from the OS without OSC 7 (the
@@ -408,32 +409,18 @@ and a free port — the real config directory and port 17337 are never touched.
   before an exit is not lost; a shell that cannot be started leaves no live
   session and the server keeps serving.
 
-Where the Rust server differs from the Node server on purpose, the check
-says so in its title and asserts each side's behaviour; the list of those
-differences is BT-006 FR-24.
+Where the server differs on purpose from what the Node server did, the
+check says so in its title; the list of those differences is BT-006 FR-24.
 
-A known bug of the reference shows as `FAIL (known)` for Node only when the
-check itself ruled out everything else. For Issue #73: the session reported
-a non-UTF-8 console output code page, `type` exited 0, the line is garbled,
-and the same command in the same session prints the text once only the
-console output encoding is switched to UTF-8. A timeout, a read error or any
-other failure of the same check is a plain FAIL, and on a machine where the
-Node session is already at code page 65001 (a PowerShell profile, a UTF-8
-system) the check expects PASS from Node too. POSIX has no console code
-page: there the same check is `cat jp.txt`, and it expects PASS from both.
+Known FAILs (a check that pins the exact shape of an open defect; it turns
+into an unexpected PASS when the defect is fixed):
 
-Known FAILs as of this branch (a Japanese Windows machine):
+| Check | What |
+|---|---|
+| H06 | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. Issue #84 (BT-009, open items) |
+| H10 | The restore marker is drawn near the top of the last screen, over one history line, instead of below the last line: `ESC[r` in the marker's prefix homes the cursor. Issue #80 (BT-009, open items) |
 
-| Check | Server | What |
-|---|---|---|
-| P12, U04, W02–W04, W06–W08 | Node | Issue #73: UTF-8 bytes of a native program are garbled (PowerShell 7, Windows PowerShell 5.1, cmd.exe) |
-| F16 | Node | Ctrl+C in the middle of a restore: the Node server does not stop (node-pty: `conpty_console_list_agent: AttachConsole failed`). Kept as an Issue, not fixed in Phase 1 (owner's decision of 2026-12-05; the owner files it) |
-| H06 | both | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. Issue #84 (BT-009, open items) |
-| H10 | both | The restore marker is drawn near the top of the last screen, over one history line, instead of below the last line: `ESC[r` in the marker's prefix homes the cursor. Issue #80 (BT-009, open items) |
-
-H06 and H10 are defects of the shared page and of the marker bytes both
-servers send; the checks pin their exact shape and turn into an unexpected
-PASS when they are fixed.
+H06 is a defect of the page, H10 of the marker bytes the server sends.
 
 Not run by the harness: a start with no config file at all (it would create
 one in the real config directory and bind port 17337). On Linux and macOS
@@ -702,8 +689,7 @@ Files under `<install>/update/`: `journal.json` (the record of the runs),
 `trial.lock` / `host.lock`, `trial.log` (the candidate's own lines — it
 has no console).
 
-The page (`src/ui.html`, shared with the Node server, which never sends
-any of this): on `{"type":"updating"}` — or a `503 {"updating":true}` from
+The page (`src/ui.html`): on `{"type":"updating"}` — or a `503 {"updating":true}` from
 `/sessions` — the status reads "updating", the page keeps its session id
 and keeps asking for it about once a second, and the failed attempts do
 not count towards giving up or towards picking another session. That
@@ -765,7 +751,7 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
 
 ## Development-only flags
 
-- `--dev-trim-scrollback <cap>` — trim stdin to stdout and exit (parity check).
+- `--dev-trim-scrollback <cap>` — trim stdin to stdout and exit.
 - `BT_DEBUG_SWAP_DIE_AT=<entry>:<stage>` (debug builds only) — end
   `--replace-launcher` at that stage (tests).
 
@@ -776,11 +762,10 @@ does, from the store in the config directory.)
 
 The `rust` job of `.github/workflows/ci.yml` runs `cargo build` and
 `cargo test` on windows-latest, ubuntu-latest and macos-latest, then the
-conformance harness: on Windows its Rust side (`node run.js --server rust`;
-the Node reference runs stay local there) and then the self-update checks
-that drive a browser (`cargo test --test update_e2e -- --ignored`); on Linux
-and macOS both servers side by side (`node run.js`), the `posix` suite
-included.
+conformance harness (`node run.js`; on Linux and macOS with the `posix`
+suite), and on Windows the self-update checks that drive a browser
+(`cargo test --test update_e2e -- --ignored`). The `page` job runs the unit
+tests of the page's terminal emulator (`node tests/term-core.test.js`).
 
 ## Not in this slice
 

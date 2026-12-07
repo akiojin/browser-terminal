@@ -4,16 +4,6 @@ node_modules/
 config.toml
 browser-terminal.toml
 .DS_Store
-dist/
-.update-staging/
-.update-backup/
-
-# CI-built macOS tray helper (universal binary): shipped inside
-# release distributions at this path, never committed.
-native/macos/BtTray
-
-# c8 coverage reports (npm run test:coverage)
-coverage/
 
 # Playwright output (npm run test:e2e)
 test-results/
