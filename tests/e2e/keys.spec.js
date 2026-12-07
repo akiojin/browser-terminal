@@ -6,8 +6,8 @@
 //
 // The program is a raw-mode reader (as a TUI or a line editor reads its
 // keys) that prints the bytes it gets, so the test does not depend on the
-// shell or on its history. Against the Node server, or the Rust one with
-// BT_E2E_SERVER=<path to browser-terminal>.
+// shell or on its history. Against the Rust server built in rust/
+// (`cargo build`; BT_E2E_SERVER names another binary).
 const { test, expect } = require("@playwright/test");
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -41,9 +41,10 @@ process.stdin.on("data", (d) => {
   const port = await freePort();
   const cfg = path.join(tmp, "config.toml");
   fs.writeFileSync(cfg, `port = ${port}\ntoken = "${TOKEN}"\nbind = "127.0.0.1"\npersist_sessions = false\n`);
-  const rust = process.env.BT_E2E_SERVER;
-  const [program, args] = rust ? [rust, ["--config", cfg]] : [process.execPath, [path.join(__dirname, "..", "..", "src", "server.js"), "--config", cfg]];
-  server = spawn(program, args, { env: { ...process.env, HOME: tmp, BT_NO_TRAY: "1" }, cwd: tmp, stdio: "ignore" });
+  const built = path.join(__dirname, "..", "..", "rust", "target", "debug", process.platform === "win32" ? "browser-terminal.exe" : "browser-terminal");
+  const program = process.env.BT_E2E_SERVER || built;
+  if (!fs.existsSync(program)) throw new Error(`the server is not built: ${program} (run \`cargo build\` in rust/, or set BT_E2E_SERVER)`);
+  server = spawn(program, ["--config", cfg], { env: { ...process.env, HOME: tmp, BT_NO_TRAY: "1" }, cwd: tmp, stdio: "ignore" });
   base = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 20000;
   for (;;) {
