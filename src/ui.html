@@ -9,6 +9,8 @@
     color-scheme: dark;
     --bg: #0c0f14;
     --panel: #12161d;
+    --tab-sunk: #080a0e;
+    --tab-sunk-hover: #0f1319;
     --border: #232a35;
     --btn-bg: #1a2029;
     --btn-border: #2a323f;
@@ -31,11 +33,18 @@
            "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", sans-serif;
          background: var(--bg); color: var(--text); display: flex; flex-direction: column;
          height: 100vh; height: 100dvh; }
-  header { display: flex; flex-direction: column; gap: 8px;
-           padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+  header { display: flex; flex-direction: column;
+           background: var(--panel); border-bottom: 1px solid var(--border);
            font-size: 13px; color: var(--muted); }
-  .hrow { display: flex; gap: 8px; align-items: center; min-height: 30px; }
-  .hrow + .hrow { border-top: 1px solid var(--border); padding-top: 8px; }
+  .hrow { display: flex; gap: 8px; align-items: center; min-height: 30px; padding: 8px 12px; }
+  /* The tab row is a well (the page's darkest tone) with a line along its
+     bottom; the tabs stand on that line. The active tab has the colour of
+     the panel under the row and covers the line, so tab and panel are one
+     surface; the others are darker than the well and keep the line. */
+  .hrow.tabrow { background: var(--bg); padding: 6px 12px 0; align-items: flex-end;
+                 box-shadow: inset 0 -1px 0 var(--border); }
+  .hrow.tabrow > * { margin-bottom: 6px; }
+  .hrow.tabrow > #tabs { margin-bottom: 0; }
   .chip { font-size: 11px; padding: 1px 7px; border-radius: 999px;
           border: 1px solid var(--warn, #d29922); color: var(--warn, #d29922); white-space: nowrap; }
   .chip[hidden] { display: none; }
@@ -75,17 +84,23 @@
   #new:hover { background: var(--accent-hover); }
   /* Session tabs: one per open session. The strip scrolls sideways when
      the tabs do not fit; the active tab is kept in view. */
-  #tabs { display: flex; gap: 6px; align-items: center; flex: 0 1 auto; min-width: 0;
-          overflow-x: auto; scrollbar-width: none; padding: 3px; margin: -3px; }
+  #tabs { display: flex; gap: 2px; align-items: flex-end; align-self: flex-end; flex: 0 1 auto; min-width: 0;
+          overflow-x: auto; scrollbar-width: none; padding: 3px 3px 0; margin: -3px -3px 0; }
   #tabs::-webkit-scrollbar { display: none; }
   #tabs[hidden] { display: none; }
   .tab { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 30ch;
-         font-size: 12.5px; line-height: 1.3; padding: 5px 3px 5px 9px; cursor: pointer;
-         background: var(--btn-bg); color: var(--muted); border: 1px solid var(--btn-border); border-radius: 6px;
+         font-size: 12.5px; line-height: 1.3; padding: 6px 4px 7px 10px; cursor: pointer;
+         background: var(--tab-sunk); color: var(--muted);
+         border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0;
+         box-shadow: inset 0 -1px 0 var(--border), inset 0 2px 3px rgba(0, 0, 0, 0.45);
          user-select: none; -webkit-user-select: none;
-         transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
-  .tab:hover { background: var(--btn-hover); color: var(--text); }
-  .tab.active { background: var(--btn-hover); color: var(--text); border-color: var(--accent); }
+         transition: background 0.12s ease, color 0.12s ease; }
+  .tab:hover { background: var(--tab-sunk-hover); color: var(--text); }
+  .tab.active { background: var(--panel); color: var(--text); border-color: var(--border);
+                box-shadow: inset 0 2px 0 var(--accent); cursor: text; }
+  .tab.renaming .tname { display: none; }
+  .tab #renameinput { width: 18ch; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
+                      border-radius: 4px; background: var(--bg); }
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .tab .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
   .tab.exited .tdot { background: #6e7787; }
@@ -167,14 +182,14 @@
 </head>
 <body>
 <header>
-  <div class="hrow">
+  <div class="hrow tabrow">
     <span id="dot" class="dot" role="img" aria-label="connecting" title="connecting"></span>
     <span id="chip" class="chip" hidden>exited</span>
     <span id="machine" title="This machine"></span>
     <div id="tabs" role="tablist" aria-label="Sessions"></div>
-    <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name (empty clears)">
+    <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
     <button id="new" title="New session" aria-label="New session">+</button>
-    <button id="rename" title="Give this session a name (shown in the tab title)">Rename</button>
+    <button id="rename" title="Name this session (or click its tab once it is the active one)">Rename</button>
     <span class="grow"></span>
     <span id="cwd" title="Current directory of the attached session"></span>
     <button id="past" hidden title="Sessions whose tab was closed: reopen or delete them">Past<span class="opt"> sessions</span></button>
@@ -1453,10 +1468,19 @@ const sbthumb = document.getElementById("sbthumb");
 // The terminal colors TermCore reports for OSC 10/11 queries come from the
 // CSS theme itself, so the stylesheet stays the single source of truth.
 const rootStyle = getComputedStyle(document.documentElement);
-const term = new TermCore(80, 24, {
-  fg: rootStyle.getPropertyValue("--term-fg").trim() || undefined,
-  bg: rootStyle.getPropertyValue("--bg").trim() || undefined,
-});
+// A screen is the terminal state of one session (a TermCore). `term` is
+// the one on show; the screens of the other open sessions are kept (see
+// "the screens of the open sessions" below), so going back to a tab shows
+// what was there at once.
+function newScreen(cols, rows) {
+  const screen = new TermCore(cols, rows, {
+    fg: rootStyle.getPropertyValue("--term-fg").trim() || undefined,
+    bg: rootStyle.getPropertyValue("--bg").trim() || undefined,
+  });
+  screen.onResponse = (s) => sendInput(s);
+  return screen;
+}
+let term = newScreen(80, 24);
 let viewOffset = 0;       // lines scrolled back into history (0 = live)
 let wheelAcc = 0;         // sub-line wheel delta accumulated for app forwarding
 let localWheelAcc = 0;    // sub-line wheel delta accumulated for local scrolling
@@ -1732,7 +1756,6 @@ function afterTermFeed(closedBefore) {
     syncHoldTimer = setTimeout(() => { syncHoldTimer = null; requestRender(); }, SYNC_HOLD_MS);
   }
 }
-term.onResponse = (s) => sendInput(s);
 
 // --- output batching (receive path) -------------------------------------
 // Server output used to go straight into TermCore per WebSocket
@@ -1751,7 +1774,6 @@ const OUT_HOLD_MS = 100;            // a ?2026 close missing this long is fed an
 const outScan = new SyncScan();
 let outChunks = [];      // decoded output strings not yet fed, in receive order
 let outLen = 0;          // total chars waiting in outChunks
-let replayGuardArmed = false; // the next output chunk is a restored session's replay
 let outRaf = null;       // pending flush rAF handle
 let outTimer = null;     // pending flush fallback / hold timer handle
 let outHoldSince = 0;    // when the queue head started waiting for a ?2026 close
@@ -1773,14 +1795,74 @@ function enqueueAction(fn) {
   outChunks.push({ action: fn });
   kickOutFlush();
 }
-function closeReplayGuard() {
-  // The first output chunk after a restored session's hello is its
-  // replay (the server sends it before any live output on this
-  // socket): bracket the replay guard shut right behind it, in
-  // stream order, so live output is fed unguarded.
-  if (!replayGuardArmed) return;
-  replayGuardArmed = false;
-  enqueueAction(() => { term.replayGuard = false; });
+// --- the screens of the open sessions ---------------------------------------
+// Switching tabs used to empty the screen and build it again from the
+// replay, a slice per animation frame: a blank, then the history in
+// steps, later the longer the history. Now the screen of a session that
+// is left is kept, and shown again as it was when its tab is chosen. The
+// attach still brings a replay (the session may have gone on meanwhile):
+// it is read into a screen of its own, off the page, in one go, and takes
+// the place of the one on show in a single paint (adoptReplay).
+const SCREENS_KEPT = 8;     // most recently shown first to stay; a screen holds its whole scrollback
+const screens = new Map();  // session id -> { term, viewOffset }, least recently shown first
+let screenSession = null;   // the session whose screen `term` is; null: nobody's (empty, or a notice)
+let awaitingReplay = false; // the next output is the replay of the attach just made
+let replayRestored = false; // ... of a session restored after a restart (Issue #53)
+function keepScreen() {
+  // Put the screen on show away under its session.
+  if (!screenSession) return;
+  screens.delete(screenSession);
+  screens.set(screenSession, { term, viewOffset });
+  while (screens.size > SCREENS_KEPT) screens.delete(screens.keys().next().value);
+}
+function showScreen(id) {
+  // Put up the screen kept for `id`; an empty one when there is none (or
+  // no `id`). What was queued belongs to the screen that is leaving.
+  keepScreen();
+  resetOutputQueue();
+  awaitingReplay = false;
+  const cols = term.cols, rows = term.rows;
+  const kept = id ? screens.get(id) : null;
+  if (kept) {
+    screens.delete(id);
+    term = kept.term;
+    viewOffset = kept.viewOffset;
+    if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+  } else {
+    term = newScreen(cols, rows);
+    viewOffset = 0;
+  }
+  screenSession = kept ? id : null;
+  term.sbAdded = 0;
+  wheelAcc = 0; localWheelAcc = 0;
+  renderNow();
+}
+function forgetScreens(open) {
+  // The screens of sessions that are no longer open are let go.
+  for (const id of Array.from(screens.keys())) if (!open.has(id)) screens.delete(id);
+}
+function adoptReplay(text, restored) {
+  // The replay of an attach: the session's screen, rebuilt from what the
+  // server kept. Read whole into a new screen and shown in one paint; the
+  // view stays where it was scrolled to.
+  const fresh = newScreen(term.cols, term.rows);
+  // A restored session's replay carries a restore marker mid-stream,
+  // with the previous shell's startup clear (ESC[2J) right behind it:
+  // read unguarded, the clear erases the history tail and the marker
+  // from the grid before they reach scrollback (Issue #53).
+  fresh.replayGuard = restored;
+  fresh.feed(text);
+  fresh.replayGuard = false;
+  fresh.sbAdded = 0;
+  term = fresh;
+  viewOffset = Math.min(viewOffset, term.scrollback.length);
+  afterTermFeed(term.syncClosed);
+}
+function takeOutput(text) {
+  // Output of the attached session, in the order it came.
+  if (!text) return;
+  if (awaitingReplay) { awaitingReplay = false; adoptReplay(text, replayRestored); return; }
+  enqueueOutput(text);
 }
 function kickOutFlush() {
   if (outRaf !== null) return;
@@ -2156,8 +2238,7 @@ function showNoSession() {
   streamSession = null;
   currentLabel = "";
   currentUserName = null;
-  resetOutputQueue();
-  term.resetAll();
+  showScreen(null);
   // Said on the screen too (the next attach resets it): a blank page
   // would look broken.
   term.feed("\x1b[2mNo open session. Use + to start one" +
@@ -2262,25 +2343,22 @@ function connect() {
           setCwd(msg.cwd || "");
           updateTitle();
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
-          // Fresh attach: the server replays scrollback, so reset the grid
-          // first to restore the screen exactly (no duplicated history).
-          // Queued output from the previous screen goes with it.
+          // A new attach: the replay follows. The screen on show is this
+          // session's — kept from the last time its tab was shown, or
+          // still up across a reconnect — or an empty one, and it stays
+          // up until the replay has been read (takeOutput). Output
+          // still queued came before this attach: the replay holds it.
           resetOutputQueue();
-          term.resetAll();
-          // A restored session's replay carries a restore marker
-          // mid-stream, with the previous shell's startup clear
-          // (ESC[2J) right behind it: fed unguarded, the clear erases
-          // the history tail and the marker from the grid before
-          // they reach scrollback (Issue #53). Guard the replay:
-          // the flag goes on via a queue action (stream order — the
-          // replay bytes are only queued, not yet fed) and off right
-          // behind the replay chunk (closeReplayGuard).
-          replayGuardArmed = false;
-          if (msg.restored) {
-            replayGuardArmed = true;
-            enqueueAction(() => { term.replayGuard = true; });
+          if (screenSession !== msg.id) {
+            // Somebody else's screen (the attach went to another session
+            // than the one put up): never shown under this one's name.
+            keepScreen();
+            term = newScreen(term.cols, term.rows);
+            viewOffset = 0;
+            screenSession = msg.id;
           }
-          viewOffset = 0;
+          awaitingReplay = true;
+          replayRestored = !!msg.restored;
           setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
           const p = new URLSearchParams(location.search);
           p.set("session", sessionId); p.delete("token");
@@ -2331,11 +2409,9 @@ function connect() {
         }
         return;
       } catch (e) { /* not JSON: render as terminal output */ }
-      enqueueOutput(ev.data);
-      closeReplayGuard();
+      takeOutput(ev.data);
     } else {
-      enqueueOutput(decoder.decode(new Uint8Array(ev.data), { stream: true }));
-      closeReplayGuard();
+      takeOutput(decoder.decode(new Uint8Array(ev.data), { stream: true }));
     }
   };
 }
@@ -2591,6 +2667,11 @@ termwrap.addEventListener("wheel", (e) => {
 // deleted. On a server without them (the Node server) the × falls back
 // to DELETE /sessions/:id and the dialog's button stays hidden.
 const tabsEl = document.getElementById("tabs");
+const renameBtn = document.getElementById("rename");
+const renameInput = document.getElementById("renameinput");
+let renaming = false;  // the rename input is open (in the tab of `renameId`)
+let renameId = null;   // the session the open rename input is for
+let renameWas = "";    // its name when the input was opened
 const pastBtn = document.getElementById("past");
 const pastDlg = document.getElementById("pastdlg");
 const pastListEl = document.getElementById("pastlist");
@@ -2613,6 +2694,14 @@ const authQuery = () => "?token=" + encodeURIComponent(token);
 function renderTabs() {
   // Rebuilt only when something shown has changed: the list is polled,
   // and replacing a tab under the pointer would swallow a click.
+  // The tab being renamed holds the input: it is left alone until the
+  // rename ends (which rebuilds), unless the page has moved to another
+  // session meanwhile.
+  if (renaming) {
+    if (renameId === sessionId) return;
+    endRename(false);
+    return;
+  }
   const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s)])]);
   if (signature === tabsSignature) return;
   tabsSignature = signature;
@@ -2673,12 +2762,16 @@ function switchToSession(id) {
   // Activating a session: nothing typed around the switch may reach it
   // (Issue #78).
   armInputGuard();
+  // Its screen as it was left (or an empty one), at once; the attach
+  // brings it up to date.
+  showScreen(id);
   sessionId = id; errorAlertArmed = true; resetRecovery(); connect();
   renderTabs();
 }
 function openNewSession() {
   // A new session in this page: its tab appears and becomes the active one.
   armInputGuard();
+  showScreen(null);
   sessionId = null; errorAlertArmed = true; resetRecovery(); connect();
   renderTabs();
 }
@@ -2749,6 +2842,9 @@ tabsEl.addEventListener("click", (ev) => {
     if (ev.detail > 0) ime.focus({ preventScroll: true });
     return;
   }
+  if (ev.target === renameInput) return;
+  // The active tab: a click on it is for its name, changed in place.
+  if (tab.dataset.id === sessionId) { beginRename(); return; }
   switchToSession(tab.dataset.id);
   ime.focus({ preventScroll: true });
 });
@@ -2767,6 +2863,9 @@ tabsEl.addEventListener("keydown", (ev) => {
   if (to >= 0) {
     ev.preventDefault();
     tabs[to].focus();
+  } else if (ev.key === "F2" && ev.target.dataset.id === sessionId) {
+    ev.preventDefault();
+    beginRename();
   } else if (ev.key === "Enter" || ev.key === " ") {
     ev.preventDefault();
     switchToSession(ev.target.dataset.id);
@@ -2787,6 +2886,7 @@ async function refreshSessions() {
     if (seq < sessionListShown) return;
     sessionListShown = seq;
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
+    forgetScreens(new Set(sessionList.map((s) => s.id)));
     renderTabs();
     const cur = sessionList.find((s) => s.id === sessionId);
     if (cur) {
@@ -2965,19 +3065,18 @@ pastDlg.addEventListener("close", () => {
 // The Rename button swaps the tabs for an inline input in the same
 // strip; Enter (or blur) commits through PATCH /sessions/:id, Esc
 // cancels. The server sanitizes, so the UI just sends the raw text.
-const renameBtn = document.getElementById("rename");
-const renameInput = document.getElementById("renameinput");
-const newBtn = document.getElementById("new");
-let renaming = false;
-let renameId = null; // the session the open rename input is for
 function beginRename() {
+  // The name is changed where it is shown: the input takes the place of
+  // the name in the session's own tab.
   if (!sessionId || renaming) return;
+  const tab = tabElement(sessionId);
+  if (!tab) return;
   renaming = true;
   renameId = sessionId;
-  renameInput.value = currentUserName || "";
-  tabsEl.hidden = true;
-  newBtn.hidden = true;
-  renameBtn.hidden = true;
+  renameWas = currentUserName || "";
+  renameInput.value = renameWas;
+  tab.classList.add("renaming");
+  tab.insertBefore(renameInput, tab.querySelector(".tclose"));
   renameInput.hidden = false;
   renameInput.focus();
   renameInput.select();
@@ -2986,16 +3085,17 @@ async function endRename(commit) {
   if (!renaming) return;
   renaming = false;
   const value = renameInput.value;
+  // Back to its place outside the tabs (they are rebuilt next).
   renameInput.hidden = true;
-  tabsEl.hidden = false;
-  newBtn.hidden = false;
-  renameBtn.hidden = false;
+  tabsEl.after(renameInput);
+  tabsSignature = "";
+  renderTabs();
   // The name is for the session the input was opened on. The page may
   // have moved to another tab meanwhile (that session's tab was closed
   // elsewhere, or its shell exited): the name must not land on that one.
   const id = renameId;
   renameId = null;
-  if (commit && id && id === sessionId) {
+  if (commit && id && id === sessionId && value !== renameWas) {
     try {
       const res = await fetch("/sessions/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token), {
         method: "PATCH",

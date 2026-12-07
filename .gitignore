@@ -14,3 +14,7 @@ native/macos/BtTray
 
 # c8 coverage reports (npm run test:coverage)
 coverage/
+
+# Playwright output (npm run test:e2e)
+test-results/
+playwright-report/

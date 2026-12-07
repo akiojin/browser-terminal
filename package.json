@@ -19,10 +19,12 @@
     "service": "node scripts/install-service.js",
     "tray": "node src/tray.js",
     "update": "git pull && npm install",
-    "test:coverage": "c8 --reporter=text npm test"
+    "test:coverage": "c8 --reporter=text npm test",
+    "test:e2e": "playwright test"
   },
   "version": "0.4.0",
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "c8": "^12.0.0"
   },
   "c8": {
