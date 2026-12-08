@@ -494,7 +494,7 @@ const RESIZE_CHECKS = [
     },
   },
   {
-    id: 'H06', title: 'the page keeps its history when the window grows (KNOWN, a defect of the page: the rows it pulls back from its history are overwritten by the console\'s repaint)',
+    id: 'H06', title: 'the page keeps its history when the window shrinks and grows: every line is there once, in order (Issue #84)',
     async run({ s, browser }) {
       const { context, page } = await openPage(browser, s, null, { width: 1200, height: 800 });
       try {
@@ -514,23 +514,15 @@ const RESIZE_CHECKS = [
         await sleep(2500);
         const big = await gridOf(page);
         const after = await kept();
-        if (after.size === n) throw new UnexpectedPass('no line was lost when the window grew: the known loss no longer reproduces');
         const missing = [];
         for (let i = 0; i < n; i++) if (!after.has(i)) missing.push(i);
-        // Exactly the known shape, or it is something else: one run of
-        // lines, as many as rows were pulled back, just above the old screen.
-        assert(missing.every((v, i) => i === 0 || v === missing[i - 1] + 1), `the lost lines are one run: ${JSON.stringify(missing)}`);
-        assertEq(missing.length, big.rows - small.rows, 'lines lost = rows the window grew by');
-        assertEq(missing[missing.length - 1], top - 1, 'the lost run ends right above what was the top of the screen (the rows pulled back)');
-        // The server lost nothing.
-        const id = await page.evaluate(() => sessionId);
-        const c = await wsOpen(s, { session: id });
-        await c.waitFor((x) => x.frames.some((f) => f.kind === 'binary'));
-        const replay = c.plain();
-        c.close();
-        assert(missing.every((v) => replay.includes(`gr-${v} `)), 'the server still holds the lines the page lost');
-        throw new KnownIssue(`page (Issue #84): growing the window from ${small.rows} to ${big.rows} rows lost gr-${missing[0]}…gr-${missing[missing.length - 1]} ` +
-          `(${missing.length} lines) from the page's history; the server still holds them (a reload brings them back)`);
+        assertEq(missing, [], `lines lost from the page when the window grew from ${small.rows} to ${big.rows} rows`);
+        // …each of them once, in order: the page took no row out of its
+        // history, and the console's repaint put none there a second time.
+        const all = numbered(await ui.allLines(page), 'gr-');
+        assertEq(all.filter((v, i) => i > 0 && v !== all[i - 1] + 1), [], 'gaps or repeats in the lines the page holds');
+        assert(Number.isInteger(top) && all.includes(top), 'the line that was the top of the small screen is still there');
+        return `${n} lines, contiguous, after ${small.rows} -> ${big.rows} rows`;
       } finally {
         await context.close();
       }

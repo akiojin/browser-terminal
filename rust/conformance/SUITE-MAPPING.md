@@ -57,8 +57,8 @@ Still PART or open after this work:
 - config: missing config is created; token >= 32 hex; mode 0600; token authorizes (486-497) — NOT RUN by the harness: a start with no config would create one in the real config directory and bind 17337. Mode 0600 is POSIX-only and not set by Rust
 - shellArgs: login startup file is read (242-254) — Rust uses `-l -i` (pty/mod.rs:229); untested. NA on Windows
 
-Known FAILs the checks pin (see `../README.md`): H06 (the page, Issue
-#84) and H10 (the marker bytes, Issue #80).
+Known FAILs the checks pin (see `../README.md`): H10 (the marker bytes,
+Issue #80).
 
 ## 1. tests/server-api.test.js
 
