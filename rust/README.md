@@ -973,14 +973,21 @@ they are; nothing is copied into another format.
    `.bak` to `<install>\backups\before-switch-…`, checks that it was not
    written meanwhile, runs the Node version's `stop`, and waits until the
    port can be bound. A Node version that was not running is not started
-   and not stopped. macOS: the Node version's `stop` can miss its own
+   and not stopped; the store is copied all the same, since the Rust
+   version writes it once it serves. macOS: the Node version's `stop` can miss its own
    server (with the older agent's file present it only asks launchd to
    end that agent). If the port is still held 10 s after `stop`, the
    installer sends SIGTERM — on which the Node version saves and ends —
    to the process that holds the port, and only if its command line
    runs this tree's `src/tray.js` or `src/server.js`; anything else on
    the port is left alone and the switch fails there.
-5. **Start the Rust version** through `btw.exe`; it has to answer on the
+5. **Start the Rust version** through `btw.exe` — on Windows the way the
+   updater starts a successor (WMI starts this binary as a mediator, which
+   starts the entry and leaves), so the product is neither a child of the
+   installer nor in a Job the installer is held in: the installer can be
+   run from a terminal of the product, and what it starts does not end
+   with that terminal's product. It runs in the caller's session, on its
+   desktop. The product has to answer on the
    configured port as this version (Ready) and still do so two seconds
    later, as the same process (Stable). It restores from the store itself.
 6. **The login** — the Node version's `autostart off`; then the installer
