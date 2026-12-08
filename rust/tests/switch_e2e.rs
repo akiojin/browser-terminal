@@ -1,0 +1,748 @@
+//! `browser-terminal install`, end to end (BT-007 version 2; Windows, macOS).
+//!
+//! The installer is the product binary of this build, with the launcher
+//! entries it carries. The Node version is a stand-in (`tests/node-stub`):
+//! the same command line and the same lines, run by the real `node`. Each
+//! test has a machine of its own — a config directory (through `APPDATA`;
+//! macOS: `HOME`), an install directory, a key of its own in place of the
+//! user's `Run` key (macOS: a directory of agents of its own), a task
+//! name nobody has — so nothing the machine really uses is looked at or
+//! touched. launchd is never asked anything.
+#![cfg(any(windows, target_os = "macos"))]
+
+use browser_terminal::autostart::{self, registry};
+use browser_terminal::installer::progress::{self, Reached};
+use browser_terminal::update::local;
+use bt_install::layout::{self, ENTRY_FILES};
+use bt_install::selection::{self, Slot};
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const PRODUCT: &str = env!("CARGO_BIN_EXE_browser-terminal");
+const NODE_VERSION: &str = "0.4.0";
+const NODE_IMAGE: &str = if cfg!(windows) { "node.exe" } else { "node" };
+const STORE: &str = r#"{"version":1,"sessions":[{"id":"sess0001","name":"shell-1","user_name":"build","cwd":"C:\\","created_at":"2026-12-01T10:00:00.000+09:00","alive":true,"scrollback":"aGVsbG8NCg=="},{"id":"sess0002","name":"shell-2","user_name":null,"cwd":"C:\\","created_at":"2026-12-01T11:00:00.000+09:00","alive":true,"scrollback":""}]}"#;
+
+fn wait_for(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &Path, base: &Path, into: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).unwrap().map(|entry| entry.unwrap()) {
+            if entry.path().is_dir() {
+                walk(&entry.path(), base, into);
+            } else {
+                into.push((entry.path().strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), fs::read(entry.path()).unwrap_or_default()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Who {
+    Nobody,
+    Node,
+    Rust(u32),
+}
+
+/// One machine's worth.
+struct World {
+    root: PathBuf,
+    config_dir: PathBuf,
+    install: PathBuf,
+    node_tree: PathBuf,
+    port: u16,
+    token: String,
+    key_root: String,
+    task: String,
+    /// Every Rust product seen answering, to end them at the end.
+    seen: std::sync::Mutex<Vec<u32>>,
+}
+
+impl World {
+    fn new() -> World {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let id = format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(format!("bt 切替 e2e-{id}"));
+        let _ = fs::remove_dir_all(&root);
+        let config_dir = if cfg!(windows) {
+            root.join("appdata").join("browser-terminal")
+        } else {
+            root.join("home").join("Library").join("Application Support").join("browser-terminal")
+        };
+        fs::create_dir_all(&config_dir).unwrap();
+        let node_tree = root.join("node version");
+        fs::create_dir_all(node_tree.join("src")).unwrap();
+        let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("node-stub").join("src");
+        for file in ["tray.js", "server.js"] {
+            fs::copy(stub.join(file), node_tree.join("src").join(file)).unwrap();
+        }
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        World {
+            install: root.join("the install"),
+            config_dir,
+            node_tree,
+            port,
+            token: "switch-e2e-token-0123456789abcdef".to_string(),
+            key_root: format!(r"Software\browser-terminal-test\switch-{id}"),
+            task: format!("browser-terminal-test-switch-{id}"),
+            root,
+            seen: Default::default(),
+        }
+    }
+
+    /// The machine as the Node version left it: a config and a store.
+    fn with_node_data() -> World {
+        let world = World::new();
+        let shell = if cfg!(windows) {
+            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("cmd.exe")
+        } else {
+            PathBuf::from("/bin/sh")
+        };
+        fs::write(
+            world.config(),
+            format!("port = {}\ntoken = \"{}\"\nbind = \"127.0.0.1\"\npersist_sessions = true\nshell = '{}'\n", world.port, world.token, shell.display()),
+        )
+        .unwrap();
+        fs::write(world.store(), STORE).unwrap();
+        world
+    }
+
+    fn config(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    fn store(&self) -> PathBuf {
+        self.config_dir.join("sessions.json")
+    }
+
+    fn place(&self) -> autostart::Place {
+        if cfg!(windows) {
+            autostart::Place { key: format!(r"{}\Run", self.key_root), value: autostart::VALUE_NAME.to_string() }
+        } else {
+            autostart::Place { key: self.agents().to_string_lossy().into_owned(), value: autostart::VALUE_NAME.to_string() }
+        }
+    }
+
+    /// macOS: this machine's directory of agents.
+    fn agents(&self) -> PathBuf {
+        self.root.join("LaunchAgents")
+    }
+
+    /// macOS: the Node version's older agent, as it left it.
+    fn older_agent(&self) -> PathBuf {
+        self.agents().join("com.akiojin.browser-terminal.plist")
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        vec![
+            if cfg!(windows) { ("APPDATA".into(), text(self.root.join("appdata"))) } else { ("HOME".into(), text(self.root.join("home"))) },
+            ("BT_NO_TRAY".into(), "1".into()),
+            ("BT_DEBUG_AUTOSTART_KEY".into(), self.place().key),
+            ("BT_DEBUG_NODE_TASK".into(), self.task.clone()),
+            ("BT_DEBUG_SWITCH_QUIET_MS".into(), "300".into()),
+            ("NODE_STUB_STATE".into(), text(self.root.join("node state"))),
+        ]
+    }
+
+    /// The Node version's command line.
+    fn node(&self, words: &[&str]) -> String {
+        let ran = Command::new("node")
+            .arg(self.node_tree.join("src").join("tray.js"))
+            .args(words)
+            .arg("--config")
+            .arg(self.config())
+            .envs(self.env())
+            .stdin(Stdio::null())
+            .output()
+            .expect("run node (the tests need Node.js on the PATH)");
+        assert!(ran.status.success(), "node {words:?}: {}", String::from_utf8_lossy(&ran.stderr));
+        String::from_utf8_lossy(&ran.stdout).into_owned()
+    }
+
+    /// The Node version running and registered for the login.
+    fn node_running_and_registered(&self) {
+        self.node(&["start"]);
+        self.node(&["autostart", "on"]);
+        assert_eq!(self.who(), Who::Node);
+        let registered = self.run_value().expect("the Node version's registration");
+        assert!(if cfg!(windows) { registered.starts_with("wscript.exe ") } else { registered != self.entry_command() }, "{registered}");
+    }
+
+    /// `browser-terminal install <args>`: exit code and what it said.
+    fn install(&self, args: &[&str], extra: &[(&str, &str)]) -> (Option<i32>, String) {
+        let ran = Command::new(PRODUCT)
+            .arg("install")
+            .arg("--dir")
+            .arg(&self.install)
+            .args(args)
+            .envs(self.env())
+            .envs(extra.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        assert!(!said.contains(&self.token), "the installer printed the token");
+        (ran.status.code(), said)
+    }
+
+    fn switch(&self, extra: &[(&str, &str)]) -> (Option<i32>, String) {
+        let tree = self.node_tree.to_string_lossy().into_owned();
+        self.install(&["--from-node", &tree, "--yes"], extra)
+    }
+
+    fn request(&self, path: &str) -> Option<local::Reply> {
+        local::request(&format!("127.0.0.1:{}", self.port), "GET", path, &self.token, None, Duration::from_secs(5)).ok()
+    }
+
+    fn who(&self) -> Who {
+        let Some(answer) = self.request("/version").and_then(|reply| reply.json()) else { return Who::Nobody };
+        match (answer["version"].as_str(), answer["pid"].as_u64()) {
+            (Some(NODE_VERSION), None) => Who::Node,
+            (Some(version), Some(pid)) => {
+                assert_eq!(version, browser_terminal::VERSION);
+                self.seen.lock().unwrap().push(pid as u32);
+                Who::Rust(pid as u32)
+            }
+            other => panic!("who is this: {other:?}"),
+        }
+    }
+
+    fn rust_pid(&self) -> u32 {
+        match self.who() {
+            Who::Rust(pid) => pid,
+            other => panic!("the Rust version does not serve: {other:?}"),
+        }
+    }
+
+    /// The ids of the sessions the Rust version serves.
+    fn sessions(&self) -> Vec<String> {
+        let list = self.request("/sessions").and_then(|reply| reply.json()).expect("the session list");
+        let mut ids: Vec<String> = list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn run_value(&self) -> Option<String> {
+        registry::read(&self.place()).unwrap()
+    }
+
+    fn entry_command(&self) -> String {
+        if cfg!(windows) {
+            format!("\"{}\"", self.install.join("btw.exe").display())
+        } else {
+            self.install.join("bt").display().to_string()
+        }
+    }
+
+    fn record(&self) -> Option<progress::Record> {
+        progress::read(&self.install).unwrap()
+    }
+
+    /// End `pid` outright, if it (still) is the program `image`.
+    fn kill(pid: u32, image: &str) {
+        if cfg!(windows) {
+            let _ = Command::new("taskkill").args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}")]).output();
+        } else if World::runs(pid, image.trim_end_matches(".exe")) {
+            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).output();
+        }
+    }
+
+    /// Whether `pid` is a running `image`.
+    fn runs(pid: u32, image: &str) -> bool {
+        if cfg!(windows) {
+            let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}"), "/NH"]).output().unwrap();
+            String::from_utf8_lossy(&listed.stdout).contains(image)
+        } else {
+            let listed = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().unwrap();
+            String::from_utf8_lossy(&listed.stdout).trim().rsplit('/').next().is_some_and(|name| name == image)
+        }
+    }
+
+    fn kill_rust(&self) {
+        if let Who::Rust(pid) = self.who() {
+            World::kill(pid, layout::PRODUCT_FILE);
+            wait_for("the Rust version to be gone", Duration::from_secs(20), || self.who() == Who::Nobody);
+        }
+    }
+
+    /// The state every completed switch ends in.
+    fn assert_switched(&self) {
+        let pid = self.rust_pid();
+        assert_eq!(self.sessions(), ["sess0001", "sess0002"], "the Node version's sessions, restored under their ids");
+        assert_eq!(self.run_value(), Some(self.entry_command()), "AC-7, AC-14: the registration is the fixed entry's and nothing else's");
+        assert!(!self.config_dir.join("start-browser-terminal.vbs").exists(), "the Node version's wrapper is gone with its registration");
+        let record = self.record().expect("the record of the switch");
+        assert_eq!(record.reached, Reached::Done);
+        assert_eq!(selection::read(&self.install).unwrap().confirmed(), Slot::A);
+        // The stand-in's server is gone (its pid is not a running node).
+        let node_pid: u32 = fs::read_to_string(self.root.join("node state").join("server.pid")).unwrap().trim().parse().unwrap();
+        wait_for("the Node version's server to be gone", Duration::from_secs(10), || !World::runs(node_pid, NODE_IMAGE));
+        assert!(!self.older_agent().exists(), "AC-14: the older agent is not left where the system reads it");
+        assert_eq!(self.rust_pid(), pid);
+    }
+
+    /// The state before a switch, with the Node version running.
+    fn assert_node_as_before(&self, registration: &Option<String>) {
+        assert_eq!(self.who(), Who::Node, "the Node version answers");
+        assert_eq!(&self.run_value(), registration, "the Node version's registration is as it was");
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Whoever serves now, also one no assertion got to look at (a
+        // product left behind keeps what it inherited open, the test
+        // run's output among it).
+        if let Some(pid) = self.request("/version").and_then(|reply| reply.json()).and_then(|answer| answer["pid"].as_u64()) {
+            World::kill(pid as u32, layout::PRODUCT_FILE);
+        }
+        for pid in self.seen.lock().unwrap().drain(..) {
+            World::kill(pid, layout::PRODUCT_FILE);
+        }
+        if let Ok(pid) = fs::read_to_string(self.root.join("node state").join("server.pid")) {
+            if let Ok(pid) = pid.trim().parse() {
+                World::kill(pid, NODE_IMAGE);
+            }
+        }
+        #[cfg(windows)]
+        registry::remove_key(&self.key_root);
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+// ---- a first install ----
+
+#[test]
+fn a_first_install_places_registers_and_serves_and_running_it_again_changes_nothing() {
+    // (A config is there, naming a port of this test's own: a product
+    // that makes its own config takes the default port, which the machine
+    // the tests run on may be using.)
+    let world = World::with_node_data();
+    fs::remove_file(world.store()).unwrap();
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("install: installed in "), "{said}");
+
+    // The files of an install — the entries are the ones the product carries.
+    for entry in ENTRY_FILES {
+        assert!(fs::metadata(world.install.join(entry)).unwrap().len() > 4096, "{entry}");
+    }
+    assert_eq!(fs::read(layout::product_path(&world.install, Slot::A)).unwrap(), fs::read(PRODUCT).unwrap());
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+
+    // It serves, started through the fixed entry, with the config that was there.
+    let pid = world.rust_pid();
+    assert!(said.contains(&format!("install: serving (pid {pid})")), "{said}");
+    assert!(world.sessions().is_empty());
+
+    // Again: found installed, found serving, nothing restarted.
+    // (Not compared: the launcher's log, and what the running product keeps under update/.)
+    let placed = |world: &World| tree(&world.install).into_iter().filter(|(name, _)| name != "launcher.log" && !name.starts_with("update/")).collect::<Vec<_>>();
+    let before = placed(&world);
+    let (code, again) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{again}");
+    assert!(again.contains("install: already installed in ") && again.contains(&format!("install: already serving (pid {pid})")), "{again}");
+    assert_eq!(placed(&world), before);
+    assert_eq!(world.rust_pid(), pid);
+}
+
+#[test]
+fn an_install_that_is_told_not_to_neither_registers_nor_starts() {
+    let world = World::new();
+    let (code, said) = world.install(&["--no-autostart", "--no-start"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(layout::product_path(&world.install, Slot::A).is_file());
+    assert_eq!(world.run_value(), None);
+    assert!(!world.config().exists(), "nothing was started, so no config was made");
+    assert!(said.contains("not started; start it with "), "{said}");
+}
+
+#[test]
+fn a_first_install_refuses_where_the_node_version_is_registered_or_serving() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("--from-node") && said.contains("Nothing was changed."), "{said}");
+    assert!(!world.install.exists(), "nothing was placed");
+    world.assert_node_as_before(&registration);
+
+    // Not registered, but serving: refused as well.
+    world.node(&["autostart", "off"]);
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!world.install.exists());
+    world.assert_node_as_before(&None);
+}
+
+// ---- the switch ----
+
+#[test]
+fn the_switch_takes_over_the_port_the_sessions_and_the_login_and_leaves_the_node_tree_alone() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let node_tree_before = tree(&world.node_tree);
+    let config_before = fs::read(world.config()).unwrap();
+
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
+    for step in ["step 1:", "step 2:", "step 3:", "step 5:", "step 6:", "step 7: done"] {
+        assert!(said.contains(step), "{step} missing:\n{said}");
+    }
+    // FR-10: the sessions were shown and the loss was named.
+    assert!(said.contains("  - build") && said.contains("  - shell-2"), "{said}");
+    assert!(said.contains(if cfg!(windows) { "without a final save" } else { "what changed after that copy is lost" }), "{said}");
+
+    // AC-11: the Node version's files, byte for byte.
+    assert_eq!(tree(&world.node_tree), node_tree_before);
+    // The config is the one that was there; it was not rewritten.
+    assert_eq!(fs::read(world.config()).unwrap(), config_before);
+    // FR-10, 3: the store as the Node version left it, outside the config directory.
+    let copy = world.record().unwrap().backup.expect("the copy of the store");
+    assert!(!copy.starts_with(&world.config_dir));
+    assert_eq!(fs::read_to_string(copy.join("sessions.json")).unwrap(), STORE);
+
+    // Again: complete, nothing to do, the same process serves.
+    let pid = world.rust_pid();
+    let (code, again) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{again}");
+    assert!(again.contains("the switch is complete"), "{again}");
+    assert_eq!(world.rust_pid(), pid);
+}
+
+#[test]
+fn a_node_version_that_was_stopped_and_unregistered_is_switched_without_being_started() {
+    let world = World::with_node_data();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("is stopped and not registered") && said.contains("note: nothing starts at login now"), "{said}");
+    assert!(said.contains("step 4: the Node version is not running"), "{said}");
+    assert!(!said.contains("Type yes"), "nothing is stopped, so nothing is asked");
+    assert!(!world.root.join("node state").join("server.pid").exists(), "the Node version was never started");
+    assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+    assert_eq!(world.record().unwrap().reached, Reached::Done);
+    // The Rust version writes the store once it serves: the store as it
+    // was is kept here too, outside the config directory.
+    assert!(said.contains("the store is copied to"), "{said}");
+    let copy = world.record().unwrap().backup.expect("the copy of the store");
+    assert!(!copy.starts_with(&world.config_dir));
+    assert_eq!(fs::read_to_string(copy.join("sessions.json")).unwrap(), STORE);
+}
+
+/// The installer run from a terminal of the product (or of anything that
+/// holds its processes in a Job): what it starts must not end with that
+/// Job, and it has to be in the session the installer was run in.
+#[cfg(windows)]
+#[test]
+fn the_product_the_installer_starts_outlives_the_job_the_installer_ran_in() {
+    use browser_terminal::update::{job::OwnJob, verdict};
+    use std::os::windows::io::AsRawHandle;
+    fn session_of(pid: u32) -> String {
+        let asked = Command::new("powershell").args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).SessionId")]).stdin(Stdio::null()).output().unwrap();
+        String::from_utf8_lossy(&asked.stdout).trim().to_string()
+    }
+    let world = World::with_node_data();
+    let job = OwnJob::create(verdict::JOB_KILL_ON_CLOSE).unwrap();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    let installer = Command::new(PRODUCT)
+        .arg("install")
+        .arg("--dir")
+        .arg(&world.install)
+        .args(["--from-node", &tree, "--yes"])
+        .envs(world.env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    job.assign(installer.as_raw_handle() as _).unwrap();
+    let ran = installer.wait_with_output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(ran.status.code(), Some(0), "{said}");
+    let pid = world.rust_pid();
+    assert_eq!(session_of(pid), session_of(std::process::id()), "the product runs in the session the installer was run in");
+    assert!(!session_of(pid).is_empty());
+
+    // The Job ends, and with it everything in it.
+    drop(job);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(world.rust_pid(), pid, "the product is not in the installer's Job");
+    assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+}
+
+#[test]
+fn without_consent_the_node_version_is_not_stopped() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let tree_arg = world.node_tree.to_string_lossy().into_owned();
+    // No --yes, and nobody at the keyboard.
+    let (code, said) = world.install(&["--from-node", &tree_arg], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("not confirmed; the Node version was not stopped"), "{said}");
+    world.assert_node_as_before(&registration);
+    assert_eq!(fs::read_to_string(world.store()).unwrap(), STORE);
+}
+
+/// AC-5 (step 1): what the switch needs is checked before anything is
+/// changed.
+#[test]
+fn a_switch_that_does_not_pass_step_one_changes_nothing() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let config_dir_before = tree(&world.config_dir);
+
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "check")]);
+    assert_eq!(code, Some(1), "{said}");
+    // Not the Node version's tree.
+    let (code, wrong) = world.install(&["--from-node", &world.root.to_string_lossy(), "--yes"], &[]);
+    assert_eq!(code, Some(1), "{wrong}");
+    assert!(wrong.contains("is not the Node version's tree. Nothing was changed."), "{wrong}");
+
+    assert!(!world.install.exists(), "nothing was placed, no record was begun");
+    assert_eq!(tree(&world.config_dir), config_dir_before);
+    world.assert_node_as_before(&registration);
+}
+
+/// AC-5 (steps 2 to 5): a failure before the registrations are touched
+/// brings the Node version back, answering and registered as it was — and
+/// the installer run again completes the switch.
+#[test]
+fn a_failure_in_steps_two_to_five_brings_the_node_version_back() {
+    for point in ["place", "plan", "stop", "stopped", "start", "serving"] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let registration = world.run_value();
+
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", point)]);
+        assert_eq!(code, Some(1), "{point}: {said}");
+        assert!(said.contains(&format!("BT_DEBUG_SWITCH_FAIL_AT={point}")), "{point}: {said}");
+        world.assert_node_as_before(&registration);
+        let restarted = matches!(point, "stopped" | "start" | "serving");
+        assert_eq!(said.contains("The Node version was started again and answers."), restarted, "{point}: {said}");
+        assert_eq!(said.contains("The Node version is running, as at the beginning."), !restarted, "{point}: {said}");
+        assert_eq!(said.contains("The Rust version was ended."), point == "serving", "{point}: {said}");
+
+        let (code, again) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{point}, again: {again}");
+        world.assert_switched();
+    }
+}
+
+/// AC-5: a Node version that was stopped at the beginning is not started
+/// by a failure.
+#[test]
+fn a_failure_leaves_a_node_version_that_was_stopped_stopped() {
+    let world = World::with_node_data();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "serving")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("The Rust version was ended.") && said.contains("was not running at the beginning and was not started"), "{said}");
+    assert_eq!(world.who(), Who::Nobody);
+    assert_eq!(world.run_value(), None);
+    assert!(!world.root.join("node state").join("server.pid").exists());
+}
+
+/// macOS: the Node version's `stop` says "stopped" and its server runs on
+/// (with the older agent's file present it asks launchd to end that
+/// agent, whoever serves). The installer then tells the server itself to
+/// end — the process that holds the port and runs this tree's server —
+/// and the switch goes through. The older agent, which `autostart off`
+/// does not know, is moved out of the directory the system reads.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_server_the_node_versions_stop_misses_is_ended_and_the_older_agent_is_set_aside() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let older = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.akiojin.browser-terminal</string>\n  \
+                 <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/node</string>\n    <string>/somewhere/src/server.js</string>\n  </array>\n</dict>\n</plist>\n";
+    fs::write(world.older_agent(), older).unwrap();
+    // A copy somebody renamed: no agent, left alone.
+    let renamed = world.agents().join("com.browser-terminal.plist.disabled");
+    fs::write(&renamed, "an old copy").unwrap();
+    let node_tree_before = tree(&world.node_tree);
+
+    let (code, said) = world.switch(&[("NODE_STUB_STOP_DOES_NOTHING", "1")]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("the Node version's `stop` left its server running; the server (pid "), "{said}");
+    assert!(said.contains("the Node version's older agent \"com.akiojin.browser-terminal\" was moved to "), "{said}");
+    world.assert_switched();
+    // Moved, not deleted — and out of the config directory and the Node tree.
+    let kept = world.install.join("backups").join("login-registrations").join("com.akiojin.browser-terminal.plist");
+    assert_eq!(fs::read_to_string(kept).unwrap(), older);
+    assert_eq!(fs::read_to_string(renamed).unwrap(), "an old copy");
+    assert_eq!(tree(&world.node_tree), node_tree_before);
+}
+
+/// macOS: what holds the port and is not this tree's server is not
+/// ended; the switch fails before step 6 and everything stays.
+#[cfg(target_os = "macos")]
+#[test]
+fn something_else_on_the_port_is_never_ended() {
+    let world = World::with_node_data();
+    // Not the Node version: a listener of this test's own, which answers
+    // nothing. (The Node version's `status` calls that "running".)
+    let _held = TcpListener::bind(("127.0.0.1", world.port)).unwrap();
+    world.node(&["autostart", "on"]);
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("is not the server of"), "{said}");
+    assert_eq!(world.run_value(), registration);
+    assert!(_held.local_addr().is_ok());
+}
+
+/// FR-10: a Node version that does not give up the port is a failure
+/// before step 6; nothing of the login is touched.
+#[cfg(windows)]
+#[test]
+fn a_node_version_that_does_not_stop_fails_the_switch_and_stays() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[("NODE_STUB_STOP_DOES_NOTHING", "1")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("the port is still held after 30 s"), "{said}");
+    world.assert_node_as_before(&registration);
+}
+
+/// AC-13: the installer killed right after each step, and run again,
+/// completes the switch. AC-6: at no point are both registered, and
+/// between the two operations of step 6 nothing is.
+#[test]
+fn the_installer_killed_after_any_step_and_run_again_completes_the_switch() {
+    for point in ["checked", "placed", "planned", "stopping-node", "node-stopped", "serving", "switching", "unregistered", "registered"] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let node_registration = world.run_value();
+        let store_before = fs::read_to_string(world.store()).unwrap();
+
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+        assert_eq!(code, Some(97), "{point}: {said}");
+        // What a kill there leaves.
+        let value = world.run_value();
+        match point {
+            "unregistered" => assert_eq!(value, None, "between the two operations nothing is registered"),
+            "registered" => assert_eq!(value, Some(world.entry_command())),
+            _ => assert_eq!(value, node_registration, "{point}: the Node version's registration is untouched"),
+        }
+        if matches!(point, "checked" | "placed" | "planned" | "stopping-node") {
+            assert_eq!(world.who(), Who::Node, "{point}");
+            assert_eq!(fs::read_to_string(world.store()).unwrap(), store_before, "{point}: the store is untouched");
+        }
+
+        let (code, again) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{point}, again: {again}");
+        assert!(again.contains("going on with the switch that was begun"), "{point}: {again}");
+        world.assert_switched();
+    }
+}
+
+/// AC-13, AC-6: the machine goes down between the two operations of step
+/// 6 — neither version runs, nothing is registered. The installer run
+/// again starts the Rust version, sees it serve, and only then registers
+/// the fixed entry.
+#[test]
+fn after_the_machine_went_down_in_the_middle_of_step_six_the_installer_starts_rust_and_registers() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "unregistered")]);
+    assert_eq!(code, Some(97), "{said}");
+    world.kill_rust();
+    assert_eq!((world.who(), world.run_value()), (Who::Nobody, None));
+    let store_before = fs::read_to_string(world.store()).unwrap();
+
+    // Cut off once more, right when the Rust version serves again: still nothing registered.
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "switching")]);
+    assert_eq!(code, Some(97), "{said}");
+    assert!(said.contains("step 5: the Rust version serves"), "{said}");
+    assert_eq!(world.run_value(), None);
+    world.rust_pid();
+
+    let (code, again) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{again}");
+    world.assert_switched();
+    let _ = store_before;
+}
+
+/// Step 6: a registration of the Node version that its `autostart off`
+/// leaves is found by looking — the fixed entry is NOT registered next to
+/// it, and nothing is undone (the Rust version goes on serving).
+#[test]
+fn the_entry_is_never_registered_next_to_a_node_registration() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let node_registration = world.run_value();
+    let (code, said) = world.switch(&[("NODE_STUB_AUTOSTART_OFF_DOES_NOTHING", "1")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("left a registration") && said.contains("Run the installer again"), "{said}");
+    assert_eq!(world.run_value(), node_registration);
+    world.rust_pid();
+    assert_eq!(world.record().unwrap().reached, Reached::Switching);
+
+    // With the Node version's command working again, the run goes on.
+    let (code, again) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{again}");
+    world.assert_switched();
+}
+
+/// AC-4: the look of step 3, by the installed product itself, while the
+/// Node version serves — the config directory is byte for byte what it
+/// was, and the Node version goes on answering.
+#[test]
+fn the_look_of_step_three_changes_nothing_in_the_config_directory() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let before = tree(&world.config_dir);
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "planned")]);
+    assert_eq!(code, Some(97), "{said}");
+    assert!(said.contains("step 3: the Rust version") && said.contains("Readable { sessions: 2 }"), "{said}");
+    assert_eq!(tree(&world.config_dir), before);
+    assert_eq!(world.who(), Who::Node);
+}
+
+#[test]
+fn a_store_the_rust_version_cannot_read_stops_the_switch_before_the_node_version_is_touched() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    fs::write(world.store(), b"{ this is not a store").unwrap();
+    let before = tree(&world.config_dir);
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("cannot read the store the Node version wrote"), "{said}");
+    assert_eq!(tree(&world.config_dir), before, "the store was not moved aside");
+    world.assert_node_as_before(&registration);
+}
+
+#[test]
+fn install_takes_no_config_and_says_how_it_is_used() {
+    let ran = Command::new(PRODUCT).args(["install", "--config", "x"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(ran.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(said.contains("unknown argument: --config") && said.contains("usage: browser-terminal install"), "{said}");
+}

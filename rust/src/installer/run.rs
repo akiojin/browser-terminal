@@ -1,0 +1,831 @@
+//! `browser-terminal install` — the installer, which is the product
+//! itself (BT-007 FR-1, FR-2).
+//!
+//! ```text
+//! browser-terminal install [--dir <install>] [--no-autostart] [--no-start]
+//! browser-terminal install [--dir <install>] --from-node <tree> [--node <node>] [--yes]
+//! ```
+//!
+//! Without `--from-node`: a first install. The entries, the product in a
+//! slot and the selection record are placed, the fixed entry is registered
+//! for the login, and the product is started through it.
+//!
+//! With `--from-node`: the switch from the Node version whose tree is
+//! named — the seven steps of FR-9, in [`steps`]. The config directory is
+//! the one both versions use; nothing of it is copied or converted. What
+//! the installer does next is decided by [`progress::next`] from the
+//! record and from what is the case, so a run that was cut off is simply
+//! run again; a run that fails before the registrations are touched puts
+//! things back as they were ([`recover`], FR-11).
+//!
+//! The config is the default one (the fixed entry takes no arguments, so
+//! what it starts reads the default config): there is no `--config`.
+
+use super::node::{self, NodeInstall, Server, Verb};
+use super::progress::{self, Initial, Next, NodeAfterFailure, OnFailure, Reached, Record, Seen};
+use super::registrations::{self, Found};
+use super::{backup, embedded, place, probe, quiet};
+use crate::autostart::{self, Place};
+use crate::update::process::{self, ProcessId};
+use crate::update::{local, now_ms, verdict};
+use crate::{config, install, store};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const USAGE: &str = "usage: browser-terminal install [--dir <install directory>] [--no-autostart] [--no-start]\n       \
+                         browser-terminal install [--dir <install directory>] --from-node <tree of the Node version> [--node <node program>] [--yes]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub dir: PathBuf,
+    pub from_node: Option<PathBuf>,
+    pub node: PathBuf,
+    /// The consent FR-10 asks for was given on the command line.
+    pub yes: bool,
+    pub autostart: bool,
+    pub start: bool,
+}
+
+/// Where an install goes unless told otherwise: per user, next to nothing
+/// else (`%LOCALAPPDATA%\browser-terminal`; elsewhere
+/// `~/.local/share/browser-terminal`).
+pub fn default_dir() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config::home_dir().join("AppData").join("Local"))
+            .join("browser-terminal")
+    } else {
+        config::home_dir().join(".local").join("share").join("browser-terminal")
+    }
+}
+
+/// The arguments after `install`.
+pub fn parse(args: &[String], default_dir: PathBuf) -> Result<Options, String> {
+    let mut options = Options { dir: default_dir, from_node: None, node: "node".into(), yes: false, autostart: true, start: true };
+    let (mut node_given, mut it) = (false, args.iter());
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().filter(|v| !v.is_empty()).ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--dir" => options.dir = value()?.into(),
+            "--from-node" => options.from_node = Some(value()?.into()),
+            "--node" => {
+                options.node = value()?.into();
+                node_given = true;
+            }
+            "--yes" => options.yes = true,
+            "--no-autostart" => options.autostart = false,
+            "--no-start" => options.start = false,
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if options.from_node.is_some() && !(options.autostart && options.start) {
+        return Err("--no-autostart and --no-start do not go with --from-node: the switch ends with the Rust version serving and registered".to_string());
+    }
+    if options.from_node.is_none() && (node_given || options.yes) {
+        return Err("--node and --yes go with --from-node".to_string());
+    }
+    Ok(options)
+}
+
+/// `install` as the first argument: install, or switch, and end the
+/// process — 0 done, 1 not done, 2 usage.
+pub fn answer_install_command() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("install") {
+        return;
+    }
+    let options = parse(&args[1..], default_dir()).unwrap_or_else(|why| {
+        eprintln!("{why}\n{USAGE}");
+        std::process::exit(2);
+    });
+    // Before anything is started: neither the product nor the Node
+    // version (which starts its server) may take these along.
+    keep_standard_handles();
+    let machine = Machine::this();
+    let done = match &options.from_node {
+        None => fresh(&options, &machine),
+        Some(tree) => switch(&options, tree, &machine),
+    };
+    match done {
+        Ok(()) => std::process::exit(0),
+        Err(why) => {
+            eprintln!("install: {why}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// What of this machine the installer looks at.
+struct Machine {
+    config_file: PathBuf,
+    place: Place,
+    task: String,
+}
+
+impl Machine {
+    fn this() -> Machine {
+        Machine { config_file: config::default_config_path(), place: Place::for_this_build(), task: registrations::node_task() }
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.config_file.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    /// Who answers on the configured port.
+    fn who(&self) -> Who {
+        let Ok(loaded) = config::load_existing(&self.config_file) else { return Who::Nobody };
+        let address = local::address(&loaded.cfg.bind, loaded.cfg.port);
+        match local::request(&address, "GET", "/version", &loaded.cfg.token, None, Duration::from_secs(3)) {
+            Ok(reply) => {
+                let answer = reply.json().filter(|_| reply.status == 200);
+                let ours = answer.as_ref().and_then(|a| a["version"].as_str()) == Some(crate::update::build::version());
+                match answer.as_ref().and_then(|a| a["pid"].as_u64()) {
+                    Some(pid) if ours => Who::Rust(pid as u32),
+                    _ => Who::Other,
+                }
+            }
+            // Something that listens and does not answer is still somebody.
+            Err(_) => match std::net::ToSocketAddrs::to_socket_addrs(&address).ok().and_then(|mut found| found.next()) {
+                Some(target) if std::net::TcpStream::connect_timeout(&target, Duration::from_secs(3)).is_ok() => Who::Other,
+                _ => Who::Nobody,
+            },
+        }
+    }
+
+    /// The configured port can be bound: nobody holds it.
+    fn port_is_free(&self) -> bool {
+        let Ok(loaded) = config::load_existing(&self.config_file) else { return false };
+        std::net::TcpListener::bind((loaded.cfg.bind.as_str(), loaded.cfg.port)).is_ok()
+    }
+
+    fn registered(&self, dir: &Path) -> Result<Found, String> {
+        registrations::inspect(&self.place, dir, &self.task)
+    }
+
+    fn observe(&self, dir: &Path) -> Result<Seen, String> {
+        let (who, found) = (self.who(), self.registered(dir)?);
+        Ok(Seen { node_running: who == Who::Other, rust_serving: matches!(who, Who::Rust(_)), node_registered: found.node_registered(), entry_registered: found.entry })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Who {
+    Nobody,
+    /// The Rust version of this build, as this process.
+    Rust(u32),
+    /// Something else: the Node version, or anything.
+    Other,
+}
+
+fn say(line: impl std::fmt::Display) {
+    println!("install: {line}");
+}
+
+fn debug_env(name: &str) -> Option<String> {
+    if cfg!(debug_assertions) { std::env::var(name).ok().filter(|v| !v.is_empty()) } else { None }
+}
+
+/// Fault injection (debug builds): `BT_DEBUG_SWITCH_FAIL_AT=<point>` makes
+/// the step at that point fail.
+fn fail_at(point: &str) -> Result<(), String> {
+    if debug_env("BT_DEBUG_SWITCH_FAIL_AT").as_deref() == Some(point) {
+        return Err(format!("BT_DEBUG_SWITCH_FAIL_AT={point}: failing here"));
+    }
+    Ok(())
+}
+
+/// Fault injection (debug builds): `BT_DEBUG_SWITCH_DIE_AT=<point>` ends
+/// the installer on the spot, as a kill would.
+fn die_at(point: &str) {
+    if debug_env("BT_DEBUG_SWITCH_DIE_AT").as_deref() == Some(point) {
+        eprintln!("install: BT_DEBUG_SWITCH_DIE_AT={point}: ending the process here");
+        std::process::exit(97);
+    }
+}
+
+fn until(within: Duration, every: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(every);
+    }
+}
+
+// ---- what both ways share ----
+
+/// Step 2: the entries this build carries, this very binary as the
+/// product, the selection record.
+fn place_install(dir: &Path) -> Result<place::Placed, String> {
+    let product = std::env::current_exe().map_err(|e| format!("this program's own file cannot be found: {e}"))?;
+    let launchers = std::env::temp_dir().join(format!("bt-install-launchers-{}-{}", std::process::id(), now_ms()));
+    let placed = embedded::write_into(&launchers).map_err(|e| format!("the launcher entries cannot be written out: {e}")).and_then(|()| {
+        let probe = |entry: &Path| install::probe_entry(entry, install::PROBE_TIMEOUT);
+        place::place(&place::Placement { install: dir, product: &product, launchers: &launchers, probe: &probe }).map_err(|e| e.to_string())
+    });
+    let _ = std::fs::remove_dir_all(&launchers);
+    placed
+}
+
+/// The entry a start goes through: the one the login uses.
+fn start_entry(dir: &Path) -> PathBuf {
+    dir.join(if cfg!(windows) { "btw.exe" } else { "bt" })
+}
+
+/// What this process was given as standard input, output and error stays
+/// its own: a process started from here on does not inherit them. What
+/// the installer starts lives on after it — the product, through the
+/// entry; the Node version's server, through its `start` (FR-11). Holding
+/// the installer's output open, either would keep whoever reads that
+/// output (a script, a pipe) waiting for as long as it runs.
+fn keep_standard_handles() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: a handle of this process, asked of the system; only
+            // its inherit flag is cleared.
+            unsafe {
+                let handle = GetStdHandle(which);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+}
+
+/// Windows: start the entry as a process that is neither a child of the
+/// installer nor in a Job the installer is held in — the installer may
+/// be run from a terminal of the product, whose Job ends everything in it
+/// when that product ends, and a product in a foreign Job cannot own its
+/// sessions. The way the updater starts a successor (`update::spawn`):
+/// WMI starts this binary as a mediator, which starts the entry and
+/// leaves. What WMI starts for a local caller is in the caller's session,
+/// on its window station and desktop, so the tray is where the user is.
+#[cfg(windows)]
+fn start_apart(dir: &Path, entry: &Path) -> Result<(), String> {
+    use crate::update::spawn;
+    let spec = spawn::Spec {
+        program: entry.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        // The installer's environment is the user's (the mediator's own
+        // would be a service's). What a product that runs the installer
+        // in one of its terminals says about its own start is left out:
+        // the launcher says that anew.
+        env: std::env::vars().filter(|(name, _)| !name.starts_with("BT_LAUNCH")).collect(),
+        current_dir: dir.to_string_lossy().into_owned(),
+    };
+    let mediator = std::env::current_exe().map_err(|e| format!("this program's own path: {e}"))?;
+    spawn::start_successor(&mediator, &spec, &dir.join("start.spec.json")).map_err(|e| format!("{} cannot be started: {e}", entry.display()))?;
+    Ok(())
+}
+
+/// Unix: the entry in a session of its own, without a terminal.
+#[cfg(unix)]
+fn start_apart(_dir: &Path, entry: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(entry);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: between fork and exec only `setsid` is called, which is
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut started = command.spawn().map_err(|e| format!("{} cannot be started: {e}", entry.display()))?;
+    // (The entry becomes the product, which stays. It is waited for, so
+    // that one that ends early leaves nothing behind.)
+    std::thread::spawn(move || {
+        let _ = started.wait();
+    });
+    Ok(())
+}
+
+/// Step 5: start the Rust version through the fixed entry and see it
+/// Ready (it answers on the configured port, as this version) and Stable
+/// (the same process still does a while later). Returns its pid.
+fn start_rust(dir: &Path, machine: &Machine) -> Result<u32, String> {
+    let entry = start_entry(dir);
+    // What is started lives on after the installer, whoever started the
+    // installer and whatever ends it.
+    start_apart(dir, &entry)?;
+    let timing = verdict::TIMING;
+    let mut pid = 0;
+    let ready = until(Duration::from_millis(timing.ready_within_ms), Duration::from_millis(200), || match machine.who() {
+        Who::Rust(found) => {
+            pid = found;
+            true
+        }
+        _ => false,
+    });
+    if !ready {
+        return Err(format!("the Rust version did not answer on the configured port within {} s", timing.ready_within_ms / 1000));
+    }
+    std::thread::sleep(Duration::from_millis(timing.stable_after_ms));
+    match machine.who() {
+        Who::Rust(still) if still == pid => Ok(pid),
+        _ => Err("the Rust version answered and then stopped answering".to_string()),
+    }
+}
+
+// ---- a first install ----
+
+fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
+    // Before anything is changed.
+    if cfg!(any(windows, target_os = "macos")) {
+        let found = machine.registered(&options.dir)?;
+        if found.node_registered() {
+            return Err(format!(
+                "the Node version is registered for the login ({}); switch from it with --from-node <its tree>. Nothing was changed.",
+                found.node.join("; ")
+            ));
+        }
+    }
+    if options.start && machine.who() == Who::Other {
+        return Err("something else answers on the configured port (the Node version? then switch with --from-node <its tree>). Nothing was changed.".to_string());
+    }
+
+    let placed = place_install(&options.dir)?;
+    say(format!("{} in {} (slot {})", if placed.fresh { "installed" } else { "already installed" }, options.dir.display(), placed.slot));
+    if options.autostart {
+        match autostart::set(&machine.place, &options.dir, true) {
+            Ok(_) => say(format!("start at login: on ({})", autostart::command(&options.dir))),
+            Err(why) if !cfg!(windows) => say(format!("start at login: not registered ({why})")),
+            Err(why) => return Err(format!("start at login could not be registered: {why}")),
+        }
+    }
+    if options.start {
+        match machine.who() {
+            Who::Rust(pid) => say(format!("already serving (pid {pid})")),
+            _ => say(format!("serving (pid {})", start_rust(&options.dir, machine)?)),
+        }
+    } else {
+        say(format!("not started; start it with {}", start_entry(&options.dir).display()));
+    }
+    Ok(())
+}
+
+// ---- the switch from the Node version ----
+
+fn run_node(node: &NodeInstall, verb: Verb) -> Result<String, String> {
+    let (program, args) = node.command(verb);
+    let ran = std::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("the Node version's command line cannot be run ({}): {e}", program.display()))?;
+    if !ran.status.success() {
+        return Err(format!("the Node version's {verb:?} failed: {}", String::from_utf8_lossy(&ran.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&ran.stdout).into_owned())
+}
+
+/// Step 1: is everything as the switch needs it? Changes nothing, starts
+/// and stops nothing. Returns how things are.
+fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Initial, String> {
+    let nothing = "Nothing was changed.";
+    if !node.cli().is_file() {
+        return Err(format!("{} is not there: {} is not the Node version's tree. {nothing}", node.cli().display(), node.tree.display()));
+    }
+    let loaded = config::load_existing(&machine.config_file)
+        .map_err(|e| format!("the config {}: {}. {nothing}", machine.config_file.display(), e.without_content()))?;
+    let status = node::parse_status(&run_node(node, Verb::Status)?).map_err(|why| format!("{why}. {nothing}"))?;
+    if !status.config_present || status.port != loaded.cfg.port {
+        return Err(format!("the Node version does not use the config {} (it says port {}). {nothing}", machine.config_file.display(), status.port));
+    }
+    let node_running = match (status.server, machine.who()) {
+        (Server::Running, Who::Other) => true,
+        (Server::Stopped, Who::Nobody) => false,
+        (_, Who::Rust(pid)) => return Err(format!("the Rust version already serves on the port (pid {pid}); there is nothing to switch. {nothing}")),
+        (server, who) => return Err(format!("the Node version says its server is {server:?}, but on the port there is {who:?}. {nothing}")),
+    };
+    let found = machine.registered(&options.dir)?;
+    if found.entry {
+        return Err(format!("the fixed entry of {} is already registered for the login; there is nothing to switch. {nothing}", options.dir.display()));
+    }
+    Ok(Initial { node_tree: node.tree.clone(), config: machine.config_file.clone(), node_running, node_registered: found.node_registered() })
+}
+
+/// FR-10, 1: the sessions, what can be lost, and the consent.
+fn consent(options: &Options, sessions: &[String]) -> Result<(), String> {
+    println!();
+    println!("The Node version will be stopped now. Its shells end with it: {} session(s) will be restored by the Rust", sessions.len());
+    println!("version as tabs with a fresh shell each, with their history.");
+    for name in sessions {
+        println!("  - {name}");
+    }
+    if cfg!(windows) {
+        println!("On Windows the Node version is stopped without a final save. The installer waits until the store has");
+        println!("not been written for {} s and keeps a copy of it, but what changes between the last save and the", quiet::QUIET_FOR.as_secs());
+        println!("stop is lost: the last lines of output, a change of working directory, a renamed session.");
+    } else {
+        println!("The Node version saves once more when it is told to stop. The installer waits until the store has");
+        println!("not been written for {} s and keeps a copy of it first; if the Node version is ended before its", quiet::QUIET_FOR.as_secs());
+        println!("last save is through, what changed after that copy is lost.");
+    }
+    println!("Leave the sessions alone until the switch is done.");
+    if options.yes {
+        return Ok(());
+    }
+    print!("Type yes to stop the Node version and switch: ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if answer.trim() == "yes" {
+        Ok(())
+    } else {
+        Err("not confirmed; the Node version was not stopped".to_string())
+    }
+}
+
+/// FR-10, 2 and 3: wait for the store to rest and copy it, outside the
+/// config directory — again if it was written while it was copied. The
+/// copy is noted in the record.
+fn copy_store(dir: &Path, machine: &Machine, record: &mut Record) -> Result<(), String> {
+    let store_file = store::store_path(&machine.config_dir());
+    let needed = debug_env("BT_DEBUG_SWITCH_QUIET_MS").and_then(|ms| ms.parse().ok()).map(Duration::from_millis).unwrap_or(quiet::QUIET_FOR);
+    let mut attempt = 0;
+    let copied = loop {
+        attempt += 1;
+        let settled = quiet::wait(&store_file, needed, Duration::from_secs(120), Duration::from_millis(100)).map_err(|e| e.to_string())?;
+        let into = dir.join("backups").join(format!("before-switch-{}-{attempt}", now_ms()));
+        let copied = backup::take(&machine.config_dir(), &into).map_err(|e| e.to_string());
+        match copied {
+            Ok(copied) if quiet::stamp(&store_file).ok() == Some(settled) => break copied,
+            _ if attempt < 5 => {
+                let _ = std::fs::remove_dir_all(&into);
+            }
+            Ok(_) => return Err("the store kept being written while it was copied".to_string()),
+            Err(why) => return Err(why),
+        }
+    };
+    say(format!("the store is copied to {} ({})", copied.dir.display(), if copied.files.is_empty() { "there was none".to_string() } else { copied.files.join(", ") }));
+    record.backup = Some(copied.dir);
+    Ok(())
+}
+
+/// The copy of the store ([`copy_store`]) and the stop, right after it.
+fn stop_node(dir: &Path, node: &NodeInstall, machine: &Machine, record: &mut Record) -> Result<(), String> {
+    copy_store(dir, machine, record)?;
+    advance(dir, record, Reached::StoppingNode)?;
+    run_node(node, Verb::Stop)?;
+    let free = || machine.who() == Who::Nobody && machine.port_is_free();
+    if cfg!(unix) {
+        // The Node version's `stop` does not always reach its own server
+        // here: with the older agent's file present it asks launchd to
+        // end that agent, whoever serves. So, if the port is still held
+        // after a while, the process that holds it is told to end — the
+        // way the Node version's `stop` does it otherwise — but only a
+        // process that runs this tree's server.
+        if !until(Duration::from_secs(10), Duration::from_millis(250), free) {
+            let ended = end_node_on_the_port(node, machine)?;
+            say(format!("the Node version's `stop` left its server running; the server (pid {ended}) was told to end"));
+            if !until(Duration::from_secs(120), Duration::from_millis(250), free) {
+                return Err(format!("the Node version's server (pid {ended}) was told to end, but the port is still held after 120 s"));
+            }
+        }
+    } else if !until(Duration::from_secs(30), Duration::from_millis(250), free) {
+        return Err("the Node version was told to stop, but the port is still held after 30 s".to_string());
+    }
+    say("the Node version is stopped and the port is free");
+    Ok(())
+}
+
+/// Whether `command_line` is a process that runs the server of the Node
+/// version in `tree`: `node <tree>/src/tray.js …` (the app, which serves)
+/// or `node <tree>/src/server.js …`. `trees`: the tree as it was named
+/// and as the system resolves it. Unix only: the paths are compared the
+/// way this system writes them, against what `ps` says.
+#[cfg(unix)]
+fn runs_node_server(command_line: &str, trees: &[PathBuf]) -> bool {
+    let words: Vec<&str> = command_line.split(' ').collect();
+    trees.iter().any(|tree| {
+        ["tray.js", "server.js"].iter().any(|script| {
+            let script = tree.join("src").join(script).to_string_lossy().into_owned();
+            // (A path with spaces is several words of the command line.)
+            let parts: Vec<&str> = script.split(' ').collect();
+            // Not the first word: that is the program, `node`.
+            words.windows(parts.len()).skip(1).any(|window| window == parts.as_slice())
+        })
+    })
+}
+
+/// Unix: tell the Node version's server that holds the configured port
+/// to end (SIGTERM: it saves and exits). Only a process whose command
+/// line runs this tree's server is touched; anything else on the port is
+/// an error and stays. Returns the pid.
+#[cfg(unix)]
+fn end_node_on_the_port(node: &NodeInstall, machine: &Machine) -> Result<u32, String> {
+    let loaded = config::load_existing(&machine.config_file).map_err(|e| format!("the config: {}", e.without_content()))?;
+    let listed = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{}", loaded.cfg.port), "-sTCP:LISTEN", "-t"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("who holds the port cannot be found out (lsof): {e}"))?;
+    let holders: Vec<u32> = String::from_utf8_lossy(&listed.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect();
+    let mut trees = vec![node.tree.clone()];
+    if let Ok(resolved) = std::fs::canonicalize(&node.tree) {
+        if resolved != node.tree {
+            trees.push(resolved);
+        }
+    }
+    for pid in &holders {
+        let Some(created) = process::created_at(*pid) else { continue };
+        let asked = std::process::Command::new("ps").args(["-ww", "-o", "command=", "-p", &pid.to_string()]).stdin(std::process::Stdio::null()).output();
+        let command_line = asked.map(|ran| String::from_utf8_lossy(&ran.stdout).trim().to_string()).unwrap_or_default();
+        if !runs_node_server(&command_line, &trees) {
+            continue;
+        }
+        // The same process still: the number has not gone to another.
+        if process::created_at(*pid) != Some(created) {
+            continue;
+        }
+        // SAFETY: a signal to a process that was just identified.
+        if unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) } != 0 {
+            return Err(format!("the Node version's server (pid {pid}) could not be told to end: {}", std::io::Error::last_os_error()));
+        }
+        return Ok(*pid);
+    }
+    Err(format!(
+        "the Node version was told to stop, but the port is still held, and what holds it ({}) is not the server of {}",
+        if holders.is_empty() { "nothing that can be seen".to_string() } else { holders.iter().map(|pid| format!("pid {pid}")).collect::<Vec<_>>().join(", ") },
+        node.tree.display()
+    ))
+}
+
+#[cfg(not(unix))]
+fn end_node_on_the_port(_node: &NodeInstall, _machine: &Machine) -> Result<u32, String> {
+    Err("not on this system".to_string())
+}
+
+fn advance(dir: &Path, record: &mut Record, reached: Reached) -> Result<(), String> {
+    *record = record.at(reached, now_ms());
+    progress::write(dir, record).map_err(|e| format!("the record of the switch cannot be written: {e}"))?;
+    die_at(match reached {
+        Reached::Checked => "checked",
+        Reached::Placed => "placed",
+        Reached::Planned => "planned",
+        Reached::StoppingNode => "stopping-node",
+        Reached::NodeStopped => "node-stopped",
+        Reached::Serving => "serving",
+        Reached::Switching => "switching",
+        Reached::Done => "done",
+    });
+    Ok(())
+}
+
+/// Steps 2 to 7, from wherever the record and the machine are.
+fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut Record) -> Result<(), String> {
+    let dir = options.dir.as_path();
+    // (Every step moves on; the bound only ends a run that does not.)
+    for _ in 0..16 {
+        let seen = machine.observe(dir)?;
+        match progress::next(record.reached, seen) {
+            Next::Place => {
+                fail_at("place")?;
+                let placed = place_install(dir)?;
+                say(format!("step 2: {} in {} (slot {})", if placed.fresh { "placed" } else { "already placed" }, dir.display(), placed.slot));
+                advance(dir, record, Reached::Placed)?;
+            }
+            Next::Plan => {
+                fail_at("plan")?;
+                let slot = bt_install::selection::read(dir).map_err(|e| format!("the selection record: {e}"))?.confirmed();
+                let report = probe::run(&bt_install::layout::product_path(dir, slot), probe::TIMEOUT)?;
+                report.acceptable()?;
+                say(format!("step 3: the Rust version {} reads the store ({:?}) and can start a console", report.version, report.store));
+                advance(dir, record, Reached::Planned)?;
+            }
+            Next::StopNode => {
+                fail_at("stop")?;
+                if seen.node_running {
+                    let reading = store::read_store(&store::store_path(&machine.config_dir()));
+                    let sessions: Vec<String> = reading.plan.sessions.iter().map(|s| s.user_name.clone().unwrap_or_else(|| s.name.clone())).collect();
+                    consent(options, &sessions)?;
+                    stop_node(dir, node, machine, record)?;
+                } else {
+                    say("step 4: the Node version is not running; it stays stopped");
+                    // The Rust version writes the store once it serves:
+                    // the store as the Node version left it is kept in
+                    // this case as well.
+                    if record.backup.is_none() {
+                        copy_store(dir, machine, record)?;
+                    }
+                    advance(dir, record, Reached::StoppingNode)?;
+                }
+                fail_at("stopped")?;
+                advance(dir, record, Reached::NodeStopped)?;
+            }
+            Next::StartRust => {
+                fail_at("start")?;
+                let pid = start_rust(dir, machine)?;
+                say(format!("step 5: the Rust version serves on the port (pid {pid})"));
+                fail_at("serving")?;
+                advance(dir, record, Reached::Serving)?;
+            }
+            Next::UnregisterNode => {
+                advance(dir, record, Reached::Switching)?;
+                fail_at("unregister")?;
+                run_node(node, Verb::AutostartOff)?;
+                // macOS: the older agent, which `autostart off` does not
+                // know, goes out of the directory the system reads.
+                if let Some(moved) = registrations::set_aside_server_agent(&machine.place, &dir.join("backups").join("login-registrations"))? {
+                    say(format!("step 6: the Node version's older agent {:?} was moved to {}", registrations::NODE_SERVER_AGENT, moved.display()));
+                }
+                let left = machine.registered(dir)?;
+                if left.node_registered() {
+                    return Err(format!("the Node version's `autostart off` left a registration: {}", left.node.join("; ")));
+                }
+                say("step 6: the Node version is no longer registered for the login");
+                die_at("unregistered");
+            }
+            Next::RegisterEntry => {
+                advance(dir, record, Reached::Switching)?;
+                fail_at("register")?;
+                autostart::set(&machine.place, dir, true).map_err(|why| format!("the fixed entry could not be registered for the login: {why}"))?;
+                say(format!("step 6: start at login: {}", autostart::command(dir)));
+                die_at("registered");
+            }
+            Next::Confirm => {
+                advance(dir, record, Reached::Switching)?;
+                fail_at("confirm")?;
+                let Who::Rust(pid) = machine.who() else { return Err("the Rust version stopped answering before the switch was confirmed".to_string()) };
+                advance(dir, record, Reached::Done)?;
+                say(format!("step 7: done. The Rust version serves (pid {pid}) and starts at login."));
+                return Ok(());
+            }
+            Next::Nothing => return Ok(()),
+        }
+    }
+    Err("the switch does not come to an end; the record is kept as it is".to_string())
+}
+
+/// After a failure (FR-11): back to how things were, where that is still
+/// the way; otherwise what to do. Returns what to tell.
+fn recover(node: &NodeInstall, machine: &Machine, record: &Record) -> String {
+    let wanted = match progress::on_failure(record) {
+        OnFailure::GoOn => {
+            return "The registrations for the login were being changed; nothing was undone. Run the installer again: it goes on from here.".to_string()
+        }
+        OnFailure::Undo(wanted) => wanted,
+    };
+    let mut told = Vec::new();
+    if let Who::Rust(pid) = machine.who() {
+        let gone = process::created_at(pid).map(|created| ProcessId { pid, created }.kill()).unwrap_or(true)
+            && until(Duration::from_secs(15), Duration::from_millis(250), || machine.who() == Who::Nobody);
+        told.push(if gone { "The Rust version was ended.".to_string() } else { format!("The Rust version (pid {pid}) could NOT be ended.") });
+    }
+    match wanted {
+        NodeAfterFailure::LeaveStopped => told.push("The Node version was not running at the beginning and was not started.".to_string()),
+        NodeAfterFailure::EnsureRunning if machine.who() == Who::Other => told.push("The Node version is running, as at the beginning.".to_string()),
+        NodeAfterFailure::EnsureRunning => {
+            let started = run_node(node, Verb::Start);
+            let answers = started.is_ok() && until(Duration::from_secs(60), Duration::from_millis(500), || machine.who() == Who::Other);
+            told.push(match (started, answers) {
+                (Ok(_), true) => "The Node version was started again and answers.".to_string(),
+                (Ok(_), false) => "The Node version was started again but does NOT answer; start it by hand.".to_string(),
+                (Err(why), _) => format!("The Node version could NOT be started again ({why}); start it by hand."),
+            });
+        }
+    }
+    told.push("The placed files stay; running the installer again goes on.".to_string());
+    told.join(" ")
+}
+
+fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), String> {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return Err("the switch from the Node version is implemented for Windows and macOS only so far. Nothing was changed.".to_string());
+    }
+    let tree = std::path::absolute(tree).map_err(|e| format!("{}: {e}", tree.display()))?;
+    let node = NodeInstall { node: options.node.clone(), tree, config: machine.config_file.clone() };
+    let dir = options.dir.as_path();
+    let mut record = match progress::read(dir).map_err(|e| e.to_string())? {
+        Some(record) if record.initial.node_tree != node.tree => {
+            return Err(format!("a switch from {} was begun here; run the installer with that tree", record.initial.node_tree.display()))
+        }
+        Some(record) if record.reached == Reached::Done => {
+            say("the switch is complete; there is nothing to do");
+            return Ok(());
+        }
+        Some(record) => {
+            say(format!("going on with the switch that was begun (it got as far as {:?})", record.reached));
+            record
+        }
+        None => {
+            let initial = check(options, &node, machine)?;
+            say(format!(
+                "step 1: the Node version in {} is {} and {} for the login",
+                node.tree.display(),
+                if initial.node_running { "running" } else { "stopped" },
+                if initial.node_registered { "registered" } else { "not registered" }
+            ));
+            if !initial.node_registered {
+                say("note: nothing starts at login now, and that stays so until the switch is through (after it, the Rust version does)");
+            }
+            fail_at("check")?;
+            let mut record = Record::begin(initial, now_ms());
+            advance(dir, &mut record, Reached::Checked)?;
+            record
+        }
+    };
+    match steps(options, &node, machine, &mut record) {
+        Ok(()) => {
+            if let Some(copy) = &record.backup {
+                say(format!("the copy of the store from before the switch is kept in {}", copy.display()));
+            }
+            say(format!(
+                "the Node version's files in {} were not changed. Do not use its command line (`stop`, `autostart`) from now on: {}",
+                node.tree.display(),
+                if cfg!(windows) {
+                    "on Windows its `stop` ends whatever holds the port, and its `autostart off` removes the Rust version's registration."
+                } else {
+                    "it takes the Rust version's agent for its own — its `autostart off` removes it, its `autostart on` replaces it, and its `stop` asks launchd to stop it."
+                }
+            ));
+            Ok(())
+        }
+        Err(why) => Err(format!("{why}\n{}", recover(&node, machine, &record))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Result<Options, String> {
+        parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), PathBuf::from("default dir"))
+    }
+
+    #[test]
+    fn a_first_install_goes_to_the_default_place_registers_and_starts() {
+        assert_eq!(
+            parsed(&[]).unwrap(),
+            Options { dir: "default dir".into(), from_node: None, node: "node".into(), yes: false, autostart: true, start: true }
+        );
+        let quiet = parsed(&["--dir", "D:/x y", "--no-autostart", "--no-start"]).unwrap();
+        assert_eq!((quiet.dir, quiet.autostart, quiet.start), (PathBuf::from("D:/x y"), false, false));
+    }
+
+    #[test]
+    fn a_switch_names_the_tree_and_may_name_node_and_consent() {
+        let switch = parsed(&["--from-node", "D:/src/bt", "--node", "C:/n/node.exe", "--yes"]).unwrap();
+        assert_eq!((switch.from_node, switch.node, switch.yes), (Some("D:/src/bt".into()), PathBuf::from("C:/n/node.exe"), true));
+        assert!(!parsed(&["--from-node", "t"]).unwrap().yes, "consent is never assumed");
+    }
+
+    #[test]
+    fn what_does_not_fit_is_a_usage_error() {
+        for args in [
+            &["--dir"][..],
+            &["--from-node"],
+            &["--from-node", ""],
+            &["--config", "x"],
+            &["--force"],
+            &["--from-node", "t", "--no-start"],
+            &["--from-node", "t", "--no-autostart"],
+            &["--yes"],
+            &["--node", "n"],
+        ] {
+            assert!(parsed(args).is_err(), "{args:?}");
+        }
+    }
+
+    // Unix: the question is only asked there, and the command lines are
+    // that system's (on Windows `<tree>\src\tray.js` is what is looked for).
+    #[cfg(unix)]
+    #[test]
+    fn only_a_process_that_runs_the_trees_server_is_the_node_version() {
+        let trees = [PathBuf::from("/Users/x y/tools/browser-terminal")];
+        let yes = |line: &str| runs_node_server(line, &trees);
+        assert!(yes("/opt/homebrew/bin/node /Users/x y/tools/browser-terminal/src/tray.js --config /Users/x y/Library/Application Support/browser-terminal/config.toml"));
+        assert!(yes("node /Users/x y/tools/browser-terminal/src/server.js"));
+        // Another tree, another script, the path only as a prefix or as
+        // the program itself, nothing.
+        assert!(!yes("node /Users/x y/tools/other/src/tray.js"));
+        assert!(!yes("node /Users/x y/tools/browser-terminal/src/update-core.js"));
+        assert!(!yes("node /Users/x y/tools/browser-terminal/src/tray.js.bak"));
+        assert!(!yes("vim notes-about-/Users/x y/tools/browser-terminal/src/tray.js"));
+        assert!(!yes("/Users/x y/tools/browser-terminal/src/tray.js"));
+        assert!(!yes(""));
+        // The tree as the system resolves it counts as well.
+        let both = [PathBuf::from("/tmp/t"), PathBuf::from("/private/tmp/t")];
+        assert!(runs_node_server("node /private/tmp/t/src/tray.js --config c", &both));
+    }
+
+    #[test]
+    fn the_default_place_is_per_user_and_is_not_the_config_directory() {
+        let dir = default_dir();
+        assert_eq!(dir.file_name().unwrap(), "browser-terminal");
+        assert_ne!(Some(dir.as_path()), config::default_config_path().parent());
+    }
+}

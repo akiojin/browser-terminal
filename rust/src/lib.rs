@@ -23,6 +23,7 @@
 //! * [`install`] — how this process was launched, the launch probe, and
 //!   the housekeeping the fixed launcher leaves to the product
 //! * [`launcher_swap`] — replacing the launcher's entry binaries
+//! * [`installer`] — installing, and the switch from the Node version
 //! * [`tray`] — the tray icon and its menu, in the product's own process
 //! * [`autostart`] — start at login: the registration of the fixed entry
 //!
@@ -36,6 +37,7 @@ pub mod coordinator;
 pub mod disk;
 pub mod guard;
 pub mod install;
+pub mod installer;
 pub mod launcher_swap;
 pub mod osc7;
 pub mod outbox;
