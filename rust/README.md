@@ -644,8 +644,11 @@ What happens on `apply`, in order:
 3. **The handover.** The old version closes the pages' connections, gives
    up the port, writes the order (`<install>/update/trial.json`) and
    starts the new version from its slot with `--trial <order>` through
-   the WMI mediator (`update::spawn`), so that it does not die with the
-   old one's job.
+   the mediator (`update::spawn`), so that it does not die with the old
+   one: on Windows the mediator is started over WMI, outside the old
+   one's job; on macOS it is started as the leader of a new session,
+   outside the old one's process group — which is what launchd ends
+   when the process it started is gone.
 4. **The trial.** The candidate takes the trial lock, reads the config
    (never creates one) and the store without changing either, binds the
    port, checks that a console can be started, and answers only
@@ -699,8 +702,13 @@ lasts at most three minutes; after that the ordinary recovery applies.
 
 - Unit tests next to each module of `src/update/` and the guard tests in
   `src/coordinator.rs`.
-- `tests/update_e2e.rs` (Windows): a real install — the launcher entries,
-  the product binary as old and as new version, WMI, ConPTY — against a
+- `tests/successor_unix_e2e.rs` (Linux, macOS): the successor is
+  nobody's child, in a session of its own without a terminal, with the
+  spec's environment only; a kill of the predecessor's process group
+  and the predecessor's end both spare it.
+- `tests/update_e2e.rs` (Windows, macOS): a real install — the launcher
+  entries, the product binary as old and as new version, the real
+  successor start, real terminals — against a
   release service on the same machine and a shell stub that counts its
   starts. Two updates in a row with tabs open; the trial (no shell, the
   config directory byte for byte, 503 instead of `no_such_session`, a
@@ -730,8 +738,9 @@ itself at a named point with `BT_DEBUG_UPDATE_DIE_AT` (hangs there with
   owner's.
 - The observation times of the verdict (`update::verdict::TIMING`) and
   the permit's lifetime are provisional.
-- Fetching is implemented for Windows (WinHTTP); on other systems the
-  updater builds and refuses.
+- Fetching is implemented for Windows (WinHTTP) and macOS (Foundation's
+  URL loading, in a session that keeps nothing); on Linux the updater
+  builds and refuses.
 - An ordinary start of the product outside the launcher is not refused
   (BT-002 FR-13).
 - "First launcher x new product" is checked with the launcher built from
@@ -907,11 +916,11 @@ built binary itself.
 - Linux: no icon and no start at login; the product serves without them
   and says so when asked. The PATH entry (FR-8) is the installer's, on
   every system.
-- macOS: an update is not applied yet (starting a successor is Windows
-  only so far), so AC-4 and AC-5 wait for that there — including whether
-  launchd, when the process it started hands over and ends, leaves the
-  successor alone (`AbandonProcessGroup`). The start after a new login
-  (AC-2) is a person's check.
+- macOS: updates are applied (BT-002 version 2). launchd, when the
+  process it started hands over and ends, leaves the successor alone —
+  it leads a session of its own — so the agent needs no
+  `AbandonProcessGroup`. The icons changing places during an update
+  (AC-5) and the start after a new login (AC-2) are a person's checks.
 - The other verbs of the Node tray's command line (`status`, `open`,
   `copy-token`, `start`, `stop`; BT-006 FR-8) are not there yet.
 - While stopped by the menu, the process answers no request: `update
