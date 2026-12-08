@@ -30,7 +30,7 @@ use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS,
 };
-use crate::scrollback::trim_scrollback_in_place;
+use crate::scrollback::{retain_in_place, trim_scrollback};
 use crate::store::{self, PastRecord, Record, StoreReading};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
@@ -348,7 +348,12 @@ struct Session {
     pty: Option<PtyWorker>,
     cwd: String,
     osc7: Osc7Tracker,
+    /// The history that is KEPT (BT-003 FR-37): what the store gets and
+    /// what the transcript was made of. A replay is cut from it anew.
     scrollback: Vec<u8>,
+    /// Below this length of `scrollback` its cut does not move
+    /// ([`retain_in_place`]); 0: not known.
+    scrollback_held_to: usize,
     clients: Vec<(u64, ClientTx)>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
@@ -865,6 +870,7 @@ impl Core {
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
             scrollback: Vec::new(),
+            scrollback_held_to: 0,
             clients: Vec::new(),
             restored_pending_seal: false,
             restored_replay: false,
@@ -1011,10 +1017,12 @@ impl Core {
             restored: session.restored_replay,
             cwd: &session.cwd,
         })));
-        // Replay scrollback so a reattached tab restores its screen: the
-        // whole buffer as one binary message.
+        // Replay scrollback so a reattached tab restores its screen: as
+        // one binary message, what is kept cut by the replay's rule
+        // (BT-003 FR-41) — an alt-screen span that has ended is kept, but
+        // a page that replays it shows nothing of it.
         if !session.scrollback.is_empty() {
-            let _ = client.send_on_attach(Outbound::Binary(session.scrollback.clone()));
+            let _ = client.send_on_attach(Outbound::Binary(trim_scrollback(&session.scrollback, self.cfg.scrollback_cap).to_vec()));
             if session.restored_pending_seal {
                 // First attach since the restore: the replay is complete.
                 session.restored_pending_seal = false;
@@ -1045,8 +1053,8 @@ impl Core {
             }
         }
         session.scrollback.extend_from_slice(&data);
-        if session.scrollback.len() > cap {
-            trim_scrollback_in_place(&mut session.scrollback, cap);
+        if session.scrollback.len() > cap && session.scrollback.len() >= session.scrollback_held_to {
+            session.scrollback_held_to = retain_in_place(&mut session.scrollback, cap);
         }
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
@@ -3764,6 +3772,71 @@ mod tests {
         let mut again = rig.attach_to(&id);
         // A plain 13-byte cut would start mid-CSI ("8;5;196mCOLOR").
         assert_eq!(again.drain()[1], Outbound::Binary(b"COLOR".to_vec()));
+    }
+
+    /// BT-003 AC-25, AC-26 (Issue #110): a session that ended inside the
+    /// alt screen with more history than the cap.
+    #[test]
+    fn a_restored_alt_screen_history_is_kept_in_the_store_and_left_out_of_the_replay() {
+        use base64::Engine;
+        let p = Persisted::new();
+        let cap = 1 << 20; // the rig's `scrollback_bytes`
+        let mut history = b"PS> app\r\n\x1b[?1049h".to_vec();
+        history.extend(b"\x1b[3;9Hworking ".repeat(cap / 8));
+        assert!(history.len() > cap);
+        let text = format!(
+            r#"{{"version":1,"sessions":[{{"id":"aaaa1111","name":"shell-1","user_name":null,"cwd":"/work","created_at":"2026-12-01T00:00:00.000+09:00","alive":true,"scrollback":"{}"}}]}}"#,
+            base64::engine::general_purpose::STANDARD.encode(&history)
+        );
+        std::fs::write(p.store(), text).unwrap();
+        let mut rig = p.started();
+
+        // The page gets what it can show: the alt screen was left, so
+        // the marker and nothing of the frames.
+        let mut c = rig.attach_to("aaaa1111");
+        let msgs = c.drain();
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
+        let shown = String::from_utf8_lossy(replay);
+        assert!(shown.contains("--- session restored after restart") && !shown.contains("working"), "{} bytes", replay.len());
+        assert!(replay.len() < 1024);
+
+        // The store keeps the history, from the alt screen's entry, and
+        // the marker after it.
+        rig.core.rename("aaaa1111", Some("kept".into()));
+        let saved = p.saved();
+        assert!(saved[0].scrollback.starts_with(&history["PS> app\r\n".len()..]), "{} bytes saved", saved[0].scrollback.len());
+        assert_eq!(String::from_utf8_lossy(&saved[0].scrollback[history.len() - 9..]).matches("--- session restored").count(), 1);
+
+        // Once the new shell has written a cap of its own, the closed
+        // span goes as a whole.
+        let line = b"PS> echo a line of the new shell\r\n";
+        for _ in 0..(cap / line.len() + 2) {
+            rig.output(0, line);
+        }
+        rig.core.rename("aaaa1111", Some("later".into()));
+        let saved = p.saved();
+        assert!(saved[0].scrollback.len() <= crate::restore::PERSIST_SCROLLBACK_BYTES, "{} bytes saved", saved[0].scrollback.len());
+        assert!(!String::from_utf8_lossy(&saved[0].scrollback).contains("working"));
+    }
+
+    /// BT-003 FR-40: the closed span goes when the output after it reaches
+    /// the cap — on that byte, not on the one after it (which may never
+    /// come, and the span would stay in memory and in the store).
+    #[test]
+    fn a_closed_span_goes_on_the_byte_that_fills_the_cap() {
+        let mut rig = rig_with_cap(64);
+        let _c = rig.attach_new();
+        rig.output(0, b"shell$ app\r\n\x1b[?1049h");
+        for _ in 0..40 {
+            rig.output(0, b"\x1b[3;9Hworking ");
+        }
+        rig.output(0, b"\x1b[?1049l");
+        rig.output(0, &[b'y'; 63]);
+        let kept = &rig.core.sessions[0].scrollback;
+        assert!(kept.starts_with(b"\x1b[?1049h") && kept.ends_with(&[b'y'; 63]), "one byte short: the span is kept ({} bytes)", kept.len());
+        rig.output(0, b"y");
+        let kept = &rig.core.sessions[0].scrollback;
+        assert!(kept == &[b'y'; 64], "the cap is full: the span is gone ({} bytes kept)", kept.len());
     }
 
     #[test]
