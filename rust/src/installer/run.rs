@@ -262,34 +262,64 @@ fn keep_standard_handles() {
     }
 }
 
+/// Windows: start the entry as a process that is neither a child of the
+/// installer nor in a Job the installer is held in — the installer may
+/// be run from a terminal of the product, whose Job ends everything in it
+/// when that product ends, and a product in a foreign Job cannot own its
+/// sessions. The way the updater starts a successor (`update::spawn`):
+/// WMI starts this binary as a mediator, which starts the entry and
+/// leaves. What WMI starts for a local caller is in the caller's session,
+/// on its window station and desktop, so the tray is where the user is.
+#[cfg(windows)]
+fn start_apart(dir: &Path, entry: &Path) -> Result<(), String> {
+    use crate::update::spawn;
+    let spec = spawn::Spec {
+        program: entry.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        // The installer's environment is the user's (the mediator's own
+        // would be a service's). What a product that runs the installer
+        // in one of its terminals says about its own start is left out:
+        // the launcher says that anew.
+        env: std::env::vars().filter(|(name, _)| !name.starts_with("BT_LAUNCH")).collect(),
+        current_dir: dir.to_string_lossy().into_owned(),
+    };
+    let mediator = std::env::current_exe().map_err(|e| format!("this program's own path: {e}"))?;
+    spawn::start_successor(&mediator, &spec, &dir.join("start.spec.json")).map_err(|e| format!("{} cannot be started: {e}", entry.display()))?;
+    Ok(())
+}
+
+/// Unix: the entry in a session of its own, without a terminal.
+#[cfg(unix)]
+fn start_apart(_dir: &Path, entry: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(entry);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: between fork and exec only `setsid` is called, which is
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut started = command.spawn().map_err(|e| format!("{} cannot be started: {e}", entry.display()))?;
+    // (The entry becomes the product, which stays. It is waited for, so
+    // that one that ends early leaves nothing behind.)
+    std::thread::spawn(move || {
+        let _ = started.wait();
+    });
+    Ok(())
+}
+
 /// Step 5: start the Rust version through the fixed entry and see it
 /// Ready (it answers on the configured port, as this version) and Stable
 /// (the same process still does a while later). Returns its pid.
 fn start_rust(dir: &Path, machine: &Machine) -> Result<u32, String> {
-    use std::process::Stdio;
     let entry = start_entry(dir);
-    let mut command = std::process::Command::new(&entry);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // What is started lives on after the installer, whoever started the
-    // installer and whatever ends it: a session of its own, no terminal.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: between fork and exec only `setsid` is called, which is
-        // async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
-    let mut started = command.spawn().map_err(|e| format!("{} cannot be started: {e}", entry.display()))?;
-    // (Unix: the entry becomes the product, which stays. It is waited
-    // for, so that one that ends early leaves nothing behind.)
-    std::thread::spawn(move || {
-        let _ = started.wait();
-    });
+    // installer and whatever ends it.
+    start_apart(dir, &entry)?;
     let timing = verdict::TIMING;
     let mut pid = 0;
     let ready = until(Duration::from_millis(timing.ready_within_ms), Duration::from_millis(200), || match machine.who() {
@@ -419,10 +449,10 @@ fn consent(options: &Options, sessions: &[String]) -> Result<(), String> {
     }
 }
 
-/// FR-10, 2 and 3, and the stop: wait for the store to rest, copy it, and
-/// stop the Node version right after — unless the store was written while
-/// it was copied, then again.
-fn stop_node(dir: &Path, node: &NodeInstall, machine: &Machine, record: &mut Record) -> Result<(), String> {
+/// FR-10, 2 and 3: wait for the store to rest and copy it, outside the
+/// config directory — again if it was written while it was copied. The
+/// copy is noted in the record.
+fn copy_store(dir: &Path, machine: &Machine, record: &mut Record) -> Result<(), String> {
     let store_file = store::store_path(&machine.config_dir());
     let needed = debug_env("BT_DEBUG_SWITCH_QUIET_MS").and_then(|ms| ms.parse().ok()).map(Duration::from_millis).unwrap_or(quiet::QUIET_FOR);
     let mut attempt = 0;
@@ -442,6 +472,12 @@ fn stop_node(dir: &Path, node: &NodeInstall, machine: &Machine, record: &mut Rec
     };
     say(format!("the store is copied to {} ({})", copied.dir.display(), if copied.files.is_empty() { "there was none".to_string() } else { copied.files.join(", ") }));
     record.backup = Some(copied.dir);
+    Ok(())
+}
+
+/// The copy of the store ([`copy_store`]) and the stop, right after it.
+fn stop_node(dir: &Path, node: &NodeInstall, machine: &Machine, record: &mut Record) -> Result<(), String> {
+    copy_store(dir, machine, record)?;
     advance(dir, record, Reached::StoppingNode)?;
     run_node(node, Verb::Stop)?;
     let free = || machine.who() == Who::Nobody && machine.port_is_free();
@@ -469,7 +505,9 @@ fn stop_node(dir: &Path, node: &NodeInstall, machine: &Machine, record: &mut Rec
 /// Whether `command_line` is a process that runs the server of the Node
 /// version in `tree`: `node <tree>/src/tray.js …` (the app, which serves)
 /// or `node <tree>/src/server.js …`. `trees`: the tree as it was named
-/// and as the system resolves it.
+/// and as the system resolves it. Unix only: the paths are compared the
+/// way this system writes them, against what `ps` says.
+#[cfg(unix)]
 fn runs_node_server(command_line: &str, trees: &[PathBuf]) -> bool {
     let words: Vec<&str> = command_line.split(' ').collect();
     trees.iter().any(|tree| {
@@ -577,6 +615,12 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
                     stop_node(dir, node, machine, record)?;
                 } else {
                     say("step 4: the Node version is not running; it stays stopped");
+                    // The Rust version writes the store once it serves:
+                    // the store as the Node version left it is kept in
+                    // this case as well.
+                    if record.backup.is_none() {
+                        copy_store(dir, machine, record)?;
+                    }
                     advance(dir, record, Reached::StoppingNode)?;
                 }
                 fail_at("stopped")?;
@@ -756,6 +800,9 @@ mod tests {
         }
     }
 
+    // Unix: the question is only asked there, and the command lines are
+    // that system's (on Windows `<tree>\src\tray.js` is what is looked for).
+    #[cfg(unix)]
     #[test]
     fn only_a_process_that_runs_the_trees_server_is_the_node_version() {
         let trees = [PathBuf::from("/Users/x y/tools/browser-terminal")];

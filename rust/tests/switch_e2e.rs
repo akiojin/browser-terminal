@@ -305,6 +305,12 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
+        // Whoever serves now, also one no assertion got to look at (a
+        // product left behind keeps what it inherited open, the test
+        // run's output among it).
+        if let Some(pid) = self.request("/version").and_then(|reply| reply.json()).and_then(|answer| answer["pid"].as_u64()) {
+            World::kill(pid as u32, layout::PRODUCT_FILE);
+        }
         for pid in self.seen.lock().unwrap().drain(..) {
             World::kill(pid, layout::PRODUCT_FILE);
         }
@@ -439,6 +445,53 @@ fn a_node_version_that_was_stopped_and_unregistered_is_switched_without_being_st
     assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
     assert_eq!(world.run_value(), Some(world.entry_command()));
     assert_eq!(world.record().unwrap().reached, Reached::Done);
+    // The Rust version writes the store once it serves: the store as it
+    // was is kept here too, outside the config directory.
+    assert!(said.contains("the store is copied to"), "{said}");
+    let copy = world.record().unwrap().backup.expect("the copy of the store");
+    assert!(!copy.starts_with(&world.config_dir));
+    assert_eq!(fs::read_to_string(copy.join("sessions.json")).unwrap(), STORE);
+}
+
+/// The installer run from a terminal of the product (or of anything that
+/// holds its processes in a Job): what it starts must not end with that
+/// Job, and it has to be in the session the installer was run in.
+#[cfg(windows)]
+#[test]
+fn the_product_the_installer_starts_outlives_the_job_the_installer_ran_in() {
+    use browser_terminal::update::{job::OwnJob, verdict};
+    use std::os::windows::io::AsRawHandle;
+    fn session_of(pid: u32) -> String {
+        let asked = Command::new("powershell").args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).SessionId")]).stdin(Stdio::null()).output().unwrap();
+        String::from_utf8_lossy(&asked.stdout).trim().to_string()
+    }
+    let world = World::with_node_data();
+    let job = OwnJob::create(verdict::JOB_KILL_ON_CLOSE).unwrap();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    let installer = Command::new(PRODUCT)
+        .arg("install")
+        .arg("--dir")
+        .arg(&world.install)
+        .args(["--from-node", &tree, "--yes"])
+        .envs(world.env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    job.assign(installer.as_raw_handle() as _).unwrap();
+    let ran = installer.wait_with_output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(ran.status.code(), Some(0), "{said}");
+    let pid = world.rust_pid();
+    assert_eq!(session_of(pid), session_of(std::process::id()), "the product runs in the session the installer was run in");
+    assert!(!session_of(pid).is_empty());
+
+    // The Job ends, and with it everything in it.
+    drop(job);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(world.rust_pid(), pid, "the product is not in the installer's Job");
+    assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
 }
 
 #[test]
