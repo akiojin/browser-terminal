@@ -28,6 +28,8 @@ use std::sync::{mpsc, Mutex};
 pub(super) struct Wanted {
     pub state: State,
     pub picked: Box<dyn Fn(ItemId) + Send + Sync>,
+    /// Called when a click on the icon is about to open the menu.
+    pub opened: Box<dyn Fn() + Send + Sync>,
     pub from_owner: mpsc::Receiver<ToIcon>,
     pub started: mpsc::Sender<Result<(), String>>,
     /// Said when the icon is gone from the menu bar.
@@ -97,13 +99,13 @@ pub(super) fn host(product: impl FnOnce() + Send + 'static) -> ! {
 /// Put `wanted` up and run the system's event loop until it is taken
 /// down. `Some`: the product's thread ended meanwhile (and how).
 fn show(first: MainThreadMarker, wanted: Wanted, others: &mpsc::Receiver<ToFirstThread>) -> Option<bool> {
-    let Wanted { state, picked, from_owner, started, gone } = wanted;
+    let Wanted { state, picked, opened, from_owner, started, gone } = wanted;
     let app = NSApplication::sharedApplication(first);
     // An accessory: in the menu bar, not in the Dock, never in front.
     // (Both calls are for the first icon; again, they change nothing.)
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
-    let mut up = match Up::put_up(&state, picked) {
+    let mut up = match Up::put_up(&state, picked, opened) {
         Ok(up) => up,
         Err(why) => {
             let _ = started.send(Err(why));

@@ -523,8 +523,9 @@ const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 *
 
 /// How often the open sessions are counted again while the update item
 /// says how many of them are in the way (only then: `Service::recount`).
-/// The menu has no "about to open" to count at, so the number is kept
-/// right at this pace instead.
+/// The number is kept right at this pace rather than counted when the
+/// menu opens: the icon takes a new state only when its menu has closed
+/// again (what the opening is used for is `Service::menu_opened`).
 const RECOUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Serve, once: from reading the config to giving up the port. `resident`
@@ -828,7 +829,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
             tokio::time::sleep(CHECK_AFTER_START).await;
             loop {
-                tray.check(&serving_now).await;
+                tray.check(&serving_now, browser_terminal::tray::model::Asked::ByItself).await;
                 tokio::time::sleep(CHECK_EVERY).await;
             }
         }

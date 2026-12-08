@@ -859,8 +859,27 @@ menu's code. They differ in where the icon lives:
   (`src/tray/icon.rs`); a state change reaches it as changes to the items
   that are there — a title, whether it can be picked, a check mark —
   never as an item added, removed or rebuilt (FR-6, Issue #50). The update
-  item is therefore always there, first: "Check for updates", "Checking
-  for updates…", "Update available: v…", "Updating…".
+  item is therefore always there, first, and always says the version that
+  runs, in brackets (FR-16, Issue #125; there is no item for the version
+  alone):
+  - `Check for updates (v0.5.1)` — as a rule; a pick asks the channel;
+  - `Checking for updates… (v0.5.1)` — cannot be picked;
+  - `Update available: v0.5.2 (v0.5.1 → v0.5.2)` — a pick goes on to the
+    update;
+  - `Up to date (v0.5.1)` — the user asked and there is nothing newer.
+    It is said until the menu has been opened: the menu opened after the
+    check shows it, the one after that says "Check for updates" again.
+    (The icon reports the click its menu opens with — the button going
+    up on Windows, down on macOS — and takes a new state only when the
+    menu has closed.) A check the product makes by itself does not
+    announce "Up to date"; a check that came to nothing (the channel not
+    reached, a release that does not verify) leaves the plain item.
+  - `Updating… (v0.5.1 → v0.5.2)` while it is applied.
+
+  The version is the one the product calls itself: a release candidate
+  shows its channel (`v0.5.1-rc.1`). What the item says is decided by
+  pure functions (`model::items`, `model::after_check`,
+  `model::menu_opened`).
 - **The badge** (FR-7): the icon is `assets/tray-icon-update.png` while an
   update is offered, `assets/tray-icon.png` otherwise (macOS:
   `tray-icon-macos-update.png`, `tray-icon-macos.png`).
@@ -872,7 +891,7 @@ menu's code. They differ in where the icon lives:
   A click flips a check mark by itself; it is put back to what is the case.
 - **An update picked in the menu never ends open sessions** (BT-004). With
   tabs open the new version is staged and the item says "Update available:
-  v… (end N sessions first)"; where the way back to the previous version
+  v… (v… → v…, end N sessions first)"; where the way back to the previous version
   would end, it points to the command line. Without tabs it is applied.
   With the icon up, the channel is asked 30 seconds after the server
   serves and every six hours (provisional values) — only then, and never

@@ -38,22 +38,33 @@ fn main() {
     tray::with_main_thread(|| {
         // Not on the first thread any more — which is the point.
         assert_eq!(std::thread::current().name(), Some("product"));
-        let mut state =
-            State { serving: true, has_config: true, autostart: false, autostart_available: true, rc: false, update: Update::UpToDate };
+        let mut state = State {
+            serving: true,
+            has_config: true,
+            autostart: false,
+            autostart_available: true,
+            rc: false,
+            version: "0.5.1".into(),
+            update: Update::UpToDate,
+        };
         let (picks, picked) = mpsc::channel();
         let icon = Icon::start(&state, move |id| {
             let _ = picks.send(id);
         })
         .expect("the icon starts");
         assert_eq!(icon.read().unwrap(), model::items(&state));
+        // The version that runs is in the update item (Issue #125).
+        assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
         // One icon at a time.
         assert!(Icon::start(&state, |_| {}).is_err());
-        let steps: [&dyn Fn(&mut State); 9] = [
+        let steps: [&dyn Fn(&mut State); 11] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
             &|s| s.update = Update::Checking,
-            &|s| s.update = Update::Available("0.5.1".into()),
-            &|s| s.update = Update::Sessions { version: "0.5.1".into(), alive: 2 },
+            &|s| s.update = Update::Latest,
+            &|s| s.update = Update::UpToDate,
+            &|s| s.update = Update::Available("0.5.2".into()),
+            &|s| s.update = Update::Sessions { version: "0.5.2".into(), alive: 2 },
             &|s| s.serving = false,
             &|s| s.update = Update::Unavailable,
             &|s| s.autostart = false,

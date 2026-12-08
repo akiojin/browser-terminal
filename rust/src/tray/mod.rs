@@ -87,6 +87,16 @@ impl Icon {
     /// [`with_main_thread`] keeps for it; without that, and while another
     /// icon is up, this is an error.
     pub fn start(state: &State, picked: impl Fn(ItemId) + Send + Sync + 'static) -> Result<Icon, String> {
+        Icon::start_with(state, picked, || {})
+    }
+
+    /// As [`Icon::start`]; `opened` is called — on the icon's thread —
+    /// whenever a click on the icon is about to open the menu.
+    pub fn start_with(
+        state: &State,
+        picked: impl Fn(ItemId) + Send + Sync + 'static,
+        opened: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Icon, String> {
         #[cfg(windows)]
         {
             let (to_icon, from_owner) = mpsc::channel();
@@ -94,7 +104,7 @@ impl Icon {
             let state = state.clone();
             let thread = std::thread::Builder::new()
                 .name("tray".to_string())
-                .spawn(move || icon::run(state, Box::new(picked), from_owner, started_tx))
+                .spawn(move || icon::run(state, Box::new(picked), Box::new(opened), from_owner, started_tx))
                 .map_err(|e| format!("the tray thread could not be started: {e}"))?;
             match started.recv() {
                 Ok(Ok(())) => Ok(Icon { to_icon, gone: Some(Gone::Thread(thread)) }),
@@ -107,7 +117,14 @@ impl Icon {
             let (to_icon, from_owner) = mpsc::channel();
             let (started_tx, started) = mpsc::channel();
             let (gone_tx, gone) = mpsc::channel();
-            macos::ask(macos::Wanted { state: state.clone(), picked: Box::new(picked), from_owner, started: started_tx, gone: gone_tx })?;
+            macos::ask(macos::Wanted {
+                state: state.clone(),
+                picked: Box::new(picked),
+                opened: Box::new(opened),
+                from_owner,
+                started: started_tx,
+                gone: gone_tx,
+            })?;
             match started.recv() {
                 Ok(Ok(())) => Ok(Icon { to_icon, gone: Some(Gone::Said(gone)) }),
                 Ok(Err(why)) => Err(why),
@@ -116,7 +133,7 @@ impl Icon {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let _ = (state, picked);
+            let _ = (state, picked, opened);
             Err("the tray is not implemented on this system yet".to_string())
         }
     }
