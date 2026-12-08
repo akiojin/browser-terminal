@@ -162,6 +162,18 @@ the page hides the dialog's button and the × falls back to
 `DELETE /sessions/:id` — only once the server has said so (404); while
 that is not known the page does not send a DELETE.
 
+The × never ends in silence (Issue #120). The tab says at once that it is
+being closed; the answer is waited for 10 s; the page's connection to the
+session stays up meanwhile, so what is typed still arrives (the server
+says `closed` on it and ends it). A close that got no answer, was refused
+or could not be sent is said in the error bar, with the reason and that
+the session is still open, and the tab is as it was. Before, the page let
+its connection go first and waited without end: a request that never came
+back left a session that nothing reached any more — nothing typed, no
+second × — and nothing on the page said so. The page's other requests
+(the lists, rename, reopen, delete) are given up after 8 s as well, so
+that unanswered ones do not pile up. Tests: `tests/e2e/close.spec.js`.
+
 ## Agent API and audit log (BT-006)
 
 With `api_enabled = true`: `GET /api/sessions`, `POST /api/sessions`

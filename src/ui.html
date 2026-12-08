@@ -120,6 +120,12 @@
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
                  padding: 1px 6px; font-size: 14px; line-height: 1; }
   .tab .tclose:hover { background: #2b161a; color: var(--err-text); }
+  /* A tab whose close has been asked for and not answered yet (Issue #120). */
+  .tab.closing .tname { opacity: 0.55; font-style: italic; }
+  .tab.closing .tclose { color: var(--warn); animation: tabclosing 1s steps(1) infinite; }
+  .tab.closing .tclose:hover { background: transparent; color: var(--warn); }
+  @keyframes tabclosing { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .tab.closing .tclose { animation: none; } }
   #past[hidden] { display: none; }
   #past { flex: none; }
   /* Past sessions: closed tabs, kept until reopened or deleted. */
@@ -2747,7 +2753,7 @@ async function fallbackAttach() {
   let list = null;
   let updating = false;
   try {
-    const res = await fetch("/sessions?token=" + encodeURIComponent(token));
+    const res = await fetchWithin("/sessions?token=" + encodeURIComponent(token));
     if (res.ok) list = await res.json();
     // 503 {"updating":true}: the server is there, and is being updated
     // (this page did not hear it said — it was not connected then).
@@ -2995,7 +3001,7 @@ function connect() {
           setMachine(msg.machine);
           setCwd(msg.cwd || "");
           updateTitle();
-          applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
+          if (!closeFailureText || lastErrorText !== closeFailureText) applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
           // A new attach: the replay follows. The screen on show is this
           // session's — kept from the last time its tab was shown, or
           // still up across a reconnect — or an empty one, and it stays
@@ -3084,6 +3090,11 @@ function sendInput(data) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "input", data }));
     return true;
+  }
+  // Not sent, and said (Issue #120): there is a session, no connection to
+  // it, and nothing on show that says so yet.
+  if (data && sessionId && !load && !(ws && ws.readyState === WebSocket.CONNECTING)) {
+    loadFail("Not connected: what was typed was not sent.", "");
   }
   return false;
 }
@@ -3522,7 +3533,25 @@ let pastSignature = "";
 let armedDeleteId = null;  // the past session whose Delete awaits its second click
 let armedDeleteTimer = null;
 const closingTabs = new Set();
+let closeFailureText = ""; // the failure of a close on show in the error bar: a hello does not clear it
 const authQuery = () => "?token=" + encodeURIComponent(token);
+// A request to the server is waited for this long and no longer (Issue
+// #120). One that never comes back used to be waited for without end: the
+// × of a tab did nothing more then, and said nothing; and each poll that
+// got no answer left one more request behind, in a browser that opens
+// only so many connections to one server.
+const REQUEST_TIMEOUT_MS = 8000;
+const CLOSE_TIMEOUT_MS = 10000;
+async function fetchWithin(url, options, ms) {
+  // Rejects with an AbortError when the answer has not begun within `ms`.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms || REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, Object.assign({}, options, { signal: ctl.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function renderTabs() {
   // Rebuilt only when something shown has changed: the list is polled,
@@ -3535,7 +3564,7 @@ function renderTabs() {
     endRename(false);
     return;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s)])]);
+  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id)])]);
   if (signature === tabsSignature) return;
   tabsSignature = signature;
   // The rebuild replaces the focused element: remember which tab (or
@@ -3553,7 +3582,9 @@ function renderTabs() {
     const label = sessionOptionLabel(s);
     const active = s.id === sessionId;
     const tab = document.createElement("div");
-    tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited");
+    const closing = closingTabs.has(s.id);
+    tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited") + (closing ? " closing" : "");
+    if (closing) tab.setAttribute("aria-busy", "true");
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", active ? "true" : "false");
     tab.setAttribute("aria-controls", "termwrap");
@@ -3581,9 +3612,11 @@ function renderTabs() {
     closeEl.textContent = "×";
     closeEl.setAttribute("aria-label", "Close " + label);
     closeEl.tabIndex = -1; // not a tab stop: by keyboard, Delete on the focused tab closes it
-    closeEl.title = pastSupported
+    closeEl.title = closing ? "Closing… (waiting for the server)"
+      : pastSupported
       ? "Close this tab: ends the session (it is kept in Past sessions)"
       : "Close this tab: ends the session";
+    if (closing) { closeEl.textContent = "…"; closeEl.setAttribute("aria-label", "Closing " + label); }
     tab.append(dotEl, nameEl, closeEl);
     tabsEl.appendChild(tab);
     if (active) activeEl = tab;
@@ -3632,45 +3665,69 @@ function leaveClosedTab(sock) {
   refreshPast();
 }
 async function closeTab(id) {
+  // (A second × while the first is waited for: the tab says "closing".)
   if (!id || closingTabs.has(id)) return;
+  const info = sessionList.find((s) => s.id === id);
+  const label = info ? sessionOptionLabel(info) : "the session";
   closingTabs.add(id);
+  renderTabs(); // said at once: the tab is being closed
   try {
     if (pastSupported === null) await refreshPast();
     if (pastSupported === null) {
       // Not known whether this server keeps closed sessions. DELETE would
       // discard the session's history on a server that does: do nothing
       // rather than guess.
-      applyErrorBar("Could not close the session: the server did not answer. Try again.");
+      applyErrorBar("Could not close " + label + ": the server did not answer. Try again.");
       return;
     }
     const wasActive = id === sessionId;
     const next = wasActive ? tabAfterClose(sessionList, id) : null;
-    // Let go first: the server closes the session's sockets, and the
-    // recovery path would answer that by opening a fresh shell.
-    if (wasActive) dropSocket();
+    // The connection to the session stays up while the answer is waited
+    // for (Issue #120): let go first, as it used to be, a request that got
+    // no answer left the page with a session nothing reached any more —
+    // nothing typed, no second × — and nothing said so. The server says
+    // "closed" on that connection before it ends it (leaveClosedTab), so
+    // the recovery path does not take the end for a lost session.
+    // A server without past sessions says no such thing: there the
+    // connection is let go first, as before.
+    if (wasActive && !pastSupported) dropSocket();
     let closed = false;
+    let why = "";
     try {
       const res = pastSupported
-        ? await fetch("/sessions/" + encodeURIComponent(id) + "/close" + authQuery(), { method: "POST" })
-        : await fetch("/sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" });
+        ? await fetchWithin("/sessions/" + encodeURIComponent(id) + "/close" + authQuery(), { method: "POST" }, CLOSE_TIMEOUT_MS)
+        : await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" }, CLOSE_TIMEOUT_MS);
       closed = res.ok || res.status === 404; // 404: already gone
-    } catch (e) { /* server unreachable */ }
+      if (!closed) {
+        why = res.status === 503 ? "the server is starting or being updated (503)" : "the server answered " + res.status;
+      }
+    } catch (e) {
+      why = e && e.name === "AbortError"
+        ? "the server did not answer within " + Math.round(CLOSE_TIMEOUT_MS / 1000) + " s"
+        : "the server could not be reached";
+    }
     // The request took time. If the user picked another tab meanwhile,
     // that choice stands: neither outcome may replace it.
     const stillHere = wasActive && sessionId === id;
     if (!closed) {
-      applyErrorBar("Could not close the session");
-      if (stillHere) connect(); // nothing was closed: back to it
+      // Said where it is seen, and it stays: the session's next hello (a
+      // reconnect) does not take it down.
+      closeFailureText = "Could not close " + label + ": " + why + ". The session is still open.";
+      applyErrorBar(closeFailureText);
+      if (stillHere && !ws) connect(); // nothing was closed: back to it
       return;
     }
     if (stillHere) {
       if (next) switchToSession(next);
       else showNoSession();
     }
+    // Gone from the strip now, not with the next answer of the list.
+    sessionList = sessionList.filter((s) => s.id !== id);
     await refreshSessions();
     refreshPast();
   } finally {
     closingTabs.delete(id);
+    renderTabs();
   }
 }
 tabsEl.addEventListener("click", (ev) => {
@@ -3723,7 +3780,7 @@ async function refreshSessions() {
   // dropped, or a tab closed in between would come back for a while.
   const seq = ++sessionListSeq;
   try {
-    const res = await fetch("/sessions" + authQuery());
+    const res = await fetchWithin("/sessions" + authQuery());
     if (!res.ok) return;
     const list = await res.json();
     if (seq < sessionListShown) return;
@@ -3759,7 +3816,7 @@ async function refreshPast() {
   // or with "no such thing here"), false when it is still not known.
   let answered = false;
   try {
-    const res = await fetch("/past-sessions" + authQuery());
+    const res = await fetchWithin("/past-sessions" + authQuery());
     if (res.status === 404) {
       pastSupported = false; // a server without past sessions
       answered = true;
@@ -3839,7 +3896,7 @@ function showPastError(text) {
 async function reopenPast(id) {
   showPastError("");
   try {
-    const res = await fetch("/past-sessions/" + encodeURIComponent(id) + "/reopen" + authQuery(), { method: "POST" });
+    const res = await fetchWithin("/past-sessions/" + encodeURIComponent(id) + "/reopen" + authQuery(), { method: "POST" });
     if (!res.ok) {
       let reason = "";
       try { reason = (await res.json()).error || ""; } catch (e) { /* no detail */ }
@@ -3871,7 +3928,7 @@ async function deletePast(id) {
   }
   disarmDelete();
   try {
-    const res = await fetch("/past-sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" });
+    const res = await fetchWithin("/past-sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" });
     if (!res.ok && res.status !== 404) showPastError("Could not delete the session");
   } catch (e) {
     showPastError("Could not delete the session: the server did not answer");
@@ -3945,7 +4002,7 @@ async function endRename(commit) {
   ime.focus({ preventScroll: true });
   if (commit && id && id === sessionId && value !== renameWas) {
     try {
-      const res = await fetch("/sessions/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token), {
+      const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: value }),
