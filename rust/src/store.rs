@@ -15,6 +15,7 @@
 //! `sessions.json.bak` for the next start to fall back to.
 
 use crate::restore::{cap_persist_scrollback, plan_restore, RestorePlan};
+use crate::stages;
 use base64::Engine;
 use serde::Serialize;
 use std::fs;
@@ -190,19 +191,39 @@ pub fn save_store(path: &Path, records: &[Record]) -> io::Result<()> {
 pub fn save_snapshot(path: &Path, records: &[Record], past: &[Arc<PastRecord>]) -> io::Result<()> {
     let tmp = with_suffix(path, ".tmp");
     let bak = backup_path(path);
-    write_private(&tmp, &serialize_store(records, past))?;
-    if path.exists() {
-        let _ = fs::rename(path, &bak);
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        // The swap failed after the original was rotated away: put the
-        // backup back so the store is not lost with this save.
-        if !path.exists() && bak.exists() {
-            let _ = fs::rename(&bak, path);
+    let (text, serialize_ms) = stages::timed(|| serialize_store(records, past));
+    let (written, write_ms) = stages::timed(|| write_private(&tmp, &text));
+    written?;
+    let (swapped, swap_ms) = stages::timed(|| {
+        if path.exists() {
+            let _ = fs::rename(path, &bak);
         }
-        return Err(e);
+        if let Err(e) = fs::rename(&tmp, path) {
+            // The swap failed after the original was rotated away: put the
+            // backup back so the store is not lost with this save.
+            if !path.exists() && bak.exists() {
+                let _ = fs::rename(&bak, path);
+            }
+            return Err(e);
+        }
+        sync_parent_dir(path);
+        Ok(())
+    });
+    swapped?;
+    if let (Some(serialize_ms), Some(write_ms), Some(swap_ms)) = (serialize_ms, write_ms, swap_ms) {
+        stages::line(
+            "bt-save",
+            crate::stage_fields![
+                ("store_bytes", text.len()),
+                ("sessions", records.len()),
+                ("past_sessions", past.len()),
+                ("kept_bytes", records.iter().map(|r| r.scrollback.len()).sum::<usize>() + past.iter().map(|p| p.scrollback.len()).sum::<usize>()),
+                ("serialize_ms", serialize_ms),
+                ("write_ms", write_ms),
+                ("swap_ms", swap_ms),
+            ],
+        );
     }
-    sync_parent_dir(path);
     Ok(())
 }
 
@@ -259,13 +280,15 @@ pub struct StoreReading {
 }
 
 fn load_detailed(path: &Path) -> Result<RestorePlan, LoadFailure> {
-    let bytes = fs::read(path).map_err(|e| LoadFailure {
+    let bytes = stages::startup_timed("store_read", || fs::read(path)).map_err(|e| LoadFailure {
         kind: if e.kind() == io::ErrorKind::NotFound { FailureKind::Missing } else { FailureKind::Read },
         message: e.to_string(),
     })?;
+    stages::startup("store_bytes", bytes.len());
     // Like Node's readFileSync(…, 'utf8'): invalid UTF-8 does not fail the
     // read; whether the result is session data is the parser's call.
-    plan_restore(&String::from_utf8_lossy(&bytes)).ok_or_else(|| LoadFailure {
+    let text = stages::startup_timed("store_utf8", || String::from_utf8_lossy(&bytes));
+    plan_restore(&text).ok_or_else(|| LoadFailure {
         kind: FailureKind::Parse,
         message: "not valid session data (corrupt JSON or unexpected shape)".to_string(),
     })

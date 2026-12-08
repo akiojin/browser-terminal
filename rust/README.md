@@ -54,6 +54,7 @@ temp directory and a free port.
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
 | `osc7` | Working-directory reports from the shell. |
 | `perf` | `POST /perf`: the line format and the append to `perf.log`. |
+| `stages` | How long the stages of the first read take (the store at startup, a save, a replay), written to `perf.log` when the server is started with `BT_PERF_STAGES=1` (Issue #124). |
 | `install` | The product's side of the install: how it was launched (the launcher's environment variables), the launch probe, the housekeeping at start. |
 | `launcher_swap` | Replacing the launcher's entry binaries, one at a time, and recovering from an interrupted replacement. |
 
@@ -267,6 +268,30 @@ to its working directory). 401 without the token, 413 above 64 KiB
 `{}`), 500 when the file cannot be written; it answers before the restore
 has finished, as the Node server's does. The page posts only with
 `?perf=1`.
+
+### The stages of the first read (Issue #124)
+
+Started with `BT_PERF_STAGES=1` in its environment, the server writes how
+long the stages of the first read took to the same `perf.log`, one JSON
+line each (durations in milliseconds; `at_*` since the start of `main`).
+Without the variable nothing is measured and nothing is written.
+
+| `kind` | When | What it holds |
+|---|---|---|
+| `bt-startup` | once, when the restore has been executed | `store_bytes`; `store_read_ms` (the file), `store_utf8_ms`, `store_json_ms` (the parse into a JSON tree), `store_plan_ms` (base64 and the records), `plan_sessions`, `plan_past_sessions`, `plan_bytes`; `restore_plan_copy_ms`, `restore_ms` and, inside it and summed over the sessions, `restore_shells_ms`, `restore_cut_ms`, `restore_transcript_ms`; `at_config_loaded_ms`, `at_store_planned_ms`, `at_bound_ms`, `at_restored_ms` |
+| `bt-snapshot` | each save, in the coordinator's thread | `copy_ms`: copying every session's history for the save |
+| `bt-save` | each save, in the disk thread | `store_bytes`, `kept_bytes`, `serialize_ms` (the cut, base64, JSON), `write_ms` (with the flush to disk), `swap_ms` (the renames) |
+| `bt-replay` | each attach | `kept_bytes`, `replay_bytes`, `cut_ms` (cutting the replay out of what is kept, and copying it) |
+
+`node tests/bench/first-read.js` (from the repository's root, after
+`cargo build --release` here and `npm ci` there) measures a server it
+starts for the purpose — a config directory of its own under the system's
+temporary directory, a free port — on made-up data: the startup on stores
+of several sizes and shapes, and, with the Chrome on the machine, a page
+attaching to a session that holds a long history (the socket, the replay
+received, read into the screen, painted). `--sizes 1,10,100` are megabytes
+of history, `--runs 3` the repetitions, `--out <file>` keeps every number
+as JSON. It is not part of CI: the large sizes take minutes and gigabytes.
 
 ## Stopping the server
 

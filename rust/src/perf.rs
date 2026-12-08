@@ -63,7 +63,7 @@ impl PerfLog {
 /// line with no line feed at the end of the file. The next line must not
 /// be glued to that piece: it then starts on a line of its own, and the
 /// piece stays as the one unreadable line it is.
-fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+pub(crate) fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
     let mut bytes = Vec::with_capacity(line.len() + 1);

@@ -11,6 +11,7 @@
 //! after the listener is bound.
 
 use crate::scrollback::retain_scrollback;
+use crate::stages;
 use base64::Engine;
 use serde_json::Value;
 
@@ -173,8 +174,9 @@ fn decode_base64_lenient(text: &str) -> Vec<u8> {
 /// shape). Individual malformed records are dropped rather than sinking the
 /// rest; every field is re-validated because the file is user-writable.
 pub fn plan_restore(text: &str) -> Option<RestorePlan> {
-    let raw: Value = serde_json::from_str(text).ok()?;
+    let raw: Value = stages::startup_timed("store_json", || serde_json::from_str(text)).ok()?;
     let records = raw.as_object()?.get("sessions")?.as_array()?;
+    let planning = std::time::Instant::now();
     let mut sessions = Vec::new();
     for r in records {
         let Some(r) = r.as_object() else { continue };
@@ -192,6 +194,14 @@ pub fn plan_restore(text: &str) -> Option<RestorePlan> {
         });
     }
     let past = plan_past(raw.get("past_sessions"), &sessions);
+    if stages::on() {
+        // (The JSON tree is dropped when this function returns: freeing
+        // it is not in any of these.)
+        stages::startup("store_plan_ms", planning.elapsed().as_secs_f64() * 1000.0);
+        stages::startup("plan_sessions", sessions.len());
+        stages::startup("plan_past_sessions", past.len());
+        stages::startup("plan_bytes", sessions.iter().map(|s| s.scrollback.len()).sum::<usize>() + past.iter().map(|p| p.scrollback.len()).sum::<usize>());
+    }
     Some(RestorePlan { sessions, past })
 }
 
