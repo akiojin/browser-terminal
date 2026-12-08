@@ -72,7 +72,7 @@ test.afterEach(async () => {
 });
 
 async function open(page) {
-  await page.goto(`${base}/?token=${TOKEN}`);
+  await page.goto(`${base}/?token=${TOKEN}&session=new`);
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
   await expect.poll(async () => (await page.locator("#term").innerText()).trim().length, { timeout: 30000 }).toBeGreaterThan(0);
   await page.waitForTimeout(1500); // the shell's line editor is up
@@ -258,4 +258,67 @@ test("what is not in view is not in the document: the browser's find and Select 
   await print(page, 2000);
   expect(await page.locator("#term").innerText()).not.toContain("row-1000-");
   expect(await page.evaluate(() => term.scrollbackText().includes("row-1000-"))).toBe(true);
+});
+
+test("a screen that is not full shows each line once after the window is made smaller and taller", async ({ page }) => {
+  // The console keeps its rows at the top of a window that still holds
+  // them, and paints them again: rows the page had moved into its history
+  // would be there twice.
+  await open(page);
+  await print(page, 5, true);
+  await page.waitForTimeout(1000);
+  const counts = () => page.evaluate(() => {
+    const out = {};
+    const take = (l) => { const m = /^row-(\d+)-$/.exec(l); if (m) out[m[1]] = (out[m[1]] || 0) + 1; };
+    for (const row of term.scrollback) take(term.rowText(row));
+    for (let y = 0; y < term.rows; y++) take(term.lineText(y));
+    return out;
+  });
+  const once = { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1 };
+  expect(await counts()).toEqual(once);
+  const rowsAt = () => page.evaluate(() => term.rows);
+  const before = await rowsAt();
+  await page.setViewportSize({ width: 1100, height: 520 });
+  await expect.poll(rowsAt).toBeLessThan(before);
+  await page.waitForTimeout(2500);
+  expect(await counts(), "after the window shrank").toEqual(once);
+  expect(await page.evaluate(() => term.scrollback.length), "nothing moved into the history").toBe(0);
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await expect.poll(rowsAt).toBeGreaterThan(before);
+  await page.waitForTimeout(2500);
+  expect(await counts(), "after the window grew").toEqual(once);
+});
+
+// Issue #84: a taller window used to take as many lines out of the page's
+// history as it had grown by — the page pulled them back onto the screen,
+// and the console's repaint of its screen went over them.
+test("a window made smaller and then taller loses no line of the history", async ({ page }) => {
+  await open(page);
+  await print(page, 300, true);
+  await page.waitForTimeout(1000); // the prompt is back
+  const lines = () => page.evaluate(() => {
+    const out = [];
+    for (const row of term.scrollback) out.push(term.rowText(row));
+    for (let y = 0; y < term.rows; y++) out.push(term.lineText(y));
+    return out.map((l) => /^row-(\d+)-$/.exec(l)).filter(Boolean).map((m) => Number(m[1]));
+  });
+  const whole = Array.from({ length: 300 }, (_, i) => i + 1);
+  expect(await lines()).toEqual(whole);
+  const rowsAt = () => page.evaluate(() => term.rows);
+  const before = await rowsAt();
+
+  await page.setViewportSize({ width: 1100, height: 420 });
+  await expect.poll(rowsAt).toBeLessThan(before);
+  await page.waitForTimeout(2500); // the console has painted its screen again
+  const small = await rowsAt();
+  expect(await lines(), "after the window shrank").toEqual(whole);
+
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await expect.poll(rowsAt).toBeGreaterThan(small + 10);
+  await page.waitForTimeout(2500);
+  expect(await lines(), "after the window grew: every line, once, in order").toEqual(whole);
+
+  // And they are reached: the first line is shown at the top of the history.
+  await wheelTo(page, "top");
+  expect(await shown(page)).toContain("row-1-");
 });

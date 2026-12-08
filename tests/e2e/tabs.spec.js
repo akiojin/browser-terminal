@@ -65,7 +65,7 @@ async function run(page, line) {
 
 // A page with one session whose shell has printed its prompt.
 async function open(page) {
-  await page.goto(`${base}/?token=${TOKEN}`);
+  await page.goto(`${base}/?token=${TOKEN}&session=new`);
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
   await expect.poll(async () => (await screenText(page)).trim().length, { timeout: 30000 }).toBeGreaterThan(0);
 }

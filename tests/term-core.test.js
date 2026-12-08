@@ -1330,18 +1330,67 @@ function splitAfter(s, marker) { // [through marker, rest]
      "history: equal plain cells are shared");
   ok(sh.scrollback[2][0] === sh.scrollback[3][1], "history: equal cells of equal style are shared, although each line set the style anew");
   ok(sh.scrollback[0][0] !== sh.scrollback[2][0], "history: cells of different style are not");
-  // What is shared is never written to: a row that comes back onto the
-  // screen (the window grows) is the screen's own again.
-  const back = new TermCore(10, 2);
-  back.feed("aaaa\r\naaaa\r\nx\r\ny");
-  const kept = back.scrollback[0][0];
-  back.resize(10, 4);
-  eq(back.screenText(), "aaaa\naaaa\nx\ny", "history: rows come back onto a taller screen");
-  eq(back.grid[0].length, 10, "history: a row that came back is as wide as the screen");
-  back.feed("\x1b[1;1HŹ");
-  eq(back.lineText(0), "Źaaa", "history: the row that came back is written to");
-  eq(kept.t, "a", "history: and the shared cell it came from is untouched");
-  eq(back.lineText(1), "aaaa", "history: nor is any other row that used it");
+  // A taller window (Issue #84). The history stays where it is: no row
+  // of it comes back onto the screen. The screen keeps its rows at the
+  // top and gets blank rows at the bottom — which is what the console
+  // (ConPTY) does with its own screen before it paints it again in full.
+  // Rows pulled back from the history were painted over by that, and
+  // were gone from the page.
+  const grow = new TermCore(20, 4);
+  let printed = "";
+  for (let i = 0; i < 10; i++) printed += "gr-" + i + "\r\n";
+  grow.feed(printed + "PS> ");
+  eq(grow.scrollbackText().split("\n").length, 7, "grow: seven lines are in the history before");
+  eq(grow.screenText(), "gr-7\ngr-8\ngr-9\nPS>", "grow: the screen before");
+  const historyBefore = grow.scrollback.slice();
+  grow.resize(20, 7);
+  ok(grow.scrollback.length === 7 && historyBefore.every((r, i) => grow.scrollback[i] === r),
+     "grow: a taller window takes no row out of the history");
+  eq(grow.screenText(), "gr-7\ngr-8\ngr-9\nPS>\n\n\n", "grow: the screen keeps its rows at the top, blank rows are added below");
+  eq(grow.cx + "," + grow.cy, "4,3", "grow: the cursor stays on its row");
+  // The console's repaint of its whole screen, as ConPTY sends it after
+  // the resize: its rows from the top, the rest erased.
+  grow.feed("\x1b[H" + "gr-7\x1b[K\r\ngr-8\x1b[K\r\ngr-9\x1b[K\r\nPS> \x1b[K\x1b[J");
+  const all = (grow.scrollbackText() + "\n" + grow.screenText()).split("\n").filter((l) => l.startsWith("gr-"));
+  eq(all.join(" "), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => "gr-" + i).join(" "), "grow: after the console's repaint every line is there, once");
+  // Smaller, then taller (the order the window is dragged in): still all.
+  grow.resize(20, 3);
+  grow.feed("\x1b[H" + "gr-8\x1b[K\r\ngr-9\x1b[K\r\nPS> \x1b[K\x1b[J");
+  grow.resize(20, 9);
+  grow.feed("\x1b[H" + "gr-8\x1b[K\r\ngr-9\x1b[K\r\nPS> \x1b[K\x1b[J");
+  const again = (grow.scrollbackText() + "\n" + grow.screenText()).split("\n").filter((l) => l.startsWith("gr-"));
+  eq(again.join(" "), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => "gr-" + i).join(" "), "grow: smaller and taller again, every line is there, once");
+  // Shorter, with the screen not full: the blank rows below the cursor
+  // go, nothing moves into the history (the console keeps its rows at
+  // the top, and its repaint would show them a second time).
+  const part = new TermCore(20, 8);
+  part.feed("one\r\ntwo\r\nPS> ");
+  part.resize(20, 5);
+  eq(part.scrollback.length, 0, "shrink: a screen that still fits gives nothing to the history");
+  eq(part.screenText(), "one\ntwo\nPS>\n\n", "shrink: its rows stay at the top");
+  eq(part.cx + "," + part.cy, "4,2", "shrink: the cursor stays on its row");
+  // Shorter than what is on it: the rows above the cursor's new place go
+  // into the history, in order.
+  part.resize(20, 2);
+  eq(part.scrollbackText(), "one", "shrink: the row that no longer fits goes into the history");
+  eq(part.screenText(), "two\nPS>", "shrink: the cursor's row is the last");
+  eq(part.cx + "," + part.cy, "4,1", "shrink: the cursor follows its row");
+  // The alternate screen grows the same way, and the main screen under it.
+  const alt = new TermCore(10, 2);
+  alt.feed("a\r\nb\r\nc\x1b[?1049hALT");
+  alt.resize(10, 4);
+  eq(alt.scrollbackText(), "a", "grow: the history is untouched under the alternate screen");
+  alt.feed("\x1b[?1049l");
+  eq(alt.screenText(), "b\nc\n\n", "grow: the main screen under it grew at the bottom too");
+  // …and shrinks with it: its rows above the saved cursor go into the history.
+  const alt2 = new TermCore(10, 4);
+  alt2.feed("a\r\nb\r\nc\r\nd\x1b[?1049hALT");
+  alt2.resize(10, 2);
+  eq(alt2.screenText(), "ALT\n", "shrink: the alternate screen gives nothing to the history");
+  alt2.feed("\x1b[?1049l");
+  eq(alt2.scrollbackText(), "a\nb", "shrink: the main screen under the alternate one gave its top rows to the history");
+  eq(alt2.screenText(), "c\nd", "shrink: and is as high as the window");
+  eq(alt2.cx + "," + alt2.cy, "1,1", "shrink: its cursor is where it was, on the last row");
 
   // A resize does not rebuild the history (it did: every row, every time).
   const rz = new TermCore(20, 3);

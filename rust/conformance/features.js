@@ -256,7 +256,7 @@ const PERF_CHECKS = [
       // Without ?perf=1 the page measures nothing.
       const plain = await browser.newContext({ viewport: { width: 1000, height: 700 } });
       const quiet = await plain.newPage();
-      await quiet.goto(`${s.base}/?token=${s.token}`);
+      await quiet.goto(`${s.base}/?token=${s.token}&session=new`);
       await ui.attached(quiet, null, null);
       await sleep(7000);
       assertEq(perfLines(file).length, start, 'snapshots posted by a page without ?perf=1');
@@ -322,7 +322,7 @@ const IDLE_CHECKS = [
       const errors = [];
       page.on('pageerror', (e) => errors.push(String(e.message)));
       try {
-        await page.goto(`${s.base}/?token=${s.token}`);
+        await page.goto(`${s.base}/?token=${s.token}&session=new`);
         const own = await ui.attached(page, null, null);
         await ui.runInTab(page, "echo ('pa'+'ge-'+(6*7))", 'page-42');
         // Four timeouts long.
@@ -616,11 +616,12 @@ const BAD_SHELL_CHECKS = [
         let sockets = 0;
         page.on('websocket', () => { sockets += 1; });
         await page.goto(`${s.base}/?token=${s.token}`);
-        // Opening the page is not something to raise a red bar for (the
-        // page's own rule); its automatic retries back off.
-        await sleep(10000);
-        // The first connection, and at least one retry of the page's own.
-        assert(sockets >= 2 && sockets <= 8, `the page opened ${sockets} sockets in 10 s (it must retry by itself, with a backoff)`);
+        // Opening the page asks for no session (Issue #111): with none
+        // open it says so, and there is nothing to fail or to retry.
+        await page.waitForFunction(() => typeof sessionId !== 'undefined' && sessionId === null && ws === null &&
+          document.getElementById('dot').title.startsWith('no session'), null, { timeout: 15000 });
+        await sleep(6000);
+        assertEq(sockets, 0, 'sockets opened by a page nobody asked a session of');
         const bar = () => page.evaluate(() => {
           const e = document.getElementById('errbar');
           return { shown: getComputedStyle(e).display !== 'none', text: e.textContent };

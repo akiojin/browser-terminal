@@ -210,10 +210,10 @@ async function waitPastDialog(page, pred, timeoutMs = 15000) {
 
 const UI_CHECKS = [
   {
-    id: 'U01', title: 'the page opens with the token and creates a session',
+    id: 'U01', title: 'the page, opened with the token and session=new, creates a session',
     async run(ctx) {
       const { page, s } = ctx;
-      await page.goto(`${s.base}/?token=${s.token}`);
+      await page.goto(`${s.base}/?token=${s.token}&session=new`);
       const connected = await page.waitForFunction(
         () => typeof sessionId !== 'undefined' && sessionId && ws && ws.readyState === 1, null, { timeout: 30000 });
       assert(connected, 'the page connected');
@@ -713,6 +713,50 @@ const UI_CHECKS = [
       await sleep(6000);
       assertEq(await openSessions(s), [], 'the sessions the server has after the last shell exited');
       return `no session, then ${list[0].text}`;
+    },
+  },
+  {
+    id: 'U20', title: 'opening the page without naming a session starts none (Issue #111): it says none is open, or shows one that is — however often it is opened',
+    async run(ctx) {
+      const { page, s } = ctx;
+      const openIds = async () => (await openSessions(s)).map((x) => x.id);
+      // What the tray's "Open in browser" opens: the token, no session.
+      const open = async () => {
+        // (A window of its own, as a browser that has not shown this
+        // server's page before.)
+        const context = await page.context().browser().newContext({ viewport: { width: 1000, height: 700 } });
+        const other = await context.newPage();
+        const asked = [];
+        other.on('websocket', (ws) => asked.push(new URL(ws.url()).searchParams.get('session')));
+        await other.goto(`${s.base}/?token=${s.token}`);
+        return { other, asked };
+      };
+      // U18 left no session open.
+      assertEq(await openSessions(s), [], 'the sessions the server has to begin with');
+      for (let i = 0; i < 2; i++) {
+        const { other, asked } = await open();
+        await other.waitForFunction(() => typeof sessionId !== 'undefined' && sessionId === null && ws === null &&
+          document.getElementById('dot').title.startsWith('no session'), null, { timeout: 15000 });
+        assert(await waitRows(other, (r) => r.some((l) => l.startsWith('No open session.')), 5000), 'the screen says there is no open session');
+        await sleep(2000);
+        assertEq(asked, [], 'what the page asked the server for');
+        assertEq(await openSessions(s), [], 'the sessions the server has after the page was opened');
+        await other.context().close();
+      }
+      // One is started by asking for it…
+      await page.click('#new');
+      const id = await attached(page, null, null);
+      assertEq(await openIds(), [id], 'the sessions after +');
+      // …and every page opened from then on shows it.
+      for (let i = 0; i < 3; i++) {
+        const { other, asked } = await open();
+        assertEq(await attached(other, id), id, 'the session the opened page shows');
+        await sleep(2000);
+        assertEq([...new Set(asked)], [id], 'what the page asked the server for');
+        assertEq(await openIds(), [id], 'the sessions the server has after the page was opened');
+        await other.context().close();
+      }
+      return `none started; ${id} shown three times`;
     },
   },
   {

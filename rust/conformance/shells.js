@@ -135,7 +135,7 @@ async function openPage(browser, s, id) {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e.message)));
-  await page.goto(`${s.base}/?token=${s.token}${id ? `&session=${id}` : ''}`);
+  await page.goto(`${s.base}/?token=${s.token}&session=${id || 'new'}`);
   await ui.attached(page, id || null, null);
   await page.click('#termwrap');
   return { context, page, errors };

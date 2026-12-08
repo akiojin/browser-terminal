@@ -505,14 +505,43 @@ class TermCore {
     this.grid = norm(this.grid);
     if (this.altGrid) this.altGrid = norm(this.altGrid);
     this.cols = cols;
-    while (this.grid.length > rows) {           // shrink: top lines -> scrollback
-      const top = this.grid.shift();
-      if (!this.altActive) { this.pushScrollback(top); }
-      if (this.cy > 0) this.cy--;
-    }
-    while (this.grid.length < rows) {           // grow: pull back or pad at bottom
-      if (!this.altActive && this.scrollback.length) { this.grid.unshift(this.screenRow(this.scrollback.pop(), cols)); this.cy++; }
-      else this.grid.push(this.blankRow());
+    // The rows. The screen is resized the way the console resizes its
+    // own (ConPTY, which then paints its whole screen again), so that
+    // what the console paints lands on the rows the page has them on:
+    //  - shorter: the rows above go into the history only as far as the
+    //    cursor would otherwise be below the screen; the rest is taken
+    //    from the blank rows at the bottom. (Where there are none left,
+    //    the top rows go into the history all the same: nothing printed
+    //    is dropped.)
+    //  - taller: blank rows are added at the bottom. No row comes back
+    //    out of the history (Issue #84): the console knows nothing of the
+    //    page's history, its repaint went over the rows pulled back, and
+    //    they were gone from the page.
+    // The main screen that is put away under the alternate screen is
+    // resized with it — it used to keep its rows, and leaving the
+    // alternate screen then left a screen of the wrong height.
+    const fit = (grid, cy, toHistory) => {
+      while (grid.length > rows) {
+        const last = grid[grid.length - 1];
+        if (cy < grid.length - 1 && cy <= rows - 1 && this.rowText(last) === "" && !last.some((c) => c.s.bg !== null || c.s.reverse)) {
+          grid.pop();
+        } else {
+          const top = grid.shift();
+          if (toHistory) this.pushHistory(top);
+          if (cy > 0) cy--;
+        }
+      }
+      while (grid.length < rows) grid.push(this.blankRow());
+      return cy;
+    };
+    if (this.altActive) {
+      // The alternate screen has no history; the main screen under it has.
+      this.cy = fit(this.grid, this.cy, false);
+      const saved = this.altSaved;
+      const y = fit(this.altGrid, saved ? saved.y : rows - 1, true);
+      if (saved) saved.y = Math.min(y, rows - 1);
+    } else {
+      this.cy = fit(this.grid, this.cy, true);
     }
     this.rows = rows;
     this.cx = Math.min(this.cx, cols - 1);
@@ -523,6 +552,9 @@ class TermCore {
 
   pushScrollback(row) {
     if (this.altActive) return;
+    this.pushHistory(row);
+  }
+  pushHistory(row) { // …whichever screen is shown (a resize under the alternate screen)
     this.scrollback.push(this.compactRow(row));
     this.sbAdded++;
     // Past the limit the oldest lines go — a batch of them at once, so
@@ -557,17 +589,6 @@ class TermCore {
       if (c !== this.lastCell) row[x] = tcSharedCell(c);
     }
     return row;
-  }
-  // A row of the history back on the screen (the window got taller): as
-  // wide as the screen, and with cells of its own — the screen's cells
-  // are written to, the history's are shared.
-  screenRow(row, cols) {
-    const out = new Array(cols);
-    for (let x = 0; x < cols; x++) {
-      const c = row[x];
-      out[x] = c ? { t: c.t, w: c.w, s: c.s } : { t: " ", w: 1, s: TC_DEF_STYLE };
-    }
-    return out;
   }
 
   scrollUp(top, bottom, n) {
@@ -1521,6 +1542,21 @@ if (params.get("token")) {
   history.replaceState(null, "", location.pathname + (params.toString() ? "?" + params : ""));
 }
 let sessionId = params.get("session") || null;
+// A session is started only when somebody asks for one (Issue #111): the
+// + button, or a page opened with session=new. Opening the page without
+// naming a session — the tray's "Open in browser", a bookmark — shows a
+// session that is open already, and starts none.
+let newSessionWanted = sessionId === "new";
+if (newSessionWanted) sessionId = null;
+// The session this browser showed last (in any of its tabs): where a page
+// opened without a session goes, while that session is still open.
+const LAST_SESSION_KEY = "bt_last_session";
+function lastShownSession(list) {
+  let last = null;
+  try { last = localStorage.getItem(LAST_SESSION_KEY); } catch (e) { /* storage unavailable */ }
+  if (!last || !Array.isArray(list)) return null;
+  return list.some((s) => s && s.alive && s.id === last) ? last : null;
+}
 
 // --- perf instrumentation (only with ?perf=1) -------------------------------
 // Off unless the URL carries perf=1 (or the tab latched it, see below):
@@ -2328,8 +2364,10 @@ function setStatus(text, on) {
 // is gone (persistence off, the session was killed, an idle-timeout
 // destroy): retry the same id once (a transient network drop keeps
 // the session), then fall back to the session list — reattach to a
-// live session, or create a fresh one when none is alive. A server
-// "no_such_session" error short-circuits straight to the fallback.
+// live session, or show that no session is open when none is alive
+// (none is started: Issue #111). A server "no_such_session" error
+// short-circuits straight to the fallback. A page opened without a
+// session starts at the fallback: it has no id to try.
 let reconnectTimer = null;
 let reconnectAttempts = 0; // consecutive failures, drives the backoff
 let sameIdTried = false;   // the current id already had its one retry
@@ -2366,7 +2404,7 @@ function planReconnect() {
     reconnectTimer = null;
     // During an update: the same id, as often as it takes.
     if (serverUpdating() && sessionId) { deadSession = false; connect(); return; }
-    if (deadSession || sameIdTried) fallbackAttach();
+    if (deadSession || sameIdTried || (!sessionId && !newSessionWanted)) fallbackAttach();
     else { sameIdTried = true; connect(); }
   }, delay);
 }
@@ -2414,7 +2452,18 @@ async function fallbackAttach() {
         }
       }
     }
-    sessionId = pickRecoverySession(list, forId); // null -> fresh session
+    // No session of its own (the page was opened without one): the one
+    // this browser showed last, else the first that is open.
+    sessionId = (!forId && lastShownSession(list)) || pickRecoverySession(list, forId);
+    if (!sessionId && !newSessionWanted) {
+      // None is open: say so, with the past sessions on offer if the
+      // server keeps them — and start nothing.
+      if (pastSupported === null) await refreshPast();
+      if (gen !== attachGen) return;
+      showNoSession();
+      refreshSessions();
+      return;
+    }
   }
   connect();
 }
@@ -2516,6 +2565,8 @@ function showNoSession() {
   requestRender();
 }
 function connect() {
+  // No session to attach to, and none asked for: nothing is started.
+  if (!sessionId && !newSessionWanted) { showNoSession(); refreshSessions(); return; }
   dropSocket();
   const q = new URLSearchParams({ token });
   q.set("session", sessionId || "new");
@@ -2598,6 +2649,8 @@ function connect() {
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
+          newSessionWanted = false; // the one asked for is this one
+          try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
           streamSession = numbered ? msg.id : null;
           currentLabel = msg.name || "";
@@ -3128,14 +3181,14 @@ function switchToSession(id) {
   // Its screen as it was left (or an empty one), at once; the attach
   // brings it up to date.
   showScreen(id);
-  sessionId = id; errorAlertArmed = true; resetRecovery(); connect();
+  sessionId = id; newSessionWanted = false; errorAlertArmed = true; resetRecovery(); connect();
   renderTabs();
 }
 function openNewSession() {
   // A new session in this page: its tab appears and becomes the active one.
   armInputGuard();
   showScreen(null);
-  sessionId = null; errorAlertArmed = true; resetRecovery(); connect();
+  sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
   renderTabs();
 }
 function leaveClosedTab(sock) {
@@ -3654,7 +3707,11 @@ document.getElementById("errreconnect").onclick = () => {
 
 measure();
 render();
-connect();
+// The session the page was opened with, or a new one if it was opened
+// with session=new; otherwise one that is open already (the fallback
+// picks it), and none is started.
+if (sessionId || newSessionWanted) connect();
+else fallbackAttach();
 refreshSessions();
 refreshPast();
 </script>

@@ -436,15 +436,11 @@ server was removed the harness ran each check against both, side by side;
 Where the server differs on purpose from what the Node server did, the
 check says so in its title; the list of those differences is BT-006 FR-24.
 
-Known FAILs (a check that pins the exact shape of an open defect; it turns
-into an unexpected PASS when the defect is fixed):
-
-| Check | What |
-|---|---|
-| H06 | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. Issue #84 (BT-009, open items) |
-
-H06 is a defect of the page. (H10, the restore marker drawn over a history
-line, was Issue #80: fixed, and a plain check now.)
+There is no known FAIL at present. (A check can pin the exact shape of an
+open defect as a known FAIL; it turns into an unexpected PASS when the
+defect is fixed. H06 — the page losing history rows when the window grew,
+Issue #84 — and H10 — the restore marker drawn over a history line, Issue
+#80 — were such checks: both defects are fixed, both are plain checks now.)
 
 Not run by the harness: a start with no config file at all (it would create
 one in the real config directory and bind port 17337). On Linux and macOS

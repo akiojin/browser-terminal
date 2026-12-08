@@ -371,7 +371,7 @@ const RESUME_CHECKS = [
           });
           ws.on('framesent', (f) => { if (typeof f.payload === 'string' && f.payload.includes('"type":"ack"')) acks += 1; });
         });
-        await page.goto(`${base}/?token=${s.token}`);
+        await page.goto(`${base}/?token=${s.token}&session=new`);
         await ui.attached(page, null, null);
         await page.click('#termwrap');
         assert(await ui.waitRows(page, (r) => r.some((l) => /^PS .*>/.test(l))), 'no prompt');
