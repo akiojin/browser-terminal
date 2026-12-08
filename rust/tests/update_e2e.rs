@@ -1,7 +1,8 @@
-//! Self-update end to end (Windows), with nothing stood in for but the
-//! release service and the shell: a real install directory, the real
+//! Self-update end to end (Windows, macOS), with nothing stood in for but
+//! the release service and the shell: a real install directory, the real
 //! launcher entries, the real product binary as "old" and "new" version,
-//! real WMI, real ConPTY sessions.
+//! the real successor start (Windows: WMI; macOS: a session of its own),
+//! real terminal sessions (ConPTY; a POSIX PTY).
 //!
 //! * The release service is a server in this test, on this machine; the
 //!   product (a debug build) is pointed at it and told which key to trust.
@@ -15,7 +16,7 @@
 //! (AT-TRIAL), releases that do not verify (AC-2), the session guard over
 //! the endpoint and the command line (BT-004), and a kill at every stage
 //! boundary of the handover (BT-008 fault injection).
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -44,6 +45,10 @@ const TARGET: &str = browser_terminal::update::build::TARGET;
 const KEY: u8 = 1;
 const STRANGER: u8 = 9;
 const OLD: &str = "0.5.0";
+/// What the system puts behind a program's name.
+const EXE: &str = std::env::consts::EXE_SUFFIX;
+/// The entry a user starts in a terminal.
+const CONSOLE_ENTRY: &str = if cfg!(windows) { "bt.exe" } else { "bt" };
 
 fn target_dir() -> PathBuf {
     Path::new(PRODUCT).parent().unwrap().parent().unwrap().to_path_buf()
@@ -83,7 +88,8 @@ fn main() {
     let session = std::env::var("BROWSER_TERMINAL_SESSION").unwrap_or_default();
     if let Ok(file) = std::env::var("BT_TEST_SHELL_COUNT") {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
-        writeln!(f, "{} {}", std::process::id(), session).unwrap();
+        // One write: two shells that start together must not mix their lines.
+        f.write_all(format!("{} {}\n", std::process::id(), session).as_bytes()).unwrap();
     }
     println!("stub shell for {session}");
     for line in std::io::stdin().lock().lines() {
@@ -94,7 +100,7 @@ fn main() {
 "#,
         )
         .unwrap();
-        let exe = dir.join("stubshell.exe");
+        let exe = dir.join(format!("stubshell{EXE}"));
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let built = Command::new(rustc).arg("--edition=2021").arg("-o").arg(&exe).arg(&source).output().expect("run rustc to build the shell stub");
         assert!(built.status.success(), "building the shell stub failed:\n{}", String::from_utf8_lossy(&built.stderr));
@@ -179,7 +185,7 @@ impl Releases {
     fn publish(&self, version: &str, wrong: Wrong) -> String {
         let binary = versioned(version);
         let sha256 = sha256_hex(&binary);
-        let exe = format!("browser-terminal-{version}-{TARGET}.exe");
+        let exe = format!("browser-terminal-{version}-{TARGET}{EXE}");
         let manifest = serde_json::to_vec_pretty(&json!({
             "schema": 1,
             "product": "browser-terminal",
@@ -188,7 +194,7 @@ impl Releases {
             "store_format": 1,
             "min_update_from": "0.5.0-rc.1",
             "launcher_compat": 1,
-            "artifacts": [{ "name": exe, "os": "windows", "arch": TARGET.split('-').next().unwrap(), "target": TARGET, "size": binary.len(), "sha256": sha256 }],
+            "artifacts": [{ "name": exe, "os": std::env::consts::OS, "arch": TARGET.split('-').next().unwrap(), "target": TARGET, "size": binary.len(), "sha256": sha256 }],
         }))
         .unwrap();
         let key = signing_key(if wrong == Wrong::SignedByAStranger { STRANGER } else { KEY });
@@ -289,8 +295,40 @@ fn wait_for(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// End a product outright — and only a product: a pid that has gone to
+/// another program meanwhile is left alone.
+#[cfg(windows)]
 fn kill_product(pid: u32) {
     let _ = Command::new("taskkill").args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {}", layout::PRODUCT_FILE)]).output();
+}
+
+#[cfg(unix)]
+fn kill_product(pid: u32) {
+    let named = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().unwrap();
+    if String::from_utf8_lossy(&named.stdout).trim().ends_with(layout::PRODUCT_FILE) {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).output();
+    }
+}
+
+/// Put a product binary into a slot, as a program that can be started.
+fn place_product(path: &Path, binary: &[u8]) {
+    fs::write(path, binary).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Whether `pid` is a running shell stub.
+fn stub_runs(pid: u32) -> bool {
+    if cfg!(windows) {
+        let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&listed.stdout).contains("stubshell.exe")
+    } else {
+        let listed = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().unwrap();
+        String::from_utf8_lossy(&listed.stdout).contains("stubshell")
+    }
 }
 
 impl World {
@@ -311,7 +349,7 @@ impl World {
         }
         let product = layout::product_path(&install, Slot::A);
         fs::create_dir_all(product.parent().unwrap()).unwrap();
-        fs::write(&product, versioned(OLD)).unwrap();
+        place_product(&product, &versioned(OLD));
         selection::write(&install, &Selection::new(Slot::A, None).unwrap()).unwrap();
 
         let (port, token) = (free_port(), "e2e-token-0123456789abcdef".to_string());
@@ -343,8 +381,22 @@ impl World {
 
     /// Where this world's products register start at login.
     fn autostart(&self) -> autostart::Place {
-        let name = self.root.file_name().unwrap().to_string_lossy().replace(' ', "-");
-        autostart::Place { key: format!(r"Software\browser-terminal-test\{name}\Run"), value: autostart::VALUE_NAME.to_string() }
+        if cfg!(windows) {
+            let name = self.root.file_name().unwrap().to_string_lossy().replace(' ', "-");
+            autostart::Place { key: format!(r"Software\browser-terminal-test\{name}\Run"), value: autostart::VALUE_NAME.to_string() }
+        } else {
+            // macOS: a directory of agents of this world's own.
+            autostart::Place { key: self.root.join("LaunchAgents").to_string_lossy().into_owned(), value: autostart::VALUE_NAME.to_string() }
+        }
+    }
+
+    /// What is registered to start at login: the command itself (Windows),
+    /// the program the agent names (macOS).
+    fn registered(&self) -> Option<String> {
+        #[cfg(windows)]
+        return autostart::registry::read(&self.autostart()).unwrap();
+        #[cfg(target_os = "macos")]
+        return autostart::registry::read(&self.autostart()).unwrap();
     }
 
     /// `browser-terminal autostart …`, run from the confirmed slot.
@@ -372,7 +424,7 @@ impl World {
 
     /// Start the product through the console entry, as a user would.
     fn start_host(&self, extra: &[(&str, &str)]) -> Host {
-        let mut child = Command::new(self.install.join("bt.exe"))
+        let mut child = Command::new(self.install.join(CONSOLE_ENTRY))
             .arg("--config")
             .arg(&self.config)
             .envs(self.env())
@@ -626,6 +678,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
+        #[cfg(windows)]
         autostart::registry::remove_key(self.autostart().key.trim_end_matches(r"\Run"));
         let _ = self.who();
         for pid in self.seen.lock().unwrap().iter() {
@@ -652,14 +705,15 @@ impl Drop for World {
 #[test]
 fn start_at_login_names_the_fixed_entry_and_an_update_leaves_it_alone() {
     let world = World::new();
-    let place = world.autostart();
     assert_eq!(world.autostart_command(&[]), (Some(0), "autostart: off".to_string()));
     assert_eq!(world.autostart_command(&["on"]), (Some(0), "autostart: on".to_string()));
-    let registered = autostart::registry::read(&place).unwrap().expect("something is registered");
+    let registered = world.registered().expect("something is registered");
     // The entry of the install — whose path holds a space and Japanese —,
-    // quoted, with nothing after it: no script host, no slot, no version.
-    assert_eq!(registered, format!("\"{}\"", world.install.join("btw.exe").display()));
-    assert!(world.install.join("btw.exe").is_file());
+    // (Windows: quoted,) with nothing after it: no script host, no slot,
+    // no version.
+    let entry = autostart::entry(&world.install);
+    assert_eq!(registered, if cfg!(windows) { format!("\"{}\"", entry.display()) } else { entry.display().to_string() });
+    assert!(entry.is_file());
 
     let _host = world.start_host(&[]);
     world.wait_serving(OLD);
@@ -671,11 +725,11 @@ fn start_at_login_names_the_fixed_entry_and_an_update_leaves_it_alone() {
 
     // The same value, byte for byte, and it still names what starts the
     // version the install has now selected.
-    assert_eq!(autostart::registry::read(&place).unwrap().as_deref(), Some(registered.as_str()));
+    assert_eq!(world.registered().as_deref(), Some(registered.as_str()));
     assert_eq!(world.autostart_command(&["status"]), (Some(0), "autostart: on".to_string()));
     // The new version takes it away as the old one put it there.
     assert_eq!(world.autostart_command(&["off"]), (Some(0), "autostart: off".to_string()));
-    assert_eq!(autostart::registry::read(&place), Ok(None));
+    assert_eq!(world.registered(), None);
     assert_eq!(world.autostart_command(&["sometimes"]).0, Some(2));
 }
 
@@ -710,10 +764,10 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     // And start at login is the registration.
     world.pick("autostart");
     wait_for("start at login to be registered", Duration::from_secs(10), || {
-        autostart::registry::read(&world.autostart()).is_ok_and(|found| found.is_some())
+        world.registered().is_some()
     });
     world.pick("autostart");
-    wait_for("start at login to be removed", Duration::from_secs(10), || autostart::registry::read(&world.autostart()) == Ok(None));
+    wait_for("start at login to be removed", Duration::from_secs(10), || world.registered().is_none());
     assert!(world.who().is_none(), "a setting started the server");
 
     world.pick("start");
@@ -1075,7 +1129,7 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     world.wait_nobody_answers();
     let binary = versioned("0.5.1");
     fs::create_dir_all(layout::product_path(&world.install, Slot::B).parent().unwrap()).unwrap();
-    fs::write(layout::product_path(&world.install, Slot::B), &binary).unwrap();
+    place_product(&layout::product_path(&world.install, Slot::B), &binary);
 
     let files = world.config_files();
     assert!(files.contains_key("sessions.json"));
@@ -1386,10 +1440,7 @@ fn a_killed_host_leaves_no_shell_behind() {
     let (mut host, _before) = world.host_with_two_tabs(&[]);
     let shells: Vec<u32> = fs::read_to_string(&world.count).unwrap().lines().map(|line| line.split(' ').next().unwrap().parse().unwrap()).collect();
     assert_eq!(shells.len(), 2);
-    let running = |pid: u32| {
-        let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().unwrap();
-        String::from_utf8_lossy(&listed.stdout).contains("stubshell.exe")
-    };
+    let running = stub_runs;
     assert!(shells.iter().all(|pid| running(*pid)), "the shells are not running to begin with");
     kill_product(world.who().unwrap().1);
     let _ = host.exit_code(Duration::from_secs(10));
