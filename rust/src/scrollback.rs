@@ -174,6 +174,85 @@ pub fn trim_scrollback_in_place(buf: &mut Vec<u8>, cap: usize) {
     }
 }
 
+/// Where what is KEPT of a session's output may be cut (BT-003 FR-37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    /// The tail from here on is kept; 0 keeps everything.
+    pub offset: usize,
+    /// The cut sits at the entry of an alt-screen span that has ended:
+    /// the offset (in `buf`) just past the span's exit. Appending to the
+    /// buffer moves the cut only once `cap` bytes follow that offset.
+    pub held_until: Option<usize>,
+}
+
+/// The cut of what is kept (the store, the session's history), as opposed
+/// to the cut of what is replayed ([`scrollback_cut_offset`], the Node
+/// version's rule). The same points qualify — the parser in the ground
+/// state on the main screen, a UTF-8 character's first byte — with one
+/// difference: a target (`len - cap`) inside an alt-screen span cuts at
+/// that span's ENTRY, also when the span has ended. The replay's rule
+/// lands behind the exit there and drops the span whole, however recent:
+/// a restore marker leaves the alt screen, so a session that was restored
+/// while a full-screen program ran lost all of its history (Issue #110).
+pub fn retain_cut(buf: &[u8], cap: usize) -> Kept {
+    if buf.len() <= cap {
+        return Kept { offset: 0, held_until: None };
+    }
+    let target = buf.len() - cap;
+    let mut st = Scanner::new();
+    for (i, &b) in buf.iter().enumerate() {
+        if i >= target {
+            if st.alt {
+                // (A span that was entered after the target is not the
+                // one the target is in: the scan goes on, as the replay's.)
+                if let Some(entry) = st.alt_entry_start.filter(|&entry| entry <= target) {
+                    // Where this span ends, if it does.
+                    let mut held_until = None;
+                    for (j, &b) in buf.iter().enumerate().skip(i) {
+                        st.feed(b, j);
+                        if !st.alt {
+                            held_until = Some(j + 1);
+                            break;
+                        }
+                    }
+                    return Kept { offset: entry, held_until };
+                }
+            }
+            if st.state == State::Ground && !st.alt && starts_char(b) {
+                return Kept { offset: i, held_until: None };
+            }
+        }
+        st.feed(b, i);
+    }
+    // No offset was left to look at after the entry (the buffer ends on
+    // it, or the cap is zero): an open span is kept from its entry, as in
+    // `scrollback_cut_offset`.
+    if st.alt {
+        if let Some(entry) = st.alt_entry_start {
+            return Kept { offset: entry, held_until: None };
+        }
+    }
+    // (As in `scrollback_cut_offset`: a single unbroken sequence.)
+    Kept { offset: (target..buf.len()).find(|&i| starts_char(buf[i])).unwrap_or(target), held_until: None }
+}
+
+/// The tail of `buf` that is kept ([`retain_cut`]).
+pub fn retain_scrollback(buf: &[u8], cap: usize) -> &[u8] {
+    &buf[retain_cut(buf, cap).offset..]
+}
+
+/// [`retain_cut`] on the live per-session buffer. Returns the length at
+/// which the cut moves next (0: unknown, look again): with the cut held
+/// at a closed span's entry, every look at a shorter buffer would scan
+/// the whole of it to find the same place.
+pub fn retain_in_place(buf: &mut Vec<u8>, cap: usize) -> usize {
+    let kept = retain_cut(buf, cap);
+    if kept.offset > 0 {
+        buf.drain(..kept.offset);
+    }
+    kept.held_until.map_or(0, |end| end - kept.offset + cap)
+}
+
 #[cfg(test)]
 mod tests {
     //! Ported from the scrollback cases in `tests/session-features.test.js`
@@ -190,6 +269,104 @@ mod tests {
 
     fn with_tail(prefix: &str) -> Vec<u8> {
         b(&format!("{prefix}{}", "x".repeat(300)))
+    }
+
+    // --- the cut of what is kept (BT-003 FR-37) ---
+
+    #[test]
+    fn what_is_kept_is_cut_like_the_replay_where_the_target_is_on_the_main_screen() {
+        for buf in [with_tail("\x1b[31mred"), with_tail("日本語"), with_tail("\x1b[?1049hA\x1b[?1049l")] {
+            assert_eq!(retain_cut(&buf, 100).offset, scrollback_cut_offset(&buf, 100));
+        }
+        let small = b(&"x".repeat(50));
+        assert_eq!(retain_cut(&small, 100), Kept { offset: 0, held_until: None });
+    }
+
+    #[test]
+    fn a_closed_alt_span_under_the_target_is_kept_from_its_entry() {
+        // The replay's cut drops the whole span (it lands after its
+        // exit); what is kept starts at the span's entry.
+        let frames = "\x1b[3;9Hworking ".repeat(40);
+        let buf = b(&format!("shell$ app\r\n\x1b[?1049h{frames}\x1b[?1049l--- restored ---\r\n"));
+        let entry = "shell$ app\r\n".len();
+        let exit_end = entry + "\x1b[?1049h".len() + frames.len() + "\x1b[?1049l".len();
+        assert_eq!(scrollback_cut_offset(&buf, 64), exit_end);
+        assert_eq!(retain_cut(&buf, 64), Kept { offset: entry, held_until: Some(exit_end) });
+        assert_eq!(retain_scrollback(&buf, 64).len(), buf.len() - entry);
+    }
+
+    #[test]
+    fn the_span_goes_as_a_whole_once_the_target_is_past_its_exit() {
+        let frames = "\x1b[3;9Hworking ".repeat(40);
+        let closed = format!("shell$ app\r\n\x1b[?1049h{frames}\x1b[?1049l");
+        // One byte short of the cap after the exit: still held.
+        let held = b(&format!("{closed}{}", "y".repeat(64)));
+        assert_eq!(retain_cut(&held, 64).offset, closed.len());
+        let short = b(&format!("{closed}{}", "y".repeat(63)));
+        assert_eq!(retain_cut(&short, 64).offset, "shell$ app\r\n".len());
+    }
+
+    #[test]
+    fn a_span_that_is_still_open_is_kept_from_its_entry_and_held_by_nothing() {
+        let buf = b(&format!("shell$ app\r\n\x1b[?1049h{}", "\x1b[3;9Hworking ".repeat(40)));
+        assert_eq!(retain_cut(&buf, 64), Kept { offset: "shell$ app\r\n".len(), held_until: None });
+    }
+
+    #[test]
+    fn a_target_inside_the_entry_sequence_keeps_the_span_too() {
+        // The target falls between ESC and the final byte of the entry.
+        let frames = "\x1b[3;9Hworking ".repeat(4);
+        let tail = format!("[?1049h{frames}\x1b[?1049l");
+        let buf = b(&format!("{}\x1b{tail}", "x".repeat(200)));
+        let kept = retain_cut(&buf, tail.len() - 2);
+        assert_eq!(kept.offset, 200);
+    }
+
+    #[test]
+    fn a_span_that_starts_after_the_target_is_not_what_the_cut_waits_for() {
+        // The target is inside a sequence that was cut short, BEFORE the
+        // span's entry: the exception is for a target inside a span, so
+        // this is cut as the replay is — after the span, where the first
+        // ground point on the main screen is.
+        let buf = b(&format!("{}\x1b[38;5\x1b[?1049h\x1b[?25l\x1b[?1049lyyyy", "x".repeat(200)));
+        assert_eq!(scrollback_cut_offset(&buf, 30), buf.len() - 4);
+        assert_eq!(retain_cut(&buf, 30), Kept { offset: buf.len() - 4, held_until: None });
+        // Still open at the end, it is kept from its entry (the fallback).
+        let open = b(&format!("{}\x1b[38;5\x1b[?1049h\x1b[?25lframe", "x".repeat(200)));
+        assert_eq!(scrollback_cut_offset(&open, 20), 206);
+        assert_eq!(retain_cut(&open, 20), Kept { offset: 206, held_until: None });
+    }
+
+    #[test]
+    fn a_buffer_that_ends_on_the_entry_itself_is_kept_from_the_entry() {
+        // The scan ends right after the entry's final byte: no offset is
+        // left at which to look, and the cut must still not fall inside
+        // the entry sequence (the replay's rule keeps the entry here too).
+        let buf = b(&format!("{}\x1b[?1049h", "x".repeat(200)));
+        assert_eq!(scrollback_cut_offset(&buf, 4), 200);
+        assert_eq!(retain_cut(&buf, 4), Kept { offset: 200, held_until: None });
+        // A cap of zero keeps an open span as well, like the replay's rule.
+        let open = b(&format!("{}\x1b[?1049hframe", "x".repeat(200)));
+        assert_eq!(scrollback_cut_offset(&open, 0), 200);
+        assert_eq!(retain_cut(&open, 0), Kept { offset: 200, held_until: None });
+    }
+
+    #[test]
+    fn the_live_buffer_may_grow_to_one_byte_short_of_where_the_span_goes() {
+        // `retain_in_place` names the length AT which the cut moves: one
+        // byte less is held, that length is not.
+        let frames = "\x1b[3;9Hworking ".repeat(40);
+        let closed = format!("shell$ app\r\n\x1b[?1049h{frames}\x1b[?1049l");
+        let mut buf = b(&format!("{closed}{}", "y".repeat(10)));
+        let moves_at = retain_in_place(&mut buf, 64);
+        let span = closed.len() - "shell$ app\r\n".len();
+        assert_eq!(buf.len(), span + 10);
+        assert_eq!(moves_at, span + 64);
+        buf.extend(std::iter::repeat(b'y').take(moves_at - 1 - buf.len()));
+        assert_eq!(retain_cut(&buf, 64).offset, 0, "one byte short: nothing is cut");
+        buf.push(b'y');
+        assert_eq!(buf.len(), moves_at);
+        assert_eq!(retain_cut(&buf, 64).offset, span, "at that length the span goes");
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! calls [`plan_restore`] and reads only), and the plan is executed once,
 //! after the listener is bound.
 
-use crate::scrollback::trim_scrollback;
+use crate::scrollback::retain_scrollback;
 use base64::Engine;
 use serde_json::Value;
 
@@ -106,12 +106,15 @@ pub fn sanitize_user_name(value: &str) -> Option<String> {
     Some(clean.chars().take(MAX_USER_NAME_LENGTH).collect())
 }
 
-/// The tail of `buf` that may be persisted or restored.
+/// The tail of `buf` that is persisted: the cut of what is kept (BT-003
+/// FR-37, FR-39), not the replay's. Applied to what this product writes
+/// and to a restored history once its marker is appended — never to what
+/// is read from the store (FR-38).
 pub fn cap_persist_scrollback(buf: Vec<u8>) -> Vec<u8> {
     if buf.len() <= PERSIST_SCROLLBACK_BYTES {
         return buf;
     }
-    trim_scrollback(&buf, PERSIST_SCROLLBACK_BYTES).to_vec()
+    retain_scrollback(&buf, PERSIST_SCROLLBACK_BYTES).to_vec()
 }
 
 /// The bytes appended after a restored session's scrollback. A stream that
@@ -185,7 +188,7 @@ pub fn plan_restore(text: &str) -> Option<RestorePlan> {
             cwd: r.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
             created_at: r.get("created_at").and_then(Value::as_str).map(str::to_string),
             alive: r.get("alive") != Some(&Value::Bool(false)),
-            scrollback: cap_persist_scrollback(decode_base64_lenient(scrollback)),
+            scrollback: decode_base64_lenient(scrollback),
         });
     }
     let past = plan_past(raw.get("past_sessions"), &sessions);
@@ -217,7 +220,7 @@ fn plan_past(raw: Option<&Value>, open: &[StoredSession]) -> Vec<StoredPast> {
             created_at: text(r, "created_at"),
             last_active_at: text(r, "last_active_at"),
             closed_at: text(r, "closed_at"),
-            scrollback: cap_persist_scrollback(decode_base64_lenient(scrollback)),
+            scrollback: decode_base64_lenient(scrollback),
         });
     }
     past
@@ -381,14 +384,39 @@ mod tests {
     }
 
     #[test]
-    fn oversized_scrollback_is_cut_at_a_parser_ground_point() {
+    fn reading_never_cuts_the_scrollback_whatever_its_size() {
+        // BT-003 FR-38 (Issue #110): what the store holds is what the
+        // plan holds — an open tab's and a past session's alike.
+        let bytes = vec![b'x'; PERSIST_SCROLLBACK_BYTES * 3 + 10];
+        let text = format!(
+            r#"{{"sessions":[{{"id":"i","name":"n","scrollback":"{0}"}}],"past_sessions":[{{"id":"p","name":"m","closed_at":"2026-12-01T00:00:00.000+09:00","scrollback":"{0}"}}]}}"#,
+            b64(&bytes)
+        );
+        let plan = plan_restore(&text).unwrap();
+        assert_eq!(plan.sessions[0].scrollback, bytes);
+        assert_eq!(plan.past[0].scrollback, bytes);
+    }
+
+    #[test]
+    fn what_is_persisted_is_cut_at_a_parser_ground_point() {
         let mut bytes = vec![b'x'; PERSIST_SCROLLBACK_BYTES + 10];
         // Put a CSI across the plain cap target: the cut must skip past it.
         bytes[8..14].copy_from_slice(b"\x1b[31mZ");
-        let text = format!(r#"{{"sessions":[{{"id":"i","name":"n","scrollback":"{}"}}]}}"#, b64(&bytes));
-        let sb = &plan_restore(&text).unwrap().sessions[0].scrollback;
+        let sb = cap_persist_scrollback(bytes);
         assert_eq!(sb.len(), PERSIST_SCROLLBACK_BYTES - 3);
         assert_eq!(sb[0], b'Z');
+    }
+
+    #[test]
+    fn what_is_persisted_keeps_an_alt_span_that_a_marker_closed() {
+        let mut bytes = b"PS> app\r\n\x1b[?1049h".to_vec();
+        bytes.extend(b"\x1b[3;9Hworking ".repeat(PERSIST_SCROLLBACK_BYTES / 8));
+        let history = bytes.len();
+        let suffix = restore_suffix(&bytes);
+        bytes.extend_from_slice(&suffix);
+        let kept = cap_persist_scrollback(bytes);
+        assert!(kept.starts_with(b"\x1b[?1049h\x1b[3;9Hworking "));
+        assert_eq!(kept.len(), history - "PS> app\r\n".len() + suffix.len());
     }
 
     #[test]

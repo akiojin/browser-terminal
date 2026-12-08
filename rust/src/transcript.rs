@@ -123,6 +123,13 @@ pub struct Transcript {
     bytes: usize,
     seq: u64,
     decoder: Utf8Stream,
+    /// The oldest entry is a restored session's history ([`Self::seed`]).
+    seeded: bool,
+}
+
+/// The first offset at or after `at` where a character of `text` starts.
+fn char_start_from(text: &str, at: usize) -> usize {
+    (at..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len())
 }
 
 impl Transcript {
@@ -140,8 +147,21 @@ impl Transcript {
     }
 
     /// Start from a restored session's replay: one entry holding its text.
-    pub fn seed(&mut self, replay: &[u8]) {
-        self.push_plain(strip_ansi(&String::from_utf8_lossy(replay)), usize::MAX);
+    ///
+    /// What is kept of a restored session may be far longer than `limit`
+    /// (an alt-screen span is kept whole, BT-003 FR-40): the entry holds
+    /// the newest `limit` bytes of its text, and later output shortens it
+    /// from its start instead of dropping it whole — a restored session
+    /// keeps about as much of its recent text as a live one does.
+    pub fn seed(&mut self, replay: &[u8], limit: usize) {
+        let mut plain = strip_ansi(&String::from_utf8_lossy(replay));
+        if plain.len() > limit {
+            plain.drain(..char_start_from(&plain, plain.len() - limit));
+        }
+        if !plain.is_empty() {
+            self.push_plain(plain, usize::MAX);
+            self.seeded = true;
+        }
     }
 
     fn push_plain(&mut self, plain: String, limit: usize) {
@@ -152,6 +172,20 @@ impl Transcript {
         self.bytes += plain.len();
         self.entries.push_back((self.seq, plain));
         while self.bytes > limit && self.entries.len() > 1 {
+            if self.seeded {
+                // The restored history is the oldest entry: take the
+                // excess off its start (and some more, so that not every
+                // chunk of output moves the whole of it).
+                let excess = self.bytes - limit;
+                let front = &mut self.entries[0].1;
+                let cut = char_start_from(front, excess.max(limit / 16).min(front.len()));
+                if cut < front.len() {
+                    front.drain(..cut);
+                    self.bytes -= cut;
+                    continue;
+                }
+                self.seeded = false;
+            }
             if let Some((_, old)) = self.entries.pop_front() {
                 self.bytes -= old.len();
             }
@@ -228,10 +262,50 @@ mod tests {
     #[test]
     fn a_restored_replay_is_entry_one() {
         let mut t = Transcript::default();
-        t.seed(b"old \x1b[33mhistory\x1b[0m\r\n");
+        t.seed(b"old \x1b[33mhistory\x1b[0m\r\n", 1 << 20);
         assert_eq!((t.seq(), t.text_since(0.0)), (1, "old history\r\n".to_string()));
         let mut empty = Transcript::default();
-        empty.seed(b"\x1b[0m");
+        empty.seed(b"\x1b[0m", 1 << 20);
         assert_eq!(empty.seq(), 0);
+    }
+
+    #[test]
+    fn a_restored_history_longer_than_the_limit_keeps_its_newest_part() {
+        // What is kept of a restored session may be far longer than the
+        // transcript's limit (BT-003 FR-40). Entry 1 is its newest part,
+        // and the next output shortens it from its start: it does not go
+        // as a whole, as an entry of a live session would.
+        let mut history = String::new();
+        for n in 0..100 {
+            history.push_str(&format!("line-{n:03}\r\n"));
+        }
+        let mut t = Transcript::default();
+        t.seed(history.as_bytes(), 200);
+        assert_eq!(t.seq(), 1);
+        let kept = t.text_since(0.0);
+        assert!(kept.len() <= 200 && kept.ends_with("line-099\r\n") && !kept.contains("line-050"), "{kept:?}");
+
+        t.feed(b"new output\r\n", 200);
+        assert_eq!(t.seq(), 2);
+        let text = t.text_since(0.0);
+        assert!(text.len() <= 200, "{} bytes", text.len());
+        assert!(text.contains("line-099\r\n") && text.ends_with("new output\r\n"), "the restored history is still there: {text:?}");
+        assert_eq!(t.text_since(1.0), "new output\r\n");
+
+        // Enough new output, and nothing of entry 1 is left.
+        for _ in 0..20 {
+            t.feed(b"new output\r\n", 200);
+        }
+        assert!(!t.text_since(0.0).contains("line-"));
+    }
+
+    #[test]
+    fn a_restored_history_is_shortened_at_a_character() {
+        let mut t = Transcript::default();
+        t.seed("あ".repeat(100).as_bytes(), 100);
+        assert_eq!(t.text_since(0.0), "あ".repeat(33));
+        t.feed(b"abcd", 100);
+        let text = t.text_since(0.0);
+        assert!(text.len() <= 100 && text.ends_with("あabcd") && text.starts_with('あ'), "{text:?}");
     }
 }
