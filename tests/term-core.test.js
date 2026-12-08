@@ -490,6 +490,28 @@ function splitAfter(s, marker) { // [through marker, rest]
   r.feed(history + "\x1b[2;4r\x1b[5;6H" + "\r\n" + reopenBoundary + marker + "PS> fresh");
   eq(JSON.stringify(screen(r)), JSON.stringify(want), "reopen: a leftover scroll region is reset, the cursor stays");
   eq(r.scrollTop + "," + r.scrollBottom, "0,23", "reopen: the scroll region is the whole screen again");
+
+  // The restore marker (Issue #80) has the same prefix now: it is drawn
+  // below the last line of the history and over none of it. With the
+  // prefix it had — DECSTBM alone — it landed on the screen's second row.
+  const restoreMarker = "\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n";
+  const restoreLine = "--- session restored after restart; the previous shell and its programs ended ---";
+  const wantRestored = ["PS> echo one", "one", "PS> echo two", "two", "PS>", restoreLine, "PS> fresh"];
+  const rs = new TermCore(100, 24);
+  rs.feed(history + "\r\n" + reopenBoundary + restoreMarker + "PS> fresh");
+  eq(JSON.stringify(screen(rs)), JSON.stringify(wantRestored), "restore: the marker follows the history, nothing is overwritten");
+  const old = new TermCore(100, 24);
+  old.feed(history + "\r\n" + "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r" + restoreMarker + "PS> fresh");
+  eq(screen(old)[1], restoreLine, "restore: the prefix it had put the marker on the second row, over the history");
+  ok(!screen(old).includes("one"), "restore: …and that history line was gone");
+  // A long history: the marker is the row right below its last line.
+  const long = new TermCore(100, 24);
+  let many = "";
+  for (let i = 0; i < 80; i++) many += "pos-" + i + " x\r\n";
+  long.feed(many + reopenBoundary + restoreMarker + "PS> fresh");
+  const rows = (long.scrollbackText() + "\n" + long.screenText()).split("\n").map((l) => l.replace(/\s+$/, "")).filter(Boolean);
+  eq(rows.filter((l) => l.startsWith("pos-")).length, 80, "restore: every line of a long history is there");
+  eq(rows[rows.indexOf("pos-79 x") + 1], restoreLine, "restore: the marker is the row below the last line");
 }
 
 // 27. UI helpers: session recovery after the attached session is gone

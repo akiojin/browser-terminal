@@ -667,9 +667,7 @@ const UI_CHECKS = [
       while (Date.now() < deadline && !(lines = await allLines(page)).includes('inone')) await sleep(200);
       assert(lines.includes('inone'), 'the restored tab shows its history');
       // How the restore marker renders is reported, not asserted here: the
-      // stream-level rule is X04's. The marker's boundary homes the cursor
-      // (DECSTBM), so on the page it is written over the screen's second
-      // row, where the fresh shell's first repaint can erase it again.
+      // stream-level rule is X04's, its place in the page is H10's.
       await sleep(1500);
       const markers = count(await allLines(page), RESTORE_LINE);
 

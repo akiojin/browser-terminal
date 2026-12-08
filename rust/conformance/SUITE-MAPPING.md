@@ -57,8 +57,9 @@ Still PART or open after this work:
 - config: missing config is created; token >= 32 hex; mode 0600; token authorizes (486-497) — NOT RUN by the harness: a start with no config would create one in the real config directory and bind 17337. Mode 0600 is POSIX-only and not set by Rust
 - shellArgs: login startup file is read (242-254) — Rust uses `-l -i` (pty/mod.rs:229); untested. NA on Windows
 
-Known FAILs the checks pin (see `../README.md`): H10 (the marker bytes,
-Issue #80).
+No check pins a known FAIL at present (see `../README.md`): H06 (the
+page, Issue #84) and H10 (the marker bytes, Issue #80) did, and are plain
+checks since the fixes.
 
 ## 1. tests/server-api.test.js
 
@@ -188,7 +189,7 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 | persist: kill ok; killed session not resurrected (245-254) | | H | X01 (killed one not in store), X03 (restored list is exactly the two) | |
 | exited: exit recorded; restores as exited, no shell; scrollback replayed (274-290) | | H | X03, X05 | Rust: store planted (exit closes the tab there); U `a_tab_stored_as_exited_is_still_an_open_tab`, `a_session_restored_as_exited_starts_no_shell…` |
 | dangling: persisted stream ends inside an unterminated OSC; no marker before restart (430-448) | fixture | H | H09 (store fixture ending inside an OSC, a DCS in the alternate screen, a half-typed line) |  |
-| dangling: replayed; marker in raw replay; marker **renders** in TermCore(80,24) (451-462) | #53 | H | H09 (rendered by the real page); R02 | the marker's POSITION is the known FAIL H10 (Issue #80) |
+| dangling: replayed; marker in raw replay; marker **renders** in TermCore(80,24) (451-462) | #53 | H | H09 (rendered by the real page); R02 | the marker's POSITION is H10 (Issue #80, fixed) |
 | repaint: * (485-591) | #53 recurrence | H | H07 (cap-scale history, hard kill, the real page on real ConPTY, a further resize); X04, R02, R05 | AT-PTY-2 (BT-008 FR-13) |
 | clear: * (609-776) | #53 third round | H | H08 (two eras, a screen clear behind the first marker, the real page); X07 | AT-PTY-2 (BT-008 FR-13) |
 | ownline A: tail not newline-terminated; `partial + "\r\n\x07\x1b\\"`; marker renders alone on its line (853-889) | #59 | H | H09 (`half`: rendered alone on its row); R02, R03, X04 |  |
