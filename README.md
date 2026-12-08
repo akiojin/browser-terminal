@@ -23,6 +23,9 @@ directly. Humans can of course use it as a plain browser terminal too.
 - Output is rendered as DOM text (not a canvas). ANSI colours are supported,
   and the text itself stays in the DOM so it can be selected, searched and
   read reliably.
+- The mouse reaches full-screen programs that ask for it (xterm mouse
+  reports: clicks, drags, moves and the wheel), so what they draw can be
+  clicked. Hold Shift to select text with the mouse instead.
 - Optional agent API (off by default): create sessions, inject commands, and
   read back a plain-text (ANSI-stripped) transcript with incremental `seq`
   offsets.
