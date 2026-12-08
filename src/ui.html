@@ -88,7 +88,7 @@
           overflow-x: auto; scrollbar-width: none; padding: 3px 3px 0; margin: -3px -3px 0; }
   #tabs::-webkit-scrollbar { display: none; }
   #tabs[hidden] { display: none; }
-  .tab { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 30ch;
+  .tab { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 36ch;
          font-size: 12.5px; line-height: 1.3; padding: 6px 4px 7px 10px; cursor: pointer;
          background: var(--tab-sunk); color: var(--muted);
          border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0;
@@ -98,14 +98,25 @@
   .tab:hover { background: var(--tab-sunk-hover); color: var(--text); }
   .tab.active { background: var(--panel); color: var(--text); border-color: var(--border);
                 box-shadow: inset 0 2px 0 var(--accent); cursor: text; }
-  .tab.renaming .tname { display: none; }
+  /* While the name is typed, the input stands where the name was; the
+     shell number stays. */
+  .tab.renaming .tsep, .tab.renaming .tuser, .tab.renaming .tstate { display: none; }
   .tab #renameinput { width: 18ch; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
                       border-radius: 4px; background: var(--bg); }
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .tab .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
   .tab.exited .tdot { background: #6e7787; }
   .tab.exited .tname { opacity: 0.7; }
-  .tab .tname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A tab's text: the shell number the session was made with, then the
+     name it was given (Issue #108). Seats are called by their number, so
+     the number is never what gets cut off: it does not shrink, and a
+     name too long for the tab ends in an ellipsis behind it. */
+  .tab .tname { display: inline-flex; align-items: baseline; min-width: 0; white-space: nowrap; }
+  .tab .tnum { flex: none; font-variant-numeric: tabular-nums; }
+  .tab .tsep { flex: none; white-space: pre; opacity: 0.6; }
+  .tab .tuser { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .tab .tstate { flex: none; white-space: pre; }
+  .tab:not(.active) .tnum { color: var(--text); opacity: 0.85; }
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
                  padding: 1px 6px; font-size: 14px; line-height: 1; }
   .tab .tclose:hover { background: #2b161a; color: var(--err-text); }
@@ -218,7 +229,6 @@
     <div id="tabs" role="tablist" aria-label="Sessions"></div>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
     <button id="new" title="New session" aria-label="New session">+</button>
-    <button id="rename" title="Name this session (or click its tab once it is the active one)">Rename</button>
     <span class="grow"></span>
     <span id="cwd" title="Current directory of the attached session"></span>
     <button id="past" hidden title="Sessions whose tab was closed: reopen or delete them">Past<span class="opt"> sessions</span></button>
@@ -1106,14 +1116,21 @@ function sessionTabTitle(s) {
   if (base) return base + " · " + label;
   return "browser-terminal — " + label;
 }
+function sessionTabParts(s) {
+  // What a session's tab says, in the order it says it (Issue #108):
+  // the label the session was made with (shell-N — the number seats are
+  // called by; a rename never changes it), the name the user gave it,
+  // if any, and the state when the shell has exited (as the header chip).
+  return {
+    label: (s && s.name) || "",
+    user: s && typeof s.user_name === "string" ? s.user_name.trim() : "",
+    state: s && s.alive ? "" : " (exited)",
+  };
+}
 function sessionOptionLabel(s) {
-  // Session tab text: the user name leads, with the shell-N label in
-  // parens so the tab bar and the browser tab title agree; the exited
-  // suffix matches the header chip.
-  const label = (s && s.name) || "";
-  const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
-  const base = user ? user + " (" + label + ")" : label;
-  return base + (s && s.alive ? "" : " (exited)");
+  // The same as one string (the tab's tooltip, the close button's name).
+  const p = sessionTabParts(s);
+  return p.label + (p.user ? " · " + p.user : "") + p.state;
 }
 function pastSessionLabel(s) {
   // Past-session entry text: as a tab's, without a state (a past
@@ -2289,7 +2306,6 @@ function updateControlStates() {
   for (const id of ["ctrlc", "ctrld", "paste"]) {
     document.getElementById(id).disabled = !canInput;
   }
-  document.getElementById("rename").disabled = !sessionId;
 }
 function setStatus(text, on) {
   // The header shows the connection state as the dot's color only;
@@ -3005,7 +3021,6 @@ termwrap.addEventListener("wheel", (e) => {
 // deleted. On a server without them (the Node server) the × falls back
 // to DELETE /sessions/:id and the dialog's button stays hidden.
 const tabsEl = document.getElementById("tabs");
-const renameBtn = document.getElementById("rename");
 const renameInput = document.getElementById("renameinput");
 let renaming = false;  // the rename input is open (in the tab of `renameId`)
 let renameId = null;   // the session the open rename input is for
@@ -3068,9 +3083,19 @@ function renderTabs() {
     tab.title = label;
     const dotEl = document.createElement("span");
     dotEl.className = "tdot";
+    // The number first and never cut off; the name after it (CSS).
+    const parts = sessionTabParts(s);
     const nameEl = document.createElement("span");
     nameEl.className = "tname";
-    nameEl.textContent = label;
+    const part = (cls, text) => {
+      const el = document.createElement("span");
+      el.className = cls;
+      el.textContent = text;
+      nameEl.appendChild(el);
+    };
+    part("tnum", parts.label);
+    if (parts.user) { part("tsep", " · "); part("tuser", parts.user); }
+    if (parts.state) part("tstate", parts.state);
     const closeEl = document.createElement("button");
     closeEl.className = "tclose";
     closeEl.textContent = "×";
@@ -3400,9 +3425,11 @@ pastDlg.addEventListener("close", () => {
 });
 
 // --- Session rename (Issue #43) ------------------------------------------------
-// The Rename button swaps the tabs for an inline input in the same
-// strip; Enter (or blur) commits through PATCH /sessions/:id, Esc
-// cancels. The server sanitizes, so the UI just sends the raw text.
+// A click on the active tab (or F2 on it) puts an input in the tab, in
+// place of the name; Enter (or blur) commits through PATCH
+// /sessions/:id, Esc cancels. The server sanitizes, so the UI just sends
+// the raw text. There is no Rename button (Issue #108): the tab is the
+// one way in.
 function beginRename() {
   // The name is changed where it is shown: the input takes the place of
   // the name in the session's own tab.
@@ -3454,7 +3481,6 @@ async function endRename(commit) {
     } catch (e) { /* the list poll reconciles the title either way */ }
   }
 }
-renameBtn.onclick = beginRename;
 renameInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); endRename(true); }
   else if (e.key === "Escape") { e.preventDefault(); endRename(false); }

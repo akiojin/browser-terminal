@@ -14,7 +14,9 @@ directly. Humans can of course use it as a plain browser terminal too.
   the server side, so closing the browser does not end the shell; open the
   page again and it attaches, with the history replayed. A tab that is
   closed is kept as a past session and can be opened again.
-- Sessions can be named (click the active tab, or the **Rename** button).
+- Sessions can be named: click the active tab (or press F2 on it) and type
+  the name in the tab. A tab always shows the session's shell number
+  (`shell-17`) first, and the name after it (`shell-17 · build box`).
 - Sessions persist across server restarts: names, working directories and
   history are restored from `sessions.json` in the config directory, with a
   fresh shell per session.

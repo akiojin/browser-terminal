@@ -298,12 +298,81 @@ test("a click on the active tab renames the session in the tab itself", async ({
   await expect(active.locator(".tname")).toContainText("build box");
   expect((await sessions()).find((s) => s.id === id).user_name).toBe("build box");
 
-  // The Rename button opens the same input in the tab; an empty name clears it.
-  await page.locator("#rename").click();
+  // F2 on the active tab opens the same input; an empty name clears it.
+  await active.focus();
+  await page.keyboard.press("F2");
   await expect(active.locator("#renameinput")).toBeVisible();
   await page.keyboard.press("Control+A");
   await page.keyboard.press("Delete");
   await page.keyboard.press("Enter");
   await expect(input).toBeHidden();
   expect((await sessions()).find((s) => s.id === id).user_name).toBeNull();
+});
+
+// Issue #108: seats are called by their shell number, so the number the
+// session got when it was made stays on its tab whatever the tab is named.
+test("a tab shows its shell number beside its name, also after a rename and after the page is opened again", async ({ page }) => {
+  await open(page);
+  await openSecond(page, 1);
+  const tabs = page.locator("#tabs .tab");
+  const numbers = () => page.locator("#tabs .tab .tnum").allInnerTexts();
+  const before = await numbers();
+  expect(before).toHaveLength(2);
+  for (const n of before) expect(n).toMatch(/^shell-\d+$/);
+  expect(before[0]).not.toBe(before[1]);
+  const list = await sessions();
+  for (let i = 0; i < 2; i++) {
+    const id = await tabs.nth(i).getAttribute("data-id");
+    expect(before[i], "the number is the one the server gave the session").toBe(list.find((s) => s.id === id).name);
+  }
+
+  // The number is whole and inside its tab: nothing of it is cut off.
+  const whole = async (tab) => {
+    const num = tab.locator(".tnum");
+    await expect(num).toBeVisible();
+    const cut = await num.evaluate((el) => el.scrollWidth > el.clientWidth);
+    expect(cut, "the number is not cut off").toBe(false);
+    const [nb, tb] = [await num.boundingBox(), await tab.boundingBox()];
+    expect(nb.width).toBeGreaterThan(20);
+    expect(nb.x).toBeGreaterThanOrEqual(tb.x);
+    expect(nb.x + nb.width).toBeLessThanOrEqual(tb.x + tb.width);
+  };
+
+  // Renamed in the tab — a name far longer than a tab is wide.
+  const active = page.locator("#tabs .tab.active");
+  const activeNumber = await active.locator(".tnum").innerText();
+  const long = "bt Mac tray work — a name that is much longer than any tab";
+  await active.click();
+  await expect(page.locator("#renameinput")).toBeFocused();
+  // While the name is being typed the number is still there.
+  await whole(active);
+  await page.keyboard.type(long);
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#renameinput")).toBeHidden();
+  await expect(active.locator(".tname")).toContainText("bt Mac tray work");
+  expect(await active.locator(".tnum").innerText()).toBe(activeNumber);
+  await whole(active);
+  // The number comes first, the name after it; the tab is no wider than before.
+  expect(await active.locator(".tname").evaluate((el) => el.textContent)).toBe(activeNumber + " · " + long);
+  expect(await active.getAttribute("title")).toBe(activeNumber + " · " + long);
+  expect(await numbers()).toEqual(before);
+  await page.screenshot({ path: test.info().outputPath("tab-number-and-name.png") });
+
+  // Opened again, the tabs carry the same numbers, the renamed one too.
+  // (With its token, which the page takes out of its address, and on the
+  // same session: an address that names none opens a new one.)
+  const renamedId = await active.getAttribute("data-id");
+  await page.goto(`${base}/?token=${TOKEN}&session=${renamedId}`);
+  await expect(tabs).toHaveCount(2);
+  expect(await numbers()).toEqual(before);
+  const renamed = page.locator("#tabs .tab", { hasText: "bt Mac tray work" });
+  expect(await renamed.locator(".tnum").innerText()).toBe(activeNumber);
+  await whole(renamed);
+});
+
+test("there is no Rename button: the name is changed in the tab", async ({ page }) => {
+  await open(page);
+  await expect(page.locator("#rename")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /rename/i })).toHaveCount(0);
+  expect(await page.locator("header").innerText()).not.toMatch(/Rename/);
 });
