@@ -91,6 +91,12 @@ On first run the server writes its config file — with a generated token —
 and listens on `127.0.0.1:17337`. Open `http://127.0.0.1:17337/` in a
 browser on the same machine and enter the token when the page asks for it.
 
+Opening the page starts no session by itself: it shows a session that is
+open already — the one this browser showed last, if that is still open —
+or says that none is open. A session starts when you ask for one: the `+`
+button, or the page opened with `?session=new`. (So the tray's "Open in
+browser" can be used as often as you like; it adds no sessions.)
+
 The config file is `config.toml` in the config directory:
 
 | OS | Config directory |

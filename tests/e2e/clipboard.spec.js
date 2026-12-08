@@ -121,7 +121,7 @@ async function deny(context, page, name) {
 }
 
 async function openWithReader(page, origin) {
-  await page.goto(`${origin || base}/?token=${TOKEN}`);
+  await page.goto(`${origin || base}/?token=${TOKEN}&session=new`);
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
   await expect.poll(async () => (await page.locator("#term").innerText()).trim().length, { timeout: 30000 }).toBeGreaterThan(0);
   await page.waitForTimeout(1500); // the shell's line editor is up
@@ -321,7 +321,7 @@ test.describe("on a secure origin (navigator.clipboard is there)", () => {
 
 test.describe("on a plain-http origin that is not this machine's own name (no navigator.clipboard)", () => {
   test("the page has no clipboard API there", async ({ page }) => {
-    await page.goto(`${plainBase}/?token=${TOKEN}`);
+    await page.goto(`${plainBase}/?token=${TOKEN}&session=new`);
     expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
     expect(await page.evaluate(() => !!navigator.clipboard)).toBe(false);
   });
