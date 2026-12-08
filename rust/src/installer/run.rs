@@ -470,6 +470,7 @@ fn stop_node(dir: &Path, node: &NodeInstall, machine: &Machine, record: &mut Rec
 /// version in `tree`: `node <tree>/src/tray.js …` (the app, which serves)
 /// or `node <tree>/src/server.js …`. `trees`: the tree as it was named
 /// and as the system resolves it.
+#[cfg(unix)]
 fn runs_node_server(command_line: &str, trees: &[PathBuf]) -> bool {
     let words: Vec<&str> = command_line.split(' ').collect();
     trees.iter().any(|tree| {
@@ -756,6 +757,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_process_that_runs_the_trees_server_is_the_node_version() {
         let trees = [PathBuf::from("/Users/x y/tools/browser-terminal")];
