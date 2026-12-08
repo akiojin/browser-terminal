@@ -505,14 +505,43 @@ class TermCore {
     this.grid = norm(this.grid);
     if (this.altGrid) this.altGrid = norm(this.altGrid);
     this.cols = cols;
-    while (this.grid.length > rows) {           // shrink: top lines -> scrollback
-      const top = this.grid.shift();
-      if (!this.altActive) { this.pushScrollback(top); }
-      if (this.cy > 0) this.cy--;
-    }
-    while (this.grid.length < rows) {           // grow: pull back or pad at bottom
-      if (!this.altActive && this.scrollback.length) { this.grid.unshift(this.screenRow(this.scrollback.pop(), cols)); this.cy++; }
-      else this.grid.push(this.blankRow());
+    // The rows. The screen is resized the way the console resizes its
+    // own (ConPTY, which then paints its whole screen again), so that
+    // what the console paints lands on the rows the page has them on:
+    //  - shorter: the rows above go into the history only as far as the
+    //    cursor would otherwise be below the screen; the rest is taken
+    //    from the blank rows at the bottom. (Where there are none left,
+    //    the top rows go into the history all the same: nothing printed
+    //    is dropped.)
+    //  - taller: blank rows are added at the bottom. No row comes back
+    //    out of the history (Issue #84): the console knows nothing of the
+    //    page's history, its repaint went over the rows pulled back, and
+    //    they were gone from the page.
+    // The main screen that is put away under the alternate screen is
+    // resized with it — it used to keep its rows, and leaving the
+    // alternate screen then left a screen of the wrong height.
+    const fit = (grid, cy, toHistory) => {
+      while (grid.length > rows) {
+        const last = grid[grid.length - 1];
+        if (cy < grid.length - 1 && cy <= rows - 1 && this.rowText(last) === "" && !last.some((c) => c.s.bg !== null || c.s.reverse)) {
+          grid.pop();
+        } else {
+          const top = grid.shift();
+          if (toHistory) this.pushHistory(top);
+          if (cy > 0) cy--;
+        }
+      }
+      while (grid.length < rows) grid.push(this.blankRow());
+      return cy;
+    };
+    if (this.altActive) {
+      // The alternate screen has no history; the main screen under it has.
+      this.cy = fit(this.grid, this.cy, false);
+      const saved = this.altSaved;
+      const y = fit(this.altGrid, saved ? saved.y : rows - 1, true);
+      if (saved) saved.y = Math.min(y, rows - 1);
+    } else {
+      this.cy = fit(this.grid, this.cy, true);
     }
     this.rows = rows;
     this.cx = Math.min(this.cx, cols - 1);
@@ -523,6 +552,9 @@ class TermCore {
 
   pushScrollback(row) {
     if (this.altActive) return;
+    this.pushHistory(row);
+  }
+  pushHistory(row) { // …whichever screen is shown (a resize under the alternate screen)
     this.scrollback.push(this.compactRow(row));
     this.sbAdded++;
     // Past the limit the oldest lines go — a batch of them at once, so
@@ -557,17 +589,6 @@ class TermCore {
       if (c !== this.lastCell) row[x] = tcSharedCell(c);
     }
     return row;
-  }
-  // A row of the history back on the screen (the window got taller): as
-  // wide as the screen, and with cells of its own — the screen's cells
-  // are written to, the history's are shared.
-  screenRow(row, cols) {
-    const out = new Array(cols);
-    for (let x = 0; x < cols; x++) {
-      const c = row[x];
-      out[x] = c ? { t: c.t, w: c.w, s: c.s } : { t: " ", w: 1, s: TC_DEF_STYLE };
-    }
-    return out;
   }
 
   scrollUp(top, bottom, n) {

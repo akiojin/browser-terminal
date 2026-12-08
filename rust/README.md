@@ -441,10 +441,10 @@ into an unexpected PASS when the defect is fixed):
 
 | Check | What |
 |---|---|
-| H06 | The page loses history rows when the window grows: the rows it pulls back from its history are overwritten by the console's repaint. The server's history is intact. Issue #84 (BT-009, open items) |
 | H10 | The restore marker is drawn near the top of the last screen, over one history line, instead of below the last line: `ESC[r` in the marker's prefix homes the cursor. Issue #80 (BT-009, open items) |
 
-H06 is a defect of the page, H10 of the marker bytes the server sends.
+H10 is a defect of the marker bytes the server sends. (H06, the page losing
+history rows when the window grew, was Issue #84: fixed, and a plain check now.)
 
 Not run by the harness: a start with no config file at all (it would create
 one in the real config directory and bind port 17337). On Linux and macOS
