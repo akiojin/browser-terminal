@@ -203,7 +203,9 @@ pub fn retain_cut(buf: &[u8], cap: usize) -> Kept {
     for (i, &b) in buf.iter().enumerate() {
         if i >= target {
             if st.alt {
-                if let Some(entry) = st.alt_entry_start {
+                // (A span that was entered after the target is not the
+                // one the target is in: the scan goes on, as the replay's.)
+                if let Some(entry) = st.alt_entry_start.filter(|&entry| entry <= target) {
                     // Where this span ends, if it does.
                     let mut held_until = None;
                     for (j, &b) in buf.iter().enumerate().skip(i) {
@@ -318,6 +320,21 @@ mod tests {
         let buf = b(&format!("{}\x1b{tail}", "x".repeat(200)));
         let kept = retain_cut(&buf, tail.len() - 2);
         assert_eq!(kept.offset, 200);
+    }
+
+    #[test]
+    fn a_span_that_starts_after_the_target_is_not_what_the_cut_waits_for() {
+        // The target is inside a sequence that was cut short, BEFORE the
+        // span's entry: the exception is for a target inside a span, so
+        // this is cut as the replay is — after the span, where the first
+        // ground point on the main screen is.
+        let buf = b(&format!("{}\x1b[38;5\x1b[?1049h\x1b[?25l\x1b[?1049lyyyy", "x".repeat(200)));
+        assert_eq!(scrollback_cut_offset(&buf, 30), buf.len() - 4);
+        assert_eq!(retain_cut(&buf, 30), Kept { offset: buf.len() - 4, held_until: None });
+        // Still open at the end, it is kept from its entry (the fallback).
+        let open = b(&format!("{}\x1b[38;5\x1b[?1049h\x1b[?25lframe", "x".repeat(200)));
+        assert_eq!(scrollback_cut_offset(&open, 20), 206);
+        assert_eq!(retain_cut(&open, 20), Kept { offset: 206, held_until: None });
     }
 
     #[test]

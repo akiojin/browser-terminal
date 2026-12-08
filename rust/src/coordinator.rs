@@ -894,7 +894,7 @@ impl Core {
             session.restored_pending_seal = session.alive;
             session.restored_replay = true;
             // The agent API reads the restored history as entry 1.
-            session.transcript.seed(&session.scrollback);
+            session.transcript.seed(&session.scrollback, self.cfg.scrollback_cap.saturating_mul(4));
         }
         self.sessions.push(session);
         // A new session is saved at once. Restored ones are what the store
