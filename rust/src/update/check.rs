@@ -316,8 +316,19 @@ mod tests {
         let (install, checked, staged) = run("download truncated");
         assert!(matches!(checked.unwrap(), Checked::Available { .. }));
         // (macOS: the stack may notice the broken body itself, and say
-        // "the network connection was lost".)
-        assert!(matches!(&staged, Some(Err(StageError::Download(why))) if why.contains("broke off after 100000 of 150000 bytes") || (cfg!(target_os = "macos") && why.contains("(code -1005)"))), "{staged:?}");
+        // "the network connection was lost"; and it hands over what it
+        // read in pieces of its own choosing, so the count at the break
+        // may be less than what the server sent — seen in CI: 0.)
+        let broke_off = |why: &str| {
+            if why.contains("broke off after 100000 of 150000 bytes") { return true; }
+            cfg!(target_os = "macos")
+                && (why.contains("(code -1005)")
+                    || why.split("broke off after ").nth(1).is_some_and(|rest| {
+                        rest.ends_with(" of 150000 bytes")
+                            && rest.split(' ').next().and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n < 150_000)
+                    }))
+        };
+        assert!(matches!(&staged, Some(Err(StageError::Download(why))) if broke_off(why)), "{staged:?}");
         assert_eq!(install.files(), untouched);
     }
 }

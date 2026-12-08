@@ -223,7 +223,19 @@ fn remove_rejected(install: &Path, entries: &[&str]) {
 
 /// The lock. Released when dropped — and by the system when the process
 /// ends, however it ends.
-struct Lock(#[allow(dead_code)] fs::File);
+struct Lock(fs::File);
+
+impl Drop for Lock {
+    /// Unlocked, not only closed. On Unix the lock belongs to the open
+    /// file, and a child process forked while it was held has a copy of
+    /// the descriptor until it execs: closing ours alone would leave the
+    /// lock held for that moment, and the next replacement would be
+    /// turned away as `Busy` (seen in the tests, which run beside others
+    /// that start processes).
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 fn lock(install: &Path) -> Result<Lock, SwapError> {
     let file = fs::OpenOptions::new()
