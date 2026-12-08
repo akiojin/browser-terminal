@@ -69,7 +69,7 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
     const pageErrors = [];
     page.on('pageerror', (e) => pageErrors.push(String(e.message)));
-    await page.goto(`${base}/?token=${encodeURIComponent(token)}`);
+    await page.goto(`${base}/?token=${encodeURIComponent(token)}&session=new`);
 
     // Two tabs, each with something on its screen.
     const first = await attached(page, null);

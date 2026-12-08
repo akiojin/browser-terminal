@@ -83,7 +83,7 @@ test.afterEach(async () => {
 });
 
 async function openWithLines(page) {
-  await page.goto(`${base}/?token=${TOKEN}`);
+  await page.goto(`${base}/?token=${TOKEN}&session=new`);
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
   await expect.poll(async () => (await page.locator("#term").innerText()).trim().length, { timeout: 30000 }).toBeGreaterThan(0);
   await page.waitForTimeout(1500); // the shell's line editor is up

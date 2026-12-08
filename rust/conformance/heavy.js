@@ -74,7 +74,7 @@ async function openPage(browser, s, id, viewport = { width: 1200, height: 800 })
     ws.on('framesent', (f) => taps.sent.forEach((cb) => cb(f)));
     ws.on('framereceived', (f) => taps.received.forEach((cb) => cb(f)));
   });
-  await page.goto(`${s.base}/?token=${s.token}${id ? `&session=${id}` : ''}`);
+  await page.goto(`${s.base}/?token=${s.token}&session=${id || 'new'}`);
   await ui.attached(page, id || null, null);
   await page.click('#termwrap');
   return { context, page, errors, taps };
