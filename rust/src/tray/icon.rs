@@ -10,7 +10,7 @@ use super::model::{self, badge, Item, ItemId, State, GROUPS};
 use super::ToIcon;
 use std::sync::mpsc;
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// The icons, as the Node version ships them: plain, and with the badge
 /// that says "an update is offered" (FR-7).
@@ -124,8 +124,21 @@ pub(super) struct Up {
 impl Up {
     /// Put the icon up, showing `state`. From now on `picked` is called
     /// — on this thread — with each item the user picks.
-    pub(super) fn put_up(state: &State, picked: Box<dyn Fn(ItemId) + Send + Sync>) -> Result<Up, String> {
+    /// `opened` is called — on this thread too — when a click on the icon
+    /// is about to open the menu.
+    pub(super) fn put_up(
+        state: &State,
+        picked: Box<dyn Fn(ItemId) + Send + Sync>,
+        opened: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Up, String> {
         let (tray, entries) = build(state)?;
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click { button, button_state, .. } = event {
+                if opens_menu(button, button_state) {
+                    opened();
+                }
+            }
+        }));
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
             if let Some(id) = ItemId::from_name(&event.id.0) {
                 picked(id);
@@ -169,7 +182,18 @@ impl Drop for Up {
     /// Dropping the icon removes it from the tray.
     fn drop(&mut self) {
         MenuEvent::set_event_handler(None);
+        TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
     }
+}
+
+/// Whether this click on the icon is the one the menu opens with. The
+/// menu has no "about to open" of its own; the click that opens it is
+/// reported right before, in the same turn of the system's loop — the
+/// button going up on Windows, going down on macOS — and nothing the
+/// owner sends is shown until the menu has closed again.
+fn opens_menu(button: MouseButton, state: MouseButtonState) -> bool {
+    let with = if cfg!(target_os = "macos") { MouseButtonState::Down } else { MouseButtonState::Up };
+    matches!(button, MouseButton::Left | MouseButton::Right) && state == with
 }
 
 /// The menu for `state` and its items, in the model's order.
@@ -203,12 +227,13 @@ fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>), String> {
 pub(super) fn run(
     state: State,
     picked: Box<dyn Fn(ItemId) + Send + Sync>,
+    opened: Box<dyn Fn() + Send + Sync>,
     from_owner: mpsc::Receiver<ToIcon>,
     started: mpsc::Sender<Result<(), String>>,
 ) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, MSG};
 
-    let mut up = match Up::put_up(&state, picked) {
+    let mut up = match Up::put_up(&state, picked, opened) {
         Ok(up) => up,
         Err(why) => {
             let _ = started.send(Err(why));
@@ -251,6 +276,22 @@ mod tests {
     use super::super::Icon;
     use super::*;
 
+    /// Issue #125: the click the menu opens with, and no other.
+    #[test]
+    fn the_click_that_opens_the_menu_is_told_from_the_others() {
+        let (with, without) = if cfg!(target_os = "macos") {
+            (MouseButtonState::Down, MouseButtonState::Up)
+        } else {
+            (MouseButtonState::Up, MouseButtonState::Down)
+        };
+        assert!(opens_menu(MouseButton::Left, with));
+        assert!(opens_menu(MouseButton::Right, with));
+        // The other half of the same click: one click, one opening.
+        assert!(!opens_menu(MouseButton::Left, without));
+        assert!(!opens_menu(MouseButton::Right, without));
+        assert!(!opens_menu(MouseButton::Middle, with));
+    }
+
     #[test]
     fn both_icons_decode_and_the_badge_is_a_different_picture() {
         let (plain, width, height) = decode(PLAIN).unwrap();
@@ -279,16 +320,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_native_menu_keeps_its_items_through_every_state() {
-        let mut state =
-            State { serving: true, has_config: true, autostart: false, autostart_available: true, rc: false, update: Update::UpToDate };
+        let mut state = State {
+            serving: true,
+            has_config: true,
+            autostart: false,
+            autostart_available: true,
+            rc: false,
+            version: "0.5.1".into(),
+            update: Update::UpToDate,
+        };
         let icon = Icon::start(&state, |_| {}).expect("the icon starts");
         assert_eq!(icon.read().unwrap(), model::items(&state));
-        let steps: [&dyn Fn(&mut State); 9] = [
+        assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
+        let steps: [&dyn Fn(&mut State); 11] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
             &|s| s.update = Update::Checking,
-            &|s| s.update = Update::Available("0.5.1".into()),
-            &|s| s.update = Update::Sessions { version: "0.5.1".into(), alive: 2 },
+            &|s| s.update = Update::Latest,
+            &|s| s.update = Update::UpToDate,
+            &|s| s.update = Update::Available("0.5.2".into()),
+            &|s| s.update = Update::Sessions { version: "0.5.2".into(), alive: 2 },
             &|s| s.serving = false,
             &|s| s.update = Update::Unavailable,
             &|s| s.autostart = false,

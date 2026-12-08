@@ -6,7 +6,8 @@
 //! its check mark — and never an item added, removed or moved (FR-6; the
 //! lesson of Issue #50, where a menu that was rebuilt lost its items).
 //! That includes the update item: it is always the first one, and says
-//! what there is to say about updates.
+//! what there is to say about updates — and, in brackets, always the
+//! version that runs (Issue #125): there is no item for the version alone.
 
 /// The items, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +77,10 @@ pub enum Update {
     Unavailable,
     /// Nothing newer is known. Picking the item asks the channel now.
     UpToDate,
+    /// The user asked, and the channel has nothing newer: said until the
+    /// menu has been opened once ([`menu_opened`]), then it is `UpToDate`
+    /// again. Picking the item asks again.
+    Latest,
     /// The channel is being asked.
     Checking,
     /// A newer version is offered. Picking the item applies it.
@@ -106,7 +111,47 @@ pub struct State {
     pub autostart_available: bool,
     /// The release-candidate channel ("Developer mode").
     pub rc: bool,
+    /// The version that runs, as it calls itself: `0.5.1`, and with its
+    /// channel when it is a release candidate (`0.5.1-rc.1`).
+    pub version: String,
     pub update: Update,
+}
+
+/// Who asked the channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// The user, with the item.
+    ByUser,
+    /// The product: its look after the start and every few hours, and the
+    /// look that follows a change of the channel.
+    ByItself,
+}
+
+/// What is known after the channel was asked. `state` and `version` are
+/// the answer's (`resident::check`): `available` with the offered version,
+/// `up_to_date`, or something else — the channel could not be asked, or
+/// what it offers is refused.
+///
+/// Nothing newer is *said* ("Up to date") only to the user who asked. An
+/// answer that is no answer is not "up to date": the item is what it was
+/// before the question.
+pub fn after_check(state: Option<&str>, version: Option<&str>, asked: Asked) -> Update {
+    match (state, version) {
+        (Some("available"), Some(version)) => Update::Available(version.to_string()),
+        (Some("up_to_date"), _) if asked == Asked::ByUser => Update::Latest,
+        _ => Update::UpToDate,
+    }
+}
+
+/// The menu is being opened. "Up to date" has been said once it has been
+/// seen: the icon shows a state it is sent while its menu is open only
+/// when the menu has closed, so the menu that opens now still says it,
+/// and the next one says "Check for updates" again.
+pub fn menu_opened(update: &Update) -> Update {
+    match update {
+        Update::Latest => Update::UpToDate,
+        other => other.clone(),
+    }
 }
 
 /// One item as shown.
@@ -128,17 +173,30 @@ pub fn items(state: &State) -> Vec<Item> {
         .into_iter()
         .map(|id| {
             let (title, enabled, checked) = match id {
-                ItemId::Update => match &state.update {
-                    Update::Unavailable => ("Check for updates".to_string(), false, None),
-                    Update::UpToDate => ("Check for updates".to_string(), true, None),
-                    Update::Checking => ("Checking for updates…".to_string(), false, None),
-                    Update::Available(version) => (format!("Update available: v{version}"), true, None),
-                    Update::Held { version, why } => (format!("Update available: v{version} ({why})"), true, None),
-                    Update::Sessions { version, alive } => {
-                        (format!("Update available: v{version} (end {alive} session{} first)", if *alive == 1 { "" } else { "s" }), true, None)
+                // The version that runs is in the brackets, whatever
+                // else the item says (Issue #125).
+                ItemId::Update => {
+                    let current = &state.version;
+                    match &state.update {
+                        Update::Unavailable => (format!("Check for updates (v{current})"), false, None),
+                        Update::UpToDate => (format!("Check for updates (v{current})"), true, None),
+                        Update::Checking => (format!("Checking for updates… (v{current})"), false, None),
+                        Update::Latest => (format!("Up to date (v{current})"), true, None),
+                        Update::Available(version) => (format!("Update available: v{version} (v{current} → v{version})"), true, None),
+                        Update::Held { version, why } => {
+                            (format!("Update available: v{version} (v{current} → v{version}, {why})"), true, None)
+                        }
+                        Update::Sessions { version, alive } => (
+                            format!(
+                                "Update available: v{version} (v{current} → v{version}, end {alive} session{} first)",
+                                if *alive == 1 { "" } else { "s" }
+                            ),
+                            true,
+                            None,
+                        ),
+                        Update::Applying(version) => (format!("Updating… (v{current} → v{version})"), false, None),
                     }
-                    Update::Applying(_) => ("Updating…".to_string(), false, None),
-                },
+                }
                 ItemId::Open => ("Open in browser".to_string(), state.serving && state.has_config, None),
                 ItemId::CopyToken => ("Copy token".to_string(), state.has_config, None),
                 ItemId::Start => ("Start server".to_string(), !state.serving, None),
@@ -168,7 +226,15 @@ mod tests {
     use super::*;
 
     fn state() -> State {
-        State { serving: true, has_config: true, autostart: false, autostart_available: true, rc: false, update: Update::UpToDate }
+        State {
+            serving: true,
+            has_config: true,
+            autostart: false,
+            autostart_available: true,
+            rc: false,
+            version: "0.5.1".into(),
+            update: Update::UpToDate,
+        }
     }
 
     fn shown(state: &State) -> Vec<(&'static str, bool)> {
@@ -198,10 +264,11 @@ mod tests {
             Update::Unavailable,
             Update::UpToDate,
             Update::Checking,
-            Update::Available("0.5.1".into()),
-            Update::Held { version: "0.5.1".into(), why: "confirm with: bt update apply".into() },
-            Update::Sessions { version: "0.5.1".into(), alive: 2 },
-            Update::Applying("0.5.1".into()),
+            Update::Latest,
+            Update::Available("0.5.2".into()),
+            Update::Held { version: "0.5.2".into(), why: "confirm with: bt update apply".into() },
+            Update::Sessions { version: "0.5.2".into(), alive: 2 },
+            Update::Applying("0.5.2".into()),
         ];
         for update in updates {
             for bits in 0..32u8 {
@@ -211,9 +278,12 @@ mod tests {
                     autostart: bits & 4 != 0,
                     autostart_available: bits & 8 != 0,
                     rc: bits & 16 != 0,
+                    version: "0.5.1".into(),
                     update: update.clone(),
                 };
                 let menu = items(&state);
+                // The version that runs is in the update item, always.
+                assert!(menu[0].title.contains("(v0.5.1"), "{}", menu[0].title);
                 assert_eq!(menu.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL, "{state:?}");
                 // Exactly one of Start and Stop can be picked.
                 assert_ne!(menu[3].enabled, menu[4].enabled, "{state:?}");
@@ -262,22 +332,124 @@ mod tests {
             let item = items(state).remove(0);
             (item.title, item.enabled, badge(state))
         };
-        assert_eq!(first(&state), ("Check for updates".to_string(), true, false));
+        assert_eq!(first(&state), ("Check for updates (v0.5.1)".to_string(), true, false));
         state.update = Update::Checking;
-        assert_eq!(first(&state), ("Checking for updates…".to_string(), false, false));
-        state.update = Update::Available("0.5.1".into());
-        assert_eq!(first(&state), ("Update available: v0.5.1".to_string(), true, true));
-        state.update = Update::Held { version: "0.5.1".into(), why: "confirm with: bt update apply".into() };
-        assert_eq!(first(&state), ("Update available: v0.5.1 (confirm with: bt update apply)".to_string(), true, true));
+        assert_eq!(first(&state), ("Checking for updates… (v0.5.1)".to_string(), false, false));
+        state.update = Update::Available("0.5.2".into());
+        assert_eq!(first(&state), ("Update available: v0.5.2 (v0.5.1 → v0.5.2)".to_string(), true, true));
+        state.update = Update::Held { version: "0.5.2".into(), why: "confirm with: bt update apply".into() };
+        assert_eq!(
+            first(&state),
+            ("Update available: v0.5.2 (v0.5.1 → v0.5.2, confirm with: bt update apply)".to_string(), true, true)
+        );
         // Open sessions in the way: how many there are now.
-        state.update = Update::Sessions { version: "0.5.1".into(), alive: 2 };
-        assert_eq!(first(&state), ("Update available: v0.5.1 (end 2 sessions first)".to_string(), true, true));
-        state.update = Update::Sessions { version: "0.5.1".into(), alive: 1 };
-        assert_eq!(first(&state), ("Update available: v0.5.1 (end 1 session first)".to_string(), true, true));
-        state.update = Update::Applying("0.5.1".into());
-        assert_eq!(first(&state), ("Updating…".to_string(), false, false));
+        state.update = Update::Sessions { version: "0.5.2".into(), alive: 2 };
+        assert_eq!(first(&state), ("Update available: v0.5.2 (v0.5.1 → v0.5.2, end 2 sessions first)".to_string(), true, true));
+        state.update = Update::Sessions { version: "0.5.2".into(), alive: 1 };
+        assert_eq!(first(&state), ("Update available: v0.5.2 (v0.5.1 → v0.5.2, end 1 session first)".to_string(), true, true));
+        state.update = Update::Applying("0.5.2".into());
+        assert_eq!(first(&state), ("Updating… (v0.5.1 → v0.5.2)".to_string(), false, false));
         state.update = Update::Unavailable;
-        assert_eq!(first(&state), ("Check for updates".to_string(), false, false));
+        assert_eq!(first(&state), ("Check for updates (v0.5.1)".to_string(), false, false));
+    }
+
+    /// Issue #125: the four states of the item, word for word, with the
+    /// version that runs in each of them.
+    #[test]
+    fn the_update_item_says_the_running_version_in_each_of_its_four_states() {
+        let mut state = state();
+        let said = |state: &State| {
+            let item = items(state).remove(0);
+            (item.title, item.enabled)
+        };
+        // As a rule.
+        assert_eq!(said(&state), ("Check for updates (v0.5.1)".to_string(), true));
+        // The channel is being asked: it cannot be picked.
+        state.update = Update::Checking;
+        assert_eq!(said(&state), ("Checking for updates… (v0.5.1)".to_string(), false));
+        // Something newer: picking it goes on to the update.
+        state.update = Update::Available("0.5.2".into());
+        assert_eq!(said(&state), ("Update available: v0.5.2 (v0.5.1 → v0.5.2)".to_string(), true));
+        // Nothing newer.
+        state.update = Update::Latest;
+        assert_eq!(said(&state), ("Up to date (v0.5.1)".to_string(), true));
+        assert!(!badge(&state), "nothing is offered: no badge");
+    }
+
+    /// Issue #125: a release candidate says its channel — the version is
+    /// shown as the product calls itself — and so does what is offered.
+    #[test]
+    fn a_release_candidate_is_shown_with_its_channel() {
+        let mut state = state();
+        state.rc = true;
+        state.version = "0.5.1-rc.1".into();
+        let said = |state: &State| items(state).remove(0).title;
+        assert_eq!(said(&state), "Check for updates (v0.5.1-rc.1)");
+        state.update = Update::Checking;
+        assert_eq!(said(&state), "Checking for updates… (v0.5.1-rc.1)");
+        state.update = Update::Latest;
+        assert_eq!(said(&state), "Up to date (v0.5.1-rc.1)");
+        state.update = Update::Available("0.5.1-rc.2".into());
+        assert_eq!(said(&state), "Update available: v0.5.1-rc.2 (v0.5.1-rc.1 → v0.5.1-rc.2)");
+        // Developer mode on a final version: the version is what it is.
+        state.version = "0.5.1".into();
+        state.update = Update::UpToDate;
+        assert_eq!(said(&state), "Check for updates (v0.5.1)");
+        // The channel left again while a candidate still runs.
+        state.rc = false;
+        state.version = "0.5.1-rc.1".into();
+        assert_eq!(said(&state), "Check for updates (v0.5.1-rc.1)");
+    }
+
+    /// Issue #125: what the item becomes when the channel has answered.
+    #[test]
+    fn the_answer_of_the_channel_decides_what_the_item_says_next() {
+        // Something newer: offered, whoever asked.
+        for asked in [Asked::ByUser, Asked::ByItself] {
+            assert_eq!(after_check(Some("available"), Some("0.5.2"), asked), Update::Available("0.5.2".into()));
+        }
+        // Nothing newer: said to the user who asked …
+        assert_eq!(after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByUser), Update::Latest);
+        assert_eq!(after_check(Some("up_to_date"), None, Asked::ByUser), Update::Latest);
+        // … and not announced when the product looked by itself.
+        assert_eq!(after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByItself), Update::UpToDate);
+        // The channel could not be asked, or what it offers is refused:
+        // that is not "up to date". The item is as before the question.
+        for asked in [Asked::ByUser, Asked::ByItself] {
+            assert_eq!(after_check(Some("error"), None, asked), Update::UpToDate);
+            assert_eq!(after_check(Some("refused"), Some("0.5.2"), asked), Update::UpToDate);
+            assert_eq!(after_check(None, None, asked), Update::UpToDate);
+            // "available" without a version is no offer.
+            assert_eq!(after_check(Some("available"), None, asked), Update::UpToDate);
+        }
+    }
+
+    /// Issue #125: "Up to date" is said until the menu has been opened;
+    /// opening the menu changes nothing else.
+    #[test]
+    fn up_to_date_is_said_until_the_menu_has_been_opened() {
+        assert_eq!(menu_opened(&Update::Latest), Update::UpToDate);
+        for other in [
+            Update::Unavailable,
+            Update::UpToDate,
+            Update::Checking,
+            Update::Available("0.5.2".into()),
+            Update::Held { version: "0.5.2".into(), why: "confirm with: bt update apply".into() },
+            Update::Sessions { version: "0.5.2".into(), alive: 2 },
+            Update::Applying("0.5.2".into()),
+        ] {
+            assert_eq!(menu_opened(&other), other);
+        }
+        // The whole round: asked, answered, seen once, as a rule again.
+        let mut state = state();
+        let said = |state: &State| items(state).remove(0).title;
+        state.update = Update::Checking;
+        state.update = after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByUser);
+        assert_eq!(said(&state), "Up to date (v0.5.1)");
+        state.update = menu_opened(&state.update);
+        assert_eq!(said(&state), "Check for updates (v0.5.1)");
+        state.update = menu_opened(&state.update);
+        assert_eq!(said(&state), "Check for updates (v0.5.1)");
     }
 
     /// FR-6: a state change reaches the menu as the items that differ.
@@ -291,7 +463,7 @@ mod tests {
         assert_eq!(changed.len(), 1);
         assert_eq!((changed[0].id, changed[0].checked), (ItemId::Autostart, Some(true)));
         after.serving = false;
-        after.update = Update::Available("0.5.1".into());
+        after.update = Update::Available("0.5.2".into());
         let ids: Vec<ItemId> = changes(&items(&before), &items(&after)).into_iter().map(|item| item.id).collect();
         assert_eq!(ids, [ItemId::Update, ItemId::Open, ItemId::Start, ItemId::Stop, ItemId::Autostart]);
     }

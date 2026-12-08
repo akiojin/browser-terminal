@@ -11,7 +11,7 @@
 //! Start, Stop and Quit are the process's own business and are handled by
 //! whoever runs the server (`main`).
 
-use super::model::{self, ItemId, State, Update};
+use super::model::{self, Asked, ItemId, State, Update};
 use super::{desktop, Icon};
 use crate::autostart::{self, Place};
 use crate::config::{self, Config};
@@ -40,9 +40,14 @@ pub struct Service {
     state: Mutex<State>,
     icon: Mutex<Option<Icon>>,
     picks: mpsc::UnboundedSender<ItemId>,
+    /// Said by the icon when its menu is about to open ([`Service::menu_opened`]
+    /// is called for each, off the icon's thread).
+    opened: std::sync::mpsc::Sender<()>,
     /// DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_SHOWN=<file>`): the title of the
-    /// update item is written there whenever the menu is sent a state.
-    /// This is how a test reads the menu — there is no icon where tests run.
+    /// update item is added there, as a line, whenever the menu is sent a
+    /// state. This is how a test reads the menu — the last line is what
+    /// it says now, the lines before are what it said — there is no icon
+    /// where tests run.
     shown: Option<PathBuf>,
 }
 
@@ -50,13 +55,34 @@ impl Service {
     /// The service and the stream of picked items. No icon yet.
     pub fn new(cfg_path: PathBuf, install: Option<PathBuf>, place: Place) -> (Arc<Service>, mpsc::UnboundedReceiver<ItemId>) {
         let (picks, picked) = mpsc::unbounded_channel();
-        let state =
-            State { serving: false, has_config: false, autostart: false, autostart_available: false, rc: false, update: Update::Unavailable };
+        let state = State {
+            serving: false,
+            has_config: false,
+            autostart: false,
+            autostart_available: false,
+            rc: false,
+            version: crate::update::build::version().to_string(),
+            update: Update::Unavailable,
+        };
+        let (opened, menu_opened) = std::sync::mpsc::channel();
         if let Some(file) = std::env::var_os("BT_DEBUG_TRAY_PICKS").filter(|_| cfg!(debug_assertions)) {
-            picks_from_file(file.into(), picks.clone());
+            picks_from_file(file.into(), picks.clone(), opened.clone());
         }
         let shown = std::env::var_os("BT_DEBUG_TRAY_SHOWN").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
-        let service = Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks, shown });
+        let service =
+            Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks, opened, shown });
+        // The icon says "the menu opens" on its own thread, in the middle
+        // of the click; what follows from it is done here, on a thread
+        // that may wait for the icon. It ends with the service.
+        let weak = Arc::downgrade(&service);
+        let _ = std::thread::Builder::new().name("tray-menu".to_string()).spawn(move || {
+            while menu_opened.recv().is_ok() {
+                match weak.upgrade() {
+                    Some(service) => service.menu_opened(),
+                    None => break,
+                }
+            }
+        });
         service.read_settings();
         (service, picked)
     }
@@ -78,8 +104,23 @@ impl Service {
             icon.show(&state);
         }
         if let Some(file) = &self.shown {
-            let _ = std::fs::write(file, &model::items(&state)[0].title);
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+                // One write: two versions say their items here across an update.
+                let _ = file.write_all(format!("{}\n", model::items(&state)[0].title).as_bytes());
+            }
         }
+    }
+
+    /// The menu is being opened (the icon said so). "Up to date" has been
+    /// said by then: the menu that opens now still shows it — the icon
+    /// takes a new state only when its menu has closed — and the next one
+    /// says "Check for updates" again (Issue #125).
+    pub fn menu_opened(&self) {
+        if self.state().update != Update::Latest {
+            return;
+        }
+        self.change(|state| state.update = model::menu_opened(&state.update));
     }
 
     /// `alive` sessions are open now. Only the update that waits for the
@@ -130,10 +171,16 @@ impl Service {
     pub fn show_icon(&self) -> Result<(), String> {
         let mut icon = self.icon.lock().unwrap();
         if icon.is_none() {
-            let picks = self.picks.clone();
-            *icon = Some(Icon::start(&self.state(), move |id| {
-                let _ = picks.send(id);
-            })?);
+            let (picks, opened) = (self.picks.clone(), self.opened.clone());
+            *icon = Some(Icon::start_with(
+                &self.state(),
+                move |id| {
+                    let _ = picks.send(id);
+                },
+                move || {
+                    let _ = opened.send(());
+                },
+            )?);
         }
         Ok(())
     }
@@ -173,18 +220,17 @@ impl Service {
     }
 
     /// Ask the channel, unless that — or an apply — is under way, and
-    /// show the answer: the badge and the first item.
-    pub async fn check(&self, serving: &Serving) {
+    /// show the answer: the badge and the first item. `asked`: whether
+    /// the user asked — only then is "nothing newer" said as "Up to date"
+    /// (`model::after_check`).
+    pub async fn check(&self, serving: &Serving, asked: Asked) {
         let Some(host) = &serving.update else { return };
         if matches!(self.state().update, Update::Checking | Update::Applying(_)) {
             return;
         }
         self.change(|state| state.update = Update::Checking);
         let (_, answer) = resident::check(host, &serving.cfg).await;
-        let update = match (answer["state"].as_str(), answer["version"].as_str()) {
-            (Some("available"), Some(version)) => Update::Available(version.to_string()),
-            _ => Update::UpToDate,
-        };
+        let update = model::after_check(answer["state"].as_str(), answer["version"].as_str(), asked);
         self.change(|state| state.update = update);
     }
 
@@ -264,7 +310,7 @@ impl Service {
                         }
                         // What is offered depends on the channel.
                         self.read_settings();
-                        self.check(serving).await;
+                        self.check(serving, Asked::ByItself).await;
                     }
                 }
                 written
@@ -274,8 +320,8 @@ impl Service {
                     Update::Available(version) | Update::Held { version, .. } | Update::Sessions { version, .. } => {
                         self.apply(serving, version).await
                     }
-                    Update::UpToDate => {
-                        self.check(serving).await;
+                    Update::UpToDate | Update::Latest => {
+                        self.check(serving, Asked::ByUser).await;
                         Ok(())
                     }
                     Update::Unavailable | Update::Checking | Update::Applying(_) => Ok(()),
@@ -294,8 +340,9 @@ impl Service {
 /// DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_PICKS=<file>`): every line appended
 /// to that file is an item's name, picked as if in the menu. This is how
 /// a test picks items — a menu cannot be clicked from a test — also
-/// while the server is stopped and answers no request.
-fn picks_from_file(file: PathBuf, picks: mpsc::UnboundedSender<ItemId>) {
+/// while the server is stopped and answers no request. The line
+/// `menu-opened` is the menu being opened, as the icon says it.
+fn picks_from_file(file: PathBuf, picks: mpsc::UnboundedSender<ItemId>, opened: std::sync::mpsc::Sender<()>) {
     std::thread::spawn(move || {
         let mut taken = 0;
         loop {
@@ -304,7 +351,11 @@ fn picks_from_file(file: PathBuf, picks: mpsc::UnboundedSender<ItemId>) {
             let whole = text.rfind('\n').map_or(0, |end| end + 1);
             if whole > taken {
                 for name in text[taken..whole].lines() {
-                    if let Some(id) = ItemId::from_name(name.trim()) {
+                    if name.trim() == "menu-opened" {
+                        if opened.send(()).is_err() {
+                            return;
+                        }
+                    } else if let Some(id) = ItemId::from_name(name.trim()) {
                         if picks.send(id).is_err() {
                             return;
                         }
@@ -442,19 +493,24 @@ mod tests {
         assert_eq!(service.state().update, held(11));
         service.sessions_alive(3);
         assert_eq!(service.state().update, held(3));
-        assert_eq!(model::items(&service.state())[0].title, "Update available: v0.5.1 (end 3 sessions first)");
+        let running = crate::update::build::version();
+        assert_eq!(
+            model::items(&service.state())[0].title,
+            format!("Update available: v0.5.1 (v{running} → v0.5.1, end 3 sessions first)")
+        );
         // One more was opened meanwhile.
         service.sessions_alive(4);
         assert_eq!(service.state().update, held(4));
         // The last one is closed: nothing is in the way any more.
         service.sessions_alive(0);
         assert_eq!(service.state().update, Update::Available("0.5.1".into()));
-        assert_eq!(model::items(&service.state())[0].title, "Update available: v0.5.1");
+        assert_eq!(model::items(&service.state())[0].title, format!("Update available: v0.5.1 (v{running} → v0.5.1)"));
         // Only that state is the sessions' business.
         for other in [
             Update::Unavailable,
             Update::UpToDate,
             Update::Checking,
+            Update::Latest,
             Update::Available("0.5.1".into()),
             Update::Held { version: "0.5.1".into(), why: "confirm with: bt update apply".into() },
             Update::Applying("0.5.1".into()),
@@ -462,6 +518,38 @@ mod tests {
             service.change(|state| state.update = other.clone());
             service.sessions_alive(0);
             service.sessions_alive(5);
+            assert_eq!(service.state().update, other);
+        }
+    }
+
+    /// Issue #125: the item says the version that runs from the first
+    /// moment on, and "Up to date" goes back to "Check for updates" when
+    /// the menu has been opened — said by the icon, on its own thread.
+    #[test]
+    fn up_to_date_is_said_until_the_icon_says_that_its_menu_was_opened() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        let running = crate::update::build::version();
+        let said = || model::items(&service.state())[0].title.clone();
+        assert_eq!(service.state().version, running);
+        assert_eq!(said(), format!("Check for updates (v{running})"));
+        service.serving(true);
+        assert_eq!(said(), format!("Check for updates (v{running})"));
+        // The user asked, and there is nothing newer.
+        service.change(|state| state.update = Update::Latest);
+        assert_eq!(said(), format!("Up to date (v{running})"));
+        // The icon's word reaches the service from another thread.
+        service.opened.send(()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while service.state().update == Update::Latest && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(service.state().update, Update::UpToDate);
+        assert_eq!(said(), format!("Check for updates (v{running})"));
+        // Opening the menu changes no other state.
+        for other in [Update::Checking, Update::Available("9.9.9".into()), Update::Applying("9.9.9".into()), Update::Unavailable] {
+            service.change(|state| state.update = other.clone());
+            service.menu_opened();
             assert_eq!(service.state().update, other);
         }
     }

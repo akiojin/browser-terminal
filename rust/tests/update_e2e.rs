@@ -815,7 +815,7 @@ fn the_trays_count_of_sessions_in_the_way_follows_the_sessions() {
     let shown = world.root.join("tray shown.txt");
     let (mut host, before) = world
         .host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_TRAY_SHOWN", shown.to_str().unwrap())]);
-    let item = || fs::read_to_string(&shown).unwrap_or_default().trim().to_string();
+    let item = || said_by_the_update_item(&shown).pop().unwrap_or_default();
     world.releases.publish("0.5.1", Wrong::Nothing);
     let mut last = Instant::now() - Duration::from_secs(10);
     wait_for("the item to say that two sessions are in the way", Duration::from_secs(60), || {
@@ -823,22 +823,95 @@ fn the_trays_count_of_sessions_in_the_way_follows_the_sessions() {
             world.pick("update");
             last = Instant::now();
         }
-        item() == "Update available: v0.5.1 (end 2 sessions first)"
+        item() == "Update available: v0.5.1 (v0.5.0 → v0.5.1, end 2 sessions first)"
     });
     // No pick from here on: the item follows the sessions by itself.
     let close = |id: &str| assert_eq!(world.request("DELETE", &format!("/sessions/{id}"), None).unwrap().status, 200);
     close(&before[0].0);
     wait_for("the item to say that one session is in the way", Duration::from_secs(10), || {
-        item() == "Update available: v0.5.1 (end 1 session first)"
+        item() == "Update available: v0.5.1 (v0.5.0 → v0.5.1, end 1 session first)"
     });
     close(&before[1].0);
-    wait_for("the item to offer the update with nothing in the way", Duration::from_secs(10), || item() == "Update available: v0.5.1");
+    wait_for("the item to offer the update with nothing in the way", Duration::from_secs(10), || item() == "Update available: v0.5.1 (v0.5.0 → v0.5.1)");
     // Nothing was applied meanwhile: that takes a pick.
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(world.who().map(|(version, _)| version), Some(OLD.to_string()));
     world.pick("update");
     wait_for("the picked update to be applied", Duration::from_secs(120), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
     world.wait_serving("0.5.1");
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+}
+
+/// What the tray's update item has said, in order, each change once
+/// (`BT_DEBUG_TRAY_SHOWN`: a line per state the menu was sent).
+fn said_by_the_update_item(shown: &Path) -> Vec<String> {
+    let mut said: Vec<String> = fs::read_to_string(shown).unwrap_or_default().lines().map(str::to_string).collect();
+    said.dedup();
+    said
+}
+
+/// Issue #125 (BT-005 FR-7): the update item always says the version that
+/// runs, and says what a check found: nothing newer ("Up to date", until
+/// the menu has been opened), something newer (with both versions), or —
+/// when the check came to nothing — what it said before.
+#[test]
+fn the_trays_update_item_says_the_running_version_and_what_a_check_found() {
+    let world = World::new();
+    let picks = world.picks();
+    let shown = world.root.join("tray shown.txt");
+    let mut host = world.start_host(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_TRAY_SHOWN", shown.to_str().unwrap())]);
+    world.wait_serving(OLD);
+    let said = || said_by_the_update_item(&shown);
+    let says = |what: &str, title: &str| {
+        wait_for(what, Duration::from_secs(60), || said().last().is_some_and(|last| last == title));
+    };
+    const IDLE: &str = "Check for updates (v0.5.0)";
+    const CHECKING: &str = "Checking for updates… (v0.5.0)";
+    says("the item to say the running version", IDLE);
+
+    // The channel has this very version: nothing newer.
+    world.releases.publish(OLD, Wrong::Nothing);
+    let before = said().len();
+    world.pick("update");
+    says("the item to say that nothing newer was found", "Up to date (v0.5.0)");
+    assert_eq!(said()[before..], [CHECKING, "Up to date (v0.5.0)"]);
+    // It stays, until the menu is opened: then it is the plain item again.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(said().last().unwrap(), "Up to date (v0.5.0)");
+    world.pick("menu-opened");
+    says("the item to be the plain one after the menu was opened", IDLE);
+    world.pick("menu-opened");
+
+    // A release that does not verify: the check comes to nothing, and
+    // the item does not say "Up to date".
+    world.releases.publish("0.5.1", Wrong::SignedByAStranger);
+    let before = said().len();
+    world.pick("update");
+    wait_for("the check that comes to nothing to be over", Duration::from_secs(60), || said().len() >= before + 2);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(said()[before..], [CHECKING, IDLE]);
+
+    // A release that does: offered, with both versions. Opening the menu
+    // leaves that as it is.
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let before = said().len();
+    world.pick("update");
+    says("the item to offer the update", "Update available: v0.5.1 (v0.5.0 → v0.5.1)");
+    assert_eq!(said()[before..], [CHECKING, "Update available: v0.5.1 (v0.5.0 → v0.5.1)"]);
+    world.pick("menu-opened");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(said().last().unwrap(), "Update available: v0.5.1 (v0.5.0 → v0.5.1)");
+
+    // Picked: applied (no session is open), and the new version's item
+    // says the new version.
+    let before = said().len();
+    world.pick("update");
+    wait_for("the picked update to be applied", Duration::from_secs(120), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
+    world.wait_serving("0.5.1");
+    says("the new version's item to say the new version", "Check for updates (v0.5.1)");
+    assert_eq!(said()[before], "Updating… (v0.5.0 → v0.5.1)");
+    assert!(!said().iter().any(|title| !title.contains("(v0.5.")), "an item without the running version: {:?}", said());
     world.pick("quit");
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
 }
