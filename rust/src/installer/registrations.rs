@@ -72,6 +72,7 @@ pub fn entry_registered(command: &str) -> Option<std::path::PathBuf> {
 
 /// What is registered under the product's name and is not this install's
 /// entry: another install's entry, or the Node version's.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn of_other(value: String, described: String, found: &mut Found) {
     match entry_registered(&value) {
         Some(entry) => found.elsewhere = Some(entry),
