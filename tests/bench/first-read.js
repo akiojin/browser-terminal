@@ -1,7 +1,7 @@
 // How long the first read takes, stage by stage (Issue #124).
 //
 //   node tests/bench/first-read.js startup [--sizes 1,10,100] [--runs 3]
-//   node tests/bench/first-read.js replay  [--sizes 0.25,1,10,100] [--runs 3]
+//   node tests/bench/first-read.js replay  [--plain-sizes 0.25,1,10] [--alt-sizes 0.25,1,10,30] [--runs 3]
 //   node tests/bench/first-read.js all     [--out result.json]
 //
 // It measures the product built in rust/ (`cargo build --release` first;
@@ -42,11 +42,14 @@ const PERSIST_CAP = 256 * 1024; // what the product keeps of a main-screen histo
 
 function args() {
   const a = process.argv.slice(2);
-  const out = { what: a[0] || "all", runs: 3, sizes: null, out: null, server: process.env.BT_BENCH_SERVER || null, work: null, keep: false, headed: false };
+  const out = { what: a[0] || "all", runs: 3, sizes: null, out: null, server: process.env.BT_BENCH_SERVER || null, work: null, keep: false, headed: false, altSizes: null, plainSizes: null, printMinutes: 20 };
   for (let i = 1; i < a.length; i++) {
     const v = () => a[++i];
     if (a[i] === "--runs") out.runs = Number(v());
     else if (a[i] === "--sizes") out.sizes = v().split(",").map(Number);
+    else if (a[i] === "--alt-sizes") out.altSizes = v().split(",").filter(Boolean).map(Number);
+    else if (a[i] === "--plain-sizes") out.plainSizes = v().split(",").filter(Boolean).map(Number);
+    else if (a[i] === "--print-minutes") out.printMinutes = Number(v());
     else if (a[i] === "--out") out.out = v();
     else if (a[i] === "--server") out.server = v();
     else if (a[i] === "--work") out.work = v();
@@ -291,7 +294,7 @@ pump();
 
 // Fill a new session until it has put out `bytes`; answers its id and how
 // long the printing took.
-async function fillSession(server, token, printer, kind, bytes) {
+async function fillSession(server, token, printer, kind, bytes, limitMs) {
   const url = server.base.replace("http", "ws") + `/ws?token=${token}&session=new`;
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
@@ -319,12 +322,45 @@ async function fillSession(server, token, printer, kind, bytes) {
   counting = true;
   t0 = now();
   ws.send(JSON.stringify({ type: "input", data: `node "${printer}" ${kind}\r` }));
+  // While it prints: how long the product takes to answer `GET /sessions`
+  // (asked again 100 ms after each answer), and how fast the output comes
+  // at each tenth of the way.
+  const answers = [];
+  const pace = [];
+  let printing = true, timedOut = false;
+  const asking = (async () => {
+    while (printing) {
+      const a = now();
+      try { await (await fetch(`${server.base}/sessions`, { headers: server.headers })).arrayBuffer(); } catch (e) { /* counted as it took */ }
+      answers.push(now() - a);
+      await sleep(100);
+    }
+  })();
+  const pacing = (async () => {
+    let next = 1, lastAt = t0, lastGot = 0;
+    while (printing) {
+      if (got >= bytes * next / 10 && next <= 10) {
+        const at = now();
+        pace.push({ upto_bytes: got, bytes_per_s: Math.round((got - lastGot) / ((at - lastAt) / 1000)) });
+        lastAt = at; lastGot = got; next++;
+      }
+      await sleep(20);
+    }
+  })();
+  const limit = setTimeout(() => { timedOut = true; if (!stopSent) { stopSent = true; ws.send(JSON.stringify({ type: "input", data: "q" })); } }, limitMs);
   await finished;
+  clearTimeout(limit);
   const took = now() - t0;
+  printing = false;
+  await asking; await pacing;
   await sleep(500);
   ws.close();
   await sleep(300);
-  return { id, printed_bytes: got, print_ms: round(took) };
+  const sorted = answers.slice().sort((a, b) => a - b);
+  return {
+    id, printed_bytes: got, print_ms: round(took), print_stopped_at_the_time_limit: timedOut, pace,
+    list_answers_while_printing: { asked: answers.length, median_ms: median(answers), p95_ms: sorted.length ? round(sorted[Math.floor(sorted.length * 0.95)]) : null, max_ms: sorted.length ? round(sorted[sorted.length - 1]) : null },
+  };
 }
 
 // Runs in the page before its own script: stamps what the socket brings.
@@ -362,7 +398,7 @@ function pageProbe() {
   watch();
 }
 
-async function measureReplay(program, work, browser, scenario, runs) {
+async function measureReplay(program, work, browser, scenario, runs, printLimitMs) {
   const dir = path.join(work, "cfg");
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
@@ -374,8 +410,9 @@ async function measureReplay(program, work, browser, scenario, runs) {
   const server = await startServer(program, dir, { port: await freePort(), token, persist: false, scrollbackBytes: scenario.scrollbackBytes });
   const out = { scenario: scenario.name, kind: scenario.kind, wanted_bytes: scenario.bytes, scrollback_bytes: scenario.scrollbackBytes || PERSIST_CAP, runs: [] };
   try {
-    const filled = await fillSession(server, token, printer, scenario.kind, scenario.bytes);
-    Object.assign(out, { printed_bytes: filled.printed_bytes, print_ms: filled.print_ms });
+    const filled = await fillSession(server, token, printer, scenario.kind, scenario.bytes, printLimitMs);
+    const { id: _id, ...printing } = filled;
+    Object.assign(out, printing);
     for (let run = 0; run < runs; run++) {
       const before = perfLines(dir).filter((l) => l.kind === "bt-replay").length;
       const context = await browser.newContext({ viewport: { width: 1100, height: 720 } });
@@ -416,13 +453,13 @@ async function measureReplay(program, work, browser, scenario, runs) {
   return out;
 }
 
-function replayScenarios(sizes) {
+function replayScenarios(plainSizes, altSizes) {
   const list = [];
-  for (const mb of sizes) {
+  for (const mb of plainSizes) {
     // Plain lines, all of them kept: `scrollback_bytes` set to the size.
     list.push({ name: `plain ${mb} MB`, kind: "plain", bytes: Math.round(mb * MB * 1.05), scrollbackBytes: Math.round(mb * MB) });
   }
-  for (const mb of sizes) {
+  for (const mb of altSizes) {
     // A full-screen program that is still running, with the default
     // `scrollback_bytes`: its span is kept from the entry, however long.
     list.push({ name: `alt (open) ${mb} MB`, kind: "alt", bytes: Math.round(mb * MB), scrollbackBytes: null });
@@ -455,10 +492,11 @@ function report(result) {
   }
   if (result.replay.length) {
     parts.push("replay (median of " + result.runs + " runs, ms)\n" + table(
-      ["scenario", "replay MB", "lines", "server cut", "page ready", "hello", "receive", "read", "paint", "painted at", "long tasks", "heap MB", "print s"],
+      ["scenario", "replay MB", "lines", "server cut", "page ready", "hello", "receive", "read", "paint", "painted at", "long tasks", "heap MB", "print s", "printed MB", "list answer while printing: median", "max"],
       result.replay.map((s) => [s.scenario, round(med(s.runs, "replay_bytes") / MB), med(s.runs, "history_lines"), med(s.runs, "server.cut_ms"),
         med(s.runs, "page_ready_ms"), med(s.runs, "hello_ms"), med(s.runs, "receive_ms"), med(s.runs, "read_ms"), med(s.runs, "paint_ms"), med(s.runs, "painted_ms"),
-        med(s.runs, "long_tasks_ms"), med(s.runs, "js_heap_mb"), round(s.print_ms / 1000)])));
+        med(s.runs, "long_tasks_ms"), med(s.runs, "js_heap_mb"), round(s.print_ms / 1000), round(s.printed_bytes / MB),
+        get(s, "list_answers_while_printing.median_ms"), get(s, "list_answers_while_printing.max_ms")])));
   }
   return parts.join("\n\n");
 }
@@ -477,6 +515,8 @@ async function main() {
     environment: { os: `${os.type()} ${os.release()} ${os.arch()}`, cpu: os.cpus()[0].model.trim(), cores: os.cpus().length, memory_gb: Math.round(os.totalmem() / 1073741824), node: process.version, server: version, server_program: path.basename(path.dirname(program)) },
     startup: [], replay: [],
   };
+  // Kept after every scenario: a run that is cut short leaves what it took.
+  const save = () => { if (opt.out) fs.writeFileSync(opt.out, JSON.stringify(result, null, 2) + "\n"); };
   try {
     const sizes = opt.sizes || (opt.what === "replay" ? [0.25, 1, 10, 100] : [1, 10, 100]);
     // A scenario's store is on disk three times at most (the master, the
@@ -489,6 +529,7 @@ async function main() {
       for (const scenario of startupScenarios(sizes)) {
         process.stderr.write(`startup: ${scenario.name}\n`);
         result.startup.push(await measureStartup(program, work, scenario, opt.runs));
+        save();
       }
     }
     if (opt.what !== "startup") {
@@ -496,10 +537,15 @@ async function main() {
       const browser = await chromium.launch({ channel: process.env.PW_CHANNEL || "chrome", headless: !opt.headed });
       result.environment.browser = `${browser.browserType().name()} ${browser.version()}${opt.headed ? "" : " (headless)"}`;
       try {
-        const replaySizes = opt.sizes || [0.25, 1, 10, 100];
-        for (const scenario of replayScenarios(replaySizes)) {
+        // (Plain lines beyond the default `scrollback_bytes` need the
+        // setting raised to be kept at all; a full-screen program's span
+        // is kept whole with the default.)
+        const plain = opt.plainSizes || opt.sizes || [0.25, 1, 10];
+        const alt = opt.altSizes || opt.sizes || [0.25, 1, 10, 30];
+        for (const scenario of replayScenarios(plain, alt)) {
           process.stderr.write(`replay: ${scenario.name}\n`);
-          result.replay.push(await measureReplay(program, work, browser, scenario, opt.runs));
+          result.replay.push(await measureReplay(program, work, browser, scenario, opt.runs, opt.printMinutes * 60000));
+          save();
         }
       } finally {
         await browser.close();
@@ -507,7 +553,7 @@ async function main() {
     }
   } finally {
     if (!opt.keep) fs.rmSync(work, { recursive: true, force: true });
-    if (opt.out) fs.writeFileSync(opt.out, JSON.stringify(result, null, 2) + "\n");
+    save();
   }
   console.log(JSON.stringify(result.environment));
   console.log(report(result));
