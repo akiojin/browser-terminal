@@ -248,6 +248,11 @@ struct Hello<'a> {
     alive: bool,
     restored: bool,
     cwd: &'a str,
+    /// The size of the replay that follows this hello, in bytes; 0 when
+    /// none follows. The page shows a loading display until it has read
+    /// that much (Issue #119): without the number it cannot tell a replay
+    /// that is still on its way from a session that has nothing to replay.
+    replay_bytes: usize,
 }
 
 /// Control messages, spelled field for field as the Node server writes them.
@@ -1010,6 +1015,7 @@ impl Core {
             alive: session.alive,
             restored: session.restored_replay,
             cwd: &session.cwd,
+            replay_bytes: session.scrollback.len(),
         })));
         // Replay scrollback so a reattached tab restores its screen: the
         // whole buffer as one binary message.
@@ -1938,7 +1944,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test"}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0}}"#
             )
         );
         assert_eq!(id.len(), 8);
@@ -1989,6 +1995,9 @@ mod tests {
         assert_eq!(hello["type"], "session");
         assert_eq!(hello["restored"], false);
         assert_eq!(msgs[1], Outbound::Binary("PS> echo 1\r\n1\r\n日本語\r\n".as_bytes().to_vec()));
+        // The hello says how many bytes of replay follow it (Issue #119).
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
+        assert_eq!(hello["replay_bytes"], replay.len());
         // Not a restored session: no replay_end, ever.
         rig.output(0, b"later");
         assert_eq!(second.drain(), [Outbound::Binary(b"later".to_vec())]);

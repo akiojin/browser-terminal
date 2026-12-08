@@ -1501,5 +1501,73 @@ function splitAfter(s, marker) { // [through marker, rest]
      longMs.toFixed(0) + " ms vs " + shortMs.toFixed(0) + " ms)");
 }
 
+// The loading display (Issue #119): what it says for each state of a load.
+{
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) +
+    "\nreturn { loadingView, loadSize, LOAD_SHOW_MS, LOAD_STALL_MS };")();
+  const base = { phase: "connect", state: "busy", since: 1000, progressAt: 1000, open: false, bytes: 0, done: 0, error: "", note: "", shown: false, updating: false };
+  const steps = (v) => ["connect", "receive", "draw"].map((p) => v.steps[p]).join(",");
+
+  eq(h.loadingView(null, 5000).show, false, "loading: nothing is loading, nothing is shown");
+  // A load that is quick is never announced.
+  eq(h.loadingView(base, 1000 + h.LOAD_SHOW_MS - 1).show, false, "loading: not shown before the threshold");
+  let v = h.loadingView(base, 1000 + h.LOAD_SHOW_MS);
+  eq(v.show, true, "loading: shown from the threshold on");
+  eq(v.state, "busy", "loading: busy");
+  eq(steps(v), "now,todo,todo", "loading: the first step is the one in hand");
+  ok(/Connecting/.test(v.title), "loading: says it is connecting (" + v.title + ")");
+  eq(v.percent, null, "loading: no share while connecting");
+  // Once on show it stays on show, whatever the clock of a new step says.
+  eq(h.loadingView({ ...base, shown: true }, 1001).show, true, "loading: once shown, it stays");
+
+  // The socket is open, the session has not answered yet.
+  v = h.loadingView({ ...base, open: true }, 1500);
+  ok(/waiting for the session/.test(v.title), "loading: connected, waiting for the session (" + v.title + ")");
+
+  // The history is on its way: its size is said, and how long it has taken.
+  v = h.loadingView({ ...base, phase: "receive", bytes: 217088, progressAt: 1300 }, 4400);
+  eq(steps(v), "done,now,todo", "loading: receiving is the second step");
+  ok(/Receiving the history/.test(v.title) && /212 KB/.test(v.title), "loading: the size of the history is said (" + v.title + ")");
+  eq(v.note, "3 s", "loading: the time it has taken so far");
+  eq(v.percent, null, "loading: one message has no share to show");
+
+  // Drawing: the share that has been read.
+  v = h.loadingView({ ...base, phase: "draw", done: 0.456, progressAt: 1900 }, 2000);
+  eq(steps(v), "done,done,now", "loading: drawing is the third step");
+  eq(v.percent, 46, "loading: the share drawn");
+  ok(/46%/.test(v.title), "loading: …said in the title too (" + v.title + ")");
+
+  // Nothing has moved for a long time: it says so, and that is another state.
+  v = h.loadingView({ ...base, phase: "receive", bytes: 5000, progressAt: 2000 }, 2000 + h.LOAD_STALL_MS);
+  eq(v.state, "stalled", "loading: no progress for a long time is a state of its own");
+  ok(/No progress for 8 s/.test(v.note), "loading: …and says for how long (" + v.note + ")");
+  eq(h.loadingView({ ...base, phase: "receive", progressAt: 2000 }, 1999 + h.LOAD_STALL_MS).state, "busy", "loading: not stalled before that");
+  // An update of the server takes its time: that is not a stall.
+  v = h.loadingView({ ...base, updating: true }, 1000 + h.LOAD_STALL_MS * 2);
+  eq(v.state, "busy", "loading: an update is not a stall");
+  ok(/being updated/.test(v.title), "loading: the update is said (" + v.title + ")");
+
+  // A failure: shown at once, with what failed and where.
+  v = h.loadingView({ ...base, phase: "receive", state: "failed", error: "The connection was lost.", note: "Trying again…" }, 1001);
+  eq(v.show, true, "loading: a failure is shown at once");
+  eq(v.state, "failed", "loading: failed");
+  eq(steps(v), "done,failed,todo", "loading: the step that failed is marked");
+  eq(v.title, "The connection was lost.", "loading: what failed");
+  eq(v.note, "Trying again…", "loading: what happens next");
+  eq(v.retry, true, "loading: a failure offers another try");
+  eq(h.loadingView(base, 5000).retry, false, "loading: no button while it is going");
+
+  // Done: every step ticked.
+  v = h.loadingView({ ...base, phase: "draw", state: "done", shown: true }, 3000);
+  eq(v.state, "done", "loading: done");
+  eq(steps(v), "done,done,done", "loading: all steps done");
+
+  eq(h.loadSize(900), "900 bytes", "loading: small sizes in bytes");
+  eq(h.loadSize(262144), "256 KB", "loading: KB");
+  eq(h.loadSize(4 * 1024 * 1024), "4.0 MB", "loading: MB");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
