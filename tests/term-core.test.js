@@ -646,6 +646,77 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(total, Math.floor(98 / 20), "wheelPlan: gesture total matches distance");
 }
 
+// Mouse reports (Issue #112): what is sent for a press, a release and a
+// move, by the tracking mode the app asked for and by the encoding.
+{
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const { mouseTracking, mouseReport } = new Function(html.slice(hBegin, hEnd) +
+    "\nreturn { mouseTracking, mouseReport };")();
+  const modes = (...n) => new Set(n);
+  const ev = (kind, button, col, row, mods = {}) => ({ kind, button, col, row, ...mods });
+  const hex = (str) => [...str].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join(" ");
+
+  eq(mouseTracking(modes()), null, "mouse: no mode, no tracking");
+  eq(mouseTracking(modes(1006)), null, "mouse: ?1006 alone is an encoding, not a request");
+  eq(mouseTracking(modes(1000)), "button", "mouse: ?1000");
+  eq(mouseTracking(modes(1000, 1002)), "drag", "mouse: ?1002 over ?1000");
+  eq(mouseTracking(modes(1000, 1002, 1003, 1006)), "any", "mouse: ?1003 over the others");
+
+  // No tracking mode: nothing, whatever the event.
+  for (const m of [modes(), modes(1006)]) {
+    eq(mouseReport(m, ev("down", 0, 1, 1)), "", "mouse: no tracking, press");
+    eq(mouseReport(m, ev("up", 0, 1, 1)), "", "mouse: no tracking, release");
+    eq(mouseReport(m, ev("move", 0, 1, 1)), "", "mouse: no tracking, drag");
+    eq(mouseReport(m, ev("move", null, 1, 1)), "", "mouse: no tracking, move");
+  }
+
+  // ?1006: the button stays in the release, which ends in "m".
+  for (const track of [1000, 1002, 1003]) {
+    const m = modes(track, 1006);
+    eq(mouseReport(m, ev("down", 0, 12, 5)), "\x1b[<0;12;5M", `mouse: ?${track} SGR left press`);
+    eq(mouseReport(m, ev("up", 0, 12, 5)), "\x1b[<0;12;5m", `mouse: ?${track} SGR left release`);
+    eq(mouseReport(m, ev("down", 1, 1, 1)), "\x1b[<1;1;1M", `mouse: ?${track} SGR middle press`);
+    eq(mouseReport(m, ev("up", 1, 1, 1)), "\x1b[<1;1;1m", `mouse: ?${track} SGR middle release`);
+    eq(mouseReport(m, ev("down", 2, 300, 80)), "\x1b[<2;300;80M", `mouse: ?${track} SGR right press, far cell`);
+    eq(mouseReport(m, ev("up", 2, 300, 80)), "\x1b[<2;300;80m", `mouse: ?${track} SGR right release`);
+  }
+  // The old encoding: three bytes, each +32; a release names no button (3).
+  for (const track of [1000, 1002, 1003]) {
+    const m = modes(track);
+    eq(hex(mouseReport(m, ev("down", 0, 12, 5))), "1b 5b 4d 20 2c 25", `mouse: ?${track} old left press`);
+    eq(hex(mouseReport(m, ev("up", 0, 12, 5))), "1b 5b 4d 23 2c 25", `mouse: ?${track} old release`);
+    eq(hex(mouseReport(m, ev("down", 1, 1, 1))), "1b 5b 4d 21 21 21", `mouse: ?${track} old middle press`);
+    eq(hex(mouseReport(m, ev("down", 2, 1, 1))), "1b 5b 4d 22 21 21", `mouse: ?${track} old right press`);
+    eq(hex(mouseReport(m, ev("up", 2, 1, 1))), "1b 5b 4d 23 21 21", `mouse: ?${track} old right release`);
+  }
+  // Moves: none under ?1000; with a button under ?1002; all under ?1003.
+  eq(mouseReport(modes(1000, 1006), ev("move", 0, 3, 3)), "", "mouse: ?1000 says nothing of a drag");
+  eq(mouseReport(modes(1000, 1006), ev("move", null, 3, 3)), "", "mouse: ?1000 says nothing of a move");
+  eq(mouseReport(modes(1002, 1006), ev("move", 0, 3, 4)), "\x1b[<32;3;4M", "mouse: ?1002 left drag");
+  eq(mouseReport(modes(1002, 1006), ev("move", 2, 3, 4)), "\x1b[<34;3;4M", "mouse: ?1002 right drag");
+  eq(mouseReport(modes(1002, 1006), ev("move", null, 3, 4)), "", "mouse: ?1002 says nothing of a move with no button");
+  eq(mouseReport(modes(1003, 1006), ev("move", 1, 3, 4)), "\x1b[<33;3;4M", "mouse: ?1003 middle drag");
+  eq(mouseReport(modes(1003, 1006), ev("move", null, 3, 4)), "\x1b[<35;3;4M", "mouse: ?1003 move with no button");
+  eq(hex(mouseReport(modes(1002), ev("move", 0, 3, 4))), "1b 5b 4d 40 23 24", "mouse: ?1002 old drag");
+  eq(hex(mouseReport(modes(1003), ev("move", null, 3, 4))), "1b 5b 4d 43 23 24", "mouse: ?1003 old move with no button");
+  // Modifiers: shift 4, alt 8, ctrl 16.
+  eq(mouseReport(modes(1000, 1006), ev("down", 0, 1, 1, { alt: true })), "\x1b[<8;1;1M", "mouse: alt");
+  eq(mouseReport(modes(1000, 1006), ev("down", 0, 1, 1, { ctrl: true })), "\x1b[<16;1;1M", "mouse: ctrl");
+  eq(mouseReport(modes(1000, 1006), ev("down", 2, 1, 1, { shift: true, alt: true, ctrl: true })), "\x1b[<30;1;1M", "mouse: all modifiers");
+  eq(mouseReport(modes(1002, 1006), ev("move", 0, 1, 1, { ctrl: true })), "\x1b[<48;1;1M", "mouse: ctrl drag");
+  eq(hex(mouseReport(modes(1000), ev("up", 0, 1, 1, { ctrl: true }))), "1b 5b 4d 33 21 21", "mouse: old release with ctrl");
+  // The old encoding has one byte per coordinate, and the input is sent
+  // as text: up to cell 95 (byte 127), nothing beyond.
+  eq(hex(mouseReport(modes(1000), ev("down", 0, 95, 95))), "1b 5b 4d 20 7f 7f", "mouse: old encoding, the last cell it can name");
+  eq(mouseReport(modes(1000), ev("down", 0, 96, 1)), "", "mouse: old encoding, a column it cannot name");
+  eq(mouseReport(modes(1000), ev("down", 0, 1, 96)), "", "mouse: old encoding, a row it cannot name");
+  eq(mouseReport(modes(1000, 1006), ev("down", 0, 96, 96)), "\x1b[<0;96;96M", "mouse: ?1006 names the same cell");
+  // Not a button the protocol names.
+  eq(mouseReport(modes(1003, 1006), ev("down", 3, 1, 1)), "", "mouse: a fourth button is not reported");
+  eq(mouseReport(modes(1003, 1006), ev("down", null, 1, 1)), "", "mouse: a press needs a button");
+}
+
 // --- 32. Row mutation versions (render() element-reuse key) -----------------
 // render() reuses a row's DOM element iff the row array is identical and
 // its version is unchanged, so every cell-level mutation path must bump

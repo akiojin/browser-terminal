@@ -1247,6 +1247,46 @@ function planWheelSend(accPx, lineH, maxSteps, gestureStart) {
   if (steps > maxSteps) steps = maxSteps; else if (steps < -maxSteps) steps = -maxSteps;
   return { steps, restPx: accPx - steps * lineH };
 }
+function mouseTracking(modes) {
+  // What the app asked to be told of the mouse (Issue #112): "any" — every
+  // move (?1003); "drag" — moves while a button is held (?1002); "button"
+  // — presses and releases only (?1000); null — nothing. ?1006 alone is
+  // only an encoding: it asks for no reports.
+  return modes.has(1003) ? "any" : modes.has(1002) ? "drag" : modes.has(1000) ? "button" : null;
+}
+function mouseReport(modes, ev) {
+  // The report for one mouse event, as xterm writes it, or "" when the
+  // app's mode does not ask for this event (or the encoding cannot carry
+  // it). `ev`: kind "down" | "up" | "move"; button 0 left, 1 middle,
+  // 2 right, or null for a move with no button held; col/row 1-based;
+  // shift/alt/ctrl the modifiers held.
+  //   code = button (3: no button / a release in the old encoding)
+  //          + 4 shift + 8 alt + 16 ctrl + 32 for a move
+  //   ?1006: ESC [ < code ; col ; row M   (m for a release — the button is kept)
+  //   else : ESC [ M  and three bytes: code+32, col+32, row+32
+  const level = mouseTracking(modes);
+  if (!level) return "";
+  const held = ev.button === 0 || ev.button === 1 || ev.button === 2;
+  if (ev.kind === "move") {
+    if (level === "button") return "";
+    if (level === "drag" && !held) return "";
+  } else if (!held) return "";
+  const sgr = modes.has(1006);
+  let code = ev.kind === "move" ? (held ? ev.button : 3) + 32
+           : ev.kind === "up" && !sgr ? 3
+           : ev.button;
+  if (ev.shift) code += 4;
+  if (ev.alt) code += 8;
+  if (ev.ctrl) code += 16;
+  if (sgr) return "\x1b[<" + code + ";" + ev.col + ";" + ev.row + (ev.kind === "up" ? "m" : "M");
+  // One byte per coordinate. Input travels to the server as text (UTF-8),
+  // so only the bytes below 128 arrive as the single byte the app reads:
+  // a cell beyond 95 cannot be named in this encoding, and nothing is
+  // sent for it (xterm's own limit is 223, where its bytes run out; an
+  // app that wants the whole of a wide screen asks for ?1006).
+  if (ev.col > 95 || ev.row > 95) return "";
+  return "\x1b[M" + String.fromCharCode(code + 32, ev.col + 32, ev.row + 32);
+}
 class SyncScan {
   // Incremental scan of the not-yet-fed output stream for ?2026
   // synchronized-update blocks. The receive path batches output before
@@ -2097,6 +2137,7 @@ function showScreen(id) {
   }
   term.sbAdded = 0;
   wheelAcc = 0; localWheelAcc = 0;
+  dropMouse(); // a press reported to the leaving session's program is not this one's
   renderNow();
 }
 function forgetScreens(open) {
@@ -2952,6 +2993,85 @@ document.addEventListener("copy", (e) => {
   // After a copy, clear the selection so the next Ctrl-C is SIGINT again.
   setTimeout(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }, 0);
 });
+// --- mouse reports (Issue #112) ---------------------------------------------
+// A program that asked for mouse reports (?1000 / ?1002 / ?1003) is told
+// of presses, releases and moves over the terminal, in the encoding it
+// asked for, as other terminals do — so what it draws can be clicked.
+// Without such a request, and with Shift held (the terminals' convention),
+// the mouse is the page's own: it selects text to copy. So is it while the
+// view is scrolled back into history: what is under the pointer then is
+// not the program's screen.
+function pointerCell(e) {
+  // The cell under the pointer, 1-based, kept inside the screen.
+  const rect = termEl.getBoundingClientRect();
+  const cs = getComputedStyle(termEl);
+  const x = e.clientX - rect.left - (parseFloat(cs.paddingLeft) || 0);
+  const y = e.clientY - rect.top - (parseFloat(cs.paddingTop) || 0);
+  return { col: Math.max(1, Math.min(term.cols, Math.floor(x / charW) + 1)),
+           row: Math.max(1, Math.min(term.rows, Math.floor(y / lineH) + 1)) };
+}
+let mouseHeld = null;      // the button whose press was reported: its release is owed
+let mouseLastCell = "";    // the cell of the last report: a move inside it says nothing new
+function mouseForApp(e) {
+  return !e.shiftKey && viewOffset === 0 && mouseTracking(term.mouseModes) !== null;
+}
+function reportMouse(kind, button, e) {
+  const cell = pointerCell(e);
+  const key = cell.col + ";" + cell.row;
+  if (kind === "move" && key === mouseLastCell) return;
+  mouseLastCell = key;
+  // Shift never reaches the app from here: with Shift the mouse is the page's.
+  const seq = mouseReport(term.mouseModes, { kind, button, col: cell.col, row: cell.row,
+    shift: false, alt: e.altKey || e.metaKey, ctrl: e.ctrlKey });
+  if (seq) sendInput(seq);
+}
+function dropMouse() { mouseHeld = null; mouseLastCell = ""; }
+termwrap.addEventListener("mousedown", (e) => {
+  // Shift + drag selects text while the program has the mouse. A browser
+  // takes a Shift press as "extend the selection to here", and with no
+  // selection to extend nothing would be selected: the selection is
+  // started here, at the press, for the drag to extend.
+  if (e.button === 0 && e.shiftKey && mouseTracking(term.mouseModes) !== null && !sbtrack.contains(e.target)) {
+    const sel = window.getSelection();
+    if (sel && sel.isCollapsed) {
+      const pos = document.caretPositionFromPoint ? document.caretPositionFromPoint(e.clientX, e.clientY) : null;
+      const range = !pos && document.caretRangeFromPoint ? document.caretRangeFromPoint(e.clientX, e.clientY) : null;
+      const node = pos ? pos.offsetNode : range ? range.startContainer : null;
+      if (node && termEl.contains(node)) sel.collapse(node, pos ? pos.offset : range.startOffset);
+    }
+    return;
+  }
+  if (e.button > 2 || mouseHeld !== null || !mouseForApp(e)) return;
+  // The press is the program's: it starts no selection, no autoscroll,
+  // and a selection left on the screen goes, as after any click.
+  e.preventDefault();
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) sel.removeAllRanges();
+  ime.focus({ preventScroll: true });
+  mouseHeld = e.button;
+  mouseLastCell = "";
+  reportMouse("down", e.button, e);
+});
+// The move and the release are followed over the whole window: a drag
+// that leaves the terminal still ends where the button is let go.
+window.addEventListener("mousemove", (e) => {
+  if (mouseHeld !== null) {
+    if (mouseTracking(term.mouseModes) === null) { dropMouse(); return; } // the program stopped listening
+    reportMouse("move", mouseHeld, e);
+  } else if (e.buttons === 0 && termwrap.contains(e.target) && !sbtrack.contains(e.target) && mouseForApp(e)) {
+    reportMouse("move", null, e);
+  }
+});
+window.addEventListener("mouseup", (e) => {
+  if (mouseHeld === null || e.button !== mouseHeld) return;
+  const button = mouseHeld;
+  dropMouse();
+  if (mouseTracking(term.mouseModes) !== null) { e.preventDefault(); reportMouse("up", button, e); }
+});
+window.addEventListener("blur", dropMouse);
+// The right button is the program's too: no browser menu over it.
+termwrap.addEventListener("contextmenu", (e) => { if (mouseHeld !== null || mouseForApp(e)) e.preventDefault(); });
+
 // --- wheel forwarding -------------------------------------------------------
 // A mouse-reporting app repaints its viewport as it consumes wheel
 // steps, so forwarding is paced — but the pacing must not become the
@@ -3033,7 +3153,7 @@ termwrap.addEventListener("wheel", (e) => {
   // When the app has mouse reporting on (full-screen TUIs such as Codex),
   // the alt screen accumulates no local scrollback, so local scrolling is a
   // no-op. Forward the wheel to the app instead, like other terminals do.
-  // Clicks/selection stay local to preserve bt's copy behaviour.
+  // (Presses and moves go the same way: see the mouse reports above.)
   if (!e.shiftKey && term.mouseModes.size > 0) {
     const now = performance.now();
     const gestureStart = now - lastWheelAt > WHEEL_GESTURE_IDLE_MS;
@@ -3041,9 +3161,8 @@ termwrap.addEventListener("wheel", (e) => {
     wheelAcc += e.deltaMode === 1 ? e.deltaY * lineH
               : e.deltaMode === 2 ? e.deltaY * lineH * term.rows
               : e.deltaY;
-    const rect = termwrap.getBoundingClientRect();
-    wheelCol = Math.max(1, Math.min(term.cols, Math.floor((e.clientX - rect.left) / charW) + 1));
-    wheelRow = Math.max(1, Math.min(term.rows, Math.floor((e.clientY - rect.top) / lineH) + 1));
+    const cell = pointerCell(e);
+    wheelCol = cell.col; wheelRow = cell.row;
     const plan = planWheelSend(wheelAcc, lineH, WHEEL_EVENT_CAP, gestureStart);
     wheelAcc = plan.restPx;
     if (plan.steps !== 0) sendWheelSteps(plan.steps);
