@@ -18,7 +18,9 @@
 //! * [`probe`] — step 3: the Rust version started for a look at the store,
 //!   changing nothing;
 //! * [`registrations`] — what is registered for the login, looked at
-//!   directly, in every form the Node version can have used.
+//!   directly, in every form the Node version can have used;
+//! * [`upgrade`] — an install of another version of the Rust product:
+//!   what the installer finds there and says (FR-19 – FR-25).
 //!
 //! Nothing here changes the Node version's files (FR-17) or writes into
 //! the config directory.
@@ -32,6 +34,7 @@ pub mod progress;
 pub mod quiet;
 pub mod registrations;
 pub mod run;
+pub mod upgrade;
 
 #[cfg(test)]
 pub(crate) mod testing {

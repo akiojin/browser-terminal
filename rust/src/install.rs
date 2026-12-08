@@ -128,7 +128,9 @@ impl ProbeReport {
 /// all: a temporary file, then a rename) and to stdout. Starts nothing,
 /// reads no config, changes nothing else.
 pub fn answer_probe(file: &Path) -> std::io::Result<()> {
-    let report = ProbeReport { product_version: crate::VERSION.to_string(), launch: LaunchInfo::from_env() };
+    // (The version this build calls itself: in a release build the crate's;
+    // a debug build may carry another — `update::build::version`.)
+    let report = ProbeReport { product_version: crate::update::build::version().to_string(), launch: LaunchInfo::from_env() };
     let text = report.to_text();
     let mut temp = file.as_os_str().to_owned();
     temp.push(format!(".{}.tmp", std::process::id()));
@@ -158,7 +160,28 @@ pub fn probe_entry(entry: &Path, timeout: Duration) -> Result<ProbeReport, Strin
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let unique = format!("bt-launch-probe-{}-{nanos}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
     let report = std::env::temp_dir().join(unique);
-    let result = probe_into(entry, &report, timeout);
+    let result = probe_into(entry, &report, timeout).and_then(|answer| {
+        let expected = entry.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        match &answer.launch {
+            Some(launch) if launch.entry == expected => Ok(answer),
+            Some(launch) => Err(format!("the product was started by the entry {:?}, not {expected:?}", launch.entry)),
+            None => Err("the product answered, but not through a launcher".to_string()),
+        }
+    });
+    let _ = std::fs::remove_file(&report);
+    result
+}
+
+/// Start the product file `product` itself in probe mode — through no
+/// entry — and return which version it says it is. This is how the
+/// installer asks a version that is installed and not running what it is
+/// (BT-007 FR-19): probe mode starts nothing and writes nothing but the
+/// answer.
+pub fn probe_product(product: &Path, timeout: Duration) -> Result<String, String> {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let report = std::env::temp_dir().join(format!("bt-product-probe-{}-{nanos}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let result = probe_into(product, &report, timeout).map(|answer| answer.product_version);
     let _ = std::fs::remove_file(&report);
     result
 }
@@ -208,12 +231,7 @@ fn probe_into(entry: &Path, report: &Path, timeout: Duration) -> Result<ProbeRep
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let expected = entry.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    match &answer.launch {
-        Some(launch) if launch.entry == expected => Ok(answer),
-        Some(launch) => Err(format!("the product was started by the entry {:?}, not {expected:?}", launch.entry)),
-        None => Err("the product answered, but not through a launcher".to_string()),
-    }
+    Ok(answer)
 }
 
 // ---- housekeeping at start ----

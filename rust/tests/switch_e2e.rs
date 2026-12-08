@@ -973,8 +973,20 @@ fn a_product_that_is_not_this_installs_is_never_ended() {
     // The same machine (config, port), another install directory.
     let elsewhere = world.root.join("another install");
     let other = world.versioned("0.2.0");
-    let ran = Command::new(&other).arg("install").arg("--dir").arg(&elsewhere).arg("--no-autostart").envs(world.env()).stdin(Stdio::null()).output().unwrap();
-    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    let install_elsewhere = || {
+        let ran = Command::new(&other).arg("install").arg("--dir").arg(&elsewhere).arg("--no-autostart").envs(world.env()).stdin(Stdio::null()).output().unwrap();
+        (ran.status.code(), format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)))
+    };
+    // While the login starts the first install's entry, a second install
+    // is refused — and that entry is not called the Node version.
+    let (code, said) = install_elsewhere();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("the login starts browser-terminal from another install") && said.contains("Nothing was changed."), "{said}");
+    assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
+    assert!(!elsewhere.exists(), "nothing was placed");
+    registry::remove(&world.place()).unwrap();
+    let (code, said) = install_elsewhere();
+    assert_eq!(code, Some(0), "{said}");
     let pid = world.wait_serving("0.2.0");
 
     let (code, said) = world.install(&["--yes"], &[]);

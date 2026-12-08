@@ -52,6 +52,31 @@ pub struct Found {
     pub node: Vec<String>,
     /// The fixed entry of this install is registered.
     pub entry: bool,
+    /// The fixed entry of ANOTHER install is registered: the Rust
+    /// version, somewhere else — not the Node version (Issue #127).
+    pub elsewhere: Option<std::path::PathBuf>,
+}
+
+/// The fixed entry what is registered starts, if it starts one: the
+/// program is named as the entry the login uses is (`btw.exe`; elsewhere
+/// `bt`), and it is the whole of the command. The Node version registers
+/// a script host or `node` with a script, never this.
+pub fn entry_registered(command: &str) -> Option<std::path::PathBuf> {
+    let command = command.trim();
+    let program = command.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).filter(|inner| !inner.contains('"')).unwrap_or(command);
+    let path = Path::new(program);
+    let entry = if cfg!(windows) { "btw.exe" } else { "bt" };
+    let named = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| if cfg!(windows) { name.eq_ignore_ascii_case(entry) } else { name == entry });
+    (named && path.is_absolute()).then(|| path.to_path_buf())
+}
+
+/// What is registered under the product's name and is not this install's
+/// entry: another install's entry, or the Node version's.
+fn of_other(value: String, described: String, found: &mut Found) {
+    match entry_registered(&value) {
+        Some(entry) => found.elsewhere = Some(entry),
+        None => found.node.push(described),
+    }
 }
 
 impl Found {
@@ -66,7 +91,10 @@ fn of_run_value(status: autostart::Status, found: &mut Found) {
     match status {
         autostart::Status::Off => {}
         autostart::Status::On => found.entry = true,
-        autostart::Status::Other(value) => found.node.push(format!("the Run value {:?} holds {value}", autostart::VALUE_NAME)),
+        autostart::Status::Other(value) => {
+            let described = format!("the Run value {:?} holds {value}", autostart::VALUE_NAME);
+            of_other(value, described, found)
+        }
     }
 }
 
@@ -110,7 +138,10 @@ pub fn inspect(place: &Place, install: &Path, task: &str) -> Result<Found, Strin
         match autostart::status(place, install)? {
             autostart::Status::Off => {}
             autostart::Status::On => found.entry = true,
-            autostart::Status::Other(program) => found.node.push(format!("the LaunchAgent {:?} starts {program}", autostart::VALUE_NAME)),
+            autostart::Status::Other(program) => {
+                let described = format!("the LaunchAgent {:?} starts {program}", autostart::VALUE_NAME);
+                of_other(program, described, &mut found)
+            }
         }
         let older = server_agent_file(place);
         match std::fs::symlink_metadata(&older) {
@@ -218,7 +249,33 @@ mod macos_tests {
         // This install's entry — under the same label.
         registry::remove(&fixture.place).unwrap();
         autostart::set(&fixture.place, &fixture.install, true).unwrap();
-        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true });
+        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true, elsewhere: None });
+
+        // Another install's entry — the Rust version somewhere else, not
+        // the Node version (Issue #127).
+        registry::remove(&fixture.place).unwrap();
+        let other = fixture.root.join("another install");
+        autostart::set(&fixture.place, &other, true).unwrap();
+        let found = fixture.inspect();
+        assert!(!found.node_registered() && !found.entry, "{found:?}");
+        assert_eq!(found.elsewhere.as_deref().and_then(|entry| entry.parent()), Some(other.as_path()), "{found:?}");
+    }
+
+    #[test]
+    fn a_registered_command_is_an_entry_only_if_it_is_nothing_but_the_entry() {
+        let entry = if cfg!(windows) { r"C:\Users\x y\AppData\Local\browser-terminal\btw.exe" } else { "/Users/x y/.local/share/browser-terminal/bt" };
+        assert_eq!(entry_registered(entry).as_deref(), Some(Path::new(entry)));
+        assert_eq!(entry_registered(&format!("\"{entry}\"")).as_deref(), Some(Path::new(entry)));
+        for node in [
+            r#"wscript.exe "C:\Users\x\AppData\Roaming\browser-terminal\start-browser-terminal.vbs""#,
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node /Users/x/browser-terminal/src/tray.js",
+            "btw.exe",
+            "bt",
+            "",
+        ] {
+            assert_eq!(entry_registered(node), None, "{node}");
+        }
     }
 
     #[test]
@@ -241,7 +298,7 @@ mod macos_tests {
         assert_eq!(moved, aside.join("com.akiojin.browser-terminal.plist"));
         assert_eq!(std::fs::read_to_string(&moved).unwrap(), text);
         assert!(!older.exists());
-        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true });
+        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true, elsewhere: None });
         // The entry's agent and the renamed copy are where they were.
         assert!(fixture.agents().join("com.browser-terminal.plist").is_file());
         assert!(fixture.agents().join("com.browser-terminal.plist.disabled").is_file());
@@ -301,12 +358,18 @@ mod tests {
 
         // This install's entry — which the Node version would call its own.
         autostart::set(&fixture.place, &fixture.install, true).unwrap();
-        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true });
+        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true, elsewhere: None });
 
         // Another install's entry is not this one's.
         registry::write(&fixture.place, r#""C:\elsewhere\btw.exe""#).unwrap();
         let other = fixture.inspect();
-        assert!(other.node_registered() && !other.entry, "{other:?}");
+        // (Nor the Node version's: Issue #127.)
+        assert!(!other.node_registered() && !other.entry, "{other:?}");
+        assert_eq!(other.elsewhere.as_deref(), Some(Path::new(r"C:\elsewhere\btw.exe")), "{other:?}");
+        assert_eq!(entry_registered(r"C:\elsewhere\BTW.EXE").as_deref(), Some(Path::new(r"C:\elsewhere\BTW.EXE")));
+        for node in [r#"wscript.exe "C:\x\start-browser-terminal.vbs""#, r#""C:\Program Files\nodejs\node.exe" "C:\x\src\tray.js""#, "btw.exe", ""] {
+            assert_eq!(entry_registered(node), None, "{node}");
+        }
     }
 
     #[test]

@@ -2,13 +2,20 @@
 //! itself (BT-007 FR-1, FR-2).
 //!
 //! ```text
-//! browser-terminal install [--dir <install>] [--no-autostart] [--no-start]
+//! browser-terminal install [--dir <install>] [--no-autostart] [--no-start] [--yes]
 //! browser-terminal install [--dir <install>] --from-node <tree> [--node <node>] [--yes]
 //! ```
 //!
 //! Without `--from-node`: a first install. The entries, the product in a
 //! slot and the selection record are placed, the fixed entry is registered
 //! for the login, and the product is started through it.
+//!
+//! Without `--from-node`, where an install of another version of the Rust
+//! product is: that install is brought up to this version ([`bring_up`],
+//! FR-19 – FR-25) — this product into a free slot, the selection record
+//! replaced as an update's commit replaces it, the version that serves
+//! stopped (its sessions shown, and the user's consent asked: `--yes`
+//! gives it), this version started. What cannot be started is taken back.
 //!
 //! With `--from-node`: the switch from the Node version whose tree is
 //! named — the seven steps of FR-9, in [`steps`]. The config directory is
@@ -27,12 +34,15 @@ use super::registrations::{self, Found};
 use super::{backup, embedded, place, probe, quiet};
 use crate::autostart::{self, Place};
 use crate::update::process::{self, ProcessId};
-use crate::update::{local, now_ms, verdict};
+use super::upgrade;
+use crate::update::{local, lock, now_ms, permit, verdict};
 use crate::{config, install, store};
+use bt_install::layout;
+use bt_install::selection::{self, Selection, Slot};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "usage: browser-terminal install [--dir <install directory>] [--no-autostart] [--no-start]\n       \
+pub const USAGE: &str = "usage: browser-terminal install [--dir <install directory>] [--no-autostart] [--no-start] [--yes]\n       \
                          browser-terminal install [--dir <install directory>] --from-node <tree of the Node version> [--node <node program>] [--yes]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +50,8 @@ pub struct Options {
     pub dir: PathBuf,
     pub from_node: Option<PathBuf>,
     pub node: PathBuf,
-    /// The consent FR-10 asks for was given on the command line.
+    /// The consent FR-10 (the switch) and FR-21 (an install brought up)
+    /// ask for was given on the command line.
     pub yes: bool,
     pub autostart: bool,
     pub start: bool,
@@ -83,8 +94,8 @@ pub fn parse(args: &[String], default_dir: PathBuf) -> Result<Options, String> {
     if options.from_node.is_some() && !(options.autostart && options.start) {
         return Err("--no-autostart and --no-start do not go with --from-node: the switch ends with the Rust version serving and registered".to_string());
     }
-    if options.from_node.is_none() && (node_given || options.yes) {
-        return Err("--node and --yes go with --from-node".to_string());
+    if options.from_node.is_none() && node_given {
+        return Err("--node goes with --from-node".to_string());
     }
     Ok(options)
 }
@@ -133,24 +144,62 @@ impl Machine {
         self.config_file.parent().map(Path::to_path_buf).unwrap_or_default()
     }
 
-    /// Who answers on the configured port.
-    fn who(&self) -> Who {
-        let Ok(loaded) = config::load_existing(&self.config_file) else { return Who::Nobody };
-        let address = local::address(&loaded.cfg.bind, loaded.cfg.port);
-        match local::request(&address, "GET", "/version", &loaded.cfg.token, None, Duration::from_secs(3)) {
+    /// Where the configured port is reached, and the token.
+    fn address(&self) -> Option<(String, String)> {
+        let loaded = config::load_existing(&self.config_file).ok()?;
+        Some((local::address(&loaded.cfg.bind, loaded.cfg.port), loaded.cfg.token))
+    }
+
+    /// What answers on the configured port says of itself.
+    fn answerer(&self) -> Answerer {
+        let Some((address, token)) = self.address() else { return Answerer::Nobody };
+        match local::request(&address, "GET", "/version", &token, None, Duration::from_secs(3)) {
             Ok(reply) => {
                 let answer = reply.json().filter(|_| reply.status == 200);
-                let ours = answer.as_ref().and_then(|a| a["version"].as_str()) == Some(crate::update::build::version());
-                match answer.as_ref().and_then(|a| a["pid"].as_u64()) {
-                    Some(pid) if ours => Who::Rust(pid as u32),
-                    _ => Who::Other,
+                let version = answer.as_ref().and_then(|a| a["version"].as_str());
+                match (version, answer.as_ref().and_then(|a| a["pid"].as_u64())) {
+                    (Some(version), Some(pid)) => Answerer::Product { pid: pid as u32, version: version.to_string() },
+                    _ => Answerer::Stranger,
                 }
             }
             // Something that listens and does not answer is still somebody.
             Err(_) => match std::net::ToSocketAddrs::to_socket_addrs(&address).ok().and_then(|mut found| found.next()) {
-                Some(target) if std::net::TcpStream::connect_timeout(&target, Duration::from_secs(3)).is_ok() => Who::Other,
-                _ => Who::Nobody,
+                Some(target) if std::net::TcpStream::connect_timeout(&target, Duration::from_secs(3)).is_ok() => Answerer::Stranger,
+                _ => Answerer::Nobody,
             },
+        }
+    }
+
+    /// Who answers on the configured port.
+    fn who(&self) -> Who {
+        match self.answerer() {
+            Answerer::Nobody => Who::Nobody,
+            Answerer::Product { pid, version } if version == crate::update::build::version() => Who::Rust(pid),
+            _ => Who::Other,
+        }
+    }
+
+    /// Who answers on the configured port, seen from the install in
+    /// `dir`: its own product — the process that answers runs, as the
+    /// system says, from one of its slots — or not (FR-20).
+    fn serving(&self, dir: &Path) -> Serving {
+        match self.answerer() {
+            Answerer::Nobody => Serving::Nobody,
+            Answerer::Stranger => Serving::Stranger,
+            Answerer::Product { pid, version } => {
+                // The process is named by pid and creation time, and the
+                // file is asked for between two looks at that time: the
+                // number has not gone to another process meanwhile.
+                let created = process::created_at(pid);
+                let image = process::image_path(pid);
+                let slot = image.as_deref().and_then(|image| upgrade::slot_of(image, dir));
+                match (created, slot) {
+                    (Some(created), Some(slot)) if process::created_at(pid) == Some(created) => {
+                        Serving::Ours { process: ProcessId { pid, created }, version, slot }
+                    }
+                    _ => Serving::Elsewhere { pid, version, image },
+                }
+            }
         }
     }
 
@@ -168,6 +217,29 @@ impl Machine {
         let (who, found) = (self.who(), self.registered(dir)?);
         Ok(Seen { node_running: who == Who::Other, rust_serving: matches!(who, Who::Rust(_)), node_registered: found.node_registered(), entry_registered: found.entry })
     }
+}
+
+/// What answers on the configured port, by what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Answerer {
+    Nobody,
+    /// It answers `/version` to the config's token with a version and a
+    /// process: a Rust product, by its own word.
+    Product { pid: u32, version: String },
+    /// Anything else: the Node version (which names no process), or
+    /// something that only listens.
+    Stranger,
+}
+
+/// What answers on the configured port, seen from one install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Serving {
+    Nobody,
+    /// The product of this install, running from `slot`.
+    Ours { process: ProcessId, version: String, slot: Slot },
+    /// A Rust product by its own word, but not of this install.
+    Elsewhere { pid: u32, version: String, image: Option<PathBuf> },
+    Stranger,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,26 +388,33 @@ fn start_apart(_dir: &Path, entry: &Path) -> Result<(), String> {
 /// Ready (it answers on the configured port, as this version) and Stable
 /// (the same process still does a while later). Returns its pid.
 fn start_rust(dir: &Path, machine: &Machine) -> Result<u32, String> {
+    start_version(dir, machine, crate::update::build::version())
+}
+
+/// Start what the selection record names through the fixed entry and see
+/// it Ready and Stable as `version`. Returns its pid.
+fn start_version(dir: &Path, machine: &Machine, version: &str) -> Result<u32, String> {
     let entry = start_entry(dir);
     // What is started lives on after the installer, whoever started the
     // installer and whatever ends it.
     start_apart(dir, &entry)?;
     let timing = verdict::TIMING;
+    let serves = || match machine.answerer() {
+        Answerer::Product { pid, version: found } if found == version => Some(pid),
+        _ => None,
+    };
     let mut pid = 0;
-    let ready = until(Duration::from_millis(timing.ready_within_ms), Duration::from_millis(200), || match machine.who() {
-        Who::Rust(found) => {
-            pid = found;
-            true
-        }
-        _ => false,
+    let ready = until(Duration::from_millis(timing.ready_within_ms), Duration::from_millis(200), || {
+        pid = serves().unwrap_or(0);
+        pid != 0
     });
     if !ready {
-        return Err(format!("the Rust version did not answer on the configured port within {} s", timing.ready_within_ms / 1000));
+        return Err(format!("version {version} did not answer on the configured port within {} s", timing.ready_within_ms / 1000));
     }
     std::thread::sleep(Duration::from_millis(timing.stable_after_ms));
-    match machine.who() {
-        Who::Rust(still) if still == pid => Ok(pid),
-        _ => Err("the Rust version answered and then stopped answering".to_string()),
+    match serves() {
+        Some(still) if still == pid => Ok(pid),
+        _ => Err(format!("version {version} answered and then stopped answering")),
     }
 }
 
@@ -345,6 +424,9 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
     // Before anything is changed.
     if cfg!(any(windows, target_os = "macos")) {
         let found = machine.registered(&options.dir)?;
+        if let Some(other) = &found.elsewhere {
+            return Err(upgrade::registered_elsewhere(other, &options.dir));
+        }
         if found.node_registered() {
             return Err(format!(
                 "the Node version is registered for the login ({}); switch from it with --from-node <its tree>. Nothing was changed.",
@@ -352,8 +434,27 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
             ));
         }
     }
-    if options.start && machine.who() == Who::Other {
-        return Err("something else answers on the configured port (the Node version? then switch with --from-node <its tree>). Nothing was changed.".to_string());
+    // Who answers on the port is looked at only where something is to be
+    // started. What answers and is not this install's product is never
+    // ended, and what is said about it fits what it is (FR-20, FR-25).
+    let serving = if options.start { machine.serving(&options.dir) } else { Serving::Nobody };
+    match &serving {
+        Serving::Stranger => return Err(upgrade::stranger(&machine.address().map(|(address, _)| address).unwrap_or_default())),
+        Serving::Elsewhere { pid, version, image } => return Err(upgrade::elsewhere(version, *pid, image.as_deref(), &options.dir)),
+        Serving::Nobody | Serving::Ours { .. } => {}
+    }
+    // An install of another version of this product is brought up to this
+    // one (FR-19): its confirmed slot holds another file, or — a run that
+    // was cut off after the record was replaced — another version of it
+    // still serves.
+    if let Ok(record) = selection::read(&options.dir) {
+        let this = std::env::current_exe().map_err(|e| format!("this program's own file cannot be found: {e}"))?;
+        let confirmed = layout::product_path(&options.dir, record.confirmed());
+        let placed = confirmed.is_file() && place::same_bytes(&this, &confirmed).map_err(|e| format!("cannot compare with {}: {e}", confirmed.display()))?;
+        let another_serves = matches!(&serving, Serving::Ours { version, .. } if version != crate::update::build::version());
+        if (confirmed.is_file() && !placed) || another_serves {
+            return bring_up(options, machine, record, &this, placed, serving);
+        }
     }
 
     let placed = place_install(&options.dir)?;
@@ -374,6 +475,260 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
         say(format!("not started; start it with {}", start_entry(&options.dir).display()));
     }
     Ok(())
+}
+
+// ---- an install of another version, brought up (FR-19 – FR-25) ----
+
+/// The sessions the product on the port serves, by the names the user
+/// knows them by.
+fn sessions_served(machine: &Machine) -> Result<Vec<String>, String> {
+    let (address, token) = machine.address().ok_or("the config cannot be read")?;
+    let reply = local::request(&address, "GET", "/sessions", &token, None, Duration::from_secs(5)).map_err(|e| format!("the sessions cannot be asked for: {e}"))?;
+    let list = reply.json().filter(|_| reply.status == 200).ok_or_else(|| format!("the sessions cannot be asked for (status {})", reply.status))?;
+    let name = |session: &serde_json::Value| session["user_name"].as_str().or(session["name"].as_str()).unwrap_or("?").to_string();
+    Ok(list.as_array().map(|sessions| sessions.iter().map(name).collect()).unwrap_or_default())
+}
+
+/// FR-21: the sessions, what can be lost, and the consent.
+fn consent_to_restart(options: &Options, running: &str, sessions: &[String]) -> Result<(), String> {
+    let new = crate::update::build::version();
+    println!();
+    println!("Version {running} will be stopped now and version {new} started in its place. Its shells end with it:");
+    println!("{} session(s) will be restored by version {new} as tabs with a fresh shell each, with their history.", sessions.len());
+    for name in sessions {
+        println!("  - {name}");
+    }
+    if cfg!(windows) {
+        println!("On Windows version {running} is stopped without a final save. The installer waits until the store has");
+        println!("not been written for {} s and keeps a copy of it, but what changes between the last save and the", quiet::QUIET_FOR.as_secs());
+        println!("stop is lost: the last lines of output, a change of working directory, a renamed session.");
+    } else {
+        println!("Version {running} saves once more when it is told to stop. The installer waits until the store has");
+        println!("not been written for {} s and keeps a copy of it first.", quiet::QUIET_FOR.as_secs());
+    }
+    println!("Leave the sessions alone until the installer is done.");
+    if options.yes {
+        return Ok(());
+    }
+    print!("Type yes to stop version {running} and start version {new}: ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if answer.trim() == "yes" {
+        Ok(())
+    } else {
+        Err(format!("not confirmed; version {running} was not stopped and serves on (give the consent with --yes, or type yes)"))
+    }
+}
+
+/// Stop this install's product — exactly the process that was seen to
+/// answer — and see the port free. Unix: it is told to end and saves once
+/// more; one that does not end is ended. Windows: it is ended outright
+/// (there is no way to tell a product without a console to end).
+fn stop_ours(running: &ProcessId, version: &str, machine: &Machine) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if running.is_running() {
+            // SAFETY: a signal to the process that was just seen to be
+            // the one meant.
+            unsafe { libc::kill(running.pid as libc::pid_t, libc::SIGTERM) };
+        }
+        if !until(Duration::from_secs(30), Duration::from_millis(100), || !running.is_running()) {
+            say(format!("version {version} (pid {}) did not end within 30 s of being told to; it is ended", running.pid));
+        }
+    }
+    if !running.kill() {
+        return Err(format!("version {version} (pid {}) could not be stopped", running.pid));
+    }
+    if !until(Duration::from_secs(30), Duration::from_millis(250), || machine.answerer() == Answerer::Nobody && machine.port_is_free()) {
+        return Err(format!("version {version} (pid {}) is stopped, but the port is still held after 30 s", running.pid));
+    }
+    Ok(())
+}
+
+/// The store, copied once it has stopped changing (as before the Node
+/// version is stopped: FR-10, 2 and 3).
+fn keep_store(dir: &Path, machine: &Machine, name: &str) -> Result<backup::Backup, String> {
+    let store_file = store::store_path(&machine.config_dir());
+    let needed = debug_env("BT_DEBUG_SWITCH_QUIET_MS").and_then(|ms| ms.parse().ok()).map(Duration::from_millis).unwrap_or(quiet::QUIET_FOR);
+    let mut attempt = 0;
+    let copied = loop {
+        attempt += 1;
+        let settled = quiet::wait(&store_file, needed, Duration::from_secs(120), Duration::from_millis(100)).map_err(|e| e.to_string())?;
+        let into = dir.join("backups").join(format!("{name}-{}-{attempt}", now_ms()));
+        let copied = backup::take(&machine.config_dir(), &into).map_err(|e| e.to_string());
+        match copied {
+            Ok(copied) if quiet::stamp(&store_file).ok() == Some(settled) => break copied,
+            _ if attempt < 5 => {
+                let _ = std::fs::remove_dir_all(&into);
+            }
+            Ok(_) => return Err("the store kept being written while it was copied".to_string()),
+            Err(why) => return Err(why),
+        }
+    };
+    say(format!("the store is copied to {} ({})", copied.dir.display(), if copied.files.is_empty() { "there was none".to_string() } else { copied.files.join(", ") }));
+    Ok(copied)
+}
+
+/// Bring the install in `options.dir` — of another version of this
+/// product — up to this version (FR-19 – FR-25).
+///
+/// * `record`: the selection record as it is;
+/// * `placed`: its confirmed slot holds this very product already (a run
+///   before this one replaced the record and was cut off);
+/// * `serving`: who answers on the port — nobody, or this install's
+///   product (anything else was refused before).
+///
+/// In order: (1) the versions — up only; nobody on trial; (2) this
+/// product into a free slot, and a look at the store through it; (3) the
+/// consent, if a version serves that is to be stopped; (4) a copy of the
+/// store; (5) the record replaced: confirmed = the new slot, previous =
+/// the slot of the version before — the way back; (6) the version that
+/// serves stopped; (7) this version started through the fixed entry, and
+/// seen Ready and Stable. A failure after (5) takes the record back and
+/// starts the version before again, if it was serving. Nothing is written
+/// to say how far a run got: the record and who serves say it.
+fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path, placed: bool, serving: Serving) -> Result<(), String> {
+    let dir = options.dir.as_path();
+    let new = crate::update::build::version();
+    let nothing = "Nothing was changed.";
+    // The version that serves and is not this one: to be stopped.
+    let running = match &serving {
+        Serving::Ours { process, version, .. } if version != new => Some((*process, version.clone())),
+        _ => None,
+    };
+
+    // (1) – (5): not yet done by an earlier run.
+    let (old, former) = if placed {
+        let old = running.as_ref().map(|(_, version)| version.clone()).unwrap_or_else(|| "before".to_string());
+        say(format!("version {new} is placed in {} already (slot {}); version {old} still serves", dir.display(), record.confirmed()));
+        (old, None)
+    } else {
+        let confirmed = layout::product_path(dir, record.confirmed());
+        // What is installed: the version that serves from that very slot
+        // says it; otherwise the file is asked (probe mode: it starts
+        // nothing and writes nothing but its answer).
+        let installed = match &serving {
+            Serving::Ours { version, slot, .. } if *slot == record.confirmed() => version.clone(),
+            _ => install::probe_product(&confirmed, install::PROBE_TIMEOUT)
+                .map_err(|why| format!("what is installed in {} (slot {}) does not say which version it is: {why}. {nothing}", dir.display(), record.confirmed()))?,
+        };
+        if let Some(why) = upgrade::refusal(&installed, new, dir) {
+            return Err(why);
+        }
+        // An update on trial is somebody's; so is a product that is alive
+        // and does not answer (its server stopped from the tray).
+        match lock::begin_trial(dir) {
+            Ok(Some(_free)) => {}
+            Ok(None) => return Err(upgrade::on_trial(dir)),
+            Err(e) => return Err(format!("the locks of {} cannot be looked at: {e}. {nothing}", dir.display())),
+        }
+        if options.start && running.is_none() {
+            match lock::become_host(dir) {
+                Ok(Some(_free)) => {}
+                Ok(None) => return Err(upgrade::alive_without_serving(dir)),
+                Err(e) => return Err(format!("the locks of {} cannot be looked at: {e}. {nothing}", dir.display())),
+            }
+        }
+        say(format!("version {installed} is installed in {} (slot {}); bringing it up: {installed} → {new}", dir.display(), record.confirmed()));
+
+        fail_at("upgrade-place")?;
+        let beside = place::place_beside(dir, this).map_err(|e| format!("{e}. The installed version {installed} is as it was."))?;
+        let report = probe::run(&layout::product_path(dir, beside.slot), probe::TIMEOUT)?;
+        report.acceptable()?;
+        say(format!("version {new} is placed in slot {} beside it; it reads the store ({:?}) and can start a console", beside.slot, report.store));
+        die_at("upgrade-placed");
+
+        if let Some((process, version)) = &running {
+            let sessions = sessions_served(machine)?;
+            consent_to_restart(options, version, &sessions)
+                .map_err(|why| format!("{why}. Version {new} lies in slot {}, which nothing starts; the install is as it was.", beside.slot))?;
+            if !process.is_running() {
+                return Err(format!("version {version} ended meanwhile; run the installer again. The install is as it was."));
+            }
+        }
+        // Also where nothing serves: the new version writes the store
+        // once it does.
+        keep_store(dir, machine, "before-upgrade")?;
+
+        fail_at("upgrade-commit")?;
+        let committed = permit::commit(dir, &beside.record, beside.slot).map_err(|e| format!("{e}. The install is as it was."))?;
+        say(format!("the selection record names slot {} now, and slot {} as the version before", committed.selection.confirmed(), beside.record.confirmed()));
+        die_at("upgrade-committed");
+        (installed, Some((committed.selection, beside.record)))
+    };
+
+    // (6), (7) — and back, if they fail.
+    let was_serving = running.is_some();
+    let rest = (|| -> Result<(), String> {
+        if !options.start {
+            return Ok(());
+        }
+        if let Some((process, version)) = &running {
+            if placed {
+                // (A run before this one got as far as the record: the
+                // consent is asked now, and the store copied.)
+                consent_to_restart(options, version, &sessions_served(machine)?)?;
+                keep_store(dir, machine, "before-upgrade")?;
+            }
+            stop_ours(process, version, machine)?;
+            say(format!("version {version} is stopped and the port is free"));
+            die_at("upgrade-stopped");
+            fail_at("upgrade-stopped")?;
+        }
+        // Every entry starts the new version, not the one before.
+        let now = selection::read(dir).map_err(|e| format!("the selection record: {e}"))?.confirmed();
+        let probe = |entry: &Path| install::probe_entry(entry, install::PROBE_TIMEOUT);
+        place::probe_entries(dir, now, &probe).map_err(|e| e.to_string())?;
+        fail_at("upgrade-start")?;
+        let pid = start_version(dir, machine, new)?;
+        say(format!("serving (pid {pid})"));
+        Ok(())
+    })();
+    match rest {
+        Ok(()) if options.start => Ok(()),
+        Ok(()) => {
+            say(format!("not started. What runs now is not touched; the next start through {} is version {new}", start_entry(dir).display()));
+            Ok(())
+        }
+        // Not confirmed, a run that got as far as the record before: the
+        // version before serves on, and nothing is taken back — the next
+        // run asks again.
+        Err(why) if placed && was_serving && matches!(machine.serving(dir), Serving::Ours { ref version, .. } if version != new) => Err(why),
+        Err(why) => Err(take_back(dir, machine, &old, former, was_serving, why)),
+    }
+}
+
+/// FR-23: the new version could not be started. The selection record is
+/// put back — to exactly what it was, where this run replaced it — and
+/// the version before, if it was serving, is started again through the
+/// fixed entry and seen to answer. Returns what to say.
+fn take_back(dir: &Path, machine: &Machine, old: &str, former: Option<(Selection, Selection)>, was_serving: bool, why: String) -> String {
+    let new = crate::update::build::version();
+    let back = match former {
+        Some((committed, former)) => permit::restore(dir, &committed, &former).map(|_| ()),
+        // (A run before this one replaced the record: its two entries
+        // change places, as in an update's rollback.)
+        None => permit::roll_back(dir).map(|_| ()),
+    };
+    if let Err(e) = back {
+        return format!(
+            "{why}. The selection record could not be put back ({e}): it names version {new}, and the next start through {} runs that",
+            start_entry(dir).display()
+        );
+    }
+    let record = selection::read(dir).map(|record| record.to_string()).unwrap_or_default();
+    let then = if !was_serving {
+        format!("version {old} is installed as before and stays stopped, as it was")
+    } else if let Answerer::Product { pid, version } = machine.answerer() {
+        format!("version {version} serves on (pid {pid})")
+    } else {
+        match start_version(dir, machine, old) {
+            Ok(pid) => format!("version {old} serves again (pid {pid}), with the sessions restored from the store"),
+            Err(again) => format!("version {old} could not be started again ({again}); start it with {}", start_entry(dir).display()),
+        }
+    };
+    format!("{why}. The selection record was put back ({record}): {then}")
 }
 
 // ---- the switch from the Node version ----
@@ -411,6 +766,9 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
         (server, who) => return Err(format!("the Node version says its server is {server:?}, but on the port there is {who:?}. {nothing}")),
     };
     let found = machine.registered(&options.dir)?;
+    if let Some(other) = &found.elsewhere {
+        return Err(upgrade::registered_elsewhere(other, &options.dir));
+    }
     if found.entry {
         return Err(format!("the fixed entry of {} is already registered for the login; there is nothing to switch. {nothing}", options.dir.display()));
     }
@@ -453,25 +811,7 @@ fn consent(options: &Options, sessions: &[String]) -> Result<(), String> {
 /// config directory — again if it was written while it was copied. The
 /// copy is noted in the record.
 fn copy_store(dir: &Path, machine: &Machine, record: &mut Record) -> Result<(), String> {
-    let store_file = store::store_path(&machine.config_dir());
-    let needed = debug_env("BT_DEBUG_SWITCH_QUIET_MS").and_then(|ms| ms.parse().ok()).map(Duration::from_millis).unwrap_or(quiet::QUIET_FOR);
-    let mut attempt = 0;
-    let copied = loop {
-        attempt += 1;
-        let settled = quiet::wait(&store_file, needed, Duration::from_secs(120), Duration::from_millis(100)).map_err(|e| e.to_string())?;
-        let into = dir.join("backups").join(format!("before-switch-{}-{attempt}", now_ms()));
-        let copied = backup::take(&machine.config_dir(), &into).map_err(|e| e.to_string());
-        match copied {
-            Ok(copied) if quiet::stamp(&store_file).ok() == Some(settled) => break copied,
-            _ if attempt < 5 => {
-                let _ = std::fs::remove_dir_all(&into);
-            }
-            Ok(_) => return Err("the store kept being written while it was copied".to_string()),
-            Err(why) => return Err(why),
-        }
-    };
-    say(format!("the store is copied to {} ({})", copied.dir.display(), if copied.files.is_empty() { "there was none".to_string() } else { copied.files.join(", ") }));
-    record.backup = Some(copied.dir);
+    record.backup = Some(keep_store(dir, machine, "before-switch")?.dir);
     Ok(())
 }
 
@@ -793,11 +1133,13 @@ mod tests {
             &["--force"],
             &["--from-node", "t", "--no-start"],
             &["--from-node", "t", "--no-autostart"],
-            &["--yes"],
             &["--node", "n"],
         ] {
             assert!(parsed(args).is_err(), "{args:?}");
         }
+        // The consent to stop a running version goes with an install that
+        // is brought up, too (FR-21).
+        assert!(parsed(&["--yes"]).unwrap().yes);
     }
 
     // Unix: the question is only asked there, and the command lines are

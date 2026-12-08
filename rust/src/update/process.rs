@@ -72,6 +72,44 @@ fn end(process: &ProcessId) {
     let _ = std::process::Command::new("kill").args(["-9", &process.pid.to_string()]).status();
 }
 
+/// The file the running process `pid` was started from; `None` when there
+/// is no such process (or it may not be asked). Asked of the system, not
+/// of the process: what a process says of itself is not taken for it.
+#[cfg(windows)]
+pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle this function opens and closes; the buffer is a
+    // local, and its length is what the call is told.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buffer = vec![0u16; 32768];
+        let mut length = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) != 0;
+        CloseHandle(handle);
+        ok.then(|| std::ffi::OsString::from_wide(&buffer[..length as usize]).into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // (PROC_PIDPATHINFO_MAXSIZE.)
+    let mut buffer = vec![0u8; 4096];
+    // SAFETY: the call writes at most the length it is told into a local.
+    let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len() as u32) };
+    (n > 0).then(|| std::ffi::OsStr::from_bytes(&buffer[..n as usize]).into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
 /// The creation time of the running process `pid`; `None` when there is no
 /// such process (or it has ended, or it may not be asked).
 #[cfg(windows)]

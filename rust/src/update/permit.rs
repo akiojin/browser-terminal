@@ -215,6 +215,15 @@ pub fn roll_back(install: &Path) -> Result<Option<Committed>, CommitError> {
     }
 }
 
+/// Put the record back to `former` — what it was before a commit that is
+/// taken back — if it still reads `expected`, what that commit wrote.
+/// Unlike [`roll_back`], which leaves the version gone back from as the
+/// previous one, nothing of the commit is left (the installer, when the
+/// version it placed beside another cannot be started: BT-007 FR-23).
+pub fn restore(install: &Path, expected: &Selection, former: &Selection) -> Result<Committed, CommitError> {
+    swap(install, expected, former)
+}
+
 fn swap(install: &Path, expected: &Selection, new: &Selection) -> Result<Committed, CommitError> {
     let dir = install.join(UPDATE_DIR);
     fs::create_dir_all(&dir).map_err(CommitError::Io)?;
