@@ -1,5 +1,5 @@
 //! An install of another version: what the installer finds, and what it
-//! says (BT-007 FR-19 – FR-25, Issue #127). Decisions and wording only —
+//! says (BT-007 FR-19 – FR-26, Issue #127). Decisions and wording only —
 //! what is done about them is in [`super::run`].
 //!
 //! The installer is a version of the product. Where an install of another

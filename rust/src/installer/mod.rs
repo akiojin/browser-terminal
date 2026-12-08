@@ -20,7 +20,7 @@
 //! * [`registrations`] — what is registered for the login, looked at
 //!   directly, in every form the Node version can have used;
 //! * [`upgrade`] — an install of another version of the Rust product:
-//!   what the installer finds there and says (FR-19 – FR-25).
+//!   what the installer finds there and says (FR-19 – FR-26).
 //!
 //! Nothing here changes the Node version's files (FR-17) or writes into
 //! the config directory.

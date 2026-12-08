@@ -12,7 +12,7 @@
 //!
 //! Without `--from-node`, where an install of another version of the Rust
 //! product is: that install is brought up to this version ([`bring_up`],
-//! FR-19 – FR-25) — this product into a free slot, the selection record
+//! FR-19 – FR-26) — this product into a free slot, the selection record
 //! replaced as an update's commit replaces it, the version that serves
 //! stopped (its sessions shown, and the user's consent asked: `--yes`
 //! gives it), this version started. What cannot be started is taken back.
@@ -436,7 +436,7 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
     }
     // Who answers on the port is looked at only where something is to be
     // started. What answers and is not this install's product is never
-    // ended, and what is said about it fits what it is (FR-20, FR-25).
+    // ended, and what is said about it fits what it is (FR-20, FR-26).
     let serving = if options.start { machine.serving(&options.dir) } else { Serving::Nobody };
     match &serving {
         Serving::Stranger => return Err(upgrade::stranger(&machine.address().map(|(address, _)| address).unwrap_or_default())),
@@ -477,7 +477,7 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
     Ok(())
 }
 
-// ---- an install of another version, brought up (FR-19 – FR-25) ----
+// ---- an install of another version, brought up (FR-19 – FR-26) ----
 
 /// The sessions the product on the port serves, by the names the user
 /// knows them by.
@@ -571,7 +571,7 @@ fn keep_store(dir: &Path, machine: &Machine, name: &str) -> Result<backup::Backu
 }
 
 /// Bring the install in `options.dir` — of another version of this
-/// product — up to this version (FR-19 – FR-25).
+/// product — up to this version (FR-19 – FR-26).
 ///
 /// * `record`: the selection record as it is;
 /// * `placed`: its confirmed slot holds this very product already (a run
