@@ -250,7 +250,7 @@ mod tests {
     /// machine): check, then stage — and the three ways a release can be
     /// wrong on the wire (BT-002 AC-2), each ending with the install as
     /// it was.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn over_real_http_a_good_release_is_staged_and_a_bad_one_changes_nothing() {
         use super::super::http::tests::with_a_server::{ok, serve};
@@ -315,7 +315,9 @@ mod tests {
 
         let (install, checked, staged) = run("download truncated");
         assert!(matches!(checked.unwrap(), Checked::Available { .. }));
-        assert!(matches!(&staged, Some(Err(StageError::Download(why))) if why.contains("broke off after 100000 of 150000 bytes")), "{staged:?}");
+        // (macOS: the stack may notice the broken body itself, and say
+        // "the network connection was lost".)
+        assert!(matches!(&staged, Some(Err(StageError::Download(why))) if why.contains("broke off after 100000 of 150000 bytes") || (cfg!(target_os = "macos") && why.contains("(code -1005)"))), "{staged:?}");
         assert_eq!(install.files(), untouched);
     }
 }

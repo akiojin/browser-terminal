@@ -1,6 +1,8 @@
-//! Fetching over HTTPS, with the system's own HTTP stack (Windows:
-//! WinHTTP — the system's TLS, certificates and proxy settings; nothing
-//! is linked that the system does not ship).
+//! Fetching over HTTPS, with the system's own HTTP stack — the system's
+//! TLS, certificates and proxy settings; nothing is linked that the system
+//! does not ship. Windows: WinHTTP. macOS: Foundation's URL loading
+//! (`NSURLSession`), in a session that keeps nothing — no cookies, no
+//! cache, no credentials. Linux: not yet.
 //!
 //! What is fetched is not trusted because of how it was fetched: the
 //! signed manifest decides ([`super::manifest`]). This only has to bring
@@ -71,9 +73,174 @@ impl Download for System {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn get(_url: &Url, _timeout_ms: i32, _limit: u64, _out: &mut dyn Write) -> Result<(), String> {
     Err("fetching is not supported on this platform yet".into())
+}
+
+#[cfg(target_os = "macos")]
+fn get(url: &Url, timeout_ms: i32, limit: u64, out: &mut dyn Write) -> Result<(), String> {
+    macos::get(url, timeout_ms, limit, out)
+}
+
+/// macOS: one request in a session of its own. The system calls back on
+/// a queue of its own; what it brings is handed to the calling thread,
+/// which counts it, writes it out, and calls the request off when it is
+/// more than was asked for.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{Url, USER_AGENT};
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::ProtocolObject;
+    use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
+    use objc2_foundation::{
+        NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject, NSObjectProtocol, NSString, NSURLSession, NSURLSessionConfiguration,
+        NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionTask, NSURLSessionTaskDelegate, NSURL,
+    };
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// What the answer's head said: the status, and the length it
+    /// announced (if it did).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Head {
+        status: i64,
+        announced: Option<u64>,
+    }
+
+    enum Event {
+        Data(Option<Head>, Vec<u8>),
+        /// The request is over: its head, and what went wrong, if
+        /// anything did.
+        Done(Option<Head>, Option<String>),
+    }
+
+    fn head_of(task: &NSURLSessionTask) -> Option<Head> {
+        let response = task.response()?;
+        let response = response.downcast::<NSHTTPURLResponse>().ok()?;
+        Some(Head { status: response.statusCode() as i64, announced: u64::try_from(response.expectedContentLength()).ok() })
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; the class
+        // implements no `Drop`.
+        #[unsafe(super(NSObject))]
+        #[ivars = Mutex<mpsc::Sender<Event>>]
+        struct Listener;
+
+        unsafe impl NSObjectProtocol for Listener {}
+
+        unsafe impl NSURLSessionDelegate for Listener {}
+
+        unsafe impl NSURLSessionTaskDelegate for Listener {
+            #[unsafe(method(URLSession:task:didCompleteWithError:))]
+            fn done(&self, _session: &NSURLSession, task: &NSURLSessionTask, error: Option<&NSError>) {
+                let error = error.map(|error| format!("{} (code {})", error.localizedDescription(), error.code()));
+                let _ = self.ivars().lock().unwrap().send(Event::Done(head_of(task), error));
+            }
+        }
+
+        unsafe impl NSURLSessionDataDelegate for Listener {
+            #[unsafe(method(URLSession:dataTask:didReceiveData:))]
+            fn data(&self, _session: &NSURLSession, task: &NSURLSessionDataTask, data: &NSData) {
+                let _ = self.ivars().lock().unwrap().send(Event::Data(head_of(task), data.to_vec()));
+            }
+        }
+    );
+
+    /// Ends the session — and with it the request, if it still runs —
+    /// when the fetch is over, however it ends. (A session holds on to
+    /// its delegate until it is invalidated.)
+    struct Session(Retained<NSURLSession>);
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.0.invalidateAndCancel();
+        }
+    }
+
+    pub(super) fn get(url: &Url, timeout_ms: i32, limit: u64, out: &mut dyn Write) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let text = format!("{}://{}:{}{}", if url.secure { "https" } else { "http" }, url.host, url.port, url.path);
+            let address = NSURL::URLWithString(&NSString::from_str(&text)).ok_or("the address is not one the system can ask")?;
+            let request = NSMutableURLRequest::requestWithURL(&address);
+            let header = |name: &str, value: &str| request.setValue_forHTTPHeaderField(Some(&NSString::from_str(value)), &NSString::from_str(name));
+            header("User-Agent", USER_AGENT);
+            // The release API wants to be told what is asked of it; an
+            // asset is asked for as bytes.
+            header("Accept", "application/octet-stream, application/vnd.github+json, application/json");
+            // Left alone, the stack names the languages the user reads,
+            // and asks for a packed body: then the announced length is
+            // the packed one, and no longer says whether all arrived.
+            header("Accept-Language", "en");
+            header("Accept-Encoding", "identity");
+
+            // Ephemeral: nothing is kept between requests and nothing on
+            // disk — no cookie, no cache, no credential.
+            let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
+            let seconds = f64::from(timeout_ms.max(1)) / 1000.0;
+            configuration.setTimeoutIntervalForRequest(seconds);
+            let (events, arrived) = mpsc::channel();
+            let listener: Retained<Listener> = {
+                let listener = Listener::alloc().set_ivars(Mutex::new(events));
+                // SAFETY: NSObject's `init`, on a freshly allocated
+                // object whose instance variables are set.
+                unsafe { msg_send![super(listener), init] }
+            };
+            // SAFETY: no queue is named: the session makes a serial one
+            // of its own, and the listener only sends on a channel.
+            let session = Session(unsafe {
+                NSURLSession::sessionWithConfiguration_delegate_delegateQueue(&configuration, Some(ProtocolObject::from_ref(&*listener)), None)
+            });
+            let task = session.0.dataTaskWithRequest(&request);
+            task.resume();
+
+            // The stack's own limit is on silence; this one is on a
+            // callback that never comes at all.
+            let patience = Duration::from_millis(timeout_ms.max(1) as u64) + Duration::from_secs(5);
+            let mut total = 0u64;
+            let mut last = Instant::now();
+            let checked = |head: Option<Head>| -> Result<Head, String> {
+                let head = head.ok_or("the answer is not an HTTP answer")?;
+                if head.status != 200 {
+                    return Err(format!("HTTP {}", head.status));
+                }
+                if head.announced.is_some_and(|length| length > limit) {
+                    return Err(format!("more than {limit} bytes"));
+                }
+                Ok(head)
+            };
+            loop {
+                let event = arrived.recv_timeout(patience.saturating_sub(last.elapsed())).map_err(|_| "the request timed out".to_string())?;
+                last = Instant::now();
+                match event {
+                    Event::Data(head, bytes) => {
+                        checked(head)?;
+                        total += bytes.len() as u64;
+                        if total > limit {
+                            return Err(format!("more than {limit} bytes"));
+                        }
+                        out.write_all(&bytes).map_err(|e| e.to_string())?;
+                    }
+                    Event::Done(head, error) => {
+                        // What the answer said comes first: a refused
+                        // status is that, whatever else went wrong.
+                        let head = match (head, &error) {
+                            (None, Some(why)) => return Err(why.clone()),
+                            (head, _) => checked(head)?,
+                        };
+                        return match (head.announced, error) {
+                            (Some(length), _) if length != total => Err(format!("the answer broke off after {total} of {length} bytes")),
+                            (_, Some(why)) => Err(why),
+                            _ => Ok(()),
+                        };
+                    }
+                }
+            }
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -170,7 +337,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) mod with_a_server {
         use super::super::*;
         use std::io::{Read, Write};
@@ -223,11 +390,44 @@ pub(crate) mod tests {
             assert!(request.starts_with("GET /file?x=1 HTTP/1.1\r\n"), "{request}");
             assert!(request.contains("User-Agent: browser-terminal-updater\r\n"), "{request}");
             // Nothing about the machine or the user goes out.
-            let user = std::env::var("USERNAME").unwrap_or_default();
-            let machine = std::env::var("COMPUTERNAME").unwrap_or_default();
+            let user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
+            let machine = if cfg!(windows) { std::env::var("COMPUTERNAME").unwrap_or_default() } else { gethostname::gethostname().to_string_lossy().into_owned() };
             assert!(user.is_empty() || !request.contains(&user), "{request}");
             assert!(machine.is_empty() || !request.contains(&machine), "{request}");
             assert!(!request.to_ascii_lowercase().contains("cookie") && !request.to_ascii_lowercase().contains("authorization"), "{request}");
+            // Nor the languages the user reads (the system's stack would
+            // send them by itself), and the body comes as it is — what is
+            // counted and hashed is what was sent.
+            if cfg!(target_os = "macos") {
+                assert!(request.contains("Accept-Language: en\r\n"), "{request}");
+                assert!(request.contains("Accept-Encoding: identity\r\n"), "{request}");
+            }
+        }
+
+        /// A release asset is asked of the API and found somewhere else:
+        /// the answer says where, and the stack goes there.
+        #[test]
+        fn a_redirect_is_followed() {
+            let body = b"the asset".to_vec();
+            let (base, seen) = serve(vec![
+                ("/asset", "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(), vec![]),
+                ("/elsewhere", ok(&body), body.clone()),
+            ]);
+            assert_eq!(fetch(&format!("{base}/asset"), 100).unwrap(), body);
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+
+        /// A server that answers nothing is given up on after the time
+        /// allowed, not waited for.
+        #[test]
+        fn a_server_that_says_nothing_is_given_up_on() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/x", listener.local_addr().unwrap());
+            let started = std::time::Instant::now();
+            let mut out = Vec::new();
+            assert!(System { plain_loopback: true, timeout_ms: 1_500 }.fetch(&url, 100, &mut out).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+            drop(listener);
         }
 
         #[test]
@@ -253,7 +453,9 @@ pub(crate) mod tests {
             assert!(fetch(&format!("{base}/error"), 100).unwrap_err().ends_with("HTTP 500"));
             assert!(fetch(&format!("{base}/missing"), 100).unwrap_err().ends_with("HTTP 404"));
             let short = fetch(&format!("{base}/short"), 2000).unwrap_err();
-            assert!(short.ends_with("the answer broke off after 10 of 1000 bytes"), "{short}");
+            // (macOS: the stack notices itself, and says "the network
+            // connection was lost" before it hands over a byte.)
+            assert!(short.ends_with("the answer broke off after 10 of 1000 bytes") || (cfg!(target_os = "macos") && short.ends_with("(code -1005)")), "{short}");
         }
 
         #[test]

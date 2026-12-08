@@ -21,6 +21,17 @@
 //!    successor's parent is gone at once, so no tree walk reaches it.
 //!
 //! The successor then makes and owns its own Job ([`super::job::OwnJob`]).
+//!
+//! Linux and macOS have no Jobs. What takes a process down with another
+//! there is the process group — a kill of the group; a supervisor
+//! (launchd) that ends the group of the job it started when that job's
+//! process ends — and the session (the hang-up when its terminal goes).
+//! The same three steps hold, with another step 2: the predecessor starts
+//! the mediator itself, as the leader of a NEW SESSION (`setsid`: a new
+//! process group, no terminal). The mediator starts the successor and
+//! exits; the successor is then nobody's child (the system's first
+//! process takes it over), in a group and a session that are not the
+//! predecessor's.
 
 use std::fmt;
 use std::fs;
@@ -109,8 +120,7 @@ pub fn start_successor(mediator: &Path, spec: &Spec, spec_file: &Path) -> Result
         let _ = fs::remove_file(spec_file);
         let _ = fs::remove_file(&answer_file);
     };
-    let command_line = [mediator.as_os_str(), RELAY_ARG.as_ref(), spec_file.as_os_str()].iter().map(|a| quote(&a.to_string_lossy())).collect::<Vec<_>>().join(" ");
-    let mediator_pid = match create_outside(&command_line) {
+    let mediator_pid = match create_outside(mediator, spec_file) {
         Ok(pid) => pid,
         Err(error) => {
             clean();
@@ -175,6 +185,7 @@ fn spawn_from(spec: &Spec) -> Result<ProcessId, String> {
 
 /// One argument of a Windows command line, quoted the way the C runtime
 /// and `CommandLineToArgvW` undo it.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn quote(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
@@ -197,18 +208,43 @@ fn quote(arg: &str) -> String {
     quoted
 }
 
-/// Start `command_line` as a process that is not created by this one:
-/// `Win32_Process.Create` over WMI, window hidden. Returns its pid.
+/// Start the mediator (`<mediator> --relay <spec file>`) as a process
+/// that is not created by this one: `Win32_Process.Create` over WMI,
+/// window hidden. Returns its pid.
 #[cfg(windows)]
-pub fn create_outside(command_line: &str) -> Result<u32, SpawnError> {
+pub fn create_outside(mediator: &Path, spec_file: &Path) -> Result<u32, SpawnError> {
+    let command_line = [mediator.as_os_str(), RELAY_ARG.as_ref(), spec_file.as_os_str()].iter().map(|a| quote(&a.to_string_lossy())).collect::<Vec<_>>().join(" ");
     // COM is initialised per thread, and this must not depend on (or
     // change) how the caller's thread uses COM.
-    let command_line = command_line.to_string();
     std::thread::spawn(move || wmi::create(&command_line)).join().unwrap_or_else(|_| Err(SpawnError::Wmi("the WMI call panicked".into())))
 }
 
-#[cfg(not(windows))]
-pub fn create_outside(_command_line: &str) -> Result<u32, SpawnError> {
+/// Start the mediator (`<mediator> --relay <spec file>`) as the leader
+/// of a new session: outside this process's group and session, without a
+/// terminal. It is this process's child for the moment it lives — it
+/// starts the successor and exits — and is waited for, so that it leaves
+/// nothing behind. Returns its pid.
+#[cfg(unix)]
+pub fn create_outside(mediator: &Path, spec_file: &Path) -> Result<u32, SpawnError> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(mediator);
+    command.arg(RELAY_ARG).arg(spec_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: between fork and exec only `setsid` is called, which is
+    // async-signal-safe; nothing is allocated.
+    unsafe {
+        command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut mediator = command.spawn().map_err(|error| SpawnError::Io { step: "starting the mediator", error })?;
+    let pid = mediator.id();
+    std::thread::spawn(move || {
+        let _ = mediator.wait();
+    });
+    Ok(pid)
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn create_outside(_mediator: &Path, _spec_file: &Path) -> Result<u32, SpawnError> {
     Err(SpawnError::Unsupported)
 }
 
@@ -290,8 +326,15 @@ pub struct SelfRecord {
     /// Whether the parent process is (still) running.
     pub parent_running: Option<bool>,
     pub job: super::verdict::JobReport,
+    /// Windows: a console. Elsewhere: a controlling terminal.
     pub has_console: bool,
     pub console_window_visible: bool,
+    /// Linux, macOS: the session and the process group this process is
+    /// in (each named by its leader's pid).
+    #[serde(default)]
+    pub session: Option<u32>,
+    #[serde(default)]
+    pub process_group: Option<u32>,
     pub args: Vec<String>,
     pub current_dir: String,
     pub env: Vec<(String, String)>,
@@ -313,6 +356,8 @@ impl SelfRecord {
             job: super::job::ambient(),
             has_console,
             console_window_visible,
+            session: group_and_session().0,
+            process_group: group_and_session().1,
             args: std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect(),
             current_dir: std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             env,
@@ -334,9 +379,28 @@ fn console() -> (bool, bool) {
     }
 }
 
-#[cfg(not(windows))]
+/// A controlling terminal can be opened by its own name; a process
+/// without one cannot. (Nothing here has a window.)
+#[cfg(unix)]
+fn console() -> (bool, bool) {
+    (std::fs::File::open("/dev/tty").is_ok(), false)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn console() -> (bool, bool) {
     (false, false)
+}
+
+/// The session and the process group of this process.
+fn group_and_session() -> (Option<u32>, Option<u32>) {
+    #[cfg(unix)]
+    {
+        // SAFETY: plain queries about this process.
+        let (session, group) = unsafe { (libc::getsid(0), libc::getpgrp()) };
+        (u32::try_from(session).ok(), u32::try_from(group).ok())
+    }
+    #[cfg(not(unix))]
+    (None, None)
 }
 
 #[cfg(windows)]
@@ -356,10 +420,15 @@ fn parent() -> Option<u32> {
     (status == 0).then_some(info[5] as u32)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn parent() -> Option<u32> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    stat[stat.rfind(')')? + 1..].split_ascii_whitespace().nth(1)?.parse().ok()
+    // SAFETY: a plain query about this process.
+    u32::try_from(unsafe { libc::getppid() }).ok()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn parent() -> Option<u32> {
+    None
 }
 
 /// The two start-up modes that are not the product: `--relay <spec>` (the
