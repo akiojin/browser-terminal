@@ -57,10 +57,12 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 # The tray (BT-005 FR-2), as on Windows, and what it needs of AppKit: the
 # application's event loop on the main thread, the browser, the clipboard.
+# Foundation's URL loading is the updater's way out (BT-002): the system's
+# TLS, certificates and proxy settings.
 tray-icon = { version = "0.28", default-features = false }
 png = "0.18"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSRunLoop", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDate", "NSError", "NSOperation", "NSRunLoop", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSURLSession"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 
 [target.'cfg(windows)'.dependencies]

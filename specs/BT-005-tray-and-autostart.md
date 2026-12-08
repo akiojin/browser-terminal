@@ -118,10 +118,10 @@
 
 ## 未決事項
 
-- macOS の自己更新（BT-002）は未実装である（後継の起動が Windows だけ）。
-  このため AC-4 と AC-5 は、macOS では BT-002 の macOS 対応と合わせて確認する。
-  そのとき、launchd が起動した製品が後継に引き継いで終わる際に、launchd が
-  後継を巻き添えで終わらせないこと（`AbandonProcessGroup` の要否）を確かめる。
+- （解決済み）macOS の自己更新は BT-002 版 2 で入った。AC-4 は macOS でも
+  `tests/update_e2e.rs` で確認している。launchd が起動した製品が後継に引き継いで
+  終わっても、後継は終わらない。`AbandonProcessGroup` は要らない（BT-002 FR-44、
+  FR-45、AC-11）。AC-5（更新中のアイコンの入れ替わり）の目視は人が行う。
 - Node 版が `launchctl` で無効化の記録を残していた場合（`launchctl disable`、
   `unload -w`）、同じラベルの LaunchAgent はログイン時に読み込まれない。
   登録はファイルだけで行う（FR-12）ので、この記録は消さない。移行（BT-007）の
