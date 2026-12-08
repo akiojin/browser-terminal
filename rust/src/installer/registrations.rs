@@ -14,7 +14,24 @@
 //!   counts as the Node version's (it is what the Node version's
 //!   `autostart off` removes).
 //!
-//! Nothing is changed here. Other systems: not implemented yet.
+//! macOS, the Node version's forms — LaunchAgents of the user, two labels:
+//!
+//! * `com.browser-terminal` (it starts the app, `tray.js`; older: the
+//!   server). The Rust entry is registered under this very label, so —
+//!   as with the `Run` value — what the agent NAMES decides: this
+//!   install's entry is the entry's registration, anything else counts
+//!   as the Node version's (it is what its `autostart off` removes);
+//! * `com.akiojin.browser-terminal` (the older registration of
+//!   `server.js`), which the Node version's `autostart off` does not
+//!   know. Left where it is, it would start the Node server at the next
+//!   login, next to the Rust version. [`set_aside_server_agent`] takes
+//!   it out of the directory the system reads — the one thing here that
+//!   changes anything.
+//!
+//! Only files ending in `.plist` are agents: a copy somebody renamed
+//! (`….plist.disabled`) is not read by the system and not counted here.
+//!
+//! Linux: not implemented yet.
 
 use crate::autostart::{self, Place};
 use std::path::Path;
@@ -44,6 +61,7 @@ impl Found {
 }
 
 /// What the value under the `Run` key means.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn of_run_value(status: autostart::Status, found: &mut Found) {
     match status {
         autostart::Status::Off => {}
@@ -64,6 +82,16 @@ fn task_exists(name: &str) -> Result<bool, String> {
     Ok(ran.status.success())
 }
 
+/// macOS: the label of the Node version's older agent, the one that
+/// starts `server.js`.
+pub const NODE_SERVER_AGENT: &str = "com.akiojin.browser-terminal";
+
+/// The file of the older agent, in the directory `place` names.
+#[cfg(target_os = "macos")]
+fn server_agent_file(place: &Place) -> std::path::PathBuf {
+    Path::new(&place.key).join(format!("{NODE_SERVER_AGENT}.plist"))
+}
+
 /// What is registered, seen from `install`.
 pub fn inspect(place: &Place, install: &Path, task: &str) -> Result<Found, String> {
     #[cfg(windows)]
@@ -75,10 +103,149 @@ pub fn inspect(place: &Place, install: &Path, task: &str) -> Result<Found, Strin
         of_run_value(autostart::status(place, install)?, &mut found);
         Ok(found)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (place, install, task, of_run_value as fn(autostart::Status, &mut Found));
+        let _ = task;
+        let mut found = Found::default();
+        match autostart::status(place, install)? {
+            autostart::Status::Off => {}
+            autostart::Status::On => found.entry = true,
+            autostart::Status::Other(program) => found.node.push(format!("the LaunchAgent {:?} starts {program}", autostart::VALUE_NAME)),
+        }
+        let older = server_agent_file(place);
+        match std::fs::symlink_metadata(&older) {
+            Ok(_) => found.node.push(format!("the LaunchAgent {NODE_SERVER_AGENT:?} ({})", older.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} cannot be looked at: {e}", older.display())),
+        }
+        Ok(found)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (place, install, task);
         Err("looking at the registrations for the login is not implemented on this system yet".to_string())
+    }
+}
+
+/// macOS: take the Node version's older agent (`com.akiojin.browser-terminal`)
+/// out of the directory the system reads at login, into `into` — moved,
+/// not deleted. Returns where it went; `None` if there was none. Nothing
+/// is asked of launchd: the agent starts nothing once its file is gone.
+/// Other systems have no such registration.
+pub fn set_aside_server_agent(place: &Place, into: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let from = server_agent_file(place);
+        if std::fs::symlink_metadata(&from).is_err() {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(into).map_err(|e| format!("{} cannot be created: {e}", into.display()))?;
+        let to = into.join(format!("{NODE_SERVER_AGENT}.plist"));
+        // (A copy and a removal where a rename cannot be: another volume.)
+        std::fs::rename(&from, &to)
+            .or_else(|_| std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from)))
+            .map_err(|e| format!("{} cannot be moved to {}: {e}", from.display(), to.display()))?;
+        Ok(Some(to))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (place, into);
+        Ok(None)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use crate::autostart::registry;
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        place: Place,
+        install: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let root = std::env::temp_dir().join(format!("bt 登録 {}", uuid::Uuid::new_v4().simple()));
+            let (agents, install) = (root.join("LaunchAgents"), root.join("the install"));
+            std::fs::create_dir_all(&agents).unwrap();
+            std::fs::create_dir_all(&install).unwrap();
+            std::fs::write(autostart::entry(&install), b"entry").unwrap();
+            Fixture { place: Place { key: agents.to_string_lossy().into_owned(), value: autostart::VALUE_NAME.to_string() }, root, install }
+        }
+
+        fn agents(&self) -> std::path::PathBuf {
+            Path::new(&self.place.key).to_path_buf()
+        }
+
+        fn inspect(&self) -> Found {
+            inspect(&self.place, &self.install, "no task here").unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The Node version's agent as it writes it.
+    fn node_agent(label: &str, script: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{label}</string>\n  <key>ProgramArguments</key>\n  <array>\n    \
+             <string>/opt/homebrew/bin/node</string>\n    <string>/Users/x y/tools/browser-terminal/src/{script}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+        )
+    }
+
+    #[test]
+    fn nothing_registered_is_nothing_found() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.inspect(), Found::default());
+        assert_eq!(set_aside_server_agent(&fixture.place, &fixture.root.join("aside")), Ok(None));
+        assert!(!fixture.root.join("aside").exists());
+    }
+
+    #[test]
+    fn the_agent_is_the_entrys_or_the_node_versions_by_what_it_starts() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.agents().join("com.browser-terminal.plist"), node_agent("com.browser-terminal", "tray.js")).unwrap();
+        let found = fixture.inspect();
+        assert!(found.node_registered() && !found.entry, "{found:?}");
+        assert_eq!(found.node.len(), 1);
+        assert!(found.node[0].contains("node"), "{found:?}");
+
+        // This install's entry — under the same label.
+        registry::remove(&fixture.place).unwrap();
+        autostart::set(&fixture.place, &fixture.install, true).unwrap();
+        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true });
+    }
+
+    #[test]
+    fn the_older_agent_is_a_node_registration_of_its_own_and_can_be_set_aside() {
+        let fixture = Fixture::new();
+        let older = fixture.agents().join("com.akiojin.browser-terminal.plist");
+        let text = node_agent("com.akiojin.browser-terminal", "server.js");
+        std::fs::write(&older, &text).unwrap();
+        // A copy somebody renamed is no agent.
+        std::fs::write(fixture.agents().join("com.browser-terminal.plist.disabled"), node_agent("com.browser-terminal", "tray.js")).unwrap();
+        autostart::set(&fixture.place, &fixture.install, true).unwrap();
+
+        let found = fixture.inspect();
+        assert!(found.entry, "{found:?}");
+        assert_eq!(found.node.len(), 1, "{found:?}");
+        assert!(found.node[0].contains("com.akiojin.browser-terminal"), "{found:?}");
+
+        let aside = fixture.root.join("aside");
+        let moved = set_aside_server_agent(&fixture.place, &aside).unwrap().expect("there was one");
+        assert_eq!(moved, aside.join("com.akiojin.browser-terminal.plist"));
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), text);
+        assert!(!older.exists());
+        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true });
+        // The entry's agent and the renamed copy are where they were.
+        assert!(fixture.agents().join("com.browser-terminal.plist").is_file());
+        assert!(fixture.agents().join("com.browser-terminal.plist.disabled").is_file());
+        assert_eq!(set_aside_server_agent(&fixture.place, &aside), Ok(None));
     }
 }
 

@@ -9,7 +9,13 @@
 //   * `autostart` uses the value `browser-terminal` under the user's Run
 //     key (the Node version's fallback form) and calls it its own by its
 //     NAME, whatever it holds; `on` writes the wrapper script into the
-//     config directory, `off` removes it.
+//     config directory, `off` removes it;
+//   * macOS: `autostart` is the agent file `com.browser-terminal.plist`
+//     (in the directory BT_DEBUG_AUTOSTART_KEY names — never the one the
+//     system reads, and launchd is never asked). A file of that name is
+//     the Node version's own whatever it starts: `tray` if it names
+//     `tray.js`, `server` otherwise; `off` removes it. The older agent
+//     `com.akiojin.browser-terminal.plist` is not known to `autostart`.
 //
 // It keeps what it has to remember (the server's pid) in the directory
 // NODE_STUB_STATE names — never in its own tree, which the installer
@@ -52,7 +58,19 @@ const stateDir = () => process.env.NODE_STUB_STATE;
 const pidFile = () => path.join(stateDir(), 'server.pid');
 const runKey = () => `HKCU\\${process.env.BT_DEBUG_AUTOSTART_KEY}`;
 const reg = (...args) => spawnSync('reg', args, { stdio: 'ignore', windowsHide: true }).status;
-const autostartMode = () => (reg('query', runKey(), '/v', VALUE) === 0 ? 'tray' : 'off');
+const mac = process.platform === 'darwin';
+const agent = () => path.join(process.env.BT_DEBUG_AUTOSTART_KEY, 'com.browser-terminal.plist');
+function autostartMode() {
+  if (!mac) return reg('query', runKey(), '/v', VALUE) === 0 ? 'tray' : 'off';
+  let text;
+  try { text = fs.readFileSync(agent(), 'utf8'); } catch (_) { return 'off'; }
+  return text.includes('tray.js') ? 'tray' : 'server';
+}
+function agentText(configPath) {
+  const strings = [process.execPath, path.join(__dirname, 'tray.js'), '--config', configPath].map((s) => `    <string>${s}</string>`).join('\n');
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n  <key>Label</key>\n  <string>com.browser-terminal</string>\n' +
+    `  <key>ProgramArguments</key>\n  <array>\n${strings}\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n`;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
@@ -86,13 +104,20 @@ async function main() {
       return;
     }
     case 'autostart':
-      if (args.bare[1] === 'on') {
+      if (args.bare[1] === 'on' && mac) {
+        fs.mkdirSync(path.dirname(agent()), { recursive: true });
+        fs.writeFileSync(agent(), agentText(configPath));
+      } else if (args.bare[1] === 'on') {
         fs.writeFileSync(vbs, 'stand-in wrapper\r\n');
         reg('add', runKey(), '/v', VALUE, '/t', 'REG_SZ', '/d', `wscript.exe "${vbs}"`, '/f');
       } else if (args.bare[1] === 'off') {
         if (!process.env.NODE_STUB_AUTOSTART_OFF_DOES_NOTHING) {
-          reg('delete', runKey(), '/v', VALUE, '/f');
-          try { fs.unlinkSync(vbs); } catch (_) { /* none */ }
+          if (mac) {
+            try { fs.unlinkSync(agent()); } catch (_) { /* none */ }
+          } else {
+            reg('delete', runKey(), '/v', VALUE, '/f');
+            try { fs.unlinkSync(vbs); } catch (_) { /* none */ }
+          }
         }
       }
       console.log(`autostart: ${autostartMode()}`);

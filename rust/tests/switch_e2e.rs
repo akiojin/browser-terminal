@@ -1,13 +1,14 @@
-//! `browser-terminal install`, end to end (BT-007 version 2; Windows).
+//! `browser-terminal install`, end to end (BT-007 version 2; Windows, macOS).
 //!
 //! The installer is the product binary of this build, with the launcher
 //! entries it carries. The Node version is a stand-in (`tests/node-stub`):
 //! the same command line and the same lines, run by the real `node`. Each
-//! test has a machine of its own — a config directory (through `APPDATA`),
-//! an install directory, a key of its own in place of the user's `Run`
-//! key, a task name nobody has — so nothing the machine really uses is
-//! looked at or touched.
-#![cfg(windows)]
+//! test has a machine of its own — a config directory (through `APPDATA`;
+//! macOS: `HOME`), an install directory, a key of its own in place of the
+//! user's `Run` key (macOS: a directory of agents of its own), a task
+//! name nobody has — so nothing the machine really uses is looked at or
+//! touched. launchd is never asked anything.
+#![cfg(any(windows, target_os = "macos"))]
 
 use browser_terminal::autostart::{self, registry};
 use browser_terminal::installer::progress::{self, Reached};
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 const PRODUCT: &str = env!("CARGO_BIN_EXE_browser-terminal");
 const NODE_VERSION: &str = "0.4.0";
+const NODE_IMAGE: &str = if cfg!(windows) { "node.exe" } else { "node" };
 const STORE: &str = r#"{"version":1,"sessions":[{"id":"sess0001","name":"shell-1","user_name":"build","cwd":"C:\\","created_at":"2026-12-01T10:00:00.000+09:00","alive":true,"scrollback":"aGVsbG8NCg=="},{"id":"sess0002","name":"shell-2","user_name":null,"cwd":"C:\\","created_at":"2026-12-01T11:00:00.000+09:00","alive":true,"scrollback":""}]}"#;
 
 fn wait_for(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
@@ -76,7 +78,11 @@ impl World {
         let id = format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(format!("bt 切替 e2e-{id}"));
         let _ = fs::remove_dir_all(&root);
-        let config_dir = root.join("appdata").join("browser-terminal");
+        let config_dir = if cfg!(windows) {
+            root.join("appdata").join("browser-terminal")
+        } else {
+            root.join("home").join("Library").join("Application Support").join("browser-terminal")
+        };
         fs::create_dir_all(&config_dir).unwrap();
         let node_tree = root.join("node version");
         fs::create_dir_all(node_tree.join("src")).unwrap();
@@ -101,7 +107,11 @@ impl World {
     /// The machine as the Node version left it: a config and a store.
     fn with_node_data() -> World {
         let world = World::new();
-        let shell = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("cmd.exe");
+        let shell = if cfg!(windows) {
+            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("cmd.exe")
+        } else {
+            PathBuf::from("/bin/sh")
+        };
         fs::write(
             world.config(),
             format!("port = {}\ntoken = \"{}\"\nbind = \"127.0.0.1\"\npersist_sessions = true\nshell = '{}'\n", world.port, world.token, shell.display()),
@@ -120,13 +130,27 @@ impl World {
     }
 
     fn place(&self) -> autostart::Place {
-        autostart::Place { key: format!(r"{}\Run", self.key_root), value: autostart::VALUE_NAME.to_string() }
+        if cfg!(windows) {
+            autostart::Place { key: format!(r"{}\Run", self.key_root), value: autostart::VALUE_NAME.to_string() }
+        } else {
+            autostart::Place { key: self.agents().to_string_lossy().into_owned(), value: autostart::VALUE_NAME.to_string() }
+        }
+    }
+
+    /// macOS: this machine's directory of agents.
+    fn agents(&self) -> PathBuf {
+        self.root.join("LaunchAgents")
+    }
+
+    /// macOS: the Node version's older agent, as it left it.
+    fn older_agent(&self) -> PathBuf {
+        self.agents().join("com.akiojin.browser-terminal.plist")
     }
 
     fn env(&self) -> Vec<(String, String)> {
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
         vec![
-            ("APPDATA".into(), text(self.root.join("appdata"))),
+            if cfg!(windows) { ("APPDATA".into(), text(self.root.join("appdata"))) } else { ("HOME".into(), text(self.root.join("home"))) },
             ("BT_NO_TRAY".into(), "1".into()),
             ("BT_DEBUG_AUTOSTART_KEY".into(), self.place().key),
             ("BT_DEBUG_NODE_TASK".into(), self.task.clone()),
@@ -155,7 +179,8 @@ impl World {
         self.node(&["start"]);
         self.node(&["autostart", "on"]);
         assert_eq!(self.who(), Who::Node);
-        assert!(self.run_value().unwrap().starts_with("wscript.exe "));
+        let registered = self.run_value().expect("the Node version's registration");
+        assert!(if cfg!(windows) { registered.starts_with("wscript.exe ") } else { registered != self.entry_command() }, "{registered}");
     }
 
     /// `browser-terminal install <args>`: exit code and what it said.
@@ -217,15 +242,35 @@ impl World {
     }
 
     fn entry_command(&self) -> String {
-        format!("\"{}\"", self.install.join("btw.exe").display())
+        if cfg!(windows) {
+            format!("\"{}\"", self.install.join("btw.exe").display())
+        } else {
+            self.install.join("bt").display().to_string()
+        }
     }
 
     fn record(&self) -> Option<progress::Record> {
         progress::read(&self.install).unwrap()
     }
 
+    /// End `pid` outright, if it (still) is the program `image`.
     fn kill(pid: u32, image: &str) {
-        let _ = Command::new("taskkill").args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}")]).output();
+        if cfg!(windows) {
+            let _ = Command::new("taskkill").args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}")]).output();
+        } else if World::runs(pid, image.trim_end_matches(".exe")) {
+            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).output();
+        }
+    }
+
+    /// Whether `pid` is a running `image`.
+    fn runs(pid: u32, image: &str) -> bool {
+        if cfg!(windows) {
+            let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}"), "/NH"]).output().unwrap();
+            String::from_utf8_lossy(&listed.stdout).contains(image)
+        } else {
+            let listed = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().unwrap();
+            String::from_utf8_lossy(&listed.stdout).trim().rsplit('/').next().is_some_and(|name| name == image)
+        }
     }
 
     fn kill_rust(&self) {
@@ -246,8 +291,8 @@ impl World {
         assert_eq!(selection::read(&self.install).unwrap().confirmed(), Slot::A);
         // The stand-in's server is gone (its pid is not a running node).
         let node_pid: u32 = fs::read_to_string(self.root.join("node state").join("server.pid")).unwrap().trim().parse().unwrap();
-        let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {node_pid}"), "/FI", "IMAGENAME eq node.exe", "/NH"]).output().unwrap();
-        assert!(!String::from_utf8_lossy(&listed.stdout).contains("node.exe"), "the Node version's server is still running");
+        wait_for("the Node version's server to be gone", Duration::from_secs(10), || !World::runs(node_pid, NODE_IMAGE));
+        assert!(!self.older_agent().exists(), "AC-14: the older agent is not left where the system reads it");
         assert_eq!(self.rust_pid(), pid);
     }
 
@@ -265,9 +310,10 @@ impl Drop for World {
         }
         if let Ok(pid) = fs::read_to_string(self.root.join("node state").join("server.pid")) {
             if let Ok(pid) = pid.trim().parse() {
-                World::kill(pid, "node.exe");
+                World::kill(pid, NODE_IMAGE);
             }
         }
+        #[cfg(windows)]
         registry::remove_key(&self.key_root);
         for _ in 0..20 {
             if fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
@@ -361,7 +407,8 @@ fn the_switch_takes_over_the_port_the_sessions_and_the_login_and_leaves_the_node
         assert!(said.contains(step), "{step} missing:\n{said}");
     }
     // FR-10: the sessions were shown and the loss was named.
-    assert!(said.contains("  - build") && said.contains("  - shell-2") && said.contains("without a final save"), "{said}");
+    assert!(said.contains("  - build") && said.contains("  - shell-2"), "{said}");
+    assert!(said.contains(if cfg!(windows) { "without a final save" } else { "what changed after that copy is lost" }), "{said}");
 
     // AC-11: the Node version's files, byte for byte.
     assert_eq!(tree(&world.node_tree), node_tree_before);
@@ -467,8 +514,58 @@ fn a_failure_leaves_a_node_version_that_was_stopped_stopped() {
     assert!(!world.root.join("node state").join("server.pid").exists());
 }
 
+/// macOS: the Node version's `stop` says "stopped" and its server runs on
+/// (with the older agent's file present it asks launchd to end that
+/// agent, whoever serves). The installer then tells the server itself to
+/// end — the process that holds the port and runs this tree's server —
+/// and the switch goes through. The older agent, which `autostart off`
+/// does not know, is moved out of the directory the system reads.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_server_the_node_versions_stop_misses_is_ended_and_the_older_agent_is_set_aside() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let older = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.akiojin.browser-terminal</string>\n  \
+                 <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/node</string>\n    <string>/somewhere/src/server.js</string>\n  </array>\n</dict>\n</plist>\n";
+    fs::write(world.older_agent(), older).unwrap();
+    // A copy somebody renamed: no agent, left alone.
+    let renamed = world.agents().join("com.browser-terminal.plist.disabled");
+    fs::write(&renamed, "an old copy").unwrap();
+    let node_tree_before = tree(&world.node_tree);
+
+    let (code, said) = world.switch(&[("NODE_STUB_STOP_DOES_NOTHING", "1")]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("the Node version's `stop` left its server running; the server (pid "), "{said}");
+    assert!(said.contains("the Node version's older agent \"com.akiojin.browser-terminal\" was moved to "), "{said}");
+    world.assert_switched();
+    // Moved, not deleted — and out of the config directory and the Node tree.
+    let kept = world.install.join("backups").join("login-registrations").join("com.akiojin.browser-terminal.plist");
+    assert_eq!(fs::read_to_string(kept).unwrap(), older);
+    assert_eq!(fs::read_to_string(renamed).unwrap(), "an old copy");
+    assert_eq!(tree(&world.node_tree), node_tree_before);
+}
+
+/// macOS: what holds the port and is not this tree's server is not
+/// ended; the switch fails before step 6 and everything stays.
+#[cfg(target_os = "macos")]
+#[test]
+fn something_else_on_the_port_is_never_ended() {
+    let world = World::with_node_data();
+    // Not the Node version: a listener of this test's own, which answers
+    // nothing. (The Node version's `status` calls that "running".)
+    let _held = TcpListener::bind(("127.0.0.1", world.port)).unwrap();
+    world.node(&["autostart", "on"]);
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("is not the server of"), "{said}");
+    assert_eq!(world.run_value(), registration);
+    assert!(_held.local_addr().is_ok());
+}
+
 /// FR-10: a Node version that does not give up the port is a failure
 /// before step 6; nothing of the login is touched.
+#[cfg(windows)]
 #[test]
 fn a_node_version_that_does_not_stop_fails_the_switch_and_stays() {
     let world = World::with_node_data();

@@ -268,12 +268,28 @@ fn keep_standard_handles() {
 fn start_rust(dir: &Path, machine: &Machine) -> Result<u32, String> {
     use std::process::Stdio;
     let entry = start_entry(dir);
-    std::process::Command::new(&entry)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{} cannot be started: {e}", entry.display()))?;
+    let mut command = std::process::Command::new(&entry);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // What is started lives on after the installer, whoever started the
+    // installer and whatever ends it: a session of its own, no terminal.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec only `setsid` is called, which is
+        // async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let mut started = command.spawn().map_err(|e| format!("{} cannot be started: {e}", entry.display()))?;
+    // (Unix: the entry becomes the product, which stays. It is waited
+    // for, so that one that ends early leaves nothing behind.)
+    std::thread::spawn(move || {
+        let _ = started.wait();
+    });
     let timing = verdict::TIMING;
     let mut pid = 0;
     let ready = until(Duration::from_millis(timing.ready_within_ms), Duration::from_millis(200), || match machine.who() {
@@ -297,7 +313,7 @@ fn start_rust(dir: &Path, machine: &Machine) -> Result<u32, String> {
 
 fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
     // Before anything is changed.
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         let found = machine.registered(&options.dir)?;
         if found.node_registered() {
             return Err(format!(
@@ -379,9 +395,15 @@ fn consent(options: &Options, sessions: &[String]) -> Result<(), String> {
     for name in sessions {
         println!("  - {name}");
     }
-    println!("On Windows the Node version is stopped without a final save. The installer waits until the store has");
-    println!("not been written for {} s and keeps a copy of it, but what changes between the last save and the", quiet::QUIET_FOR.as_secs());
-    println!("stop is lost: the last lines of output, a change of working directory, a renamed session.");
+    if cfg!(windows) {
+        println!("On Windows the Node version is stopped without a final save. The installer waits until the store has");
+        println!("not been written for {} s and keeps a copy of it, but what changes between the last save and the", quiet::QUIET_FOR.as_secs());
+        println!("stop is lost: the last lines of output, a change of working directory, a renamed session.");
+    } else {
+        println!("The Node version saves once more when it is told to stop. The installer waits until the store has");
+        println!("not been written for {} s and keeps a copy of it first; if the Node version is ended before its", quiet::QUIET_FOR.as_secs());
+        println!("last save is through, what changed after that copy is lost.");
+    }
     println!("Leave the sessions alone until the switch is done.");
     if options.yes {
         return Ok(());
@@ -422,11 +444,91 @@ fn stop_node(dir: &Path, node: &NodeInstall, machine: &Machine, record: &mut Rec
     record.backup = Some(copied.dir);
     advance(dir, record, Reached::StoppingNode)?;
     run_node(node, Verb::Stop)?;
-    if !until(Duration::from_secs(30), Duration::from_millis(250), || machine.who() == Who::Nobody && machine.port_is_free()) {
+    let free = || machine.who() == Who::Nobody && machine.port_is_free();
+    if cfg!(unix) {
+        // The Node version's `stop` does not always reach its own server
+        // here: with the older agent's file present it asks launchd to
+        // end that agent, whoever serves. So, if the port is still held
+        // after a while, the process that holds it is told to end — the
+        // way the Node version's `stop` does it otherwise — but only a
+        // process that runs this tree's server.
+        if !until(Duration::from_secs(10), Duration::from_millis(250), free) {
+            let ended = end_node_on_the_port(node, machine)?;
+            say(format!("the Node version's `stop` left its server running; the server (pid {ended}) was told to end"));
+            if !until(Duration::from_secs(120), Duration::from_millis(250), free) {
+                return Err(format!("the Node version's server (pid {ended}) was told to end, but the port is still held after 120 s"));
+            }
+        }
+    } else if !until(Duration::from_secs(30), Duration::from_millis(250), free) {
         return Err("the Node version was told to stop, but the port is still held after 30 s".to_string());
     }
     say("the Node version is stopped and the port is free");
     Ok(())
+}
+
+/// Whether `command_line` is a process that runs the server of the Node
+/// version in `tree`: `node <tree>/src/tray.js …` (the app, which serves)
+/// or `node <tree>/src/server.js …`. `trees`: the tree as it was named
+/// and as the system resolves it.
+fn runs_node_server(command_line: &str, trees: &[PathBuf]) -> bool {
+    let words: Vec<&str> = command_line.split(' ').collect();
+    trees.iter().any(|tree| {
+        ["tray.js", "server.js"].iter().any(|script| {
+            let script = tree.join("src").join(script).to_string_lossy().into_owned();
+            // (A path with spaces is several words of the command line.)
+            let parts: Vec<&str> = script.split(' ').collect();
+            // Not the first word: that is the program, `node`.
+            words.windows(parts.len()).skip(1).any(|window| window == parts.as_slice())
+        })
+    })
+}
+
+/// Unix: tell the Node version's server that holds the configured port
+/// to end (SIGTERM: it saves and exits). Only a process whose command
+/// line runs this tree's server is touched; anything else on the port is
+/// an error and stays. Returns the pid.
+#[cfg(unix)]
+fn end_node_on_the_port(node: &NodeInstall, machine: &Machine) -> Result<u32, String> {
+    let loaded = config::load_existing(&machine.config_file).map_err(|e| format!("the config: {}", e.without_content()))?;
+    let listed = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{}", loaded.cfg.port), "-sTCP:LISTEN", "-t"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("who holds the port cannot be found out (lsof): {e}"))?;
+    let holders: Vec<u32> = String::from_utf8_lossy(&listed.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect();
+    let mut trees = vec![node.tree.clone()];
+    if let Ok(resolved) = std::fs::canonicalize(&node.tree) {
+        if resolved != node.tree {
+            trees.push(resolved);
+        }
+    }
+    for pid in &holders {
+        let Some(created) = process::created_at(*pid) else { continue };
+        let asked = std::process::Command::new("ps").args(["-ww", "-o", "command=", "-p", &pid.to_string()]).stdin(std::process::Stdio::null()).output();
+        let command_line = asked.map(|ran| String::from_utf8_lossy(&ran.stdout).trim().to_string()).unwrap_or_default();
+        if !runs_node_server(&command_line, &trees) {
+            continue;
+        }
+        // The same process still: the number has not gone to another.
+        if process::created_at(*pid) != Some(created) {
+            continue;
+        }
+        // SAFETY: a signal to a process that was just identified.
+        if unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) } != 0 {
+            return Err(format!("the Node version's server (pid {pid}) could not be told to end: {}", std::io::Error::last_os_error()));
+        }
+        return Ok(*pid);
+    }
+    Err(format!(
+        "the Node version was told to stop, but the port is still held, and what holds it ({}) is not the server of {}",
+        if holders.is_empty() { "nothing that can be seen".to_string() } else { holders.iter().map(|pid| format!("pid {pid}")).collect::<Vec<_>>().join(", ") },
+        node.tree.display()
+    ))
+}
+
+#[cfg(not(unix))]
+fn end_node_on_the_port(_node: &NodeInstall, _machine: &Machine) -> Result<u32, String> {
+    Err("not on this system".to_string())
 }
 
 fn advance(dir: &Path, record: &mut Record, reached: Reached) -> Result<(), String> {
@@ -491,6 +593,11 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
                 advance(dir, record, Reached::Switching)?;
                 fail_at("unregister")?;
                 run_node(node, Verb::AutostartOff)?;
+                // macOS: the older agent, which `autostart off` does not
+                // know, goes out of the directory the system reads.
+                if let Some(moved) = registrations::set_aside_server_agent(&machine.place, &dir.join("backups").join("login-registrations"))? {
+                    say(format!("step 6: the Node version's older agent {:?} was moved to {}", registrations::NODE_SERVER_AGENT, moved.display()));
+                }
                 let left = machine.registered(dir)?;
                 if left.node_registered() {
                     return Err(format!("the Node version's `autostart off` left a registration: {}", left.node.join("; ")));
@@ -552,8 +659,8 @@ fn recover(node: &NodeInstall, machine: &Machine, record: &Record) -> String {
 }
 
 fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), String> {
-    if !cfg!(windows) {
-        return Err("the switch from the Node version is implemented for Windows only so far. Nothing was changed.".to_string());
+    if !cfg!(any(windows, target_os = "macos")) {
+        return Err("the switch from the Node version is implemented for Windows and macOS only so far. Nothing was changed.".to_string());
     }
     let tree = std::path::absolute(tree).map_err(|e| format!("{}: {e}", tree.display()))?;
     let node = NodeInstall { node: options.node.clone(), tree, config: machine.config_file.clone() };
@@ -593,9 +700,13 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
                 say(format!("the copy of the store from before the switch is kept in {}", copy.display()));
             }
             say(format!(
-                "the Node version's files in {} were not changed. Do not use its command line (`stop`, `autostart`) from now on: \
-                 on Windows its `stop` ends whatever holds the port, and its `autostart off` removes the Rust version's registration.",
-                node.tree.display()
+                "the Node version's files in {} were not changed. Do not use its command line (`stop`, `autostart`) from now on: {}",
+                node.tree.display(),
+                if cfg!(windows) {
+                    "on Windows its `stop` ends whatever holds the port, and its `autostart off` removes the Rust version's registration."
+                } else {
+                    "it takes the Rust version's agent for its own — its `autostart off` removes it, its `autostart on` replaces it, and its `stop` asks launchd to stop it."
+                }
             ));
             Ok(())
         }
@@ -643,6 +754,25 @@ mod tests {
         ] {
             assert!(parsed(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn only_a_process_that_runs_the_trees_server_is_the_node_version() {
+        let trees = [PathBuf::from("/Users/x y/tools/browser-terminal")];
+        let yes = |line: &str| runs_node_server(line, &trees);
+        assert!(yes("/opt/homebrew/bin/node /Users/x y/tools/browser-terminal/src/tray.js --config /Users/x y/Library/Application Support/browser-terminal/config.toml"));
+        assert!(yes("node /Users/x y/tools/browser-terminal/src/server.js"));
+        // Another tree, another script, the path only as a prefix or as
+        // the program itself, nothing.
+        assert!(!yes("node /Users/x y/tools/other/src/tray.js"));
+        assert!(!yes("node /Users/x y/tools/browser-terminal/src/update-core.js"));
+        assert!(!yes("node /Users/x y/tools/browser-terminal/src/tray.js.bak"));
+        assert!(!yes("vim notes-about-/Users/x y/tools/browser-terminal/src/tray.js"));
+        assert!(!yes("/Users/x y/tools/browser-terminal/src/tray.js"));
+        assert!(!yes(""));
+        // The tree as the system resolves it counts as well.
+        let both = [PathBuf::from("/tmp/t"), PathBuf::from("/private/tmp/t")];
+        assert!(runs_node_server("node /private/tmp/t/src/tray.js --config c", &both));
     }
 
     #[test]

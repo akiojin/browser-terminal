@@ -964,7 +964,13 @@ they are; nothing is copied into another format.
    `.bak` to `<install>\backups\before-switch-…`, checks that it was not
    written meanwhile, runs the Node version's `stop`, and waits until the
    port can be bound. A Node version that was not running is not started
-   and not stopped.
+   and not stopped. macOS: the Node version's `stop` can miss its own
+   server (with the older agent's file present it only asks launchd to
+   end that agent). If the port is still held 10 s after `stop`, the
+   installer sends SIGTERM — on which the Node version saves and ends —
+   to the process that holds the port, and only if its command line
+   runs this tree's `src/tray.js` or `src/server.js`; anything else on
+   the port is left alone and the switch fails there.
 5. **Start the Rust version** through `btw.exe`; it has to answer on the
    configured port as this version (Ready) and still do so two seconds
    later, as the same process (Stable). It restores from the store itself.
@@ -972,6 +978,12 @@ they are; nothing is copied into another format.
    LOOKS whether a registration of the Node version is left (the task
    `browser-terminal`, the `Run` value by what it holds); only when none
    is, the fixed entry is registered. Both are never registered.
+   macOS: the registrations are the user's LaunchAgents
+   `com.browser-terminal` (the Node version's or the entry's, by what it
+   starts) and the older `com.akiojin.browser-terminal`, which the Node
+   version's `autostart off` does not know: the installer moves that
+   file to `<install>/backups/login-registrations/`. launchd is asked
+   nothing; a copy somebody renamed (`….plist.disabled`) is no agent.
 7. **Confirm** — the Rust version still answers; the record says `done`.
 
 A failure in steps 2 to 5 puts things back: a Rust version that was started
@@ -1036,12 +1048,14 @@ then `…\slots\a\browser-terminal.exe autostart on`.
   (a registry key of the test's own), the look.
 - `tests/installer_e2e.rs`: the placement with the real launcher and the
   real probe.
-- `tests/switch_e2e.rs` (Windows; needs `node` on the PATH): the installer
+- `tests/switch_e2e.rs` (Windows, macOS; needs `node` on the PATH): the installer
   as a process, against a stand-in for the Node version
   (`tests/node-stub`: the same commands and lines, a server holding the
   port, the `Run`-value registration; run by the real `node`). Each test
-  has its own config directory (`APPDATA`), install directory, registry key
-  and task name.
+  has its own config directory (`APPDATA`; macOS: `HOME`), install
+  directory, registry key (macOS: directory of agents) and task name.
+  macOS adds: a server the Node version's `stop` misses is ended and the
+  older agent set aside; something else on the port is never ended.
 
 | Check | |
 |---|---|
@@ -1073,8 +1087,8 @@ needs), `BT_DEBUG_NODE_TASK` (the task name looked for). The build takes
 - Between the two halves of step 6 nothing is registered (FR-12).
 - The embedded entries are not covered by the release workflow's check of
   imported DLLs (the product is).
-- macOS and Linux: `install` places an install there too; start at login
-  and the switch are Windows only so far.
+- Linux: `install` places an install there too; start at login and the
+  switch are for Windows and macOS only so far.
 
 ## Development-only flags
 
