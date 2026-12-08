@@ -206,6 +206,48 @@
   #sbthumb { position: absolute; right: 2px; width: 6px; border-radius: 3px;
              background: #39424f; opacity: 0; transition: opacity 0.2s; }
   #termwrap.scrolled #sbthumb, #sbtrack:hover #sbthumb, #sbtrack.dragging #sbthumb { opacity: 0.9; }
+  /* The loading display (Issue #119): over the terminal until the screen
+     of the session asked for is on show. Over an empty screen it takes
+     the whole area; over a screen that is there already (kept from the
+     last time, to be brought up to date) it is a small note in the
+     corner, and the screen stays readable. */
+  #loading { position: absolute; inset: 0; z-index: 6; display: flex; align-items: center; justify-content: center;
+             background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; pointer-events: none; cursor: default; }
+  #loading[hidden] { display: none; }
+  #loading .lbox { min-width: min(30em, calc(100% - 32px)); max-width: min(38em, calc(100% - 32px)); box-sizing: border-box;
+                   padding: 16px 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+  #loading .lhead { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+  #loading .lspin { flex: none; width: 14px; height: 14px; box-sizing: border-box; border-radius: 50%;
+                    border: 2px solid var(--border); border-top-color: var(--accent); animation: loadspin 0.9s linear infinite; }
+  @keyframes loadspin { to { transform: rotate(360deg); } }
+  #loadsteps { list-style: none; margin: 12px 0 0; padding: 0; color: var(--muted); }
+  #loadsteps li { display: flex; align-items: center; gap: 8px; padding: 1px 0; }
+  #loadsteps li::before { content: "○"; flex: none; width: 1.2em; text-align: center; }
+  #loadsteps li[data-at="done"] { color: var(--text); }
+  #loadsteps li[data-at="done"]::before { content: "✓"; color: var(--ok); }
+  #loadsteps li[data-at="now"] { color: var(--text); font-weight: 600; }
+  #loadsteps li[data-at="now"]::before { content: "▸"; color: var(--accent); }
+  #loadsteps li[data-at="failed"] { color: var(--err-text); font-weight: 600; }
+  #loadsteps li[data-at="failed"]::before { content: "✕"; color: var(--danger); }
+  #loadbar { margin-top: 12px; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
+  #loadbar[hidden] { display: none; }
+  #loadfill { height: 100%; width: 0; background: var(--accent); }
+  #loadnote { margin-top: 10px; min-height: 1.45em; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #loadretry { margin-top: 10px; pointer-events: auto; }
+  #loadretry[hidden] { display: none; }
+  #loading[data-state="stalled"] .lspin { border-top-color: var(--warn); animation-duration: 2.4s; }
+  #loading[data-state="stalled"] #loadnote { color: var(--warn); }
+  #loading[data-state="stalled"] .lbox { border-color: var(--warn); }
+  #loading[data-state="failed"] .lspin, #loading[data-state="done"] .lspin { animation: none; border-color: var(--danger); }
+  #loading[data-state="done"] .lspin { border-color: var(--ok); }
+  #loading[data-state="failed"] .lbox { border-color: var(--err-border); }
+  #loading[data-state="failed"] .lhead { color: var(--err-text); }
+  #loading.compact { inset: 8px 18px auto auto; background: transparent; font-size: 12px; }
+  #loading.compact .lbox { min-width: 0; max-width: min(34em, calc(100vw - 48px)); padding: 6px 10px; display: flex; align-items: center;
+                           flex-wrap: wrap; gap: 4px 10px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45); }
+  #loading.compact #loadsteps, #loading.compact #loadbar { display: none; }
+  #loading.compact #loadnote, #loading.compact #loadretry { margin-top: 0; min-height: 0; }
+  @media (prefers-reduced-motion: reduce) { #loading .lspin { animation: none; border-color: var(--accent); } }
   #errbar { display: none; align-items: flex-start; gap: 0.6em;
             padding: 8px 12px; background: var(--err-bg); color: var(--err-text);
             border-bottom: 1px solid var(--err-border); border-left: 3px solid var(--danger); font-size: 13px; }
@@ -256,6 +298,19 @@
   <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
             aria-label="terminal input"></textarea>
   <div id="preedit" aria-hidden="true"></div>
+  <div id="loading" role="status" aria-live="polite" hidden>
+    <div class="lbox">
+      <div class="lhead"><span class="lspin" aria-hidden="true"></span><span id="loadtitle"></span></div>
+      <ol id="loadsteps">
+        <li data-step="connect">Connect to the server</li>
+        <li data-step="receive">Receive the history</li>
+        <li data-step="draw">Draw the screen</li>
+      </ol>
+      <div id="loadbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" hidden><div id="loadfill"></div></div>
+      <div id="loadnote"></div>
+      <button id="loadretry" hidden>Try again</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -1206,6 +1261,57 @@ function pickRecoverySession(sessions, excludeId) {
   }
   return null;
 }
+// --- the loading display (Issue #119) ---------------------------------------
+// From the moment a session is asked for until its screen is on show, the
+// page says what it is doing: connecting, receiving the history, drawing
+// it. A load is a small record — { phase, state, since, progressAt, … } —
+// and loadingView turns it into what is shown at time `now`.
+const LOAD_SHOW_MS = 200;   // a load that ends sooner than this is never announced
+const LOAD_MIN_MS = 300;    // once announced, it stays long enough to be read as one thing
+const LOAD_STALL_MS = 8000; // nothing has moved for this long: said as such
+const LOAD_PHASES = ["connect", "receive", "draw"];
+function loadSize(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return n + " bytes";
+  if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+  return (n / (1024 * 1024)).toFixed(1) + " MB";
+}
+function loadingView(l, now) {
+  if (!l) return { show: false };
+  const at = LOAD_PHASES.indexOf(l.phase);
+  const steps = {};
+  LOAD_PHASES.forEach((p, i) => {
+    steps[p] = l.state === "done" || i < at ? "done" : i > at ? "todo" : l.state === "failed" ? "failed" : "now";
+  });
+  const view = { show: true, state: l.state, phase: l.phase, steps, title: "", note: "", percent: null, retry: false };
+  if (l.state === "failed") {
+    // Shown at once: a failure is not something to wait out.
+    view.title = l.error || "The session could not be loaded.";
+    view.note = l.note || "";
+    view.retry = true;
+    return view;
+  }
+  if (l.state === "done") { view.title = "Ready"; return view; }
+  if (!l.shown && now - l.since < LOAD_SHOW_MS) return { show: false };
+  if (l.phase === "connect") {
+    view.title = l.updating ? "The server is being updated — this tab comes back by itself…"
+      : l.open ? "Connected — waiting for the session…" : "Connecting to the server…";
+  } else if (l.phase === "receive") {
+    view.title = "Receiving the history" + (l.bytes > 0 ? " (" + loadSize(l.bytes) + ")" : "") + "…";
+  } else {
+    view.percent = Math.max(0, Math.min(100, Math.round((l.done || 0) * 100)));
+    view.title = "Drawing the screen… " + view.percent + "%";
+  }
+  const quiet = now - l.progressAt;
+  if (!l.updating && quiet >= LOAD_STALL_MS) {
+    view.state = "stalled";
+    view.note = "No progress for " + Math.floor(quiet / 1000) + " s — this may be stuck. It is still being waited for.";
+  } else {
+    const secs = Math.floor(Math.max(0, now - l.since) / 1000);
+    view.note = secs >= 1 ? secs + " s" : "";
+  }
+  return view;
+}
 function reconnectDelayMs(attempt) {
   // Exponential backoff for automatic reconnects: 0.5s doubling, 8s cap.
   const n = Math.max(0, attempt | 0);
@@ -2095,8 +2201,10 @@ let screenSession = null;   // the session whose screen `term` is; null: nobody'
 let awaitingReplay = false; // the next output is the replay of the attach just made
 let replayRestored = false; // ... of a session restored after a restart (Issue #53)
 function keepScreen() {
-  // Put the screen on show away under its session.
-  if (!screenSession) return;
+  // Put the screen on show away under its session. One that is still
+  // waiting for its replay is not kept: put up again later it would pass
+  // for the session's screen, and it is empty.
+  if (!screenSession || !term.loaded) return;
   // Lines that reached the scrollback since the last paint: a view
   // scrolled up moves with them, as a paint would have moved it.
   if (viewOffset > 0 && term.sbAdded > 0) viewOffset = Math.min(term.scrollback.length, viewOffset + term.sbAdded);
@@ -2117,6 +2225,7 @@ function showScreen(id) {
   keepScreen();
   resetOutputQueue();
   awaitingReplay = false;
+  loadReset(); // what was being loaded was for the screen that is leaving
   if (id && id === screenSession) {
     // Its screen is the one on show already.
   } else if (kept) {
@@ -2144,22 +2253,73 @@ function forgetScreens(open) {
   // The screens of sessions that are no longer open are let go.
   for (const id of Array.from(screens.keys())) if (!open.has(id)) screens.delete(id);
 }
+// The replay is read in slices of REPLAY_SLICE characters. As long as the
+// reading stays within REPLAY_BUDGET_MS it is done at once, as before; a
+// long history is read over several frames, and the loading display says
+// how far it is. What comes after the replay waits in the queue meanwhile.
+const REPLAY_SLICE = 32768;
+const REPLAY_BUDGET_MS = 12;
+let replayJob = null; // { fresh, text, pos, restored, raf, timer }: the replay being read
 function adoptReplay(text, restored) {
   // The replay of an attach: the session's screen, rebuilt from what the
   // server kept. Read whole into a new screen and shown in one paint; a
   // view scrolled up stays on the lines it showed.
+  cancelReplay();
   const fresh = newScreen(term.cols, term.rows);
   // A restored session's replay carries a restore marker mid-stream,
   // with the previous shell's startup clear (ESC[2J) right behind it:
   // read unguarded, the clear erases the history tail and the marker
   // from the grid before they reach scrollback (Issue #53).
   fresh.replayGuard = restored;
-  fresh.feed(text);
+  replayJob = { fresh, text, pos: 0, raf: null, timer: null };
+  loadStep("draw", { done: 0 });
+  stepReplay();
+}
+function cancelReplay() {
+  const job = replayJob;
+  if (!job) return;
+  replayJob = null;
+  if (job.raf !== null) cancelAnimationFrame(job.raf);
+  if (job.timer !== null) clearTimeout(job.timer);
+}
+function stepReplay() {
+  const job = replayJob;
+  if (!job) return;
+  if (job.raf !== null) { cancelAnimationFrame(job.raf); job.raf = null; }
+  if (job.timer !== null) { clearTimeout(job.timer); job.timer = null; }
+  const { fresh, text } = job;
+  const t0 = performance.now();
+  while (job.pos < text.length) {
+    let end = Math.min(text.length, job.pos + REPLAY_SLICE);
+    // Not between the two halves of one character.
+    if (end < text.length && (text.charCodeAt(end - 1) & 0xfc00) === 0xd800) end++;
+    fresh.feed(text.slice(job.pos, end));
+    job.pos = end;
+    if (performance.now() - t0 >= REPLAY_BUDGET_MS) break;
+  }
+  if (job.pos < text.length) {
+    // More to read: say how far it is, and go on in the next frame (the
+    // timer is for a hidden document, where no frame comes).
+    loadStep("draw", { done: job.pos / text.length });
+    job.raf = requestAnimationFrame(stepReplay);
+    job.timer = setTimeout(stepReplay, 100);
+    return;
+  }
+  replayJob = null;
   fresh.replayGuard = false;
   fresh.sbAdded = 0;
+  fresh.loaded = true;
+  // The window may have changed size while the replay was read.
+  if (fresh.cols !== term.cols || fresh.rows !== term.rows) fresh.resize(term.cols, term.rows);
   if (viewOffset > 0) viewOffset = sameView(term, fresh, viewOffset);
   term = fresh;
   afterTermFeed(term.syncClosed);
+  // The screen is painted before the loading display goes: no frame
+  // shows neither.
+  if (!term.syncUpdate) renderNow();
+  if (load && load.state === "failed") paintLoading(); // the connection went meanwhile: said over the screen now
+  else loadDone();
+  if (outChunks.length) kickOutFlush();
 }
 function sameView(old, fresh, offset) {
   // The offset in `fresh` (lines above the bottom) that shows the lines
@@ -2208,6 +2368,7 @@ function resetOutputQueue() {
   outHoldSince = 0;
   if (outRaf !== null) { cancelAnimationFrame(outRaf); outRaf = null; }
   if (outTimer !== null) { clearTimeout(outTimer); outTimer = null; }
+  cancelReplay(); // a replay half read is as stale as what was queued behind it
 }
 function takeOut(n) {
   let s = "";
@@ -2224,6 +2385,9 @@ function flushOutput() {
   if (outRaf !== null) { cancelAnimationFrame(outRaf); outRaf = null; }
   if (outTimer !== null) { clearTimeout(outTimer); outTimer = null; }
   if (!outChunks.length) { outHoldSince = 0; return; }
+  // The replay is still being read into its screen: what follows it in
+  // the stream waits (stepReplay starts the queue again when it is done).
+  if (replayJob) return;
   const closedBefore = term.syncClosed;
   const tickStart = performance.now();
   let fed = 0;
@@ -2397,6 +2561,124 @@ function setStatus(text, on) {
   chipEl.hidden = !exited;
   updateControlStates();
 }
+// --- the loading display: its state and its paint (Issue #119) --------------
+// `load` is the load in hand (null: none). It starts when a session is
+// asked for (the page opening, a tab chosen, a reconnect), moves through
+// connect → receive → draw as the hello, the replay and the reading of it
+// come, and ends when the screen is on show. The header's dot goes on
+// saying the state of the connection; this says where the screen is.
+const loadEl = document.getElementById("loading");
+const loadTitleEl = document.getElementById("loadtitle");
+const loadNoteEl = document.getElementById("loadnote");
+const loadBarEl = document.getElementById("loadbar");
+const loadFillEl = document.getElementById("loadfill");
+const loadRetryEl = document.getElementById("loadretry");
+let load = null;
+let loadTick = null;      // repaints while a load is in hand: the time, the stall
+let loadEndTimer = null;  // takes a finished display down after LOAD_MIN_MS
+let loadPainted = "";
+function paintLoading() {
+  const now = performance.now();
+  const v = loadingView(load, now);
+  if (!load && loadTick) { clearInterval(loadTick); loadTick = null; }
+  if (load && !loadTick) loadTick = setInterval(paintLoading, 250);
+  if (!v.show) {
+    if (loadPainted !== "") { loadPainted = ""; loadEl.hidden = true; delete loadEl.dataset.state; delete loadEl.dataset.phase; }
+    return;
+  }
+  if (!load.shown) { load.shown = true; load.shownAt = now; }
+  // Over a screen that is there already, the note in the corner.
+  // (A display that is done stays in the form it had: the screen it was
+  // waiting for is there now, and it must not jump to the corner.)
+  const compact = load.state === "done" ? !!load.compact : !!term.loaded;
+  load.compact = compact;
+  const sig = [v.state, v.phase, v.title, v.note, v.percent, v.retry, compact].join("\n");
+  if (sig === loadPainted) return;
+  loadPainted = sig;
+  loadEl.dataset.state = v.state;
+  loadEl.dataset.phase = v.phase;
+  loadEl.classList.toggle("compact", compact);
+  loadTitleEl.textContent = v.title;
+  loadNoteEl.textContent = v.note;
+  for (const li of loadEl.querySelectorAll("#loadsteps li")) li.dataset.at = v.steps[li.dataset.step];
+  loadBarEl.hidden = v.percent === null;
+  if (v.percent !== null) { loadFillEl.style.width = v.percent + "%"; loadBarEl.setAttribute("aria-valuenow", String(v.percent)); }
+  loadRetryEl.hidden = !v.retry;
+  loadEl.hidden = false;
+}
+function loadReset() {
+  // Nothing is being loaded (any more): another session was chosen, or none.
+  if (loadEndTimer) { clearTimeout(loadEndTimer); loadEndTimer = null; }
+  load = null;
+  paintLoading();
+}
+function loadBegin() {
+  // A session is asked for. A load that failed and is tried again stays
+  // the same load — and stays "failed" until a connection is there, so
+  // that tries in a row do not make the display flap.
+  const now = performance.now();
+  if (loadEndTimer) { clearTimeout(loadEndTimer); loadEndTimer = null; }
+  if (!load || load.state === "done") {
+    load = { phase: "connect", state: "busy", since: now, progressAt: now, open: false, bytes: 0, done: 0,
+             error: "", note: "", shown: false, shownAt: 0, updating: false };
+  } else {
+    load.phase = "connect"; load.open = false; load.done = 0;
+    if (load.state === "failed") load.note = "Trying again…";
+  }
+  load.updating = serverUpdating();
+  if (load.updating) load.state = "busy";
+  paintLoading();
+}
+function loadStep(phase, more) {
+  // The load has moved on.
+  if (!load) return;
+  load.state = "busy";
+  load.phase = phase;
+  load.progressAt = performance.now();
+  load.updating = false;
+  if (more) Object.assign(load, more);
+  paintLoading();
+}
+function loadDone() {
+  // The screen is on show.
+  if (!load) return;
+  const now = performance.now();
+  const left = load.shown ? LOAD_MIN_MS - (now - load.shownAt) : 0;
+  if (left > 0) {
+    load.state = "done";
+    if (!loadEndTimer) loadEndTimer = setTimeout(() => { loadEndTimer = null; load = null; paintLoading(); }, left);
+    paintLoading();
+  } else {
+    loadReset();
+  }
+}
+function loadFail(error, note) {
+  // Shown whether or not a load was in hand: a connection that is lost
+  // under a screen on show is said the same way (in the corner).
+  const now = performance.now();
+  if (loadEndTimer) { clearTimeout(loadEndTimer); loadEndTimer = null; }
+  if (!load || load.state === "done") {
+    load = { phase: "connect", state: "busy", since: now, progressAt: now, open: false, bytes: 0, done: 0,
+             error: "", note: "", shown: false, shownAt: 0, updating: false };
+  }
+  // The first thing that went wrong is the one to say: the close that
+  // follows an error of the server's says less.
+  if (load.state !== "failed" || !load.error) load.error = error;
+  load.state = "failed";
+  load.updating = false;
+  if (note !== undefined) load.note = note;
+  paintLoading();
+}
+function loadUpdating() {
+  // The server is being updated: it is waited for, and that is no failure.
+  if (!load || load.state === "done") { loadBegin(); }
+  load.state = "busy";
+  load.phase = "connect";
+  load.open = false;
+  load.updating = true;
+  load.progressAt = performance.now();
+  paintLoading();
+}
 // --- Reconnect / session recovery -------------------------------------------
 // A server restart used to make the id in the URL stale (sessions
 // lived only in memory); with session persistence (Issue #44) the id
@@ -2427,6 +2709,7 @@ function serverUpdating() { return performance.now() < updatingUntil; }
 function noteUpdating() {
   updatingUntil = performance.now() + 180000;
   setStatus(UPDATING_STATUS, null);
+  loadUpdating();
 }
 function resetRecovery() {
   reconnectAttempts = 0;
@@ -2438,7 +2721,12 @@ function resetRecovery() {
 function planReconnect() {
   if (reconnectTimer) return;
   const updating = serverUpdating();
-  if (!updating && fallbackCount > 3) return; // exhausted: the Reconnect button retries manually
+  if (!updating && fallbackCount > 3) {
+    // Exhausted: the Reconnect button (and the loading display's) retries manually.
+    if (load && load.state === "failed") { load.note = "Gave up after several tries. Is the server running?"; paintLoading(); }
+    return;
+  }
+  if (load && load.state === "failed") { load.note = "Trying again…"; paintLoading(); }
   const delay = updating ? Math.min(1000, reconnectDelayMs(reconnectAttempts)) : reconnectDelayMs(reconnectAttempts);
   reconnectAttempts++;
   reconnectTimer = setTimeout(() => {
@@ -2467,7 +2755,11 @@ async function fallbackAttach() {
   } catch (e) { /* server unreachable: keep backing off */ }
   if (gen !== attachGen) return;
   if (updating) { fallbackCount--; noteUpdating(); }
-  if (!list) { planReconnect(); return; }
+  if (!list) {
+    if (!updating) loadFail("The server did not answer.");
+    planReconnect();
+    return;
+  }
   deadSession = false;
   sameIdTried = false;
   const mine = forId && list.find((s) => s && s.id === forId && s.alive);
@@ -2626,7 +2918,10 @@ function connect() {
   // one's decoder instead: see the "stream" frame.)
   let decoder = new TextDecoder("utf-8");
   setStatus(serverUpdating() ? UPDATING_STATUS : "connecting…", null);
+  loadBegin();
   sock.onopen = () => { setStatus("connected", true); const m = measure(); sendResize(m.cols, m.rows); requestRender();
+    // Connected: the session's hello is what is waited for now.
+    if (load && load.phase === "connect") loadStep("connect", { open: true });
     // Do not steal focus from a header control (Issue #78): when a
     // session switch is driven from a tab by keyboard, keystrokes still
     // in flight belong to it. Focusing the IME textarea here retargets
@@ -2645,8 +2940,8 @@ function connect() {
     // hello discards them). With a count to go on from they are not: the
     // server will send only what follows them.
     if (!streamSession) resetOutputQueue();
-    if (serverUpdating()) setStatus(UPDATING_STATUS, null);
-    else setStatus("disconnected", false);
+    if (serverUpdating()) { setStatus(UPDATING_STATUS, null); loadUpdating(); }
+    else { setStatus("disconnected", false); loadFail("The connection was lost."); }
     planReconnect();
   };
   sock.onerror = () => { if (ws === sock && !serverUpdating()) setStatus("error", false); };
@@ -2672,6 +2967,7 @@ function connect() {
         resetRecovery();
         errorAlertArmed = false;
         setStatus("connected — " + (currentLabel || ""), true);
+        loadDone(); // the screen on show is up to date but for what follows
         refreshSessions();
         requestRender();
       } else {
@@ -2717,6 +3013,16 @@ function connect() {
           awaitingReplay = true;
           replayRestored = !!msg.restored;
           setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
+          // The hello says how much history follows (replay_bytes): the
+          // loading display stays until that has been read and drawn. None
+          // (a session that has printed nothing yet), or a server that
+          // does not say: the screen is as ready as it gets.
+          if (Number(msg.replay_bytes) > 0) {
+            loadStep("receive", { bytes: Number(msg.replay_bytes), open: true });
+          } else {
+            term.loaded = true;
+            loadDone();
+          }
           const p = new URLSearchParams(location.search);
           p.set("session", sessionId); p.delete("token");
           history.replaceState(null, "", location.pathname + "?" + p);
@@ -2755,6 +3061,7 @@ function connect() {
           // this session has a new shell.
           updatingUntil = 0;
           setStatus("connected — " + (currentLabel || ""), true);
+          loadDone();
           refreshSessions();
         } else if (msg.type === "error" && msg.code === "updating") {
           // Asked for a session while the server was handing over.
@@ -2763,6 +3070,7 @@ function connect() {
           if (msg.code === "no_such_session" || msg.message === "no such session") deadSession = true;
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg, { alert: errorAlertArmed }));
           setStatus("error: " + msg.message, false);
+          loadFail("The server answered with an error: " + msg.message);
         }
         return;
       } catch (e) { /* not JSON: render as terminal output */ }
@@ -3813,16 +4121,18 @@ document.getElementById("shot").onclick = (ev) => {
   }, "image/png");
   ime.focus({ preventScroll: true });
 };
-document.getElementById("errreconnect").onclick = () => {
+function retryNow() {
   // Same recovery path as the automatic one: a dead id goes through the
   // list fallback instead of repeating the doomed connect.
   errorAlertArmed = true;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   reconnectAttempts = 0;
   fallbackCount = 0;
-  if (deadSession) fallbackAttach();
+  if (deadSession || (!sessionId && !newSessionWanted)) fallbackAttach();
   else { sameIdTried = false; connect(); }
-};
+}
+document.getElementById("errreconnect").onclick = retryNow;
+loadRetryEl.onclick = () => { retryNow(); ime.focus({ preventScroll: true }); };
 
 measure();
 render();
@@ -3830,7 +4140,7 @@ render();
 // with session=new; otherwise one that is open already (the fallback
 // picks it), and none is started.
 if (sessionId || newSessionWanted) connect();
-else fallbackAttach();
+else { loadBegin(); fallbackAttach(); }
 refreshSessions();
 refreshPast();
 </script>

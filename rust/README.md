@@ -302,6 +302,37 @@ line of the history are both reachable.
 Tests: `tests/term-core.test.js` (the history's data) and
 `tests/e2e/scrollback.spec.js` (the document's size, both ends reached).
 
+## The loading display (Issue #119, BT-009 FR-11)
+
+From the moment a session is asked for — the page opening, a tab chosen, a
+reconnect — until its screen is on show, the page says in the terminal area
+what it is doing, so that a wait is never a blank:
+
+- **Three steps**, listed with the one in hand marked: connecting (up to the
+  hello), receiving the history (hello to replay), drawing the screen (the
+  replay being read).
+- **How far it is**: the seconds it has taken; the size of the history on its
+  way (the hello says it: `replay_bytes`, 0 when no replay follows — the
+  replay is one message, so there is no share to show while it is received);
+  the share drawn, in percent. A long replay is read over several frames
+  (12 ms at a time) into a screen off the page and still takes the place of
+  the one on show in a single paint.
+- **Stuck or not**: after 8 s without any progress the display changes
+  (amber, "No progress for N s"). A failure — the connection lost, the server
+  not answering or answering with an error — changes it at once (red, the
+  step that failed, what happens next, a *Try again* button).
+- **No flicker**: a load that ends within 200 ms is not announced; a display
+  that is up stays 300 ms.
+- **Over a screen that is there** (kept from the last time its tab was shown,
+  or up when the connection went) the display is a small note in the top
+  right corner, and the screen stays readable. Only an empty screen is
+  covered. The header's dot goes on saying the state of the connection.
+
+Tests: `tests/term-core.test.js` (what the display says for each state) and
+`tests/e2e/loading.spec.js` (the server's frames held back on their way to
+the page: the order of the steps, the stall, the failure, no display when
+it is quick, a tab not loaded yet against a kept one).
+
 ## Japanese output (Issue #73)
 
 PowerShell sessions start with

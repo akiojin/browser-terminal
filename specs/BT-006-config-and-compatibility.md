@@ -34,6 +34,10 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
   なく、順序とメッセージ境界を含む。特に次を守る。
   - replay は1つのバイナリ WS メッセージのまま送る。
   - hello.restored を保つ。
+  - hello は、続く replay の大きさを `replay_bytes`（バイト数。replay が無ければ 0）
+    で知らせる（Issue #119。フィールドの追加であり、知らないクライアントは
+    無視する）。ページはこれで、replay を待つべきかどうかと、その大きさを知る
+    （BT-009 FR-11）。
   - replay_end はちょうど1回送る。
 - FR-7: エージェント API（/api/sessions、/api/exec、/api/transcript と seq）を現行と
   互換に保つ。
