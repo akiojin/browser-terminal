@@ -256,6 +256,8 @@ mod macos_tests {
         // the Node version (Issue #127).
         registry::remove(&fixture.place).unwrap();
         let other = fixture.root.join("another install");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::copy(fixture.install.join("bt"), other.join("bt")).unwrap();
         autostart::set(&fixture.place, &other, true).unwrap();
         let found = fixture.inspect();
         assert!(!found.node_registered() && !found.entry, "{found:?}");
