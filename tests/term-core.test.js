@@ -1251,5 +1251,113 @@ function splitAfter(s, marker) { // [through marker, rest]
   }
 }
 
+// --- A long history (BT-009 FR-8) ----------------------------------------
+// The history is kept in full, up to tens of thousands of lines, and what
+// it costs must not grow with the screen's width or be paid again on every
+// line and every resize.
+{
+  // The default limit is tens of thousands of lines.
+  const big = new TermCore(80, 24);
+  ok(big.scrollbackLimit >= 50000, "history: the default limit is at least 50,000 lines");
+
+  // Every line up to the limit is kept and read back, in order.
+  const t = new TermCore(40, 5, { scrollbackLimit: 2000 });
+  let out = "";
+  for (let i = 1; i <= 1500; i++) out += "line-" + i + "\r\n";
+  t.feed(out);
+  eq(t.scrollback.length, 1500 - 4, "history: every line that left the screen is kept");
+  eq(t.rowText(t.scrollback[0]), "line-1", "history: the first line reads back");
+  eq(t.rowText(t.scrollback[t.scrollback.length - 1]), "line-1496", "history: the last line reads back");
+  eq(t.visibleText(t.scrollback.length).split("\n")[0], "line-1", "history: the view at the top starts with the first line");
+
+  // Past the limit the oldest lines go; never more than the limit is
+  // kept, and never much less (the oldest go a batch at a time, not one
+  // array shift per line).
+  out = "";
+  for (let i = 1501; i <= 9000; i++) out += "line-" + i + "\r\n";
+  t.feed(out);
+  ok(t.scrollback.length <= 2000, "history: never more than the limit (" + t.scrollback.length + ")");
+  ok(t.scrollback.length >= 2000 - 256, "history: and not much less than the limit (" + t.scrollback.length + ")");
+  eq(t.rowText(t.scrollback[t.scrollback.length - 1]), "line-8996", "history: the newest line is the last");
+  const first = Number(t.rowText(t.scrollback[0]).slice(5));
+  eq(first, 8996 - t.scrollback.length + 1, "history: the lines kept are the newest ones, without a gap");
+  // A small limit is exact (the tests and a config may set one).
+  const small = new TermCore(20, 2, { scrollbackLimit: 3 });
+  small.feed("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\n");
+  eq(small.scrollbackText(), "d\ne\nf", "history: a small limit is kept exactly");
+
+  // A row in the history holds its text, not the width of the screen: no
+  // cells for the blank rest of the line.
+  const w = new TermCore(200, 3);
+  w.feed("short\r\n\x1b[41mred\x1b[0m tail\r\n\r\n\r\n\r\n");
+  ok(w.scrollback[0].length <= 5, "history: a row keeps no cells for the blank rest of its line (" + w.scrollback[0].length + ")");
+  eq(w.rowText(w.scrollback[0]), "short", "history: the trimmed row reads the same");
+  eq(w.rowText(w.scrollback[1]), "red tail", "history: a styled row reads the same");
+  eq(w.scrollback[1][0].s.bg, 1, "history: and keeps its colors");
+  eq(w.scrollback[2].length, 0, "history: an empty line holds no cells");
+  // Blanks that show (a background color to the end of the line) stay.
+  const bg = new TermCore(10, 2);
+  bg.feed("\x1b[44m\x1b[Kx\x1b[0m\r\n\r\n\r\n");
+  eq(bg.scrollback[0].length, 10, "history: blanks with a background color are kept");
+
+  // Equal cells are one object in the history: 50,000 lines of text do
+  // not cost 50,000 x columns objects.
+  const sh = new TermCore(30, 2);
+  sh.feed("aaa\r\naaa\r\n\x1b[32mgg\x1b[0m\r\n\x1b[32mgg\x1b[0m\r\nend\r\n\r\n\r\n");
+  ok(sh.scrollback[0][0] === sh.scrollback[0][1] && sh.scrollback[0][0] === sh.scrollback[1][2],
+     "history: equal plain cells are shared");
+  ok(sh.scrollback[2][0] === sh.scrollback[3][1], "history: equal cells of equal style are shared, although each line set the style anew");
+  ok(sh.scrollback[0][0] !== sh.scrollback[2][0], "history: cells of different style are not");
+  // What is shared is never written to: a row that comes back onto the
+  // screen (the window grows) is the screen's own again.
+  const back = new TermCore(10, 2);
+  back.feed("aaaa\r\naaaa\r\nx\r\ny");
+  const kept = back.scrollback[0][0];
+  back.resize(10, 4);
+  eq(back.screenText(), "aaaa\naaaa\nx\ny", "history: rows come back onto a taller screen");
+  eq(back.grid[0].length, 10, "history: a row that came back is as wide as the screen");
+  back.feed("\x1b[1;1HŹ");
+  eq(back.lineText(0), "Źaaa", "history: the row that came back is written to");
+  eq(kept.t, "a", "history: and the shared cell it came from is untouched");
+  eq(back.lineText(1), "aaaa", "history: nor is any other row that used it");
+
+  // A resize does not rebuild the history (it did: every row, every time).
+  const rz = new TermCore(20, 3);
+  rz.feed("one two three four\r\nfive\r\nsix\r\nseven\r\neight\r\n");
+  const rows = rz.scrollback.slice();
+  rz.resize(10, 3);
+  ok(rows.every((r, i) => rz.scrollback[i] === r), "history: a narrower screen leaves the history's rows alone");
+  eq(rz.rowText(rz.scrollback[0]), "one two th", "history: a narrower screen shows (and copies) a row up to its width");
+  rz.resize(30, 3);
+  ok(rows.every((r, i) => rz.scrollback[i] === r), "history: a wider screen leaves them alone too");
+  eq(rz.rowText(rz.scrollback[0]), "one two three four", "history: and the whole row is there again");
+  eq(rz.visibleText(rz.scrollback.length).split("\n")[0], "one two three four", "history: the view reads it");
+
+  // A combining character that arrives right after its row moved into
+  // the history still lands on its base.
+  const cb = new TermCore(10, 2);
+  cb.feed("e");
+  cb.sealScrollback();
+  cb.feed("́");
+  eq(cb.rowText(cb.scrollback[0]), "é", "history: a combining character follows its base into the history");
+
+  // The time a line costs does not depend on how long the history is.
+  const timeOf = (limit) => {
+    const tc = new TermCore(80, 24, { scrollbackLimit: limit });
+    let fill = "";
+    for (let i = 0; i < limit + 100; i++) fill += "fill " + i + "\r\n";
+    tc.feed(fill);
+    let more = "";
+    for (let i = 0; i < 20000; i++) more += "more " + i + "\r\n";
+    const t0 = process.hrtime.bigint();
+    tc.feed(more);
+    return Number(process.hrtime.bigint() - t0) / 1e6;
+  };
+  timeOf(1000); // warm up
+  const shortMs = timeOf(1000), longMs = timeOf(50000);
+  ok(longMs < shortMs * 4 + 50, "history: 20,000 more lines cost about the same with 50,000 lines of history as with 1,000 (" +
+     longMs.toFixed(0) + " ms vs " + shortMs.toFixed(0) + " ms)");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
