@@ -374,6 +374,55 @@ mod tests {
         assert_eq!(tree(&given.install()), before);
     }
 
+    /// BT-007 FR-22: the product goes beside the one the install runs —
+    /// into a free slot — and neither the slots the record names nor the
+    /// record are touched.
+    #[test]
+    fn a_product_is_placed_beside_the_installed_one_into_a_free_slot() {
+        let given = Given::new();
+        given.place(&working).unwrap();
+        let before = tree(&given.install());
+        fs::write(given.product(), b"the product, version two").unwrap();
+
+        let beside = place_beside(&given.install(), &given.product()).unwrap();
+        assert_eq!((beside.record, beside.slot), (Selection::new(Slot::A, None).unwrap(), Slot::B));
+        assert_eq!(fs::read(layout::product_path(&given.install(), Slot::B)).unwrap(), b"the product, version two");
+        // Everything that was there is as it was (the staging lock's file is new).
+        let after: Vec<_> = tree(&given.install()).into_iter().filter(|(name, _)| !name.starts_with("slots/b/") && !name.starts_with("update/")).collect();
+        assert_eq!(after, before);
+
+        // What lies in a free slot is nobody's: an update that was staged
+        // and never applied is replaced, with everything beside it.
+        fs::write(layout::product_path(&given.install(), Slot::B).with_file_name("left behind.part"), b"x").unwrap();
+        fs::write(given.product(), b"the product, version three").unwrap();
+        assert_eq!(place_beside(&given.install(), &given.product()).unwrap().slot, Slot::B);
+        let slot_b: Vec<_> = tree(&given.install()).into_iter().filter(|(name, _)| name.starts_with("slots/b/")).collect();
+        assert_eq!(slot_b, [(format!("slots/b/{}", layout::PRODUCT_FILE), b"the product, version three".to_vec())]);
+
+        // With a previous version there, the one slot left is taken.
+        selection::write(&given.install(), &Selection::new(Slot::B, Some(Slot::A)).unwrap()).unwrap();
+        assert_eq!(place_beside(&given.install(), &given.product()).unwrap().slot, Slot::C);
+        assert_eq!(fs::read(layout::product_path(&given.install(), Slot::A)).unwrap(), b"the product, version one");
+    }
+
+    #[test]
+    fn nothing_is_placed_beside_while_an_update_is_being_staged_or_without_a_record() {
+        let given = Given::new();
+        assert!(matches!(place_beside(&given.install(), &given.product()).unwrap_err(), PlaceError::BadSelection(_)));
+        assert!(!given.install().join("slots").exists());
+        given.place(&working).unwrap();
+        // The updater's staging holds its lock.
+        let update = given.install().join(crate::update::stage::UPDATE_DIR);
+        fs::create_dir_all(&update).unwrap();
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(update.join(crate::update::stage::STAGE_LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        let refused = place_beside(&given.install(), &given.product()).unwrap_err();
+        assert!(matches!(refused, PlaceError::Busy), "{refused}");
+        assert!(!layout::product_path(&given.install(), Slot::B).exists());
+        drop(lock);
+        assert_eq!(place_beside(&given.install(), &given.product()).unwrap().slot, Slot::B);
+    }
+
     #[test]
     fn a_selection_record_that_cannot_be_used_is_left_alone() {
         let given = Given::new();

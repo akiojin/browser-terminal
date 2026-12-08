@@ -188,4 +188,14 @@ mod tests {
         // (The Child still holds its handle: the number cannot be reused yet.)
         assert!(!id.is_running());
     }
+
+    /// What a process runs from is asked of the system (BT-007 FR-20).
+    #[test]
+    fn the_system_says_which_file_a_process_runs_from() {
+        let this = std::env::current_exe().unwrap();
+        let said = image_path(std::process::id()).expect("this process has a file");
+        assert_eq!(std::fs::canonicalize(said).unwrap(), std::fs::canonicalize(this).unwrap());
+        // A number no process has.
+        assert_eq!(image_path(u32::MAX - 7), None);
+    }
 }

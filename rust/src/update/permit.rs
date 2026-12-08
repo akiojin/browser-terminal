@@ -434,4 +434,22 @@ mod tests {
         assert!(roll_back(&install.0).unwrap().is_none());
         assert_eq!(fs::read(install.0.join("selection")).unwrap(), b"a\n\n");
     }
+
+    /// BT-007 FR-23: a commit that is taken back leaves the record as it
+    /// was before — not the version gone back from as the previous one —
+    /// and only if the record is still what that commit wrote.
+    #[test]
+    fn a_commit_that_is_taken_back_leaves_the_record_as_it_was_before() {
+        let install = Install::new();
+        let former = sel(Slot::A, None);
+        selection::write(&install.0, &former).unwrap();
+        let committed = commit(&install.0, &former, Slot::B).unwrap().selection;
+        assert_eq!(committed, sel(Slot::B, Some(Slot::A)));
+        assert_eq!(restore(&install.0, &committed, &former).unwrap().selection, former);
+        assert_eq!(fs::read(install.0.join("selection")).unwrap(), b"a\n\n");
+        // The record has moved on meanwhile: nothing is written.
+        selection::write(&install.0, &sel(Slot::C, Some(Slot::B))).unwrap();
+        assert!(matches!(restore(&install.0, &committed, &former), Err(CommitError::Changed { .. })));
+        assert_eq!(fs::read(install.0.join("selection")).unwrap(), b"c\nb\n");
+    }
 }
