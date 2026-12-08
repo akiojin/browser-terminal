@@ -1009,7 +1009,7 @@ built binary itself.
   status` from a command line finds nobody.
 - The first check's delay and the interval are provisional.
 
-## Installing, and the switch from the Node version (BT-007 v2; Windows)
+## Installing, and the switch from the Node version (BT-007 v3)
 
 The installer is the product itself (`src/installer/`). The binary of a
 release carries the launcher's entries (`build.rs` builds `bt` / `btw` from
@@ -1017,7 +1017,7 @@ this tree for the same target and embeds them), so the one file that was
 fetched and checked holds a whole install; a release has no further asset.
 
 ```
-browser-terminal install [--dir <install>] [--no-autostart] [--no-start]
+browser-terminal install [--dir <install>] [--no-autostart] [--no-start] [--yes]
 browser-terminal install [--dir <install>] --from-node <tree> [--node <node>] [--yes]
 ```
 
@@ -1033,7 +1033,44 @@ cut off is simply done again; an install that is there is never written
 over — starts the product through each entry in probe mode, registers
 `<install>\btw.exe` for the login, and starts it. It refuses, before
 anything is changed, where the Node version is registered for the login or
-something else answers on the configured port.
+something that is not this install's product answers on the configured
+port.
+
+**An install of another version** of the Rust product is brought up to the
+installer's version (FR-19 – FR-26, Issue #127; `src/installer/upgrade.rs`,
+`run::bring_up`). This is the way up from a version that cannot update
+itself; the regular way is still `update apply`.
+
+1. The versions: up only. A newer version installed, the same version in
+   another file, an update on trial — refused, nothing changed.
+2. This binary goes into a free slot (never into a slot the selection
+   record names), is compared with what it was copied from, and is started
+   for a look at the store, as in step 3 of the switch.
+3. If a version of this install serves: its sessions are shown and the
+   consent asked (`--yes`, or `yes` typed). Without it nothing is stopped.
+4. The store is copied to `<install>/backups/before-upgrade-…` once it has
+   stopped changing.
+5. The selection record is replaced as an update's commit replaces it:
+   confirmed = the new slot, previous = the version before.
+6. The version that serves is stopped: told to end (it saves once more) on
+   Unix, ended outright on Windows.
+7. This version is started through the fixed entry and seen Ready and
+   Stable. The sessions come back from the store under their ids.
+
+A failure after 5 puts the record back to what it was and starts the
+version before again, if it was serving. Nothing records how far a run got:
+the record and who serves say it, so a run that was cut off is run again.
+`--no-start` does 1, 2, 4 and 5 and leaves what runs alone. The
+registration for the login and the entries are not touched.
+
+Who may be stopped: only the product of this install. What answers on the
+port is that if it answers `/version` to the config's token with a version
+and a pid, AND the system says that this pid runs from
+`<install>/slots/<slot>/browser-terminal`. Anything else — the Node
+version, another install's product, a copy run by hand — is never ended,
+and what the installer says names what it found: only where nothing says
+"Rust version" is `--from-node` mentioned. A registration for the login
+that starts another install's entry is called that, not "the Node version".
 
 **The switch** (`--from-node <the Node version's git clone>`) is the seven
 steps of BT-007 FR-9. The config directory and `sessions.json` are used as

@@ -746,3 +746,253 @@ fn install_takes_no_config_and_says_how_it_is_used() {
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(said.contains("unknown argument: --config") && said.contains("usage: browser-terminal install"), "{said}");
 }
+
+// ---- an install of another version (Issue #127; BT-007 FR-19 – FR-25) ----
+
+/// A version older than this build's, and one newer.
+const OLDER: &str = "0.1.0";
+const NEWER: &str = "99.0.0";
+
+impl World {
+    /// The product binary as `version` (a debug build takes its version
+    /// from a trailer): another file, with another hash.
+    fn versioned(&self, version: &str) -> PathBuf {
+        let dir = self.root.join(format!("download {version}"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(layout::PRODUCT_FILE);
+        // (Copied, then appended to: the copy keeps the permission bits.)
+        fs::copy(PRODUCT, &file).unwrap();
+        let mut bytes = fs::read(PRODUCT).unwrap();
+        bytes.extend_from_slice(format!("\nBT-DEBUG-VERSION:{version}\n").as_bytes());
+        fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    /// `<program> install <args>`: exit code and what it said.
+    fn install_by(&self, program: &Path, args: &[&str], extra: &[(&str, &str)]) -> (Option<i32>, String) {
+        let ran = Command::new(program)
+            .arg("install")
+            .arg("--dir")
+            .arg(&self.install)
+            .args(args)
+            .envs(self.env())
+            .envs(extra.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        assert!(!said.contains(&self.token), "the installer printed the token");
+        (ran.status.code(), said)
+    }
+
+    /// The version that answers on the port, and its pid.
+    fn serving(&self) -> Option<(String, u32)> {
+        let answer = self.request("/version").and_then(|reply| reply.json())?;
+        let pid = answer["pid"].as_u64()? as u32;
+        self.seen.lock().unwrap().push(pid);
+        Some((answer["version"].as_str()?.to_string(), pid))
+    }
+
+    fn wait_serving(&self, version: &str) -> u32 {
+        wait_for(&format!("version {version} to serve"), Duration::from_secs(30), || self.serving().is_some_and(|(v, _)| v == version));
+        self.serving().unwrap().1
+    }
+
+    /// The machine with `version` installed by its own installer, and
+    /// serving the two sessions of the store.
+    fn with_installed(version: &str) -> (World, PathBuf, u32) {
+        let world = World::with_node_data();
+        let installer = world.versioned(version);
+        let (code, said) = world.install_by(&installer, &[], &[]);
+        assert_eq!(code, Some(0), "{said}");
+        let pid = world.wait_serving(version);
+        assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+        (world, installer, pid)
+    }
+
+    /// End whoever serves (a product), outright.
+    fn kill_any(&self) {
+        if let Some((_, pid)) = self.serving() {
+            World::kill(pid, layout::PRODUCT_FILE);
+            wait_for("the product to be gone", Duration::from_secs(20), || self.request("/version").is_none() && !World::runs(pid, layout::PRODUCT_FILE));
+        }
+    }
+
+    fn slot_holds(&self, slot: Slot, product: &Path) -> bool {
+        fs::read(layout::product_path(&self.install, slot)).ok() == fs::read(product).ok()
+    }
+}
+
+/// Issue #127, the first refusal ("something else answers on the
+/// configured port"): the installer of a newer version, run where an older
+/// one serves, brings the install up — the older version is stopped with
+/// the user's consent, the new one is placed beside it and started, and
+/// the sessions are the same.
+#[test]
+fn an_install_whose_older_version_serves_is_brought_up_with_its_sessions() {
+    let (world, older, old_pid) = World::with_installed(OLDER);
+    let registration = world.run_value();
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
+
+    // Without consent nothing is stopped, and nothing is said of the Node version.
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("shell-1") || said.contains("build"), "the sessions are shown: {said}");
+    assert!(said.contains("not confirmed"), "{said}");
+    assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
+    assert_eq!(world.serving(), Some((OLDER.to_string(), old_pid)), "the older version serves on, the same process");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
+
+    // With it.
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(&format!("{OLDER} → {}", browser_terminal::VERSION)), "{said}");
+    assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
+    let (version, pid) = world.serving().expect("somebody serves");
+    assert_eq!(version, browser_terminal::VERSION);
+    assert_ne!(pid, old_pid);
+    assert!(said.contains(&format!("install: serving (pid {pid})")), "{said}");
+    assert_eq!(world.sessions(), ["sess0001", "sess0002"], "the sessions, under their ids");
+    // The new version beside the old one; the record names both.
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a");
+    assert!(world.slot_holds(Slot::A, &older), "the older version's slot is as it was");
+    assert!(world.slot_holds(Slot::B, Path::new(PRODUCT)));
+    wait_for("the older version to be gone", Duration::from_secs(10), || !World::runs(old_pid, layout::PRODUCT_FILE));
+    assert_eq!(world.run_value(), registration, "the registration for the login is not touched");
+    // The store was copied before the stop.
+    let backups: Vec<_> = fs::read_dir(world.install.join("backups")).unwrap().flatten().collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+
+    // Again: nothing to do.
+    let (code, again) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{again}");
+    assert!(again.contains(&format!("install: already serving (pid {pid})")), "{again}");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a");
+}
+
+/// Issue #127, the second refusal ("an install with another version is
+/// already here"): with the older version stopped, the installer brings
+/// the install up and starts it.
+#[test]
+fn an_install_whose_older_version_is_stopped_is_brought_up_and_started() {
+    let (world, older, _) = World::with_installed(OLDER);
+    world.kill_any();
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("Node") && !said.contains("--from-node") && !said.contains("update apply"), "{said}");
+    let (version, _) = world.serving().expect("somebody serves");
+    assert_eq!(version, browser_terminal::VERSION);
+    assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a");
+    assert!(world.slot_holds(Slot::A, &older));
+}
+
+/// `--no-start`: the files and the record only; whoever serves, serves on.
+#[test]
+fn an_install_brought_up_without_a_start_leaves_the_running_version_alone() {
+    let (world, _, old_pid) = World::with_installed(OLDER);
+    let (code, said) = world.install(&["--no-start", "--no-autostart"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a");
+    assert_eq!(world.serving(), Some((OLDER.to_string(), old_pid)));
+    // The next run finishes it: stop (with consent) and start.
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(world.serving().map(|(version, _)| version).as_deref(), Some(browser_terminal::VERSION));
+    assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a");
+}
+
+/// A new version that cannot be started: the record is put back and the
+/// older version answers again, with the sessions.
+#[test]
+fn an_install_that_cannot_be_brought_up_goes_back_to_the_older_version() {
+    for point in ["upgrade-stopped", "upgrade-start"] {
+        let (world, older, old_pid) = World::with_installed(OLDER);
+        let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_FAIL_AT", point)]);
+        assert_eq!(code, Some(1), "{point}: {said}");
+        assert!(said.contains(&format!("version {OLDER} serves again")), "{point}: {said}");
+        let pid = world.wait_serving(OLDER);
+        assert_ne!(pid, old_pid, "{point}: it was stopped and started again");
+        assert_eq!(world.sessions(), ["sess0001", "sess0002"], "{point}");
+        assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-", "{point}: the record is as it was");
+        assert!(world.slot_holds(Slot::A, &older), "{point}");
+
+        // And the next run does it.
+        let (code, said) = world.install(&["--yes"], &[]);
+        assert_eq!(code, Some(0), "{point}: {said}");
+        assert_eq!(world.serving().map(|(version, _)| version).as_deref(), Some(browser_terminal::VERSION), "{point}");
+        assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a", "{point}");
+    }
+}
+
+/// The installer ended at any point: running it again finishes.
+#[test]
+fn an_installer_that_was_cut_off_while_bringing_an_install_up_is_run_again() {
+    for point in ["upgrade-placed", "upgrade-committed", "upgrade-stopped"] {
+        let (world, _, _) = World::with_installed(OLDER);
+        let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+        assert_eq!(code, Some(97), "{point}: {said}");
+        let (code, said) = world.install(&["--yes"], &[]);
+        assert_eq!(code, Some(0), "{point}: {said}");
+        assert_eq!(world.serving().map(|(version, _)| version).as_deref(), Some(browser_terminal::VERSION), "{point}");
+        assert_eq!(world.sessions(), ["sess0001", "sess0002"], "{point}");
+        assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a", "{point}");
+    }
+}
+
+/// An installer does not take an install down to an older version, and
+/// says so — not that the Node version is in the way.
+#[test]
+fn an_install_of_a_newer_version_is_not_taken_down() {
+    let (world, newer, pid) = World::with_installed(NEWER);
+    for stopped in [false, true] {
+        if stopped {
+            world.kill_any();
+        }
+        let (code, said) = world.install(&["--yes"], &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&format!("version {NEWER}")) && said.contains("newer") && said.contains("Nothing was changed."), "{said}");
+        assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
+        assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
+        assert!(world.slot_holds(Slot::A, &newer));
+        assert!(!layout::product_path(&world.install, Slot::B).exists(), "nothing was placed");
+        if !stopped {
+            assert_eq!(world.serving(), Some((NEWER.to_string(), pid)));
+        }
+    }
+}
+
+/// Whoever answers on the port and is not this install's product is not
+/// ended, whatever it says it is — here: the product of ANOTHER install,
+/// of another version.
+#[test]
+fn a_product_that_is_not_this_installs_is_never_ended() {
+    let (world, _, _) = World::with_installed(OLDER);
+    world.kill_any();
+    // The same machine (config, port), another install directory.
+    let elsewhere = world.root.join("another install");
+    let other = world.versioned("0.2.0");
+    let install_elsewhere = || {
+        let ran = Command::new(&other).arg("install").arg("--dir").arg(&elsewhere).arg("--no-autostart").envs(world.env()).stdin(Stdio::null()).output().unwrap();
+        (ran.status.code(), format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr)))
+    };
+    // While the login starts the first install's entry, a second install
+    // is refused — and that entry is not called the Node version.
+    let (code, said) = install_elsewhere();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("the login starts browser-terminal from another install") && said.contains("Nothing was changed."), "{said}");
+    assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
+    assert!(!elsewhere.exists(), "nothing was placed");
+    registry::remove(&world.place()).unwrap();
+    let (code, said) = install_elsewhere();
+    assert_eq!(code, Some(0), "{said}");
+    let pid = world.wait_serving("0.2.0");
+
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("another install") && said.contains("Nothing was changed."), "{said}");
+    assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
+    assert_eq!(world.serving(), Some(("0.2.0".to_string(), pid)), "it serves on, the same process");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
+}
