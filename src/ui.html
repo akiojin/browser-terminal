@@ -125,6 +125,16 @@
   #pasterr { margin: 0 12px 8px; padding: 6px 10px; background: var(--err-bg); color: var(--err-text);
              border: 1px solid var(--err-border); border-radius: 6px; }
   #pasterr[hidden] { display: none; }
+  /* What the clipboard could not do, and what to do instead. It lies over
+     the terminal's bottom edge and changes no layout (the grid keeps its
+     size), and stays until the next copy or paste works or it is closed. */
+  #clipnote { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 30;
+              max-width: min(46em, calc(100vw - 24px)); box-sizing: border-box;
+              display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px 8px 12px;
+              background: var(--err-bg); color: var(--err-text); border: 1px solid var(--err-border);
+              border-radius: 6px; font-size: 13px; line-height: 1.4; }
+  #clipnote[hidden] { display: none; }
+  #clipnote button { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
   #pastlist { overflow-y: auto; padding: 0 12px 12px; display: flex; flex-direction: column; gap: 6px; }
   .prow { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
           background: var(--btn-bg); border: 1px solid var(--btn-border); border-radius: 6px; }
@@ -144,7 +154,19 @@
           -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
           user-select: text; -webkit-user-select: text; }
   #term ::selection { background: rgba(76, 154, 255, 0.32); }
-  #term .trow { position: relative; white-space: pre; height: 1.25em; line-height: 1.25; overflow: hidden; }
+  /* A row is one cell high: --row-h is the natural line height rounded to
+     whole device pixels (measure()), so that rows meet without seams. */
+  #term .trow { position: relative; white-space: pre; height: var(--row-h, 1.25em); line-height: var(--row-h, 1.25); overflow: hidden; }
+  /* A character whose glyph need not be one cell wide (anything but plain
+     ASCII: it may come from another font) gets a box of exactly its
+     cells, the glyph centred in it — so that what follows it on the line
+     starts in its own column. */
+  #term .trow > .pc { display: inline-flex; justify-content: center; vertical-align: top; height: 100%;
+                      letter-spacing: 0; overflow: visible; }
+  /* Block elements are painted (.blkseg, cell-exact) instead of taken from
+     a font; the character stays in its box for selection and copy. */
+  #term .trow > .pc.blk { -webkit-text-fill-color: transparent; }
+  #term .blkseg { position: absolute; pointer-events: none; user-select: none; -webkit-user-select: none; }
   #term .trow > span { position: relative; }
   #term .bgseg { position: absolute; top: 0; height: 100%; pointer-events: none;
                  user-select: none; -webkit-user-select: none; }
@@ -203,6 +225,7 @@
     <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
   </div>
 </header>
+<div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
 <dialog id="pastdlg" aria-labelledby="pasttitle">
   <div class="dhead"><span id="pasttitle">Past sessions</span><span class="grow"></span><button id="pastclose" title="Close" aria-label="Close">×</button></div>
   <p id="pastnote"></p>
@@ -1572,6 +1595,47 @@ function rowSignature(rowArr, cursorX) {
   }
   return sig;
 }
+// A character that flows as text: plain ASCII, one cell in the terminal's
+// font. Everything else is given a box of its cells (.pc).
+function flowsAsText(t) {
+  return t.length === 1 && t >= " " && t <= "~";
+}
+// The Unicode block elements (U+2580 – U+259F) as the parts of the cell
+// they fill: [x, y, width, height] in fractions of the cell, and the
+// ink's strength (the three shades). A terminal draws these itself, edge
+// to edge of the cell, so that pictures made of them have no gaps and no
+// overlaps whatever the font; so does this page.
+const BLOCK_QUADRANTS = { 0x2596: [2], 0x2597: [3], 0x2598: [0], 0x2599: [0, 2, 3], 0x259A: [0, 3],
+  0x259B: [0, 1, 2], 0x259C: [0, 1, 3], 0x259D: [1], 0x259E: [1, 2], 0x259F: [1, 2, 3] };
+function blockParts(cp) {
+  if (cp < 0x2580 || cp > 0x259F) return null;
+  if (cp === 0x2580) return { parts: [[0, 0, 1, 0.5]], ink: 1 };                  // upper half
+  if (cp <= 0x2588) { const h = (cp - 0x2580) / 8; return { parts: [[0, 1 - h, 1, h]], ink: 1 }; } // lower eighths … full
+  if (cp <= 0x258F) { const w = (0x2590 - cp) / 8; return { parts: [[0, 0, w, 1]], ink: 1 }; }     // left seven eighths … one eighth
+  if (cp === 0x2590) return { parts: [[0.5, 0, 0.5, 1]], ink: 1 };                // right half
+  if (cp <= 0x2593) return { parts: [[0, 0, 1, 1]], ink: (cp - 0x2590) / 4 };     // light, medium, dark shade
+  if (cp === 0x2594) return { parts: [[0, 0, 1, 1 / 8]], ink: 1 };                // upper one eighth
+  if (cp === 0x2595) return { parts: [[7 / 8, 0, 1 / 8, 1]], ink: 1 };            // right one eighth
+  return { parts: BLOCK_QUADRANTS[cp].map((q) => [q % 2 ? 0.5 : 0, q < 2 ? 0 : 0.5, 0.5, 0.5]), ink: 1 };
+}
+function paintBlock(rowEl, block, x, cell) {
+  const dpr = window.devicePixelRatio || 1;
+  const snap = (v) => Math.round(v * dpr) / dpr;
+  const color = cellPaint(cell).fg;
+  for (const [px, py, pw, ph] of block.parts) {
+    const d = document.createElement("div");
+    d.className = "blkseg";
+    const left = snap((x + px) * charW), top = snap(py * lineH);
+    d.style.left = left + "px";
+    d.style.top = top + "px";
+    d.style.width = (snap((x + px + pw) * charW) - left) + "px";
+    d.style.height = (snap((py + ph) * lineH) - top) + "px";
+    d.style.backgroundColor = color;
+    const ink = block.ink * (cell.s.dim ? 0.6 : 1);
+    if (ink !== 1) d.style.opacity = String(ink);
+    rowEl.appendChild(d);
+  }
+}
 function paintRow(rowEl, rowArr, cursorX) {
   const isCurRow = cursorX >= 0;
   rowEl.textContent = "";
@@ -1582,7 +1646,21 @@ function paintRow(rowEl, rowArr, cursorX) {
   const flushSpan = () => {
     if (span) { span.textContent = spanText; span = null; spanText = ""; }
   };
-  const addCell = (cell, isCur) => {
+  const addCell = (cell, isCur, x) => {
+    if (!flowsAsText(cell.t)) {
+      // Its own box, as wide as its cells.
+      flushSpan();
+      spanKey = null;
+      const box = document.createElement("span");
+      const block = !isCur && cell.t.length === 1 ? blockParts(cell.t.charCodeAt(0)) : null;
+      box.className = isCur ? "pc cur" : block ? "pc blk" : "pc";
+      if (isCur) madeCur = true;
+      box.style.cssText = (isCur ? "" : spanCss(cell.s)) + "width:" + (cell.w * charW) + "px;";
+      box.textContent = cell.t;
+      rowEl.appendChild(box);
+      if (block) paintBlock(rowEl, block, x, cell);
+      return;
+    }
     const key = isCur ? " CUR" : styleKeyOf(cell.s);
     if (!span || key !== spanKey) {
       flushSpan();
@@ -1597,7 +1675,7 @@ function paintRow(rowEl, rowArr, cursorX) {
   for (let x = 0; x < term.cols; x++) {
     const cell = rowArr[x];
     if (!cell || cell.w === 0) continue;
-    addCell(cell, isCurRow && x === cursorX);
+    addCell(cell, isCurRow && x === cursorX, x);
   }
   flushSpan();
   if (isCurRow && !madeCur) { // cursor past the last written cell / on a continuation cell
@@ -1992,14 +2070,29 @@ function flushOutput() {
 }
 
 function measure() {
+  // The cell: the font's own advance and line height, each rounded to a
+  // whole number of device pixels. Text is spaced out (or in) to that
+  // width with letter-spacing, and rows are that high (--row-h), so that
+  // every cell edge is on a pixel edge: columns do not drift and filled
+  // cells meet without seams.
   const probe = document.createElement("div");
-  probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre;";
+  probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre;letter-spacing:0;";
   probe.textContent = "MMMMMMMMMM";
   termEl.appendChild(probe);
   const r = probe.getBoundingClientRect();
-  charW = r.width / 10 || 8;
-  lineH = r.height || 20;
   termEl.removeChild(probe);
+  const dpr = window.devicePixelRatio || 1;
+  const natural = r.width / 10 || 8;
+  const wasW = charW, wasH = lineH;
+  charW = Math.max(1, Math.round(natural * dpr)) / dpr;
+  lineH = Math.max(1, Math.round((r.height || 20) * dpr)) / dpr;
+  termEl.style.letterSpacing = (charW - natural) + "px";
+  termEl.style.setProperty("--row-h", lineH + "px");
+  if (charW !== wasW || lineH !== wasH) {
+    // What the rows hold was laid out for the old cell: paint them again.
+    for (const el of termEl.children) { el._rowRef = undefined; el._rowVer = -1; el._rowSig = undefined; }
+    requestRender();
+  }
   // measure() already forces layout for the probe; cache the values
   // render() needs so it never reads layout state after its DOM writes.
   const cs = getComputedStyle(termEl);
@@ -2534,8 +2627,8 @@ function onTerminalKey(e) {
   // Ctrl-C copies when there is a selection, like xterm.js.
   if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "C")) {
-    const t = selectionText();
-    if (t && navigator.clipboard) navigator.clipboard.writeText(t).catch(() => {});
+    const t = copyText(selectionText());
+    if (t) copyPlainText(t).then((ok) => { if (ok) clipNote(""); else clipNote(COPY_FAILED); });
     e.preventDefault(); return;
   }
   // Paste shortcuts: Cmd/Ctrl+V must reach the browser so the paste event
@@ -2598,40 +2691,80 @@ ime.addEventListener("compositionend", (e) => {
     ime.value = "";
   }
 });
+// --- the clipboard -----------------------------------------------------------
+// Text as it is copied out of the terminal: no spaces after a line's last
+// character (a row is padded to the grid's width) and no empty lines
+// after the last line that has text (the rows below it). Pasted back,
+// such lines would each be an Enter.
+function copyText(text) {
+  return String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n").map((line) => line.replace(/[ \t\u00a0]+$/, ""))
+    .join("\n").replace(/\n+$/, "");
+}
+const clipNoteEl = document.getElementById("clipnote");
+// A note that stays (a label that flashes for a second is missed): what
+// failed and what works instead. "" takes it away.
+function clipNote(text) {
+  document.getElementById("clipnotetext").textContent = text || "";
+  clipNoteEl.hidden = !text;
+}
+document.getElementById("clipnoteclose").onclick = () => { clipNote(""); ime.focus({ preventScroll: true }); };
+const PASTE_KEY = /Mac|iPhone|iPad/.test(navigator.platform || "") ? "\u2318V" : "Ctrl+V";
+const COPY_FAILED = "The browser did not let this page write to the clipboard: nothing was copied. Select the text and copy it with the browser's own Copy.";
 function pasteIntoTerminal(text) {
   if (!text) return;
   sendInput(term.pastePayload(text));
+  clipNote(""); // a paste got through
   if (viewOffset !== 0) { viewOffset = 0; requestRender(); }
   ime.focus({ preventScroll: true });
 }
 async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
   const btn = document.getElementById("paste");
+  // The focus goes to the terminal first: whatever happens next, the
+  // paste key works at once.
+  ime.focus({ preventScroll: true });
+  if (!navigator.clipboard || !navigator.clipboard.readText) {
+    // No clipboard API: the page is not on https or localhost (a browser
+    // gives the API to those only), or the browser has none for reading.
+    clipNote(window.isSecureContext === false
+      ? `A browser lets a page read the clipboard only on https or localhost, and this address is neither. Press ${PASTE_KEY} to paste: that works here.`
+      : `This browser gives a page no way to read the clipboard. Press ${PASTE_KEY} to paste: that works here.`);
+    if (btn) flashLabel(btn, "Paste failed");
+    return;
+  }
   let text = "";
   try {
-    if (!navigator.clipboard || !navigator.clipboard.readText) throw new Error("clipboard API unavailable");
     text = await navigator.clipboard.readText();
   } catch (err) {
+    clipNote(`The browser did not let this page read the clipboard (${(err && err.name) || "error"}). Press ${PASTE_KEY} to paste, or allow clipboard access for this site.`);
     if (btn) flashLabel(btn, "Paste failed");
     ime.focus({ preventScroll: true });
     return;
   }
   if (text) { pasteIntoTerminal(text); if (btn) flashLabel(btn, "Pasted"); }
-  else ime.focus({ preventScroll: true });
+  else { clipNote(""); if (btn) flashLabel(btn, "Clipboard is empty"); ime.focus({ preventScroll: true }); }
 }
-ime.addEventListener("paste", (e) => {
-  e.preventDefault(); // keep the text out of the textarea (no double send)
-  const text = (e.clipboardData || window.clipboardData).getData("text");
-  pasteIntoTerminal(text);
-});
+// A paste (the browser's own: Ctrl/Cmd+V, the menu) is taken in ONE place,
+// whatever has the focus, and goes to the shell once. Not taken: a paste
+// into another field of the page (the tab's name), which is that field's.
 document.addEventListener("paste", (e) => {
-  // The ime listener above handles pastes aimed at the input field; this
-  // catches pastes while focus sits on a toolbar control or the page body.
-  if (e.target === ime) return;
   if (pastDlg.open) return; // the dialog is in front: not a paste into the shell
+  const target = e.target;
+  const field = target && target !== ime && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ""));
+  if (field) return;
+  e.preventDefault(); // nothing lands in the hidden input field (no second send from there)
   const text = (e.clipboardData || window.clipboardData).getData("text");
-  if (text) { e.preventDefault(); pasteIntoTerminal(text); }
+  if (text) pasteIntoTerminal(text);
 });
-document.addEventListener("copy", () => {
+document.addEventListener("copy", (e) => {
+  // A selection on the terminal is copied as its text without the grid's
+  // padding (see copyText). A selection elsewhere is the browser's.
+  const s = window.getSelection();
+  const inTerm = s && !s.isCollapsed && s.anchorNode && termEl.contains(s.anchorNode);
+  if (inTerm && e.clipboardData) {
+    e.clipboardData.setData("text/plain", copyText(s.toString()));
+    e.preventDefault();
+    clipNote(""); // a copy got through: a note about one that did not is out of date
+  }
   // After a copy, clear the selection so the next Ctrl-C is SIGINT again.
   setTimeout(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }, 0);
 });
@@ -3194,24 +3327,42 @@ function flashLabel(btn, text) {
   btn.textContent = text;
   setTimeout(() => { btn.textContent = orig; }, 1200);
 }
+// Put text on the clipboard. True only when it is known to be there:
+// writeText resolved, or — where there is no clipboard API, or it refused
+// — the browser's copy command ran AND handed our text over (a copy
+// command that "succeeds" on an empty selection copies nothing).
 async function copyPlainText(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* fall through */ }
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* the copy command is tried */ }
   }
+  let handed = false;
+  const hand = (e) => {
+    if (!e.clipboardData) return;
+    e.clipboardData.setData("text/plain", text);
+    e.preventDefault();
+    e.stopImmediatePropagation(); // not the page's own copy handling: this is not a selection
+    handed = true;
+  };
   const ta = document.createElement("textarea");
   ta.value = text;
-  ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none;";
   document.body.appendChild(ta);
+  ta.focus({ preventScroll: true });
   ta.select();
-  let ok = false;
-  try { ok = document.execCommand("copy"); } catch (e) {}
+  document.addEventListener("copy", hand, true);
+  let ran = false;
+  try { ran = document.execCommand("copy"); } catch (e) {}
+  document.removeEventListener("copy", hand, true);
   ta.remove();
-  return ok;
+  return ran && handed;
 }
 document.getElementById("copyscreen").onclick = async (ev) => {
   const btn = ev.currentTarget;
-  const ok = await copyPlainText(term.visibleText(viewOffset));
-  flashLabel(btn, ok ? "Copied" : "Copy failed");
+  const text = copyText(term.visibleText(viewOffset));
+  const ok = text ? await copyPlainText(text) : false;
+  clipNote(ok || !text ? "" : COPY_FAILED);
+  flashLabel(btn, ok ? "Copied" : text ? "Copy failed" : "Nothing to copy");
   ime.focus({ preventScroll: true });
 };
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss
@@ -3270,7 +3421,13 @@ function screenToCanvas() { // redraw the visible window from the cell grid
       const paint = cellPaint(cell);
       let fg = paint.fg, bg = paint.bg;
       if (showCursor && y === term.cy && x === term.cx) { fg = "#0c0f14"; bg = "#d8dee9"; }
-      if (cell.t && cell.t !== " ") {
+      const block = cell.t.length === 1 ? blockParts(cell.t.charCodeAt(0)) : null;
+      if (block) {
+        ctx.globalAlpha = block.ink * (cell.s.dim ? 0.6 : 1);
+        ctx.fillStyle = fg;
+        for (const [px, py, pw, ph] of block.parts) ctx.fillRect(x0 + px * charW, y0 + py * lineH, pw * charW, ph * lineH);
+        ctx.globalAlpha = 1;
+      } else if (cell.t && cell.t !== " ") {
         ctx.font = (cell.s.italic ? "italic " : "") + (cell.s.bold ? "bold " : "") + fontSize + "px " + fontFamily;
         ctx.globalAlpha = cell.s.dim ? 0.6 : 1;
         ctx.fillStyle = fg;

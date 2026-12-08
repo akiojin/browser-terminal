@@ -28,6 +28,13 @@ path = "src/main.rs"
 name = "bt-release"
 path = "src/bin/bt-release.rs"
 
+# The native menu on macOS: its own `main`, because the icon needs the
+# process's first thread (see the file).
+[[test]]
+name = "tray_native"
+path = "tests/tray_native.rs"
+harness = false
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 base64 = "0.22"
@@ -46,6 +53,15 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The tray (BT-005 FR-2), as on Windows, and what it needs of AppKit: the
+# application's event loop on the main thread, the browser, the clipboard.
+tray-icon = { version = "0.28", default-features = false }
+png = "0.18"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSRunLoop", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 
 [target.'cfg(windows)'.dependencies]
 # The tray (BT-005 FR-2): in the product's own process, no helper.

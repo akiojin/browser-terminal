@@ -87,12 +87,45 @@ pub fn copy(text: &str) -> Result<(), String> {
     result
 }
 
-#[cfg(not(windows))]
+/// Open `url` with the program the user has chosen for it (the
+/// workspace does that; no `open` command is started).
+#[cfg(target_os = "macos")]
+pub fn open(url: &str) -> Result<(), String> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::URLWithString(&NSString::from_str(url)).ok_or("the page's address is not one the system can open")?;
+        if NSWorkspace::sharedWorkspace().openURL(&url) {
+            Ok(())
+        } else {
+            Err("the browser could not be opened".to_string())
+        }
+    })
+}
+
+/// Replace the clipboard's content with `text` (the general pasteboard).
+#[cfg(target_os = "macos")]
+pub fn copy(text: &str) -> Result<(), String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        // SAFETY: the type's name is a constant of the system's.
+        if pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
+            Ok(())
+        } else {
+            Err("the clipboard did not take the text".to_string())
+        }
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open(_url: &str) -> Result<(), String> {
     Err("opening the browser from the tray is not implemented on this system yet".to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn copy(_text: &str) -> Result<(), String> {
     Err("the clipboard is not implemented on this system yet".to_string())
 }
