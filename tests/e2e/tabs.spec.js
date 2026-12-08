@@ -376,3 +376,55 @@ test("there is no Rename button: the name is changed in the tab", async ({ page 
   await expect(page.getByRole("button", { name: /rename/i })).toHaveCount(0);
   expect(await page.locator("header").innerText()).not.toMatch(/Rename/);
 });
+
+// Issue #63: a rename made in one browser tab reaches the title of every
+// other browser tab that shows the same session — at once (the server
+// tells them), not only at the next poll of the session list.
+test("a rename in one browser tab changes the title of another browser tab on the same session", async ({ page, context }) => {
+  await open(page);
+  const id = await page.locator("#tabs .tab.active").getAttribute("data-id");
+  const label = (await sessions()).find((s) => s.id === id).name;
+  const other = await context.newPage();
+  await other.goto(`${base}/?token=${TOKEN}&session=${id}`);
+  await expect(other.locator("#tabs .tab.active")).toHaveAttribute("data-id", id);
+  // A third browser tab, on a session of its own.
+  const third = await context.newPage();
+  await third.goto(`${base}/?token=${TOKEN}`);
+  await expect(third.locator("#tabs .tab")).toHaveCount(2);
+  const thirdTitle = await third.title();
+  expect(await other.title()).not.toContain("Muse bt");
+
+  // Renamed in the first.
+  await page.bringToFront();
+  await page.locator("#tabs .tab.active").click();
+  await expect(page.locator("#renameinput")).toBeFocused();
+  await page.keyboard.type("Muse bt");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveTitle(`Muse bt · ${label}`, { timeout: 2000 });
+  // The other one follows well inside the poll's five seconds…
+  await expect(other).toHaveTitle(`Muse bt · ${label}`, { timeout: 2000 });
+  // …and so does its tab strip.
+  await expect(other.locator("#tabs .tab.active .tname")).toContainText("Muse bt", { timeout: 2000 });
+  // The third shows another session: its title stays, its strip follows (by the poll).
+  await expect(third.locator(`#tabs .tab[data-id="${id}"] .tname`)).toContainText("Muse bt", { timeout: 8000 });
+  expect(await third.title()).toBe(thirdTitle);
+
+  // Renamed again, from the other one: the first follows.
+  await other.bringToFront();
+  await other.locator("#tabs .tab.active").click();
+  await expect(other.locator("#renameinput")).toBeFocused();
+  await other.keyboard.press("Control+A");
+  await other.keyboard.type("second name");
+  await other.keyboard.press("Enter");
+  await expect(page).toHaveTitle(`second name · ${label}`, { timeout: 2000 });
+
+  // The name cleared: both titles are without it again.
+  await other.locator("#tabs .tab.active").click();
+  await expect(other.locator("#renameinput")).toBeFocused();
+  await other.keyboard.press("Control+A");
+  await other.keyboard.press("Delete");
+  await other.keyboard.press("Enter");
+  await expect.poll(() => page.title(), { timeout: 2000 }).not.toContain("second name");
+  await expect.poll(() => other.title(), { timeout: 2000 }).not.toContain("second name");
+  expect(await page.title()).toContain(label);
+});
