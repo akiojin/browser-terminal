@@ -278,6 +278,30 @@ snapshot. The harness's F16 found exactly that.)
   `include_str!("../../src/ui.html")` (BT-006 FR-10) and needs no file beside
   the executable. A unit test asserts the embedded copy equals the repo file.
 
+### A long history (BT-009 FR-8)
+
+The page keeps the history as data — up to 50,000 lines, the oldest going
+first — and makes page elements only for the rows in view: `#term` holds
+exactly as many row elements as the screen has rows, whatever the history's
+length, and the view moves through the history a line at a time (the wheel,
+Shift+PageUp / PageDown, the scrollbar: its thumb can be dragged, and a press
+on the track above or below it moves one screen). The first and the last
+line of the history are both reachable.
+
+- **What it costs**: a row of the history holds its text, not the screen's
+  width, and equal cells are one object — 50,000 lines of 120 columns took
+  354 MB the way rows were kept before and take 34 MB now (measured with the
+  page's emulator under Node). A line of output and a resize cost the same
+  with 50,000 lines of history as with none.
+- **What reads the data**: Copy screen, the screen image and the kept views
+  of the tabs read the history's data, never the document.
+- **The price**: the browser's own find-in-page (Ctrl+F) and Select All
+  (Ctrl+A) work on the document, so they see the rows in view and nothing
+  else. There is no search over the whole history.
+
+Tests: `tests/term-core.test.js` (the history's data) and
+`tests/e2e/scrollback.spec.js` (the document's size, both ends reached).
+
 ## Japanese output (Issue #73)
 
 PowerShell sessions start with

@@ -185,9 +185,16 @@
              font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
              color: var(--term-fg); background: var(--bg);
              text-decoration: underline; text-underline-offset: 3px; }
+  /* The scrollbar: a track at the right edge (there only while there is a
+     history), and in it a thumb as long as the screen's share of the whole
+     history. It shows while the view is scrolled back, and under the
+     pointer. */
+  #sbtrack { position: absolute; top: 0; bottom: 0; right: 0; width: 12px; z-index: 4;
+             cursor: default; touch-action: none; }
+  #sbtrack[hidden] { display: none; }
   #sbthumb { position: absolute; right: 2px; width: 6px; border-radius: 3px;
-             background: #39424f; opacity: 0; transition: opacity 0.2s; z-index: 4; }
-  #termwrap.scrolled #sbthumb { opacity: 0.9; }
+             background: #39424f; opacity: 0; transition: opacity 0.2s; }
+  #termwrap.scrolled #sbthumb, #sbtrack:hover #sbthumb, #sbtrack.dragging #sbthumb { opacity: 0.9; }
   #errbar { display: none; align-items: flex-start; gap: 0.6em;
             padding: 8px 12px; background: var(--err-bg); color: var(--err-text);
             border-bottom: 1px solid var(--err-border); border-left: 3px solid var(--danger); font-size: 13px; }
@@ -235,7 +242,7 @@
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="term"></div>
-  <div id="sbthumb"></div>
+  <div id="sbtrack" hidden><div id="sbthumb"></div></div>
   <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
             aria-label="terminal input"></textarea>
   <div id="preedit" aria-hidden="true"></div>
@@ -270,6 +277,49 @@ const TC_DEF_STYLE = Object.freeze({ fg: null, bg: null, bold: false, dim: false
 // stylesheet is the single source of truth and these are only the fallback
 // for headless use and tests.
 const TC_TERM_FG = "#d8dee9";
+// The history keeps every line, up to this many (BT-009 FR-8). Past it
+// the oldest lines go, a batch at a time.
+const TC_SCROLLBACK_LIMIT = 50000;
+// Equal cells of the history are one object (see TermCore.compactRow): a
+// cell is {text, width, style}, and tens of thousands of lines hold very
+// few different ones. Styles are told apart by their fields — every SGR
+// makes a new style object. Shared by all screens; emptied when it has
+// taken in more than a page could ever show at once (a program printing
+// every color there is), which only costs later lines their sharing with
+// earlier ones.
+const TC_SHARED_MAX = 20000;
+let tcSharedStyles = new Map();   // style fields -> the one style object
+let tcSharedCells = new Map();    // the one style object -> Map(text + width -> the one cell)
+let tcSharedOf = new WeakMap();   // any style object -> the one style object
+let tcSharedCount = 0;
+function tcSharedCell(c) {
+  let style = tcSharedOf.get(c.s);
+  if (!style) {
+    const s = c.s;
+    const key = s.fg + "|" + s.bg + "|" + (s.bold ? 1 : 0) + (s.dim ? 1 : 0) + (s.italic ? 1 : 0) +
+                (s.underline ? 1 : 0) + (s.blink ? 1 : 0) + (s.reverse ? 1 : 0) + (s.strike ? 1 : 0);
+    style = tcSharedStyles.get(key);
+    if (!style) {
+      if (tcSharedCount > TC_SHARED_MAX) { tcSharedStyles = new Map(); tcSharedCells = new Map(); tcSharedOf = new WeakMap(); tcSharedCount = 0; }
+      style = s;
+      tcSharedStyles.set(key, style);
+      tcSharedCount++;
+    }
+    tcSharedOf.set(s, style);
+  }
+  let cells = tcSharedCells.get(style);
+  if (!cells) { cells = new Map(); tcSharedCells.set(style, cells); }
+  const key = c.w === 1 ? c.t : c.t + "\x00" + c.w;
+  let cell = cells.get(key);
+  if (!cell) {
+    // Always a cell of its own, never the one handed in: that one may
+    // still be on the screen (preserveGrid copies rows, not cells).
+    cell = { t: c.t, w: c.w, s: style };
+    cells.set(key, cell);
+    tcSharedCount++;
+  }
+  return cell;
+}
 const TC_TERM_BG = "#0c0f14";
 function tcHexColor(v) { // "#rrggbb" (any case) -> normalized, else null
   if (typeof v !== "string") return null;
@@ -319,7 +369,7 @@ function tcCharWidth(cp) {
 class TermCore {
   constructor(cols, rows, opts) {
     opts = opts || {};
-    this.scrollbackLimit = opts.scrollbackLimit || 5000;
+    this.scrollbackLimit = opts.scrollbackLimit || TC_SCROLLBACK_LIMIT;
     this.rowVer = new WeakMap(); // row array -> mutation version (render reuse key)
     this.onResponse = null;      // (string) => void, for DSR/DA/OSC replies
     this.termFg = tcHexColor(opts.fg) || TC_TERM_FG; // reported for OSC 10;?
@@ -393,8 +443,13 @@ class TermCore {
     return s.replace(/\s+$/, "");
   }
   rowText(rowArr) {
+    // Up to the screen's width: a row of the history is as long as its
+    // text was when it left the screen (see compactRow), which may be
+    // shorter than the screen, or — after the window got narrower —
+    // longer. What is past the width is not shown, so it is not read.
     let s = "";
-    for (const c of rowArr) if (c.w !== 0) s += c.t;
+    const n = Math.min(rowArr.length, this.cols);
+    for (let x = 0; x < n; x++) { const c = rowArr[x]; if (c.w !== 0) s += c.t; }
     return s.replace(/\s+$/, "");
   }
   screenText() {
@@ -432,11 +487,11 @@ class TermCore {
       for (let i = 0; i < cols; i++) nr[i] = i < row.length ? row[i] : { t: " ", w: 1, s: TC_DEF_STYLE };
       return nr;
     });
-    this.scrollback = this.scrollback.map(row => {
-      const nr = new Array(cols);
-      for (let i = 0; i < cols; i++) nr[i] = i < row.length ? row[i] : { t: " ", w: 1, s: TC_DEF_STYLE };
-      return nr;
-    });
+    // The history is left as it is: its rows are read up to the screen's
+    // width (rowText, the page's painting), so there is nothing to make
+    // wider or narrower — and a resize does not cost a pass over tens of
+    // thousands of rows. A row cut off by a narrower window is whole
+    // again in a wider one.
     this.grid = norm(this.grid);
     if (this.altGrid) this.altGrid = norm(this.altGrid);
     this.cols = cols;
@@ -446,7 +501,7 @@ class TermCore {
       if (this.cy > 0) this.cy--;
     }
     while (this.grid.length < rows) {           // grow: pull back or pad at bottom
-      if (!this.altActive && this.scrollback.length) { this.grid.unshift(this.scrollback.pop()); this.cy++; }
+      if (!this.altActive && this.scrollback.length) { this.grid.unshift(this.screenRow(this.scrollback.pop(), cols)); this.cy++; }
       else this.grid.push(this.blankRow());
     }
     this.rows = rows;
@@ -458,9 +513,51 @@ class TermCore {
 
   pushScrollback(row) {
     if (this.altActive) return;
-    this.scrollback.push(row);
+    this.scrollback.push(this.compactRow(row));
     this.sbAdded++;
-    while (this.scrollback.length > this.scrollbackLimit) this.scrollback.shift();
+    // Past the limit the oldest lines go — a batch of them at once, so
+    // that the array is moved once per batch and not once per line (at
+    // 50,000 lines that made every line of output cost a 50,000-entry
+    // move). A small limit is exact.
+    if (this.scrollback.length > this.scrollbackLimit) {
+      const batch = Math.min(256, this.scrollbackLimit >> 3);
+      this.scrollback.splice(0, this.scrollback.length - this.scrollbackLimit + batch);
+    }
+  }
+
+  // A row on its way into the history, made small — in place, so the row
+  // array (which the page's painting knows rows by) stays the same one:
+  //  - the blank rest of the line is dropped: a row holds its text, not
+  //    the screen's width;
+  //  - every cell is replaced by the one shared cell equal to it.
+  // The history's rows are read-only from here on. The one exception is
+  // a combining character arriving right behind its base (lastCell): that
+  // cell is left as it is, to be written to.
+  compactRow(row) {
+    let n = row.length;
+    while (n > 0) {
+      const c = row[n - 1];
+      const s = c.s;
+      if (c === this.lastCell || c.w !== 1 || c.t !== " " || s.bg !== null || s.reverse || s.underline || s.strike) break;
+      n--;
+    }
+    row.length = n;
+    for (let x = 0; x < n; x++) {
+      const c = row[x];
+      if (c !== this.lastCell) row[x] = tcSharedCell(c);
+    }
+    return row;
+  }
+  // A row of the history back on the screen (the window got taller): as
+  // wide as the screen, and with cells of its own — the screen's cells
+  // are written to, the history's are shared.
+  screenRow(row, cols) {
+    const out = new Array(cols);
+    for (let x = 0; x < cols; x++) {
+      const c = row[x];
+      out[x] = c ? { t: c.t, w: c.w, s: c.s } : { t: " ", w: 1, s: TC_DEF_STYLE };
+    }
+    return out;
   }
 
   scrollUp(top, bottom, n) {
@@ -1488,6 +1585,7 @@ const ime = document.getElementById("ime");
 const preeditEl = document.getElementById("preedit");
 let preeditText = "";   // IME composition (preedit) string shown at the cursor while composing
 const sbthumb = document.getElementById("sbthumb");
+const sbtrack = document.getElementById("sbtrack");
 // The terminal colors TermCore reports for OSC 10/11 queries come from the
 // CSS theme itself, so the stylesheet stays the single source of truth.
 const rootStyle = getComputedStyle(document.documentElement);
@@ -1780,12 +1878,12 @@ function render() {
   // come from measure()'s cache: reading them here (getComputedStyle /
   // clientHeight after DOM writes) would force a synchronous style and
   // layout flush inside every paint.
-  const total = term.scrollback.length + term.rows;
   termwrap.classList.toggle("scrolled", viewOffset > 0);
-  if (total > term.rows) {
-    const wrapH = wrapHCache || termwrap.clientHeight;
-    sbthumb.style.height = Math.max(20, wrapH * term.rows / total) + "px";
-    sbthumb.style.top = (wrapH * (term.scrollback.length - viewOffset) / total) + "px";
+  const bar = scrollbarGeometry(wrapHCache || termwrap.clientHeight, term.rows, term.scrollback.length, viewOffset);
+  sbtrack.hidden = bar === null;
+  if (bar) {
+    sbthumb.style.height = bar.height + "px";
+    sbthumb.style.top = bar.top + "px";
   }
   ime.style.left = (termPadL + term.cx * charW) + "px";
   ime.style.top = (termPadT + term.cy * lineH) + "px";
@@ -1799,6 +1897,23 @@ function render() {
   }
   lastPaintAt = performance.now();
   if (perfAgg) perfAgg.noteRender(lastPaintAt - perfT0, pending.length, perfRebuiltRows);
+}
+// The scrollbar's thumb for a history of `history` lines above a screen
+// of `rows`, seen `offset` lines back, in a track `trackH` high: as long
+// as the screen's share of the whole (20px at the least, to stay
+// grabbable), at the top of the track for the first line and at its
+// bottom for the live view. null: there is no history to scroll.
+function scrollbarGeometry(trackH, rows, history, offset) {
+  if (history <= 0 || trackH <= 0) return null;
+  const height = Math.min(trackH, Math.max(20, trackH * rows / (history + rows)));
+  return { height, top: (trackH - height) * (history - offset) / history };
+}
+// …and back: the offset for a thumb whose top is at `top`.
+function scrollbarOffset(trackH, rows, history, top) {
+  const bar = scrollbarGeometry(trackH, rows, history, 0);
+  if (!bar || trackH <= bar.height) return 0;
+  const at = Math.max(0, Math.min(1, top / (trackH - bar.height)));
+  return Math.max(0, Math.min(history, history - Math.round(at * history)));
 }
 function requestRender() {
   if (!renderQueued) { renderQueued = true; rafHandle = requestAnimationFrame(render); }
@@ -2811,6 +2926,38 @@ function scheduleWheelDrain() {
     if (plan.steps !== 0) sendWheelSteps(plan.steps);
     scheduleWheelDrain();
   }, WHEEL_DRAIN_MS);
+}
+// The scrollbar. Dragging the thumb moves the view through the whole
+// history (the wheel takes a while through tens of thousands of lines); a
+// press on the track above or below it moves one screen. Neither takes
+// the focus from the terminal's input, starts a selection, or reaches the
+// click handler of the terminal area.
+let sbDrag = null; // { grab: where in the thumb the pointer holds it, in px }
+function sbTrackY(e) { return e.clientY - sbtrack.getBoundingClientRect().top; }
+function sbDragTo(e) {
+  const trackH = sbtrack.clientHeight;
+  viewOffset = scrollbarOffset(trackH, term.rows, term.scrollback.length, sbTrackY(e) - sbDrag.grab);
+  requestRender();
+}
+sbtrack.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const bar = scrollbarGeometry(sbtrack.clientHeight, term.rows, term.scrollback.length, viewOffset);
+  if (!bar) return;
+  const y = sbTrackY(e);
+  if (y < bar.top) { viewOffset = Math.min(term.scrollback.length, viewOffset + term.rows); requestRender(); return; }
+  if (y > bar.top + bar.height) { viewOffset = Math.max(0, viewOffset - term.rows); requestRender(); return; }
+  sbDrag = { grab: y - bar.top };
+  sbtrack.classList.add("dragging");
+  try { sbtrack.setPointerCapture(e.pointerId); } catch (err) { /* the pointer is gone already */ }
+});
+sbtrack.addEventListener("pointermove", (e) => { if (sbDrag) { e.preventDefault(); sbDragTo(e); } });
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  sbtrack.addEventListener(type, () => { sbDrag = null; sbtrack.classList.remove("dragging"); });
+}
+for (const type of ["mousedown", "click", "dblclick"]) {
+  sbtrack.addEventListener(type, (e) => { e.preventDefault(); e.stopPropagation(); });
 }
 termwrap.addEventListener("wheel", (e) => {
   e.preventDefault();
