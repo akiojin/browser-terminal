@@ -22,23 +22,25 @@ pub const PERSIST_SCROLLBACK_BYTES: usize = 256 * 1024;
 pub const MAX_USER_NAME_LENGTH: usize = 64;
 
 /// Forces the parser back to the ground state on the main screen before the
-/// marker text (see `RESTORE_BOUNDARY` in `src/session-store.js`, Issue #53).
-pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r";
+/// marker text (Issue #53): ends a control string that was cut off, a
+/// synchronized update and the alternate screen, and resets the scroll
+/// region.
+///
+/// The reset of the scroll region (DECSTBM, `ESC [ r`) also homes the
+/// cursor, so text written after it lands on the screen's second row — on
+/// top of the history — instead of after its last line (Issue #80). DECSC
+/// / DECRC around it (`ESC 7` … `ESC 8`) put the cursor back where the
+/// history ended.
+pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8";
 
 /// Appended to a restored session's scrollback.
 pub const RESTORE_MARKER_TEXT: &str =
     "\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n";
 
-/// [`RESTORE_BOUNDARY`] for a reopened past session, with the cursor kept:
-/// DECSTBM (`ESC [ r`) resets the scroll region AND homes the cursor, so
-/// text written after it lands on the screen's second row — on top of the
-/// history — instead of after its last line. DECSC / DECRC around it put
-/// the cursor back where the history ended.
-///
-/// The restore marker has the same flaw and keeps it here on purpose: its
-/// bytes are the Node server's, asserted byte for byte by the conformance
-/// harness. Fixing it is a change to make in both servers at once.
-pub const REOPEN_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8";
+/// The same prefix for a reopened past session. (It had the cursor-keeping
+/// form first; the restore marker kept the Node server's bytes until
+/// Issue #80.)
+pub const REOPEN_BOUNDARY: &str = RESTORE_BOUNDARY;
 
 /// Appended to a past session's scrollback when it is reopened (BT-003
 /// FR-25): what follows is the fresh shell's output.
@@ -404,8 +406,23 @@ mod tests {
         assert!(mid.starts_with(b"\r\n\x07\x1b\\"));
         // A tail already ending in a newline gets no extra blank line.
         let clean = restore_suffix(b"done\r\n");
-        assert!(clean.starts_with(b"\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r\r\n\x1b[33m--- session restored"));
+        assert!(clean.starts_with(b"\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8\r\n\x1b[33m--- session restored"));
         assert!(clean.ends_with(b"ended ---\x1b[0m\r\n"));
         assert_eq!(restore_suffix(b""), clean);
+    }
+
+    #[test]
+    fn the_restore_marker_keeps_the_cursor_where_the_history_ended() {
+        // Issue #80: the reset of the scroll region (DECSTBM) also moves
+        // the cursor to the top of the screen, and the marker was then
+        // written over the screen's second row — over a line of the
+        // history. The cursor is saved before the reset and put back
+        // after it, as for a reopened session.
+        let suffix = String::from_utf8(restore_suffix(b"done\r\n")).unwrap();
+        let reset = suffix.find("\x1b[r").expect("the scroll region is reset");
+        assert!(suffix[..reset].ends_with("\x1b7"), "the cursor is saved right before the reset: {suffix:?}");
+        assert!(suffix[reset + 3..].starts_with("\x1b8\r\n\x1b[33m--- session restored"), "and put back right after it: {suffix:?}");
+        // One prefix for both markers: only the text differs.
+        assert_eq!(RESTORE_BOUNDARY, REOPEN_BOUNDARY);
     }
 }

@@ -440,7 +440,7 @@ function wsOpen(s, query, { token = s.token } = {}) {
 
 class CheckError extends Error {}
 // A failure that is a KNOWN, tracked defect (of the page or of bytes the
-// server sends: heavy.js, Issues #80 and #84), confirmed by the check
+// server sends: heavy.js, Issue #84), confirmed by the check
 // itself (it saw the bug's own symptom under the bug's own
 // precondition). Only this counts as an expected FAIL; a timeout or any
 // other failure of the same check does not.

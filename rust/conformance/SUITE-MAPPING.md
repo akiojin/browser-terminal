@@ -58,7 +58,7 @@ Still PART or open after this work:
 - shellArgs: login startup file is read (242-254) — Rust uses `-l -i` (pty/mod.rs:229); untested. NA on Windows
 
 Known FAILs the checks pin (see `../README.md`): H06 (the page, Issue
-#84) and H10 (the marker bytes, Issue #80).
+#84). H10 (the marker bytes, Issue #80) is fixed and a plain check.
 
 ## 1. tests/server-api.test.js
 

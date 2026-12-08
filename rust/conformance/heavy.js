@@ -688,7 +688,7 @@ function tailsStore() {
   ] });
 }
 
-const BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b[r';
+const BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8';
 
 const TAIL_CHECKS = [
   {
@@ -735,7 +735,7 @@ const TAIL_CHECKS = [
     },
   },
   {
-    id: 'H10', title: 'the restore marker is drawn below the last line of the history and over none of it (KNOWN, a defect of the marker bytes: its reset of the scroll region moves the cursor to the top of the screen first)',
+    id: 'H10', title: 'the restore marker is drawn below the last line of the history and over none of it (Issue #80)',
     async run({ s, browser }) {
       // A session of its own: the page must be its first attach.
       const id = 'b0000001';
@@ -751,18 +751,15 @@ const TAIL_CHECKS = [
         assert(last >= 0, 'the last history line is in the page');
         const missing = [];
         for (let i = 0; i < 80; i++) if (!nums.includes(i)) missing.push(i);
-        if (marks[0] === last + 1 && missing.length === 0) {
-          throw new UnexpectedPass('the marker is right below the last line and the history is whole: the known misplacement no longer reproduces');
-        }
-        // Exactly the known shape, or it is something else: the marker
-        // sits inside the last screenful, where one history line was.
-        const grid = await gridOf(page);
-        assert(marks[0] < last, `the marker is above the last line (marker row ${marks[0]}, last line row ${last})`);
-        assert(last - marks[0] < grid.rows, 'the marker is within one screen of the last line');
-        assert(missing.length >= 1 && missing.length <= 2, `one history line (two if the marker wraps) is drawn over: ${JSON.stringify(missing)}`);
-        assertEq(lines[marks[0] - 1], `pos-${missing[0] - 1} x`, 'the row above the marker');
-        throw new KnownIssue(`marker bytes (Issue #80): the marker is drawn ${last - marks[0]} rows ABOVE the last history line, over pos-${missing.join(', pos-')} ` +
-          '— ESC[r in the marker\'s prefix homes the cursor before the marker text is written');
+        assertEq(missing, [], 'history lines the marker (or anything else) was drawn over');
+        // Below the last line, with nothing but the one empty row the
+        // marker's own leading line break leaves (the history ends with a
+        // line break here).
+        assert(marks[0] > last, `the marker is below the last history line (marker row ${marks[0]}, last line row ${last})`);
+        assertEq(lines.slice(last + 1, marks[0]), [''], 'the rows between the last history line and the marker');
+        // …and the fresh shell's prompt is below the marker.
+        assert(lines.findIndex((x, i) => i > marks[0] && /^PS .*>$/.test(x)) > marks[0], 'the prompt of the fresh shell is below the marker');
+        return `80 history lines, the marker below pos-79 (one empty row between), the prompt below it`;
       } finally {
         await context.close();
       }
