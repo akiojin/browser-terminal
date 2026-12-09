@@ -2205,8 +2205,8 @@ mod tests {
 
     /// An entry may be longer than an answer (megabytes of intermediate
     /// bytes): such a span is left out of an older part, as one that
-    /// ended without a kept screen is — ended or not. (The history holds
-    /// it, and a download gives it.)
+    /// ended without a kept screen is — ended or not. (The history's
+    /// file holds it; nothing gives it to a page.)
     #[test]
     fn a_span_whose_entry_is_longer_than_an_entry_may_be_is_left_out() {
         let entry = [&b"\x1b[?1049"[..], &vec![b' '; 2 * MIB as usize][..], b"h"].concat();
