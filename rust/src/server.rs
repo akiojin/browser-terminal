@@ -743,18 +743,28 @@ async fn older(state: &AppState, id: String, before: u64, max: u64) -> Response 
         let session = id.clone();
         let read = tokio::task::spawn_blocking(move || read_older(&view.history, &session, before, max, view.cap, (view.memory_from, &view.memory))).await;
         return match read {
-            Ok(Ok(part)) => (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                    (header::CACHE_CONTROL, "no-store".to_string()),
-                    (header::HeaderName::from_static("x-bt-history-from"), part.from.to_string()),
-                    (header::HeaderName::from_static("x-bt-history-to"), before.to_string()),
-                    (header::HeaderName::from_static("x-bt-history-more"), if part.more { "1" } else { "0" }.to_string()),
-                ],
-                part.bytes,
-            )
-                .into_response(),
+            Ok(Ok(part)) => {
+                let mut response = (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                        (header::HeaderName::from_static("x-bt-history-from"), part.from.to_string()),
+                        (header::HeaderName::from_static("x-bt-history-to"), before.to_string()),
+                        (header::HeaderName::from_static("x-bt-history-more"), if part.more { "1" } else { "0" }.to_string()),
+                    ],
+                    part.bytes,
+                )
+                    .into_response();
+                // What was asked for ends where a stretch begins that was
+                // not kept: its range, and no bytes.
+                if let Some((from, to)) = part.gap {
+                    if let Ok(value) = header::HeaderValue::from_str(&format!("{from}-{to}")) {
+                        response.headers_mut().insert(header::HeaderName::from_static("x-bt-history-gap"), value);
+                    }
+                }
+                response
+            }
             // (No file yet: a tab that was opened again from a past
             // session has that session's file from its first save on,
             // which is written at once.)

@@ -143,3 +143,106 @@ fn a_page_is_given_the_older_parts_of_a_history_down_to_its_first_byte() {
     assert_eq!(history("max=10").status, 400);
     assert_eq!(history("before=ten").status, 400);
 }
+
+/// The product, started on `dir` (its config is there), once it serves.
+fn started(dir: &std::path::Path, port: u16) -> Product {
+    let child = Command::new(env!("CARGO_BIN_EXE_browser-terminal"))
+        .arg("--config")
+        .arg(dir.join("config.toml"))
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .env("BT_NO_TRAY", "1")
+        .env_remove("BT_PERF_STAGES")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the product");
+    let product = Product { child, dir: dir.to_path_buf() };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !matches!(get(port, "/sessions", Some(TOKEN)), Some(Answer { status: 200, .. })) {
+        assert!(Instant::now() < deadline, "the product did not start serving");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    product
+}
+
+/// A history of which a stretch was not kept (the disk was short of
+/// space meanwhile — Issue #140, decision 1): the page is given what the
+/// store holds on both sides of it, and between them the stretch's
+/// range, with no bytes.
+#[test]
+fn a_page_is_told_the_stretch_that_was_not_kept_and_given_what_lies_in_front_of_it() {
+    let dir = std::env::temp_dir().join(format!("bt-history-gap-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("history")).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("port = {port}\ntoken = \"{TOKEN}\"\nbind = \"127.0.0.1\"\ntray_enabled = false\npersist_sessions = true\n"),
+    )
+    .unwrap();
+    // 2 MiB of lines: the first 1 MiB is in an earlier piece, the next
+    // 400 KiB or so were not kept, and the file holds the rest, of which
+    // memory kept the last 100 KiB or so.
+    let mut all = Vec::new();
+    let mut n = 0;
+    while all.len() < 2 * 1024 * 1024 {
+        n += 1;
+        all.extend_from_slice(format!("{n:07} compiling module::path::item\r\n").as_bytes());
+    }
+    let line_after = |at: usize| at + all[at..].iter().position(|&b| b == b'\n').unwrap() + 1;
+    let (piece_end, origin, start) = (line_after(1 << 20), line_after((1 << 20) + 400 * 1024), line_after(all.len() - 100 * 1024));
+    let file = |from: usize, end: usize| {
+        let mut file = b"BTHIST1\n".to_vec();
+        file.extend_from_slice(&(from as u64).to_le_bytes());
+        file.extend_from_slice(&all[from..end]);
+        file
+    };
+    let piece = format!("open-bbbb2222.0-{piece_end}.log");
+    std::fs::write(dir.join("history").join(&piece), file(0, piece_end)).unwrap();
+    std::fs::write(dir.join("history").join("open-bbbb2222.log"), file(origin, all.len())).unwrap();
+    std::fs::write(
+        dir.join("sessions.index.json"),
+        format!(
+            r#"{{"version":{},"migrated_from":null,"sessions":[{{"id":"bbbb2222","name":"shell-1","user_name":null,"cwd":null,"created_at":null,"alive":false,"history":{{"file":"open-bbbb2222.log","from":{origin},"start":{start},"end":{},"earlier":[{{"file":"{piece}","from":0,"end":{piece_end}}}]}}}}],"past_sessions":[]}}"#,
+            browser_terminal::split::FORMAT,
+            all.len()
+        ),
+    )
+    .unwrap();
+    let _product = started(&dir, port);
+
+    let history = |before: usize| get(port, &format!("/sessions/bbbb2222/history?before={before}"), Some(TOKEN)).expect("an answer");
+    let from_of = |answer: &Answer| answer.header("X-BT-History-From").expect("where the part begins").parse::<usize>().unwrap();
+    // What the file holds, down to its first byte: there is more.
+    let mut before = start;
+    while before > origin {
+        let answer = history(before);
+        let from = from_of(&answer);
+        assert!(answer.status == 200 && answer.header("X-BT-History-Gap").is_none() && answer.body == all[from..before], "{}", answer.head);
+        assert_eq!(answer.header("X-BT-History-More").as_deref(), Some("1"));
+        before = from;
+    }
+    assert_eq!(before, origin);
+    // The stretch that was not kept: its range, and no bytes.
+    let answer = history(before);
+    assert_eq!((answer.status, answer.body.len(), from_of(&answer)), (200, 0, piece_end), "{}", answer.head);
+    assert_eq!(answer.header("X-BT-History-Gap"), Some(format!("{piece_end}-{origin}")));
+    assert_eq!(answer.header("X-BT-History-More").as_deref(), Some("1"));
+    // What lies in front of it, down to the first byte of the history.
+    before = piece_end;
+    while before > 0 {
+        let answer = history(before);
+        let from = from_of(&answer);
+        assert!(answer.status == 200 && answer.header("X-BT-History-Gap").is_none() && answer.body == all[from..before], "{}", answer.head);
+        assert_eq!(answer.header("X-BT-History-More").as_deref(), Some(if from > 0 { "1" } else { "0" }));
+        before = from;
+    }
+    assert_eq!(history(0).status, 410);
+    // A place inside the stretch: what was not kept from there down.
+    let inside = line_after(piece_end + 1000);
+    let answer = history(inside);
+    assert_eq!((answer.status, answer.body.len(), answer.header("X-BT-History-Gap")), (200, 0, Some(format!("{piece_end}-{inside}"))));
+}
