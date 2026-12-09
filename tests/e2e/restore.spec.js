@@ -204,7 +204,7 @@ test.describe("restored again, from the index and the history files", () => {
     server.kill();
     await gone;
     const index = JSON.parse(fs.readFileSync(path.join(tmp, "sessions.index.json"), "utf8"));
-    expect(index.version).toBe(2);
+    expect(index.version).toBe(3);
     expect(index.sessions.map((s) => s.id).sort()).toEqual(Object.values(SESSIONS).map((s) => s.id).sort());
     for (const s of index.sessions) expect(fs.existsSync(path.join(tmp, "history", s.history.file)), s.history.file).toBe(true);
     await start();

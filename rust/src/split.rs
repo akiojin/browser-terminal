@@ -76,11 +76,14 @@ pub fn index_backup_path(store: &Path) -> PathBuf {
 
 const MAGIC: &[u8; 8] = b"BTHIST1\n";
 const HEADER: usize = 16;
-/// The index's `version`.
-pub const FORMAT: u32 = 2;
-/// A file is written anew once this much of it, and more than what is
-/// still wanted, lies in front of the history's start.
-const DEAD_BYTES: u64 = 1024 * 1024;
+/// The index's `version`. 3 (Issue #140): a history file holds the whole
+/// history, not what memory keeps of it — a version of format 2 would
+/// cut it, and so is not to read it (it does not: an index of a version
+/// it does not know is set aside, with the histories).
+pub const FORMAT: u32 = 3;
+/// The format before, which is read as well: its files are histories
+/// that begin later.
+const FORMAT_BEFORE: u32 = 2;
 
 /// What `sessions.json` looked like when it was read into this layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,12 +123,30 @@ impl V1Stamp {
     }
 }
 
+/// An earlier piece of a history: a file of its own, holding
+/// `from..end` of the session's stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Piece {
+    file: String,
+    from: u64,
+    end: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct HistoryRef {
     file: String,
-    /// The history is `start..end` of the session's stream.
+    /// What the file holds is `from..end` of the session's stream (not
+    /// said by an index of format 2: the file's header says it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<u64>,
+    /// What a start reads of it — the history memory keeps — is
+    /// `start..end`.
     start: u64,
     end: u64,
+    /// Pieces of the history from before `from`, oldest first: files
+    /// that what came later could not be joined to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Piece>,
     /// The stream offset of the sequence that entered the alt screen the
     /// history ends in, if it ends in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,9 +213,26 @@ fn file_name(kind: &str, id: &str) -> String {
 /// after it: the history is not moved to make that room.
 const MARKER_ROOM: usize = 1024;
 
-/// What a history file holds: the stream offset of its first byte, and
-/// the bytes — read into one allocation, once.
-fn read_history_file(path: &Path) -> io::Result<(u64, Vec<u8>)> {
+/// The name of the file that holds `from..end` of the history whose
+/// file is `name` (`open-<id>.log`), as an earlier piece of it.
+fn piece_name(name: &str, from: u64, end: u64) -> String {
+    format!("{}.{from}-{end}.log", name.strip_suffix(".log").unwrap_or(name))
+}
+
+/// The history's file and the piece, if `file` is named as one.
+fn piece_of(file: &str) -> Option<(String, Piece)> {
+    let stem = file.strip_suffix(".log")?;
+    let (of, span) = stem.rsplit_once('.')?;
+    let (from, end) = span.split_once('-')?;
+    let (from, end) = (from.parse().ok()?, end.parse().ok()?);
+    of.starts_with("open-").then(|| (format!("{of}.log"), Piece { file: file.to_string(), from, end }))
+}
+
+/// What a history file holds from the stream offset `start` on: the
+/// offset of the first byte read (`start`, or the file's first if that
+/// is later), and the bytes — read into one allocation, once. What lies
+/// in front of `start` is not read, however much it is.
+fn read_history_file(path: &Path, start: u64) -> io::Result<(u64, Vec<u8>)> {
     let not_one = || io::Error::new(io::ErrorKind::InvalidData, "not a history file");
     let mut file = fs::File::open(path)?;
     let mut head = [0u8; HEADER];
@@ -203,15 +241,19 @@ fn read_history_file(path: &Path) -> io::Result<(u64, Vec<u8>)> {
         return Err(not_one());
     }
     let origin = u64::from_le_bytes(head[8..].try_into().expect("eight bytes"));
-    let len = (file.metadata()?.len() as usize).saturating_sub(HEADER);
-    let mut bytes = Vec::with_capacity(len + MARKER_ROOM);
+    let held = file.metadata()?.len().saturating_sub(HEADER as u64);
+    let skip = start.saturating_sub(origin).min(held);
+    if skip > 0 {
+        file.seek(SeekFrom::Start(HEADER as u64 + skip))?;
+    }
+    let mut bytes = Vec::with_capacity((held - skip) as usize + MARKER_ROOM);
     file.read_to_end(&mut bytes)?;
-    Ok((origin, bytes))
+    Ok((origin + skip, bytes))
 }
 
 /// A past session's history, from its file.
 pub fn read_past_history(path: &Path) -> io::Result<Vec<u8>> {
-    read_history_file(path).map(|(_, bytes)| bytes)
+    read_history_file(path, 0).map(|(_, bytes)| bytes)
 }
 
 /// Where an open tab's history is on disk, for the save that follows a
@@ -257,7 +299,7 @@ fn load_index(path: &Path) -> Result<Option<Index>, IndexFailure> {
         Err(e) => return Err(IndexFailure::Read(e.to_string())),
     };
     let index: Index = serde_json::from_slice(&text).map_err(|e| IndexFailure::Parse(e.to_string()))?;
-    if index.version != FORMAT {
+    if index.version != FORMAT && index.version != FORMAT_BEFORE {
         return Err(IndexFailure::Parse(format!("version {} is not {FORMAT}", index.version)));
     }
     Ok(Some(index))
@@ -276,13 +318,10 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
         if s.id.is_empty() || !seen.insert(s.id.clone()) {
             continue;
         }
-        let (scrollback, disk) = match read_history_file(&history.join(&s.history.file)) {
-            Ok((origin, mut bytes)) => {
-                // In front of `start` lies what was cut off the history
-                // and not yet off the file.
-                let skip = (s.history.start.saturating_sub(origin) as usize).min(bytes.len());
-                bytes.drain(..skip);
-                let start = origin + skip as u64;
+        // In front of `start` lies what memory no longer keeps of the
+        // history: it stays in the file, and is not read here.
+        let (scrollback, disk) = match read_history_file(&history.join(&s.history.file), s.history.start) {
+            Ok((start, bytes)) => {
                 let end = start + bytes.len() as u64;
                 // (What the file holds behind `end` was put out after the
                 // index was written: where the history ends then is not
@@ -449,6 +488,9 @@ pub struct Writer {
     /// Counted up whenever what a save brought did not fit what a file
     /// holds: the coordinator brings every history whole the next time.
     resync: Arc<AtomicU64>,
+    /// The earlier pieces of each history, by its file's name: from the
+    /// directory, once, and from what this writer set aside since.
+    pieces: Option<HashMap<String, Vec<Piece>>>,
 }
 
 fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
@@ -509,13 +551,14 @@ impl Writer {
             migrated_from,
             doomed: HashSet::new(),
             resync,
+            pieces: None,
         }
     }
 
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -551,64 +594,122 @@ impl Writer {
         Ok(())
     }
 
-    fn append(&mut self, name: &str, state: FileState, bytes: &[u8]) -> io::Result<()> {
+    /// `bytes` after the first `keep` bytes of what the file holds.
+    fn append(&mut self, name: &str, state: FileState, keep: u64, bytes: &[u8]) -> io::Result<()> {
         self.files.remove(name);
         let mut file = fs::OpenOptions::new().write(true).open(self.dir.join(name))?;
-        // At the end the header and the state say it has — not wherever
-        // a write that failed half-way left it.
-        file.set_len(HEADER as u64 + state.len)?;
+        // At the end that is asked for — not wherever a write that
+        // failed half-way left it.
+        file.set_len(HEADER as u64 + keep)?;
         file.seek(SeekFrom::End(0))?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        self.files.insert(name.to_string(), FileState { origin: state.origin, len: state.len + bytes.len() as u64 });
+        self.files.insert(name.to_string(), FileState { origin: state.origin, len: keep + bytes.len() as u64 });
+        Ok(())
+    }
+
+    /// The earlier pieces of the history in the file `name`, oldest
+    /// first: the files beside it whose names say so.
+    fn pieces(&mut self, name: &str) -> Vec<Piece> {
+        let dir = &self.dir;
+        let pieces = self.pieces.get_or_insert_with(|| {
+            let mut found: HashMap<String, Vec<Piece>> = HashMap::new();
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if let Some((of, piece)) = piece_of(&file) {
+                    found.entry(of).or_default().push(piece);
+                }
+            }
+            for pieces in found.values_mut() {
+                pieces.sort_by_key(|piece| (piece.from, piece.end));
+            }
+            found
+        });
+        pieces.get(name).cloned().unwrap_or_default()
+    }
+
+    /// The file `name` becomes an earlier piece of its history: what is
+    /// to be written next cannot be joined to it.
+    fn set_piece_aside(&mut self, name: &str, state: FileState) -> io::Result<()> {
+        let piece = Piece { file: piece_name(name, state.origin, state.origin + state.len), from: state.origin, end: state.origin + state.len };
+        self.pieces(name);
+        self.files.remove(name);
+        fs::rename(self.dir.join(name), self.dir.join(&piece.file))?;
+        self.pieces.get_or_insert_with(HashMap::new).entry(name.to_string()).or_default().push(piece);
         Ok(())
     }
 
     /// One open tab's history; what the index is to say about it.
+    ///
+    /// The file is the whole history (Issue #140): it is appended to,
+    /// and nothing is ever taken off its front. What memory keeps of the
+    /// history (`open.start..`) is what the index says a start reads.
     fn save_open(&mut self, open: &OpenSave, saved: &mut Saved) -> io::Result<HistoryRef> {
         let name = file_name("open", &open.id);
         let state = self.state(&name);
-        match state {
-            Some(state) if open.from == state.origin + state.len && open.from != open.start => {
-                if !open.bytes.is_empty() {
-                    self.append(&name, state, &open.bytes)?;
+        let said = |writer: &mut Writer, state: FileState, start: u64, alt_entry, held_end| HistoryRef {
+            earlier: writer.pieces(&name),
+            file: name.clone(),
+            from: Some(state.origin),
+            start: start.max(state.origin).min(state.origin + state.len),
+            end: state.origin + state.len,
+            alt_entry,
+            held_end,
+        };
+        let state = match state {
+            // What is brought begins inside what the file holds, or at
+            // its end: the file gets what it does not have yet. (Bytes
+            // the file holds behind what is brought are not the
+            // history's any more: memory is what says how it ends.)
+            Some(state) if state.origin <= open.from && open.from <= state.origin + state.len => {
+                let (file_end, end) = (state.origin + state.len, open.end());
+                if end > file_end {
+                    let new = &open.bytes[(file_end - open.from) as usize..];
+                    self.append(&name, state, state.len, new)?;
                     saved.appended += 1;
-                    saved.appended_bytes += open.bytes.len() as u64;
+                    saved.appended_bytes += new.len() as u64;
+                } else if end < file_end {
+                    self.append(&name, state, end - state.origin, &[])?;
                 }
-                // Much of the file in front of the history's start, and
-                // more than what is wanted of it: written anew, from
-                // what it holds.
-                let state = self.files[&name];
-                let dead = open.start.saturating_sub(state.origin);
-                if dead >= DEAD_BYTES && dead > state.origin + state.len - open.start.max(state.origin) {
-                    let (origin, bytes) = read_history_file(&self.dir.join(&name))?;
-                    let skip = ((open.start - origin) as usize).min(bytes.len());
-                    self.rewrite(&name, origin + skip as u64, &bytes[skip..])?;
-                    saved.rewritten += 1;
-                    saved.rewritten_bytes += (bytes.len() - skip) as u64;
-                }
+                self.files[&name]
             }
-            _ if open.from == open.start => {
-                // Everything is here: the file is what this save says.
-                let same = state.is_some_and(|s| s.origin == open.start && s.len == open.bytes.len() as u64);
-                if !(same && open.bytes.is_empty()) {
-                    self.rewrite(&name, open.start, &open.bytes)?;
-                    saved.rewritten += 1;
-                    saved.rewritten_bytes += open.bytes.len() as u64;
-                }
+            // It begins in front of the file and reaches its end: all
+            // the file holds is in it.
+            Some(state) if open.from < state.origin && open.end() >= state.origin + state.len => {
+                self.rewrite(&name, open.from, &open.bytes)?;
+                saved.rewritten += 1;
+                saved.rewritten_bytes += open.bytes.len() as u64;
+                self.files[&name]
             }
-            _ => {
-                // What was brought does not start where the file ends:
-                // the file stays as it is, and the next save is asked to
-                // bring everything.
+            // It begins behind the file's end, and it is all there is
+            // (`from == start`): nothing will ever bridge the two. The
+            // file is kept, as an earlier piece.
+            Some(state) if open.from == open.start && open.from > state.origin + state.len => {
+                self.set_piece_aside(&name, state)?;
+                self.rewrite(&name, open.from, &open.bytes)?;
+                saved.rewritten += 1;
+                saved.rewritten_bytes += open.bytes.len() as u64;
+                self.files[&name]
+            }
+            Some(state) => {
+                // What was brought does not fit what the file holds:
+                // the file stays as it is, and the next save is asked
+                // to bring everything.
                 self.resync.fetch_add(1, Ordering::AcqRel);
-                if let Some(state) = state {
-                    return Ok(HistoryRef { file: name, start: open.start.max(state.origin), end: state.origin + state.len, alt_entry: None, held_end: None });
-                }
-                return Ok(HistoryRef { file: name, start: open.start, end: open.start, alt_entry: None, held_end: None });
+                return Ok(said(self, state, open.start, None, None));
             }
-        }
-        Ok(HistoryRef { file: name, start: open.start, end: open.end(), alt_entry: open.alt_entry, held_end: open.held_end })
+            None if open.from == open.start => {
+                self.rewrite(&name, open.from, &open.bytes)?;
+                saved.rewritten += 1;
+                saved.rewritten_bytes += open.bytes.len() as u64;
+                self.files[&name]
+            }
+            None => {
+                self.resync.fetch_add(1, Ordering::AcqRel);
+                return Ok(HistoryRef { file: name.clone(), from: None, start: open.start, end: open.start, earlier: self.pieces(&name), alt_entry: None, held_end: None });
+            }
+        };
+        Ok(said(self, state, open.start, open.alt_entry, open.held_end))
     }
 
     /// Write `snapshot`: the histories first, then the index.
@@ -627,9 +728,18 @@ impl Writer {
                     let name = file_name("open", &open.id);
                     let state = self.state(&name);
                     failed.get_or_insert(e);
+                    let earlier = self.pieces(&name);
                     match state {
-                        Some(state) => HistoryRef { file: name, start: open.start.max(state.origin), end: state.origin + state.len, alt_entry: None, held_end: None },
-                        None => HistoryRef { file: name, start: open.start, end: open.start, alt_entry: None, held_end: None },
+                        Some(state) => HistoryRef {
+                            file: name,
+                            from: Some(state.origin),
+                            start: open.start.max(state.origin).min(state.origin + state.len),
+                            end: state.origin + state.len,
+                            earlier,
+                            alt_entry: None,
+                            held_end: None,
+                        },
+                        None => HistoryRef { file: name, from: None, start: open.start, end: open.start, earlier, alt_entry: None, held_end: None },
                     }
                 }
             };
@@ -701,8 +811,12 @@ impl Writer {
 
         // Files nobody names: those that were nameless at the save before
         // as well go now.
-        let named: HashSet<&str> =
-            index.sessions.iter().map(|s| s.history.file.as_str()).chain(index.past_sessions.iter().map(|p| p.history.file.as_str())).collect();
+        let named: HashSet<&str> = index
+            .sessions
+            .iter()
+            .flat_map(|s| std::iter::once(s.history.file.as_str()).chain(s.history.earlier.iter().map(|piece| piece.file.as_str())))
+            .chain(index.past_sessions.iter().map(|p| p.history.file.as_str()))
+            .collect();
         let mut nameless = HashSet::new();
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
@@ -715,6 +829,11 @@ impl Writer {
                     let _ = fs::remove_file(entry.path());
                     self.files.remove(&name);
                     self.past.remove(&name);
+                    if let (Some((of, piece)), Some(pieces)) = (piece_of(&name), self.pieces.as_mut()) {
+                        if let Some(list) = pieces.get_mut(&of) {
+                            list.retain(|p| p.file != piece.file);
+                        }
+                    }
                 } else {
                     nameless.insert(name);
                 }
@@ -1096,8 +1215,12 @@ mod tests {
         assert_eq!(read_split(&index, &history), Ok(None));
         fs::write(&index, b"{ damaged").unwrap();
         assert!(matches!(read_split(&index, &history), Err(IndexFailure::Parse(_))));
-        fs::write(&index, br#"{"version":3,"migrated_from":null,"sessions":[]}"#).unwrap();
+        fs::write(&index, format!(r#"{{"version":{},"migrated_from":null,"sessions":[]}}"#, FORMAT + 1)).unwrap();
         assert!(matches!(read_split(&index, &history), Err(IndexFailure::Parse(_))));
+        // The format before is read: its histories are files that begin
+        // where memory's history began.
+        fs::write(&index, br#"{"version":2,"migrated_from":null,"sessions":[]}"#).unwrap();
+        assert!(matches!(read_split(&index, &history), Ok(Some(_))));
     }
 
     #[test]

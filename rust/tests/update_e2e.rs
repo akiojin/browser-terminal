@@ -767,7 +767,7 @@ impl World {
             }
         }
         let index: Value = serde_json::from_slice(&fs::read(self.config_dir.join("sessions.index.json")).unwrap()).unwrap();
-        assert_eq!(index["version"], 2, "{index}");
+        assert_eq!(index["version"], browser_terminal::split::FORMAT, "{index}");
         assert_eq!(index["past_sessions"].as_array().map_or(0, Vec::len), 0, "a tab became a past session");
         index["sessions"]
             .as_array()
@@ -1646,7 +1646,7 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     let files = world.config_files();
     assert_eq!(files.get("sessions.json").map(Vec::as_slice), Some(planted.as_bytes()), "sessions.json was written");
     let index: Value = serde_json::from_slice(files.get("sessions.index.json").expect("the host wrote no index")).unwrap();
-    assert_eq!((index["version"].as_u64(), index["migrated_from"]["len"].as_u64()), (Some(2), Some(planted.len() as u64)), "{index}");
+    assert_eq!((index["version"].as_u64(), index["migrated_from"]["len"].as_u64()), (Some(u64::from(browser_terminal::split::FORMAT)), Some(planted.len() as u64)), "{index}");
     let sorted = |mut ids: Vec<String>| {
         ids.sort();
         ids
