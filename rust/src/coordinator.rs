@@ -84,13 +84,23 @@ pub struct StoreTarget {
     /// Counted up when what a save brought did not fit what is on disk:
     /// the next save brings every history whole.
     resync: Arc<AtomicU64>,
+    /// Whether histories are kept whole, as the last save found the
+    /// disk ([`split::Valve`]).
+    valve: Arc<split::Valve>,
 }
 
 impl StoreTarget {
     pub fn new(path: PathBuf, disk: DiskQueue) -> Self {
+        Self::with_free_space(path, disk, split::FreeSpace::new(split::free_space))
+    }
+
+    /// [`StoreTarget::new`], with the free space of the store's volume
+    /// asked of `free`.
+    pub fn with_free_space(path: PathBuf, disk: DiskQueue, free: split::FreeSpace) -> Self {
         let resync = Arc::new(AtomicU64::new(0));
-        let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone())));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync }
+        let valve = Arc::new(split::Valve::default());
+        let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -315,6 +325,16 @@ struct Hello<'a> {
     /// nothing older.
     replay_from: usize,
     history_from: usize,
+    /// The disk is short of space, and histories are not kept whole
+    /// meanwhile (Issue #140, decision 1): what leaves memory now cannot
+    /// be asked for later.
+    history_stopped: bool,
+}
+
+/// To every page, when histories stop being kept whole and when they
+/// are again (Issue #140, decision 1: never without telling).
+fn retention_notice(stopped: bool, free: u64) -> String {
+    format!(r#"{{"type":"history_retention","stopped":{stopped},"free_bytes":{free}}}"#)
 }
 
 /// Control messages, spelled field for field as the Node server writes them.
@@ -730,6 +750,9 @@ pub struct Core {
     saves_blocked: bool,
     /// [`StoreTarget::resync`], as the last snapshot saw it.
     resync_seen: u64,
+    /// Histories are not kept whole (the disk is short of space), as the
+    /// pages were told last.
+    history_stopped: bool,
     /// The session guard (BT-004): the ticket's generation, and whether a
     /// handover is under way.
     guard: Guard,
@@ -761,6 +784,7 @@ impl Core {
             persist_due: None,
             saves_blocked: false,
             resync_seen: 0,
+            history_stopped: false,
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
             handover_reply: None,
             updating: Arc::new(AtomicBool::new(false)),
@@ -934,6 +958,26 @@ impl Core {
         }
     }
 
+    /// What the disk thread found at its last save: whether histories
+    /// are kept whole. A change is told to every page, written to the
+    /// audit log and to the log — keeping never stops without it.
+    fn watch_valve(&mut self) {
+        let Some(target) = &self.cfg.store else { return };
+        let (stopped, free) = (target.valve.stopped(), target.valve.free());
+        if stopped == self.history_stopped {
+            return;
+        }
+        self.history_stopped = stopped;
+        let line = if stopped {
+            format!("history: the disk is short of space ({free} bytes free): histories are not kept whole until there is room again; what is in the store stays")
+        } else {
+            format!("history: there is room again ({free} bytes free): histories are kept whole from here on")
+        };
+        eprintln!("session persistence: {line}");
+        self.audit("server", "server", &line);
+        self.broadcast_all(&Outbound::Text(retention_notice(stopped, free)));
+    }
+
     /// Save the session list now (`persistNow`). The snapshot is taken
     /// here, in order with every other state change; writing it is the
     /// disk thread's work.
@@ -949,6 +993,7 @@ impl Core {
         if self.cfg.store.is_none() {
             return;
         }
+        self.watch_valve();
         // The store holds each shell's directory as it is now (the Node
         // server's `sessionRecords` asks the same way).
         self.refresh_cwds();
@@ -986,6 +1031,10 @@ impl Core {
         let lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
         for (name, lost) in lost {
             self.audit(&name, "server", &format!("history: {lost} bytes of output are not in the store (no save could be written while they came)"));
+            // (The pages of that tab are told too: nothing goes unsaid.)
+            if let Some(session) = self.sessions.iter_mut().find(|s| s.name == name) {
+                session.broadcast(&Outbound::Text(format!(r#"{{"type":"history_lost","bytes":{lost}}}"#)));
+            }
         }
         Snapshot { open, past: self.past.clone() }
     }
@@ -1368,6 +1417,7 @@ impl Core {
         let ((replay_from, replay), cut_ms) = stages::timed(|| session.scrollback.replay_from(self.cfg.scrollback_cap));
         // What the store holds in front of it. (With no store: nothing.)
         let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
+        let history_stopped = self.history_stopped;
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -1381,6 +1431,7 @@ impl Core {
             replay_bytes: replay.len(),
             replay_from,
             history_from,
+            history_stopped,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -2289,6 +2340,16 @@ mod tests {
             let audit = AuditLog::new(self.dir.join("audit.log"), self.disk.clone());
             rig_with(1 << 20, Some(target), Some(audit))
         }
+        /// A start on this directory whose store is told how much room
+        /// its volume has; the restore is executed.
+        fn started_with_room(&self, room: Arc<AtomicU64>) -> Rig {
+            let free = split::FreeSpace::new(move |_: &std::path::Path| Some(room.load(Ordering::Acquire)));
+            let target = StoreTarget::with_free_space(self.store(), self.disk.clone(), free);
+            let audit = AuditLog::new(self.dir.join("audit.log"), self.disk.clone());
+            let mut rig = rig_with(1 << 20, Some(target), Some(audit));
+            rig.core.execute_startup_restore(Some(store::read_store(&self.store())));
+            rig
+        }
         /// A start that has executed its restore, as `main` does.
         fn started(&self) -> Rig {
             let mut rig = self.rig();
@@ -2420,7 +2481,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false}}"#
             )
         );
         assert_eq!(id.len(), 8);
@@ -2795,6 +2856,91 @@ mod tests {
     fn file_body(p: &Persisted, name: &str) -> Vec<u8> {
         p.disk.flush();
         std::fs::read(split::history_dir(&p.store()).join(name)).unwrap()[16..].to_vec()
+    }
+
+    /// Issue #140, decision 1 (A6): histories stop being kept whole only
+    /// when the disk is short of space, and never without telling: every
+    /// page, the hello of a page that comes later, the audit log. What
+    /// the store had stays, and can still be asked for — with the
+    /// stretch that was not kept named.
+    #[test]
+    fn a_disk_short_of_space_stops_the_keeping_and_the_pages_are_told() {
+        let p = Persisted::new();
+        let room = Arc::new(AtomicU64::new(split::EASED_FROM));
+        let mut rig = p.started_with_room(room.clone());
+        let mut c = rig.attach_new();
+        let id = c.session();
+        let all = three_mib(&mut rig, &id);
+        let save = |rig: &mut Rig, n: u32| {
+            rig.core.rename(&id, Some(format!("save-{n}")));
+            p.disk.flush();
+        };
+        save(&mut rig, 0);
+        let notices = |c: &mut Client| -> Vec<serde_json::Value> {
+            c.drain().iter().filter_map(|m| if let Outbound::Text(t) = m { serde_json::from_str::<serde_json::Value>(t.as_str()).ok() } else { None }).filter(|v| v["type"] == "history_retention").collect()
+        };
+        assert!(notices(&mut c).is_empty());
+        assert_eq!(text_json(&rig.attach_to(&id).drain()[0])["history_stopped"], false);
+
+        // The disk gets short. The save that finds it holds the file
+        // back; the one after it tells.
+        room.store(split::SHORT_BELOW - 1, Ordering::Release);
+        let mut more = Vec::new();
+        for n in 0..4u32 {
+            for i in 0..(1u32 << 15) {
+                let line = format!("later line {n} {i:08} 0123456789\r\n"); // 32 bytes
+                rig.output(0, line.as_bytes());
+                more.extend_from_slice(line.as_bytes());
+            }
+            save(&mut rig, 1 + n);
+        }
+        let told = notices(&mut c);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((&told[0]["stopped"], &told[0]["free_bytes"]), (&serde_json::json!(true), &serde_json::json!(split::SHORT_BELOW - 1)));
+        let hello = text_json(&rig.attach_to(&id).drain()[0]);
+        assert_eq!((&hello["history_stopped"], &hello["history_from"]), (&serde_json::json!(true), &serde_json::json!(0)));
+        assert!(p.audit_lines().iter().any(|l| l.contains("the disk is short of space")), "{:?}", p.audit_lines());
+        // The file did not grow by what came (4 MiB); what the store had
+        // (3 MiB) is all there, as a piece.
+        let file = std::fs::metadata(history_file(&p, &id)).unwrap().len();
+        assert!(file <= 16 + (3 << 20), "{file}");
+        assert!(file_body(&p, &format!("open-{id}.0-{}.log", all.len())) == all);
+        // Asked for from the replay's first byte down: what the file
+        // holds, then the stretch that was not kept, then all the store had.
+        let end = all.len() + more.len();
+        let (mut before, mut gaps, mut got) = (hello["replay_from"].as_u64().unwrap(), Vec::new(), 0u64);
+        while before > 0 {
+            let view = rig.core.older(&id, before).expect("an older part");
+            let part = split::read_older(&view.history, &id, before, 1 << 20, view.cap, (view.memory_from, &view.memory)).unwrap();
+            match part.gap {
+                Some(gap) => gaps.push(gap),
+                None => {
+                    let whole = if (before as usize) <= all.len() { &all[part.from as usize..before as usize] } else { &more[part.from as usize - all.len()..before as usize - all.len()] };
+                    assert!(part.bytes == whole, "{}..{before}", part.from);
+                    got += part.bytes.len() as u64;
+                }
+            }
+            assert!(part.from < before);
+            before = part.from;
+        }
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].0, all.len() as u64, "the stretch begins where the kept history ends");
+        assert!(gaps[0].1 > gaps[0].0 && (gaps[0].1 as usize) < end);
+        assert_eq!(got + (gaps[0].1 - gaps[0].0), hello["replay_from"].as_u64().unwrap());
+
+        // Room again: told once more, and the hello says so.
+        room.store(split::EASED_FROM, Ordering::Release);
+        rig.output(0, b"PS> \r\n");
+        save(&mut rig, 9);
+        rig.output(0, b"PS> \r\n");
+        save(&mut rig, 10);
+        let told = notices(&mut c);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["stopped"], false);
+        assert_eq!(text_json(&rig.attach_to(&id).drain()[0])["history_stopped"], false);
+        // The next start knows the whole of it: the piece is the history's beginning.
+        let mut rig = p.started();
+        assert_eq!(text_json(&rig.attach_to(&id).drain()[0])["history_from"], 0);
     }
 
     /// Issue #140 (A2): a tab that is closed keeps its whole history as a
