@@ -19,7 +19,7 @@ const {
   sleep, startServer, stopServer, request, wsOpen, pollFor, readStore, backlogFiles, backlogBytes,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass,
 } = require('./lib');
-const { run } = require('./protocol');
+const { run, RESTORE_BOUNDARY } = require('./protocol');
 const ui = require('./ui');
 
 const CAP = 256 * 1024; // scrollback_bytes default
@@ -680,7 +680,7 @@ function tailsStore() {
   ] });
 }
 
-const BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8';
+const BOUNDARY = RESTORE_BOUNDARY; // the product's, written out in protocol.js
 
 const TAIL_CHECKS = [
   {

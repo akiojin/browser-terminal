@@ -468,4 +468,38 @@ mod tests {
         // One prefix for both markers: only the text differs.
         assert_eq!(RESTORE_BOUNDARY, REOPEN_BOUNDARY);
     }
+
+    /// The conformance harness checks the boundary byte for byte, and it
+    /// is JavaScript: it cannot read this constant. Every place of it that
+    /// writes the boundary out writes THIS one. (PR #133: `heavy.js` held
+    /// a copy of its own, from before the boundary carried "keep the
+    /// screen"; its suite runs on Windows only, and that is where the
+    /// check that used it failed.)
+    #[test]
+    fn the_harness_knows_the_boundary_this_product_writes() {
+        let as_js: String = RESTORE_BOUNDARY
+            .chars()
+            .map(|c| match c {
+                '\x07' => "\\x07".to_string(),
+                '\x1b' => "\\x1b".to_string(),
+                '\\' => "\\\\".to_string(),
+                c => c.to_string(),
+            })
+            .collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance");
+        let mut written_out = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "js") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // The boundary begins with BEL, ST, "synchronized output off".
+            for (n, line) in text.lines().enumerate().filter(|(_, line)| line.contains("\\x07\\x1b\\\\\\x1b[?2026l")) {
+                assert!(line.contains(&format!("'{as_js}'")), "{}:{}: a boundary that is not the product's: {line}", path.display(), n + 1);
+                written_out += 1;
+            }
+        }
+        assert_eq!(written_out, 1, "the boundary is written out once (protocol.js); the other suites take it from there");
+    }
 }
