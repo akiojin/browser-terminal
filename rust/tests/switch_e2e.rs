@@ -13,6 +13,7 @@
 use browser_terminal::autostart::{self, registry};
 use browser_terminal::installer::progress::{self, Reached};
 use browser_terminal::update::local;
+use browser_terminal::update::process::{self, ProcessId};
 use bt_install::layout::{self, ENTRY_FILES};
 use bt_install::selection::{self, Slot};
 use std::fs;
@@ -68,8 +69,12 @@ struct World {
     token: String,
     key_root: String,
     task: String,
-    /// Every Rust product seen answering, to end them at the end.
-    seen: std::sync::Mutex<Vec<u32>>,
+    /// Every Rust product seen answering, to end them at the end: the
+    /// processes, not their numbers. The system gives a number to another
+    /// process once its process has ended — to an installer another test
+    /// runs, to another machine's product — and that one is not this
+    /// machine's to end.
+    seen: std::sync::Mutex<Vec<ProcessId>>,
 }
 
 impl World {
@@ -215,7 +220,7 @@ impl World {
             (Some(NODE_VERSION), None) => Who::Node,
             (Some(version), Some(pid)) => {
                 assert_eq!(version, browser_terminal::VERSION);
-                self.seen.lock().unwrap().push(pid as u32);
+                self.note(pid as u32);
                 Who::Rust(pid as u32)
             }
             other => panic!("who is this: {other:?}"),
@@ -253,29 +258,58 @@ impl World {
         progress::read(&self.install).unwrap()
     }
 
-    /// End `pid` outright, if it (still) is the program `image`.
-    fn kill(pid: u32, image: &str) {
-        if cfg!(windows) {
-            let _ = Command::new("taskkill").args(["/F", "/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}")]).output();
-        } else if World::runs(pid, image.trim_end_matches(".exe")) {
-            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).output();
+    /// The running process `pid`, if it is the program `image`: its
+    /// number together with the time it was created, which no later
+    /// process with that number shares.
+    fn process(pid: u32, image: &str) -> Option<ProcessId> {
+        let created = process::created_at(pid)?;
+        let path = process::image_path(pid)?;
+        let named = path.file_name()?.to_string_lossy().eq_ignore_ascii_case(image);
+        // (The same process still: the image was asked of the one whose
+        // creation time this is.)
+        (named && process::created_at(pid) == Some(created)).then_some(ProcessId { pid, created })
+    }
+
+    /// Remember the product that just answered as `pid`.
+    fn note(&self, pid: u32) {
+        if let Some(product) = World::process(pid, layout::PRODUCT_FILE) {
+            let mut seen = self.seen.lock().unwrap();
+            if !seen.contains(&product) {
+                seen.push(product);
+            }
         }
     }
 
-    /// Whether `pid` is a running `image`.
-    fn runs(pid: u32, image: &str) -> bool {
-        if cfg!(windows) {
-            let listed = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FI", &format!("IMAGENAME eq {image}"), "/NH"]).output().unwrap();
-            String::from_utf8_lossy(&listed.stdout).contains(image)
-        } else {
-            let listed = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().unwrap();
-            String::from_utf8_lossy(&listed.stdout).trim().rsplit('/').next().is_some_and(|name| name == image)
+    /// Whether the product that was seen answering as `pid` still runs.
+    /// A later process with its number is not it.
+    fn still_runs(&self, pid: u32) -> bool {
+        self.seen.lock().unwrap().iter().any(|product| product.pid == pid && product.is_running())
+    }
+
+    /// End the product that answers as `pid` right now, outright.
+    fn kill(pid: u32) {
+        if let Some(product) = World::process(pid, layout::PRODUCT_FILE) {
+            product.kill();
         }
+    }
+
+    /// The stand-in's server, if the process its pid file names is still
+    /// it: a `node` that was created before the file was written. (The
+    /// file stays when the server is ended, and its number goes on to
+    /// other processes — to another machine's stand-in among them.)
+    fn node_server(&self) -> Option<ProcessId> {
+        let file = self.root.join("node state").join("server.pid");
+        let pid = fs::read_to_string(&file).ok()?.trim().parse().ok()?;
+        let written = fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        // In the unit of `ProcessId::created` (Windows: FILETIME; macOS:
+        // microseconds since the epoch).
+        let written = if cfg!(windows) { written.as_nanos() as u64 / 100 + 116_444_736_000_000_000 } else { written.as_micros() as u64 };
+        World::process(pid, NODE_IMAGE).filter(|server| server.created <= written)
     }
 
     fn kill_rust(&self) {
         if let Who::Rust(pid) = self.who() {
-            World::kill(pid, layout::PRODUCT_FILE);
+            World::kill(pid);
             wait_for("the Rust version to be gone", Duration::from_secs(20), || self.who() == Who::Nobody);
         }
     }
@@ -289,9 +323,10 @@ impl World {
         let record = self.record().expect("the record of the switch");
         assert_eq!(record.reached, Reached::Done);
         assert_eq!(selection::read(&self.install).unwrap().confirmed(), Slot::A);
-        // The stand-in's server is gone (its pid is not a running node).
-        let node_pid: u32 = fs::read_to_string(self.root.join("node state").join("server.pid")).unwrap().trim().parse().unwrap();
-        wait_for("the Node version's server to be gone", Duration::from_secs(10), || !World::runs(node_pid, NODE_IMAGE));
+        // The stand-in's server is gone (what its pid file names is not
+        // that server, running).
+        assert!(self.root.join("node state").join("server.pid").exists(), "the stand-in's server was started");
+        wait_for("the Node version's server to be gone", Duration::from_secs(10), || self.node_server().is_none());
         assert!(!self.older_agent().exists(), "AC-14: the older agent is not left where the system reads it");
         assert_eq!(self.rust_pid(), pid);
     }
@@ -309,15 +344,15 @@ impl Drop for World {
         // product left behind keeps what it inherited open, the test
         // run's output among it).
         if let Some(pid) = self.request("/version").and_then(|reply| reply.json()).and_then(|answer| answer["pid"].as_u64()) {
-            World::kill(pid as u32, layout::PRODUCT_FILE);
+            World::kill(pid as u32);
         }
-        for pid in self.seen.lock().unwrap().drain(..) {
-            World::kill(pid, layout::PRODUCT_FILE);
+        // Exactly the processes that were seen: a number that has gone to
+        // another process since is left alone.
+        for product in self.seen.lock().unwrap().drain(..) {
+            product.kill();
         }
-        if let Ok(pid) = fs::read_to_string(self.root.join("node state").join("server.pid")) {
-            if let Ok(pid) = pid.trim().parse() {
-                World::kill(pid, NODE_IMAGE);
-            }
+        if let Some(server) = self.node_server() {
+            server.kill();
         }
         #[cfg(windows)]
         registry::remove_key(&self.key_root);
@@ -789,7 +824,7 @@ impl World {
     fn serving(&self) -> Option<(String, u32)> {
         let answer = self.request("/version").and_then(|reply| reply.json())?;
         let pid = answer["pid"].as_u64()? as u32;
-        self.seen.lock().unwrap().push(pid);
+        self.note(pid);
         Some((answer["version"].as_str()?.to_string(), pid))
     }
 
@@ -813,8 +848,8 @@ impl World {
     /// End whoever serves (a product), outright.
     fn kill_any(&self) {
         if let Some((_, pid)) = self.serving() {
-            World::kill(pid, layout::PRODUCT_FILE);
-            wait_for("the product to be gone", Duration::from_secs(20), || self.request("/version").is_none() && !World::runs(pid, layout::PRODUCT_FILE));
+            World::kill(pid);
+            wait_for("the product to be gone", Duration::from_secs(20), || self.request("/version").is_none() && !self.still_runs(pid));
         }
     }
 
@@ -857,7 +892,7 @@ fn an_install_whose_older_version_serves_is_brought_up_with_its_sessions() {
     assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a");
     assert!(world.slot_holds(Slot::A, &older), "the older version's slot is as it was");
     assert!(world.slot_holds(Slot::B, Path::new(PRODUCT)));
-    wait_for("the older version to be gone", Duration::from_secs(10), || !World::runs(old_pid, layout::PRODUCT_FILE));
+    wait_for("the older version to be gone", Duration::from_secs(10), || !world.still_runs(old_pid));
     assert_eq!(world.run_value(), registration, "the registration for the login is not touched");
     // The store was copied before the stop.
     let backups: Vec<_> = fs::read_dir(world.install.join("backups")).unwrap().flatten().collect();
@@ -995,4 +1030,29 @@ fn a_product_that_is_not_this_installs_is_never_ended() {
     assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
     assert_eq!(world.serving(), Some(("0.2.0".to_string(), pid)), "it serves on, the same process");
     assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
+}
+
+// ---- the tests' own cleanup ----
+
+/// The cleanup at the end of a test ends the products that test saw, not
+/// whoever has their numbers by then. (The system gives a number to
+/// another process once its process has ended; ended by its number, an
+/// installer or a product of another test went down with exit code 1 and
+/// not a word.)
+#[test]
+fn the_cleanup_leaves_a_later_process_with_a_seen_number_alone() {
+    let world = World::with_node_data();
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    let pid = world.rust_pid();
+    let product = World::process(pid, layout::PRODUCT_FILE).expect("the product that answers");
+    {
+        // Another test's machine, which saw a product with this number
+        // once — an earlier process, which has ended since.
+        let other = World::with_node_data();
+        other.seen.lock().unwrap().push(ProcessId { pid, created: product.created - 1 });
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(world.who(), Who::Rust(pid), "this machine's product was ended by another machine's cleanup");
+    assert!(product.is_running());
 }
