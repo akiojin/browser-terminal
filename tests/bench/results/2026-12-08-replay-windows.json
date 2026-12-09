@@ -1,0 +1,771 @@
+{
+  "measured_at": "2026-12-08T14:17:29.914Z",
+  "runs": 3,
+  "environment": {
+    "os": "Windows_NT 10.0.26300 x64",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "cores": 32,
+    "memory_gb": 128,
+    "node": "v24.11.0",
+    "server": "browser-terminal 0.5.1 (unknown, x86_64-pc-windows-msvc)",
+    "server_program": "release",
+    "browser": "chromium 158.0.8127.108 (headless)"
+  },
+  "startup": [],
+  "replay": [
+    {
+      "scenario": "plain 0.25 MB",
+      "kind": "plain",
+      "wanted_bytes": 275251,
+      "scrollback_bytes": 262144,
+      "runs": [
+        {
+          "page_ready_ms": 184.6,
+          "ws_open_ms": 187.1,
+          "hello_ms": 197.6,
+          "replay_received_ms": 212.8,
+          "loaded_ms": 349.5,
+          "painted_ms": 486.6,
+          "replay_bytes": 262144,
+          "long_tasks": 1,
+          "long_tasks_ms": 57,
+          "history_lines": 3118,
+          "alt_screen": false,
+          "js_heap_mb": 7,
+          "loading_hidden": true,
+          "receive_ms": 15.2,
+          "read_ms": 136.7,
+          "paint_ms": 137.1,
+          "wall_ms": 530.6,
+          "server": {
+            "session": "a0afe21d",
+            "kept_bytes": 262144,
+            "replay_bytes": 262144,
+            "cut_ms": 0.116
+          }
+        },
+        {
+          "page_ready_ms": 70.5,
+          "ws_open_ms": 73.4,
+          "hello_ms": 86.4,
+          "replay_received_ms": 105.3,
+          "loaded_ms": 177.2,
+          "painted_ms": 210.4,
+          "replay_bytes": 262144,
+          "long_tasks": 1,
+          "long_tasks_ms": 56,
+          "history_lines": 3084,
+          "alt_screen": false,
+          "js_heap_mb": 6.9,
+          "loading_hidden": true,
+          "receive_ms": 18.9,
+          "read_ms": 71.9,
+          "paint_ms": 33.2,
+          "wall_ms": 253.6,
+          "server": {
+            "session": "a0afe21d",
+            "kept_bytes": 262144,
+            "replay_bytes": 262144,
+            "cut_ms": 0.121
+          }
+        },
+        {
+          "page_ready_ms": 78.3,
+          "ws_open_ms": 80.9,
+          "hello_ms": 91.5,
+          "replay_received_ms": 105.7,
+          "loaded_ms": 215,
+          "painted_ms": 239.7,
+          "replay_bytes": 262144,
+          "long_tasks": 1,
+          "long_tasks_ms": 54,
+          "history_lines": 3055,
+          "alt_screen": false,
+          "js_heap_mb": 6.9,
+          "loading_hidden": true,
+          "receive_ms": 14.2,
+          "read_ms": 109.3,
+          "paint_ms": 24.7,
+          "wall_ms": 271.7,
+          "server": {
+            "session": "a0afe21d",
+            "kept_bytes": 262144,
+            "replay_bytes": 262144,
+            "cut_ms": 0.104
+          }
+        }
+      ],
+      "printed_bytes": 291165,
+      "print_ms": 176.8,
+      "print_stopped_at_the_time_limit": false,
+      "pace": [
+        {
+          "upto_bytes": 174755,
+          "bytes_per_s": 1099715
+        }
+      ],
+      "list_answers_while_printing": {
+        "asked": 2,
+        "median_ms": 1.6,
+        "p95_ms": 1.7,
+        "max_ms": 1.7
+      },
+      "server_peak_memory_mb": 15
+    },
+    {
+      "scenario": "plain 1 MB",
+      "kind": "plain",
+      "wanted_bytes": 1101005,
+      "scrollback_bytes": 1048576,
+      "runs": [
+        {
+          "page_ready_ms": 70.2,
+          "ws_open_ms": 72.6,
+          "hello_ms": 85.3,
+          "replay_received_ms": 109.8,
+          "loaded_ms": 466.4,
+          "painted_ms": 504.5,
+          "replay_bytes": 1048576,
+          "long_tasks": 2,
+          "long_tasks_ms": 122,
+          "history_lines": 12616,
+          "alt_screen": false,
+          "js_heap_mb": 13.5,
+          "loading_hidden": false,
+          "receive_ms": 24.5,
+          "read_ms": 356.6,
+          "paint_ms": 38.1,
+          "wall_ms": 553.8,
+          "server": {
+            "session": "95872a37",
+            "kept_bytes": 1048576,
+            "replay_bytes": 1048576,
+            "cut_ms": 0.35
+          }
+        },
+        {
+          "page_ready_ms": 68.6,
+          "ws_open_ms": 71.1,
+          "hello_ms": 84.2,
+          "replay_received_ms": 102.9,
+          "loaded_ms": 461.7,
+          "painted_ms": 507.6,
+          "replay_bytes": 1048573,
+          "long_tasks": 2,
+          "long_tasks_ms": 116,
+          "history_lines": 12582,
+          "alt_screen": false,
+          "js_heap_mb": 15.4,
+          "loading_hidden": false,
+          "receive_ms": 18.7,
+          "read_ms": 358.8,
+          "paint_ms": 45.9,
+          "wall_ms": 531.5,
+          "server": {
+            "session": "95872a37",
+            "kept_bytes": 1048573,
+            "replay_bytes": 1048573,
+            "cut_ms": 0.351
+          }
+        },
+        {
+          "page_ready_ms": 66.6,
+          "ws_open_ms": 69.1,
+          "hello_ms": 82.5,
+          "replay_received_ms": 100.9,
+          "loaded_ms": 443.4,
+          "painted_ms": 480.3,
+          "replay_bytes": 1048576,
+          "long_tasks": 2,
+          "long_tasks_ms": 116,
+          "history_lines": 12551,
+          "alt_screen": false,
+          "js_heap_mb": 14.4,
+          "loading_hidden": false,
+          "receive_ms": 18.4,
+          "read_ms": 342.5,
+          "paint_ms": 36.9,
+          "wall_ms": 499.3,
+          "server": {
+            "session": "95872a37",
+            "kept_bytes": 1048576,
+            "replay_bytes": 1048576,
+            "cut_ms": 0.357
+          }
+        }
+      ],
+      "printed_bytes": 1120039,
+      "print_ms": 250.2,
+      "print_stopped_at_the_time_limit": false,
+      "pace": [
+        {
+          "upto_bytes": 199887,
+          "bytes_per_s": 1442488
+        },
+        {
+          "upto_bytes": 383634,
+          "bytes_per_s": 9226239
+        },
+        {
+          "upto_bytes": 581133,
+          "bytes_per_s": 9884736
+        },
+        {
+          "upto_bytes": 772956,
+          "bytes_per_s": 9807554
+        },
+        {
+          "upto_bytes": 963775,
+          "bytes_per_s": 9204347
+        },
+        {
+          "upto_bytes": 1120026,
+          "bytes_per_s": 5031914
+        }
+      ],
+      "list_answers_while_printing": {
+        "asked": 3,
+        "median_ms": 1.5,
+        "p95_ms": 1.5,
+        "max_ms": 1.5
+      },
+      "server_peak_memory_mb": 18
+    },
+    {
+      "scenario": "plain 10 MB",
+      "kind": "plain",
+      "wanted_bytes": 11010048,
+      "scrollback_bytes": 10485760,
+      "runs": [
+        {
+          "page_ready_ms": 67.5,
+          "ws_open_ms": 69.5,
+          "hello_ms": 74.7,
+          "replay_received_ms": 151.6,
+          "loaded_ms": 3419.5,
+          "painted_ms": 3462,
+          "replay_bytes": 10485756,
+          "long_tasks": 4,
+          "long_tasks_ms": 232,
+          "history_lines": 49838,
+          "alt_screen": false,
+          "js_heap_mb": 73.7,
+          "loading_hidden": true,
+          "receive_ms": 76.9,
+          "read_ms": 3267.9,
+          "paint_ms": 42.5,
+          "wall_ms": 3494.5,
+          "server": {
+            "session": "3269a9dc",
+            "kept_bytes": 10485756,
+            "replay_bytes": 10485756,
+            "cut_ms": 2.898
+          }
+        },
+        {
+          "page_ready_ms": 67.6,
+          "ws_open_ms": 69.7,
+          "hello_ms": 74.6,
+          "replay_received_ms": 150,
+          "loaded_ms": 3423.9,
+          "painted_ms": 3469.2,
+          "replay_bytes": 10485760,
+          "long_tasks": 4,
+          "long_tasks_ms": 230,
+          "history_lines": 49803,
+          "alt_screen": false,
+          "js_heap_mb": 73.6,
+          "loading_hidden": true,
+          "receive_ms": 75.4,
+          "read_ms": 3273.9,
+          "paint_ms": 45.3,
+          "wall_ms": 3496.6,
+          "server": {
+            "session": "3269a9dc",
+            "kept_bytes": 10485760,
+            "replay_bytes": 10485760,
+            "cut_ms": 2.563
+          }
+        },
+        {
+          "page_ready_ms": 66.8,
+          "ws_open_ms": 68.9,
+          "hello_ms": 73.9,
+          "replay_received_ms": 149.3,
+          "loaded_ms": 3401.8,
+          "painted_ms": 3443.5,
+          "replay_bytes": 10485760,
+          "long_tasks": 4,
+          "long_tasks_ms": 229,
+          "history_lines": 49774,
+          "alt_screen": false,
+          "js_heap_mb": 87.6,
+          "loading_hidden": true,
+          "receive_ms": 75.4,
+          "read_ms": 3252.5,
+          "paint_ms": 41.7,
+          "wall_ms": 3512.3,
+          "server": {
+            "session": "3269a9dc",
+            "kept_bytes": 10485760,
+            "replay_bytes": 10485760,
+            "cut_ms": 2.635
+          }
+        }
+      ],
+      "printed_bytes": 15921215,
+      "print_ms": 2200.3,
+      "print_stopped_at_the_time_limit": false,
+      "pace": [
+        {
+          "upto_bytes": 1213137,
+          "bytes_per_s": 5097544
+        },
+        {
+          "upto_bytes": 2240072,
+          "bytes_per_s": 10172054
+        },
+        {
+          "upto_bytes": 3459126,
+          "bytes_per_s": 10035076
+        },
+        {
+          "upto_bytes": 4561003,
+          "bytes_per_s": 11020732
+        },
+        {
+          "upto_bytes": 5582715,
+          "bytes_per_s": 10177681
+        },
+        {
+          "upto_bytes": 6692176,
+          "bytes_per_s": 11094177
+        },
+        {
+          "upto_bytes": 7837024,
+          "bytes_per_s": 11385405
+        },
+        {
+          "upto_bytes": 8964173,
+          "bytes_per_s": 11324978
+        },
+        {
+          "upto_bytes": 10110027,
+          "bytes_per_s": 11412013
+        },
+        {
+          "upto_bytes": 11253341,
+          "bytes_per_s": 4863560
+        }
+      ],
+      "list_answers_while_printing": {
+        "asked": 14,
+        "median_ms": 0.9,
+        "p95_ms": 621,
+        "max_ms": 621
+      },
+      "server_peak_memory_mb": 73
+    },
+    {
+      "scenario": "alt (open) 0.25 MB",
+      "kind": "alt",
+      "wanted_bytes": 262144,
+      "scrollback_bytes": 262144,
+      "runs": [
+        {
+          "page_ready_ms": 68.9,
+          "ws_open_ms": 71.2,
+          "hello_ms": 84.4,
+          "replay_received_ms": 100.7,
+          "loaded_ms": 155.9,
+          "painted_ms": 201.4,
+          "replay_bytes": 264592,
+          "long_tasks": 1,
+          "long_tasks_ms": 54,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 4.1,
+          "loading_hidden": true,
+          "receive_ms": 16.3,
+          "read_ms": 55.2,
+          "paint_ms": 45.5,
+          "wall_ms": 248.8,
+          "server": {
+            "session": "4f03f586",
+            "kept_bytes": 264592,
+            "replay_bytes": 264592,
+            "cut_ms": 1.113
+          }
+        },
+        {
+          "page_ready_ms": 67.6,
+          "ws_open_ms": 69.7,
+          "hello_ms": 75.3,
+          "replay_received_ms": 100.7,
+          "loaded_ms": 157.5,
+          "painted_ms": 203.2,
+          "replay_bytes": 266521,
+          "long_tasks": 1,
+          "long_tasks_ms": 53,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 6.1,
+          "loading_hidden": true,
+          "receive_ms": 25.4,
+          "read_ms": 56.8,
+          "paint_ms": 45.7,
+          "wall_ms": 240.4,
+          "server": {
+            "session": "4f03f586",
+            "kept_bytes": 266521,
+            "replay_bytes": 266521,
+            "cut_ms": 1.069
+          }
+        },
+        {
+          "page_ready_ms": 69.6,
+          "ws_open_ms": 71.6,
+          "hello_ms": 84.7,
+          "replay_received_ms": 103.8,
+          "loaded_ms": 169.2,
+          "painted_ms": 217.3,
+          "replay_bytes": 268450,
+          "long_tasks": 1,
+          "long_tasks_ms": 54,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 6.1,
+          "loading_hidden": true,
+          "receive_ms": 19.1,
+          "read_ms": 65.4,
+          "paint_ms": 48.1,
+          "wall_ms": 247.2,
+          "server": {
+            "session": "4f03f586",
+            "kept_bytes": 268450,
+            "replay_bytes": 268450,
+            "cut_ms": 0.672
+          }
+        }
+      ],
+      "printed_bytes": 264974,
+      "print_ms": 2400.8,
+      "print_stopped_at_the_time_limit": false,
+      "pace": [
+        {
+          "upto_bytes": 27895,
+          "bytes_per_s": 71582
+        },
+        {
+          "upto_bytes": 53300,
+          "bytes_per_s": 115094
+        },
+        {
+          "upto_bytes": 78994,
+          "bytes_per_s": 118304
+        },
+        {
+          "upto_bytes": 108290,
+          "bytes_per_s": 117791
+        },
+        {
+          "upto_bytes": 133787,
+          "bytes_per_s": 118065
+        },
+        {
+          "upto_bytes": 159017,
+          "bytes_per_s": 116019
+        },
+        {
+          "upto_bytes": 184914,
+          "bytes_per_s": 118409
+        },
+        {
+          "upto_bytes": 210550,
+          "bytes_per_s": 117722
+        },
+        {
+          "upto_bytes": 235957,
+          "bytes_per_s": 116414
+        }
+      ],
+      "list_answers_while_printing": {
+        "asked": 23,
+        "median_ms": 0.9,
+        "p95_ms": 1.5,
+        "max_ms": 1.7
+      },
+      "server_peak_memory_mb": 15
+    },
+    {
+      "scenario": "alt (open) 1 MB",
+      "kind": "alt",
+      "wanted_bytes": 1048576,
+      "scrollback_bytes": 262144,
+      "runs": [
+        {
+          "page_ready_ms": 66.9,
+          "ws_open_ms": 68.9,
+          "hello_ms": 74.5,
+          "replay_received_ms": 107.6,
+          "loaded_ms": 369.2,
+          "painted_ms": 420.6,
+          "replay_bytes": 1050657,
+          "long_tasks": 2,
+          "long_tasks_ms": 116,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 6.2,
+          "loading_hidden": false,
+          "receive_ms": 33.1,
+          "read_ms": 261.6,
+          "paint_ms": 51.4,
+          "wall_ms": 456.9,
+          "server": {
+            "session": "2e917338",
+            "kept_bytes": 1050657,
+            "replay_bytes": 1050657,
+            "cut_ms": 3.527
+          }
+        },
+        {
+          "page_ready_ms": 67.6,
+          "ws_open_ms": 69.7,
+          "hello_ms": 75.3,
+          "replay_received_ms": 106.3,
+          "loaded_ms": 376.7,
+          "painted_ms": 428.3,
+          "replay_bytes": 1052511,
+          "long_tasks": 2,
+          "long_tasks_ms": 115,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 6.3,
+          "loading_hidden": false,
+          "receive_ms": 31,
+          "read_ms": 270.4,
+          "paint_ms": 51.6,
+          "wall_ms": 455.7,
+          "server": {
+            "session": "2e917338",
+            "kept_bytes": 1052511,
+            "replay_bytes": 1052511,
+            "cut_ms": 3.947
+          }
+        },
+        {
+          "page_ready_ms": 67.5,
+          "ws_open_ms": 69.5,
+          "hello_ms": 74.9,
+          "replay_received_ms": 106.7,
+          "loaded_ms": 392.6,
+          "painted_ms": 443.1,
+          "replay_bytes": 1054365,
+          "long_tasks": 2,
+          "long_tasks_ms": 118,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 7.1,
+          "loading_hidden": false,
+          "receive_ms": 31.8,
+          "read_ms": 285.9,
+          "paint_ms": 50.5,
+          "wall_ms": 449.3,
+          "server": {
+            "session": "2e917338",
+            "kept_bytes": 1054365,
+            "replay_bytes": 1054365,
+            "cut_ms": 3.994
+          }
+        }
+      ],
+      "printed_bytes": 1051045,
+      "print_ms": 9084.7,
+      "print_stopped_at_the_time_limit": false,
+      "pace": [
+        {
+          "upto_bytes": 106862,
+          "bytes_per_s": 102110
+        },
+        {
+          "upto_bytes": 212855,
+          "bytes_per_s": 117600
+        },
+        {
+          "upto_bytes": 318199,
+          "bytes_per_s": 116629
+        },
+        {
+          "upto_bytes": 421156,
+          "bytes_per_s": 117581
+        },
+        {
+          "upto_bytes": 526687,
+          "bytes_per_s": 117290
+        },
+        {
+          "upto_bytes": 632560,
+          "bytes_per_s": 117166
+        },
+        {
+          "upto_bytes": 736782,
+          "bytes_per_s": 117214
+        },
+        {
+          "upto_bytes": 841426,
+          "bytes_per_s": 117928
+        },
+        {
+          "upto_bytes": 947193,
+          "bytes_per_s": 118580
+        },
+        {
+          "upto_bytes": 1049222,
+          "bytes_per_s": 115603
+        }
+      ],
+      "list_answers_while_printing": {
+        "asked": 84,
+        "median_ms": 2.3,
+        "p95_ms": 3.9,
+        "max_ms": 4.6
+      },
+      "server_peak_memory_mb": 19
+    },
+    {
+      "scenario": "alt (open) 10 MB",
+      "kind": "alt",
+      "wanted_bytes": 10485760,
+      "scrollback_bytes": 262144,
+      "runs": [
+        {
+          "page_ready_ms": 67.3,
+          "ws_open_ms": 69.3,
+          "hello_ms": 94.8,
+          "replay_received_ms": 173.4,
+          "loaded_ms": 2970.7,
+          "painted_ms": 3016.4,
+          "replay_bytes": 11581920,
+          "long_tasks": 4,
+          "long_tasks_ms": 234,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 36.5,
+          "loading_hidden": true,
+          "receive_ms": 78.6,
+          "read_ms": 2797.3,
+          "paint_ms": 45.7,
+          "wall_ms": 3031.1,
+          "server": {
+            "session": "d26883f3",
+            "kept_bytes": 11581920,
+            "replay_bytes": 11581920,
+            "cut_ms": 29.608
+          }
+        },
+        {
+          "page_ready_ms": 67.2,
+          "ws_open_ms": 69.1,
+          "hello_ms": 104,
+          "replay_received_ms": 180.3,
+          "loaded_ms": 2473.9,
+          "painted_ms": 2519.5,
+          "replay_bytes": 11583950,
+          "long_tasks": 4,
+          "long_tasks_ms": 234,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 25.9,
+          "loading_hidden": true,
+          "receive_ms": 76.3,
+          "read_ms": 2293.6,
+          "paint_ms": 45.6,
+          "wall_ms": 2531.7,
+          "server": {
+            "session": "d26883f3",
+            "kept_bytes": 11583950,
+            "replay_bytes": 11583950,
+            "cut_ms": 39.048
+          }
+        },
+        {
+          "page_ready_ms": 67.3,
+          "ws_open_ms": 69.3,
+          "hello_ms": 104.3,
+          "replay_received_ms": 181.8,
+          "loaded_ms": 2496.1,
+          "painted_ms": 2541.7,
+          "replay_bytes": 11585980,
+          "long_tasks": 4,
+          "long_tasks_ms": 231,
+          "history_lines": 0,
+          "alt_screen": true,
+          "js_heap_mb": 25.8,
+          "loading_hidden": true,
+          "receive_ms": 77.5,
+          "read_ms": 2314.3,
+          "paint_ms": 45.6,
+          "wall_ms": 2593.5,
+          "server": {
+            "session": "d26883f3",
+            "kept_bytes": 11585980,
+            "replay_bytes": 11585980,
+            "cut_ms": 38.997
+          }
+        }
+      ],
+      "printed_bytes": 11582171,
+      "print_ms": 105658.2,
+      "print_stopped_at_the_time_limit": false,
+      "pace": [
+        {
+          "upto_bytes": 1050240,
+          "bytes_per_s": 115785
+        },
+        {
+          "upto_bytes": 2099327,
+          "bytes_per_s": 117313
+        },
+        {
+          "upto_bytes": 3147168,
+          "bytes_per_s": 117403
+        },
+        {
+          "upto_bytes": 4194537,
+          "bytes_per_s": 117649
+        },
+        {
+          "upto_bytes": 5245496,
+          "bytes_per_s": 117474
+        },
+        {
+          "upto_bytes": 6292334,
+          "bytes_per_s": 117556
+        },
+        {
+          "upto_bytes": 7340584,
+          "bytes_per_s": 117881
+        },
+        {
+          "upto_bytes": 8395493,
+          "bytes_per_s": 116049
+        },
+        {
+          "upto_bytes": 9459618,
+          "bytes_per_s": 104537
+        },
+        {
+          "upto_bytes": 10510791,
+          "bytes_per_s": 94212
+        }
+      ],
+      "list_answers_while_printing": {
+        "asked": 643,
+        "median_ms": 3.6,
+        "p95_ms": 60.5,
+        "max_ms": 6392.4
+      },
+      "server_peak_memory_mb": 61
+    }
+  ]
+}
