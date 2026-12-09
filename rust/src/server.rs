@@ -376,11 +376,11 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
             return empty(StatusCode::UNAUTHORIZED);
         }
         use crate::update::resident;
-        let host = state.update.as_deref();
+        let host = state.update.as_ref();
         if method == Method::GET && path == "/update/status" {
-            return send_json(StatusCode::OK, &resident::status(host).await);
+            return send_json(StatusCode::OK, &resident::status(host.map(|host| &**host)).await);
         }
-        if method == Method::POST && (path == "/update/check" || path == "/update/apply") {
+        if method == Method::POST && (path == "/update/check" || path == "/update/apply" || path == "/update/cancel") {
             let Some(host) = host else {
                 return send_json(StatusCode::CONFLICT, &json!({ "state": "error", "error": "not an installed copy: there is nothing to update" }));
             };
@@ -389,6 +389,8 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
             }
             let (code, answer) = if path == "/update/check" {
                 resident::check(host, &state.cfg).await
+            } else if path == "/update/cancel" {
+                resident::cancel(host, &state.coordinator).await
             } else {
                 let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
                 resident::apply(host, &state.cfg, &state.coordinator, &body).await

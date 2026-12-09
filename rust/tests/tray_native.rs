@@ -64,7 +64,7 @@ fn main() {
             &|s| s.update = Update::Latest,
             &|s| s.update = Update::UpToDate,
             &|s| s.update = Update::Available("0.5.2".into()),
-            &|s| s.update = Update::Sessions { version: "0.5.2".into(), alive: 2 },
+            &|s| s.update = Update::Announced { version: "0.5.2".into(), seconds: 30 },
             &|s| s.serving = false,
             &|s| s.update = Update::Unavailable,
             &|s| s.autostart = false,

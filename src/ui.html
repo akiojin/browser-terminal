@@ -258,6 +258,12 @@
             padding: 8px 12px; background: var(--err-bg); color: var(--err-text);
             border-bottom: 1px solid var(--err-border); border-left: 3px solid var(--danger); font-size: 13px; }
   #errbar.show { display: flex; }
+  /* An update that is announced: said, with the time left and the way to
+     stop it. Not an error. */
+  #updbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
+            border-bottom: 1px solid var(--border); border-left: 3px solid var(--accent); font-size: 13px; }
+  #updbar.show { display: flex; }
+  #updtext { flex: 1; }
   #errtext { flex: 1; white-space: pre-wrap; word-break: break-word; }
   #errdismiss { background: transparent; border: 0; color: var(--err-text);
                 padding: 0 0.2em; font-size: 14px; line-height: 1; }
@@ -298,6 +304,7 @@
   <div id="pastlist"></div>
 </dialog>
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
+<div id="updbar" role="status"><span id="updtext"></span><button id="updcancel">Cancel update</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="term"></div>
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
@@ -2543,6 +2550,40 @@ function applyErrorBar(text) {
   }
 }
 document.getElementById("errdismiss").onclick = () => applyErrorBar("");
+// An update is announced (a Rust server's `update apply`, while something
+// runs in a session): it is applied when the notice is over, every open
+// tab comes back as an open tab with a fresh shell, and until then it can
+// be cancelled — here, in the tray's menu, or with `update cancel`. The
+// server says it again every few seconds; the seconds in between are
+// counted here.
+const updbar = document.getElementById("updbar");
+const updtext = document.getElementById("updtext");
+let updateNotice = null; // { version, until } while an update is announced
+let updateNoticeTimer = null;
+function updateNoticeText(version, seconds) {
+  return "Updating to v" + version + " in " + seconds + " s. Running programs end; every open tab comes back with a fresh shell.";
+}
+function showUpdateNotice() {
+  const left = updateNotice ? Math.max(0, Math.ceil((updateNotice.until - performance.now()) / 1000)) : 0;
+  updbar.classList.toggle("show", !!updateNotice);
+  if (updateNotice) updtext.textContent = updateNoticeText(updateNotice.version, left);
+}
+function noteUpdateNotice(msg) {
+  // `msg`: the server's notice, or null when it is over (cancelled, or
+  // the update is being applied now).
+  if (updateNoticeTimer) { clearInterval(updateNoticeTimer); updateNoticeTimer = null; }
+  const seconds = msg ? Number(msg.seconds) : NaN;
+  updateNotice = msg && Number.isFinite(seconds) ? { version: String(msg.version || ""), until: performance.now() + seconds * 1000 } : null;
+  if (updateNotice) updateNoticeTimer = setInterval(showUpdateNotice, 1000);
+  showUpdateNotice();
+}
+document.getElementById("updcancel").onclick = async () => {
+  try {
+    await fetchWithin("/update/cancel" + authQuery(), { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  } catch {
+    // Not cancelled: the notice stays, and says so by still counting.
+  }
+};
 let ws = null;
 let linkOn = null;        // last setStatus state: true on, false off, null busy
 let currentAlive = false; // the attached session's shell is still running
@@ -3059,12 +3100,18 @@ function connect() {
           currentUserName = msg.user_name || null;
           updateTitle();
           refreshSessions();
+        } else if (msg.type === "update-notice") {
+          noteUpdateNotice(msg);
+        } else if (msg.type === "update-cancelled") {
+          noteUpdateNotice(null);
         } else if (msg.type === "updating") {
           // The server is being updated; the socket closes next.
+          noteUpdateNotice(null);
           noteUpdating();
         } else if (msg.type === "resumed") {
           // The update did not happen: the same server serves again, and
           // this session has a new shell.
+          noteUpdateNotice(null);
           updatingUntil = 0;
           setStatus("connected — " + (currentLabel || ""), true);
           loadDone();

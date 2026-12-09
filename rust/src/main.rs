@@ -22,7 +22,7 @@
 //! * `--trial <order>` — start as the candidate of an update (BT-002): on
 //!   trial, changing nothing, until the predecessor hands over. Only the
 //!   updater starts the product this way.
-//! * `update status | check | apply [--end-sessions <ticket>]` — ask the
+//! * `update status | check | apply [--now] | cancel` — ask the
 //!   running product about updates (see `browser_terminal::update::cli`).
 //!   It has to be the first argument.
 //! * `autostart [on|off]` — say whether the install's fixed entry is
@@ -521,13 +521,6 @@ enum Stop {
 const CHECK_AFTER_START: std::time::Duration = std::time::Duration::from_secs(30);
 const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-/// How often the open sessions are counted again while the update item
-/// says how many of them are in the way (only then: `Service::recount`).
-/// The number is kept right at this pace rather than counted when the
-/// menu opens: the icon takes a new state only when its menu has closed
-/// again (what the opening is used for is `Service::menu_opened`).
-const RECOUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// Serve, once: from reading the config to giving up the port. `resident`
 /// says what this process is in its install; a serving after the first
 /// (`resident.again` — the tray's "Start server") is an ordinary start
@@ -802,15 +795,17 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
             let can_update = serving_now.update.is_some();
             tray.serving(can_update);
-            if can_update {
+            if let Some(host) = &serving_now.update {
                 // With or without the icon: what the item says is also
-                // what a pick is answered with.
-                let (tray, serving_now) = (tray.clone(), serving_now.clone());
+                // what a pick is answered with. An update that is
+                // announced — by a pick or by the command line — is
+                // shown as that, and offered again when it is taken back.
+                let (tray, mut notice) = (tray.clone(), host.notice());
                 tokio::spawn(async move {
-                    // Ends with the server: the coordinator's list is then empty for good.
-                    while tray.state().serving {
-                        tokio::time::sleep(RECOUNT_EVERY).await;
-                        tray.recount(&serving_now).await;
+                    // Ends with the host.
+                    while notice.changed().await.is_ok() {
+                        let now = notice.borrow_and_update().clone();
+                        tray.announced(now.as_ref());
                     }
                 });
             }

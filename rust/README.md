@@ -671,25 +671,55 @@ token-protected endpoints.
 ```
 browser-terminal update status [--config <path>]
 browser-terminal update check
-browser-terminal update apply                          # stage; list the sessions and a ticket (exit code 3)
-browser-terminal update apply --end-sessions <ticket>  # go on, ending exactly those sessions
+browser-terminal update apply                          # stage and apply; open tabs come back as open tabs
+browser-terminal update apply --now                    # the same, at once: no notice
+browser-terminal update cancel                         # take back an update that is announced
+browser-terminal update apply --confirm                # stage; list the sessions and a ticket (exit code 3)
+browser-terminal update apply --end-sessions <ticket>  # go on if the sessions are still those
                               [--accept-store-format]  # where the way back to the old version ends
 ```
 
-`update` has to be the first argument. There is no `--force`: ending
-sessions takes the ticket that lists them, and a ticket is good only while
-the set of sessions is the one it was given for (BT-004). With no live
-session there is nothing to confirm and `apply` goes straight on. With no
-product running, `apply` stages the new version into a free slot and stops
-— nothing is started, nothing is selected. Exit codes: 0 done or nothing
-to do, 1 not applied, 2 usage, 3 confirmation needed.
+`update` has to be the first argument. Open tabs are no reason not to
+apply (BT-004 version 2, Issue #129): the sessions are saved, their shells
+end, and the new version brings every tab back as an open tab — the same
+id and name, a fresh shell, the history from the store.
+
+* **The ordinary way** (`update apply`, the tray's update item). If
+  nothing runs in any session it is applied at once. If something does —
+  a session's shell has a child process — the update is *announced*: every
+  open page shows it with the seconds left, the command line lists the
+  sessions concerned, and for 30 seconds it can be stopped (`update
+  cancel`, the same tray item, the button on the page). Then it is
+  applied. Nothing is refused and nothing waits for the sessions to end.
+  Asked from inside a session, that session does not count.
+* **At once** (`update apply --now`, the tray's "Update now, without
+  notice"). No notice. There is no `--force`: nothing is forced past the
+  verification of the release or the final save — `--now` skips the
+  notice and nothing else.
+* **Confirming first**, for whoever wants to: `--confirm` lists the
+  sessions with a ticket, and `--end-sessions <ticket>` goes on only while
+  the set of sessions is the one the ticket was given for.
+
+Whichever way, an update after which the previous version cannot read the
+sessions any more needs `--accept-store-format` (the tray does not apply
+such an update). With no product running, `apply` stages the new version
+into a free slot and stops — nothing is started, nothing is selected.
+Exit codes: 0 done, announced or nothing to do, 1 not applied, 2 usage,
+3 a confirmation or a consent is needed.
 
 | Endpoint | |
 |---|---|
 | `GET /update/status` | this version, and how the last update went (the record's headline) |
 | `POST /update/check` | what the channel offers; changes nothing |
-| `POST /update/apply` `{}` | check, verify, stage; answers `confirm` with the ticket (`state`: `up_to_date`, `refused`, `failed`, `busy`, `error` otherwise) |
+| `POST /update/apply` `{mode: "apply", own_session?, accept_store_format?}` | check, verify, stage, apply: 202 `handing_over` — or `announced` (`seconds`, `busy`: the sessions in which something runs) — or `needs_consent`; `up_to_date`, `refused`, `failed`, `busy`, `error` otherwise |
+| `POST /update/apply` `{mode: "now", accept_store_format?}` | the same, without the notice |
+| `POST /update/cancel` | `cancelled` (with the version) or `nothing_announced`; 409 `busy` once the update is being applied |
+| `POST /update/apply` `{}` | check, verify, stage; answers `confirm` with the ticket — the confirmation, for whoever asks for one |
 | `POST /update/apply` `{version, ticket, accept_store_format?}` | 202 `handing_over` — or `confirm` again with `changed: true` when the ticket is old |
+
+While an update is announced the pages get
+`{"type":"update-notice","version":…,"seconds":…}` every few seconds, and
+`{"type":"update-cancelled"}` when it is taken back.
 
 What happens on `apply`, in order:
 
@@ -698,7 +728,7 @@ What happens on `apply`, in order:
    verified against the keys built into this binary (fail closed: no key,
    no update), the binary for this target is downloaded into a free slot
    and verified by size and SHA-256. Nothing else has changed so far.
-2. **The sessions.** The ticket is checked, the pages are told
+2. **The sessions.** (After the notice, if there was one.) The pages are told
    `{"type":"updating"}`, the final save is taken, and only when it is on
    disk are the shells ended. The tabs stay open tabs (Issue #81). From
    the final save on this process saves nothing more, and what a console
@@ -889,10 +919,14 @@ menu's code. They differ in where the icon lives:
   local endpoint makes), the config file, the registration for start at
   login — and what the menu shows afterwards is read back from there.
   A click flips a check mark by itself; it is put back to what is the case.
-- **An update picked in the menu never ends open sessions** (BT-004). With
-  tabs open the new version is staged and the item says "Update available:
-  v… (v… → v…, end N sessions first)"; where the way back to the previous version
-  would end, it points to the command line. Without tabs it is applied.
+- **An update picked in the menu is applied with the tabs open** (BT-004
+  version 2, BT-005 FR-17; Issue #129). The update item is the ordinary
+  way: applied at once if nothing runs in any session; otherwise announced
+  — the item then says "Updating in 30 s — pick to cancel (v… → v…)", and
+  picking it takes the update back. Right under it, always there, is
+  "Update now, without notice": it can be picked while an update is
+  offered or announced, and applies it at once. Where the way back to the
+  previous version would end, the item points to the command line.
   With the icon up, the channel is asked 30 seconds after the server
   serves and every six hours (provisional values) — only then, and never
   by a candidate on trial.

@@ -3,7 +3,7 @@
 //! The icon reports a pick and nothing else. Here the pick becomes a
 //! request to whoever owns the thing: the coordinator and the update host
 //! for sessions and updates — the same calls the local endpoint makes,
-//! with the same rules (an update never ends open sessions from here) —,
+//! with the same rules —,
 //! the config file for the channel, the registration for start at login.
 //! What the menu shows afterwards is read back from the owner, not
 //! assumed from the pick.
@@ -123,30 +123,17 @@ impl Service {
         self.change(|state| state.update = model::menu_opened(&state.update));
     }
 
-    /// `alive` sessions are open now. Only the update that waits for the
-    /// sessions cares: its item says that number, and with none left the
-    /// update is offered as one that nothing is in the way of. Nothing is
-    /// applied from here — that takes a pick.
-    pub fn sessions_alive(&self, alive: usize) {
-        if !matches!(self.state().update, Update::Sessions { alive: shown, .. } if shown != alive) {
-            return;
-        }
-        self.change(|state| {
-            if let Update::Sessions { version, .. } = &state.update {
-                state.update = if alive == 0 { Update::Available(version.clone()) } else { Update::Sessions { version: version.clone(), alive } };
-            }
+    /// What the update host has announced, whoever asked it to (this
+    /// menu, the command line): shown while it is announced, and offered
+    /// again when it was taken back. (One that is applied is said by
+    /// [`Service::applying`].)
+    pub fn announced(&self, notice: Option<&resident::Notice>) {
+        self.change(|state| match (notice, &state.update) {
+            (Some(_), Update::Unavailable) => {}
+            (Some(notice), _) => state.update = Update::Announced { version: notice.version.clone(), seconds: notice.seconds },
+            (None, Update::Announced { version, .. }) => state.update = Update::Available(version.clone()),
+            (None, _) => {}
         });
-    }
-
-    /// Count the open sessions again, if the update item says how many
-    /// are in the way. The item was right when it was picked; sessions
-    /// are closed and opened after that, and the number shown is to be
-    /// the one of now whenever the menu is opened.
-    pub async fn recount(&self, serving: &Serving) {
-        if matches!(self.state().update, Update::Sessions { .. }) {
-            let alive = serving.coordinator.list().await.iter().filter(|session| session.alive).count();
-            self.sessions_alive(alive);
-        }
     }
 
     /// Read what the settings are — from the config file and from the
@@ -234,44 +221,40 @@ impl Service {
         self.change(|state| state.update = update);
     }
 
-    /// Apply the offered update — as far as that needs no decision the
-    /// menu does not take. Open sessions are never ended from here
-    /// (BT-004): the item then says what is in the way.
-    async fn apply(&self, serving: &Serving, version: String) -> Result<(), String> {
+    /// Apply the offered update, the way the command line does (BT-004
+    /// FR-22 – FR-24): open tabs are no reason not to. `now`: at once;
+    /// otherwise it is announced first if something runs in a session.
+    /// The one thing the menu does not take is the consent to an update
+    /// after which there is no way back: the item then says who does.
+    async fn apply(&self, serving: &Serving, version: String, now: bool) -> Result<(), String> {
         let Some(host) = &serving.update else { return Ok(()) };
         self.change(|state| state.update = Update::Applying(version.clone()));
         let offered = |version: &str| Update::Available(version.to_string());
-        let (_, first) = resident::apply(host, &serving.cfg, &serving.coordinator, &json!({})).await;
-        let (update, result) = match first["state"].as_str() {
-            Some("confirm") => {
-                let version = first["version"].as_str().unwrap_or(&version).to_string();
-                let ticket = &first["ticket"];
-                let alive = |ticket: &Value| ticket["sessions"].as_array().map_or(0, |sessions| sessions.iter().filter(|s| s["alive"] == true).count());
-                if first["fallback_stops"] == true {
-                    (Update::Held { version, why: "confirm with: bt update apply".to_string() }, Ok(()))
-                } else if ticket["needs_confirmation"] == true {
-                    (Update::Sessions { version, alive: alive(ticket) }, Ok(()))
-                } else {
-                    let go_on = json!({ "version": version, "ticket": ticket["token"] });
-                    let (_, second) = resident::apply(host, &serving.cfg, &serving.coordinator, &go_on).await;
-                    match second["state"].as_str() {
-                        // The server hands over now; it says how that ended.
-                        Some("handing_over") => (Update::Applying(version), Ok(())),
-                        // A session was opened in between.
-                        Some("confirm") => match alive(&second["ticket"]) {
-                            0 => (Update::Held { version, why: "end the open sessions first".to_string() }, Ok(())),
-                            alive => (Update::Sessions { version, alive }, Ok(())),
-                        },
-                        _ => (offered(&version), Err(said(&second))),
-                    }
-                }
-            }
+        let body = json!({ "mode": if now { "now" } else { "apply" } });
+        let (_, answer) = resident::apply(host, &serving.cfg, &serving.coordinator, &body).await;
+        let version = answer["version"].as_str().unwrap_or(&version).to_string();
+        let (update, result) = match answer["state"].as_str() {
+            // The server hands over now; it says how that ended.
+            Some("handing_over") => (Update::Applying(version), Ok(())),
+            Some("announced") => (Update::Announced { version, seconds: answer["seconds"].as_u64().unwrap_or_default() }, Ok(())),
+            Some("needs_consent") => (Update::Held { version, why: "needs: bt update apply --accept-store-format".to_string() }, Ok(())),
             Some("up_to_date") => (Update::UpToDate, Ok(())),
-            Some("refused") => (Update::UpToDate, Err(said(&first))),
-            _ => (offered(&version), Err(said(&first))),
+            Some("refused") => (Update::UpToDate, Err(said(&answer))),
+            _ => (offered(&version), Err(said(&answer))),
         };
         self.change(|state| state.update = update);
         result.map_err(|why| format!("the update was not applied: {why}"))
+    }
+
+    /// Take back the update that is announced.
+    async fn cancel(&self, serving: &Serving) -> Result<(), String> {
+        let Some(host) = &serving.update else { return Ok(()) };
+        let (_, answer) = resident::cancel(host, &serving.coordinator).await;
+        match answer["state"].as_str() {
+            // (The item follows the host: `Service::announced`.)
+            Some("cancelled") | Some("nothing_announced") => Ok(()),
+            _ => Err(format!("the update was not cancelled: {}", said(&answer))),
+        }
     }
 
     /// Carry out a pick. `serving`: the server, if it serves.
@@ -317,9 +300,8 @@ impl Service {
             }
             ItemId::Update => match serving {
                 Some(serving) => match self.state().update {
-                    Update::Available(version) | Update::Held { version, .. } | Update::Sessions { version, .. } => {
-                        self.apply(serving, version).await
-                    }
+                    Update::Available(version) | Update::Held { version, .. } => self.apply(serving, version, false).await,
+                    Update::Announced { .. } => self.cancel(serving).await,
                     Update::UpToDate | Update::Latest => {
                         self.check(serving, Asked::ByUser).await;
                         Ok(())
@@ -327,6 +309,11 @@ impl Service {
                     Update::Unavailable | Update::Checking | Update::Applying(_) => Ok(()),
                 },
                 None => Ok(()),
+            },
+            // At once: while an update is offered or announced.
+            ItemId::UpdateNow => match (serving, self.state().update) {
+                (Some(serving), Update::Available(version) | Update::Announced { version, .. }) => self.apply(serving, version, true).await,
+                _ => Ok(()),
             },
             // The process's own: see `main`.
             ItemId::Start | ItemId::Stop | ItemId::Quit => Ok(()),
@@ -479,47 +466,32 @@ mod tests {
         assert_eq!(service.state().update, Update::Unavailable);
     }
 
-    /// The number in "(end N sessions first)" is the number of sessions
-    /// open now, not the number when the item was picked: it follows the
-    /// sessions, and with none left the update is simply offered.
+    /// Issue #129: what the update host announces is what the item says,
+    /// whoever asked for it; taken back, the update is offered again.
     #[test]
-    fn the_sessions_in_the_way_are_counted_as_they_are_now() {
+    fn what_the_host_announces_is_what_the_item_says() {
         let f = Fixture::new();
         let service = f.service(false);
         service.serving(true);
-        let held = |alive| Update::Sessions { version: "0.5.1".into(), alive };
-        service.change(|state| state.update = held(11));
-        service.sessions_alive(11);
-        assert_eq!(service.state().update, held(11));
-        service.sessions_alive(3);
-        assert_eq!(service.state().update, held(3));
         let running = crate::update::build::version();
-        assert_eq!(
-            model::items(&service.state())[0].title,
-            format!("Update available: v0.5.1 (v{running} → v0.5.1, end 3 sessions first)")
-        );
-        // One more was opened meanwhile.
-        service.sessions_alive(4);
-        assert_eq!(service.state().update, held(4));
-        // The last one is closed: nothing is in the way any more.
-        service.sessions_alive(0);
+        let notice = resident::Notice { version: "0.5.1".into(), seconds: 30 };
+        service.announced(Some(&notice));
+        assert_eq!(service.state().update, Update::Announced { version: "0.5.1".into(), seconds: 30 });
+        let menu = model::items(&service.state());
+        assert_eq!(menu[0].title, format!("Updating in 30 s — pick to cancel (v{running} → v0.5.1)"));
+        assert!(menu[0].enabled && menu[1].enabled, "it can be cancelled, and applied at once");
+        service.announced(None);
         assert_eq!(service.state().update, Update::Available("0.5.1".into()));
-        assert_eq!(model::items(&service.state())[0].title, format!("Update available: v0.5.1 (v{running} → v0.5.1)"));
-        // Only that state is the sessions' business.
-        for other in [
-            Update::Unavailable,
-            Update::UpToDate,
-            Update::Checking,
-            Update::Latest,
-            Update::Available("0.5.1".into()),
-            Update::Held { version: "0.5.1".into(), why: "confirm with: bt update apply".into() },
-            Update::Applying("0.5.1".into()),
-        ] {
+        // Nothing announced, nothing taken back: the item is as it was.
+        for other in [Update::UpToDate, Update::Checking, Update::Latest, Update::Available("0.5.1".into()), Update::Applying("0.5.1".into())] {
             service.change(|state| state.update = other.clone());
-            service.sessions_alive(0);
-            service.sessions_alive(5);
+            service.announced(None);
             assert_eq!(service.state().update, other);
         }
+        // A server that is stopped announces nothing.
+        service.stopped();
+        service.announced(Some(&notice));
+        assert_eq!(service.state().update, Update::Unavailable);
     }
 
     /// Issue #125: the item says the version that runs from the first

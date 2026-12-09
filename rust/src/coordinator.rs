@@ -319,7 +319,10 @@ pub enum Command {
     UpdateTicket { reply: oneshot::Sender<Ticket> },
     /// Going on with a ticket. The answer comes when the handover has got
     /// as far as it gets here: see [`HandoverStep`].
-    UpdateProceed { token: Token, reply: oneshot::Sender<HandoverStep> },
+    UpdateProceed { token: Option<Token>, reply: oneshot::Sender<HandoverStep> },
+    /// A message for every attached page (the notice of an update that
+    /// is about to be applied, BT-004 FR-23). Changes nothing.
+    TellPages { text: String },
     /// The disk thread's report on the final save.
     FinalSaved { saved: bool },
     /// The handover did not happen: take up service again.
@@ -531,6 +534,7 @@ impl Core {
     /// The ticket for the sessions as they are now (BT-004 FR-5, FR-8).
     pub fn ticket(&self) -> Ticket {
         let persist = self.cfg.store.is_some() && !self.saves_blocked;
+        let parents = crate::update::process::Parents::now();
         let sessions = self
             .sessions
             .iter()
@@ -539,6 +543,7 @@ impl Core {
                 name: s.user_name.clone().unwrap_or_else(|| s.name.clone()),
                 alive: s.alive,
                 cwd_tracked: s.cwd_tracked,
+                busy: s.alive && s.pty.as_ref().is_some_and(|pty| parents.has(pty.pid())),
             })
             .collect();
         self.guard.ticket(persist, sessions)
@@ -553,8 +558,13 @@ impl Core {
     /// Going on with a ticket (BT-004 FR-9, FR-10). The comparison and the
     /// turn to Quiescing are this one call; the save and the end of the
     /// shells follow from it, one event at a time.
-    fn update_proceed(&mut self, token: &Token, reply: oneshot::Sender<HandoverStep>) {
-        match self.guard.proceed(token) {
+    fn update_proceed(&mut self, token: Option<&Token>, reply: oneshot::Sender<HandoverStep>) {
+        // Without a ticket nothing is compared (BT-004 FR-22).
+        let proceed = match token {
+            Some(token) => self.guard.proceed(token),
+            None => self.guard.proceed_now(),
+        };
+        match proceed {
             Proceed::Reconfirm => {
                 let _ = reply.send(HandoverStep::Reconfirm(self.ticket()));
             }
@@ -566,7 +576,7 @@ impl Core {
                 self.handover_reply = Some(reply);
                 // The pages attached to the sessions are told (PR #77).
                 self.broadcast_all(&Outbound::Text(UPDATING_MSG.to_string()));
-                self.audit("server", "server", "update: sessions confirmed; taking the final save");
+                self.audit("server", "server", "update: taking the final save");
                 self.final_save();
             }
         }
@@ -1526,7 +1536,8 @@ impl Core {
             Command::UpdateTicket { reply } => {
                 let _ = reply.send(self.ticket());
             }
-            Command::UpdateProceed { token, reply } => self.update_proceed(&token, reply),
+            Command::UpdateProceed { token, reply } => self.update_proceed(token.as_ref(), reply),
+            Command::TellPages { text } => self.broadcast_all(&Outbound::Text(text)),
             Command::FinalSaved { saved } => self.final_saved(saved),
             Command::UpdateResume { reply } => {
                 self.update_resume();
@@ -1594,9 +1605,15 @@ impl Coordinator {
         self.ask(|reply| Command::UpdateTicket { reply }).await
     }
 
-    /// Go on with a ticket. Answers when the sessions are saved and their
-    /// shells have ended — or with why not.
-    pub async fn update_proceed(&self, token: Token) -> HandoverStep {
+    /// Send `text` to every attached page.
+    pub fn tell_pages(&self, text: String) {
+        self.send(Command::TellPages { text });
+    }
+
+    /// Go on — with a ticket: only if the sessions are still the ones it
+    /// lists; without: with the sessions there are. Answers when the
+    /// sessions are saved and their shells have ended — or with why not.
+    pub async fn update_proceed(&self, token: Option<Token>) -> HandoverStep {
         self.ask(|reply| Command::UpdateProceed { token, reply }).await.unwrap_or(HandoverStep::AlreadyUnderWay)
     }
 
@@ -3122,7 +3139,7 @@ mod tests {
     /// Go on with `ticket`; the answer, if it has come already.
     fn proceed(rig: &mut Rig, ticket: &Ticket) -> oneshot::Receiver<HandoverStep> {
         let (reply, answer) = oneshot::channel();
-        rig.core.handle(Command::UpdateProceed { token: token_of(ticket), reply });
+        rig.core.handle(Command::UpdateProceed { token: Some(token_of(ticket)), reply });
         answer
     }
 
