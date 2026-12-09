@@ -595,8 +595,38 @@ impl World {
 
     /// The headline of the latest run in the update record.
     fn headline(&self) -> String {
-        let journal = Journal::open(&self.install, "e2e").unwrap();
+        // (Windows: reading the record at the moment it is replaced can
+        // fail; it is read again.)
+        let mut tries = 0;
+        let journal = loop {
+            match Journal::open(&self.install, "e2e") {
+                Ok(journal) => break journal,
+                Err(e) if tries == 50 => panic!("the update record cannot be read: {e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+            tries += 1;
+        };
         journal.latest().map(|run| run.headline(browser_terminal::update::now_ms()).to_string()).unwrap_or_default()
+    }
+
+    /// Wait until the record's headline is `headline`, word for word.
+    ///
+    /// The version that takes over opens its service first and writes
+    /// "running" into the record right after (`main.rs`: `open_service`,
+    /// then `record_committed`) — in between the record says "committed;
+    /// service pending", which is true then. So that the new version
+    /// answers does not yet mean the record is written: it is waited for.
+    /// (The time is a bound for a record that never comes, not a pause.)
+    fn wait_headline(&self, headline: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let says = self.headline();
+            if says == headline {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the update record says {says:?} and not {headline:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn trial_log(&self) -> String {
@@ -1113,7 +1143,7 @@ fn two_updates_in_a_row_keep_the_tabs_open() {
     assert!(history.contains("got: cargo build") && history.contains("got: tail -f log"), "{history}");
     // The new version is the confirmed one, the old one the way back.
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
-    assert_eq!(world.headline(), "updated to 0.5.1");
+    world.wait_headline("updated to 0.5.1");
     let status = world.cli(&["status"], &[]);
     assert!(String::from_utf8_lossy(&status.stdout).contains("last update (0.5.0 -> 0.5.1): updated to 0.5.1"), "{}", String::from_utf8_lossy(&status.stdout));
     // The restored shells work.
@@ -1129,7 +1159,7 @@ fn two_updates_in_a_row_keep_the_tabs_open() {
     assert_eq!(world.shell_starts(), 6);
     assert_eq!(world.markers(), [2, 2]);
     assert_eq!(world.selection(), (Slot::C, Some(Slot::B)));
-    assert_eq!(world.headline(), "updated to 0.5.2");
+    world.wait_headline("updated to 0.5.2");
     // Nothing newer: nothing happens.
     let (code, answer) = world.apply();
     assert_eq!((code, answer["state"].as_str()), (200, Some("up_to_date")), "{answer}");
@@ -1218,7 +1248,7 @@ fn an_update_is_announced_where_something_runs_and_can_be_cancelled() {
     assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
     assert_eq!(world.markers(), [1, 1]);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
-    assert_eq!(world.headline(), "updated to 0.5.1");
+    world.wait_headline("updated to 0.5.1");
 
     // `--now`: at once, whatever runs — and from the session itself the
     // ordinary way is at once too (the one who asks there knows).
@@ -1378,7 +1408,7 @@ fn tabs_stay_open_across_an_update(apply: &[&str], notice_ms: &str) {
     assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
     assert_eq!(world.shell_starts(), 16);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
-    assert_eq!(world.headline(), "updated to 0.5.1");
+    world.wait_headline("updated to 0.5.1");
 
     // Nothing is missing — in the store: what it held is the beginning
     // of what it holds, and what follows is the restore marker and the
@@ -1897,7 +1927,7 @@ fn a_predecessor_that_dies_right_after_the_permit_is_succeeded() {
     assert_eq!(world.sessions(), before, "{}", world.trial_log());
     assert_eq!(world.shell_starts(), 4);
     assert_eq!(world.markers(), [1, 1]);
-    assert_eq!(world.headline(), "updated to 0.5.1");
+    world.wait_headline("updated to 0.5.1");
 }
 
 /// The candidate comes up and never answers: the old version waits as
@@ -1984,7 +2014,7 @@ fn an_update_that_raises_the_store_format_is_applied_at_once_on_the_forced_way_a
     world.wait_serving("0.5.1");
     assert_eq!(world.sessions(), before);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
-    assert_eq!(world.headline(), "updated to 0.5.1");
+    world.wait_headline("updated to 0.5.1");
     assert!(
         host.output().contains("update: v0.5.1 raises the store's format: the version before cannot read the sessions any more. Applied at once, as asked: the consent was not asked for"),
         "{}",
@@ -2166,7 +2196,7 @@ fn the_page_keeps_its_tabs_across_an_update() {
     assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
     assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some("0.5.1"));
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
-    assert_eq!(world.headline(), "updated to 0.5.1");
+    world.wait_headline("updated to 0.5.1");
 }
 
 /// The same when the update fails on trial: the old version takes the
