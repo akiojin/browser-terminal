@@ -392,6 +392,10 @@ line of the history are both reachable.
   the newest lines it keeps 50,000, and what went can be loaded again.
   (The server's side — `GET /sessions/<id>/history` and the hello's
   `replay_from` and `history_from` — is Issue #140's A4.)
+- **Search older** (BT-009 FR-15): in the search field, when there is
+  older history on the server. It loads that history piece by piece until
+  the text is found in a piece, the first output is reached, the page
+  holds 200,000 lines, or it is stopped (the button, or Esc).
 
 Tests: `tests/term-core.test.js` (the history's data) and
 `tests/e2e/scrollback.spec.js` (the document's size, both ends reached).
