@@ -521,6 +521,108 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
     Ok(OlderPart { from, more: from > origin, bytes })
 }
 
+/// A part of a whole history, in the stream's order ([`read_whole`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Whole<'a> {
+    Bytes(&'a [u8]),
+    /// This many bytes of the stream are not held here: they came while
+    /// no save could be written.
+    Gap(u64),
+}
+
+/// The whole history of the open tab `id`, from the oldest byte the
+/// store holds to the newest that memory holds, given to `sink` piece by
+/// piece (a quarter of a mebibyte at a time): the earlier pieces of the
+/// history (FR-51), its file, and from `memory` what the file does not
+/// hold yet. With no file (nothing was saved yet, or there is no store)
+/// it is what memory holds.
+///
+/// Nothing is given to `sink` before it is known that the file and
+/// memory meet: [`OlderError::NotYet`] while a save is under way.
+/// `sink` says `false` to stop (nobody is reading).
+pub fn read_whole(history: Option<&Path>, id: &str, memory: (u64, &[u8]), mut sink: impl FnMut(Whole) -> bool) -> Result<(), OlderError> {
+    const STEP: usize = 256 * 1024;
+    let (mem_from, mem) = memory;
+    let name = file_name("open", id);
+    let opened = match history.map(|dir| fs::File::open(dir.join(&name))) {
+        Some(Ok(mut file)) => {
+            let mut head = [0u8; HEADER];
+            file.read_exact(&mut head).map_err(OlderError::Io)?;
+            if &head[..8] != MAGIC {
+                return Err(OlderError::NoFile);
+            }
+            let origin = u64::from_le_bytes(head[8..].try_into().expect("eight bytes"));
+            let end = origin + file.metadata().map_err(OlderError::Io)?.len().saturating_sub(HEADER as u64);
+            Some((file, origin, end))
+        }
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(OlderError::Io(e)),
+        _ => None,
+    };
+    if let Some((_, _, end)) = &opened {
+        if *end < mem_from {
+            return Err(OlderError::NotYet);
+        }
+    }
+    // The earlier pieces, oldest first.
+    let mut pieces: Vec<Piece> = match (history, &opened) {
+        (Some(dir), Some(_)) => fs::read_dir(dir)
+            .map(|entries| entries.flatten().filter_map(|e| piece_of(&e.file_name().to_string_lossy())).filter(|(of, _)| *of == name).map(|(_, piece)| piece).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    pieces.sort_by_key(|piece| piece.from);
+    let mut at: Option<u64> = None;
+    let mut buf = vec![0u8; STEP];
+    let mut pour = |file: &mut fs::File, from: u64, end: u64, at: &mut Option<u64>, sink: &mut dyn FnMut(Whole) -> bool| -> Result<bool, OlderError> {
+        match *at {
+            Some(seen) if from > seen => {
+                if !sink(Whole::Gap(from - seen)) {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+        // (What an earlier part gave already is not given twice.)
+        let mut pos = from.max(at.unwrap_or(from));
+        file.seek(SeekFrom::Start(HEADER as u64 + pos - from)).map_err(OlderError::Io)?;
+        while pos < end {
+            let n = ((end - pos) as usize).min(STEP);
+            file.read_exact(&mut buf[..n]).map_err(OlderError::Io)?;
+            if !sink(Whole::Bytes(&buf[..n])) {
+                return Ok(false);
+            }
+            pos += n as u64;
+        }
+        *at = Some(end.max(at.unwrap_or(end)));
+        Ok(true)
+    };
+    for piece in &pieces {
+        let Some(dir) = history else { break };
+        let Ok(mut file) = fs::File::open(dir.join(&piece.file)) else { continue };
+        let held = file.metadata().map_err(OlderError::Io)?.len().saturating_sub(HEADER as u64);
+        if !pour(&mut file, piece.from, piece.from + held.min(piece.end - piece.from), &mut at, &mut sink)? {
+            return Ok(());
+        }
+    }
+    let mut end = mem_from;
+    if let Some((mut file, origin, file_end)) = opened {
+        if !pour(&mut file, origin, file_end, &mut at, &mut sink)? {
+            return Ok(());
+        }
+        end = file_end;
+    } else if mem_from > 0 && !sink(Whole::Gap(mem_from)) {
+        return Ok(());
+    }
+    // What the file does not hold yet.
+    let rest = &mem[((end - mem_from) as usize).min(mem.len())..];
+    for piece in rest.chunks(STEP) {
+        if !sink(Whole::Bytes(piece)) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The name of the file that holds `from..end` of the history whose
 /// file is `name` (`open-<id>.log`), as an earlier piece of it.
 fn piece_name(name: &str, from: u64, end: u64) -> String {
@@ -2517,6 +2619,81 @@ mod tests {
         let heavy = next.open[0].clone();
         assert!(later.take_over(&heavy));
         assert!(later.adopt.as_ref().unwrap().closed.is_some() && later.from == 13);
+    }
+
+    /// What `read_whole` gives, as one string: the bytes, and `<n>` for
+    /// a gap of n bytes.
+    fn whole(dir: Option<&TempDir>, memory: (u64, &[u8])) -> Result<String, OlderError> {
+        let mut out = String::new();
+        let history = dir.map(|d| history_dir(&d.store()));
+        read_whole(history.as_deref(), "a", memory, |part| {
+            match part {
+                Whole::Bytes(bytes) => out.push_str(std::str::from_utf8(bytes).unwrap()),
+                Whole::Gap(n) => out.push_str(&format!("<{n}>")),
+            }
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// The whole history: the file from its first byte, and from memory
+    /// what the file does not hold yet — whether memory begins inside
+    /// the file, at its end, or holds nothing new.
+    #[test]
+    fn a_whole_history_is_the_file_and_what_memory_holds_behind_it() {
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        assert_eq!(whole(Some(&dir), (6, b"6789abc")).unwrap(), "0123456789abc");
+        assert_eq!(whole(Some(&dir), (10, b"abc")).unwrap(), "0123456789abc");
+        assert_eq!(whole(Some(&dir), (8, b"89")).unwrap(), "0123456789");
+        // A save is under way: 10..12 is on its way to the file.
+        assert!(matches!(whole(Some(&dir), (12, b"cd")), Err(OlderError::NotYet)));
+        // A large one comes in pieces, and a reader that stops is not read to.
+        let big = lines(700 * 1024, "plain");
+        w.save(&Snapshot { open: vec![open("b", 0, 0, &big)], past: vec![] }).unwrap();
+        let (mut parts, mut got) = (0, Vec::new());
+        read_whole(Some(&history_dir(&dir.store())), "b", (big.len() as u64, &[]), |part| {
+            let Whole::Bytes(bytes) = part else { panic!("a gap") };
+            assert!(bytes.len() <= 256 * 1024);
+            got.extend_from_slice(bytes);
+            parts += 1;
+            true
+        })
+        .unwrap();
+        assert!(parts == 3 && got == big, "{parts} parts, {} bytes", got.len());
+        let mut asked = 0;
+        read_whole(Some(&history_dir(&dir.store())), "b", (big.len() as u64, &[]), |_| {
+            asked += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(asked, 1);
+    }
+
+    /// With no file — nothing saved yet, or no store — it is what memory
+    /// holds; what memory let go without a store is said as a gap.
+    #[test]
+    fn a_whole_history_with_no_file_is_what_memory_holds() {
+        let dir = TempDir::new();
+        fs::create_dir_all(history_dir(&dir.store())).unwrap();
+        assert_eq!(whole(Some(&dir), (0, b"abc")).unwrap(), "abc");
+        assert_eq!(whole(None, (0, b"abc")).unwrap(), "abc");
+        assert_eq!(whole(None, (40, b"abc")).unwrap(), "<40>abc");
+    }
+
+    /// The earlier pieces of a history (what could not be joined) come
+    /// first, in order, with the gaps between them said.
+    #[test]
+    fn a_whole_history_begins_with_its_earlier_pieces_and_says_the_gaps() {
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123")], past: vec![] }).unwrap();
+        // 4..10 was never brought: what comes begins at 10.
+        w.save(&Snapshot { open: vec![open("a", 10, 10, b"abcd")], past: vec![] }).unwrap();
+        w.save(&Snapshot { open: vec![open("a", 20, 20, b"UVW")], past: vec![] }).unwrap();
+        assert_eq!(dir.names(), ["open-a.0-4.log", "open-a.10-14.log", "open-a.log"]);
+        assert_eq!(whole(Some(&dir), (21, b"VWXYZ")).unwrap(), "0123<6>abcd<6>UVWXYZ");
     }
 
     #[test]
