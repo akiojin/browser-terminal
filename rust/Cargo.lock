@@ -126,6 +126,7 @@ dependencies = [
  "form_urlencoded",
  "gethostname",
  "getrandom 0.3.4",
+ "http-body",
  "libc",
  "objc2",
  "objc2-app-kit",

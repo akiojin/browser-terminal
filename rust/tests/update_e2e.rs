@@ -1690,7 +1690,12 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
         ("POST", format!("/sessions/{}/close", before[0].0)),
         ("GET", format!("/api/transcript?session={}", before[0].0)),
     ] {
-        let reply = world.request(method, &path, Some(json!({ "name": "x", "session": before[0].0, "command": "dir" }))).unwrap();
+        // (Each with a body, whether the request has a use for one or
+        // not: the answer is made by the head alone, and it must arrive
+        // all the same — see `server::http`.)
+        let reply = world
+            .request(method, &path, Some(json!({ "name": "x", "session": before[0].0, "command": "dir" })))
+            .unwrap_or_else(|e| panic!("{method} {path}: no answer from the candidate on trial: {e}"));
         assert_eq!((reply.status, reply.json()), (503, Some(json!({ "updating": true }))), "{method} {path}");
     }
     // A page that comes back for its session is put off, not told that
