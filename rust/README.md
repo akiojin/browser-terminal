@@ -368,7 +368,15 @@ line of the history are both reachable.
   of the tabs read the history's data, never the document.
 - **The price**: the browser's own find-in-page (Ctrl+F) and Select All
   (Ctrl+A) work on the document, so they see the rows in view and nothing
-  else. There is no search over the whole history.
+  else. The search over the whole history is the product's own (below).
+- **The search** (BT-009 FR-12): Ctrl+Shift+F, or the Find button, opens a
+  field over the terminal's top right corner. It searches the history and
+  the screen for plain text (a wrapped line is one line), counts and marks
+  the matches, and moves the view to one: Enter for the match before
+  (older), Shift+Enter for the one after, Esc to close. While the field has
+  the focus the keys are the field's; with the focus on the terminal every
+  key goes to the program — except Ctrl+Shift+F, which the program no
+  longer gets. Ctrl+F goes to the program as before.
 
 Tests: `tests/term-core.test.js` (the history's data) and
 `tests/e2e/scrollback.spec.js` (the document's size, both ends reached).
