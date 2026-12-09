@@ -25,7 +25,7 @@ const TOKEN = "e2e-" + require("crypto").randomBytes(16).toString("hex");
 const KIB = 1024;
 const CAP = 256 * KIB; // `scrollback_bytes`, the default
 const MARKER = "session restored after restart";
-let server, tmp, base, wsBase;
+let server, tmp, base, wsBase, cfg;
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -67,16 +67,22 @@ test.beforeAll(async () => {
   test.setTimeout(120000);
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-e2e-restore-"));
   const port = await freePort();
-  const cfg = path.join(tmp, "config.toml");
+  cfg = path.join(tmp, "config.toml");
   fs.writeFileSync(cfg, `port = ${port}\ntoken = "${TOKEN}"\nbind = "127.0.0.1"\npersist_sessions = true\n`);
   const record = (s, i) => ({ id: s.id, name: `shell-${i + 1}`, user_name: null, cwd: null, created_at: null, alive: true, scrollback: Buffer.from(s.text, "latin1").toString("base64") });
   fs.writeFileSync(path.join(tmp, "sessions.json"), JSON.stringify({ version: 1, sessions: Object.values(SESSIONS).map(record), past_sessions: [] }));
+  base = `http://127.0.0.1:${port}`;
+  wsBase = `ws://127.0.0.1:${port}`;
+  await start();
+});
+
+// Start the product on the store that is in `tmp`, and wait until it
+// serves the four restored sessions.
+async function start() {
   const built = path.join(__dirname, "..", "..", "rust", "target", "debug", process.platform === "win32" ? "browser-terminal.exe" : "browser-terminal");
   const program = process.env.BT_E2E_SERVER || built;
   if (!fs.existsSync(program)) throw new Error(`the server is not built: ${program} (run \`cargo build\` in rust/, or set BT_E2E_SERVER)`);
   server = spawn(program, ["--config", cfg], { env: { ...process.env, HOME: tmp, BT_NO_TRAY: "1" }, cwd: tmp, stdio: "ignore" });
-  base = `http://127.0.0.1:${port}`;
-  wsBase = `ws://127.0.0.1:${port}`;
   const deadline = Date.now() + 60000;
   for (;;) {
     try {
@@ -86,7 +92,7 @@ test.beforeAll(async () => {
     if (Date.now() > deadline) throw new Error("the server did not restore its sessions");
     await new Promise((r) => setTimeout(r, 200));
   }
-});
+}
 
 test.afterAll(async () => {
   if (server) server.kill();
@@ -180,3 +186,56 @@ for (const [name, s] of [["under the cap (100 KiB)", SESSIONS.under], ["just ove
     expect(later[at + 29]).toBe(`frame-${frame} row 30 working`);
   });
 }
+
+// The same, restored once more — this time from the store the product
+// itself wrote (BT-003 FR-43: `sessions.index.json` and the history files),
+// not from the `sessions.json` the test made up. The program's last screen
+// is history by then (FR-41): it is on the page, whole, above the first
+// restore marker, and the second marker is below it.
+test.describe("restored again, from the index and the history files", () => {
+  let one;
+
+  test.beforeAll(async () => {
+    test.setTimeout(120000);
+    one = fs.readFileSync(path.join(tmp, "sessions.json"));
+    // What the new shells printed is saved a moment after it was printed.
+    await new Promise((r) => setTimeout(r, 2500));
+    const gone = new Promise((resolve) => server.once("exit", resolve));
+    server.kill();
+    await gone;
+    const index = JSON.parse(fs.readFileSync(path.join(tmp, "sessions.index.json"), "utf8"));
+    expect(index.version).toBe(2);
+    expect(index.sessions.map((s) => s.id).sort()).toEqual(Object.values(SESSIONS).map((s) => s.id).sort());
+    for (const s of index.sessions) expect(fs.existsSync(path.join(tmp, "history", s.history.file)), s.history.file).toBe(true);
+    await start();
+    // `sessions.json` is the file it was: this start read the index.
+    expect(fs.readFileSync(path.join(tmp, "sessions.json")).equals(one)).toBe(true);
+  });
+
+  for (const [name, s] of [["under the cap (100 KiB)", SESSIONS.under], ["just over the cap (300 KiB)", SESSIONS.over], ["2 MiB", SESSIONS.big]]) {
+    test(`the last screen of a full-screen program is still on the page: ${name}`, async ({ page }) => {
+      await page.goto(`${base}/?token=${TOKEN}&session=${s.id}`);
+      await page.waitForFunction(() => { try { return term.loaded === true; } catch (e) { return false; } }, null, { timeout: 30000 });
+      const all = () => page.evaluate(() => (term.scrollbackText() + "\n" + term.screenText()).split("\n").map((l) => l.trimEnd()));
+      await expect.poll(async () => (await all()).filter((l) => l.includes(MARKER)).length, { timeout: 20000 }).toBe(2);
+      const lines = await all();
+      const frame = /frame-(\d+) /.exec(s.last)[1];
+      const first = lines.indexOf(`frame-${frame} row 1 working`);
+      expect(first, "the first row of the last frame").toBeGreaterThanOrEqual(0);
+      for (let row = 1; row <= 30; row++) expect(lines[first + row - 1]).toBe(`frame-${frame} row ${row} working`);
+      // Once, and no row of an older frame beside it.
+      expect(lines.filter((l) => /^frame-\d+ row \d+ working$/.test(l)).length).toBe(30);
+      const markers = lines.map((l, i) => (l.includes(MARKER) ? i : -1)).filter((i) => i >= 0);
+      expect(markers[0]).toBeGreaterThan(first + 29);
+      expect(await page.evaluate(() => !!term.altActive)).toBe(false);
+    });
+  }
+
+  test("a history of plain lines is on the page up to its last line, with both markers", async ({ page }) => {
+    await page.goto(`${base}/?token=${TOKEN}&session=${SESSIONS.plain.id}`);
+    await page.waitForFunction(() => { try { return term.loaded === true; } catch (e) { return false; } }, null, { timeout: 30000 });
+    const all = () => page.evaluate(() => term.scrollbackText() + "\n" + term.screenText());
+    await expect.poll(async () => (await all()).split(MARKER).length - 1, { timeout: 20000 }).toBe(2);
+    expect(await all()).toContain(SESSIONS.plain.last.trim());
+  });
+});
