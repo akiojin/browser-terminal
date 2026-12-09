@@ -19,14 +19,23 @@ const {
 const { AUDIT_LINE, RESTORE_BOUNDARY, run } = require('./protocol');
 
 const STORE_KEYS = ['id', 'name', 'user_name', 'cwd', 'created_at', 'alive', 'scrollback'];
+const INDEX_KEYS = ['id', 'name', 'user_name', 'cwd', 'created_at', 'alive', 'history'];
 const MARKER_TEXT = '--- session restored after restart';
-const QUARANTINE_NAME = /^sessions\.json\.corrupt-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/;
+const MIGRATED_TEXT = 'session persistence: sessions.json (format 1) was read; the sessions are kept in sessions.index.json and history/ from now on, and sessions.json stays as it is';
+const QUARANTINE_NAME = /^sessions\.(index\.)?json\.corrupt-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/;
 const GARBAGE = Buffer.from('{ "version": 1, "sessions": [ this is not JSON \u0000ÿ', 'latin1');
 
 const count = (text, needle) => text.split(needle).length - 1;
 const files = (dir) => fs.readdirSync(dir).sort();
-const storeFiles = (dir) => files(dir).filter((f) => f.startsWith('sessions.json'));
-const quarantined = (dir) => files(dir).filter((f) => f.startsWith('sessions.json.corrupt-'));
+// The store's files in the config directory: the index and its backup,
+// and a `sessions.json` (format 1) where there is one.
+const storeFiles = (dir) => files(dir).filter((f) => f.startsWith('sessions.'));
+const quarantined = (dir) => files(dir).filter((f) => /^sessions\.(index\.)?json\.corrupt-/.test(f));
+// Take the whole store away: the files, and the histories.
+const removeStore = (dir) => {
+  for (const f of storeFiles(dir)) fs.rmSync(path.join(dir, f), { recursive: true });
+  fs.rmSync(path.join(dir, 'history'), { recursive: true, force: true });
+};
 
 // Stop the server of `ctx` and start it again on the same directory.
 // `between` runs while it is down (to plant a store).
@@ -83,13 +92,20 @@ const CHECKS = [
           ra.bytes.toString('utf8').includes('persist21') && (st.store.past_sessions || []).some((r) => r.id === ctx.b);
       }, 15000);
       assert(got.ok, `the store never showed the expected state: ${got.value ? got.value.text.slice(0, 400) : 'unreadable'}`);
-      const { text, store, sessions } = got.value;
-      // The file format (BT-003 FR-2, FR-4): version 1, the record fields
-      // in order, two-space JSON with a final newline.
-      assertEq(Object.keys(store), ['version', 'sessions', 'past_sessions'], 'top-level keys, in order');
-      assertEq(store.version, 1, 'format version');
-      assert(text.startsWith('{\n  "version": 1,\n  "sessions": [\n    {\n      "id": "') && text.endsWith('\n}\n'),
-        `layout: ${JSON.stringify(text.slice(0, 60))} … ${JSON.stringify(text.slice(-8))}`);
+      const { text, index, store, sessions } = got.value;
+      // The index (BT-003 FR-43): version 2, the record fields in order —
+      // those of format 1, with where the history is in place of the
+      // history — two-space JSON with a final newline. No `sessions.json`
+      // was read, and none is written.
+      assertEq(Object.keys(index), ['version', 'migrated_from', 'sessions', 'past_sessions'], 'top-level keys of the index, in order');
+      assertEq([index.version, index.migrated_from], [2, null], 'format version; no sessions.json was read');
+      assert(text.startsWith('{\n  "version": 2,\n  "migrated_from": null,\n  "sessions": [\n    {\n      "id": "') && text.endsWith('\n}\n'),
+        `layout: ${JSON.stringify(text.slice(0, 80))} … ${JSON.stringify(text.slice(-8))}`);
+      for (const r of index.sessions) assertEq(Object.keys(r), INDEX_KEYS, 'record keys of the index, in order');
+      assertEq(index.sessions.map((r) => r.history.file), [`open-${ctx.a}.log`], 'the history file of the open tab');
+      assertEq(index.past_sessions.map((r) => r.history.file), [`past-${ctx.b}.log`], 'the history file of the past session');
+      assert(!fs.existsSync(path.join(s.dir, 'sessions.json')), 'a sessions.json was written');
+      // What a check reads of it has the shape of format 1.
       for (const r of store.sessions) assertEq(Object.keys(r), STORE_KEYS, 'record keys, in order');
       const ra = find({ sessions }, ctx.a);
       const la = ctx.listed.find((x) => x.id === ctx.a);
@@ -107,11 +123,13 @@ const CHECKS = [
     },
   },
   {
-    id: 'X02', title: 'a save is atomic and keeps the previous generation: sessions.json.bak, no tmp file left',
+    id: 'X02', title: 'a save is atomic and keeps the previous generation of the index: sessions.index.json.bak, no tmp file left; a rename writes no history',
     async run(ctx) {
       const { s } = ctx;
       await sleep(1500); // past the save timer: nothing is in flight
-      const before = fs.readFileSync(path.join(s.dir, 'sessions.json'));
+      const before = fs.readFileSync(path.join(s.dir, 'sessions.index.json'));
+      const historyOf = () => fs.readdirSync(path.join(s.dir, 'history')).sort().map((f) => [f, fs.statSync(path.join(s.dir, 'history', f)).size]);
+      const histories = historyOf();
       // One more save, with different content: a rename.
       assertEq((await request(s, 'PATCH', `/sessions/${ctx.a}`, { body: { name: 'kept-name-2' } })).status, 200, 'rename');
       const saved = await pollFor(() => readStore(s.dir),
@@ -120,10 +138,14 @@ const CHECKS = [
       await sleep(300);
       // The backup is the generation that save replaced — not a copy of
       // the new one, not something older.
-      const bak = fs.readFileSync(path.join(s.dir, 'sessions.json.bak'));
-      assert(bak.equals(before), `sessions.json.bak (${bak.length} bytes) is not the previous sessions.json (${before.length} bytes)`);
-      assert(!bak.equals(fs.readFileSync(path.join(s.dir, 'sessions.json'))), 'the backup differs from the current store');
-      assertEq(storeFiles(s.dir), ['sessions.json', 'sessions.json.bak'], 'store files in the config directory');
+      const bak = fs.readFileSync(path.join(s.dir, 'sessions.index.json.bak'));
+      assert(bak.equals(before), `sessions.index.json.bak (${bak.length} bytes) is not the previous index (${before.length} bytes)`);
+      assert(!bak.equals(fs.readFileSync(path.join(s.dir, 'sessions.index.json'))), 'the backup differs from the current index');
+      assertEq(storeFiles(s.dir), ['sessions.index.json', 'sessions.index.json.bak'], 'store files in the config directory');
+      // The histories: one file per session, nothing temporary — and a
+      // save that changed a name wrote none of them (BT-003 NFR-6).
+      assertEq(historyOf(), histories, 'the history files, with their sizes, before and after the rename');
+      assertEq(histories.map(([f]) => f), [`open-${ctx.a}.log`, `past-${ctx.b}.log`], 'the history files');
       ctx.listed = await (await request(s, 'GET', '/sessions')).json();
     },
   },
@@ -136,13 +158,19 @@ const CHECKS = [
       // is down — the exited session of X01, as an open tab the way those
       // stores record it, in a store without `past_sessions` — so the
       // checks that follow restore such a store.
+      //
+      // It is planted the way such a version leaves it: as a
+      // `sessions.json` (format 1), next to the index this server wrote.
+      // A `sessions.json` the index does not know is the newer store
+      // (BT-003 FR-46): it is what is restored.
       const plant = (dir) => {
         const file = path.join(dir, 'sessions.json');
-        const store = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const { store } = readStore(dir);
         const { id, name, user_name, cwd, created_at, scrollback } = ctx.pastB;
         store.sessions.push({ id, name, user_name, cwd, created_at, alive: false, scrollback });
         delete store.past_sessions;
         fs.writeFileSync(file, JSON.stringify(store, null, 2) + '\n');
+        ctx.planted = fs.readFileSync(file);
         ctx.listed = [...ctx.listed, { id, name, user_name, created_at }];
       };
       const s = await restart(ctx, plant);
@@ -212,7 +240,8 @@ const CHECKS = [
       assertEq(server.map((l) => [l.session, l.text]), [
         ['server', 'session persistence: no saved sessions to restore'],
         ['server', want],
-      ], 'the server lines, in order: first start, then the restart');
+        ['server', MIGRATED_TEXT],
+      ], 'the server lines, in order: first start, then the restart (which read a sessions.json)');
       for (const l of got.value) assert(AUDIT_LINE.test(l.raw), `not an audit line: ${JSON.stringify(l.raw)}`);
     },
   },
@@ -223,7 +252,22 @@ const CHECKS = [
       const saved = await pollFor(() => readStore(ctx.s.dir),
         (st) => st.sessions.some((r) => r.id === ctx.a && r.bytes.toString('utf8').includes('again22')), 15000);
       assert(saved.ok, 'the restored server never saved the new output');
+      // Saved in the index and the histories: the `sessions.json` that was
+      // read is as it was, byte for byte, and has no backup (FR-45). What
+      // it replaced was set aside, not deleted (FR-46).
+      const untouched = () => {
+        assert(fs.readFileSync(path.join(ctx.s.dir, 'sessions.json')).equals(ctx.planted), 'sessions.json was written');
+        assert(!fs.existsSync(path.join(ctx.s.dir, 'sessions.json.bak')), 'a sessions.json.bak was written');
+      };
+      untouched();
+      assertEq(saved.value.index.migrated_from.len, ctx.planted.length, 'the index records the sessions.json it was read from');
+      const aside = files(ctx.s.dir).filter((f) => f.includes('.stale-'));
+      assert(aside.some((f) => f.startsWith('sessions.index.json.stale-')) && aside.some((f) => f.startsWith('history.stale-')),
+        `the index and the histories from before were not set aside: ${files(ctx.s.dir).join(', ')}`);
       const s = await restart(ctx);
+      untouched();
+      assertEq((await pollFor(() => readAudit(s.dir), (lines) => lines.length > 0, 5000)).value.filter((l) => l.text === MIGRATED_TEXT).length, 1,
+        'sessions.json is read once: the second restart restores from the index');
       assertStartup(s, [ctx.a, ctx.b], 'after the second restart');
       const c = await wsOpen(s, { session: ctx.a });
       await c.waitFor((x) => x.frames.length >= 3);
@@ -237,10 +281,10 @@ const CHECKS = [
     },
   },
   {
-    id: 'X08', title: 'corrupt store with a backup: quarantined byte for byte, the previous generation is restored, both recorded',
+    id: 'X08', title: 'corrupt sessions.json with a backup (format 1, no index): quarantined byte for byte, the previous generation is restored, both recorded',
     async run(ctx) {
       const s = await restart(ctx, (dir) => {
-        for (const f of storeFiles(dir)) fs.rmSync(path.join(dir, f));
+        removeStore(dir);
         fs.writeFileSync(path.join(dir, 'sessions.json'), GARBAGE);
         fs.writeFileSync(path.join(dir, 'sessions.json.bak'), restoreFixture());
         fs.rmSync(path.join(dir, 'audit.log'), { force: true });
@@ -256,17 +300,18 @@ const CHECKS = [
         'session persistence: could not load sessions.json (parse: not valid session data (corrupt JSON or unexpected shape))' +
           `; original preserved at ${moved[0]}`,
         'session persistence: restored 1 session(s) from sessions.json.bak',
+        MIGRATED_TEXT,
       ];
-      const got = await pollFor(() => readAudit(s.dir), (lines) => lines.length >= 2, 5000);
+      const got = await pollFor(() => readAudit(s.dir), (lines) => lines.length >= 3, 5000);
       assertEq(got.value.map((l) => [l.session, l.via, l.text]), want.map((t) => ['server', 'server', t]), 'audit log');
       return moved[0];
     },
   },
   {
-    id: 'X09', title: 'corrupt store, no backup: quarantined, the server starts empty and saves a fresh store beside it',
+    id: 'X09', title: 'corrupt sessions.json, no backup (format 1, no index): quarantined, the server starts empty and saves a fresh store beside it',
     async run(ctx) {
       const s = await restart(ctx, (dir) => {
-        for (const f of storeFiles(dir)) fs.rmSync(path.join(dir, f));
+        removeStore(dir);
         fs.writeFileSync(path.join(dir, 'sessions.json'), GARBAGE);
         fs.rmSync(path.join(dir, 'audit.log'), { force: true });
       });
@@ -287,7 +332,39 @@ const CHECKS = [
       const saved = await pollFor(() => readStore(s.dir), (st) => st.sessions.some((r) => r.id === c.hello().id), 15000);
       assert(saved.ok, 'the new session was not saved');
       assert(fs.readFileSync(path.join(s.dir, moved[0])).equals(GARBAGE), 'the quarantined file is still intact');
+      ctx.c = c.hello().id;
       c.close();
+    },
+  },
+  {
+    id: 'X10', title: 'corrupt index with a backup: quarantined byte for byte, the previous generation of the index is restored with the histories, both recorded',
+    async run(ctx) {
+      // Two generations of the index: the session of X09, and its rename.
+      assertEq((await request(ctx.s, 'PATCH', `/sessions/${ctx.c}`, { body: { name: 'generation-2' } })).status, 200, 'rename');
+      const saved = await pollFor(() => readStore(ctx.s.dir), (st) => st.sessions.some((r) => r.id === ctx.c && r.user_name === 'generation-2'), 15000);
+      assert(saved.ok, 'the rename was not saved');
+      await sleep(1500); // past the save timer
+      const s = await restart(ctx, (dir) => {
+        fs.writeFileSync(path.join(dir, 'sessions.index.json'), GARBAGE);
+        fs.rmSync(path.join(dir, 'audit.log'), { force: true });
+      });
+      assertStartup(s, [ctx.c], 'restored from the index before');
+      const moved = quarantined(s.dir).filter((f) => f.startsWith('sessions.index.json.corrupt-'));
+      assertEq(moved.length, 1, `quarantined indexes (${storeFiles(s.dir).join(', ')})`);
+      assert(QUARANTINE_NAME.test(moved[0]), `quarantine name: ${moved[0]}`);
+      assert(fs.readFileSync(path.join(s.dir, moved[0])).equals(GARBAGE), 'the quarantined file is the corrupt index, byte for byte');
+      const got = await pollFor(() => readAudit(s.dir), (lines) => lines.length >= 2, 5000);
+      const lines = got.value.map((l) => l.text);
+      assertEq(lines.length, 2, `audit lines: ${JSON.stringify(lines)}`);
+      assert(lines[0].startsWith('session persistence: could not load sessions.index.json (parse: not a session index (') &&
+        lines[0].endsWith(`; original preserved at ${moved[0]}`), `the first audit line: ${lines[0]}`);
+      assertEq(lines[1], 'session persistence: restored 1 session(s) from sessions.index.json.bak', 'the second audit line');
+      // The history came back with it: the replay holds the marker.
+      const c = await wsOpen(s, { session: ctx.c });
+      await c.waitFor((x) => x.frames.length >= 2);
+      assertEq(count(c.frames[1].data.toString('utf8'), MARKER_TEXT), 1, 'marker count');
+      c.close();
+      return moved[0];
     },
   },
 ];
