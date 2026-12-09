@@ -1,6 +1,6 @@
 # BT-006 設定と互換
 
-- 版: 4
+- 版: 5
 - 状態: 確定
 - 出典: 設計書 v0.2 §2（互換を維持するもの）、§3（設定の読み書き、機械名ラベル、
   診断出力）、§8（互換の義務のうち store の形式の版数と `min_update_from`）、§12-U4、
@@ -10,6 +10,8 @@
   未送信分を落とさない。cmd.exe の起動、シェルのパス、Ctrl+C の属性の扱い）
   、版 4：ヘッダーだけで決まる応答の前に本文を読み切る（FR-27、AC-20。macOS の CI で
   `update_e2e` の試運転中の 503 が「Connection reset by peer」になった件）
+  、版 5：hello の `replay_from`・`history_from` と、古い履歴を 1 回分ずつ返す経路
+  （FR-6。Issue #140 の判断 2・7）
 
 ## 目的
 
@@ -41,11 +43,11 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
     無視する）。ページはこれで、replay を待つべきかどうかと、その大きさを知る
     （BT-009 FR-11）。
   - hello は、replay の先頭がセッションの出力全体の何バイト目かを `replay_from` で、
-    サーバーが返せる最も古い位置を `history_from` で知らせる（版 4。Issue #140。
+    サーバーが返せる最も古い位置を `history_from` で知らせる（版 5。Issue #140。
     フィールドの追加）。`history_from <= replay_from` で、等しいときは replay より
     古い分は無い。位置は、そのセッションの出力の先頭を 0 とするバイト数で、
     サーバーの再起動をまたいで続く。
-  - `GET /sessions/<id>/history?before=<位置>&max=<量>`（版 4。Issue #140。経路の追加）：
+  - `GET /sessions/<id>/history?before=<位置>&max=<量>`（版 5。Issue #140。経路の追加）：
     開いているタブの履歴のうち、`before` で終わる 1 回分（BT-003 FR-54）。認証は
     他の経路と同じ（ヘッダーか `token`）。`max` は省略で 1 MiB、最大 16 MiB。
     - 200：本文は履歴のバイト列（`application/octet-stream`）。`X-BT-History-From`
