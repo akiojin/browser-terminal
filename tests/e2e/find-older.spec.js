@@ -122,7 +122,9 @@ const note = (page) => page.locator("#findnote");
 async function find(page, text) {
   await page.keyboard.press("Control+Shift+F");
   await expect(page.locator("#findq")).toBeFocused();
-  await page.keyboard.type(text);
+  // In one go: typed letter by letter, the first letters alone match
+  // somewhere and the view goes there (FR-12).
+  await page.locator("#findq").fill(text);
 }
 
 test("Search older loads piece by piece until a match is in it, and shows the match", async ({ page }) => {
@@ -164,7 +166,7 @@ test("no match down to the first output: said, the view stays, and at the newest
   await olderBtn(page).click();
   await expect(note(page)).toHaveText("Not found: the first output of this tab is reached.", { timeout: 60000 });
   expect(calls.length).toBeGreaterThan(3);
-  expect(calls[calls.length - 1].before).toBe(hist.starts[calls.length > 0 ? hist.starts.findIndex((x) => x === calls[calls.length - 1].before) : 0]);
+  for (const c of calls.slice(1)) expect(hist.starts).toContain(c.before);
   await expect(page.locator("#findcount")).toHaveText("0");
   await expect(olderBtn(page)).toBeHidden(); // nothing older is left
   expect(await shown(page)).toBe(before);

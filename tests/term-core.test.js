@@ -2106,6 +2106,9 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     v = view({ outcome: "failed" });
     ok(v.show && /could not be loaded/.test(v.note), "find older: a load that failed: said, and the button is there to go on");
     eq(view({ outcome: "stopped" }).note, "", "find older: stopped: nothing to say");
+    eq(view({ outcome: "start" }).show, false, "find older: searched to the first output, and the lines went again at the limit: not offered once more for the same text");
+    eq(view({ outcome: "limit" }).show, false, "find older: ... the same after the limit");
+    eq(view({ outcome: "stopped" }).show, true, "find older: stopped: it can go on");
     eq(view({ outcome: "start", needle: "" }).note, "", "find older: no text: no note");
   }
 }
