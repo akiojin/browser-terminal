@@ -49,6 +49,13 @@ function psExec(c) {
     c.input(`${markerCommand(command, tag, after)}\r`);
     const got = await c.waitFor(() => readMarked(lines(), tag));
     assert(got, `the command did not complete: ${command}`);
+    if (got.printed === undefined) {
+      // Nothing between the markers: what was sent since the command,
+      // as it came (escape sequences and all), for whoever reads the
+      // failure.
+      const raw = Buffer.concat(c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8');
+      got.stream = JSON.stringify(raw.slice(-1500));
+    }
     return got;
   };
 }

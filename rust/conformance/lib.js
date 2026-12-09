@@ -633,10 +633,13 @@ async function checkIssue73(exec, expected, posix = POSIX) {
   assert(m, `the session did not report its console output code page (got ${JSON.stringify(cpLine)})`);
   const codePage = Number(m[1]);
 
-  const { printed, exit } = await exec(TYPE_JP, 'E73');
+  const { printed, exit, stream } = await exec(TYPE_JP, 'E73');
   assertEq(codePage, 65001, 'console output code page of the session');
   assertEq(exit, 0, 'exit code of `type`');
-  assertEq(printed, expected, 'the printed line');
+  // (With nothing read between the markers, the failure says what the
+  // session sent: this check failed on CI's Windows now and then with
+  // "got undefined", and what the stream looked like was not kept.)
+  assertEq(printed, expected, stream ? `the printed line (the session sent ${stream})` : 'the printed line');
   return `printed: ${printed} (code page ${codePage})`;
 }
 
