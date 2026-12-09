@@ -230,6 +230,11 @@ fn read_marks(path: &Path) -> Vec<Mark> {
     marks
 }
 
+/// The most one older part holds, whatever it is asked for: where no line
+/// starts within what was asked for, the part begins at the start of a
+/// line further back — but not further than this.
+pub const OLDER_PART_MOST: u64 = 16 * 1024 * 1024;
+
 /// An older part of an open tab's history, for a page that asks for it
 /// (Issue #140).
 #[derive(Debug, PartialEq, Eq)]
@@ -305,59 +310,135 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         Ok(out)
     };
 
+    use crate::scrollback::{SeenWhat, Walk, KEEP_SCREEN, MARK_EVERY};
+    // The marks say where to begin reading, and which alt-screen spans
+    // need not be read. What is in the part is decided by the bytes: a
+    // history without marks (or with some missing) gives the same part.
     let marks: Vec<Mark> = read_marks(&history.join(marks_name(&name))).into_iter().filter(|m| m.at >= origin && m.at <= before).collect();
-    // The alt-screen spans that ended in front of `before`.
-    let mut spans: Vec<(u64, u64, bool)> = Vec::new();
+    let mut marked: Vec<(u64, u64)> = Vec::new();
     let mut entered = None;
     for m in &marks {
         match m.kind {
             MarkKind::AltIn => entered = Some(m.at),
             MarkKind::AltOut | MarkKind::AltKept => {
                 if let Some(entry) = entered.take().filter(|&entry| entry < m.at) {
-                    spans.push((entry, m.at, m.kind == MarkKind::AltKept));
+                    marked.push((entry, m.at));
                 }
             }
             MarkKind::Line => {}
         }
     }
-    // Where the part would begin if it were `max` bytes of what is not in
-    // such a span, counted back from `before`.
-    let (mut left, mut at, mut target) = (max.max(1), before, origin);
-    for &(entry, exit, _) in spans.iter().rev() {
+    // About where the part begins: `max` bytes of what is not in such a
+    // span, counted back from `before`.
+    let max = max.max(1);
+    let (mut left, mut at) = (max, before);
+    for &(entry, exit) in marked.iter().rev() {
         if at - exit >= left {
             break;
         }
         left -= at - exit;
         at = entry;
     }
-    if at.saturating_sub(origin) > left {
-        target = at - left;
-    }
-    let from = if target <= origin {
-        origin
-    } else {
-        // Read on from the last place in front of it that a reader may
-        // begin at, to the first line's start behind it.
-        let known = marks.iter().rev().find(|m| m.at <= target && m.kind != MarkKind::AltIn).map_or(origin, |m| m.at);
-        let upto = before.min(target + 2 * crate::scrollback::MARK_EVERY as u64);
-        // (Piece by piece: with no mark near, it is a long way.)
-        let mut finder = crate::scrollback::StartFinder::new((target - known) as usize);
-        let (mut at, mut found) = (known, None);
-        while found.is_none() && at < upto {
-            let next = upto.min(at + crate::scrollback::MARK_EVERY as u64);
-            found = finder.feed(&slice(at, next)?);
-            at = next;
+    let about = at.saturating_sub(left).max(origin);
+    // Read from the last marked start of a line in front of that (the
+    // file's first byte, with none), to `before`.
+    let line_at_or_before = |at: u64| marks.iter().rev().find(|m| m.kind == MarkKind::Line && m.at <= at).map_or(origin, |m| m.at);
+    let mut known = line_at_or_before(about);
+    let keep = KEEP_SCREEN.as_bytes();
+    let (walk, spans) = loop {
+        let mut walk = Walk::new(known, 4096, OLDER_PART_MOST);
+        let mut pos = known;
+        let read_to = |walk: &mut Walk, pos: &mut u64, to: u64, slice: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, OlderError>| -> Result<(), OlderError> {
+            while *pos < to {
+                let next = to.min(*pos + MARK_EVERY as u64);
+                walk.feed(&slice(*pos, next)?);
+                *pos = next;
+            }
+            Ok(())
+        };
+        for &(entry, exit) in marked.iter().filter(|&&(entry, _)| entry >= known) {
+            if entry < pos {
+                continue; // inside a span the bytes showed
+            }
+            read_to(&mut walk, &mut pos, entry, &mut slice)?;
+            // The span is entered as its bytes say, and is not read: the
+            // sequence that leaves it is at its end.
+            let head = slice(entry, exit.min(entry + 80))?;
+            let fed = head.iter().position(|&b| {
+                walk.feed(&[b]);
+                walk.in_alt()
+            });
+            pos = entry + fed.map_or(head.len(), |at| at + 1) as u64;
+            if fed.is_none() {
+                continue; // the bytes say otherwise: they are read
+            }
+            let tail = slice(pos.max(exit.saturating_sub(80)), exit)?;
+            let leaves = tail.windows(3).rposition(|w| w == b"\x1b[?").unwrap_or(tail.len());
+            walk.leave(&tail[leaves..], exit);
+            pos = exit;
         }
-        match found.or(finder.other()) {
-            Some(found) if known + (found as u64) < before => known + found as u64,
-            _ => known,
+        read_to(&mut walk, &mut pos, before, &mut slice)?;
+
+        // The alt-screen spans that ended — with how much of each is given
+        // (the last screen a marker kept: no more than `cap`, and its entry)
+        // — and where the part may begin.
+        let mut spans: Vec<(u64, u64, u64)> = Vec::new();
+        let mut entered = None;
+        for seen in walk.seen() {
+            match seen.what {
+                SeenWhat::AltIn => entered = Some(seen.at),
+                SeenWhat::AltOut => {
+                    if let Some(entry) = entered.take() {
+                        let end = slice(seen.at.saturating_sub(keep.len() as u64 + 256).max(entry), seen.at)?;
+                        let kept = end.windows(keep.len()).any(|w| w == keep);
+                        spans.push((entry, seen.at, if kept { (seen.at - entry).min(cap as u64 + 64) } else { 0 }));
+                    }
+                }
+                _ => {}
+            }
         }
+        // Less than was asked for, and not from the history's first byte:
+        // a span that no mark told of lay in what was read. Further back.
+        let given = walk.main() + spans.iter().map(|&(_, _, kept)| kept).sum::<u64>();
+        if given >= max || known <= origin {
+            break (walk, spans);
+        }
+        known = line_at_or_before(known.saturating_sub((max - given).max(1)).max(origin));
     };
-    let mut bytes = Vec::with_capacity((before - from).min(max + 2 * crate::scrollback::MARK_EVERY as u64) as usize);
+    let total = walk.main();
+    // The first start of a line that leaves no more than `max`; the last
+    // one in front of it; the first place a character begins at.
+    let given = |at: u64, main: u64| total - main + spans.iter().filter(|&&(entry, _, _)| entry >= at).map(|&(_, _, kept)| kept).sum::<u64>();
+    let (mut line, mut line_before, mut other) = (None, None, None);
+    if given(known, 0) <= max {
+        line = Some(known);
+    }
+    for seen in walk.seen() {
+        let within = seen.at < before && given(seen.at, seen.main) <= max;
+        match seen.what {
+            SeenWhat::Line if within => line = line.or(Some(seen.at)),
+            SeenWhat::Line => line_before = Some(seen.at),
+            SeenWhat::Char if within => other = other.or(Some(seen.at)),
+            _ => {}
+        }
+    }
+    // No start of a line within `max` (a line longer than that, or
+    // output that never puts its attributes back): the start of a line
+    // in front of it, as long as the part stays within what one answer
+    // may hold — and only past that, a place inside a line.
+    let within_most = |from: u64| before - from <= OLDER_PART_MOST;
+    let from = line
+        .or(line_before.filter(|&at| within_most(at)))
+        .or(Some(known).filter(|&at| within_most(at)))
+        .or(other)
+        .unwrap_or(known);
+    let mut bytes = Vec::with_capacity(((before - from) as usize).min(2 * max as usize));
     let mut at = from;
     for &(entry, exit, kept) in spans.iter().filter(|&&(entry, _, _)| entry >= from) {
         bytes.extend_from_slice(&slice(at, entry)?);
-        if kept {
+        // A span that a marker ended and kept the last screen of: its
+        // entry and its end, as a replay gives it.
+        if kept > 0 {
             let span = slice(entry, exit)?;
             if let Some(k) = crate::scrollback::kept_screen(&span, cap) {
                 bytes.extend_from_slice(&span[k.entry..k.entry_end]);
@@ -1561,6 +1642,151 @@ mod tests {
         let middle = &part.bytes[first.len()..part.bytes.len() - after.len()];
         assert!(middle.starts_with(b"\x1b[?1049h") && middle.ends_with(&marker), "{} bytes of the span", middle.len());
         assert!(middle.len() <= 256 * 1024 + marker.len() + 64, "{} bytes of the span", middle.len());
+    }
+
+    /// Lines with no sequence in them.
+    fn bare_lines(bytes: usize, tag: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes + 64);
+        let mut n = 0;
+        while out.len() < bytes {
+            n += 1;
+            out.extend_from_slice(format!("{n:07} {tag} a line with nothing set on it\r\n").as_bytes());
+        }
+        out
+    }
+
+    /// Every part from the history's end down to its first byte.
+    fn all_parts(dir: &TempDir, end: u64, max: u64) -> Vec<(u64, Vec<u8>)> {
+        let mut parts = Vec::new();
+        let mut before = end;
+        loop {
+            let part = older(dir, before, max).unwrap();
+            assert!(part.from < before, "{}..{before}", part.from);
+            before = part.from;
+            let more = part.more;
+            parts.push((part.from, part.bytes));
+            if !more {
+                return parts;
+            }
+        }
+    }
+
+    /// The marks make reading quicker and decide nothing: a history that
+    /// has none (or has lost some) gives the same parts. A full-screen
+    /// program's span is left out and a kept last screen is given as its
+    /// entry and its end, whether a mark says so or only the bytes do.
+    #[test]
+    fn older_parts_are_the_same_with_marks_and_without() {
+        let dir = TempDir::new();
+        let (first, second, third) = (lines(700 * 1024, "first"), lines(700 * 1024, "second"), lines(300 * 1024, "third"));
+        let mut span = b"\x1b[?1049h\x1b[H\x1b[2J".to_vec();
+        while span.len() < 3 * MIB as usize {
+            span.extend_from_slice(b"\x1b[3;9H\x1b[31mworking\x1b[0m\r\n");
+        }
+        let mut kept = span.clone();
+        span.extend_from_slice(b"\x1b[?1049l");
+        // A span that a restore marker ended, keeping its last screen.
+        let marker = crate::restore::restore_suffix(&kept);
+        kept.extend_from_slice(&marker);
+        let all = saved_history(&dir, &[&first, &span, &second, &kept, &third], 200 * 1024);
+        assert!(fs::metadata(dir.history("open-a.marks")).unwrap().len() >= 9 * 6);
+        let with = all_parts(&dir, all.len() as u64, MIB);
+        for (from, bytes) in &with {
+            assert!(bytes.len() as u64 <= MIB + 300 * 1024, "a part of {} bytes from {from}", bytes.len());
+        }
+        let text: Vec<u8> = with.iter().rev().flat_map(|(_, bytes)| bytes.iter().copied()).collect();
+        assert!(text.starts_with(&first) && text.ends_with(&third));
+        // Of the first span nothing; of the second its entry and its
+        // last screen (no more than memory keeps), and the marker.
+        let middle = &text[first.len()..text.len() - third.len()];
+        assert!(middle.starts_with(&second), "{} bytes between", middle.len());
+        let screen = &middle[second.len()..];
+        assert!(screen.starts_with(b"\x1b[?1049h") && screen.ends_with(&marker) && screen.len() <= 256 * 1024 + marker.len() + 64, "{} bytes of the kept span", screen.len());
+
+        // Without the marks; and with only the line marks (the spans'
+        // marks lost).
+        let marks = fs::read(dir.history("open-a.marks")).unwrap();
+        fs::remove_file(dir.history("open-a.marks")).unwrap();
+        let without = all_parts(&dir, all.len() as u64, MIB);
+        assert!(without == with, "{:?} with marks, {:?} without", with.iter().map(|p| (p.0, p.1.len())).collect::<Vec<_>>(), without.iter().map(|p| (p.0, p.1.len())).collect::<Vec<_>>());
+        let lines_only: Vec<u8> = marks.chunks_exact(9).filter(|r| r[8] == MarkKind::Line as u8).flatten().copied().collect();
+        assert!(!lines_only.is_empty() && lines_only.len() < marks.len());
+        fs::write(dir.history("open-a.marks"), &lines_only).unwrap();
+        let some = all_parts(&dir, all.len() as u64, MIB);
+        assert!(some == with, "{:?} with all marks, {:?} with the line marks", with.iter().map(|p| (p.0, p.1.len())).collect::<Vec<_>>(), some.iter().map(|p| (p.0, p.1.len())).collect::<Vec<_>>());
+    }
+
+    /// What memory supplies is read like what the file holds: a span in
+    /// it is left out, though no mark of it has been written yet.
+    #[test]
+    fn an_older_part_leaves_out_a_span_that_only_memory_holds() {
+        let dir = TempDir::new();
+        let first = lines(200 * 1024, "first");
+        let (mut w, _) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 0, 0, &first)], past: vec![] }).unwrap();
+        let mut rest = b"\x1b[?1049h".to_vec();
+        while rest.len() < 300 * 1024 {
+            rest.extend_from_slice(b"\x1b[3;9Hworking\r\n");
+        }
+        rest.extend_from_slice(b"\x1b[?1049l");
+        let after = lines(100 * 1024, "after");
+        rest.extend_from_slice(&after);
+        let end = (first.len() + rest.len()) as u64;
+        let part = read_older(&history_dir(&dir.store()), "a", end, MIB, 1 << 18, (first.len() as u64, &rest)).unwrap();
+        assert_eq!(part.from, 0);
+        assert!(part.bytes == [&first[..], &after[..]].concat(), "{} bytes", part.bytes.len());
+    }
+
+    /// A part begins where nothing is set. Output that sets a colour and
+    /// never puts it back has no such line: the part begins at the start
+    /// of a line in front of what was asked for — the history's first, as
+    /// long as one answer may hold that much — and not inside it.
+    #[test]
+    fn an_older_part_does_not_begin_where_an_attribute_is_set() {
+        let dir = TempDir::new();
+        let mut red = b"\x1b[31m".to_vec();
+        red.extend_from_slice(&bare_lines(3 * MIB as usize, "red"));
+        let all = saved_history(&dir, &[&red], 300 * 1024);
+        let part = older(&dir, all.len() as u64, MIB).unwrap();
+        assert_eq!((part.from, part.more, part.bytes.len()), (0, false, all.len()));
+
+        // The colour is put back: from there on a line is a place to
+        // begin, and none before it is.
+        let dir = TempDir::new();
+        let mut reset = b"\x1b[0m\r\n".to_vec();
+        reset.extend_from_slice(&bare_lines(300 * 1024, "plain"));
+        let all = saved_history(&dir, &[&red, &reset], 300 * 1024);
+        let part = older(&dir, all.len() as u64, MIB).unwrap();
+        assert!(part.from as usize >= red.len() + 6 && all[part.from as usize - 1] == b'\n', "from {} (the colour ends at {})", part.from, red.len());
+        assert!(part.bytes == all[part.from as usize..]);
+
+        // Left set over a full-screen program: leaving the alt screen
+        // puts back what was set when it was entered.
+        let dir = TempDir::new();
+        let mut over = b"\x1b[31m\x1b[?1049h\x1b[2Jdrawn\x1b[?1049l".to_vec();
+        over.extend_from_slice(&bare_lines(700 * 1024, "still red"));
+        let all = saved_history(&dir, &[&over, &reset], 200 * 1024);
+        for marks in [true, false] {
+            if !marks {
+                fs::remove_file(dir.history("open-a.marks")).unwrap();
+            }
+            let part = older(&dir, all.len() as u64, 512 * 1024).unwrap();
+            assert!(part.from as usize >= over.len() + 6, "from {} (the colour ends at {}), marks: {marks}", part.from, over.len());
+        }
+    }
+
+    /// More than one answer may hold with no line to begin at: only then
+    /// does a part begin inside a line — where a character begins.
+    #[test]
+    fn an_older_part_begins_inside_a_line_only_past_what_an_answer_may_hold() {
+        let dir = TempDir::new();
+        let mut red = b"\x1b[31m".to_vec();
+        red.extend_from_slice(&bare_lines(OLDER_PART_MOST as usize + MIB as usize, "日本語"));
+        let all = saved_history(&dir, &[&red], 4 * MIB as usize);
+        let part = older(&dir, all.len() as u64, MIB).unwrap();
+        assert!(part.from > 0 && part.more);
+        assert!(part.bytes.len() as u64 <= MIB && part.bytes.len() as u64 > MIB - 8192, "{} bytes", part.bytes.len());
+        assert!(std::str::from_utf8(&part.bytes).is_ok(), "the part begins inside a character");
     }
 
     /// What the file does not hold yet is taken from memory; while the
