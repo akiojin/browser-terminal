@@ -235,6 +235,21 @@
   #findmarks .fmark.cur { background: rgba(255, 140, 0, 0.6); box-shadow: inset 0 0 0 1.5px #ffd08a; }
   /* The small loading note has the same corner: it goes below the field. */
   #termwrap.finding #loading.compact { top: 46px; }
+  /* "Show older history" (BT-009 FR-14): one row over the terminal's
+     first, when the view is at the first line held and the server has
+     more. Not a row of the terminal: nothing of it is selected, copied or
+     put into the image. The search field and the loading note go below it. */
+  #olderband { position: absolute; top: 0; left: 0; right: 12px; z-index: 5; display: flex; justify-content: center;
+               background: rgba(13, 17, 23, 0.88); border-bottom: 1px solid var(--border);
+               user-select: none; -webkit-user-select: none; cursor: default; }
+  #olderband[hidden] { display: none; }
+  #olderbtn { font: inherit; font-size: 12.5px; line-height: 1.35; padding: 1px 12px; margin: 1px 0; border-radius: 4px;
+              max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #olderbtn:disabled { background: transparent; border-color: transparent; color: var(--muted); cursor: default; opacity: 1; }
+  #olderband[data-kind="failed"] #olderbtn { border-color: var(--err-border); color: var(--err-text); }
+  #termwrap.olderup #findbar { top: 30px; }
+  #termwrap.olderup #loading.compact { top: 30px; }
+  #termwrap.olderup.finding #loading.compact { top: 70px; }
   /* The loading display (Issue #119): over the terminal until the screen
      of the session asked for is on show. Over an empty screen it takes
      the whole area; over a screen that is there already (kept from the
@@ -334,6 +349,7 @@
   <div id="term"></div>
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
   <div id="findmarks" aria-hidden="true"></div>
+  <div id="olderband" hidden><button id="olderbtn" type="button"></button></div>
   <div id="findbar" role="search" hidden>
     <input id="findq" type="text" aria-label="Find in the history and on the screen" placeholder="Find" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
            title="Enter: the match before (older). Shift+Enter: the match after (newer). Esc: close.">
@@ -524,6 +540,13 @@ class TermCore {
     // index) stays the same while the history grows and is cut.
     this.sbDropped = 0;
     this.sbEpoch = (this.sbEpoch || 0) + 1; // changes when the history is thrown away
+    // Where lines of the history begin in the session's output, as far as
+    // it is known ("Show older history", BT-009 FR-14): { line, at } —
+    // `line` counted like the search's lines (sbDropped + index), `at`
+    // the place the server names. Oldest first.
+    this.histMarks = [];
+    this.histBroken = this.sbEpoch > 1; // lines went where no place is known: this replay's start is not the first line's
+    if (this.histOldest === undefined) this.histOldest = null; // the oldest place the server can still send; null: it does not say
     this.replayGuard = false;    // a restored replay is being fed: full clears preserve first
   }
 
@@ -695,12 +718,92 @@ class TermCore {
     // that the array is moved once per batch and not once per line (at
     // 50,000 lines that made every line of output cost a 50,000-entry
     // move). A small limit is exact.
-    if (this.scrollback.length > this.scrollbackLimit) {
-      const batch = Math.min(256, this.scrollbackLimit >> 3);
-      const gone = this.scrollback.length - this.scrollbackLimit + batch;
-      this.scrollback.splice(0, gone);
-      this.sbDropped += gone;
+    if (this.scrollback.length > this.scrollbackLimit) this.trimHistory(false);
+  }
+  trimHistory(exact) {
+    const over = this.scrollback.length - this.scrollbackLimit;
+    if (over <= 0) return;
+    // Up to a place that is known, when there is one ahead: what goes is
+    // then a whole piece of older history (or all of them), and the first
+    // line's place stays known — the piece can be asked for again.
+    let gone = -1;
+    for (const m of this.histMarks) {
+      const i = m.line - this.sbDropped;
+      if (i >= over && i <= this.scrollback.length) { gone = i; break; }
     }
+    if (gone < 0) gone = Math.min(this.scrollback.length, over + (exact ? 0 : Math.min(256, this.scrollbackLimit >> 3)));
+    this.scrollback.splice(0, gone);
+    this.sbDropped += gone;
+    if (this.histMarks.length) this.histMarks = this.histMarks.filter((m) => m.line >= this.sbDropped);
+  }
+  setHistoryLimit(limit) {
+    this.scrollbackLimit = limit;
+    this.trimHistory(true);
+  }
+  // The place of the first line held, in the session's output; null when
+  // it is not known.
+  get histFrom() {
+    const m = this.histMarks[0];
+    return m && m.line === this.sbDropped ? m.at : null;
+  }
+  // After the replay of an attach was read: it began at `at` (the hello's
+  // replay_from). That is the first line's place unless lines went on the
+  // way (the limit, a history thrown away).
+  setHistoryStart(at) {
+    const known = at !== null && at !== undefined && Number.isFinite(Number(at)) && !this.histBroken && this.sbDropped === 0;
+    this.histMarks = known ? [{ line: 0, at: Number(at) }] : [];
+  }
+  forgetPlaces() { this.histMarks = []; this.histBroken = true; }
+  // Everything read, as rows for a history: the history and the normal
+  // screen down to the line the cursor waits on. For the emulator that
+  // reads a piece of older output; it is empty afterwards.
+  drainRows() {
+    if (this.altActive) this.setAltScreen(false, false);
+    let last = -1;
+    for (let y = 0; y < this.rows; y++) if (this.rowText(this.grid[y]) !== "") last = y;
+    const end = Math.min(this.rows, Math.max(last + 1, this.cy + (this.cx > 0 || this.wrapPending ? 1 : 0)));
+    for (let y = 0; y < end; y++) this.pushHistory(this.grid[y]);
+    const rows = this.scrollback;
+    this.scrollback = [];
+    this.grid = this.blankGrid();
+    this.cx = 0; this.cy = 0; this.wrapPending = false;
+    return rows;
+  }
+  // Put `rows` — the output from `at` up to the first line held — in
+  // front of the history. The lines that were there keep their numbers
+  // (sbDropped goes down), and a view counted from the end stays where
+  // it is. More rows than there is room for: the newest of them, and the
+  // first line's place is not known then. Returns how many were put in.
+  prependHistory(rows, at) {
+    if (this.histFrom === null) return 0;
+    const room = Math.max(0, this.scrollbackLimit - this.scrollback.length);
+    const add = rows.length > room ? rows.slice(rows.length - room) : rows;
+    if (add.length) {
+      this.scrollback = add.concat(this.scrollback);
+      this.sbDropped -= add.length;
+    }
+    if (add.length === rows.length) {
+      if (add.length) this.histMarks.unshift({ line: this.sbDropped, at });
+      else this.histMarks[0] = { line: this.sbDropped, at }; // nothing to show in that stretch (a full-screen program's)
+    }
+    return add.length;
+  }
+  // A new attach made this screen; `old` is the one it replaces. When
+  // this one begins at a place `old` knows, the lines `old` holds before
+  // that place are taken over. Returns how many.
+  carryOlder(old) {
+    const from = this.histFrom;
+    if (from === null || !old || !old.histMarks) return 0;
+    const mark = old.histMarks.find((m) => m.at === from);
+    if (!mark) return 0;
+    const n = mark.line - old.sbDropped;
+    if (n <= 0 || n > old.scrollback.length) return 0;
+    const first = this.sbDropped;
+    this.scrollback = old.scrollback.slice(0, n).concat(this.scrollback);
+    this.sbDropped -= n;
+    this.histMarks = old.histMarks.filter((m) => m.line < mark.line).map((m) => ({ line: m.line - mark.line + first, at: m.at })).concat(this.histMarks);
+    this.trimHistory(true);
+    return n;
   }
 
   // A row on its way into the history, made small — in place, so the row
@@ -805,7 +908,7 @@ class TermCore {
 
   clearView() { // local "Clear" button: drop scrollback, blank the screen
     this.scrollback = [];
-    this.sbDropped = 0; this.sbEpoch++;
+    this.sbDropped = 0; this.sbEpoch++; this.forgetPlaces();
     this.grid = this.blankGrid();
     if (this.altGrid) this.altGrid = this.blankGrid();
     this.cx = 0; this.cy = 0; this.wrapPending = false;
@@ -1012,7 +1115,7 @@ class TermCore {
           if (this.replayGuard && !this.altActive) this.preserveGrid();
           for (let y = 0; y < this.rows; y++) this.eraseCells(y, 0, this.cols - 1);
         }
-        else if (mode === 3) { this.scrollback = []; this.sbDropped = 0; this.sbEpoch++; }
+        else if (mode === 3) { this.scrollback = []; this.sbDropped = 0; this.sbEpoch++; this.forgetPlaces(); }
         break;
       }
       case "K": {
@@ -1572,8 +1675,56 @@ function historyCopyNote(info) {
     parts.push("the oldest " + dropped.toLocaleString("en-US") + (dropped === 1 ? " line" : " lines") + " of this tab, which the page no longer holds");
   }
   if (unloaded > 0) parts.push("about " + loadSize(unloaded) + " of older history, which is on the server and not loaded");
+  else if (info && info.older) parts.push("older history, which is on the server and not loaded");
   if (!parts.length) return "";
   return "Copied what the page holds. Not in the copy: " + parts.join("; and ") + ".";
+}
+
+// --- "Show older history": the band and the load (Issue #140 B3) --------------
+// The band over the terminal's first row. `s`: alt (a full-screen program
+// is on show), top (the view shows the first line held), scrolled (the
+// view is scrolled up), asked (scrolling up was tried at the top),
+// oldest / from (the oldest place the server can send / the first line's
+// place; null: not known), lines (held) and limit (the most that are
+// held), job (the load in hand), updating (the server is being updated).
+function olderBandView(s) {
+  const job = s.job && s.job.state !== "done" ? s.job : null;
+  if (job && job.state === "failed") {
+    return { show: true, kind: "failed", press: true, text: "Older history could not be loaded: " + (job.error || "it failed") + ". Try again" };
+  }
+  if (job) return { show: true, kind: "loading", press: false, text: "Loading older history…" };
+  const older = s.oldest !== null && s.oldest !== undefined && (s.from === null || s.from === undefined || s.oldest < s.from);
+  // A screen with no history above it is at its first line all the time:
+  // there the band waits to be asked for, and the first row stays free.
+  if (!older || s.alt || !s.top || !(s.scrolled || s.asked)) return { show: false };
+  if (s.lines >= s.limit) {
+    return { show: true, kind: "limit", press: false, text: "The page holds " + Number(s.limit).toLocaleString("en-US") + " lines of this tab and loads no more." };
+  }
+  if (s.updating) return { show: true, kind: "updating", press: false, text: "The server is being updated — older history can be loaded after that." };
+  if (s.from === null || s.from === undefined) {
+    return { show: true, kind: "reload", press: true, text: "Show older history (the tab is loaded again first)" };
+  }
+  return { show: true, kind: "more", press: true, text: "Show older history (about " + loadSize(s.from - s.oldest) + " more)" };
+}
+// The load of a piece of older history, for the small loading note (the
+// same fields as loadingView gives). A failure is said in the band.
+function olderLoadView(job, now) {
+  if (!job || job.state === "failed") return { show: false };
+  const view = { show: true, state: job.state, phase: job.phase, steps: {}, title: "", note: "", percent: null, retry: false };
+  if (job.state === "done") { if (!job.shown) return { show: false }; view.title = "Ready"; return view; }
+  if (!job.shown && now - job.since < LOAD_SHOW_MS) return { show: false };
+  if (job.phase === "receive") {
+    view.title = "Receiving older history" + (job.got > 0 ? " (" + loadSize(job.got) + (job.total > 0 ? " of " + loadSize(job.total) : "") + ")" : "") + "…";
+  } else {
+    view.percent = Math.max(0, Math.min(100, Math.round((job.done || 0) * 100)));
+    view.title = "Reading older history… " + view.percent + "%";
+  }
+  const quiet = now - job.progressAt;
+  if (quiet >= LOAD_STALL_MS) {
+    view.state = "stalled";
+    view.note = "No progress for " + Math.floor(quiet / 1000) + " s — this may be stuck. It is still being waited for.";
+  }
+  return view;
 }
 
 // --- the loading display (Issue #119) ---------------------------------------
@@ -2141,6 +2292,218 @@ let findExact = false;  // letters match only in their own case
 let findCur = null;     // the current match: { line, x } (TermFind's line numbers)
 let findTerm = null;    // the screen findCur is a place on
 const FIND_MARKS_MAX = 4000; // marks painted at the most (a text that is everywhere on a large screen)
+// "Show older history" (BT-009 FR-14). While the view is scrolled up,
+// what was loaded is not let go: the limit is the wide one. Back at the
+// newest lines it is the usual one again, and whole pieces go.
+const HISTORY_SEEN_LIMIT = 200000;
+const OLDER_MAX = 1048576;      // bytes of older output asked for at a time
+const OLDER_BUDGET_MS = 12;     // one stretch of reading it, between two frames
+let older = null;               // the load in hand: see loadOlder
+let olderAsked = false;         // scrolling up was tried at the first line
+let olderAfterAttach = null;    // the session whose older history is loaded once its new replay is on show
+const olderBand = document.getElementById("olderband");
+const olderBtn = document.getElementById("olderbtn");
+let olderPainted = "";
+function syncHistoryLimit() {
+  const limit = viewOffset > 0 ? HISTORY_SEEN_LIMIT : TC_SCROLLBACK_LIMIT;
+  if (term.scrollbackLimit !== limit) term.setHistoryLimit(limit);
+}
+function olderState() {
+  const mine = older && older.term === term ? older : null;
+  return olderBandView({
+    alt: term.altActive, top: viewOffset >= term.scrollback.length, scrolled: viewOffset > 0, asked: olderAsked,
+    oldest: term.histOldest, from: term.histFrom, lines: term.scrollback.length, limit: HISTORY_SEEN_LIMIT,
+    job: mine, updating: serverUpdating(),
+  });
+}
+function paintOlder() {
+  const v = sessionId && term.loaded ? olderState() : { show: false };
+  const sig = v.show ? v.kind + "\n" + v.text : "";
+  if (sig === olderPainted) return;
+  olderPainted = sig;
+  olderBand.hidden = !v.show;
+  termwrap.classList.toggle("olderup", v.show);
+  if (!v.show) { delete olderBand.dataset.kind; return; }
+  olderBand.dataset.kind = v.kind;
+  olderBtn.textContent = v.text;
+  olderBtn.disabled = !v.press;
+}
+function cancelOlder() {
+  const job = older;
+  older = null;
+  if (!job) return;
+  if (job.ctl) job.ctl.abort();
+  if (job.raf !== null) cancelAnimationFrame(job.raf);
+  if (job.timer !== null) clearTimeout(job.timer);
+  if (job.endTimer) clearTimeout(job.endTimer);
+  paintLoading();
+}
+function olderEnd(job) {
+  // The load is over with nothing to say.
+  if (older !== job) return;
+  older = null;
+  paintLoading();
+  requestRender();
+}
+function olderFail(job, why) {
+  if (older !== job) return;
+  job.state = "failed";
+  job.error = why;
+  paintLoading();
+  paintOlder();
+}
+function olderPress() {
+  // The band was pressed (or Shift+PageUp at the first line).
+  settleView(); // lines that came since the last paint: the view is still at the first line
+  const v = olderState();
+  if (!v.show || !v.press) return false;
+  if (v.kind === "reload") {
+    // The first line's place is not known (lines went at the limit, or
+    // the history was cleared): the tab is attached again — its replay
+    // begins at a place the server names — and older history is loaded
+    // in front of that.
+    cancelOlder();
+    olderAfterAttach = sessionId;
+    connect();
+    return true;
+  }
+  loadOlder();
+  return true;
+}
+async function loadOlder() {
+  // One piece of older output (up to OLDER_MAX bytes, from a place the
+  // server chooses up to the first line held) is asked for, read by an
+  // emulator of its own in stretches between frames, and its rows are put
+  // in front of the history. Input and output go on meanwhile.
+  cancelOlder();
+  const screen = term, id = sessionId, before = term.histFrom;
+  if (!id || before === null) return;
+  const now = performance.now();
+  const job = older = { term: screen, session: id, before, state: "busy", phase: "receive", since: now, progressAt: now,
+                        got: 0, total: 0, done: 0, shown: false, shownAt: 0, error: "", ctl: new AbortController(),
+                        raf: null, timer: null, endTimer: null, reader: null, text: "", pos: 0, from: null, more: true };
+  paintOlder();
+  paintLoading();
+  let bytes;
+  try {
+    const wait = setTimeout(() => job.ctl.abort(), REQUEST_TIMEOUT_MS); // for the answer to begin
+    let res;
+    try {
+      res = await fetch("/sessions/" + encodeURIComponent(id) + "/history" + authQuery() + "&before=" + before + "&max=" + OLDER_MAX,
+                        { signal: job.ctl.signal, cache: "no-store" });
+    } finally {
+      clearTimeout(wait);
+    }
+    if (older !== job) return;
+    if (res.status === 409) {
+      // The place is not one the server can begin at: it is not known
+      // after all, and the band offers the other way.
+      screen.forgetPlaces();
+      olderEnd(job);
+      return;
+    }
+    if (res.status === 410) {
+      // That stretch is not there any more: there is nothing older.
+      screen.histOldest = before;
+      olderEnd(job);
+      return;
+    }
+    if (!res.ok) {
+      olderFail(job, res.status === 503 ? "the server is starting or being updated (503)"
+        : res.status === 404 ? "the session is not there any more (404)" : "the server answered " + res.status);
+      return;
+    }
+    const said = res.headers.get("X-BT-History-From");
+    const from = Number(said);
+    job.more = res.headers.get("X-BT-History-More") !== "0";
+    job.total = Number(res.headers.get("Content-Length")) || 0;
+    if (said === null || said === "" || !Number.isFinite(from) || from < 0 || from > before) {
+      olderFail(job, "the server's answer does not say where it begins");
+      return;
+    }
+    job.from = from;
+    const parts = [];
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (older !== job) return;
+        if (done) break;
+        parts.push(value);
+        job.got += value.length;
+        job.progressAt = performance.now();
+        paintLoading();
+      }
+    } else {
+      parts.push(new Uint8Array(await res.arrayBuffer()));
+      if (older !== job) return;
+      job.got = parts[0].length;
+    }
+    bytes = new Uint8Array(job.got);
+    let at = 0;
+    for (const part of parts) { bytes.set(part, at); at += part.length; }
+  } catch (e) {
+    olderFail(job, e && e.name === "AbortError" ? "the server did not answer within " + Math.round(REQUEST_TIMEOUT_MS / 1000) + " s"
+      : "the server could not be reached");
+    return;
+  }
+  job.text = new TextDecoder("utf-8").decode(bytes);
+  job.reader = new TermCore(screen.cols, screen.rows, { scrollbackLimit: Infinity });
+  // A stretch that holds a restore marker is read like a restored
+  // session's replay (see adoptReplay): the clear behind the marker does
+  // not take the lines before it.
+  job.reader.replayGuard = job.text.includes("--- session restored");
+  job.phase = "draw";
+  job.progressAt = performance.now();
+  paintLoading();
+  stepOlder();
+}
+function stepOlder() {
+  const job = older;
+  if (!job || job.state !== "busy" || job.phase !== "draw") return;
+  if (job.raf !== null) { cancelAnimationFrame(job.raf); job.raf = null; }
+  if (job.timer !== null) { clearTimeout(job.timer); job.timer = null; }
+  const text = job.text;
+  const t0 = performance.now();
+  while (job.pos < text.length) {
+    let end = Math.min(text.length, job.pos + REPLAY_SLICE);
+    if (end < text.length && (text.charCodeAt(end - 1) & 0xfc00) === 0xd800) end++;
+    job.reader.feed(text.slice(job.pos, end));
+    job.pos = end;
+    if (performance.now() - t0 >= OLDER_BUDGET_MS) break;
+  }
+  job.progressAt = performance.now();
+  if (job.pos < text.length) {
+    job.done = job.pos / text.length;
+    paintLoading();
+    job.raf = requestAnimationFrame(stepOlder);
+    job.timer = setTimeout(stepOlder, 100);
+    return;
+  }
+  const screen = job.term;
+  const rows = job.reader.drainRows();
+  job.reader = null; job.text = "";
+  if (screen.histFrom !== job.before) {
+    // Lines went (or the history was cleared) while this was read: what
+    // was read does not join on to the first line any more.
+    olderEnd(job);
+    return;
+  }
+  // Seen history is not let go, and this is about to be seen.
+  if (screen === term && viewOffset > 0 && screen.scrollbackLimit < HISTORY_SEEN_LIMIT) screen.setHistoryLimit(HISTORY_SEEN_LIMIT);
+  screen.prependHistory(rows, job.from);
+  if (!job.more || (screen.histOldest !== null && job.from < screen.histOldest)) screen.histOldest = job.from;
+  // The view is counted from the end: the lines on show stay where they
+  // are, and the new ones are above them.
+  job.state = "done";
+  const left = job.shown ? LOAD_MIN_MS - (performance.now() - job.shownAt) : 0;
+  if (left > 0) job.endTimer = setTimeout(() => { if (older === job) { older = null; paintLoading(); } }, left);
+  else older = null;
+  paintLoading();
+  requestRender();
+}
+olderBtn.addEventListener("click", () => { olderPress(); ime.focus({ preventScroll: true }); });
+for (const type of ["mousedown", "mouseup", "wheel", "contextmenu"]) olderBand.addEventListener(type, (e) => e.stopPropagation());
 function settleView() {
   // Lines that reached the history since the last paint: a view scrolled
   // up moves with them, as the paint would move it (render()).
@@ -2457,8 +2820,9 @@ function render() {
   // Keep the viewed window stable while new lines land in scrollback.
   if (viewOffset > 0 && term.sbAdded > 0) viewOffset = Math.min(term.scrollback.length, viewOffset + term.sbAdded);
   term.sbAdded = 0;
-  prevSbLen = term.scrollback.length;
   if (viewOffset > term.scrollback.length) viewOffset = term.scrollback.length;
+  syncHistoryLimit(); // (lines go here when the view has come back to the newest ones)
+  prevSbLen = term.scrollback.length;
   const base = term.scrollback.length - viewOffset; // grid row 0 sits at combined index scrollback.length
   while (termEl.childElementCount > term.rows) termEl.removeChild(termEl.lastChild);
   while (termEl.childElementCount < term.rows) {
@@ -2562,6 +2926,7 @@ function render() {
     preeditEl.style.display = "none";
   }
   if (findOpen) paintFind();
+  paintOlder();
   lastPaintAt = performance.now();
   if (perfAgg) perfAgg.noteRender(lastPaintAt - perfT0, pending.length, perfRebuiltRows);
 }
@@ -2693,6 +3058,7 @@ function showScreen(id) {
   keepScreen();
   resetOutputQueue();
   awaitingReplay = false;
+  cancelOlder(); olderAsked = false; olderAfterAttach = null;
   loadReset(); // what was being loaded was for the screen that is leaving
   if (id && id === screenSession) {
     // Its screen is the one on show already.
@@ -2786,11 +3152,22 @@ function stepReplay() {
   fresh.replayGuard = false;
   fresh.sbAdded = 0;
   fresh.loaded = true;
-  fresh.histFrom = job.history.from; fresh.histOldest = job.history.oldest;
+  // Where its first line begins, and what the server has before it. Older
+  // lines held by the screen it replaces are taken over when they join on
+  // (the same session's screen, kept from before this attach).
+  fresh.setHistoryStart(job.history.from); fresh.histOldest = job.history.oldest;
+  fresh.scrollbackLimit = term.scrollbackLimit;
+  if (screenSession && term.loaded) fresh.carryOlder(term);
   // The window may have changed size while the replay was read.
   if (fresh.cols !== term.cols || fresh.rows !== term.rows) fresh.resize(term.cols, term.rows);
   if (viewOffset > 0) viewOffset = sameView(term, fresh, viewOffset);
   term = fresh;
+  if (olderAfterAttach) {
+    // Asked for from the band: on to the older history, from the top.
+    const wanted = olderAfterAttach === sessionId && fresh.histFrom !== null;
+    olderAfterAttach = null;
+    if (wanted) { viewOffset = fresh.scrollback.length; olderAsked = true; setTimeout(() => { if (term === fresh) loadOlder(); }, 0); }
+  }
   afterTermFeed(term.syncClosed);
   // The screen is painted before the loading display goes: no frame
   // shows neither.
@@ -3091,19 +3468,22 @@ let loadEndTimer = null;  // takes a finished display down after LOAD_MIN_MS
 let loadPainted = "";
 function paintLoading() {
   const now = performance.now();
-  const v = loadingView(load, now);
-  if (!load && loadTick) { clearInterval(loadTick); loadTick = null; }
-  if (load && !loadTick) loadTick = setInterval(paintLoading, 250);
+  // A piece of older history being loaded is said here too, when no
+  // session is being loaded (the same note in the corner; BT-009 FR-14).
+  const cur = load || (older && older.term === term && older.state !== "failed" ? older : null);
+  const v = load ? loadingView(load, now) : olderLoadView(cur, now);
+  if (!cur && loadTick) { clearInterval(loadTick); loadTick = null; }
+  if (cur && !loadTick) loadTick = setInterval(paintLoading, 250);
   if (!v.show) {
     if (loadPainted !== "") { loadPainted = ""; loadEl.hidden = true; delete loadEl.dataset.state; delete loadEl.dataset.phase; }
     return;
   }
-  if (!load.shown) { load.shown = true; load.shownAt = now; }
+  if (!cur.shown) { cur.shown = true; cur.shownAt = now; }
   // Over a screen that is there already, the note in the corner.
   // (A display that is done stays in the form it had: the screen it was
   // waiting for is there now, and it must not jump to the corner.)
-  const compact = load.state === "done" ? !!load.compact : !!term.loaded;
-  load.compact = compact;
+  const compact = cur.state === "done" ? !!cur.compact : !!term.loaded;
+  cur.compact = compact;
   const sig = [v.state, v.phase, v.title, v.note, v.percent, v.retry, compact].join("\n");
   if (sig === loadPainted) return;
   loadPainted = sig;
@@ -3522,6 +3902,8 @@ function connect() {
             viewOffset = 0;
             screenSession = msg.id;
           }
+          cancelOlder(); // what was being loaded was for the screen this attach replaces
+          if (olderAfterAttach && olderAfterAttach !== msg.id) olderAfterAttach = null;
           awaitingReplay = true;
           replayRestored = !!msg.restored;
           // Where the replay begins in the session's output, and the
@@ -3537,7 +3919,7 @@ function connect() {
             loadStep("receive", { bytes: Number(msg.replay_bytes), open: true });
           } else {
             term.loaded = true;
-            term.histFrom = helloHistory.from; term.histOldest = helloHistory.oldest;
+            term.setHistoryStart(helloHistory.from); term.histOldest = helloHistory.oldest;
             loadDone();
           }
           const p = new URLSearchParams(location.search);
@@ -3604,6 +3986,7 @@ function connect() {
   };
 }
 function sendInput(data) {
+  if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "input", data }));
     return true;
@@ -3700,8 +4083,15 @@ function onTerminalKey(e) {
     return;
   }
   // View scrolling (not sent to the PTY).
-  if (e.shiftKey && e.key === "PageUp") { viewOffset = Math.min(term.scrollback.length, viewOffset + term.rows); requestRender(); e.preventDefault(); return; }
-  if (e.shiftKey && e.key === "PageDown") { viewOffset = Math.max(0, viewOffset - term.rows); requestRender(); e.preventDefault(); return; }
+  if (e.shiftKey && e.key === "PageUp") {
+    // At the first line held: the same as pressing "Show older history"
+    // once the band is on show; before that, it asks for the band.
+    settleView();
+    if (viewOffset >= term.scrollback.length) { if (!olderPress()) olderAsked = true; }
+    else viewOffset = Math.min(term.scrollback.length, viewOffset + term.rows);
+    requestRender(); e.preventDefault(); return;
+  }
+  if (e.shiftKey && e.key === "PageDown") { olderAsked = false; viewOffset = Math.max(0, viewOffset - term.rows); requestRender(); e.preventDefault(); return; }
   const seq = keyToSeq(e);
   if (seq === null) return;           // IME/dead key: the input event will deliver text
   if (seq === undefined) return;      // unhandled combo: browser default
@@ -4013,6 +4403,8 @@ termwrap.addEventListener("wheel", (e) => {
   const lines = Math.trunc(localWheelAcc / lineH);
   if (lines !== 0) {
     localWheelAcc -= lines * lineH;
+    if (lines < 0 && viewOffset >= term.scrollback.length) olderAsked = true; // up, at the first line: the band, if there is older history
+    else if (lines > 0) olderAsked = false;
     viewOffset = Math.max(0, Math.min(term.scrollback.length, viewOffset - lines));
     requestRender();
   }
@@ -4603,7 +4995,8 @@ document.getElementById("copyhistory").onclick = async (ev) => {
   const text = copyText(term.historyText());
   const ok = text ? await copyPlainText(text) : false;
   const unloaded = Number.isFinite(term.histFrom) && Number.isFinite(term.histOldest) ? Math.max(0, term.histFrom - term.histOldest) : null;
-  clipNote(!text ? "" : ok ? historyCopyNote({ dropped: term.sbDropped, unloaded }) : COPY_FAILED);
+  const olderThere = unloaded === null && Number.isFinite(term.histOldest); // the server has history; where the first line held begins is not known
+  clipNote(!text ? "" : ok ? historyCopyNote({ dropped: term.histFrom === null ? term.sbDropped : 0, unloaded, older: olderThere }) : COPY_FAILED);
   flashLabel(btn, ok ? "Copied " + text.split("\n").length.toLocaleString("en-US") + " lines" : text ? "Copy failed" : "Nothing to copy");
   ime.focus({ preventScroll: true });
 };

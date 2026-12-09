@@ -180,7 +180,7 @@ test("history the server has and the page has not loaded is said, with its size"
   await run(page, "rows 20", "PRINTED-20");
   // The hello's replay_from and history_from (Issue #140 §2) are not sent
   // by the server yet (A4): the screen is told what a hello would say.
-  await page.evaluate(() => { term.histFrom = 5 * 1048576; term.histOldest = 2 * 1048576; });
+  await page.evaluate(() => { term.setHistoryStart(5 * 1048576); term.histOldest = 2 * 1048576; });
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(1);
   await expect(note(page)).toBeVisible();
@@ -188,7 +188,7 @@ test("history the server has and the page has not loaded is said, with its size"
   await expect(note(page)).toContainText("not loaded");
   // A server that does not say (as today's) has nothing older, as far as the page knows.
   await page.locator("#clipnoteclose").click();
-  await page.evaluate(() => { term.histFrom = null; term.histOldest = null; });
+  await page.evaluate(() => { term.setHistoryStart(null); term.histOldest = null; });
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(2);
   await expect(note(page)).toBeHidden();
