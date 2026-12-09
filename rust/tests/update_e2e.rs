@@ -74,7 +74,8 @@ fn launcher_dir() -> PathBuf {
 }
 
 /// The shell stub: one line into `BT_TEST_SHELL_COUNT` per start, then it
-/// echoes every line it is sent.
+/// echoes every line it is sent. Sent `spawn`, it starts a child process
+/// that stays: something that runs in the session.
 fn stub_shell() -> PathBuf {
     static STUB: OnceLock<PathBuf> = OnceLock::new();
     STUB.get_or_init(|| {
@@ -85,6 +86,11 @@ fn stub_shell() -> PathBuf {
             &source,
             r#"use std::io::{BufRead, Write};
 fn main() {
+    // Its own child: a program that runs in the session.
+    if std::env::args().nth(1).as_deref() == Some("child") {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        return;
+    }
     let session = std::env::var("BROWSER_TERMINAL_SESSION").unwrap_or_default();
     if let Ok(file) = std::env::var("BT_TEST_SHELL_COUNT") {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
@@ -94,6 +100,10 @@ fn main() {
     println!("stub shell for {session}");
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
+        if line.trim() == "spawn" {
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("child").stdin(std::process::Stdio::null()).spawn();
+            println!("spawned: {}", child.is_ok());
+        }
         println!("got: {line}");
     }
 }
@@ -231,6 +241,8 @@ impl Releases {
 struct Page {
     status: u16,
     texts: Arc<Mutex<Vec<String>>>,
+    /// What the terminal was sent (the replay, then the output).
+    bytes: Arc<Mutex<Vec<u8>>>,
     closed: Arc<Mutex<bool>>,
 }
 
@@ -606,8 +618,9 @@ impl World {
         }
         let status: u16 = String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let (texts, closed): (Arc<Mutex<Vec<String>>>, Arc<Mutex<bool>>) = Default::default();
+        let bytes: Arc<Mutex<Vec<u8>>> = Default::default();
         if status == 101 {
-            let (texts, closed) = (texts.clone(), closed.clone());
+            let (texts, closed, bytes) = (texts.clone(), closed.clone(), bytes.clone());
             std::thread::spawn(move || {
                 // Server frames are not masked.
                 loop {
@@ -635,6 +648,7 @@ impl World {
                     }
                     match header[0] & 0x0f {
                         1 => texts.lock().unwrap().push(String::from_utf8_lossy(&payload).into_owned()),
+                        2 => bytes.lock().unwrap().extend_from_slice(&payload),
                         8 => break,
                         _ => {}
                     }
@@ -642,7 +656,7 @@ impl World {
                 *closed.lock().unwrap() = true;
             });
         }
-        Page { status, texts, closed }
+        Page { status, texts, bytes, closed }
     }
 
     /// Ask the host to apply, the way a client does: first for what there
@@ -668,6 +682,32 @@ impl World {
         assert_eq!(sessions.iter().map(|(_, name, alive)| (name.as_str(), *alive)).collect::<Vec<_>>().len(), 2);
         assert_eq!(self.shell_starts(), 2);
         (host, sessions)
+    }
+
+    /// The sessions as the store holds them: id → the history's bytes.
+    /// Read once the store has stood still for a moment (a save that is
+    /// under way replaces the file when it is whole).
+    fn stored(&self) -> BTreeMap<String, Vec<u8>> {
+        let file = self.config_dir.join("sessions.json");
+        let stamp = || fs::metadata(&file).ok().map(|m| (m.len(), m.modified().ok()));
+        let (mut seen, mut since) = (stamp(), Instant::now());
+        while since.elapsed() < Duration::from_millis(2500) {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = stamp();
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+        }
+        let store: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let decode = |text: &Value| base64::engine::general_purpose::STANDARD.decode(text.as_str().unwrap()).unwrap();
+        assert_eq!(store["past_sessions"].as_array().map_or(0, Vec::len), 0, "a tab became a past session");
+        store["sessions"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap().to_string(), decode(&s["scrollback"]))).collect()
+    }
+
+    /// Start a program in a session: its shell has a child from now on.
+    fn make_busy(&self, session: &str) {
+        assert_eq!(self.post("/api/exec", json!({ "session": session, "command": "spawn" })).status, 200);
+        wait_for("the program to run in the session", Duration::from_secs(20), || self.transcript(session).contains("spawned: true"));
     }
 
     /// The restore marker count of every session's history.
@@ -804,43 +844,59 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
 }
 
-/// The update item says how many sessions are in the way — as many as are
-/// open now, not as many as there were when it was picked: the number
-/// follows the sessions without another pick, and with the last one
-/// closed the update is offered again, and a pick applies it.
+/// Issue #129: the tray's two items. With something running in a session
+/// the update item announces the update — and, picked again, takes it
+/// back: nothing was ended. "Update now" applies at once, and the tabs
+/// are open tabs afterwards.
 #[test]
-fn the_trays_count_of_sessions_in_the_way_follows_the_sessions() {
+fn the_trays_update_is_announced_can_be_cancelled_and_can_be_applied_at_once() {
     let world = World::new();
     let picks = world.picks();
     let shown = world.root.join("tray shown.txt");
-    let (mut host, before) = world
-        .host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_TRAY_SHOWN", shown.to_str().unwrap())]);
+    let (mut host, before) = world.host_with_two_tabs(&[
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_TRAY_SHOWN", shown.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_NOTICE_MS", "600000"),
+    ]);
+    let pid = world.who().unwrap().1;
+    world.make_busy(&before[0].0);
+    let page = world.attach(&before[1].0);
     let item = || said_by_the_update_item(&shown).pop().unwrap_or_default();
     world.releases.publish("0.5.1", Wrong::Nothing);
+    let announced = "Updating in 600 s — pick to cancel (v0.5.0 → v0.5.1)";
+    // The first pick asks the channel, the next one applies what it
+    // offers — which, with something running, is announced.
     let mut last = Instant::now() - Duration::from_secs(10);
-    wait_for("the item to say that two sessions are in the way", Duration::from_secs(60), || {
-        if last.elapsed() > Duration::from_secs(2) {
+    wait_for("the item to say that the update is announced", Duration::from_secs(60), || {
+        if last.elapsed() > Duration::from_secs(3) && item() != announced {
             world.pick("update");
             last = Instant::now();
         }
-        item() == "Update available: v0.5.1 (v0.5.0 → v0.5.1, end 2 sessions first)"
+        item() == announced
     });
-    // No pick from here on: the item follows the sessions by itself.
-    let close = |id: &str| assert_eq!(world.request("DELETE", &format!("/sessions/{id}"), None).unwrap().status, 200);
-    close(&before[0].0);
-    wait_for("the item to say that one session is in the way", Duration::from_secs(10), || {
-        item() == "Update available: v0.5.1 (v0.5.0 → v0.5.1, end 1 session first)"
-    });
-    close(&before[1].0);
-    wait_for("the item to offer the update with nothing in the way", Duration::from_secs(10), || item() == "Update available: v0.5.1 (v0.5.0 → v0.5.1)");
-    // Nothing was applied meanwhile: that takes a pick.
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(world.who().map(|(version, _)| version), Some(OLD.to_string()));
+    wait_for("the page to be told", Duration::from_secs(10), || page.types().contains(&"update-notice".to_string()));
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.sessions(), before);
+    // Picked again: taken back. Nothing was ended, and it is offered again.
     world.pick("update");
+    wait_for("the item to offer the update again", Duration::from_secs(10), || item() == "Update available: v0.5.1 (v0.5.0 → v0.5.1)");
+    wait_for("the page to be told that it is off", Duration::from_secs(10), || page.types().contains(&"update-cancelled".to_string()));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 2);
+    assert_eq!(world.selection().0, Slot::A);
+
+    // At once: no notice, whatever runs.
+    world.pick("update-now");
     wait_for("the picked update to be applied", Duration::from_secs(120), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
     world.wait_serving("0.5.1");
-    world.pick("quit");
-    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
+    assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert!(!said_by_the_update_item(&shown).iter().any(|said| said.contains("session")), "{:?}", said_by_the_update_item(&shown));
 }
 
 /// What the tray's update item has said, in order, each change once
@@ -917,55 +973,31 @@ fn the_trays_update_item_says_the_running_version_and_what_a_check_found() {
 }
 
 /// BT-005 FR-4 and BT-004: an update picked in the tray is the request the
-/// local endpoint takes, with its rules. With tabs open it stages the new
-/// version and ends nothing — the menu has no "end my sessions"; without
-/// any, it is applied.
+/// local endpoint takes, with its rules. Open tabs are no reason not to
+/// apply (Issue #129): with tabs open — and nothing running in them — the
+/// pick applies the update, and the tabs are open tabs afterwards.
 #[test]
-fn an_update_picked_in_the_tray_never_ends_open_sessions() {
+fn an_update_picked_in_the_tray_is_applied_with_tabs_open() {
     let world = World::new();
     let picks = world.picks();
     let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
-    let pid = world.who().unwrap().1;
     world.releases.publish("0.5.1", Wrong::Nothing);
-    // The first pick asks the channel, the next one applies what it
-    // offers: picked until the new version is staged — as far as it goes.
-    let mut last = Instant::now() - Duration::from_secs(10);
-    wait_for("the picked update to be staged", Duration::from_secs(60), || {
-        if last.elapsed() > Duration::from_secs(2) {
-            world.pick("update");
-            last = Instant::now();
-        }
-        world.slot_has_product(Slot::B)
-    });
-    // Picked again and again: still nothing is ended.
-    for _ in 0..3 {
-        world.pick("update");
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
-    assert_eq!(world.sessions(), before);
-    assert_eq!(world.shell_starts(), 2);
-    assert_eq!(world.selection().0, Slot::A);
-    world.pick("quit");
-    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
-
-    // Without tabs there is nothing to confirm: the pick applies it.
-    let world = World::new();
-    let picks = world.picks();
-    let mut host = world.start_host(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
-    world.wait_serving(OLD);
-    world.releases.publish("0.5.1", Wrong::Nothing);
+    // The first pick asks the channel, the next one applies what it offers.
     let mut last = Instant::now() - Duration::from_secs(10);
     wait_for("the picked update to be applied", Duration::from_secs(120), || {
-        if last.elapsed() > Duration::from_secs(2) && world.who().is_some_and(|(version, _)| version == OLD) {
+        if last.elapsed() > Duration::from_secs(3) && world.who().is_some_and(|(version, _)| version == OLD) {
             world.pick("update");
             last = Instant::now();
         }
         world.who().is_some_and(|(version, _)| version == "0.5.1")
     });
     world.wait_serving("0.5.1");
-    assert_eq!(world.selection().0, Slot::B);
     assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
 }
 
 // ============================================================ the happy path
@@ -983,9 +1015,9 @@ fn two_updates_in_a_row_keep_the_tabs_open() {
     assert_eq!(page.status, 101);
     world.releases.publish("0.5.1", Wrong::Nothing);
 
-    // The command line, in its two steps (BT-004 FR-17). The first lists
-    // the sessions with a ticket and ends nothing.
-    let listed = world.cli(&["apply"], &[]);
+    // The command line, confirming first (BT-004 FR-17): `--confirm`
+    // lists the sessions with a ticket and ends nothing.
+    let listed = world.cli(&["apply", "--confirm"], &[]);
     let text = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert_eq!(listed.status.code(), Some(3), "{text}\n{}", String::from_utf8_lossy(&listed.stderr));
     assert!(text.contains("2 sessions will be ended, together with every process running in them."), "{text}");
@@ -1061,6 +1093,260 @@ fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
 }
 
+/// Issue #129, BT-004 FR-21 – FR-24: with something running in a session
+/// the update is announced — the pages are told, nothing is ended — and
+/// for the length of the notice it can be cancelled. Not cancelled, it is
+/// applied when the notice is over, by itself. `--now` skips the notice.
+#[test]
+fn an_update_is_announced_where_something_runs_and_can_be_cancelled() {
+    let world = World::new();
+    let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_UPDATE_NOTICE_MS", "8000")]);
+    let pid = world.who().unwrap().1;
+    world.make_busy(&before[0].0);
+    let page = world.attach(&before[1].0);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let said = |output: &Output| format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+
+    // Announced: who is concerned, how it is stopped, how it goes at once.
+    let announced = world.cli(&["apply"], &[]);
+    let text = said(&announced);
+    assert_eq!(announced.status.code(), Some(0), "{text}");
+    assert!(text.contains("v0.5.1 is staged, and announced to the open pages: it is applied in 8 seconds."), "{text}");
+    assert!(text.contains("Something runs in 1 session") && text.contains(&format!("{}  {}", before[0].0, before[0].1)), "{text}");
+    assert!(!text.contains(&before[1].0), "the session in which nothing runs is not listed: {text}");
+    assert!(text.contains("browser-terminal update cancel") && text.contains("browser-terminal update apply --now"), "{text}");
+    wait_for("the page to be told", Duration::from_secs(5), || page.types().contains(&"update-notice".to_string()));
+    let notice: Value = page.texts.lock().unwrap().iter().filter_map(|t| serde_json::from_str::<Value>(t).ok()).find(|v| v["type"] == "update-notice").unwrap();
+    assert_eq!((notice["version"].as_str(), notice["seconds"].as_u64()), (Some("0.5.1"), Some(8)));
+    // Nothing was ended, and the sessions work as ever.
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.sessions(), before);
+    world.type_line(&before[1].0, "during the notice");
+
+    // Cancelled — the way the page's button does it.
+    let cancelled = local::request(&world.address(), "POST", &format!("/update/cancel?token={}", world.token), "", Some(b"{}"), Duration::from_secs(10)).unwrap();
+    assert_eq!((cancelled.status, cancelled.json().unwrap()["state"].as_str().map(String::from)), (200, Some("cancelled".to_string())));
+    wait_for("the page to be told that it is off", Duration::from_secs(5), || page.types().contains(&"update-cancelled".to_string()));
+    let nothing = world.cli(&["cancel"], &[]);
+    assert_eq!(nothing.status.code(), Some(0));
+    assert!(said(&nothing).contains("no update is announced"), "{}", said(&nothing));
+    // …and it stays cancelled: the notice runs out and nothing happens.
+    std::thread::sleep(Duration::from_secs(10));
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 2);
+    assert_eq!(world.selection(), (Slot::A, None));
+    assert!(!page.closed());
+
+    // Announced again, and asked again: still that notice. Then left alone.
+    let again = world.cli(&["apply"], &[]);
+    assert!(said(&again).contains("applied in 8 seconds"), "{}", said(&again));
+    let asked_again = world.cli(&["apply"], &[]);
+    assert_eq!(asked_again.status.code(), Some(0));
+    assert!(said(&asked_again).contains("v0.5.1 is announced already"), "{}", said(&asked_again));
+    let started = Instant::now();
+    world.wait_serving("0.5.1");
+    assert!(started.elapsed() > Duration::from_secs(4), "it was applied before the notice was over: {:?}", started.elapsed());
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    wait_for("the page's connection to close", Duration::from_secs(10), || page.closed());
+    assert!(page.types().contains(&"updating".to_string()), "{:?}", page.types());
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
+    assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.headline(), "updated to 0.5.1");
+
+    // `--now`: at once, whatever runs — and from the session itself the
+    // ordinary way is at once too (the one who asks there knows).
+    world.make_busy(&before[0].0);
+    world.releases.publish("0.5.2", Wrong::Nothing);
+    let now = world.cli(&["apply", "--now"], &[]);
+    assert_eq!(now.status.code(), Some(0), "{}", said(&now));
+    assert!(said(&now).contains("updating to v0.5.2") && !said(&now).contains("announced"), "{}", said(&now));
+    world.wait_serving("0.5.2");
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    assert_eq!(world.markers(), [2, 2]);
+    world.make_busy(&before[0].0);
+    world.releases.publish("0.5.3", Wrong::Nothing);
+    let own = world.cli(&["apply"], &[("BROWSER_TERMINAL_SESSION", &before[0].0)]);
+    assert_eq!(own.status.code(), Some(0), "{}", said(&own));
+    assert!(said(&own).contains("updating to v0.5.3"), "{}", said(&own));
+    world.wait_serving("0.5.3");
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+}
+
+// ------------------------------------------- tabs open, at the size of Issue #124
+
+/// Made-up output, as `tests/bench/first-read.js` makes it (Issue #124's
+/// measurement): lines a build prints — a number, a little colour, text
+/// of varying length — `bytes` of them, ending at a line's end.
+fn plain_text(bytes: usize, seed: u64) -> Vec<u8> {
+    let words = ["compiling", "checking", "running", "ok", "warning: unused", "test result", "finished", "updating", "resolving", "linking"];
+    let (mut out, mut n, mut s) = (Vec::with_capacity(bytes + 200), 0u64, seed);
+    while out.len() < bytes {
+        s = (s * 1103515245 + 12345) & 0x7fff_ffff;
+        n += 1;
+        let item = "module::path::item_".repeat(1 + ((s >> 8) % 4) as usize);
+        out.extend_from_slice(format!("\x1b[32m{n:07}\x1b[0m {} {item}{}\r\n", words[(s % 10) as usize], radix36(s)).as_bytes());
+    }
+    out
+}
+
+/// What a full-screen program writes: the alt screen entered, then frame
+/// after frame of positioned, coloured lines; never left — the history
+/// ends inside the alt screen, and is kept whole (Issue #114).
+fn alt_frames(bytes: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes + 4000);
+    out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+    let (mut s, mut frame) = (seed, 0u64);
+    while out.len() < bytes {
+        frame += 1;
+        out.extend_from_slice(b"\x1b[H");
+        for row in 1..=30 {
+            s = (s * 1103515245 + 12345) & 0x7fff_ffff;
+            out.extend_from_slice(format!("\x1b[{row};1H\x1b[2K\x1b[36m{frame:06}\x1b[0m working on step {} {}", radix36(s), "-".repeat(((s >> 6) % 40) as usize)).as_bytes());
+        }
+    }
+    out
+}
+
+fn radix36(mut n: u64) -> String {
+    let mut digits = Vec::new();
+    loop {
+        digits.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    digits.reverse();
+    String::from_utf8(digits).unwrap()
+}
+
+/// Issue #129's acceptance: tabs open — several in which nothing runs,
+/// one with a large history — an update applied, and afterwards every tab
+/// is an open tab and no history is missing.
+///
+/// The size is the one Issue #124 is measured at: the histories are made
+/// the way `tests/bench/first-read.js` makes them, and the large one is
+/// `BT_E2E_BIG_MB` megabytes of a full-screen program's output (30 unless
+/// said: the largest session on the machine the issue is about; 100 is
+/// the benchmark's largest).
+///
+/// "Not missing" is judged on the STORE: what the store held of each
+/// session before the update is, byte for byte, the beginning of what it
+/// holds after it. What the page is sent on attaching is checked for the
+/// session of ordinary lines; that a full-screen history above 256 KiB
+/// is kept and not shown after a restore is the product's rule (BT-003
+/// FR-41) and Issue #124's subject, and not judged here.
+fn tabs_stay_open_across_an_update(apply: &[&str], notice_ms: &str) {
+    let world = World::new();
+    let big_mb: usize = std::env::var("BT_E2E_BIG_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(30);
+    // Eight tabs: six small ones, one of ordinary lines just under what
+    // is kept of them (256 KiB), one large one.
+    let mut tabs: Vec<(String, String, Vec<u8>)> = (1..=6).map(|i| (format!("idle000{i}"), format!("idle {i}"), plain_text(2000, i))).collect();
+    tabs.push(("plain001".into(), "lines".into(), plain_text(200 * 1024, 7)));
+    tabs.push(("bigalt01".into(), "full screen".into(), alt_frames(big_mb * 1024 * 1024, 8)));
+    {
+        let mut file = std::io::BufWriter::new(fs::File::create(world.config_dir.join("sessions.json")).unwrap());
+        write!(file, "{{\n\"version\": 1,\n\"sessions\": [\n").unwrap();
+        for (i, (id, name, data)) in tabs.iter().enumerate() {
+            let record = json!({ "id": id, "name": name, "user_name": null, "cwd": null, "created_at": "2026-12-01T00:00:00.000+09:00", "alive": true,
+                "scrollback": base64::engine::general_purpose::STANDARD.encode(data) });
+            write!(file, "{record}{}", if i + 1 < tabs.len() { ",\n" } else { "\n" }).unwrap();
+        }
+        write!(file, "],\n\"past_sessions\": []\n}}\n").unwrap();
+    }
+    let mut host = world.start_host(&[("BT_DEBUG_UPDATE_NOTICE_MS", notice_ms)]);
+    wait_for("the old version to serve the restored tabs", Duration::from_secs(300), || {
+        world.who().is_some_and(|(version, _)| version == OLD) && world.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
+    });
+    let before = world.sessions();
+    assert_eq!(before.len(), 8, "{}", host.output());
+    assert!(before.iter().all(|(_, _, alive)| *alive), "{before:?}");
+    assert_eq!(world.shell_starts(), 8);
+    // Work in two of them; something runs in a third.
+    world.type_line("plain001", "before the update");
+    world.type_line("bigalt01", "before the update");
+    world.make_busy("idle0003");
+    let stored_before = world.stored();
+    assert_eq!(stored_before.len(), 8);
+    for (id, _, data) in &tabs {
+        assert!(stored_before[id].starts_with(data), "{id}: the store does not hold the history it was started with");
+    }
+    let page = world.attach("plain001");
+    world.releases.publish("0.5.1", Wrong::Nothing);
+
+    let asked = Instant::now();
+    let applied = world.cli(apply, &[]);
+    let said = format!("{}\n{}", String::from_utf8_lossy(&applied.stdout), String::from_utf8_lossy(&applied.stderr));
+    assert_eq!(applied.status.code(), Some(0), "{said}\n{}", host.output());
+    assert!(!said.contains("--end-sessions") && !said.contains("ticket"), "{said}");
+    let answered = asked.elapsed();
+    wait_for("the new version to serve the tabs", Duration::from_secs(600), || {
+        world.who().is_some_and(|(version, _)| version == "0.5.1") && world.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
+    });
+    println!(
+        "tabs open across an update ({apply:?}, {big_mb} MB): the command answered after {answered:.1?}, v0.5.1 served the tabs after {:.1?}",
+        asked.elapsed()
+    );
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the page's connection to close", Duration::from_secs(10), || page.closed());
+    assert!(page.types().contains(&"updating".to_string()) && !page.types().contains(&"closed".to_string()), "{:?}", page.types());
+
+    // Every tab is an open tab: the same ids and names, each alive, none
+    // a past session, each with exactly one new shell.
+    assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
+    assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
+    assert_eq!(world.shell_starts(), 16);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.headline(), "updated to 0.5.1");
+
+    // Nothing is missing — in the store: what it held is the beginning
+    // of what it holds, and what follows is the restore marker and the
+    // new shell.
+    let stored_after = world.stored();
+    assert_eq!(stored_after.keys().collect::<Vec<_>>(), stored_before.keys().collect::<Vec<_>>());
+    for (id, held) in &stored_before {
+        let holds = &stored_after[id];
+        assert!(
+            holds.starts_with(held),
+            "{id}: the store held {} bytes before the update and holds {} after it, and they do not begin alike",
+            held.len(),
+            holds.len()
+        );
+        let added = String::from_utf8_lossy(&holds[held.len()..]).into_owned();
+        assert_eq!(added.matches("session restored after restart").count(), 1, "{id}: {added:?}");
+    }
+    // …and on the page, for the tab of ordinary lines: the replay holds
+    // its first line, its last line, and what was typed before the update.
+    let page = world.attach("plain001");
+    wait_for("the replay to end", Duration::from_secs(60), || page.types().contains(&"replay_end".to_string()));
+    let replay = page.bytes.lock().unwrap().clone();
+    let lines = &tabs[6].2;
+    let last_line = lines[..lines.len() - 2].rsplit(|b| *b == b'\n').next().unwrap();
+    let first_line = lines.split(|b| *b == b'\n').next().unwrap();
+    let has = |needle: &[u8]| replay.windows(needle.len()).any(|w| w == needle);
+    assert!(has(first_line) && has(last_line), "the replay of {} bytes does not hold the history's first and last line", replay.len());
+    assert!(has(b"got: before the update"), "what was typed before the update is not in the replay");
+    // The restored shells work.
+    world.type_line("bigalt01", "after the update");
+    world.type_line("idle0003", "after the update");
+}
+
+/// The ordinary way: something runs in one of the tabs, so the update is
+/// announced, and applied when the notice is over.
+#[test]
+fn tabs_with_a_large_history_stay_open_across_an_update() {
+    tabs_stay_open_across_an_update(&["apply"], "3000");
+}
+
+/// At once: no notice.
+#[test]
+fn tabs_with_a_large_history_stay_open_across_an_update_applied_at_once() {
+    tabs_stay_open_across_an_update(&["apply", "--now"], "600000");
+}
+
 // ====================================================== releases that do not verify
 
 /// BT-002 AC-2: a release signed by an unknown key, a manifest changed
@@ -1131,13 +1417,13 @@ fn a_ticket_is_good_only_for_the_sessions_it_lists() {
     assert_eq!(stale.status.code(), Some(3), "{text}");
     assert!(text.contains("the sessions changed since that ticket was given; nothing was ended"), "{text}");
     // Run inside one of the sessions, it says so first (FR-19).
-    let inside = world.cli(&["apply"], &[("BROWSER_TERMINAL_SESSION", &third)]);
+    let inside = world.cli(&["apply", "--confirm"], &[("BROWSER_TERMINAL_SESSION", &third)]);
     let text = String::from_utf8_lossy(&inside.stdout).into_owned();
     assert!(text.starts_with("WARNING: this command is running inside a session that the update will end."), "{text}");
-    // There is no --force.
+    // "Force" is not the word for applying at once.
     let forced = world.cli(&["apply", "--force"], &[]);
     assert_eq!(forced.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&forced.stderr).contains("there is no --force"));
+    assert!(String::from_utf8_lossy(&forced.stderr).contains("there is no --force: `update apply --now`"));
     assert_eq!(world.sessions().len(), 3);
 
     // Something that is not a ticket is not one.
