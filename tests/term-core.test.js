@@ -1725,14 +1725,21 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     eq(list(found(t, "ab")), "1:0", "find: (the next row is still there)");
   }
   { // a narrower window cuts a wrapped row: what is not shown is not found
-    const t = new TermCore(10, 6);
+    const t = new TermCore(10, 3);
     t.feed("0123456789abc\r\n");
-    t.resize(6, 6);
+    for (let i = 0; i < 6; i++) t.feed("\r\n");
+    ok(t.scrollback.length >= 2, "find: (the wrapped line is in the history, where a row keeps its text)");
+    t.resize(6, 3);
     eq(list(found(t, "89ab")), "", "find: a row cut off by a narrower window does not go on into the next");
     eq(list(found(t, "345")), "0:3", "find: ... what is shown of it is found");
     eq(list(found(t, "678")), "", "find: ... what is cut off is not");
-    t.resize(20, 6);
+    t.resize(20, 3);
     eq(list(found(t, "89ab")), "0:8", "find: in a wider window it is one line again");
+    // On the screen a narrower window cuts the row for good.
+    const g = new TermCore(10, 6);
+    g.feed("0123456789abc\r\n");
+    g.resize(6, 6); g.resize(20, 6);
+    eq(list(found(g, "89ab")) + "|" + list(found(g, "abc")), "|1:0", "find: a row of the screen that was cut does not go on into the next");
   }
   { // the history and the screen; new output; the oldest lines going
     const t = new TermCore(40, 5, { scrollbackLimit: 400 });
@@ -1813,7 +1820,7 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     const t = new TermCore(100, 40);
     const body = "the quick brown fox jumps over the lazy dog 0123456789 ";
     for (let i = 0; i < 50040; i++) t.feed(body + i + (i % 100 === 0 ? " needle" : "") + "\r\n");
-    eq(t.scrollback.length, 50000 - (t.scrollback.length < 50000 ? 50000 - t.scrollback.length : 0), "find: (a full history)");
+    ok(t.scrollback.length > 49000, "find: (a full history: " + t.scrollback.length + " lines)");
     const t0 = process.hrtime.bigint();
     const f = found(t, "needle");
     const ms = Number(process.hrtime.bigint() - t0) / 1e6;

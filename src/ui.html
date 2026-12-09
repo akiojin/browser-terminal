@@ -212,6 +212,29 @@
   #sbthumb { position: absolute; right: 2px; width: 6px; border-radius: 3px;
              background: #39424f; opacity: 0; transition: opacity 0.2s; }
   #termwrap.scrolled #sbthumb, #sbtrack:hover #sbthumb, #sbtrack.dragging #sbthumb { opacity: 0.9; }
+  /* The search (BT-009 FR-12): a field over the terminal's top right
+     corner — the terminal keeps its size, so the program is not resized —
+     and marks over the cells of what was found. The marks are boxes, not
+     text: nothing of them is selected, copied or put into the image. */
+  #findbar { position: absolute; top: 6px; right: 20px; z-index: 7; display: flex; align-items: center; gap: 4px;
+             max-width: calc(100% - 28px); padding: 4px 6px; background: var(--panel); color: var(--muted);
+             border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+             font-size: 12.5px; cursor: default; }
+  #findbar[hidden] { display: none; }
+  #findq { font: inherit; flex: 1 1 16em; width: 16em; min-width: 5em; background: var(--btn-bg); color: var(--text);
+           border: 1px solid var(--btn-border); border-radius: 4px; padding: 3px 6px; }
+  #findq:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #findcount { flex: none; min-width: 5.5em; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #findbar.none #findq { border-color: var(--err-border); }
+  #findbar.none #findcount { color: var(--err-text); }
+  #findbar button { flex: none; padding: 2px 7px; min-width: 2.1em; }
+  #findcase[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+  #findmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none;
+               user-select: none; -webkit-user-select: none; }
+  #findmarks .fmark { position: absolute; background: rgba(210, 153, 34, 0.38); box-shadow: inset 0 0 0 1px rgba(210, 153, 34, 0.6); }
+  #findmarks .fmark.cur { background: rgba(255, 140, 0, 0.6); box-shadow: inset 0 0 0 1.5px #ffd08a; }
+  /* The small loading note has the same corner: it goes below the field. */
+  #termwrap.finding #loading.compact { top: 46px; }
   /* The loading display (Issue #119): over the terminal until the screen
      of the session asked for is on show. Over an empty screen it takes
      the whole area; over a screen that is there already (kept from the
@@ -294,6 +317,7 @@
     <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
     <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
     <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
+    <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
   </div>
 </header>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
@@ -308,6 +332,16 @@
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="term"></div>
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
+  <div id="findmarks" aria-hidden="true"></div>
+  <div id="findbar" role="search" hidden>
+    <input id="findq" type="text" aria-label="Find in the history and on the screen" placeholder="Find" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+           title="Enter: the match before (older). Shift+Enter: the match after (newer). Esc: close.">
+    <span id="findcount" role="status" aria-live="polite"></span>
+    <button id="findcase" title="Match the case of letters" aria-label="Match the case of letters" aria-pressed="false">Aa</button>
+    <button id="findprev" title="The match before, older (Enter)" aria-label="The match before">&#8593;</button>
+    <button id="findnext" title="The match after, newer (Shift+Enter)" aria-label="The match after">&#8595;</button>
+    <button id="findclose" title="Close the search (Esc)" aria-label="Close the search">×</button>
+  </div>
   <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
             aria-label="terminal input"></textarea>
   <div id="preedit" aria-hidden="true"></div>
@@ -2053,6 +2087,158 @@ let charW = 8, lineH = 20;
 let termPadL = 0, termPadT = 0; // #term padding, cached by measure() for render()
 let wrapHCache = 0;             // termwrap height, cached by measure() for render()
 
+// --- the search (Issue #140 B1; BT-009 FR-12) --------------------------------
+// The field is open or closed for the page, not for a tab: another tab
+// is searched for the same text. What is found is TermFind's (above);
+// here are the field, the current match, the marks and the view.
+const findBar = document.getElementById("findbar");
+const findQ = document.getElementById("findq");
+const findCountEl = document.getElementById("findcount");
+const findMarksEl = document.getElementById("findmarks");
+const finder = new TermFind();
+let findOpen = false;
+let findExact = false;  // letters match only in their own case
+let findCur = null;     // the current match: { line, x } (TermFind's line numbers)
+let findTerm = null;    // the screen findCur is a place on
+const FIND_MARKS_MAX = 4000; // marks painted at the most (a text that is everywhere on a large screen)
+function settleView() {
+  // Lines that reached the history since the last paint: a view scrolled
+  // up moves with them, as the paint would move it (render()).
+  if (viewOffset > 0 && term.sbAdded > 0) viewOffset = Math.min(term.scrollback.length, viewOffset + term.sbAdded);
+  term.sbAdded = 0;
+  if (viewOffset > term.scrollback.length) viewOffset = term.scrollback.length;
+}
+// Bring the matches up to date and say which one is the current one
+// (-1: none). `pick`: choose one when there is none — the first one at
+// or after the place of the last one (the text was changed: the match
+// stays where it is as long as it still is one), or, with no last one,
+// the last one at or above the bottom of the view.
+function findSync(pick) {
+  finder.update(term);
+  if (findTerm !== term) { findTerm = term; findCur = null; pick = true; } // another screen: its own matches
+  let i = findCur ? finder.indexOf(findCur.line, findCur.x) : -1;
+  if (i < 0 && pick && finder.count > 0) {
+    if (findCur) {
+      i = finder.lastAtOrBefore(findCur.line, findCur.x - 1) + 1;
+      if (i >= finder.count) i = finder.count - 1;
+    } else {
+      i = finder.lastAtOrBefore(term.sbDropped + term.scrollback.length - viewOffset + term.rows - 1, Infinity);
+      if (i < 0) i = 0;
+    }
+    findCur = finder.at(i);
+  } else if (i < 0 && pick) {
+    findCur = null;
+  }
+  return i;
+}
+function findReveal() {
+  // The view goes to the current match if it is not in it.
+  if (!findCur) return;
+  const n = term.scrollback.length;
+  const idx = findCur.line - term.sbDropped, top = n - viewOffset;
+  if (idx >= top && idx < top + term.rows) return;
+  viewOffset = n - Math.max(0, Math.min(n, idx - Math.floor(term.rows / 2)));
+}
+function findInput() {
+  finder.set(findQ.value, findExact);
+  settleView();
+  findSync(true);
+  findReveal();
+  requestRender();
+}
+function findStep(dir) { // -1: the match before (older); +1: the match after (newer)
+  settleView();
+  finder.update(term);
+  const had = findTerm === term && !!findCur && finder.indexOf(findCur.line, findCur.x) >= 0;
+  let i = findSync(true);
+  if (i < 0) return;
+  if (had) i = (i + dir + finder.count) % finder.count; // past the end: round to the other end
+  findCur = finder.at(i);
+  findReveal();
+  requestRender();
+}
+function paintFind() {
+  // Called at the end of every paint while the field is open: new output
+  // is searched as it comes (only the new lines are read), the count is
+  // brought up to date, and the marks are put over the rows in view.
+  const i = findSync(false);
+  const none = finder.needle !== "" && finder.count === 0;
+  const text = finder.needle === "" ? "" : none ? "0" : (i >= 0 ? String(i + 1) : "–") + " / " + finder.count;
+  if (findCountEl.textContent !== text) findCountEl.textContent = text;
+  findBar.classList.toggle("none", none);
+  const from = term.sbDropped + term.scrollback.length - viewOffset;
+  const marks = finder.marks(term, from, term.rows, findCur);
+  const n = Math.min(marks.length, FIND_MARKS_MAX);
+  while (findMarksEl.childElementCount > n) findMarksEl.removeChild(findMarksEl.lastChild);
+  while (findMarksEl.childElementCount < n) findMarksEl.appendChild(document.createElement("div"));
+  for (let k = 0; k < n; k++) {
+    const m = marks[k], el = findMarksEl.children[k];
+    const x1 = Math.min(m.x1, term.cols);
+    el.className = m.cur ? "fmark cur" : "fmark";
+    el.style.cssText = "left:" + (termPadL + m.x0 * charW) + "px;top:" + (termPadT + (m.line - from) * lineH) + "px;width:" +
+      Math.max(0, x1 - m.x0) * charW + "px;height:" + lineH + "px;";
+  }
+}
+function openFind() {
+  if (!findOpen) {
+    findOpen = true;
+    findBar.hidden = false;
+    termwrap.classList.add("finding");
+    findCur = null; // the text from last time is searched from where the view is now
+    finder.set(findQ.value, findExact);
+    settleView();
+    findSync(true);
+    findReveal();
+    requestRender();
+  }
+  findQ.focus({ preventScroll: true });
+  findQ.select();
+}
+function closeFind() {
+  if (!findOpen) return;
+  findOpen = false;
+  findBar.hidden = true;
+  termwrap.classList.remove("finding");
+  findMarksEl.textContent = "";
+  findCur = null;
+  ime.focus({ preventScroll: true }); // the view stays where it is; the keys are the program's again
+}
+findQ.addEventListener("input", (e) => { if (!e.isComposing) findInput(); });
+findQ.addEventListener("compositionend", () => findInput());
+findQ.addEventListener("keydown", (e) => {
+  // The field has the focus: its keys are its own. (The page's key
+  // handling leaves a key alone that is pressed in a field.)
+  if (e.isComposing) return;
+  if (e.key === "Enter") { findStep(e.shiftKey ? 1 : -1); e.preventDefault(); }
+  else if (e.key === "Escape") { closeFind(); e.preventDefault(); }
+});
+document.getElementById("findprev").onclick = () => { findStep(-1); findQ.focus({ preventScroll: true }); };
+document.getElementById("findnext").onclick = () => { findStep(1); findQ.focus({ preventScroll: true }); };
+document.getElementById("findcase").onclick = (e) => {
+  findExact = !findExact;
+  e.currentTarget.setAttribute("aria-pressed", String(findExact));
+  findInput();
+  findQ.focus({ preventScroll: true });
+};
+document.getElementById("findclose").onclick = () => closeFind();
+document.getElementById("find").onclick = () => openFind();
+// The field lies over the terminal: what the mouse does on it is not the
+// terminal's (no focus for the terminal, no report to the program, no
+// scrolling of the view).
+for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", "wheel"]) {
+  findBar.addEventListener(type, (e) => e.stopPropagation());
+}
+// Ctrl+Shift+F (Cmd+Shift+F) is the product's, wherever the focus is: it
+// opens the field, or goes back into it. It is the one key the program
+// no longer gets (it used to arrive as Ctrl+F does; Ctrl+F still does).
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || (e.key !== "F" && e.key !== "f")) return;
+  if (e.isComposing || pastDlg.open) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openFind();
+}, true);
+
 function colorCss(v, bold) {
   if (v === null || v === undefined) return null;
   if (typeof v === "number") {
@@ -2335,6 +2521,7 @@ function render() {
   } else {
     preeditEl.style.display = "none";
   }
+  if (findOpen) paintFind();
   lastPaintAt = performance.now();
   if (perfAgg) perfAgg.noteRender(lastPaintAt - perfT0, pending.length, perfRebuiltRows);
 }
@@ -3652,7 +3839,7 @@ window.addEventListener("mousemove", (e) => {
   if (mouseHeld !== null) {
     if (mouseTracking(term.mouseModes) === null) { dropMouse(); return; } // the program stopped listening
     reportMouse("move", mouseHeld, e);
-  } else if (e.buttons === 0 && termwrap.contains(e.target) && !sbtrack.contains(e.target) && mouseForApp(e)) {
+  } else if (e.buttons === 0 && termwrap.contains(e.target) && !sbtrack.contains(e.target) && !findBar.contains(e.target) && mouseForApp(e)) {
     reportMouse("move", null, e);
   }
 });
