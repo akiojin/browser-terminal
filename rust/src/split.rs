@@ -188,15 +188,24 @@ fn file_name(kind: &str, id: &str) -> String {
     }
 }
 
+/// Room left behind a history that is read, for the marker a restore puts
+/// after it: the history is not moved to make that room.
+const MARKER_ROOM: usize = 1024;
+
 /// What a history file holds: the stream offset of its first byte, and
-/// the bytes.
+/// the bytes — read into one allocation, once.
 fn read_history_file(path: &Path) -> io::Result<(u64, Vec<u8>)> {
-    let mut bytes = fs::read(path)?;
-    if bytes.len() < HEADER || &bytes[..8] != MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a history file"));
+    let not_one = || io::Error::new(io::ErrorKind::InvalidData, "not a history file");
+    let mut file = fs::File::open(path)?;
+    let mut head = [0u8; HEADER];
+    file.read_exact(&mut head).map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { not_one() } else { e })?;
+    if &head[..8] != MAGIC {
+        return Err(not_one());
     }
-    let origin = u64::from_le_bytes(bytes[8..16].try_into().expect("eight bytes"));
-    bytes.drain(..HEADER);
+    let origin = u64::from_le_bytes(head[8..].try_into().expect("eight bytes"));
+    let len = (file.metadata()?.len() as usize).saturating_sub(HEADER);
+    let mut bytes = Vec::with_capacity(len + MARKER_ROOM);
+    file.read_to_end(&mut bytes)?;
     Ok((origin, bytes))
 }
 
