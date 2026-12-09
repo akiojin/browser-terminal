@@ -31,6 +31,9 @@ struct Scanner {
     seq_start: usize,
     csi_prefix: Option<u8>,
     csi_params: Vec<u8>,
+    /// No SGR attribute is set: what is written next is drawn as by a
+    /// terminal that has just started.
+    plain: bool,
 }
 
 impl Scanner {
@@ -42,6 +45,7 @@ impl Scanner {
             seq_start: 0,
             csi_prefix: None,
             csi_params: Vec::new(),
+            plain: true,
         }
     }
 
@@ -69,6 +73,7 @@ impl Scanner {
                         // RIS resets all
                         self.alt = false;
                         self.alt_entry_start = None;
+                        self.plain = true;
                     }
                     self.state = State::Ground;
                 }
@@ -91,6 +96,10 @@ impl Scanner {
                     if self.csi_prefix == Some(b'?') && (b == b'h' || b == b'l') && self.has_alt_mode() {
                         self.alt = b == b'h';
                         self.alt_entry_start = if self.alt { Some(self.seq_start) } else { None };
+                    }
+                    if b == b'm' && self.csi_prefix.is_none() {
+                        // SGR: plain after "reset" alone (no parameter, or zeros).
+                        self.plain = self.csi_params.iter().all(|&p| p == b'0' || p == b';');
                     }
                     self.state = State::Ground;
                 } else if (0x30..=0x3f).contains(&b) {
@@ -299,6 +308,71 @@ pub struct History {
     saved: usize,
     /// How many bytes were let go for good without having been saved.
     lost: u64,
+    /// The places found since they were last taken ([`Mark`]); kept only
+    /// while there is a store.
+    marks: Vec<Mark>,
+    /// The stream offset of the last line's start that was marked.
+    marked: usize,
+}
+
+/// A place in a session's stream that the store remembers (Issue #140),
+/// so that an older part of the history can be read without reading all
+/// that came before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub at: u64,
+    pub kind: MarkKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MarkKind {
+    /// The start of a line on the main screen, with the parser in its
+    /// ground state and no attribute set: a reader may begin here as if
+    /// nothing had come before.
+    Line = 1,
+    /// The sequence that entered the alt screen begins here.
+    AltIn = 2,
+    /// Just past the sequence that left the alt screen.
+    AltOut = 3,
+    /// Just past a marker that ended the alt screen and kept its last
+    /// screen ([`KEEP_SCREEN`]).
+    AltKept = 4,
+}
+
+impl MarkKind {
+    pub fn from_u8(b: u8) -> Option<MarkKind> {
+        Some(match b {
+            1 => MarkKind::Line,
+            2 => MarkKind::AltIn,
+            3 => MarkKind::AltOut,
+            4 => MarkKind::AltKept,
+            _ => return None,
+        })
+    }
+}
+
+/// A line's start is marked when this much came since the last one.
+pub const MARK_EVERY: usize = 256 * 1024;
+
+/// In `buf`, read from its first byte as from a place a reader may begin
+/// at: the first start of a line at or after `target` where a reader may
+/// begin again (main screen, ground state, no attribute set) — or, when
+/// there is none, the first place at or after `target` on the main screen
+/// where a character or a sequence begins.
+pub fn start_at_or_after(buf: &[u8], target: usize) -> Option<usize> {
+    let mut st = Scanner::new();
+    let mut other = None;
+    for (i, &b) in buf.iter().enumerate() {
+        if i >= target && other.is_none() && st.state == State::Ground && !st.alt && starts_char(b) {
+            other = Some(i);
+        }
+        st.feed(b, i);
+        if b == b'\n' && i + 1 >= target && st.state == State::Ground && !st.alt && st.plain {
+            return Some(i + 1);
+        }
+    }
+    other
 }
 
 /// How much output is held for a save that does not come (a store that
@@ -376,7 +450,7 @@ pub fn kept_screen(buf: &[u8], cap: usize) -> Option<KeptScreen> {
 
 impl Default for History {
     fn default() -> Self {
-        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, held_end: 0, looked: 0, kept: None, unsaved: None, saved: 0, lost: 0 }
+        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, held_end: 0, looked: 0, kept: None, unsaved: None, saved: 0, lost: 0, marks: Vec::new(), marked: 0 }
     }
 }
 
@@ -403,10 +477,12 @@ impl History {
     /// is not read to find that out.
     pub fn restored(bytes: Vec<u8>, base: usize, span_end: Option<usize>, cap: usize) -> Self {
         let span_end = span_end.filter(|&end| end <= bytes.len());
+        let bytes_len = bytes.len();
         History {
             buf: bytes,
             base,
             saved: base,
+            marked: base + bytes_len,
             held_to: span_end.map_or(0, |end| end.saturating_add(cap)),
             held_end: span_end.map_or(0, |end| base + end),
             ..History::default()
@@ -433,6 +509,12 @@ impl History {
     /// [`History::base`]. They are the caller's to save now.
     pub fn take_unsaved(&mut self) -> Vec<u8> {
         self.unsaved.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// What is held for the next save: the bytes just in front of
+    /// [`History::base`].
+    pub fn unsaved_bytes(&self) -> &[u8] {
+        self.unsaved.as_deref().unwrap_or_default()
     }
 
     /// How many bytes are held for the next save.
@@ -465,16 +547,46 @@ impl History {
     /// `data` after the history, which is not cut.
     pub fn append(&mut self, data: &[u8]) {
         let at = self.base + self.len();
-        for (i, &b) in data.iter().enumerate() {
-            self.end.feed(b, at + i);
+        if self.unsaved.is_none() {
+            for (i, &b) in data.iter().enumerate() {
+                self.end.feed(b, at + i);
+            }
+        } else {
+            for (i, &b) in data.iter().enumerate() {
+                let was_alt = self.end.alt;
+                self.end.feed(b, at + i);
+                if self.end.alt != was_alt {
+                    let mark = match self.end.alt_entry_start {
+                        Some(entry) if self.end.alt => Mark { at: entry as u64, kind: MarkKind::AltIn },
+                        _ => Mark { at: (at + i + 1) as u64, kind: MarkKind::AltOut },
+                    };
+                    self.marks.push(mark);
+                } else if b == b'\n' && at + i + 1 - self.marked >= MARK_EVERY && !self.end.alt && self.end.plain && self.end.state == State::Ground {
+                    self.marked = at + i + 1;
+                    self.marks.push(Mark { at: self.marked as u64, kind: MarkKind::Line });
+                }
+            }
         }
         self.buf.extend_from_slice(data);
+    }
+
+    /// The places found in the output since this was last asked.
+    pub fn take_marks(&mut self) -> Vec<Mark> {
+        std::mem::take(&mut self.marks)
     }
 
     /// A restore marker after the history (see
     /// [`History::ending_on_the_main_screen`]).
     pub fn append_marker(&mut self, marker: &[u8]) {
         self.buf.extend_from_slice(marker);
+        let after = self.base + self.len();
+        if self.unsaved.is_some() && self.end.alt {
+            // The marker ends the span the history ended in.
+            let keep = KEEP_SCREEN.as_bytes();
+            let kept = marker.windows(keep.len()).any(|w| w == keep);
+            self.marks.push(Mark { at: after as u64, kind: if kept { MarkKind::AltKept } else { MarkKind::AltOut } });
+        }
+        self.marked = after;
         self.end = Scanner::new();
         self.kept = None;
     }
@@ -515,17 +627,23 @@ impl History {
     /// would leave out is sent as well, as far as a page needs it to draw
     /// that screen: see [`kept_screen`].
     pub fn replay(&mut self, cap: usize) -> Vec<u8> {
+        self.replay_from(cap).1
+    }
+
+    /// [`History::replay`], and the stream offset of what it begins with:
+    /// what lies in front of that offset is what the page was not sent.
+    pub fn replay_from(&mut self, cap: usize) -> (usize, Vec<u8>) {
         if self.len() > cap {
             if let Some(entry) = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base) {
                 let entry = entry - self.base;
                 if entry <= self.len() - cap {
-                    return self[entry..].to_vec();
+                    return (self.base + entry, self[entry..].to_vec());
                 }
             }
         }
         let cut = scrollback_cut_offset(self, cap);
         if cut == 0 {
-            return self.to_vec();
+            return (self.base, self.to_vec());
         }
         // (Looked for once: a kept screen comes into a history with a
         // marker only, and that forgets what was found.)
@@ -542,9 +660,9 @@ impl History {
             Some(k) => {
                 let mut out = self[k.entry - base..k.entry_end - base].to_vec();
                 out.extend_from_slice(&self[k.tail - base..]);
-                out
+                (k.entry, out)
             }
-            None => self[cut..].to_vec(),
+            None => (base + cut, self[cut..].to_vec()),
         }
     }
 

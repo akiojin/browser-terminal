@@ -42,6 +42,7 @@
 //! file looked like then; a `sessions.json` that looks different later was
 //! written by such a version, is the newer of the two, and is read again.
 
+use crate::scrollback::{Mark, MarkKind};
 use crate::restore::{sanitize_user_name, PastOnDisk, RestorePlan, StoredPast, StoredSession};
 use crate::store::PastRecord;
 use serde::{Deserialize, Serialize};
@@ -213,6 +214,155 @@ fn file_name(kind: &str, id: &str) -> String {
 /// after it: the history is not moved to make that room.
 const MARKER_ROOM: usize = 1024;
 
+/// The name of the file beside the history file `name` that holds its
+/// marks: records of nine bytes, the stream offset (LE) and the kind.
+fn marks_name(name: &str) -> String {
+    format!("{}.marks", name.strip_suffix(".log").unwrap_or(name))
+}
+
+fn read_marks(path: &Path) -> Vec<Mark> {
+    let Ok(bytes) = fs::read(path) else { return Vec::new() };
+    let mut marks: Vec<Mark> = bytes
+        .chunks_exact(9)
+        .filter_map(|r| Some(Mark { at: u64::from_le_bytes(r[..8].try_into().ok()?), kind: MarkKind::from_u8(r[8])? }))
+        .collect();
+    marks.sort_by_key(|m| m.at);
+    marks
+}
+
+/// An older part of an open tab's history, for a page that asks for it
+/// (Issue #140).
+#[derive(Debug, PartialEq, Eq)]
+pub struct OlderPart {
+    /// The stream offset the part begins at: what to ask for next ends
+    /// here.
+    pub from: u64,
+    /// Whether the store holds anything in front of `from`.
+    pub more: bool,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum OlderError {
+    /// There is no history file for the session.
+    NoFile,
+    /// Nothing older than what was asked for is held.
+    Gone,
+    /// What was asked for ends where the history does not reach.
+    NotAPlace,
+    /// The file does not hold yet what memory let go: a save is under way.
+    NotYet,
+    Io(io::Error),
+}
+
+/// The part of the history of the open tab `id` that ends at the stream
+/// offset `before` and is about `max` bytes long.
+///
+/// It begins where a reader may begin as if nothing had come before: at
+/// the start of a line on the main screen with no attribute set (found
+/// from the marks, and by reading on from the last mark in front of the
+/// place — not by reading the history from its start), or at the file's
+/// first byte. Alt-screen spans that have ended are left out: nothing of
+/// them is on the main screen. A span that a marker ended and kept the
+/// last screen of ([`crate::scrollback::KEEP_SCREEN`]) is given as a
+/// replay gives it: its entry and its last `cap` bytes.
+///
+/// `memory`: what memory holds of the stream from an offset on. The file
+/// may not have the newest bytes yet; they are taken from here.
+pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, memory: (u64, &[u8])) -> Result<OlderPart, OlderError> {
+    let name = file_name("open", id);
+    let mut file = fs::File::open(history.join(&name)).map_err(|e| if e.kind() == io::ErrorKind::NotFound { OlderError::NoFile } else { OlderError::Io(e) })?;
+    let mut head = [0u8; HEADER];
+    file.read_exact(&mut head).map_err(OlderError::Io)?;
+    if &head[..8] != MAGIC {
+        return Err(OlderError::NoFile);
+    }
+    let origin = u64::from_le_bytes(head[8..].try_into().expect("eight bytes"));
+    let file_end = origin + file.metadata().map_err(OlderError::Io)?.len().saturating_sub(HEADER as u64);
+    let (mem_from, mem) = memory;
+    let mem_end = mem_from + mem.len() as u64;
+    if before <= origin {
+        return Err(OlderError::Gone);
+    }
+    if before > file_end.max(mem_end) {
+        return Err(OlderError::NotAPlace);
+    }
+    if before > file_end && file_end < mem_from {
+        return Err(OlderError::NotYet);
+    }
+    // `a..b` of the stream: from the file as far as it goes, then memory.
+    let mut slice = |a: u64, b: u64| -> Result<Vec<u8>, OlderError> {
+        let mut out = vec![0u8; (b - a) as usize];
+        let on_file = b.min(file_end).saturating_sub(a) as usize;
+        if on_file > 0 {
+            file.seek(SeekFrom::Start(HEADER as u64 + a - origin)).map_err(OlderError::Io)?;
+            file.read_exact(&mut out[..on_file]).map_err(OlderError::Io)?;
+        }
+        if on_file < out.len() {
+            let at = a + on_file as u64;
+            out[on_file..].copy_from_slice(&mem[(at - mem_from) as usize..(b - mem_from) as usize]);
+        }
+        Ok(out)
+    };
+
+    let marks: Vec<Mark> = read_marks(&history.join(marks_name(&name))).into_iter().filter(|m| m.at >= origin && m.at <= before).collect();
+    // The alt-screen spans that ended in front of `before`.
+    let mut spans: Vec<(u64, u64, bool)> = Vec::new();
+    let mut entered = None;
+    for m in &marks {
+        match m.kind {
+            MarkKind::AltIn => entered = Some(m.at),
+            MarkKind::AltOut | MarkKind::AltKept => {
+                if let Some(entry) = entered.take().filter(|&entry| entry < m.at) {
+                    spans.push((entry, m.at, m.kind == MarkKind::AltKept));
+                }
+            }
+            MarkKind::Line => {}
+        }
+    }
+    // Where the part would begin if it were `max` bytes of what is not in
+    // such a span, counted back from `before`.
+    let (mut left, mut at, mut target) = (max.max(1), before, origin);
+    for &(entry, exit, _) in spans.iter().rev() {
+        if at - exit >= left {
+            break;
+        }
+        left -= at - exit;
+        at = entry;
+    }
+    if at.saturating_sub(origin) > left {
+        target = at - left;
+    }
+    let from = if target <= origin {
+        origin
+    } else {
+        // Read on from the last place in front of it that a reader may
+        // begin at, to the first line's start behind it.
+        let known = marks.iter().rev().find(|m| m.at <= target && m.kind != MarkKind::AltIn).map_or(origin, |m| m.at);
+        let upto = before.min(target + 2 * crate::scrollback::MARK_EVERY as u64);
+        let window = slice(known, upto)?;
+        match crate::scrollback::start_at_or_after(&window, (target - known) as usize) {
+            Some(found) if known + (found as u64) < before => known + found as u64,
+            _ => known,
+        }
+    };
+    let mut bytes = Vec::with_capacity((before - from).min(max + 2 * crate::scrollback::MARK_EVERY as u64) as usize);
+    let mut at = from;
+    for &(entry, exit, kept) in spans.iter().filter(|&&(entry, _, _)| entry >= from) {
+        bytes.extend_from_slice(&slice(at, entry)?);
+        if kept {
+            let span = slice(entry, exit)?;
+            if let Some(k) = crate::scrollback::kept_screen(&span, cap) {
+                bytes.extend_from_slice(&span[k.entry..k.entry_end]);
+                bytes.extend_from_slice(&span[k.tail..]);
+            }
+        }
+        at = exit;
+    }
+    bytes.extend_from_slice(&slice(at, before)?);
+    Ok(OlderPart { from, more: from > origin, bytes })
+}
+
 /// The name of the file that holds `from..end` of the history whose
 /// file is `name` (`open-<id>.log`), as an earlier piece of it.
 fn piece_name(name: &str, from: u64, end: u64) -> String {
@@ -233,6 +383,11 @@ fn piece_of(file: &str) -> Option<(String, Piece)> {
 /// is later), and the bytes — read into one allocation, once. What lies
 /// in front of `start` is not read, however much it is.
 fn read_history_file(path: &Path, start: u64) -> io::Result<(u64, Vec<u8>)> {
+    read_history_from(path, start).map(|(_, at, bytes)| (at, bytes))
+}
+
+/// [`read_history_file`], and the stream offset of the file's first byte.
+fn read_history_from(path: &Path, start: u64) -> io::Result<(u64, u64, Vec<u8>)> {
     let not_one = || io::Error::new(io::ErrorKind::InvalidData, "not a history file");
     let mut file = fs::File::open(path)?;
     let mut head = [0u8; HEADER];
@@ -248,7 +403,7 @@ fn read_history_file(path: &Path, start: u64) -> io::Result<(u64, Vec<u8>)> {
     }
     let mut bytes = Vec::with_capacity((held - skip) as usize + MARKER_ROOM);
     file.read_to_end(&mut bytes)?;
-    Ok((origin + skip, bytes))
+    Ok((origin, origin + skip, bytes))
 }
 
 /// A past session's history, from its file.
@@ -272,6 +427,9 @@ pub struct OnDisk {
     /// The history begins with an alt-screen span that has ended, and
     /// this is the stream offset just past its exit.
     pub held_end: Option<u64>,
+    /// The stream offset of the first byte the file holds: the history
+    /// on disk begins here, in front of `start`.
+    pub from: u64,
 }
 
 /// Why the index could not be used.
@@ -320,8 +478,8 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
         }
         // In front of `start` lies what memory no longer keeps of the
         // history: it stays in the file, and is not read here.
-        let (scrollback, disk) = match read_history_file(&history.join(&s.history.file), s.history.start) {
-            Ok((start, bytes)) => {
+        let (scrollback, disk) = match read_history_from(&history.join(&s.history.file), s.history.start) {
+            Ok((from, start, bytes)) => {
                 let end = start + bytes.len() as u64;
                 // (What the file holds behind `end` was put out after the
                 // index was written: where the history ends then is not
@@ -330,13 +488,13 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
                 // (A span the history begins with has ended, whatever
                 // came after — as long as it still begins there.)
                 let held_end = s.history.held_end.filter(|&held| start == s.history.start && held > start && held <= end);
-                (bytes, OnDisk { start, saved: true, alt_entry, held_end })
+                (bytes, OnDisk { start, saved: true, alt_entry, held_end, from })
             }
             Err(e) => {
                 if s.history.end > s.history.start || e.kind() != io::ErrorKind::NotFound {
                     problems.push(format!("{}: {e}", s.history.file));
                 }
-                (Vec::new(), OnDisk { start: s.history.end, saved: false, alt_entry: None, held_end: None })
+                (Vec::new(), OnDisk { start: s.history.end, saved: false, alt_entry: None, held_end: None, from: s.history.end })
             }
         };
         on_disk.push(disk);
@@ -393,6 +551,9 @@ pub struct OpenSave {
     pub bytes: Vec<u8>,
     pub alt_entry: Option<u64>,
     pub held_end: Option<u64>,
+    /// The places found in what is brought ([`Mark`]): written beside
+    /// the history, for reading an older part of it.
+    pub marks: Vec<Mark>,
 }
 
 impl OpenSave {
@@ -407,11 +568,14 @@ impl OpenSave {
     /// let go since (`self.start` has moved past it): the file is the
     /// whole history (Issue #140), and these bytes are nowhere else.
     pub fn take_over(&mut self, earlier: &OpenSave) -> bool {
+        if self.from > earlier.from && earlier.end() != self.from {
+            return false;
+        }
+        let mut marks = earlier.marks.clone();
+        marks.append(&mut self.marks);
+        self.marks = marks;
         if self.from <= earlier.from {
             return true; // begins where the earlier one began, or before
-        }
-        if earlier.end() != self.from {
-            return false;
         }
         let mut bytes = Vec::with_capacity(earlier.bytes.len() + self.bytes.len());
         bytes.extend_from_slice(&earlier.bytes);
@@ -485,6 +649,9 @@ pub struct Writer {
     /// The earlier pieces of each history, by its file's name: from the
     /// directory, once, and from what this writer set aside since.
     pieces: Option<HashMap<String, Vec<Piece>>>,
+    /// Histories whose marks could not be written: written anew (from
+    /// what the next save brings) rather than left with a hole.
+    marks_stale: HashSet<String>,
 }
 
 fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
@@ -546,13 +713,14 @@ impl Writer {
             doomed: HashSet::new(),
             resync,
             pieces: None,
+            marks_stale: HashSet::new(),
         }
     }
 
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -629,6 +797,7 @@ impl Writer {
         self.pieces(name);
         self.files.remove(name);
         fs::rename(self.dir.join(name), self.dir.join(&piece.file))?;
+        let _ = fs::remove_file(self.dir.join(marks_name(name)));
         self.pieces.get_or_insert_with(HashMap::new).entry(name.to_string()).or_default().push(piece);
         Ok(())
     }
@@ -650,6 +819,7 @@ impl Writer {
             alt_entry,
             held_end,
         };
+        let mut cut_back = false;
         let state = match state {
             // What is brought begins inside what the file holds, or at
             // its end: the file gets what it does not have yet. (Bytes
@@ -664,6 +834,7 @@ impl Writer {
                     saved.appended_bytes += new.len() as u64;
                 } else if end < file_end {
                     self.append(&name, state, end - state.origin, &[])?;
+                    cut_back = true;
                 }
                 self.files[&name]
             }
@@ -703,7 +874,33 @@ impl Writer {
                 return Ok(HistoryRef { file: name.clone(), from: None, start: open.start, end: open.start, earlier: self.pieces(&name), alt_entry: None, held_end: None });
             }
         };
+        // The marks of what was brought, beside the file. (Marks are
+        // places in the stream: those of a file that was begun again
+        // further on stay true, and are not looked at. Where the file
+        // was cut back to what memory says, the marks behind the cut
+        // are not true any more: they are written anew.)
+        let anew = cut_back || self.marks_stale.remove(&name);
+        self.write_marks(&name, &open.marks, anew);
         Ok(said(self, state, open.start, open.alt_entry, open.held_end))
+    }
+
+    /// Append `marks` to the marks of the history file `name` (`anew`:
+    /// in place of them). Best effort: without its marks a history is
+    /// read on from further back, and is read all the same.
+    fn write_marks(&mut self, name: &str, marks: &[Mark], anew: bool) {
+        if marks.is_empty() && !anew {
+            return;
+        }
+        let path = self.dir.join(marks_name(name));
+        let mut records = Vec::with_capacity(marks.len() * 9);
+        for mark in marks {
+            records.extend_from_slice(&mark.at.to_le_bytes());
+            records.push(mark.kind as u8);
+        }
+        let done = fs::OpenOptions::new().create(true).write(true).append(!anew).truncate(anew).open(&path).and_then(|mut file| file.write_all(&records));
+        if done.is_err() {
+            self.marks_stale.insert(name.to_string());
+        }
     }
 
     /// Write `snapshot`: the histories first, then the index.
@@ -815,8 +1012,13 @@ impl Writer {
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let ours = (name.starts_with("open-") || name.starts_with("past-")) && name.ends_with(".log");
-                if !ours || named.contains(name.as_str()) {
+                // (A history's marks go with its file.)
+                let of = match name.strip_suffix(".marks") {
+                    Some(stem) if name.starts_with("open-") => format!("{stem}.log"),
+                    _ => name.clone(),
+                };
+                let ours = (of.starts_with("open-") || of.starts_with("past-")) && of.ends_with(".log");
+                if !ours || named.contains(of.as_str()) {
                     continue;
                 }
                 if self.doomed.contains(&name) {
@@ -901,6 +1103,7 @@ mod tests {
             bytes: bytes.to_vec(),
             alt_entry: None,
             held_end: None,
+            marks: Vec::new(),
         }
     }
 
@@ -933,7 +1136,7 @@ mod tests {
         assert_eq!(read.plan.sessions.len(), 1);
         assert_eq!(read.plan.sessions[0].scrollback, b"PS> one\r\n");
         assert_eq!((read.plan.sessions[0].name.as_str(), read.plan.sessions[0].cwd.as_deref()), ("shell-aaaa1111", Some("/work")));
-        assert_eq!(read.on_disk, [OnDisk { start: 0, saved: true, alt_entry: None, held_end: None }]);
+        assert_eq!(read.on_disk, [OnDisk { start: 0, saved: true, alt_entry: None, held_end: None, from: 0 }]);
         // The past session's history is where it is, and was not read
         // (FR-49): it is read when it is asked for.
         assert!(read.plan.past[0].scrollback.is_empty());
@@ -964,7 +1167,7 @@ mod tests {
         w.save(&Snapshot { open: vec![open("a", 4, 10, b"abcdef")], past: vec![] }).unwrap();
         let read = dir.read();
         assert_eq!(read.plan.sessions[0].scrollback, b"456789abcdef");
-        assert_eq!(read.on_disk[0], OnDisk { start: 4, saved: true, alt_entry: None, held_end: None });
+        assert_eq!(read.on_disk[0], OnDisk { start: 4, saved: true, alt_entry: None, held_end: None, from: 0 });
         // (The file still holds the four bytes in front: too few to
         // write it anew for.)
         assert_eq!(fs::metadata(dir.history("open-a.log")).unwrap().len(), 16 + 16);
@@ -1096,7 +1299,7 @@ mod tests {
         let read = dir.read();
         assert_eq!(read.plan.sessions[0].scrollback, b"\x1b[?1049hframe more\x1b[?1049l");
         // (Where it ends now is not what the index knew.)
-        assert_eq!(read.on_disk[0], OnDisk { start: 0, saved: true, alt_entry: None, held_end: None });
+        assert_eq!(read.on_disk[0], OnDisk { start: 0, saved: true, alt_entry: None, held_end: None, from: 0 });
     }
 
     #[test]
@@ -1109,7 +1312,7 @@ mod tests {
         fs::write(dir.history("past-p.log"), b"").unwrap();
         let read = dir.read();
         assert_eq!(read.plan.sessions.iter().map(|s| s.scrollback.clone()).collect::<Vec<_>>(), [b"".to_vec(), b"".to_vec(), b"ccc".to_vec()]);
-        assert_eq!(read.on_disk[0], OnDisk { start: 3, saved: false, alt_entry: None, held_end: None });
+        assert_eq!(read.on_disk[0], OnDisk { start: 3, saved: false, alt_entry: None, held_end: None, from: 3 });
         // (A past session's file is not looked at by a start: that it
         // cannot be read shows when the session is opened.)
         assert!(read.plan.past[0].history().is_err());
@@ -1208,6 +1411,169 @@ mod tests {
         assert_eq!(dir.names(), ["open-a.log"]);
         assert_eq!(resync.load(Ordering::Acquire), 0);
         assert_eq!((dir.read().plan.sessions[0].scrollback.as_slice(), dir.read().on_disk[0].start), (&b"ef"[..], 14));
+    }
+
+    // --- an older part of a history (Issue #140) -------------------------
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// A history as a session builds it, saved every `step` bytes; what
+    /// it put out, and the store's directory.
+    fn saved_history(dir: &TempDir, pieces: &[&[u8]], step: usize) -> Vec<u8> {
+        let (mut w, _) = writer(dir);
+        let mut history = crate::scrollback::History::default();
+        history.keep_unsaved(true);
+        let (mut all, mut saved) = (Vec::new(), 0usize);
+        let mut save = |history: &mut crate::scrollback::History, all: &Vec<u8>, saved: &mut usize| {
+            let mut o = open("a", history.base() as u64, *saved as u64, &all[*saved..]);
+            o.marks = history.take_marks();
+            history.take_unsaved();
+            history.mark_saved(all.len());
+            w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            *saved = all.len();
+        };
+        for piece in pieces {
+            for chunk in piece.chunks(4096) {
+                history.push(chunk, 256 * 1024);
+                all.extend_from_slice(chunk);
+                if all.len() - saved >= step {
+                    save(&mut history, &all, &mut saved);
+                }
+            }
+        }
+        save(&mut history, &all, &mut saved);
+        all
+    }
+
+    fn lines(bytes: usize, tag: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes + 64);
+        let mut n = 0;
+        while out.len() < bytes {
+            n += 1;
+            out.extend_from_slice(format!("\x1b[32m{n:07}\x1b[0m {tag} compiling module::path::item\r\n").as_bytes());
+        }
+        out
+    }
+
+    fn older(dir: &TempDir, before: u64, max: u64) -> Result<OlderPart, OlderError> {
+        read_older(&history_dir(&dir.store()), "a", before, max, 256 * 1024, (before, &[]))
+    }
+
+    /// Asked for again and again from where the last answer began, the
+    /// parts are the whole history: each begins at a line's start with
+    /// no attribute set, none is longer than what was asked for, and the
+    /// last one says that nothing is older.
+    #[test]
+    fn older_parts_are_the_history_in_pieces_that_begin_at_a_lines_start() {
+        let dir = TempDir::new();
+        let all = saved_history(&dir, &[&lines(5 * MIB as usize, "plain")], 300 * 1024);
+        assert!(fs::metadata(dir.history("open-a.marks")).unwrap().len() >= 9 * 15, "the marks were not written");
+        for marks in [true, false] {
+            if !marks {
+                // A history from before there were marks: read all the same.
+                fs::remove_file(dir.history("open-a.marks")).unwrap();
+            }
+            let mut before = all.len() as u64 - 200 * 1024;
+            let mut parts = Vec::new();
+            loop {
+                let part = older(&dir, before, MIB).unwrap();
+                assert!(part.from < before && before - part.from <= MIB, "{}..{before}", part.from);
+                assert_eq!(part.bytes, all[part.from as usize..before as usize]);
+                assert_eq!(part.more, part.from > 0);
+                if part.from > 0 {
+                    assert!(before - part.from > MIB - 64 * 1024, "a part of {} bytes", before - part.from);
+                    assert_eq!(all[part.from as usize - 1], b'\n');
+                    assert!(all[..part.from as usize].ends_with(b"item\r\n"), "after a line that reset the colour");
+                }
+                parts.push(part.from);
+                before = part.from;
+                if !part.more {
+                    break;
+                }
+            }
+            assert_eq!(parts.len(), 5, "{parts:?}");
+            assert!(matches!(older(&dir, 0, MIB), Err(OlderError::Gone)));
+            assert!(matches!(older(&dir, all.len() as u64 + 1, MIB), Err(OlderError::NotAPlace)));
+        }
+        assert!(matches!(read_older(&history_dir(&dir.store()), "nobody", 10, MIB, 1 << 18, (10, &[])), Err(OlderError::NoFile)));
+    }
+
+    /// A full-screen program that ran and ended: nothing of it is in an
+    /// older part, however much it wrote — and it is not read.
+    #[test]
+    fn an_older_part_leaves_out_alt_screen_spans_that_ended() {
+        let dir = TempDir::new();
+        let (first, second) = (lines(300 * 1024, "first"), lines(300 * 1024, "second"));
+        let mut span = b"\x1b[?1049h\x1b[H\x1b[2J".to_vec();
+        while span.len() < 3 * MIB as usize {
+            span.extend_from_slice(b"\x1b[3;9H\x1b[31mworking\x1b[0m ");
+        }
+        span.extend_from_slice(b"\x1b[?1049l");
+        let all = saved_history(&dir, &[&first, &span, &second], 200 * 1024);
+        let part = older(&dir, all.len() as u64, MIB).unwrap();
+        assert_eq!((part.from, part.more), (0, false));
+        assert!(part.bytes == [&first[..], &second[..]].concat(), "{} bytes", part.bytes.len());
+        // A part that ends inside what came before the span.
+        let part = older(&dir, first.len() as u64, MIB).unwrap();
+        assert_eq!((part.from, part.bytes.as_slice()), (0, &first[..]));
+    }
+
+    /// A span that a restore marker ended, keeping its last screen: the
+    /// part gives the entry and the span's end, as a replay does.
+    #[test]
+    fn an_older_part_gives_the_last_screen_a_marker_kept() {
+        let dir = TempDir::new();
+        let first = lines(100 * 1024, "first");
+        let mut span = b"\x1b[?1049h\x1b[H\x1b[2J".to_vec();
+        while span.len() < 2 * MIB as usize {
+            span.extend_from_slice(b"\x1b[3;9Hworking ");
+        }
+        // The session as it is restored: the marker after the history.
+        let (mut w, _) = writer(&dir);
+        let mut history = crate::scrollback::History::default();
+        history.keep_unsaved(true);
+        history.push(&first, 256 * 1024);
+        history.push(&span, 256 * 1024);
+        let stored = [&first[..], &span[..]].concat();
+        let marker = crate::restore::restore_suffix(&stored);
+        assert!(marker.windows(crate::scrollback::KEEP_SCREEN.len()).any(|w| w == crate::scrollback::KEEP_SCREEN.as_bytes()), "the marker keeps no screen");
+        history.append_marker(&marker);
+        let after = lines(300 * 1024, "after");
+        history.push(&after, 256 * 1024);
+        let all = [&stored[..], &marker[..], &after[..]].concat();
+        let mut o = open("a", history.base() as u64, 0, &all);
+        o.marks = history.take_marks();
+        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+
+        let part = older(&dir, all.len() as u64, MIB).unwrap();
+        assert_eq!(part.from, 0);
+        assert!(part.bytes.starts_with(&first) && part.bytes.ends_with(&after));
+        let middle = &part.bytes[first.len()..part.bytes.len() - after.len()];
+        assert!(middle.starts_with(b"\x1b[?1049h") && middle.ends_with(&marker), "{} bytes of the span", middle.len());
+        assert!(middle.len() <= 256 * 1024 + marker.len() + 64, "{} bytes of the span", middle.len());
+    }
+
+    /// What the file does not hold yet is taken from memory; while the
+    /// file lacks what memory has let go, the answer is "not yet".
+    #[test]
+    fn an_older_part_takes_from_memory_what_the_file_does_not_hold_yet() {
+        let dir = TempDir::new();
+        let all = lines(600 * 1024, "plain");
+        let (mut w, _) = writer(&dir);
+        let on_file = 400 * 1024;
+        w.save(&Snapshot { open: vec![open("a", 0, 0, &all[..on_file])], past: vec![] }).unwrap();
+        let history = history_dir(&dir.store());
+        let before = all.len() as u64;
+        // Memory holds from 350 KiB on: the two overlap.
+        let from = 350 * 1024;
+        let part = read_older(&history, "a", before, MIB, 1 << 18, (from as u64, &all[from..])).unwrap();
+        assert_eq!((part.from, part.bytes.len()), (0, all.len()));
+        assert!(part.bytes == all);
+        // Memory holds from 500 KiB on: 400..500 KiB is on its way to the file.
+        let from = 500 * 1024;
+        assert!(matches!(read_older(&history, "a", before, MIB, 1 << 18, (from as u64, &all[from..])), Err(OlderError::NotYet)));
+        // (What is asked for lies in the file: it is answered.)
+        assert!(read_older(&history, "a", 300 * 1024, MIB, 1 << 18, (from as u64, &[])).is_ok());
     }
 
     #[test]

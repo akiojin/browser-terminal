@@ -271,6 +271,7 @@ mod tests {
             bytes: bytes.to_vec(),
             alt_entry: None,
             held_end: None,
+            marks: Vec::new(),
         };
         let past = Arc::new(store::PastRecord {
             id: "cccc3333".into(),
@@ -415,6 +416,7 @@ mod tests {
             bytes: filled(len),
             alt_entry: None,
             held_end: None,
+            marks: Vec::new(),
         };
         let past = |i: usize, len: usize| {
             Arc::new(store::PastRecord {
