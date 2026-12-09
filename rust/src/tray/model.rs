@@ -8,11 +8,15 @@
 //! That includes the update item: it is always the first one, and says
 //! what there is to say about updates — and, in brackets, always the
 //! version that runs (Issue #125): there is no item for the version alone.
+//! Right under it is the item that applies an offered update at once,
+//! without the notice (Issue #129) — always there, to be picked only
+//! while an update is offered.
 
 /// The items, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemId {
     Update,
+    UpdateNow,
     Open,
     CopyToken,
     Start,
@@ -26,7 +30,7 @@ pub enum ItemId {
 /// (Issue #34): the update first — it is what the icon's badge points at
 /// —, the everyday actions, the server, the settings, and Quit last.
 pub const GROUPS: [&[ItemId]; 5] = [
-    &[ItemId::Update],
+    &[ItemId::Update, ItemId::UpdateNow],
     &[ItemId::Open, ItemId::CopyToken],
     &[ItemId::Start, ItemId::Stop],
     &[ItemId::Autostart, ItemId::Channel],
@@ -34,8 +38,9 @@ pub const GROUPS: [&[ItemId]; 5] = [
 ];
 
 impl ItemId {
-    pub const ALL: [ItemId; 8] = [
+    pub const ALL: [ItemId; 9] = [
         ItemId::Update,
+        ItemId::UpdateNow,
         ItemId::Open,
         ItemId::CopyToken,
         ItemId::Start,
@@ -49,6 +54,7 @@ impl ItemId {
     pub fn name(self) -> &'static str {
         match self {
             ItemId::Update => "update",
+            ItemId::UpdateNow => "update-now",
             ItemId::Open => "open",
             ItemId::CopyToken => "copy-token",
             ItemId::Start => "start",
@@ -89,11 +95,10 @@ pub enum Update {
     /// the menu does not decide (a consent only the command line takes).
     /// Picking the item asks again.
     Held { version: String, why: String },
-    /// A newer version is offered, and applying it would end the `alive`
-    /// open sessions — which the menu never does. The number is the one
-    /// of now: it follows the sessions (`Service::recount`), and with
-    /// none left this is `Available` again. Picking the item asks again.
-    Sessions { version: String, alive: usize },
+    /// The update is announced (something runs in a session): it is
+    /// applied when the notice of `seconds` is over. Picking the item
+    /// takes it back — it is `Available` again.
+    Announced { version: String, seconds: u64 },
     /// It is being applied.
     Applying(String),
 }
@@ -186,16 +191,18 @@ pub fn items(state: &State) -> Vec<Item> {
                         Update::Held { version, why } => {
                             (format!("Update available: v{version} (v{current} → v{version}, {why})"), true, None)
                         }
-                        Update::Sessions { version, alive } => (
-                            format!(
-                                "Update available: v{version} (v{current} → v{version}, end {alive} session{} first)",
-                                if *alive == 1 { "" } else { "s" }
-                            ),
-                            true,
-                            None,
-                        ),
+                        // Announced: the same item takes it back.
+                        Update::Announced { version, seconds } => {
+                            (format!("Updating in {seconds} s — pick to cancel (v{current} → v{version})"), true, None)
+                        }
                         Update::Applying(version) => (format!("Updating… (v{current} → v{version})"), false, None),
                     }
+                }
+                // At once, without the notice: only while an update is
+                // offered (or announced). What it does is in its name;
+                // the versions are in the item above.
+                ItemId::UpdateNow => {
+                    ("Update now, without notice".to_string(), matches!(state.update, Update::Available(_) | Update::Announced { .. }), None)
                 }
                 ItemId::Open => ("Open in browser".to_string(), state.serving && state.has_config, None),
                 ItemId::CopyToken => ("Copy token".to_string(), state.has_config, None),
@@ -212,7 +219,7 @@ pub fn items(state: &State) -> Vec<Item> {
 
 /// The icon carries the update badge (FR-7): a newer version is offered.
 pub fn badge(state: &State) -> bool {
-    matches!(state.update, Update::Available(_) | Update::Held { .. } | Update::Sessions { .. })
+    matches!(state.update, Update::Available(_) | Update::Held { .. } | Update::Announced { .. })
 }
 
 /// The items of `new` that differ from `old`: what has to be sent to the
@@ -247,7 +254,7 @@ mod tests {
         let grouped: Vec<Vec<&str>> = GROUPS.iter().map(|group| group.iter().map(|id| id.name()).collect()).collect();
         assert_eq!(
             grouped,
-            [vec!["update"], vec!["open", "copy-token"], vec!["start", "stop"], vec!["autostart", "channel"], vec!["quit"]]
+            [vec!["update", "update-now"], vec!["open", "copy-token"], vec!["start", "stop"], vec!["autostart", "channel"], vec!["quit"]]
         );
         let flat: Vec<ItemId> = GROUPS.iter().flat_map(|group| group.iter().copied()).collect();
         assert_eq!(flat, ItemId::ALL);
@@ -267,7 +274,7 @@ mod tests {
             Update::Latest,
             Update::Available("0.5.2".into()),
             Update::Held { version: "0.5.2".into(), why: "confirm with: bt update apply".into() },
-            Update::Sessions { version: "0.5.2".into(), alive: 2 },
+            Update::Announced { version: "0.5.2".into(), seconds: 30 },
             Update::Applying("0.5.2".into()),
         ];
         for update in updates {
@@ -286,13 +293,16 @@ mod tests {
                 assert!(menu[0].title.contains("(v0.5.1"), "{}", menu[0].title);
                 assert_eq!(menu.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL, "{state:?}");
                 // Exactly one of Start and Stop can be picked.
-                assert_ne!(menu[3].enabled, menu[4].enabled, "{state:?}");
-                assert_eq!(menu[4].enabled, state.serving, "{state:?}");
+                assert_ne!(menu[4].enabled, menu[5].enabled, "{state:?}");
+                assert_eq!(menu[5].enabled, state.serving, "{state:?}");
+                // "At once" is always there, under the update item, and
+                // always says the same.
+                assert_eq!((menu[1].id, menu[1].title.as_str()), (ItemId::UpdateNow, "Update now, without notice"));
                 // Only the two settings carry a check mark.
                 for item in &menu {
                     assert_eq!(item.checked.is_some(), item.id.checkable(), "{state:?}");
                 }
-                assert!(menu[7].enabled && menu[7].title == "Quit");
+                assert!(menu[8].enabled && menu[8].title == "Quit");
             }
         }
     }
@@ -304,6 +314,7 @@ mod tests {
             shown(&state),
             [
                 ("update", true),
+                ("update-now", false),
                 ("open", true),
                 ("copy-token", true),
                 ("start", false),
@@ -315,13 +326,13 @@ mod tests {
         );
         state.serving = false;
         // Stopped: nothing to open, but the token can still be copied.
-        assert_eq!(shown(&state)[1..5], [("open", false), ("copy-token", true), ("start", true), ("stop", false)]);
+        assert_eq!(shown(&state)[2..6], [("open", false), ("copy-token", true), ("start", true), ("stop", false)]);
         state.has_config = false;
-        assert_eq!(shown(&state)[1..3], [("open", false), ("copy-token", false)]);
-        assert_eq!(shown(&state)[6], ("channel", false));
+        assert_eq!(shown(&state)[2..4], [("open", false), ("copy-token", false)]);
+        assert_eq!(shown(&state)[7], ("channel", false));
         // Not an installed copy: start at login cannot be changed.
         state.autostart_available = false;
-        assert_eq!(shown(&state)[5], ("autostart", false));
+        assert_eq!(shown(&state)[6], ("autostart", false));
     }
 
     /// FR-7, AC-3: the badge and the first item say that there is an update.
@@ -342,15 +353,46 @@ mod tests {
             first(&state),
             ("Update available: v0.5.2 (v0.5.1 → v0.5.2, confirm with: bt update apply)".to_string(), true, true)
         );
-        // Open sessions in the way: how many there are now.
-        state.update = Update::Sessions { version: "0.5.2".into(), alive: 2 };
-        assert_eq!(first(&state), ("Update available: v0.5.2 (v0.5.1 → v0.5.2, end 2 sessions first)".to_string(), true, true));
-        state.update = Update::Sessions { version: "0.5.2".into(), alive: 1 };
-        assert_eq!(first(&state), ("Update available: v0.5.2 (v0.5.1 → v0.5.2, end 1 session first)".to_string(), true, true));
+        // Announced: the same item takes it back.
+        state.update = Update::Announced { version: "0.5.2".into(), seconds: 30 };
+        assert_eq!(first(&state), ("Updating in 30 s — pick to cancel (v0.5.1 → v0.5.2)".to_string(), true, true));
         state.update = Update::Applying("0.5.2".into());
         assert_eq!(first(&state), ("Updating… (v0.5.1 → v0.5.2)".to_string(), false, false));
         state.update = Update::Unavailable;
         assert_eq!(first(&state), ("Check for updates (v0.5.1)".to_string(), false, false));
+    }
+
+    /// Issue #129: applying at once has an item of its own, right under
+    /// the update item — to be picked while an update is offered or
+    /// announced, and at no other time. Open tabs do not change it.
+    #[test]
+    fn applying_at_once_can_be_picked_while_an_update_is_offered() {
+        let mut state = state();
+        let now = |state: &State| {
+            let item = items(state).remove(1);
+            (item.id, item.title, item.enabled)
+        };
+        let item = |enabled| (ItemId::UpdateNow, "Update now, without notice".to_string(), enabled);
+        for (update, enabled) in [
+            (Update::Unavailable, false),
+            (Update::UpToDate, false),
+            (Update::Checking, false),
+            (Update::Latest, false),
+            (Update::Available("0.5.2".into()), true),
+            (Update::Announced { version: "0.5.2".into(), seconds: 30 }, true),
+            // A consent only the command line takes: not from the menu.
+            (Update::Held { version: "0.5.2".into(), why: "needs: bt update apply --accept-store-format".into() }, false),
+            (Update::Applying("0.5.2".into()), false),
+        ] {
+            state.update = update;
+            assert_eq!(now(&state), item(enabled), "{:?}", state.update);
+        }
+        // A change of what is offered is a change of two items, no more.
+        let before = self::state();
+        let mut after = before.clone();
+        after.update = Update::Available("0.5.2".into());
+        let ids: Vec<ItemId> = changes(&items(&before), &items(&after)).into_iter().map(|item| item.id).collect();
+        assert_eq!(ids, [ItemId::Update, ItemId::UpdateNow]);
     }
 
     /// Issue #125: the four states of the item, word for word, with the
@@ -435,7 +477,7 @@ mod tests {
             Update::Checking,
             Update::Available("0.5.2".into()),
             Update::Held { version: "0.5.2".into(), why: "confirm with: bt update apply".into() },
-            Update::Sessions { version: "0.5.2".into(), alive: 2 },
+            Update::Announced { version: "0.5.2".into(), seconds: 30 },
             Update::Applying("0.5.2".into()),
         ] {
             assert_eq!(menu_opened(&other), other);
@@ -465,6 +507,6 @@ mod tests {
         after.serving = false;
         after.update = Update::Available("0.5.2".into());
         let ids: Vec<ItemId> = changes(&items(&before), &items(&after)).into_iter().map(|item| item.id).collect();
-        assert_eq!(ids, [ItemId::Update, ItemId::Open, ItemId::Start, ItemId::Stop, ItemId::Autostart]);
+        assert_eq!(ids, [ItemId::Update, ItemId::UpdateNow, ItemId::Open, ItemId::Start, ItemId::Stop, ItemId::Autostart]);
     }
 }

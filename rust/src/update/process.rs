@@ -167,9 +167,116 @@ pub fn created_at(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
+/// Which processes have a child process right now (BT-004 FR-21): how a
+/// session in which something runs is told from one whose shell waits at
+/// its prompt. Looked up once for all the sessions asked about.
+pub struct Parents {
+    /// Windows and Linux: every process that is some process's parent.
+    /// macOS asks per process instead.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    all: std::collections::HashSet<u32>,
+}
+
+impl Parents {
+    #[cfg(windows)]
+    pub fn now() -> Parents {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+        let mut all = std::collections::HashSet::new();
+        // SAFETY: the snapshot handle is checked and closed; the entry is
+        // plain data with its size set as the call requires.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot != INVALID_HANDLE_VALUE {
+                let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+                while more {
+                    all.insert(entry.th32ParentProcessID);
+                    more = Process32NextW(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+            }
+        }
+        Parents { all }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn now() -> Parents {
+        Parents { all: Default::default() }
+    }
+
+    /// Linux: field 4 of every /proc/<pid>/stat.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn now() -> Parents {
+        let mut all = std::collections::HashSet::new();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+            let Some(end) = stat.rfind(')') else { continue };
+            let mut fields = stat[end + 1..].split_ascii_whitespace();
+            // A child that has ended and is not reaped yet runs nothing.
+            if fields.next() == Some("Z") {
+                continue;
+            }
+            if let Some(parent) = fields.next().and_then(|p| p.parse().ok()) {
+                all.insert(parent);
+            }
+        }
+        Parents { all }
+    }
+
+    /// Whether the process `pid` has a child process. Process 0 is nobody's.
+    #[cfg(not(target_os = "macos"))]
+    pub fn has(&self, pid: u32) -> bool {
+        pid != 0 && self.all.contains(&pid)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn has(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let mut children = [0 as libc::pid_t; 16];
+        // SAFETY: the call writes at most the given number of bytes.
+        let n = unsafe { libc::proc_listchildpids(pid as libc::pid_t, children.as_mut_ptr().cast(), std::mem::size_of_val(&children) as libc::c_int) };
+        n > 0
+    }
+}
+
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+
+    /// BT-004 FR-21: a process with a child is told from one without.
+    #[test]
+    fn a_process_that_has_a_child_is_told_from_one_that_has_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::process::tests::a_child_that_waits", "--nocapture"])
+            .env("BT_TEST_WAITING_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let parents = Parents::now();
+        assert!(parents.has(std::process::id()), "this process has a child");
+        assert!(!parents.has(child.id()), "the child has none");
+        assert!(!parents.has(0) && !parents.has(u32::MAX - 7));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
+
+    /// Not a test of its own: the child of the one above. It stays until
+    /// its input closes.
+    #[test]
+    fn a_child_that_waits() {
+        if std::env::var("BT_TEST_WAITING_CHILD").is_ok() {
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+        }
+    }
 
     #[test]
     fn this_process_is_running_and_a_different_creation_time_is_another_process() {

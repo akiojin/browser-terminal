@@ -3,12 +3,16 @@
 //!
 //! * `update status` — what runs, and how the last update went.
 //! * `update check` — what the channel offers.
-//! * `update apply` — find and stage the new version. If sessions are
-//!   alive it lists them with a ticket and ends with exit code
-//!   [`EXIT_CONFIRM`]; nothing was ended.
-//! * `update apply --end-sessions <ticket>` — go on, ending exactly the
-//!   sessions the ticket was for. An old ticket lists them again. There is
-//!   no `--force`.
+//! * `update apply` — find, stage and apply the new version. Open tabs
+//!   are no reason not to (Issue #129): they come back as open tabs. If
+//!   something runs in a session, the update is announced first and
+//!   applied when the notice is over — `update cancel` stops it.
+//! * `update apply --now` — the same, at once: no notice.
+//! * `update cancel` — take back an update that is announced.
+//! * `update apply --confirm` — for whoever wants to confirm first: find
+//!   and stage, list the sessions with a ticket, and end with exit code
+//!   [`EXIT_CONFIRM`]; nothing was ended. `update apply --end-sessions
+//!   <ticket>` then goes on if the sessions are still the ones listed.
 //! * `--accept-store-format` — the consent an update needs after which the
 //!   previous version cannot read the sessions any more.
 //! * `--config <path>` — the config of the product to ask.
@@ -27,8 +31,8 @@ use super::version::Version;
 use super::{build, local, stage};
 use crate::config::{self, Config};
 
-/// `update apply` found live sessions: they are listed with a ticket, and
-/// nothing was ended.
+/// `update apply --confirm`: the sessions are listed with a ticket, and
+/// nothing was ended. Also: the update needs a consent that was not given.
 pub const EXIT_CONFIRM: i32 = 3;
 /// The update was not applied.
 pub const EXIT_FAILED: i32 = 1;
@@ -39,6 +43,7 @@ enum Verb {
     Status,
     Check,
     Apply,
+    Cancel,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,10 +52,15 @@ struct Command {
     config: Option<PathBuf>,
     ticket: Option<String>,
     accept_store_format: bool,
+    /// `--now`: without the notice.
+    now: bool,
+    /// `--confirm`: list the sessions with a ticket, apply nothing.
+    confirm: bool,
 }
 
-const NO_FORCE: &str =
-    "there is no --force: `update apply` lists the sessions and a ticket; `update apply --end-sessions <ticket>` goes on";
+/// `--force` is not a word here: nothing is forced past the verification
+/// of the release or the final save. What applies at once is `--now`.
+const NO_FORCE: &str = "there is no --force: `update apply --now` applies at once, without the notice";
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let mut it = args.iter();
@@ -58,21 +68,26 @@ fn parse(args: &[String]) -> Result<Command, String> {
         Some("status") => Verb::Status,
         Some("check") => Verb::Check,
         Some("apply") => Verb::Apply,
+        Some("cancel") => Verb::Cancel,
         Some(other) => return Err(format!("unknown update command: {other}")),
-        None => return Err("update needs a command: status, check or apply".to_string()),
+        None => return Err("update needs a command: status, check, apply or cancel".to_string()),
     };
-    let mut command = Command { verb, config: None, ticket: None, accept_store_format: false };
+    let mut command = Command { verb, config: None, ticket: None, accept_store_format: false, now: false, confirm: false };
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
             "--config" => command.config = Some(value()?.into()),
             "--end-sessions" if command.verb == Verb::Apply => command.ticket = Some(value()?),
             "--accept-store-format" if command.verb == Verb::Apply => command.accept_store_format = true,
-            // Said on purpose: ending sessions takes the ticket that
-            // names them.
+            "--now" if command.verb == Verb::Apply => command.now = true,
+            "--confirm" if command.verb == Verb::Apply => command.confirm = true,
             "--force" | "-f" => return Err(NO_FORCE.to_string()),
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    // A ticket is a confirmation; `--now` asks for none.
+    if command.now && (command.confirm || command.ticket.is_some()) {
+        return Err("--now applies at once; it goes with neither --confirm nor --end-sessions".to_string());
     }
     Ok(command)
 }
@@ -106,9 +121,37 @@ fn report(verb: &Verb, status: u16, answer: &Value, own_session: Option<&str>) -
         (_, "up_to_date") => (vec![format!("v{version} is up to date")], 0),
         (_, "available") => (vec![format!("v{version} is available")], 0),
         (_, "refused") => (vec![format!("v{version} is not applied: {error}")], EXIT_FAILED),
-        (_, "handing_over") => {
-            (vec![format!("updating to v{version}: the sessions are saved and the new version is taking over")], 0)
+        (_, "handing_over") => (
+            vec![format!("updating to v{version}: the sessions are saved and the new version is taking over; the open tabs come back as open tabs")],
+            0,
+        ),
+        (_, "announced") => {
+            let seconds = answer.get("seconds").and_then(Value::as_u64).unwrap_or_default();
+            let busy: Vec<&Value> = answer.get("busy").and_then(Value::as_array).into_iter().flatten().collect();
+            let mut lines = vec![if is_true(answer, "already") {
+                format!("v{version} is announced already: it is applied in {seconds} seconds.")
+            } else {
+                format!("v{version} is staged, and announced to the open pages: it is applied in {seconds} seconds.")
+            }];
+            if !busy.is_empty() {
+                let (n, sessions) = (busy.len(), if busy.len() == 1 { "session" } else { "sessions" });
+                lines.push(format!("Something runs in {n} {sessions}; it ends with the update. Every open tab comes back as an open tab, with a fresh shell:"));
+                lines.extend(busy.iter().map(|session| format!("  {}  {}", text(session, "id"), text(session, "name"))));
+            }
+            lines.push("To stop it:        browser-terminal update cancel".to_string());
+            lines.push("To apply at once:  browser-terminal update apply --now".to_string());
+            (lines, 0)
         }
+        (_, "cancelled") => (vec![format!("the update to v{version} is cancelled; nothing was ended (v{version} stays staged)")], 0),
+        (_, "nothing_announced") => (vec!["no update is announced: there is nothing to cancel".to_string()], 0),
+        (_, "needs_consent") => (
+            vec![
+                format!("v{version} is staged and not applied."),
+                "After this update the previous version cannot read the sessions any more: there is no way back with the sessions intact.".to_string(),
+                "Applying needs --accept-store-format.".to_string(),
+            ],
+            EXIT_CONFIRM,
+        ),
         (_, "confirm") => {
             let ticket = answer.get("ticket").cloned().unwrap_or(Value::Null);
             let mut lines = Vec::new();
@@ -204,7 +247,15 @@ fn run(command: &Command) -> (Vec<String>, i32) {
     let (method, path, body, timeout) = match command.verb {
         Verb::Status => ("GET", "/update/status", None, Duration::from_secs(10)),
         Verb::Check => ("POST", "/update/check", Some(json!({})), Duration::from_secs(120)),
-        Verb::Apply => ("POST", "/update/apply", Some(json!({})), Duration::from_secs(600)),
+        // The confirmation, for whoever asks for one: what there is to
+        // confirm first (`{}`).
+        Verb::Apply if command.confirm || command.ticket.is_some() => ("POST", "/update/apply", Some(json!({})), Duration::from_secs(600)),
+        Verb::Apply => {
+            let mode = if command.now { "now" } else { "apply" };
+            let body = json!({ "mode": mode, "own_session": own_session, "accept_store_format": command.accept_store_format });
+            ("POST", "/update/apply", Some(body), Duration::from_secs(600))
+        }
+        Verb::Cancel => ("POST", "/update/cancel", Some(json!({})), Duration::from_secs(30)),
     };
     let first = match ask(&cfg, method, path, body.as_ref(), timeout) {
         Ok(reply) => reply,
@@ -215,14 +266,10 @@ fn run(command: &Command) -> (Vec<String>, i32) {
     if command.verb != Verb::Apply || text(&answer, "state") != "confirm" {
         return report(&command.verb, first.status, &answer, own_session);
     }
-    // There is something to confirm. Without live sessions there is no
-    // question to ask (BT-004 FR-14): the ticket goes straight back. With
-    // live sessions, only a ticket given on the command line goes on.
-    let needs_confirmation = answer.pointer("/ticket/needs_confirmation") != Some(&Value::Bool(false));
-    let ticket = match (&command.ticket, needs_confirmation) {
-        (Some(ticket), _) => ticket.clone(),
-        (None, false) => text(&answer["ticket"], "token"),
-        (None, true) => return report(&command.verb, first.status, &answer, own_session),
+    // `--confirm` stops here: the sessions and the ticket are listed.
+    // Only a ticket given on the command line goes on.
+    let Some(ticket) = command.ticket.clone() else {
+        return report(&command.verb, first.status, &answer, own_session);
     };
     if is_true(&answer, "fallback_stops") && !command.accept_store_format {
         return report(&command.verb, first.status, &answer, own_session);
@@ -262,20 +309,69 @@ mod tests {
         text.split_whitespace().map(String::from).collect()
     }
 
-    /// BT-004 FR-17, FR-18.
+    /// BT-004 FR-17, FR-18, FR-22, FR-24.
     #[test]
-    fn apply_takes_a_ticket_and_there_is_no_force() {
-        assert_eq!(parse(&args("apply")), Ok(Command { verb: Verb::Apply, config: None, ticket: None, accept_store_format: false }));
+    fn apply_needs_no_ticket_takes_one_and_has_a_word_for_at_once() {
+        let plain = Command { verb: Verb::Apply, config: None, ticket: None, accept_store_format: false, now: false, confirm: false };
+        assert_eq!(parse(&args("apply")), Ok(plain));
+        assert_eq!(parse(&args("apply --now")).map(|c| (c.now, c.confirm, c.ticket)), Ok((true, false, None)));
+        assert_eq!(parse(&args("apply --confirm")).map(|c| (c.now, c.confirm, c.ticket)), Ok((false, true, None)));
+        assert_eq!(parse(&args("cancel --config c.toml")).map(|c| (c.verb, c.config)), Ok((Verb::Cancel, Some("c.toml".into()))));
         assert_eq!(
             parse(&args("apply --end-sessions boot.7 --accept-store-format --config c.toml")),
-            Ok(Command { verb: Verb::Apply, config: Some("c.toml".into()), ticket: Some("boot.7".into()), accept_store_format: true })
+            Ok(Command { verb: Verb::Apply, config: Some("c.toml".into()), ticket: Some("boot.7".into()), accept_store_format: true, now: false, confirm: false })
         );
+        // "Force" is not the word: nothing is forced past the verification.
         for forced in ["apply --force", "apply -f", "check --force"] {
-            assert!(parse(&args(forced)).unwrap_err().contains("there is no --force"), "{forced}");
+            let said = parse(&args(forced)).unwrap_err();
+            assert!(said.contains("there is no --force") && said.contains("update apply --now"), "{forced}: {said}");
         }
-        for bad in ["", "install", "apply --end-sessions", "status --end-sessions t", "check --accept-store-format", "apply extra"] {
+        for bad in [
+            "",
+            "install",
+            "apply --end-sessions",
+            "status --end-sessions t",
+            "check --accept-store-format",
+            "apply extra",
+            "check --now",
+            "cancel --now",
+            "apply --now --confirm",
+            "apply --now --end-sessions boot.7",
+        ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// BT-004 FR-23, FR-24: what is said when an update is announced —
+    /// who is concerned, how it is stopped, how it is applied at once.
+    #[test]
+    fn an_announced_update_says_how_to_stop_it_and_how_to_apply_it_at_once() {
+        let answer = json!({ "state": "announced", "version": "0.5.2", "seconds": 30,
+            "busy": [{ "id": "aaaa1111", "name": "build" }, { "id": "bbbb2222", "name": "agent" }] });
+        let (lines, code) = report(&Verb::Apply, 200, &answer, None);
+        let all = lines.join("\n");
+        assert_eq!(code, 0, "{all}");
+        assert!(all.contains("applied in 30 seconds") && all.contains("Something runs in 2 sessions"), "{all}");
+        assert!(all.contains("aaaa1111  build") && all.contains("bbbb2222  agent"), "{all}");
+        assert!(all.contains("browser-terminal update cancel") && all.contains("browser-terminal update apply --now"), "{all}");
+        assert!(!all.contains("--end-sessions") && !all.contains("ticket"), "{all}");
+        let again = report(&Verb::Apply, 200, &json!({ "state": "announced", "version": "0.5.2", "seconds": 12, "busy": [], "already": true }), None).0;
+        assert_eq!(again[0], "v0.5.2 is announced already: it is applied in 12 seconds.");
+
+        let line = |verb: Verb, answer: Value| {
+            let (lines, code) = report(&verb, 200, &answer, None);
+            (lines.join(" | "), code)
+        };
+        assert_eq!(
+            line(Verb::Cancel, json!({ "state": "cancelled", "version": "0.5.2" })),
+            ("the update to v0.5.2 is cancelled; nothing was ended (v0.5.2 stays staged)".into(), 0)
+        );
+        assert_eq!(line(Verb::Cancel, json!({ "state": "nothing_announced" })), ("no update is announced: there is nothing to cancel".into(), 0));
+        assert_eq!(line(Verb::Cancel, json!({ "state": "busy", "error": "an update is already being applied" })).1, EXIT_FAILED);
+        // BT-002 FR-15: the consent that is about the way back stays.
+        let (said, code) = line(Verb::Apply, json!({ "state": "needs_consent", "version": "0.5.2", "fallback_stops": true }));
+        assert!(said.contains("there is no way back with the sessions intact") && said.contains("--accept-store-format"), "{said}");
+        assert_eq!(code, EXIT_CONFIRM);
     }
 
     fn confirm(sessions: Value, fallback_stops: bool, changed: bool) -> Value {

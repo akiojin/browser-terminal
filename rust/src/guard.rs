@@ -26,6 +26,9 @@ pub struct TicketSession {
     /// Whether the working directory is being tracked (a shell that
     /// reports it). If not, the restored session starts where it started.
     pub cwd_tracked: bool,
+    /// Something runs in it: its shell has a child process (FR-21). The
+    /// update is not held back for it; it is what the notice is for.
+    pub busy: bool,
 }
 
 /// What a request to apply is answered with (FR-5).
@@ -48,6 +51,14 @@ impl Ticket {
     /// a session born in between still asks.
     pub fn needs_confirmation(&self) -> bool {
         self.alive().next().is_some()
+    }
+
+    /// The sessions in which something runs, other than `own_session`
+    /// (the one the request was made from: whoever asks from inside a
+    /// session knows about it — and the command that asks is itself a
+    /// process running there).
+    pub fn busy(&self, own_session: Option<&str>) -> Vec<&TicketSession> {
+        self.alive().filter(|s| s.busy && own_session != Some(s.id.as_str())).collect()
     }
 
     /// The part that is compared, as one word for a command line
@@ -216,6 +227,16 @@ impl Guard {
         Proceed::Quiescing
     }
 
+    /// Going on without a ticket (FR-22): whatever sessions there are now
+    /// are the ones that are saved and restored. Nothing is compared.
+    pub fn proceed_now(&mut self) -> Proceed {
+        if self.state != State::Running {
+            return Proceed::AlreadyUnderWay;
+        }
+        self.state = State::Quiescing;
+        Proceed::Quiescing
+    }
+
     /// The result of the final save that Quiescing started (FR-11, FR-12).
     /// Outside Quiescing there is no final save to report; nothing changes.
     pub fn final_save(&mut self, saved: bool) -> Option<FinalSave> {
@@ -244,7 +265,7 @@ mod tests {
     use super::*;
 
     fn session(id: &str, name: &str, alive: bool, cwd_tracked: bool) -> TicketSession {
-        TicketSession { id: id.into(), name: name.into(), alive, cwd_tracked }
+        TicketSession { id: id.into(), name: name.into(), alive, cwd_tracked, busy: false }
     }
 
     fn two_alive() -> Vec<TicketSession> {
