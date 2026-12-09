@@ -456,6 +456,21 @@ fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// The directory of the histories: the owner's alone, as the files are.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(dir) = fs::File::open(dir) {
@@ -588,7 +603,7 @@ impl Writer {
 
     /// Write `snapshot`: the histories first, then the index.
     pub fn save(&mut self, snapshot: &Snapshot) -> io::Result<Saved> {
-        fs::create_dir_all(&self.dir)?;
+        create_private_dir(&self.dir)?;
         let mut saved = Saved::default();
         let mut failed: Option<io::Error> = None;
         let mut sessions = Vec::with_capacity(snapshot.open.len());
