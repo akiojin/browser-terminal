@@ -30,7 +30,7 @@ use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS,
 };
-use crate::scrollback::{retain_in_place, trim_scrollback};
+use crate::scrollback::{trim_scrollback, History};
 use crate::stages;
 use crate::store::{self, PastRecord, Record, StoreReading};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
@@ -359,10 +359,7 @@ struct Session {
     osc7: Osc7Tracker,
     /// The history that is KEPT (BT-003 FR-37): what the store gets and
     /// what the transcript was made of. A replay is cut from it anew.
-    scrollback: Vec<u8>,
-    /// Below this length of `scrollback` its cut does not move
-    /// ([`retain_in_place`]); 0: not known.
-    scrollback_held_to: usize,
+    scrollback: History,
     clients: Vec<(u64, ClientTx)>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
@@ -396,7 +393,7 @@ impl Session {
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
             alive: self.alive || self.stopped_by_product,
-            scrollback: self.scrollback.clone(),
+            scrollback: self.scrollback.to_vec(),
         }
     }
 
@@ -664,7 +661,7 @@ impl Core {
                     // What follows is a new shell's output: say so, in the
                     // history and to the pages that are attached.
                     let suffix = restore_suffix(&session.scrollback);
-                    session.scrollback.extend_from_slice(&suffix);
+                    session.scrollback.append_marker(&suffix);
                     session.transcript.feed(&suffix, cap.saturating_mul(4));
                     session.restored_replay = true;
                     // The next attach is a restored session's first one:
@@ -899,8 +896,7 @@ impl Core {
             pty,
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
-            scrollback: Vec::new(),
-            scrollback_held_to: 0,
+            scrollback: History::default(),
             clients: Vec::new(),
             restored_pending_seal: false,
             restored_replay: false,
@@ -916,7 +912,9 @@ impl Core {
             let mut sb = restored.scrollback;
             let suffix = (restored.marker)(&sb);
             sb.extend_from_slice(&suffix);
-            session.scrollback = stages::startup_timed("restore_cut", || cap_persist_scrollback(sb));
+            // (The marker is its end: nothing of it has to be read to
+            // know where the next output starts.)
+            session.scrollback = History::ending_on_the_main_screen(stages::startup_timed("restore_cut", || cap_persist_scrollback(sb)));
             // A live restored session's marker sits at the end of the
             // replay, where the fresh shell's ConPTY resize repaint would
             // overwrite it; the first attach is told to seal the replay
@@ -1091,10 +1089,9 @@ impl Core {
                 session.broadcast(&msg);
             }
         }
-        session.scrollback.extend_from_slice(&data);
-        if session.scrollback.len() > cap && session.scrollback.len() >= session.scrollback_held_to {
-            session.scrollback_held_to = retain_in_place(&mut session.scrollback, cap);
-        }
+        // What is kept of it (BT-003 FR-37), found from the new bytes:
+        // the history is not read again (Issue #124).
+        session.scrollback.push(&data, cap);
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
         session.touch();
@@ -1134,7 +1131,7 @@ impl Core {
         }
         self.guard.process_exited();
         let session = &mut self.sessions[index];
-        session.scrollback.extend_from_slice(EXIT_NOTE);
+        session.scrollback.append(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
         self.close_tab(index, ClosedBy::Exit);
     }
@@ -1191,7 +1188,7 @@ impl Core {
             created_at: session.created_at.clone(),
             last_active_at: session.last_active.map(rfc3339),
             closed_at: now_rfc3339(),
-            scrollback: cap_persist_scrollback(std::mem::take(&mut session.scrollback)),
+            scrollback: cap_persist_scrollback(session.scrollback.take()),
         }));
         // At once: after a restart this session must be a past session,
         // not a tab again.
@@ -3888,7 +3885,7 @@ mod tests {
         assert!(kept.starts_with(b"\x1b[?1049h") && kept.ends_with(&[b'y'; 63]), "one byte short: the span is kept ({} bytes)", kept.len());
         rig.output(0, b"y");
         let kept = &rig.core.sessions[0].scrollback;
-        assert!(kept == &[b'y'; 64], "the cap is full: the span is gone ({} bytes kept)", kept.len());
+        assert!(kept[..] == [b'y'; 64], "the cap is full: the span is gone ({} bytes kept)", kept.len());
     }
 
     #[test]

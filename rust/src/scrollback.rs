@@ -195,8 +195,13 @@ pub struct Kept {
 /// a restore marker leaves the alt screen, so a session that was restored
 /// while a full-screen program ran lost all of its history (Issue #110).
 pub fn retain_cut(buf: &[u8], cap: usize) -> Kept {
+    retain_cut_looking(buf, cap).0
+}
+
+/// [`retain_cut`], and how many bytes of `buf` it looked at.
+fn retain_cut_looking(buf: &[u8], cap: usize) -> (Kept, usize) {
     if buf.len() <= cap {
-        return Kept { offset: 0, held_until: None };
+        return (Kept { offset: 0, held_until: None }, 0);
     }
     let target = buf.len() - cap;
     let mut st = Scanner::new();
@@ -208,18 +213,20 @@ pub fn retain_cut(buf: &[u8], cap: usize) -> Kept {
                 if let Some(entry) = st.alt_entry_start.filter(|&entry| entry <= target) {
                     // Where this span ends, if it does.
                     let mut held_until = None;
+                    let mut looked = buf.len();
                     for (j, &b) in buf.iter().enumerate().skip(i) {
                         st.feed(b, j);
                         if !st.alt {
                             held_until = Some(j + 1);
+                            looked = j + 1;
                             break;
                         }
                     }
-                    return Kept { offset: entry, held_until };
+                    return (Kept { offset: entry, held_until }, looked);
                 }
             }
             if st.state == State::Ground && !st.alt && starts_char(b) {
-                return Kept { offset: i, held_until: None };
+                return (Kept { offset: i, held_until: None }, i);
             }
         }
         st.feed(b, i);
@@ -229,11 +236,11 @@ pub fn retain_cut(buf: &[u8], cap: usize) -> Kept {
     // `scrollback_cut_offset`.
     if st.alt {
         if let Some(entry) = st.alt_entry_start {
-            return Kept { offset: entry, held_until: None };
+            return (Kept { offset: entry, held_until: None }, buf.len());
         }
     }
     // (As in `scrollback_cut_offset`: a single unbroken sequence.)
-    Kept { offset: (target..buf.len()).find(|&i| starts_char(buf[i])).unwrap_or(target), held_until: None }
+    (Kept { offset: (target..buf.len()).find(|&i| starts_char(buf[i])).unwrap_or(target), held_until: None }, buf.len())
 }
 
 /// The tail of `buf` that is kept ([`retain_cut`]).
@@ -251,6 +258,136 @@ pub fn retain_in_place(buf: &mut Vec<u8>, cap: usize) -> usize {
         buf.drain(..kept.offset);
     }
     kept.held_until.map_or(0, |end| end - kept.offset + cap)
+}
+
+/// A session's history as its output arrives: what is kept of it
+/// ([`retain_cut`], BT-003 FR-37), found without reading it again.
+///
+/// The cut of what is kept depends on where in the stream the parser
+/// would be, and finding that out from the bytes alone means reading
+/// them from the start. Done on every piece of output, that is the
+/// square of a history that cannot be cut — a full-screen program that
+/// keeps running is kept from its entry (Issue #124: at 30 MB the product
+/// no longer answered). So the parser's state at the END of the history
+/// is carried along and fed the new bytes only; inside an open alt-screen
+/// span whose entry is at or before the target the cut is that entry, and
+/// nothing is read. Every other case is [`retain_cut`] itself, which
+/// reads up to the cut it finds — a piece of output's length, for a
+/// history of plain lines.
+///
+/// Bytes cut off the front are not moved out at once (moving the rest
+/// down on every piece of output is the same square, with a large
+/// `scrollback_bytes`): the history is `buf[start..]`, and the dead front
+/// is closed up once it is half as long as what lives.
+pub struct History {
+    buf: Vec<u8>,
+    /// `buf[start..]` is the history.
+    start: usize,
+    /// How many bytes were ever cut off the front: the offset, in the
+    /// stream this history has seen, of its first byte.
+    base: usize,
+    /// The parser after the history's last byte; its offsets count in
+    /// the stream (see `base`).
+    end: Scanner,
+    /// Below this length the cut does not move (a closed span's entry,
+    /// [`Kept::held_until`]); 0: not known.
+    held_to: usize,
+    /// How many bytes were looked at to find cuts (not counting the new
+    /// bytes, each of which is fed once).
+    looked: u64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, looked: 0 }
+    }
+}
+
+impl std::ops::Deref for History {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+}
+
+impl History {
+    /// A history that was read from the store and had its marker put
+    /// after it: the marker leaves the alt screen and ends on a line's
+    /// end, so the parser's state after it is the one it starts in —
+    /// known without reading `bytes`.
+    pub fn ending_on_the_main_screen(bytes: Vec<u8>) -> Self {
+        History { buf: bytes, ..History::default() }
+    }
+
+    /// `data` after the history, which is not cut.
+    pub fn append(&mut self, data: &[u8]) {
+        let at = self.base + self.len();
+        for (i, &b) in data.iter().enumerate() {
+            self.end.feed(b, at + i);
+        }
+        self.buf.extend_from_slice(data);
+    }
+
+    /// A restore marker after the history (see
+    /// [`History::ending_on_the_main_screen`]).
+    pub fn append_marker(&mut self, marker: &[u8]) {
+        self.buf.extend_from_slice(marker);
+        self.end = Scanner::new();
+    }
+
+    /// `data` after the history, and the history cut to what is kept
+    /// under `cap`.
+    pub fn push(&mut self, data: &[u8], cap: usize) {
+        self.append(data);
+        let len = self.len();
+        if len <= cap {
+            return;
+        }
+        // Inside a span that is open, entered at or before the target:
+        // the cut is its entry ([`retain_cut`] reads up to the target to
+        // find the same).
+        if let Some(entry) = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base) {
+            let entry = entry - self.base;
+            if entry <= len - cap {
+                self.drop_front(entry);
+                self.held_to = 0;
+                return;
+            }
+        }
+        if len >= self.held_to {
+            let (kept, looked) = retain_cut_looking(self, cap);
+            self.looked += looked as u64;
+            self.drop_front(kept.offset);
+            self.held_to = kept.held_until.map_or(0, |end| end - kept.offset + cap);
+        }
+    }
+
+    /// The history, taken out; nothing is left.
+    pub fn take(&mut self) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.drain(..self.start);
+        *self = History::default();
+        buf
+    }
+
+    /// How many bytes were looked at to find cuts.
+    pub fn looked(&self) -> u64 {
+        self.looked
+    }
+
+    fn drop_front(&mut self, n: usize) {
+        self.start += n;
+        self.base += n;
+        let live = self.buf.len() - self.start;
+        if self.start > 0 && self.start >= live / 2 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+            // (A long span that went: its room is given back.)
+            if self.buf.capacity() > 4 * live.max(4096) {
+                self.buf.shrink_to(2 * live);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -367,6 +504,110 @@ mod tests {
         buf.push(b'y');
         assert_eq!(buf.len(), moves_at);
         assert_eq!(retain_cut(&buf, 64).offset, span, "at that length the span goes");
+    }
+
+    /// What a full-screen program writes: positioned lines, frame after
+    /// frame, never leaving the alt screen.
+    fn frames(bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut n = 0;
+        while out.len() < bytes {
+            n += 1;
+            for row in 1..=30 {
+                out.extend_from_slice(format!("\x1b[{row};1H\x1b[2K\x1b[36m{n:06}\x1b[0m working on step {row}").as_bytes());
+            }
+        }
+        out
+    }
+
+    /// Issue #124: the product read a full-screen program's whole history
+    /// again on every piece of its output.
+    #[test]
+    fn inside_an_open_alt_screen_span_nothing_is_read_again() {
+        let cap = 64 * 1024;
+        let mut history = History::default();
+        history.push(b"shell$ app\r\n\x1b[?1049h\x1b[H\x1b[2J", cap);
+        let output = frames(4 * 1024 * 1024);
+        for piece in output.chunks(1900) {
+            history.push(piece, cap);
+        }
+        // Kept from the entry on, as before.
+        assert!(history.starts_with(b"\x1b[?1049h") && history.ends_with(&output[output.len() - 100..]), "{} bytes", history.len());
+        assert_eq!(history.len(), "\x1b[?1049h\x1b[H\x1b[2J".len() + output.len());
+        // Looked at: no more than what the cap holds, once — not 4 MiB a
+        // couple of thousand times over.
+        assert!(history.looked() <= 2 * cap as u64, "{} bytes were looked at for {} of output", history.looked(), output.len());
+    }
+
+    /// Whatever the pieces the output comes in, what is kept is what
+    /// [`retain_cut`] keeps of the whole.
+    #[test]
+    fn a_history_keeps_what_the_cut_of_the_whole_keeps() {
+        let cap = 600;
+        let mut stream = Vec::new();
+        stream.extend_from_slice("shell$ ls\r\nreadme 日本語.txt\r\n".repeat(30).as_bytes());
+        stream.extend_from_slice(b"shell$ app\r\n\x1b[?1049h");
+        stream.extend_from_slice(&frames(3000));
+        stream.extend_from_slice(b"\x1b[?1049l\x1b]0;title\x07shell$ ");
+        stream.extend_from_slice("echo \x1b[31mred\x1b[0m 日本語\r\n".repeat(40).as_bytes());
+        stream.extend_from_slice(b"\x1b[?1049h");
+        stream.extend_from_slice(&frames(2000));
+        for piece in [1usize, 7, 64, 1000] {
+            let mut history = History::default();
+            let mut whole: Vec<u8> = Vec::new();
+            for chunk in stream.chunks(piece) {
+                history.push(chunk, cap);
+                // The product's rule, on everything that was kept so far
+                // and the new piece.
+                whole.extend_from_slice(chunk);
+                let held = whole.len();
+                let cut = if held > cap { retain_cut(&whole, cap).offset } else { 0 };
+                let _ = held;
+                // (A held closed span: the cut of the whole is at its
+                // entry too, so cutting every time changes nothing.)
+                whole.drain(..cut);
+                assert!(&history[..] == &whole[..], "pieces of {piece}: {} kept, {} expected", history.len(), whole.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_history_closes_up_its_front_without_moving_the_rest_every_time() {
+        let cap = 1 << 20;
+        let mut history = History::default();
+        let line = b"0001234 compiling module::path::item\r\n";
+        for _ in 0..(3 * cap / line.len()) {
+            history.push(line, cap);
+        }
+        assert_eq!(history.len(), cap);
+        assert!(history.ends_with(line));
+        // Found by reading the new bytes' length each time, no more.
+        assert!(history.looked() <= 4 * cap as u64, "{} bytes were looked at", history.looked());
+        // What was taken out is the history, from its first byte.
+        let len = history.len();
+        let taken = history.take();
+        assert_eq!((taken.len(), history.len()), (len, 0));
+        assert!(taken.ends_with(line));
+    }
+
+    #[test]
+    fn a_marker_after_a_stored_history_ends_on_the_main_screen() {
+        // The store's history ends inside the alt screen; the marker
+        // leaves it. What the new shell writes is cut as plain output.
+        let cap = 64;
+        let mut stored = b"\x1b[?1049h".to_vec();
+        stored.extend_from_slice(&frames(500));
+        let span = stored.len();
+        stored.extend_from_slice(b"\x07\x1b\\\x1b[?1049l--- restored ---\r\n");
+        let marked = stored.len();
+        let mut history = History::ending_on_the_main_screen(stored);
+        // (The span's exit is inside the marker: the cap is counted from there.)
+        let after_exit = marked - (span + "\x07\x1b\\\x1b[?1049l".len());
+        let short = cap - after_exit - 1;
+        history.push(&vec![b'y'; short], cap);
+        assert_eq!(history.len(), marked + short, "one byte short of the cap after the exit: the closed span is held");
+        history.push(b"y", cap);
+        assert_eq!(history.len(), cap, "the cap is full after the exit: the span is gone");
     }
 
     #[test]
