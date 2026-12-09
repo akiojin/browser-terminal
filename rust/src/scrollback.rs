@@ -248,18 +248,6 @@ pub fn retain_scrollback(buf: &[u8], cap: usize) -> &[u8] {
     &buf[retain_cut(buf, cap).offset..]
 }
 
-/// [`retain_cut`] on the live per-session buffer. Returns the length at
-/// which the cut moves next (0: unknown, look again): with the cut held
-/// at a closed span's entry, every look at a shorter buffer would scan
-/// the whole of it to find the same place.
-pub fn retain_in_place(buf: &mut Vec<u8>, cap: usize) -> usize {
-    let kept = retain_cut(buf, cap);
-    if kept.offset > 0 {
-        buf.drain(..kept.offset);
-    }
-    kept.held_until.map_or(0, |end| end - kept.offset + cap)
-}
-
 /// A session's history as its output arrives: what is kept of it
 /// ([`retain_cut`], BT-003 FR-37), found without reading it again.
 ///
@@ -360,6 +348,21 @@ impl History {
             self.drop_front(kept.offset);
             self.held_to = kept.held_until.map_or(0, |end| end - kept.offset + cap);
         }
+    }
+
+    /// What a page is sent of the history ([`trim_scrollback`], BT-003
+    /// FR-41). Inside an open span entered at or before the target that
+    /// is the span from its entry — known without reading the history.
+    pub fn replay(&self, cap: usize) -> &[u8] {
+        if self.len() > cap {
+            if let Some(entry) = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base) {
+                let entry = entry - self.base;
+                if entry <= self.len() - cap {
+                    return &self[entry..];
+                }
+            }
+        }
+        trim_scrollback(self, cap)
     }
 
     /// The history, taken out; nothing is left.
@@ -490,20 +493,24 @@ mod tests {
 
     #[test]
     fn the_live_buffer_may_grow_to_one_byte_short_of_where_the_span_goes() {
-        // `retain_in_place` names the length AT which the cut moves: one
-        // byte less is held, that length is not.
+        // A history knows the length AT which the cut moves: one byte
+        // less is held — and not looked at again —, that length is not.
         let frames = "\x1b[3;9Hworking ".repeat(40);
         let closed = format!("shell$ app\r\n\x1b[?1049h{frames}\x1b[?1049l");
-        let mut buf = b(&format!("{closed}{}", "y".repeat(10)));
-        let moves_at = retain_in_place(&mut buf, 64);
+        let mut history = History::default();
+        history.push(&b(&format!("{closed}{}", "y".repeat(10))), 64);
         let span = closed.len() - "shell$ app\r\n".len();
-        assert_eq!(buf.len(), span + 10);
-        assert_eq!(moves_at, span + 64);
-        buf.extend(std::iter::repeat(b'y').take(moves_at - 1 - buf.len()));
-        assert_eq!(retain_cut(&buf, 64).offset, 0, "one byte short: nothing is cut");
-        buf.push(b'y');
-        assert_eq!(buf.len(), moves_at);
-        assert_eq!(retain_cut(&buf, 64).offset, span, "at that length the span goes");
+        assert_eq!(history.len(), span + 10);
+        let looked = history.looked();
+        let moves_at = span + 64;
+        for _ in 0..(moves_at - 1 - history.len()) {
+            history.push(b"y", 64);
+        }
+        assert_eq!(history.len(), moves_at - 1, "one byte short: nothing is cut");
+        assert_eq!(history.looked(), looked, "and nothing was read to know it");
+        assert_eq!(retain_cut(&history, 64).offset, 0);
+        history.push(b"y", 64);
+        assert_eq!(history.len(), 64, "at that length the span goes");
     }
 
     /// What a full-screen program writes: positioned lines, frame after
@@ -560,13 +567,12 @@ mod tests {
                 // The product's rule, on everything that was kept so far
                 // and the new piece.
                 whole.extend_from_slice(chunk);
-                let held = whole.len();
-                let cut = if held > cap { retain_cut(&whole, cap).offset } else { 0 };
-                let _ = held;
+                let cut = retain_cut(&whole, cap).offset;
                 // (A held closed span: the cut of the whole is at its
                 // entry too, so cutting every time changes nothing.)
                 whole.drain(..cut);
                 assert!(&history[..] == &whole[..], "pieces of {piece}: {} kept, {} expected", history.len(), whole.len());
+                assert!(history.replay(cap) == trim_scrollback(&whole, cap), "pieces of {piece}: the replay of {} bytes", whole.len());
             }
         }
     }
