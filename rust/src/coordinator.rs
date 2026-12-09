@@ -2788,6 +2788,71 @@ mod tests {
         assert_eq!(p.saved()[0].scrollback.len(), rig.core.sessions[0].scrollback.len());
     }
 
+    /// Issue #140: the hello says where in the session's stream the
+    /// replay begins, and from where on the store has the history. What
+    /// lies between the two is what a page can ask for — and what the
+    /// store gives it, in parts that join the replay without a seam.
+    #[test]
+    fn the_hello_says_where_the_replay_begins_and_the_store_gives_what_lies_before() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let mut all = Vec::new();
+        for n in 0..(3u32 << 15) {
+            let line = format!("line {n:08} of the output 0123456\r\n"); // 32 bytes
+            rig.output(0, line.as_bytes());
+            all.extend_from_slice(line.as_bytes());
+        }
+        rig.core.rename(&a.session(), Some("saved".into()));
+        p.disk.flush();
+        let mut page = rig.attach_to(&a.session());
+        let msgs = page.drain();
+        let hello = text_json(&msgs[0]);
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("the replay") };
+        let from = hello["replay_from"].as_u64().unwrap();
+        assert_eq!(from as usize, all.len() - replay.len());
+        assert_eq!(hello["history_from"], 0);
+        // What reading the older part takes, and the parts down to the
+        // stream's first byte: with the replay they are the output.
+        let mut before = from;
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let view = rig.core.older(&a.session(), before).expect("a session with a store");
+            let part = split::read_older(&view.history, &a.session(), before, 1 << 20, view.cap, (view.memory_from, &view.memory)).unwrap();
+            before = part.from;
+            parts.push(part.bytes);
+            if !part.more {
+                break;
+            }
+        }
+        assert!(parts.len() >= 2 && before == 0, "{} parts down to {before}", parts.len());
+        parts.reverse();
+        assert!([parts.concat(), replay.clone()].concat() == all);
+        // Output that no save has brought yet is read from memory.
+        rig.output(0, b"not saved yet\r\n");
+        let end = (all.len() + 15) as u64;
+        let view = rig.core.older(&a.session(), end).unwrap();
+        let part = split::read_older(&view.history, &a.session(), end, 64, view.cap, (view.memory_from, &view.memory)).unwrap();
+        assert!(part.bytes.ends_with(b"not saved yet\r\n"), "{:?}", String::from_utf8_lossy(&part.bytes));
+        assert!(rig.core.older("nobody", 1).is_none());
+    }
+
+    /// With no store there is nothing older than the replay: the two
+    /// places are the same, and nothing can be asked for.
+    #[test]
+    fn without_a_store_the_history_begins_where_the_replay_does() {
+        let mut rig = rig();
+        let a = rig.attach_new();
+        for _ in 0..(3u32 << 15) {
+            rig.output(0, b"line of the output 0123456789ab\r\n");
+        }
+        let mut page = rig.attach_to(&a.session());
+        let hello = text_json(&page.drain()[0]);
+        assert!(hello["replay_from"].as_u64().unwrap() > 0);
+        assert_eq!(hello["history_from"], hello["replay_from"]);
+        assert!(rig.core.older(&a.session(), 100).is_none());
+    }
+
     /// With no store, nothing is held for a save that never comes.
     #[test]
     fn without_a_store_what_memory_lets_go_is_gone() {
