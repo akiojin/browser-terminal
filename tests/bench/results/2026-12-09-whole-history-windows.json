@@ -1,0 +1,715 @@
+{
+  "measured_at": "2026-12-09T08:14:13.638Z",
+  "runs": 5,
+  "environment": {
+    "os": "Windows_NT 10.0.26300 x64",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "cores": 32,
+    "memory_gb": 128,
+    "node": "v24.11.0",
+    "server": "browser-terminal 0.5.1 (unknown, x86_64-pc-windows-msvc)",
+    "server_program": "release"
+  },
+  "startup": [],
+  "replay": [],
+  "printing": [],
+  "restore": [],
+  "whole": [
+    {
+      "scenario": "whole history 1 MB",
+      "history_file_bytes": 1048663,
+      "read_at_start_bytes": 262119,
+      "runs": [
+        {
+          "spawn_to_listening_ms": 54.6,
+          "spawn_to_ready_ms": 117.8,
+          "startup": {
+            "at_config_loaded_ms": 8.65,
+            "store_split_read_ms": 12.737,
+            "at_store_planned_ms": 21.529,
+            "at_bound_ms": 25.971,
+            "restore_shells_ms": 60.77,
+            "restore_cut_ms": 0.025,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.806,
+            "restore_ms": 62.729,
+            "at_restored_ms": 88.925
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 453,
+            "write_ms": 5.711
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 456,
+            "write_ms": 3.824
+          },
+          "peak_memory_mb": 18,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 786842,
+            "end": 1048986
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.1,
+          "spawn_to_ready_ms": 74.8,
+          "startup": {
+            "at_config_loaded_ms": 8.279,
+            "store_split_read_ms": 8.995,
+            "at_store_planned_ms": 17.406,
+            "at_bound_ms": 21.6,
+            "restore_shells_ms": 16.227,
+            "restore_cut_ms": 0.02,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.562,
+            "restore_ms": 17.899,
+            "at_restored_ms": 39.622
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 453,
+            "write_ms": 4.758
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 456,
+            "write_ms": 3.496
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 786842,
+            "end": 1048986
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.4,
+          "spawn_to_ready_ms": 75.6,
+          "startup": {
+            "at_config_loaded_ms": 9.2,
+            "store_split_read_ms": 7.615,
+            "at_store_planned_ms": 16.936,
+            "at_bound_ms": 21.156,
+            "restore_shells_ms": 16.236,
+            "restore_cut_ms": 0.021,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.684,
+            "restore_ms": 18.03,
+            "at_restored_ms": 39.338
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 453,
+            "write_ms": 6.179
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 456,
+            "write_ms": 3.695
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 786842,
+            "end": 1048986
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.4,
+          "spawn_to_ready_ms": 76,
+          "startup": {
+            "at_config_loaded_ms": 9.241,
+            "store_split_read_ms": 8.045,
+            "at_store_planned_ms": 17.413,
+            "at_bound_ms": 21.723,
+            "restore_shells_ms": 15.775,
+            "restore_cut_ms": 0.033,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.634,
+            "restore_ms": 17.68,
+            "at_restored_ms": 39.588
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 453,
+            "write_ms": 5.301
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 456,
+            "write_ms": 3.508
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 786842,
+            "end": 1048986
+          }
+        },
+        {
+          "spawn_to_listening_ms": 45.6,
+          "spawn_to_ready_ms": 61.5,
+          "startup": {
+            "at_config_loaded_ms": 7.609,
+            "store_split_read_ms": 8.017,
+            "at_store_planned_ms": 15.741,
+            "at_bound_ms": 20.107,
+            "restore_shells_ms": 16.736,
+            "restore_cut_ms": 0.021,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.617,
+            "restore_ms": 18.452,
+            "at_restored_ms": 38.778
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 453,
+            "write_ms": 4.987
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 456,
+            "write_ms": 3.788
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 786842,
+            "end": 1048986
+          }
+        }
+      ]
+    },
+    {
+      "scenario": "whole history 100 MB",
+      "history_file_bytes": 104857665,
+      "read_at_start_bytes": 262076,
+      "runs": [
+        {
+          "spawn_to_listening_ms": 72.8,
+          "spawn_to_ready_ms": 104.1,
+          "startup": {
+            "at_config_loaded_ms": 8.783,
+            "store_split_read_ms": 12.347,
+            "at_store_planned_ms": 21.247,
+            "at_bound_ms": 25.499,
+            "restore_shells_ms": 16.462,
+            "restore_cut_ms": 0.02,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.732,
+            "restore_ms": 18.33,
+            "at_restored_ms": 43.998
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 458,
+            "write_ms": 40.14
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 461,
+            "write_ms": 4.586
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 104595844,
+            "end": 104857988
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.4,
+          "spawn_to_ready_ms": 75.1,
+          "startup": {
+            "at_config_loaded_ms": 8.281,
+            "store_split_read_ms": 7.962,
+            "at_store_planned_ms": 16.394,
+            "at_bound_ms": 20.479,
+            "restore_shells_ms": 16.537,
+            "restore_cut_ms": 0.022,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.574,
+            "restore_ms": 18.227,
+            "at_restored_ms": 38.833
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 458,
+            "write_ms": 4.989
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 461,
+            "write_ms": 3.814
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 104595844,
+            "end": 104857988
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.5,
+          "spawn_to_ready_ms": 74.4,
+          "startup": {
+            "at_config_loaded_ms": 8.256,
+            "store_split_read_ms": 7.99,
+            "at_store_planned_ms": 16.362,
+            "at_bound_ms": 20.922,
+            "restore_shells_ms": 16.345,
+            "restore_cut_ms": 0.026,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.493,
+            "restore_ms": 17.967,
+            "at_restored_ms": 39.057
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 458,
+            "write_ms": 5.387
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 461,
+            "write_ms": 4.368
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 104595844,
+            "end": 104857988
+          }
+        },
+        {
+          "spawn_to_listening_ms": 46.4,
+          "spawn_to_ready_ms": 62.4,
+          "startup": {
+            "at_config_loaded_ms": 8.016,
+            "store_split_read_ms": 8.153,
+            "at_store_planned_ms": 16.283,
+            "at_bound_ms": 20.746,
+            "restore_shells_ms": 16.924,
+            "restore_cut_ms": 0.021,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.489,
+            "restore_ms": 18.525,
+            "at_restored_ms": 39.432
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 458,
+            "write_ms": 4.726
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 461,
+            "write_ms": 3.786
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 104595844,
+            "end": 104857988
+          }
+        },
+        {
+          "spawn_to_listening_ms": 44.4,
+          "spawn_to_ready_ms": 76,
+          "startup": {
+            "at_config_loaded_ms": 8.574,
+            "store_split_read_ms": 7.416,
+            "at_store_planned_ms": 16.119,
+            "at_bound_ms": 20.835,
+            "restore_shells_ms": 16.687,
+            "restore_cut_ms": 0.02,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.803,
+            "restore_ms": 18.593,
+            "at_restored_ms": 39.541
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 458,
+            "write_ms": 4.793
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 461,
+            "write_ms": 3.627
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 104595844,
+            "end": 104857988
+          }
+        }
+      ]
+    },
+    {
+      "scenario": "whole history 1024 MB",
+      "history_file_bytes": 1073741866,
+      "read_at_start_bytes": 262123,
+      "runs": [
+        {
+          "spawn_to_listening_ms": 54.3,
+          "spawn_to_ready_ms": 70.2,
+          "startup": {
+            "at_config_loaded_ms": 8.985,
+            "store_split_read_ms": 12.048,
+            "at_store_planned_ms": 21.149,
+            "at_bound_ms": 25.458,
+            "restore_shells_ms": 16.707,
+            "restore_cut_ms": 0.02,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.672,
+            "restore_ms": 18.479,
+            "at_restored_ms": 44.088
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 460,
+            "write_ms": 298.189
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 463,
+            "write_ms": 4.855
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 1073480045,
+            "end": 1073742189
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.5,
+          "spawn_to_ready_ms": 75.8,
+          "startup": {
+            "at_config_loaded_ms": 8.842,
+            "store_split_read_ms": 7.35,
+            "at_store_planned_ms": 16.313,
+            "at_bound_ms": 20.444,
+            "restore_shells_ms": 25.889,
+            "restore_cut_ms": 0.022,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.641,
+            "restore_ms": 27.642,
+            "at_restored_ms": 48.208
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 460,
+            "write_ms": 4.934
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 463,
+            "write_ms": 3.903
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 1073480045,
+            "end": 1073742189
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.8,
+          "spawn_to_ready_ms": 75.9,
+          "startup": {
+            "at_config_loaded_ms": 7.986,
+            "store_split_read_ms": 8.613,
+            "at_store_planned_ms": 16.716,
+            "at_bound_ms": 21.253,
+            "restore_shells_ms": 17.402,
+            "restore_cut_ms": 0.026,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.607,
+            "restore_ms": 19.131,
+            "at_restored_ms": 40.544
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 460,
+            "write_ms": 4.845
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 463,
+            "write_ms": 4.271
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 1073480045,
+            "end": 1073742189
+          }
+        },
+        {
+          "spawn_to_listening_ms": 44,
+          "spawn_to_ready_ms": 76.1,
+          "startup": {
+            "at_config_loaded_ms": 8.474,
+            "store_split_read_ms": 8.113,
+            "at_store_planned_ms": 16.697,
+            "at_bound_ms": 21.094,
+            "restore_shells_ms": 16.536,
+            "restore_cut_ms": 0.022,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.551,
+            "restore_ms": 18.196,
+            "at_restored_ms": 39.457
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 460,
+            "write_ms": 4.943
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 463,
+            "write_ms": 3.864
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 1073480045,
+            "end": 1073742189
+          }
+        },
+        {
+          "spawn_to_listening_ms": 43.6,
+          "spawn_to_ready_ms": 75.5,
+          "startup": {
+            "at_config_loaded_ms": 8.544,
+            "store_split_read_ms": 8.456,
+            "at_store_planned_ms": 17.128,
+            "at_bound_ms": 21.261,
+            "restore_shells_ms": 17.548,
+            "restore_cut_ms": 0.023,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.436,
+            "restore_ms": 19.104,
+            "at_restored_ms": 40.496
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 323,
+            "appended": 1,
+            "appended_bytes": 323,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 460,
+            "write_ms": 6.847
+          },
+          "rename_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 0,
+            "appended": 0,
+            "appended_bytes": 0,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 463,
+            "write_ms": 3.701
+          },
+          "peak_memory_mb": 15,
+          "file_grew_bytes": 323,
+          "index_after": {
+            "from": 0,
+            "start": 1073480045,
+            "end": 1073742189
+          }
+        }
+      ]
+    }
+  ]
+}
