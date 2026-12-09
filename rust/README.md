@@ -49,7 +49,7 @@ temp directory and a free port.
 | `scrollback` | The replay trimming algorithm, ported from `src/scrollback.js`, and the cut of what is KEPT (the store, the history): the same, except that an alt-screen span under the target is kept from its entry (BT-003 FR-37; reading a store never cuts). `History` is a session's history as its output arrives: the parser's state at its end is carried along, so the cut is found from the new bytes and the history is not read again (BT-003 NFR-4). Its `replay` is what a page is sent: the replay cut, and the screen a marker kept (`KEEP_SCREEN`, `kept_screen`; BT-003 FR-42) as its entry and its tail. |
 | `restore` | `plan_restore`: the pure half of a restore (BT-003 FR-7). |
 | `store` | Reading the store, without changing anything: `read_store` is the plan of a restore, from the split layout or from `sessions.json` (format 1, the Node server's), including "this file would have to be moved aside". `quarantine_store` (`.corrupt-<time>`) writes; `save_store` writes format 1 and is what tests and fixtures use — the product no longer does. |
-| `split` | The store the product writes (BT-003 FR-43..FR-48): `sessions.index.json` and one history file per session under `history/`. A save appends what a session put out since the save before and replaces the index; format 1 is read once and left as it is. |
+| `split` | The store the product writes (BT-003 FR-43..FR-48): `sessions.index.json` and one history file per session under `history/`. A save appends what a session put out since the save before and replaces the index; an open tab's file holds all the session ever put out (format 3, Issue #140: nothing is taken off its front, and a start reads only the end that memory keeps); format 1 is read once and left as it is. |
 | `audit` | `audit.log`, in the Node server's line format. |
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
@@ -160,7 +160,7 @@ next save (one generation survives in `sessions.json.bak`).
 ```text
 <config>/sessions.json          format 1 — read once, never written again
 <config>/sessions.index.json    the open tabs and the past sessions (+ .bak)
-<config>/history/open-<id>.log  an open tab's history, as bytes
+<config>/history/open-<id>.log  an open tab's history, as bytes: all of it
 <config>/history/past-<id>.log  a past session's history
 ```
 

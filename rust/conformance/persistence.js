@@ -93,13 +93,13 @@ const CHECKS = [
       }, 15000);
       assert(got.ok, `the store never showed the expected state: ${got.value ? got.value.text.slice(0, 400) : 'unreadable'}`);
       const { text, index, store, sessions } = got.value;
-      // The index (BT-003 FR-43): version 2, the record fields in order —
+      // The index (BT-003 FR-43): version 3 (whole histories, Issue #140), the record fields in order —
       // those of format 1, with where the history is in place of the
       // history — two-space JSON with a final newline. No `sessions.json`
       // was read, and none is written.
       assertEq(Object.keys(index), ['version', 'migrated_from', 'sessions', 'past_sessions'], 'top-level keys of the index, in order');
-      assertEq([index.version, index.migrated_from], [2, null], 'format version; no sessions.json was read');
-      assert(text.startsWith('{\n  "version": 2,\n  "migrated_from": null,\n  "sessions": [\n    {\n      "id": "') && text.endsWith('\n}\n'),
+      assertEq([index.version, index.migrated_from], [3, null], 'format version; no sessions.json was read');
+      assert(text.startsWith('{\n  "version": 3,\n  "migrated_from": null,\n  "sessions": [\n    {\n      "id": "') && text.endsWith('\n}\n'),
         `layout: ${JSON.stringify(text.slice(0, 80))} … ${JSON.stringify(text.slice(-8))}`);
       for (const r of index.sessions) assertEq(Object.keys(r), INDEX_KEYS, 'record keys of the index, in order');
       assertEq(index.sessions.map((r) => r.history.file), [`open-${ctx.a}.log`], 'the history file of the open tab');
