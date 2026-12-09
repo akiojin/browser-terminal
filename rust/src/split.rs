@@ -401,6 +401,12 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
                 _ => {}
             }
         }
+        // What is asked for ends inside an alt screen that has not ended:
+        // it is given as a replay gives one — its entry and its end, no
+        // more than is kept — and counted so.
+        if let Some(entry) = entered {
+            spans.push((entry, before, (before - entry).min(cap as u64 + 64), Some(before)));
+        }
         // Less than was asked for, and not from the history's first byte:
         // a span that no mark told of lay in what was read. Further back.
         let given = walk.main() + spans.iter().map(|&(_, _, kept, _)| kept).sum::<u64>();
@@ -455,9 +461,19 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         // through for where its end may begin, and is not held: it may
         // be far larger than an answer.)
         if let Some(keep_at) = kept {
-            let head = slice(entry, keep_at.min(entry + 80))?;
-            // (The entry is a CSI: it ends at its first final byte.)
-            let entry_end = entry + head.iter().skip(2).position(|b| (0x40..=0x7e).contains(b)).map_or(head.len(), |i| i + 3) as u64;
+            // (The entry is a CSI: it ends at its first final byte,
+            // however many bytes come before that.)
+            let mut entry_end = keep_at.min(entry + 2);
+            while entry_end < keep_at {
+                let piece = slice(entry_end, keep_at.min(entry_end + 256))?;
+                match piece.iter().position(|b| (0x40..=0x7e).contains(b)) {
+                    Some(i) => {
+                        entry_end += i as u64 + 1;
+                        break;
+                    }
+                    None => entry_end += piece.len() as u64,
+                }
+            }
             let mut finder = crate::scrollback::KeptTail::new(entry as usize, entry_end as usize, keep_at as usize, cap);
             let mut pos = entry;
             while pos < keep_at && !finder.done() {
@@ -471,6 +487,12 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         at = exit;
     }
     bytes.extend_from_slice(&slice(at, before)?);
+    if bytes.is_empty() && from > origin {
+        // Nothing of `from..before` is given (an alt screen that ended
+        // is all there is in it): the part begins further back, where
+        // there is something to give.
+        return read_older(history, id, from, max, cap, (mem_from, mem));
+    }
     Ok(OlderPart { from, more: from > origin, bytes })
 }
 
@@ -1042,7 +1064,18 @@ impl Writer {
             records.extend_from_slice(&mark.at.to_le_bytes());
             records.push(mark.kind as u8);
         }
-        let done = fs::OpenOptions::new().create(true).write(true).append(!anew).truncate(anew).open(&path).and_then(|mut file| file.write_all(&records));
+        // (Behind whole records only: a record that was cut short — the
+        // product ended in the middle of writing it — is taken off, or
+        // every record behind it would be read out of step.)
+        let done = fs::OpenOptions::new().create(true).write(true).truncate(anew).open(&path).and_then(|mut file| {
+            let len = file.metadata()?.len();
+            let whole = len - len % 9;
+            if whole != len {
+                file.set_len(whole)?;
+            }
+            file.seek(SeekFrom::Start(whole))?;
+            file.write_all(&records)
+        });
         if done.is_err() {
             self.marks_stale.insert(name.to_string());
         }
@@ -1895,6 +1928,104 @@ mod tests {
         eprintln!("30,000 spans: {} ms", began.elapsed().as_millis());
         assert_eq!((part.from, part.more), (0, false));
         assert!(part.bytes == main, "{} bytes, not {}", part.bytes.len(), main.len());
+    }
+
+    /// What is asked for ends inside an alt screen that has not ended:
+    /// the span is given as a replay gives one — its entry and its end,
+    /// no more than is kept — however long it is.
+    #[test]
+    fn an_older_part_that_ends_inside_an_alt_screen_gives_its_entry_and_its_end() {
+        let dir = TempDir::new();
+        let first = lines(100 * 1024, "first");
+        let mut span = b"\x1b[?1049h\x1b[H\x1b[2J".to_vec();
+        while span.len() < 3 * MIB as usize {
+            span.extend_from_slice(b"\x1b[3;9Hworking ");
+        }
+        let all = saved_history(&dir, &[&first, &span], MIB as usize);
+        let part = older(&dir, all.len() as u64, MIB).unwrap();
+        assert_eq!(part.from, 0);
+        assert!(part.bytes.starts_with(&first));
+        let inside = &part.bytes[first.len()..];
+        assert!(inside.starts_with(b"\x1b[?1049h") && inside.ends_with(b"\x1b[3;9Hworking "));
+        assert!(inside.len() <= 256 * 1024 + 64 && inside.len() > 200 * 1024, "{} bytes of the span", inside.len());
+        // (Its end begins where a sequence does.)
+        assert!(inside[8..].starts_with(b"\x1b[3;9H"), "{:?}", String::from_utf8_lossy(&inside[8..28]));
+    }
+
+    /// Nothing but an alt screen that ended lies between the start of a
+    /// line and what is asked for: the part is not empty for it — it
+    /// begins further back, where there is something to show.
+    #[test]
+    fn an_older_part_is_not_empty_for_a_span_that_is_left_out() {
+        let dir = TempDir::new();
+        let mut long = vec![b'x'; 2 * MIB as usize];
+        long.extend_from_slice(b"\r\n");
+        let span = [&b"\x1b[?1049h"[..], &vec![b'#'; 4096][..], b"\x1b[?1049l"].concat();
+        let all = saved_history(&dir, &[&long, &span, b"after\r\n"], MIB as usize);
+        let before = (long.len() + span.len()) as u64;
+        let part = older(&dir, before, MIB).unwrap();
+        assert_eq!((part.from, part.more), (0, false));
+        assert!(part.bytes == all[..long.len()], "{} bytes", part.bytes.len());
+    }
+
+    /// The sequence that enters the alt screen may be long (a CSI holds
+    /// any number of intermediate bytes): of a span whose last screen a
+    /// marker kept, all of it is given.
+    #[test]
+    fn a_kept_spans_entry_is_given_whole_however_long_it_is() {
+        let dir = TempDir::new();
+        let first = lines(100 * 1024, "first");
+        let entry = [&b"\x1b[?1049"[..], &[b' '; 100][..], b"h"].concat();
+        let mut span = [&entry[..], b"\x1b[H\x1b[2J"].concat();
+        while span.len() < MIB as usize {
+            span.extend_from_slice(b"\x1b[3;9Hworking ");
+        }
+        let (mut w, _) = writer(&dir);
+        let mut history = crate::scrollback::History::default();
+        history.keep_unsaved(true);
+        history.push(&first, 256 * 1024);
+        history.push(&span, 256 * 1024);
+        let stored = [&first[..], &span[..]].concat();
+        let marker = crate::restore::restore_suffix(&stored);
+        history.append_marker(&marker);
+        let after = lines(100 * 1024, "after");
+        history.push(&after, 256 * 1024);
+        let all = [&stored[..], &marker[..], &after[..]].concat();
+        let mut o = open("a", history.base() as u64, 0, &all);
+        o.marks = history.take_marks();
+        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        let part = older(&dir, all.len() as u64, MIB).unwrap();
+        let middle = &part.bytes[first.len()..part.bytes.len() - after.len()];
+        assert!(middle.starts_with(&entry), "{:?}", String::from_utf8_lossy(&middle[..120.min(middle.len())]));
+        assert!(middle[entry.len()..].starts_with(b"\x1b[3;9H") && middle.ends_with(&marker));
+    }
+
+    /// A record of the marks that was cut short (the product ended in
+    /// the middle of writing it) is taken off before more are written:
+    /// what follows is read as what it is.
+    #[test]
+    fn marks_are_written_behind_whole_records_only() {
+        use crate::scrollback::{Mark, MarkKind};
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        let mut o = open("a", 0, 0, b"0123456789");
+        o.marks = vec![Mark { at: 3, kind: MarkKind::Line }];
+        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        let path = dir.history("open-a.marks");
+        let mut cut = fs::read(&path).unwrap();
+        cut.extend_from_slice(&[7, 0, 0, 0]);
+        fs::write(&path, &cut).unwrap();
+        // (A writer that begins: the product was started again.)
+        let mut writer = w.fresh();
+        for _ in 0..2 {
+            let end = fs::metadata(dir.history("open-a.log")).unwrap().len() - 16;
+            let mut o = open("a", 0, end, b"ab\n");
+            o.marks = vec![Mark { at: end + 3, kind: MarkKind::Line }];
+            writer.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[9, 9]).unwrap();
+        }
+        let marks = read_marks(&path);
+        assert_eq!(marks.iter().map(|m| (m.at, m.kind)).collect::<Vec<_>>(), [(3, MarkKind::Line), (10, MarkKind::Break), (13, MarkKind::Line), (16, MarkKind::Line)]);
     }
 
     /// The marks of a save that was not written are lost (the bytes are
