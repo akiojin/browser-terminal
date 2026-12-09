@@ -1,20 +1,19 @@
 // What a restored session shows (Issue #124, the second field note; BT-003
-// FR-41).
+// FR-41, FR-42).
 //
 // The product is started on a store that was made up for the test: sessions
 // whose history is plain lines, and sessions that were inside a full-screen
 // program (the alt screen) when the product stopped. The history of the
-// second kind is kept whole from the program's start, however long (FR-37)
-// — and what the page is sent of it after the restore depends on its size:
+// second kind is kept whole from the program's start, however long (FR-37).
+// The restore marker asks the page to keep the program's last screen, and
+// the page is sent what it needs for that:
 //
-// * at most `scrollback_bytes` (256 KiB): everything. The page plays the
-//   program's frames, leaves the alt screen at the restore marker, and
-//   shows what was on the main screen before the program started;
-// * more: the restore marker and nothing before it. The history is in the
-//   store and in the session, and none of it is on the page.
+// * a history of at most `scrollback_bytes` (256 KiB): everything;
+// * a longer one: the entry of the alt screen, the last `scrollback_bytes`
+//   of the program's output, and the marker — not the megabytes before.
 //
-// The last test says what a user expects to see there, and is marked as
-// failing: it is the reproduction of the field note.
+// Before FR-42 the page of the second case showed the restore marker and
+// a prompt, and nothing of what had been on the screen.
 const { test, expect } = require("@playwright/test");
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -136,29 +135,48 @@ test("under the cap, what was on the main screen before a full-screen program is
   expect(await page.evaluate(() => !!term.altActive), "the marker left the alt screen").toBe(false);
 });
 
-test("over the cap, the history of a full-screen program is held by the session and not sent to the page", async () => {
+test("over the cap, the page is sent the entry and the last of a full-screen program's output, not all of it", async () => {
   for (const s of [SESSIONS.over, SESSIONS.big]) {
     const got = await attach(s.id);
-    // Held: the whole of what the store had, and the marker.
-    expect(got.held, s.id).toBeGreaterThan(s.text.length);
-    // Sent: from the marker's leaving of the alt screen on — no frame.
-    expect(got.sent, s.id).toBeLessThan(4 * KIB);
+    // The hello says how much follows.
+    expect(got.held, s.id).toBe(got.sent);
+    // The alt screen's entry, a cap of the program's output at most, the
+    // marker and the new shell's first lines.
+    expect(got.text.startsWith("\x1b[?1049h"), s.id).toBe(true);
+    expect(got.sent, s.id).toBeGreaterThan(CAP - KIB);
+    expect(got.sent, s.id).toBeLessThan(CAP + 16 * KIB);
+    expect(got.text, s.id).toContain(s.last.trim());
     expect(got.text, s.id).toContain(MARKER);
-    expect(got.text, s.id).not.toContain("frame-");
+    // (The history itself is longer: the store has it.)
+    expect(s.text.length, s.id).toBeGreaterThan(got.sent);
   }
-  // (Under the cap, everything is sent.)
+  // Under the cap, everything is sent.
   const under = await attach(SESSIONS.under.id);
-  expect(under.sent).toBe(under.held);
+  expect(under.sent).toBeGreaterThan(SESSIONS.under.text.length);
+  expect(under.text.startsWith("before-the-program-1")).toBe(true);
   expect(under.text).toContain(SESSIONS.under.last.trim());
 });
 
-for (const [name, s] of [["just over the cap (300 KiB)", SESSIONS.over], ["2 MiB", SESSIONS.big]]) {
+for (const [name, s] of [["under the cap (100 KiB)", SESSIONS.under], ["just over the cap (300 KiB)", SESSIONS.over], ["2 MiB", SESSIONS.big]]) {
   test(`the last screen of a full-screen program is on the page after a restore: ${name}`, async ({ page }) => {
     const text = await shown(page, s.id);
-    // Issue #124: today the page has the marker and the new prompt, and
-    // nothing of what the program had on show. What it should have is for
-    // the owner to decide; this test asks for the least — the last frame.
-    test.fail(true, "Issue #124: a restored full-screen history over the cap shows only the restore marker");
-    expect(text).toContain(s.last.trim());
+    // Every row of the program's last frame, in order, above the marker.
+    const frame = /frame-(\d+) /.exec(s.last)[1];
+    const lines = text.split("\n").map((l) => l.trimEnd());
+    const first = lines.indexOf(`frame-${frame} row 1 working`);
+    expect(first, "the first row of the last frame").toBeGreaterThanOrEqual(0);
+    for (let row = 1; row <= 30; row++) expect(lines[first + row - 1]).toBe(`frame-${frame} row ${row} working`);
+    expect(lines.findIndex((l) => l.includes(MARKER))).toBeGreaterThan(first + 29);
+    // No row of an older frame is left among them.
+    expect(lines.filter((l) => /^frame-\d+ row \d+ working$/.test(l)).length).toBe(30);
+    expect(await page.evaluate(() => !!term.altActive)).toBe(false);
+    // The new shell has drawn its own screen by now (on Windows the
+    // console paints the whole of it): the kept rows are in the history,
+    // where that does not reach.
+    await page.waitForTimeout(2500);
+    const later = await page.evaluate(() => term.scrollbackText().split("\n").map((l) => l.trimEnd()));
+    const at = later.indexOf(`frame-${frame} row 1 working`);
+    expect(at, "still there after the new shell's first screen").toBeGreaterThanOrEqual(0);
+    expect(later[at + 29]).toBe(`frame-${frame} row 30 working`);
   });
 }

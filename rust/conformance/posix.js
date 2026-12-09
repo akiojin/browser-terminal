@@ -119,23 +119,24 @@ const MAIN_CHECKS = [
     },
   },
   {
-    id: 'O04', title: 'the store is private to its owner: sessions.json (and its backup) are mode 0600',
+    id: 'O04', title: 'the store is private to its owner: the index (and its backup) and the history files are mode 0600, their directory 0700',
     async run({ s }) {
-      // A save in progress renames files (the temporary one to the store,
-      // the store to its backup): a name listed a moment ago may be gone
+      // A save in progress renames files (the temporary one to the index,
+      // the index to its backup): a name listed a moment ago may be gone
       // when it is looked at. That is no finding — list again.
       const found = await pollFor(() => {
-        const names = fs.readdirSync(s.dir).filter((f) => f.startsWith('sessions.json')).sort();
         try {
-          return names.map((f) => [f, mode(path.join(s.dir, f))]);
+          const names = fs.readdirSync(s.dir).filter((f) => f.startsWith('sessions.')).sort();
+          const histories = fs.readdirSync(path.join(s.dir, 'history')).sort().map((f) => `history/${f}`);
+          return [...names, 'history', ...histories].map((f) => [f, mode(path.join(s.dir, f))]);
         } catch (e) {
           if (e.code === 'ENOENT') return null;
           throw e;
         }
-      }, (list) => !!list && list.some(([f]) => f === 'sessions.json'), 10000);
-      assert(found.ok, 'no sessions.json in the config directory');
+      }, (list) => !!list && list.some(([f]) => f === 'sessions.index.json') && list.some(([f]) => f.endsWith('.log')), 10000);
+      assert(found.ok, 'no sessions.index.json and history file in the config directory');
       const modes = found.value;
-      for (const [f, m] of modes) assertEq(m, '600', `mode of ${f}`);
+      for (const [f, m] of modes) assertEq(m, f === 'history' ? '700' : '600', `mode of ${f}`);
       return modes.map(([f, m]) => `${f} ${m}`).join(', ');
     },
   },

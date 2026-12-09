@@ -32,7 +32,12 @@ pub const MAX_USER_NAME_LENGTH: usize = 64;
 /// top of the history — instead of after its last line (Issue #80). DECSC
 /// / DECRC around it (`ESC 7` … `ESC 8`) put the cursor back where the
 /// history ended.
-pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8";
+///
+/// In front of the sequence that leaves the alt screen stands "keep the
+/// screen" ([`crate::scrollback::KEEP_SCREEN`], BT-003 FR-42): a
+/// full-screen program that was running when the shell ended leaves its
+/// last screen in the page's history instead of nothing (Issue #124).
+pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b7\x1b[r\x1b8";
 
 /// Appended to a restored session's scrollback.
 pub const RESTORE_MARKER_TEXT: &str =
@@ -378,7 +383,7 @@ mod tests {
         assert!(mid.starts_with(b"\r\n\x07\x1b\\"));
         let clean = reopen_suffix(b"done\r\n");
         // The scroll region is reset between a cursor save and restore.
-        assert!(clean.starts_with(b"\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8\r\n\x1b[33m--- session reopened"));
+        assert!(clean.starts_with(format!("{REOPEN_BOUNDARY}\r\n\x1b[33m--- session reopened").as_bytes()));
         assert!(!String::from_utf8_lossy(&clean).contains("restored after restart"));
     }
 
@@ -444,7 +449,7 @@ mod tests {
         assert!(mid.starts_with(b"\r\n\x07\x1b\\"));
         // A tail already ending in a newline gets no extra blank line.
         let clean = restore_suffix(b"done\r\n");
-        assert!(clean.starts_with(b"\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8\r\n\x1b[33m--- session restored"));
+        assert!(clean.starts_with(format!("{RESTORE_BOUNDARY}\r\n\x1b[33m--- session restored").as_bytes()));
         assert!(clean.ends_with(b"ended ---\x1b[0m\r\n"));
         assert_eq!(restore_suffix(b""), clean);
     }
@@ -462,5 +467,39 @@ mod tests {
         assert!(suffix[reset + 3..].starts_with("\x1b8\r\n\x1b[33m--- session restored"), "and put back right after it: {suffix:?}");
         // One prefix for both markers: only the text differs.
         assert_eq!(RESTORE_BOUNDARY, REOPEN_BOUNDARY);
+    }
+
+    /// The conformance harness checks the boundary byte for byte, and it
+    /// is JavaScript: it cannot read this constant. Every place of it that
+    /// writes the boundary out writes THIS one. (PR #133: `heavy.js` held
+    /// a copy of its own, from before the boundary carried "keep the
+    /// screen"; its suite runs on Windows only, and that is where the
+    /// check that used it failed.)
+    #[test]
+    fn the_harness_knows_the_boundary_this_product_writes() {
+        let as_js: String = RESTORE_BOUNDARY
+            .chars()
+            .map(|c| match c {
+                '\x07' => "\\x07".to_string(),
+                '\x1b' => "\\x1b".to_string(),
+                '\\' => "\\\\".to_string(),
+                c => c.to_string(),
+            })
+            .collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance");
+        let mut written_out = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "js") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // The boundary begins with BEL, ST, "synchronized output off".
+            for (n, line) in text.lines().enumerate().filter(|(_, line)| line.contains("\\x07\\x1b\\\\\\x1b[?2026l")) {
+                assert!(line.contains(&format!("'{as_js}'")), "{}:{}: a boundary that is not the product's: {line}", path.display(), n + 1);
+                written_out += 1;
+            }
+        }
+        assert_eq!(written_out, 1, "the boundary is written out once (protocol.js); the other suites take it from there");
     }
 }

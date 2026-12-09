@@ -897,6 +897,19 @@ fn an_install_whose_older_version_serves_is_brought_up_with_its_sessions() {
     // The store was copied before the stop.
     let backups: Vec<_> = fs::read_dir(world.install.join("backups")).unwrap().flatten().collect();
     assert_eq!(backups.len(), 1, "{backups:?}");
+    // All of it (BT-007 FR-10, 3, version 4): the older version kept the
+    // sessions in the index and the history files, and the copy, read as
+    // a store, is those sessions with their histories.
+    let copy = backups[0].path();
+    assert!(copy.join("sessions.index.json").is_file(), "the copy holds no index: {:?}", fs::read_dir(&copy).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    for id in ["sess0001", "sess0002"] {
+        assert!(copy.join("history").join(format!("open-{id}.log")).is_file(), "the copy holds no history of {id}");
+    }
+    let read = browser_terminal::store::read_store(&copy.join("sessions.json"));
+    assert!(read.failure.is_none() && read.problems.is_empty(), "{:?} {:?}", read.failure, read.problems);
+    assert_eq!(read.layout, browser_terminal::store::Layout::Split);
+    assert_eq!(read.plan.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["sess0001", "sess0002"]);
+    assert!(read.plan.sessions.iter().all(|s| !s.scrollback.is_empty()), "a history in the copy is empty");
 
     // Again: nothing to do.
     let (code, again) = world.install(&[], &[]);

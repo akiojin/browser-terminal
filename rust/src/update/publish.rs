@@ -414,7 +414,8 @@ mod tests {
     fn a_manifest_changed_after_signing_does_not_pass() {
         let dir = release();
         let name = manifest_name(&version());
-        let changed = String::from_utf8(read(dir.path(), &name).unwrap()).unwrap().replace("\"store_format\": 1", "\"store_format\": 2");
+        let changed = String::from_utf8(read(dir.path(), &name).unwrap()).unwrap().replace(&format!("\"store_format\": {STORE_FORMAT}"), &format!("\"store_format\": {}", STORE_FORMAT + 1));
+        assert!(changed.contains(&format!("\"store_format\": {}", STORE_FORMAT + 1)), "{changed}");
         std::fs::write(dir.path().join(&name), changed).unwrap();
         let refused = verify(dir.path(), &version(), Some(COMMIT), &[public(1)]).unwrap_err();
         assert!(refused.contains("does not match the manifest"), "{refused}");

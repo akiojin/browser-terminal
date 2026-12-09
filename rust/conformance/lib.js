@@ -299,16 +299,48 @@ function armInterrupt({ count = 1, gapMs = 0, event = 0 } = {}) {
 
 // --- the config directory, as a check reads it ---------------------------------
 
-// The sessions in the store file, or null while it cannot be read (it is
-// replaced by rename: a reader can catch the moment between the two).
-function readStore(dir, name = 'sessions.json') {
+// The sessions in the store, or null while it cannot be read (its files
+// are replaced by rename: a reader can catch the moment between the two).
+//
+// The store is an index and one history file per session (BT-003 FR-43):
+// what is returned has the shape of a `sessions.json` (format 1) with the
+// same content — `store.sessions[i].scrollback` in base64, `past_sessions`
+// where there are any — so that a check reads either the same way. With no
+// index, `sessions.json` is what is read (a store nothing has started on
+// yet). With a `name`, that file is read, as format 1.
+function readStore(dir, name = null) {
   try {
-    const text = fs.readFileSync(path.join(dir, name), 'utf8');
+    if (name === null && fs.existsSync(path.join(dir, 'sessions.index.json'))) return readSplitStore(dir);
+    const text = fs.readFileSync(path.join(dir, name || 'sessions.json'), 'utf8');
     const store = JSON.parse(text);
     return { text, store, sessions: store.sessions.map((r) => ({ ...r, bytes: Buffer.from(r.scrollback, 'base64') })) };
   } catch (_) {
     return null;
   }
+}
+
+// A history file: 16 bytes of header (8 of magic, then the stream offset of
+// the first byte that follows, little endian) and the bytes.
+function readHistory(dir, ref) {
+  const file = fs.readFileSync(path.join(dir, 'history', ref.file));
+  if (file.length < 16 || file.subarray(0, 8).toString('latin1') !== 'BTHIST1\n') throw new Error(`${ref.file}: not a history file`);
+  const origin = Number(file.readBigUInt64LE(8));
+  const skip = 'start' in ref ? Math.min(Math.max(0, ref.start - origin), file.length - 16) : 0;
+  return file.subarray(16 + skip);
+}
+
+function readSplitStore(dir, indexName = 'sessions.index.json') {
+  const text = fs.readFileSync(path.join(dir, indexName), 'utf8');
+  const index = JSON.parse(text);
+  const record = ({ history, ...rest }) => {
+    const bytes = readHistory(dir, history);
+    return { ...rest, scrollback: bytes.toString('base64'), bytes };
+  };
+  const sessions = index.sessions.map(record);
+  const plain = ({ bytes, ...rest }) => rest;
+  const store = { version: 1, sessions: sessions.map(plain) };
+  if (index.past_sessions) store.past_sessions = index.past_sessions.map(record).map(plain);
+  return { text, index, store, sessions };
 }
 
 // The audit log's lines as { time, session, via, text, raw }.
@@ -601,6 +633,6 @@ async function checkIssue73(exec, expected, posix = POSIX) {
 
 module.exports = {
   REPO, RUST_EXE, UI_HTML, TOKEN, ESC, JP_TEXT, POSIX, POSIX_SHELL, LOGIN_MARKER, PROMPT_RE, sh, RESTORE_HISTORY, restoreFixture,
-  sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readAudit, pollFor, backlogFiles, backlogBytes,
+  sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readSplitStore, readAudit, pollFor, backlogFiles, backlogBytes,
   assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
 };

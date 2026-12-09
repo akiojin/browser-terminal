@@ -1,0 +1,3696 @@
+{
+  "measured_at": "2026-12-09T03:51:23.877Z",
+  "runs": 5,
+  "environment": {
+    "os": "Windows_NT 10.0.26300 x64",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "cores": 32,
+    "memory_gb": 128,
+    "node": "v24.11.0",
+    "server": "browser-terminal 0.5.1 (unknown, x86_64-pc-windows-msvc)",
+    "server_program": "release"
+  },
+  "startup": [
+    {
+      "scenario": "empty x1",
+      "sessions": 1,
+      "past_sessions": 0,
+      "history_bytes": 2016,
+      "store_file_bytes": 2910,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 91.6,
+            "startup": {
+              "at_config_loaded_ms": 7.957,
+              "store_split_read_ms": 0.061,
+              "store_read_ms": 1.531,
+              "store_bytes": 2910,
+              "store_utf8_ms": 0.009,
+              "store_json_ms": 0.038,
+              "store_plan_ms": 0.0313,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 2016,
+              "store_stamp_ms": 0.12,
+              "at_store_planned_ms": 9.848,
+              "at_bound_ms": 13.879,
+              "restore_shells_ms": 41.554,
+              "restore_cut_ms": 0.003,
+              "restore_transcript_ms": 0.019,
+              "restore_ms": 41.632,
+              "at_restored_ms": 56.094
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 2158,
+              "index_bytes": 553,
+              "write_ms": 6.327
+            },
+            "peak_memory_mb": 13
+          },
+          "spawn_to_listening_ms": 44.5,
+          "spawn_to_ready_ms": 60.6,
+          "sessions_listed": 1,
+          "list_request_ms": 2.1,
+          "startup": {
+            "at_config_loaded_ms": 7.963,
+            "store_split_read_ms": 0.401,
+            "at_store_planned_ms": 8.485,
+            "at_bound_ms": 12.348,
+            "restore_shells_ms": 14.829,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.02,
+            "restore_ms": 14.886,
+            "at_restored_ms": 27.511
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 553,
+            "write_ms": 4.099
+          },
+          "peak_memory_mb": 13,
+          "store_after_bytes": 3221
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 102,
+            "startup": {
+              "at_config_loaded_ms": 11.938,
+              "store_split_read_ms": 0.069,
+              "store_read_ms": 2.423,
+              "store_bytes": 2910,
+              "store_utf8_ms": 0.007,
+              "store_json_ms": 0.038,
+              "store_plan_ms": 0.0239,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 2016,
+              "store_stamp_ms": 0.105,
+              "at_store_planned_ms": 14.696,
+              "at_bound_ms": 18.505,
+              "restore_shells_ms": 15.36,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.02,
+              "restore_ms": 15.424,
+              "at_restored_ms": 34.506
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 2158,
+              "index_bytes": 553,
+              "write_ms": 7.413
+            },
+            "peak_memory_mb": 13
+          },
+          "spawn_to_listening_ms": 70,
+          "spawn_to_ready_ms": 86.4,
+          "sessions_listed": 1,
+          "list_request_ms": 1.8,
+          "startup": {
+            "at_config_loaded_ms": 8.452,
+            "store_split_read_ms": 0.3,
+            "at_store_planned_ms": 8.862,
+            "at_bound_ms": 12.817,
+            "restore_shells_ms": 15.225,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.02,
+            "restore_ms": 15.282,
+            "at_restored_ms": 28.464
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 553,
+            "write_ms": 4.789
+          },
+          "peak_memory_mb": 13,
+          "store_after_bytes": 3221
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 71.8,
+            "startup": {
+              "at_config_loaded_ms": 9.518,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 1.149,
+              "store_bytes": 2910,
+              "store_utf8_ms": 0.006,
+              "store_json_ms": 0.04,
+              "store_plan_ms": 0.0241,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 2016,
+              "store_stamp_ms": 0.105,
+              "at_store_planned_ms": 11,
+              "at_bound_ms": 15.004,
+              "restore_shells_ms": 15.772,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.036,
+              "restore_ms": 15.855,
+              "at_restored_ms": 31.133
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 2158,
+              "index_bytes": 553,
+              "write_ms": 5.794
+            },
+            "peak_memory_mb": 13
+          },
+          "spawn_to_listening_ms": 46,
+          "spawn_to_ready_ms": 62.2,
+          "sessions_listed": 1,
+          "list_request_ms": 2.3,
+          "startup": {
+            "at_config_loaded_ms": 8.348,
+            "store_split_read_ms": 0.377,
+            "at_store_planned_ms": 8.822,
+            "at_bound_ms": 13.141,
+            "restore_shells_ms": 15.799,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.022,
+            "restore_ms": 15.86,
+            "at_restored_ms": 29.352
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.01
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 553,
+            "write_ms": 5.6
+          },
+          "peak_memory_mb": 13,
+          "store_after_bytes": 3221
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 71.5,
+            "startup": {
+              "at_config_loaded_ms": 9.441,
+              "store_split_read_ms": 0.069,
+              "store_read_ms": 1.077,
+              "store_bytes": 2910,
+              "store_utf8_ms": 0.007,
+              "store_json_ms": 0.045,
+              "store_plan_ms": 0.0234,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 2016,
+              "store_stamp_ms": 0.093,
+              "at_store_planned_ms": 10.854,
+              "at_bound_ms": 15.337,
+              "restore_shells_ms": 16.148,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.018,
+              "restore_ms": 16.217,
+              "at_restored_ms": 31.944
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 2158,
+              "index_bytes": 553,
+              "write_ms": 5.753
+            },
+            "peak_memory_mb": 13
+          },
+          "spawn_to_listening_ms": 44.8,
+          "spawn_to_ready_ms": 61.2,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 10.483,
+            "store_split_read_ms": 0.326,
+            "at_store_planned_ms": 10.908,
+            "at_bound_ms": 15.001,
+            "restore_shells_ms": 17.184,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.019,
+            "restore_ms": 17.234,
+            "at_restored_ms": 32.485
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.008
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 553,
+            "write_ms": 4.667
+          },
+          "peak_memory_mb": 13,
+          "store_after_bytes": 3221
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 73.7,
+            "startup": {
+              "at_config_loaded_ms": 8.861,
+              "store_split_read_ms": 0.066,
+              "store_read_ms": 1.19,
+              "store_bytes": 2910,
+              "store_utf8_ms": 0.008,
+              "store_json_ms": 0.044,
+              "store_plan_ms": 0.0244,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 2016,
+              "store_stamp_ms": 0.113,
+              "at_store_planned_ms": 10.399,
+              "at_bound_ms": 14.509,
+              "restore_shells_ms": 16.195,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.017,
+              "restore_ms": 16.25,
+              "at_restored_ms": 30.952
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 2158,
+              "index_bytes": 553,
+              "write_ms": 5.992
+            },
+            "peak_memory_mb": 13
+          },
+          "spawn_to_listening_ms": 45.1,
+          "spawn_to_ready_ms": 61.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.2,
+          "startup": {
+            "at_config_loaded_ms": 8.36,
+            "store_split_read_ms": 0.335,
+            "at_store_planned_ms": 8.792,
+            "at_bound_ms": 13.058,
+            "restore_shells_ms": 15.703,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 0.019,
+            "restore_ms": 15.763,
+            "at_restored_ms": 29.115
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.008
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 553,
+            "write_ms": 5.315
+          },
+          "peak_memory_mb": 13,
+          "store_after_bytes": 3221
+        }
+      ]
+    },
+    {
+      "scenario": "empty x8",
+      "sessions": 8,
+      "past_sessions": 0,
+      "history_bytes": 16320,
+      "store_file_bytes": 23163,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 149.1,
+            "startup": {
+              "at_config_loaded_ms": 8.542,
+              "store_split_read_ms": 0.066,
+              "store_read_ms": 5.967,
+              "store_bytes": 23163,
+              "store_utf8_ms": 0.016,
+              "store_json_ms": 0.086,
+              "store_plan_ms": 0.098,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 16320,
+              "store_stamp_ms": 0.134,
+              "at_store_planned_ms": 15.009,
+              "at_bound_ms": 19.034,
+              "restore_shells_ms": 91.324,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.155,
+              "restore_ms": 91.621,
+              "at_restored_ms": 110.908
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 17456,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 17456,
+              "index_bytes": 3046,
+              "write_ms": 26.633
+            },
+            "peak_memory_mb": 15
+          },
+          "spawn_to_listening_ms": 55,
+          "spawn_to_ready_ms": 136.1,
+          "sessions_listed": 8,
+          "list_request_ms": 1.9,
+          "startup": {
+            "at_config_loaded_ms": 10.336,
+            "store_split_read_ms": 1.208,
+            "at_store_planned_ms": 11.643,
+            "at_bound_ms": 15.687,
+            "restore_shells_ms": 85.081,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.136,
+            "restore_ms": 85.346,
+            "at_restored_ms": 101.215
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.029
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3046,
+            "write_ms": 13.738
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 24582
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 148,
+            "startup": {
+              "at_config_loaded_ms": 8.247,
+              "store_split_read_ms": 0.069,
+              "store_read_ms": 5.148,
+              "store_bytes": 23163,
+              "store_utf8_ms": 0.015,
+              "store_json_ms": 0.082,
+              "store_plan_ms": 0.093,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 16320,
+              "store_stamp_ms": 0.126,
+              "at_store_planned_ms": 13.879,
+              "at_bound_ms": 17.856,
+              "restore_shells_ms": 88.43,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.135,
+              "restore_ms": 88.68,
+              "at_restored_ms": 106.911
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 17456,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 17456,
+              "index_bytes": 3046,
+              "write_ms": 28.264
+            },
+            "peak_memory_mb": 15
+          },
+          "spawn_to_listening_ms": 43.8,
+          "spawn_to_ready_ms": 138.4,
+          "sessions_listed": 8,
+          "list_request_ms": 1.6,
+          "startup": {
+            "at_config_loaded_ms": 8.356,
+            "store_split_read_ms": 1.14,
+            "at_store_planned_ms": 9.599,
+            "at_bound_ms": 13.498,
+            "restore_shells_ms": 89.859,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 0.166,
+            "restore_ms": 90.148,
+            "at_restored_ms": 103.852
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.028
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3046,
+            "write_ms": 20.219
+          },
+          "peak_memory_mb": 14,
+          "store_after_bytes": 24582
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 168.8,
+            "startup": {
+              "at_config_loaded_ms": 9.826,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 5.482,
+              "store_bytes": 23163,
+              "store_utf8_ms": 0.015,
+              "store_json_ms": 0.08,
+              "store_plan_ms": 0.0973,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 16320,
+              "store_stamp_ms": 0.119,
+              "at_store_planned_ms": 15.774,
+              "at_bound_ms": 19.911,
+              "restore_shells_ms": 101.036,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.122,
+              "restore_ms": 101.289,
+              "at_restored_ms": 121.369
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 17456,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 17456,
+              "index_bytes": 3046,
+              "write_ms": 25.969
+            },
+            "peak_memory_mb": 15
+          },
+          "spawn_to_listening_ms": 43.8,
+          "spawn_to_ready_ms": 122.8,
+          "sessions_listed": 8,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 7.506,
+            "store_split_read_ms": 1.052,
+            "at_store_planned_ms": 8.661,
+            "at_bound_ms": 12.518,
+            "restore_shells_ms": 83.228,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.139,
+            "restore_ms": 83.504,
+            "at_restored_ms": 96.196
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.02
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3046,
+            "write_ms": 11.419
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 24582
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 163.6,
+            "startup": {
+              "at_config_loaded_ms": 7.646,
+              "store_split_read_ms": 0.066,
+              "store_read_ms": 5.922,
+              "store_bytes": 23163,
+              "store_utf8_ms": 0.015,
+              "store_json_ms": 0.083,
+              "store_plan_ms": 0.0968,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 16320,
+              "store_stamp_ms": 0.126,
+              "at_store_planned_ms": 14.049,
+              "at_bound_ms": 18.163,
+              "restore_shells_ms": 105.11,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.117,
+              "restore_ms": 105.35,
+              "at_restored_ms": 123.755
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 17456,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 17456,
+              "index_bytes": 3046,
+              "write_ms": 27.009
+            },
+            "peak_memory_mb": 14
+          },
+          "spawn_to_listening_ms": 45.4,
+          "spawn_to_ready_ms": 122.4,
+          "sessions_listed": 8,
+          "list_request_ms": 1.9,
+          "startup": {
+            "at_config_loaded_ms": 8.349,
+            "store_split_read_ms": 1.063,
+            "at_store_planned_ms": 9.538,
+            "at_bound_ms": 13.643,
+            "restore_shells_ms": 84.87,
+            "restore_cut_ms": 0.015,
+            "restore_transcript_ms": 0.138,
+            "restore_ms": 85.139,
+            "at_restored_ms": 99.05
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.014
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3046,
+            "write_ms": 11.276
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 24582
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 132.1,
+            "startup": {
+              "at_config_loaded_ms": 7.944,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 4.98,
+              "store_bytes": 23163,
+              "store_utf8_ms": 0.015,
+              "store_json_ms": 0.083,
+              "store_plan_ms": 0.0984,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 16320,
+              "store_stamp_ms": 0.123,
+              "at_store_planned_ms": 13.428,
+              "at_bound_ms": 17.393,
+              "restore_shells_ms": 81.486,
+              "restore_cut_ms": 0.003,
+              "restore_transcript_ms": 0.113,
+              "restore_ms": 81.726,
+              "at_restored_ms": 99.431
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 17456,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 17456,
+              "index_bytes": 3046,
+              "write_ms": 24.036
+            },
+            "peak_memory_mb": 14
+          },
+          "spawn_to_listening_ms": 30.3,
+          "spawn_to_ready_ms": 124.3,
+          "sessions_listed": 8,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 7.508,
+            "store_split_read_ms": 1.025,
+            "at_store_planned_ms": 8.63,
+            "at_bound_ms": 12.64,
+            "restore_shells_ms": 83.949,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.153,
+            "restore_ms": 84.209,
+            "at_restored_ms": 97.081
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.013
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3046,
+            "write_ms": 11.708
+          },
+          "peak_memory_mb": 14,
+          "store_after_bytes": 24582
+        }
+      ]
+    },
+    {
+      "scenario": "alt 10 MB x1",
+      "sessions": 1,
+      "past_sessions": 0,
+      "history_bytes": 10486738,
+      "store_file_bytes": 13982542,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 223.7,
+            "startup": {
+              "at_config_loaded_ms": 9.13,
+              "store_split_read_ms": 0.067,
+              "store_read_ms": 13.591,
+              "store_bytes": 13982542,
+              "store_utf8_ms": 6.627,
+              "store_json_ms": 5.447,
+              "store_plan_ms": 40.612,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10486738,
+              "store_stamp_ms": 12.736,
+              "at_store_planned_ms": 89.86,
+              "at_bound_ms": 94.357,
+              "restore_shells_ms": 16.984,
+              "restore_cut_ms": 38.419,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.714,
+              "restore_ms": 61.177,
+              "at_restored_ms": 155.726
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 10486882,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 10486882,
+              "index_bytes": 561,
+              "write_ms": 14.655
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 46.4,
+          "spawn_to_ready_ms": 77.5,
+          "sessions_listed": 1,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 9.009,
+            "store_split_read_ms": 5.425,
+            "at_store_planned_ms": 14.599,
+            "at_bound_ms": 18.7,
+            "restore_shells_ms": 15.239,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 6.388,
+            "restore_ms": 21.665,
+            "at_restored_ms": 40.536
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.015
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 591,
+            "write_ms": 8.205
+          },
+          "peak_memory_mb": 28,
+          "store_after_bytes": 10487983
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 257.6,
+            "startup": {
+              "at_config_loaded_ms": 10.674,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 12.314,
+              "store_bytes": 13982542,
+              "store_utf8_ms": 6.506,
+              "store_json_ms": 5.332,
+              "store_plan_ms": 40.8528,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10486738,
+              "store_stamp_ms": 12.719,
+              "at_store_planned_ms": 90.045,
+              "at_bound_ms": 94.01,
+              "restore_shells_ms": 15.498,
+              "restore_cut_ms": 38.424,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.856,
+              "restore_ms": 59.83,
+              "at_restored_ms": 154.149
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 10486882,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 10486882,
+              "index_bytes": 561,
+              "write_ms": 15.488
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 45.7,
+          "spawn_to_ready_ms": 76.9,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 7.713,
+            "store_split_read_ms": 5.389,
+            "at_store_planned_ms": 13.252,
+            "at_bound_ms": 17.365,
+            "restore_shells_ms": 15.201,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 6.527,
+            "restore_ms": 21.779,
+            "at_restored_ms": 39.36
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.01
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 591,
+            "write_ms": 5.4
+          },
+          "peak_memory_mb": 28,
+          "store_after_bytes": 10487983
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 220.1,
+            "startup": {
+              "at_config_loaded_ms": 7.696,
+              "store_split_read_ms": 0.074,
+              "store_read_ms": 12.426,
+              "store_bytes": 13982542,
+              "store_utf8_ms": 6.444,
+              "store_json_ms": 5.39,
+              "store_plan_ms": 40.3755,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10486738,
+              "store_stamp_ms": 12.708,
+              "at_store_planned_ms": 86.761,
+              "at_bound_ms": 90.986,
+              "restore_shells_ms": 16.369,
+              "restore_cut_ms": 37.836,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.727,
+              "restore_ms": 59.979,
+              "at_restored_ms": 151.221
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 10486882,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 10486882,
+              "index_bytes": 561,
+              "write_ms": 14.747
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 44.8,
+          "spawn_to_ready_ms": 61.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 8.272,
+            "store_split_read_ms": 5.213,
+            "at_store_planned_ms": 13.631,
+            "at_bound_ms": 17.725,
+            "restore_shells_ms": 15.39,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 6.34,
+            "restore_ms": 21.773,
+            "at_restored_ms": 39.748
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.012
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 591,
+            "write_ms": 4.427
+          },
+          "peak_memory_mb": 28,
+          "store_after_bytes": 10487983
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 237,
+            "startup": {
+              "at_config_loaded_ms": 8.791,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 11.187,
+              "store_bytes": 13982542,
+              "store_utf8_ms": 6.492,
+              "store_json_ms": 5.51,
+              "store_plan_ms": 41.116,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10486738,
+              "store_stamp_ms": 12.749,
+              "at_store_planned_ms": 87.563,
+              "at_bound_ms": 91.838,
+              "restore_shells_ms": 15.709,
+              "restore_cut_ms": 38.438,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 6.064,
+              "restore_ms": 60.266,
+              "at_restored_ms": 152.303
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 10486882,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 10486882,
+              "index_bytes": 561,
+              "write_ms": 13.593
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 45.5,
+          "spawn_to_ready_ms": 73.4,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 7.824,
+            "store_split_read_ms": 5.244,
+            "at_store_planned_ms": 13.193,
+            "at_bound_ms": 17.175,
+            "restore_shells_ms": 14.919,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 6.457,
+            "restore_ms": 21.417,
+            "at_restored_ms": 38.795
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 591,
+            "write_ms": 4.011
+          },
+          "peak_memory_mb": 28,
+          "store_after_bytes": 10487983
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 257.8,
+            "startup": {
+              "at_config_loaded_ms": 12.073,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 13.303,
+              "store_bytes": 13982542,
+              "store_utf8_ms": 7.862,
+              "store_json_ms": 6.404,
+              "store_plan_ms": 41.2597,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10486738,
+              "store_stamp_ms": 12.794,
+              "at_store_planned_ms": 95.411,
+              "at_bound_ms": 99.829,
+              "restore_shells_ms": 16.605,
+              "restore_cut_ms": 38.255,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.846,
+              "restore_ms": 60.757,
+              "at_restored_ms": 161.126
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 10486882,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 10486882,
+              "index_bytes": 561,
+              "write_ms": 16.676
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 45.5,
+          "spawn_to_ready_ms": 61.4,
+          "sessions_listed": 1,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 6.949,
+            "store_split_read_ms": 5.273,
+            "at_store_planned_ms": 12.363,
+            "at_bound_ms": 16.307,
+            "restore_shells_ms": 16.11,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 6.341,
+            "restore_ms": 22.498,
+            "at_restored_ms": 39.016
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.008
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 591,
+            "write_ms": 5.041
+          },
+          "peak_memory_mb": 28,
+          "store_after_bytes": 10487983
+        }
+      ]
+    },
+    {
+      "scenario": "alt 10 MB x8",
+      "sessions": 8,
+      "past_sessions": 0,
+      "history_bytes": 10491675,
+      "store_file_bytes": 13990299,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 357.7,
+            "startup": {
+              "at_config_loaded_ms": 8.375,
+              "store_split_read_ms": 0.067,
+              "store_read_ms": 12.188,
+              "store_bytes": 13990299,
+              "store_utf8_ms": 6.833,
+              "store_json_ms": 5.646,
+              "store_plan_ms": 42.7419,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10491675,
+              "store_stamp_ms": 12.719,
+              "at_store_planned_ms": 90.302,
+              "at_bound_ms": 95.245,
+              "restore_shells_ms": 90.98,
+              "restore_cut_ms": 41.283,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 49.228,
+              "restore_ms": 181.716,
+              "at_restored_ms": 277.264
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 10492827,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 10492827,
+              "index_bytes": 3073,
+              "write_ms": 45.019
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 45.3,
+          "spawn_to_ready_ms": 185.7,
+          "sessions_listed": 8,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 8.11,
+            "store_split_read_ms": 6.868,
+            "at_store_planned_ms": 15.135,
+            "at_bound_ms": 19.489,
+            "restore_shells_ms": 86.87,
+            "restore_cut_ms": 0.01,
+            "restore_transcript_ms": 46.829,
+            "restore_ms": 133.873,
+            "at_restored_ms": 153.607
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.027
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3305,
+            "write_ms": 13.44
+          },
+          "peak_memory_mb": 34,
+          "store_after_bytes": 10500212
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 356.9,
+            "startup": {
+              "at_config_loaded_ms": 7.875,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 12.058,
+              "store_bytes": 13990299,
+              "store_utf8_ms": 8.81,
+              "store_json_ms": 5.591,
+              "store_plan_ms": 41.6775,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10491675,
+              "store_stamp_ms": 12.681,
+              "at_store_planned_ms": 92.58,
+              "at_bound_ms": 97.034,
+              "restore_shells_ms": 88.541,
+              "restore_cut_ms": 41.477,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 50.675,
+              "restore_ms": 180.909,
+              "at_restored_ms": 278.196
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 10492827,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 10492827,
+              "index_bytes": 3073,
+              "write_ms": 50.768
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 46.5,
+          "spawn_to_ready_ms": 185.4,
+          "sessions_listed": 8,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 8.626,
+            "store_split_read_ms": 6.282,
+            "at_store_planned_ms": 15.074,
+            "at_bound_ms": 19.045,
+            "restore_shells_ms": 90.764,
+            "restore_cut_ms": 0.009,
+            "restore_transcript_ms": 46.482,
+            "restore_ms": 137.442,
+            "at_restored_ms": 156.683
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.016
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3305,
+            "write_ms": 10.539
+          },
+          "peak_memory_mb": 34,
+          "store_after_bytes": 10500212
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 368.2,
+            "startup": {
+              "at_config_loaded_ms": 10.435,
+              "store_split_read_ms": 0.074,
+              "store_read_ms": 13.047,
+              "store_bytes": 13990299,
+              "store_utf8_ms": 7.335,
+              "store_json_ms": 6.078,
+              "store_plan_ms": 43.4043,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10491675,
+              "store_stamp_ms": 13.003,
+              "at_store_planned_ms": 95.121,
+              "at_bound_ms": 99.44,
+              "restore_shells_ms": 83.677,
+              "restore_cut_ms": 38.551,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 49.893,
+              "restore_ms": 172.328,
+              "at_restored_ms": 271.994
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 10492827,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 10492827,
+              "index_bytes": 3073,
+              "write_ms": 45.802
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 75.8,
+          "spawn_to_ready_ms": 203,
+          "sessions_listed": 8,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 9.192,
+            "store_split_read_ms": 6.656,
+            "at_store_planned_ms": 15.967,
+            "at_bound_ms": 20.034,
+            "restore_shells_ms": 83.311,
+            "restore_cut_ms": 0.01,
+            "restore_transcript_ms": 44.369,
+            "restore_ms": 127.899,
+            "at_restored_ms": 148.117
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.018
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3305,
+            "write_ms": 10.699
+          },
+          "peak_memory_mb": 34,
+          "store_after_bytes": 10500212
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 344.5,
+            "startup": {
+              "at_config_loaded_ms": 8.713,
+              "store_split_read_ms": 0.143,
+              "store_read_ms": 13.264,
+              "store_bytes": 13990299,
+              "store_utf8_ms": 7.28,
+              "store_json_ms": 5.526,
+              "store_plan_ms": 41.7738,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10491675,
+              "store_stamp_ms": 12.903,
+              "at_store_planned_ms": 91.395,
+              "at_bound_ms": 95.514,
+              "restore_shells_ms": 86.759,
+              "restore_cut_ms": 37.02,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 44.463,
+              "restore_ms": 168.491,
+              "at_restored_ms": 264.275
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 10492827,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 10492827,
+              "index_bytes": 3073,
+              "write_ms": 50.475
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 44.4,
+          "spawn_to_ready_ms": 185.8,
+          "sessions_listed": 8,
+          "list_request_ms": 1.6,
+          "startup": {
+            "at_config_loaded_ms": 8.13,
+            "store_split_read_ms": 6.826,
+            "at_store_planned_ms": 15.073,
+            "at_bound_ms": 19.234,
+            "restore_shells_ms": 84.598,
+            "restore_cut_ms": 0.01,
+            "restore_transcript_ms": 48.196,
+            "restore_ms": 133.005,
+            "at_restored_ms": 152.461
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.026
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3305,
+            "write_ms": 10.337
+          },
+          "peak_memory_mb": 34,
+          "store_after_bytes": 10500212
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 331.9,
+            "startup": {
+              "at_config_loaded_ms": 8.13,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 11.176,
+              "store_bytes": 13990299,
+              "store_utf8_ms": 6.653,
+              "store_json_ms": 6.651,
+              "store_plan_ms": 41.476600000000005,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10491675,
+              "store_stamp_ms": 12.815,
+              "at_store_planned_ms": 88.762,
+              "at_bound_ms": 92.64,
+              "restore_shells_ms": 83.634,
+              "restore_cut_ms": 39.409,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 46.358,
+              "restore_ms": 169.633,
+              "at_restored_ms": 262.618
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 10492827,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 10492827,
+              "index_bytes": 3073,
+              "write_ms": 43.26
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 57.3,
+          "spawn_to_ready_ms": 212.9,
+          "sessions_listed": 8,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 8.554,
+            "store_split_read_ms": 6.499,
+            "at_store_planned_ms": 15.173,
+            "at_bound_ms": 19.175,
+            "restore_shells_ms": 109.439,
+            "restore_cut_ms": 0.008,
+            "restore_transcript_ms": 48.114,
+            "restore_ms": 157.75,
+            "at_restored_ms": 177.113
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.017
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3305,
+            "write_ms": 10.892
+          },
+          "peak_memory_mb": 34,
+          "store_after_bytes": 10500212
+        }
+      ]
+    },
+    {
+      "scenario": "past 10 MB",
+      "sessions": 1,
+      "past_sessions": 40,
+      "history_bytes": 10489382,
+      "store_file_bytes": 13996069,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 150.7,
+            "startup": {
+              "at_config_loaded_ms": 11.366,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 12.568,
+              "store_bytes": 13996069,
+              "store_utf8_ms": 8.117,
+              "store_json_ms": 7.674,
+              "store_plan_ms": 38.5051,
+              "plan_sessions": 1,
+              "plan_past_sessions": 40,
+              "plan_bytes": 10489382,
+              "store_stamp_ms": 12.911,
+              "at_store_planned_ms": 93.384,
+              "at_bound_ms": 97.651,
+              "restore_shells_ms": 15.494,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.018,
+              "restore_ms": 15.584,
+              "at_restored_ms": 114.149
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 40,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 41,
+              "rewritten_bytes": 10489524,
+              "index_bytes": 14742,
+              "write_ms": 136.531
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 48.4,
+          "spawn_to_ready_ms": 64.4,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 7.789,
+            "store_split_read_ms": 10.303,
+            "at_store_planned_ms": 18.198,
+            "at_bound_ms": 21.937,
+            "restore_shells_ms": 16.192,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.021,
+            "restore_ms": 16.284,
+            "at_restored_ms": 38.884
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "copy_ms": 0.011
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 14742,
+            "write_ms": 8.611
+          },
+          "peak_memory_mb": 23,
+          "store_after_bytes": 10505416
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 149.2,
+            "startup": {
+              "at_config_loaded_ms": 8.641,
+              "store_split_read_ms": 0.065,
+              "store_read_ms": 12.067,
+              "store_bytes": 13996069,
+              "store_utf8_ms": 6.465,
+              "store_json_ms": 7.348,
+              "store_plan_ms": 38.3216,
+              "plan_sessions": 1,
+              "plan_past_sessions": 40,
+              "plan_bytes": 10489382,
+              "store_stamp_ms": 12.699,
+              "at_store_planned_ms": 88.054,
+              "at_bound_ms": 92.215,
+              "restore_shells_ms": 15.391,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.017,
+              "restore_ms": 15.482,
+              "at_restored_ms": 108.37
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 40,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 41,
+              "rewritten_bytes": 10489524,
+              "index_bytes": 14742,
+              "write_ms": 140.904
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 45.1,
+          "spawn_to_ready_ms": 61.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 8.222,
+            "store_split_read_ms": 10.964,
+            "at_store_planned_ms": 19.304,
+            "at_bound_ms": 23.208,
+            "restore_shells_ms": 15.459,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 0.019,
+            "restore_ms": 15.548,
+            "at_restored_ms": 38.911
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 14742,
+            "write_ms": 8.244
+          },
+          "peak_memory_mb": 23,
+          "store_after_bytes": 10505416
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 140.9,
+            "startup": {
+              "at_config_loaded_ms": 8.546,
+              "store_split_read_ms": 0.103,
+              "store_read_ms": 11.862,
+              "store_bytes": 13996069,
+              "store_utf8_ms": 6.547,
+              "store_json_ms": 7.877,
+              "store_plan_ms": 39.1024,
+              "plan_sessions": 1,
+              "plan_past_sessions": 40,
+              "plan_bytes": 10489382,
+              "store_stamp_ms": 12.655,
+              "at_store_planned_ms": 89.614,
+              "at_bound_ms": 93.779,
+              "restore_shells_ms": 14.569,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.017,
+              "restore_ms": 14.673,
+              "at_restored_ms": 108.918
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 40,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 41,
+              "rewritten_bytes": 10489524,
+              "index_bytes": 14742,
+              "write_ms": 140.223
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 45,
+          "spawn_to_ready_ms": 76.7,
+          "sessions_listed": 1,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 7.896,
+            "store_split_read_ms": 11.5,
+            "at_store_planned_ms": 19.511,
+            "at_bound_ms": 23.503,
+            "restore_shells_ms": 16.026,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.019,
+            "restore_ms": 16.125,
+            "at_restored_ms": 39.954
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "copy_ms": 0.01
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 14742,
+            "write_ms": 7.509
+          },
+          "peak_memory_mb": 24,
+          "store_after_bytes": 10505416
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 141.2,
+            "startup": {
+              "at_config_loaded_ms": 8.263,
+              "store_split_read_ms": 0.061,
+              "store_read_ms": 11.588,
+              "store_bytes": 13996069,
+              "store_utf8_ms": 6.731,
+              "store_json_ms": 7.466,
+              "store_plan_ms": 38.677499999999995,
+              "plan_sessions": 1,
+              "plan_past_sessions": 40,
+              "plan_bytes": 10489382,
+              "store_stamp_ms": 12.883,
+              "at_store_planned_ms": 87.831,
+              "at_bound_ms": 91.835,
+              "restore_shells_ms": 15.179,
+              "restore_cut_ms": 0.003,
+              "restore_transcript_ms": 0.033,
+              "restore_ms": 15.293,
+              "at_restored_ms": 107.691
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 40,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 41,
+              "rewritten_bytes": 10489524,
+              "index_bytes": 14742,
+              "write_ms": 130.76
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 71.3,
+          "spawn_to_ready_ms": 103.8,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 11.329,
+            "store_split_read_ms": 9.653,
+            "at_store_planned_ms": 21.086,
+            "at_bound_ms": 25.475,
+            "restore_shells_ms": 16.398,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.024,
+            "restore_ms": 16.495,
+            "at_restored_ms": 42.52
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "copy_ms": 0.019
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 14742,
+            "write_ms": 16.731
+          },
+          "peak_memory_mb": 23,
+          "store_after_bytes": 10505416
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 140,
+            "startup": {
+              "at_config_loaded_ms": 8.723,
+              "store_split_read_ms": 0.065,
+              "store_read_ms": 11.733,
+              "store_bytes": 13996069,
+              "store_utf8_ms": 7.176,
+              "store_json_ms": 6.733,
+              "store_plan_ms": 38.703300000000006,
+              "plan_sessions": 1,
+              "plan_past_sessions": 40,
+              "plan_bytes": 10489382,
+              "store_stamp_ms": 12.665,
+              "at_store_planned_ms": 88.231,
+              "at_bound_ms": 92.608,
+              "restore_shells_ms": 15.572,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.018,
+              "restore_ms": 15.665,
+              "at_restored_ms": 108.741
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 40,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 41,
+              "rewritten_bytes": 10489524,
+              "index_bytes": 14742,
+              "write_ms": 138.455
+            },
+            "peak_memory_mb": 49
+          },
+          "spawn_to_listening_ms": 46,
+          "spawn_to_ready_ms": 63.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 8.26,
+            "store_split_read_ms": 9.765,
+            "at_store_planned_ms": 18.132,
+            "at_bound_ms": 21.902,
+            "restore_shells_ms": 14.953,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.019,
+            "restore_ms": 15.04,
+            "at_restored_ms": 37.554
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "copy_ms": 0.016
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 40,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 14742,
+            "write_ms": 15.507
+          },
+          "peak_memory_mb": 23,
+          "store_after_bytes": 10505416
+        }
+      ]
+    },
+    {
+      "scenario": "plain 10 MB x1",
+      "sessions": 1,
+      "past_sessions": 0,
+      "history_bytes": 10485819,
+      "store_file_bytes": 13981314,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 178.2,
+            "startup": {
+              "at_config_loaded_ms": 7.729,
+              "store_split_read_ms": 0.07,
+              "store_read_ms": 12.784,
+              "store_bytes": 13981314,
+              "store_utf8_ms": 6.65,
+              "store_json_ms": 5.326,
+              "store_plan_ms": 40.0854,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10485819,
+              "store_stamp_ms": 12.815,
+              "at_store_planned_ms": 87.133,
+              "at_bound_ms": 91.034,
+              "restore_shells_ms": 15.227,
+              "restore_cut_ms": 29.482,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.635,
+              "restore_ms": 46.401,
+              "at_restored_ms": 137.646
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 568,
+              "write_ms": 7.132
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 69.9,
+          "spawn_to_ready_ms": 85.8,
+          "sessions_listed": 1,
+          "list_request_ms": 1.7,
+          "startup": {
+            "at_config_loaded_ms": 11.828,
+            "store_split_read_ms": 0.437,
+            "at_store_planned_ms": 12.373,
+            "at_bound_ms": 16.285,
+            "restore_shells_ms": 19.651,
+            "restore_cut_ms": 0.171,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.674,
+            "restore_ms": 21.589,
+            "at_restored_ms": 38.073
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 568,
+            "write_ms": 4.549
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263222
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 176.4,
+            "startup": {
+              "at_config_loaded_ms": 7.901,
+              "store_split_read_ms": 0.068,
+              "store_read_ms": 12.056,
+              "store_bytes": 13981314,
+              "store_utf8_ms": 6.585,
+              "store_json_ms": 5.427,
+              "store_plan_ms": 39.1201,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10485819,
+              "store_stamp_ms": 12.659,
+              "at_store_planned_ms": 85.463,
+              "at_bound_ms": 89.59,
+              "restore_shells_ms": 15.662,
+              "restore_cut_ms": 28.529,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.636,
+              "restore_ms": 45.871,
+              "at_restored_ms": 135.658
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 568,
+              "write_ms": 6.371
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 44.8,
+          "spawn_to_ready_ms": 75.9,
+          "sessions_listed": 1,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 10.478,
+            "store_split_read_ms": 0.516,
+            "at_store_planned_ms": 11.114,
+            "at_bound_ms": 15.208,
+            "restore_shells_ms": 24.578,
+            "restore_cut_ms": 0.117,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.693,
+            "restore_ms": 26.432,
+            "at_restored_ms": 41.887
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.007
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 568,
+            "write_ms": 6.454
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263222
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 179.6,
+            "startup": {
+              "at_config_loaded_ms": 8.917,
+              "store_split_read_ms": 0.067,
+              "store_read_ms": 12.615,
+              "store_bytes": 13981314,
+              "store_utf8_ms": 6.618,
+              "store_json_ms": 5.652,
+              "store_plan_ms": 39.5621,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10485819,
+              "store_stamp_ms": 12.688,
+              "at_store_planned_ms": 87.769,
+              "at_bound_ms": 91.673,
+              "restore_shells_ms": 15.272,
+              "restore_cut_ms": 28.655,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.456,
+              "restore_ms": 45.433,
+              "at_restored_ms": 137.412
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 568,
+              "write_ms": 7.028
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 45.8,
+          "spawn_to_ready_ms": 61.9,
+          "sessions_listed": 1,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 8.031,
+            "store_split_read_ms": 0.499,
+            "at_store_planned_ms": 8.657,
+            "at_bound_ms": 12.855,
+            "restore_shells_ms": 14.905,
+            "restore_cut_ms": 0.171,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.532,
+            "restore_ms": 16.646,
+            "at_restored_ms": 29.652
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.008
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 568,
+            "write_ms": 4.692
+          },
+          "peak_memory_mb": 14,
+          "store_after_bytes": 263222
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 178.2,
+            "startup": {
+              "at_config_loaded_ms": 11.01,
+              "store_split_read_ms": 0.072,
+              "store_read_ms": 11.524,
+              "store_bytes": 13981314,
+              "store_utf8_ms": 6.528,
+              "store_json_ms": 5.599,
+              "store_plan_ms": 39.7916,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10485819,
+              "store_stamp_ms": 12.861,
+              "at_store_planned_ms": 89.007,
+              "at_bound_ms": 93.021,
+              "restore_shells_ms": 16.05,
+              "restore_cut_ms": 28.182,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.584,
+              "restore_ms": 45.858,
+              "at_restored_ms": 139.09
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 568,
+              "write_ms": 6.066
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 46.3,
+          "spawn_to_ready_ms": 62.5,
+          "sessions_listed": 1,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 8.602,
+            "store_split_read_ms": 0.43,
+            "at_store_planned_ms": 9.138,
+            "at_bound_ms": 13.289,
+            "restore_shells_ms": 16.816,
+            "restore_cut_ms": 0.126,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.599,
+            "restore_ms": 18.58,
+            "at_restored_ms": 32.101
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.01
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 568,
+            "write_ms": 4.45
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263222
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 173,
+            "startup": {
+              "at_config_loaded_ms": 8.14,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 12.05,
+              "store_bytes": 13981314,
+              "store_utf8_ms": 9.025,
+              "store_json_ms": 5.551,
+              "store_plan_ms": 39.4381,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 10485819,
+              "store_stamp_ms": 12.734,
+              "at_store_planned_ms": 88.665,
+              "at_bound_ms": 92.908,
+              "restore_shells_ms": 15.901,
+              "restore_cut_ms": 28.452,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.498,
+              "restore_ms": 45.903,
+              "at_restored_ms": 139.05
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 568,
+              "write_ms": 6.343
+            },
+            "peak_memory_mb": 61
+          },
+          "spawn_to_listening_ms": 29.7,
+          "spawn_to_ready_ms": 60.5,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 7.192,
+            "store_split_read_ms": 0.439,
+            "at_store_planned_ms": 7.743,
+            "at_bound_ms": 11.882,
+            "restore_shells_ms": 15.239,
+            "restore_cut_ms": 0.12,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.533,
+            "restore_ms": 16.929,
+            "at_restored_ms": 29.003
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.015
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 568,
+            "write_ms": 8.767
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263222
+        }
+      ]
+    },
+    {
+      "scenario": "alt 100 MB x1",
+      "sessions": 1,
+      "past_sessions": 0,
+      "history_bytes": 104859030,
+      "store_file_bytes": 139812262,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1582.5,
+            "startup": {
+              "at_config_loaded_ms": 9.714,
+              "store_split_read_ms": 0.067,
+              "store_read_ms": 66.555,
+              "store_bytes": 139812262,
+              "store_utf8_ms": 73.68,
+              "store_json_ms": 55.61,
+              "store_plan_ms": 406.1386,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104859030,
+              "store_stamp_ms": 125.06,
+              "at_store_planned_ms": 751.288,
+              "at_bound_ms": 755.485,
+              "restore_shells_ms": 15.629,
+              "restore_cut_ms": 378.048,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 6.059,
+              "restore_ms": 399.788,
+              "at_restored_ms": 1155.467
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 104859174,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 104859174,
+              "index_bytes": 563,
+              "write_ms": 103.573
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 115.3,
+          "spawn_to_ready_ms": 147.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.6,
+          "startup": {
+            "at_config_loaded_ms": 11.908,
+            "store_split_read_ms": 50.924,
+            "at_store_planned_ms": 63.073,
+            "at_bound_ms": 67.214,
+            "restore_shells_ms": 18.047,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 7.007,
+            "restore_ms": 25.103,
+            "at_restored_ms": 92.779
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 594,
+            "write_ms": 4.468
+          },
+          "peak_memory_mb": 118,
+          "store_after_bytes": 104860278
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1596.7,
+            "startup": {
+              "at_config_loaded_ms": 8.964,
+              "store_split_read_ms": 0.069,
+              "store_read_ms": 67.51,
+              "store_bytes": 139812262,
+              "store_utf8_ms": 73.501,
+              "store_json_ms": 57.099,
+              "store_plan_ms": 406.1615,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104859030,
+              "store_stamp_ms": 125.096,
+              "at_store_planned_ms": 753.061,
+              "at_bound_ms": 757.679,
+              "restore_shells_ms": 16.448,
+              "restore_cut_ms": 378.031,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.709,
+              "restore_ms": 400.244,
+              "at_restored_ms": 1158.137
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 104859174,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 104859174,
+              "index_bytes": 563,
+              "write_ms": 106.497
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 92.4,
+          "spawn_to_ready_ms": 108,
+          "sessions_listed": 1,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 7.221,
+            "store_split_read_ms": 49.213,
+            "at_store_planned_ms": 56.582,
+            "at_bound_ms": 60.615,
+            "restore_shells_ms": 15.848,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 6.037,
+            "restore_ms": 21.94,
+            "at_restored_ms": 82.777
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 594,
+            "write_ms": 4.731
+          },
+          "peak_memory_mb": 118,
+          "store_after_bytes": 104860278
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1604.1,
+            "startup": {
+              "at_config_loaded_ms": 7.138,
+              "store_split_read_ms": 0.212,
+              "store_read_ms": 68.427,
+              "store_bytes": 139812262,
+              "store_utf8_ms": 72.212,
+              "store_json_ms": 58.113,
+              "store_plan_ms": 411.18670000000003,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104859030,
+              "store_stamp_ms": 125.026,
+              "at_store_planned_ms": 757.015,
+              "at_bound_ms": 760.97,
+              "restore_shells_ms": 15.268,
+              "restore_cut_ms": 382.711,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.718,
+              "restore_ms": 403.748,
+              "at_restored_ms": 1164.959
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 104859174,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 104859174,
+              "index_bytes": 563,
+              "write_ms": 107.007
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 93.3,
+          "spawn_to_ready_ms": 109.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.7,
+          "startup": {
+            "at_config_loaded_ms": 8.161,
+            "store_split_read_ms": 49.086,
+            "at_store_planned_ms": 57.421,
+            "at_bound_ms": 61.392,
+            "restore_shells_ms": 16.141,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 6.026,
+            "restore_ms": 22.223,
+            "at_restored_ms": 83.812
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.008
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 594,
+            "write_ms": 4.584
+          },
+          "peak_memory_mb": 118,
+          "store_after_bytes": 104860278
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1607.1,
+            "startup": {
+              "at_config_loaded_ms": 8.176,
+              "store_split_read_ms": 0.065,
+              "store_read_ms": 66.069,
+              "store_bytes": 139812262,
+              "store_utf8_ms": 68.534,
+              "store_json_ms": 61.558,
+              "store_plan_ms": 406.6474,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104859030,
+              "store_stamp_ms": 126.192,
+              "at_store_planned_ms": 751.81,
+              "at_bound_ms": 756.015,
+              "restore_shells_ms": 15.593,
+              "restore_cut_ms": 384.747,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.965,
+              "restore_ms": 406.346,
+              "at_restored_ms": 1162.601
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 104859174,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 104859174,
+              "index_bytes": 563,
+              "write_ms": 101.614
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 92.9,
+          "spawn_to_ready_ms": 108.4,
+          "sessions_listed": 1,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 7.756,
+            "store_split_read_ms": 48.052,
+            "at_store_planned_ms": 55.969,
+            "at_bound_ms": 60.211,
+            "restore_shells_ms": 16.527,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 5.948,
+            "restore_ms": 22.52,
+            "at_restored_ms": 82.914
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.025
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 594,
+            "write_ms": 11.163
+          },
+          "peak_memory_mb": 118,
+          "store_after_bytes": 104860278
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1586.5,
+            "startup": {
+              "at_config_loaded_ms": 7.775,
+              "store_split_read_ms": 0.067,
+              "store_read_ms": 67.554,
+              "store_bytes": 139812262,
+              "store_utf8_ms": 66.743,
+              "store_json_ms": 55.375,
+              "store_plan_ms": 406.8532,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104859030,
+              "store_stamp_ms": 125.281,
+              "at_store_planned_ms": 744.004,
+              "at_bound_ms": 748.209,
+              "restore_shells_ms": 15.608,
+              "restore_cut_ms": 383.704,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 5.784,
+              "restore_ms": 405.148,
+              "at_restored_ms": 1153.711
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 104859174,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 104859174,
+              "index_bytes": 563,
+              "write_ms": 101.192
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 89.1,
+          "spawn_to_ready_ms": 120.9,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 12.043,
+            "store_split_read_ms": 49.123,
+            "at_store_planned_ms": 61.344,
+            "at_bound_ms": 65.324,
+            "restore_shells_ms": 15.055,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 6.17,
+            "restore_ms": 21.271,
+            "at_restored_ms": 86.759
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.01
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 594,
+            "write_ms": 4.423
+          },
+          "peak_memory_mb": 118,
+          "store_after_bytes": 104860278
+        }
+      ]
+    },
+    {
+      "scenario": "alt 100 MB x8",
+      "sessions": 8,
+      "past_sessions": 0,
+      "history_bytes": 104865196,
+      "store_file_bytes": 139821663,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1700.7,
+            "startup": {
+              "at_config_loaded_ms": 7.726,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 66.065,
+              "store_bytes": 139821663,
+              "store_utf8_ms": 68.195,
+              "store_json_ms": 56.246,
+              "store_plan_ms": 413.9038,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104865196,
+              "store_stamp_ms": 125.4,
+              "at_store_planned_ms": 752.379,
+              "at_bound_ms": 756.616,
+              "restore_shells_ms": 84.24,
+              "restore_cut_ms": 378.379,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 47.889,
+              "restore_ms": 510.745,
+              "at_restored_ms": 1267.575
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 104866348,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 104866348,
+              "index_bytes": 3082,
+              "write_ms": 114.416
+            },
+            "peak_memory_mb": 395
+          },
+          "spawn_to_listening_ms": 92.1,
+          "spawn_to_ready_ms": 217.1,
+          "sessions_listed": 8,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 7.586,
+            "store_split_read_ms": 50.487,
+            "at_store_planned_ms": 58.214,
+            "at_bound_ms": 62.309,
+            "restore_shells_ms": 81.307,
+            "restore_cut_ms": 0.009,
+            "restore_transcript_ms": 49.48,
+            "restore_ms": 130.982,
+            "at_restored_ms": 193.501
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.014
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3322,
+            "write_ms": 11.253
+          },
+          "peak_memory_mb": 124,
+          "store_after_bytes": 104873750
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1726.6,
+            "startup": {
+              "at_config_loaded_ms": 9.574,
+              "store_split_read_ms": 0.088,
+              "store_read_ms": 74.42,
+              "store_bytes": 139821663,
+              "store_utf8_ms": 70.558,
+              "store_json_ms": 58.491,
+              "store_plan_ms": 409.0942,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104865196,
+              "store_stamp_ms": 125.816,
+              "at_store_planned_ms": 762.475,
+              "at_bound_ms": 766.888,
+              "restore_shells_ms": 84.975,
+              "restore_cut_ms": 390.448,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 49.835,
+              "restore_ms": 525.539,
+              "at_restored_ms": 1292.66
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 104866348,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 104866348,
+              "index_bytes": 3082,
+              "write_ms": 110.119
+            },
+            "peak_memory_mb": 395
+          },
+          "spawn_to_listening_ms": 91.3,
+          "spawn_to_ready_ms": 215.7,
+          "sessions_listed": 8,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 7.443,
+            "store_split_read_ms": 48.926,
+            "at_store_planned_ms": 56.51,
+            "at_bound_ms": 60.509,
+            "restore_shells_ms": 82.573,
+            "restore_cut_ms": 0.009,
+            "restore_transcript_ms": 47.926,
+            "restore_ms": 130.692,
+            "at_restored_ms": 191.417
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.016
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3322,
+            "write_ms": 13.631
+          },
+          "peak_memory_mb": 124,
+          "store_after_bytes": 104873750
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1709.5,
+            "startup": {
+              "at_config_loaded_ms": 8.851,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 66.194,
+              "store_bytes": 139821663,
+              "store_utf8_ms": 74.54,
+              "store_json_ms": 56.03,
+              "store_plan_ms": 405.33950000000004,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104865196,
+              "store_stamp_ms": 124.986,
+              "at_store_planned_ms": 750.589,
+              "at_bound_ms": 754.624,
+              "restore_shells_ms": 86.871,
+              "restore_cut_ms": 387.791,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 47.781,
+              "restore_ms": 522.687,
+              "at_restored_ms": 1277.547
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 104866348,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 104866348,
+              "index_bytes": 3082,
+              "write_ms": 107.317
+            },
+            "peak_memory_mb": 394
+          },
+          "spawn_to_listening_ms": 88.4,
+          "spawn_to_ready_ms": 228.7,
+          "sessions_listed": 8,
+          "list_request_ms": 1.5,
+          "startup": {
+            "at_config_loaded_ms": 9.109,
+            "store_split_read_ms": 50.286,
+            "at_store_planned_ms": 59.557,
+            "at_bound_ms": 63.645,
+            "restore_shells_ms": 91.245,
+            "restore_cut_ms": 0.01,
+            "restore_transcript_ms": 46.992,
+            "restore_ms": 138.484,
+            "at_restored_ms": 202.36
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.025
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3322,
+            "write_ms": 12.029
+          },
+          "peak_memory_mb": 124,
+          "store_after_bytes": 104873750
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1700.9,
+            "startup": {
+              "at_config_loaded_ms": 11.685,
+              "store_split_read_ms": 0.064,
+              "store_read_ms": 66.57,
+              "store_bytes": 139821663,
+              "store_utf8_ms": 66.963,
+              "store_json_ms": 55.393,
+              "store_plan_ms": 408.13739999999996,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104865196,
+              "store_stamp_ms": 125.815,
+              "at_store_planned_ms": 749.29,
+              "at_bound_ms": 753.573,
+              "restore_shells_ms": 86.43,
+              "restore_cut_ms": 382.865,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 44.818,
+              "restore_ms": 514.407,
+              "at_restored_ms": 1268.232
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 104866348,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 104866348,
+              "index_bytes": 3082,
+              "write_ms": 111.666
+            },
+            "peak_memory_mb": 395
+          },
+          "spawn_to_listening_ms": 87.3,
+          "spawn_to_ready_ms": 228.7,
+          "sessions_listed": 8,
+          "list_request_ms": 1.6,
+          "startup": {
+            "at_config_loaded_ms": 8.838,
+            "store_split_read_ms": 50.139,
+            "at_store_planned_ms": 59.12,
+            "at_bound_ms": 63.103,
+            "restore_shells_ms": 83.479,
+            "restore_cut_ms": 0.009,
+            "restore_transcript_ms": 47.449,
+            "restore_ms": 131.125,
+            "at_restored_ms": 194.46
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.031
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3322,
+            "write_ms": 11.419
+          },
+          "peak_memory_mb": 124,
+          "store_after_bytes": 104873750
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1779.3,
+            "startup": {
+              "at_config_loaded_ms": 9.194,
+              "store_split_read_ms": 0.068,
+              "store_read_ms": 66.782,
+              "store_bytes": 139821663,
+              "store_utf8_ms": 78.188,
+              "store_json_ms": 55.709,
+              "store_plan_ms": 411.3724,
+              "plan_sessions": 8,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104865196,
+              "store_stamp_ms": 125.298,
+              "at_store_planned_ms": 761.437,
+              "at_bound_ms": 765.521,
+              "restore_shells_ms": 85.667,
+              "restore_cut_ms": 387.151,
+              "restore_cut_read": 8,
+              "restore_transcript_ms": 45.842,
+              "restore_ms": 518.951,
+              "at_restored_ms": 1284.701
+            },
+            "first_save": {
+              "sessions": 8,
+              "past_sessions": 0,
+              "brought_bytes": 104866348,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 8,
+              "rewritten_bytes": 104866348,
+              "index_bytes": 3082,
+              "write_ms": 112.305
+            },
+            "peak_memory_mb": 395
+          },
+          "spawn_to_listening_ms": 90.5,
+          "spawn_to_ready_ms": 230,
+          "sessions_listed": 8,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 8.632,
+            "store_split_read_ms": 50.392,
+            "at_store_planned_ms": 59.153,
+            "at_bound_ms": 63.137,
+            "restore_shells_ms": 87.759,
+            "restore_cut_ms": 0.01,
+            "restore_transcript_ms": 45.769,
+            "restore_ms": 133.728,
+            "at_restored_ms": 197.083
+          },
+          "first_snapshot": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "copy_ms": 0.023
+          },
+          "first_save": {
+            "sessions": 8,
+            "past_sessions": 0,
+            "brought_bytes": 2552,
+            "appended": 8,
+            "appended_bytes": 2552,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 3322,
+            "write_ms": 11.494
+          },
+          "peak_memory_mb": 124,
+          "store_after_bytes": 104873750
+        }
+      ]
+    },
+    {
+      "scenario": "past 100 MB",
+      "sessions": 1,
+      "past_sessions": 400,
+      "history_bytes": 104877908,
+      "store_file_bytes": 139937549,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 813.9,
+            "startup": {
+              "at_config_loaded_ms": 7.343,
+              "store_split_read_ms": 0.061,
+              "store_read_ms": 70.063,
+              "store_bytes": 139937549,
+              "store_utf8_ms": 70.871,
+              "store_json_ms": 74.722,
+              "store_plan_ms": 386.3476,
+              "plan_sessions": 1,
+              "plan_past_sessions": 400,
+              "plan_bytes": 104877908,
+              "store_stamp_ms": 126.435,
+              "at_store_planned_ms": 761.276,
+              "at_bound_ms": 765.299,
+              "restore_shells_ms": 15.581,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.018,
+              "restore_ms": 16.092,
+              "at_restored_ms": 782.172
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 400,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 401,
+              "rewritten_bytes": 104878050,
+              "index_bytes": 142183,
+              "write_ms": 1330.429
+            },
+            "peak_memory_mb": 382
+          },
+          "spawn_to_listening_ms": 153.6,
+          "spawn_to_ready_ms": 169.5,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 8.369,
+            "store_split_read_ms": 112.756,
+            "at_store_planned_ms": 121.243,
+            "at_bound_ms": 125.315,
+            "restore_shells_ms": 16.424,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.022,
+            "restore_ms": 16.935,
+            "at_restored_ms": 142.589
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "copy_ms": 0.013
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 142183,
+            "write_ms": 36.364
+          },
+          "peak_memory_mb": 115,
+          "store_after_bytes": 105027143
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 804.8,
+            "startup": {
+              "at_config_loaded_ms": 8.595,
+              "store_split_read_ms": 0.072,
+              "store_read_ms": 64.758,
+              "store_bytes": 139937549,
+              "store_utf8_ms": 72.608,
+              "store_json_ms": 71.533,
+              "store_plan_ms": 385.5657,
+              "plan_sessions": 1,
+              "plan_past_sessions": 400,
+              "plan_bytes": 104877908,
+              "store_stamp_ms": 125.125,
+              "at_store_planned_ms": 754.374,
+              "at_bound_ms": 758.305,
+              "restore_shells_ms": 15.75,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.019,
+              "restore_ms": 16.262,
+              "at_restored_ms": 774.886
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 400,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 401,
+              "rewritten_bytes": 104878050,
+              "index_bytes": 142183,
+              "write_ms": 1305.032
+            },
+            "peak_memory_mb": 382
+          },
+          "spawn_to_listening_ms": 143.4,
+          "spawn_to_ready_ms": 158.9,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 8.134,
+            "store_split_read_ms": 108.334,
+            "at_store_planned_ms": 116.597,
+            "at_bound_ms": 120.471,
+            "restore_shells_ms": 16.282,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.021,
+            "restore_ms": 16.914,
+            "at_restored_ms": 138.032
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "copy_ms": 0.019
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 142183,
+            "write_ms": 34.861
+          },
+          "peak_memory_mb": 114,
+          "store_after_bytes": 105027143
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 801.9,
+            "startup": {
+              "at_config_loaded_ms": 8.254,
+              "store_split_read_ms": 0.076,
+              "store_read_ms": 67.873,
+              "store_bytes": 139937549,
+              "store_utf8_ms": 66.337,
+              "store_json_ms": 71.154,
+              "store_plan_ms": 383.7214,
+              "plan_sessions": 1,
+              "plan_past_sessions": 400,
+              "plan_bytes": 104877908,
+              "store_stamp_ms": 125.574,
+              "at_store_planned_ms": 752.594,
+              "at_bound_ms": 756.715,
+              "restore_shells_ms": 14.738,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.019,
+              "restore_ms": 15.249,
+              "at_restored_ms": 772.631
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 400,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 401,
+              "rewritten_bytes": 104878050,
+              "index_bytes": 142183,
+              "write_ms": 1261.684
+            },
+            "peak_memory_mb": 382
+          },
+          "spawn_to_listening_ms": 154.5,
+          "spawn_to_ready_ms": 170.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 8.055,
+            "store_split_read_ms": 109.942,
+            "at_store_planned_ms": 118.113,
+            "at_bound_ms": 121.904,
+            "restore_shells_ms": 15.453,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.018,
+            "restore_ms": 15.94,
+            "at_restored_ms": 138.29
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "copy_ms": 0.028
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 142183,
+            "write_ms": 38.338
+          },
+          "peak_memory_mb": 115,
+          "store_after_bytes": 105027143
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 811.9,
+            "startup": {
+              "at_config_loaded_ms": 8.498,
+              "store_split_read_ms": 0.07,
+              "store_read_ms": 67.885,
+              "store_bytes": 139937549,
+              "store_utf8_ms": 70.453,
+              "store_json_ms": 71.863,
+              "store_plan_ms": 386.7237,
+              "plan_sessions": 1,
+              "plan_past_sessions": 400,
+              "plan_bytes": 104877908,
+              "store_stamp_ms": 125.425,
+              "at_store_planned_ms": 756.553,
+              "at_bound_ms": 761.006,
+              "restore_shells_ms": 15.544,
+              "restore_cut_ms": 0.002,
+              "restore_transcript_ms": 0.017,
+              "restore_ms": 16.058,
+              "at_restored_ms": 777.489
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 400,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 401,
+              "rewritten_bytes": 104878050,
+              "index_bytes": 142183,
+              "write_ms": 1459.298
+            },
+            "peak_memory_mb": 382
+          },
+          "spawn_to_listening_ms": 150.3,
+          "spawn_to_ready_ms": 165.7,
+          "sessions_listed": 1,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 10.822,
+            "store_split_read_ms": 94.099,
+            "at_store_planned_ms": 105.04,
+            "at_bound_ms": 109.014,
+            "restore_shells_ms": 16.864,
+            "restore_cut_ms": 0.002,
+            "restore_transcript_ms": 0.02,
+            "restore_ms": 17.358,
+            "at_restored_ms": 126.815
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "copy_ms": 0.013
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 142183,
+            "write_ms": 38.735
+          },
+          "peak_memory_mb": 114,
+          "store_after_bytes": 105027143
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 812.8,
+            "startup": {
+              "at_config_loaded_ms": 8.048,
+              "store_split_read_ms": 0.065,
+              "store_read_ms": 67.815,
+              "store_bytes": 139937549,
+              "store_utf8_ms": 73.436,
+              "store_json_ms": 70.87,
+              "store_plan_ms": 384.3357,
+              "plan_sessions": 1,
+              "plan_past_sessions": 400,
+              "plan_bytes": 104877908,
+              "store_stamp_ms": 125.252,
+              "at_store_planned_ms": 755.154,
+              "at_bound_ms": 759.252,
+              "restore_shells_ms": 15.709,
+              "restore_cut_ms": 0.003,
+              "restore_transcript_ms": 0.024,
+              "restore_ms": 16.289,
+              "at_restored_ms": 776.187
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 400,
+              "brought_bytes": 2158,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 401,
+              "rewritten_bytes": 104878050,
+              "index_bytes": 142183,
+              "write_ms": 1285.37
+            },
+            "peak_memory_mb": 382
+          },
+          "spawn_to_listening_ms": 137.3,
+          "spawn_to_ready_ms": 153.9,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 7.988,
+            "store_split_read_ms": 100.61,
+            "at_store_planned_ms": 108.746,
+            "at_bound_ms": 113.121,
+            "restore_shells_ms": 16.085,
+            "restore_cut_ms": 0.003,
+            "restore_transcript_ms": 0.019,
+            "restore_ms": 16.615,
+            "at_restored_ms": 130.098
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "copy_ms": 0.014
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 400,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 142183,
+            "write_ms": 37.631
+          },
+          "peak_memory_mb": 115,
+          "store_after_bytes": 105027143
+        }
+      ]
+    },
+    {
+      "scenario": "plain 100 MB x1",
+      "sessions": 1,
+      "past_sessions": 0,
+      "history_bytes": 104857630,
+      "store_file_bytes": 139810398,
+      "runs": [
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1077.3,
+            "startup": {
+              "at_config_loaded_ms": 7.517,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 66.442,
+              "store_bytes": 139810398,
+              "store_utf8_ms": 70.267,
+              "store_json_ms": 55.557,
+              "store_plan_ms": 390.16020000000003,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104857630,
+              "store_stamp_ms": 125.094,
+              "at_store_planned_ms": 729.731,
+              "at_bound_ms": 734.186,
+              "restore_shells_ms": 16.779,
+              "restore_cut_ms": 291.466,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.618,
+              "restore_ms": 309.911,
+              "at_restored_ms": 1044.309
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 571,
+              "write_ms": 6.72
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 30.2,
+          "spawn_to_ready_ms": 61.2,
+          "sessions_listed": 1,
+          "list_request_ms": 1.2,
+          "startup": {
+            "at_config_loaded_ms": 8.359,
+            "store_split_read_ms": 0.439,
+            "at_store_planned_ms": 8.912,
+            "at_bound_ms": 12.745,
+            "restore_shells_ms": 16.153,
+            "restore_cut_ms": 0.092,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.715,
+            "restore_ms": 17.994,
+            "at_restored_ms": 30.896
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.008
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 571,
+            "write_ms": 6.126
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263225
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1108.7,
+            "startup": {
+              "at_config_loaded_ms": 11.088,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 80.688,
+              "store_bytes": 139810398,
+              "store_utf8_ms": 67.871,
+              "store_json_ms": 56.514,
+              "store_plan_ms": 389.9747,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104857630,
+              "store_stamp_ms": 125.036,
+              "at_store_planned_ms": 745.686,
+              "at_bound_ms": 749.795,
+              "restore_shells_ms": 20.021,
+              "restore_cut_ms": 288.557,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.597,
+              "restore_ms": 310.237,
+              "at_restored_ms": 1060.243
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 571,
+              "write_ms": 6.784
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 44.7,
+          "spawn_to_ready_ms": 60.4,
+          "sessions_listed": 1,
+          "list_request_ms": 1.2,
+          "startup": {
+            "at_config_loaded_ms": 7.327,
+            "store_split_read_ms": 0.641,
+            "at_store_planned_ms": 8.098,
+            "at_bound_ms": 12.29,
+            "restore_shells_ms": 15.97,
+            "restore_cut_ms": 0.121,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.751,
+            "restore_ms": 17.884,
+            "at_restored_ms": 30.38
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.02
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 571,
+            "write_ms": 9.718
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263225
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1082.6,
+            "startup": {
+              "at_config_loaded_ms": 8.818,
+              "store_split_read_ms": 0.065,
+              "store_read_ms": 65.253,
+              "store_bytes": 139810398,
+              "store_utf8_ms": 72.336,
+              "store_json_ms": 56.19,
+              "store_plan_ms": 390.022,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104857630,
+              "store_stamp_ms": 125.549,
+              "at_store_planned_ms": 732.662,
+              "at_bound_ms": 736.971,
+              "restore_shells_ms": 15.57,
+              "restore_cut_ms": 288.672,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.542,
+              "restore_ms": 305.837,
+              "at_restored_ms": 1043.084
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 571,
+              "write_ms": 7.004
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 70,
+          "spawn_to_ready_ms": 85.8,
+          "sessions_listed": 1,
+          "list_request_ms": 1.4,
+          "startup": {
+            "at_config_loaded_ms": 12.602,
+            "store_split_read_ms": 0.43,
+            "at_store_planned_ms": 13.146,
+            "at_bound_ms": 17.085,
+            "restore_shells_ms": 15.322,
+            "restore_cut_ms": 0.172,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.679,
+            "restore_ms": 17.211,
+            "at_restored_ms": 34.471
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.01
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 571,
+            "write_ms": 4.577
+          },
+          "peak_memory_mb": 14,
+          "store_after_bytes": 263225
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1088.7,
+            "startup": {
+              "at_config_loaded_ms": 7.227,
+              "store_split_read_ms": 0.063,
+              "store_read_ms": 65.793,
+              "store_bytes": 139810398,
+              "store_utf8_ms": 67.353,
+              "store_json_ms": 55.896,
+              "store_plan_ms": 396.4882,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104857630,
+              "store_stamp_ms": 126.132,
+              "at_store_planned_ms": 733.238,
+              "at_bound_ms": 737.347,
+              "restore_shells_ms": 16.289,
+              "restore_cut_ms": 289.605,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.648,
+              "restore_ms": 307.601,
+              "at_restored_ms": 1045.482
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 571,
+              "write_ms": 6.117
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 31.1,
+          "spawn_to_ready_ms": 62.1,
+          "sessions_listed": 1,
+          "list_request_ms": 1.3,
+          "startup": {
+            "at_config_loaded_ms": 8.868,
+            "store_split_read_ms": 0.422,
+            "at_store_planned_ms": 9.4,
+            "at_bound_ms": 13.457,
+            "restore_shells_ms": 15.657,
+            "restore_cut_ms": 0.297,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.449,
+            "restore_ms": 17.441,
+            "at_restored_ms": 31.101
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.009
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 571,
+            "write_ms": 4.789
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263225
+        },
+        {
+          "migration": {
+            "spawn_to_ready_ms": 1085.3,
+            "startup": {
+              "at_config_loaded_ms": 7.83,
+              "store_split_read_ms": 0.073,
+              "store_read_ms": 66.462,
+              "store_bytes": 139810398,
+              "store_utf8_ms": 80.226,
+              "store_json_ms": 55.912,
+              "store_plan_ms": 389.2988,
+              "plan_sessions": 1,
+              "plan_past_sessions": 0,
+              "plan_bytes": 104857630,
+              "store_stamp_ms": 125.116,
+              "at_store_planned_ms": 739.436,
+              "at_bound_ms": 743.65,
+              "restore_shells_ms": 15.174,
+              "restore_cut_ms": 288.324,
+              "restore_cut_read": 1,
+              "restore_transcript_ms": 1.496,
+              "restore_ms": 305.035,
+              "at_restored_ms": 1048.897
+            },
+            "first_save": {
+              "sessions": 1,
+              "past_sessions": 0,
+              "brought_bytes": 262144,
+              "appended": 0,
+              "appended_bytes": 0,
+              "rewritten": 1,
+              "rewritten_bytes": 262144,
+              "index_bytes": 571,
+              "write_ms": 7.938
+            },
+            "peak_memory_mb": 511
+          },
+          "spawn_to_listening_ms": 46.1,
+          "spawn_to_ready_ms": 93,
+          "sessions_listed": 1,
+          "list_request_ms": 1.2,
+          "startup": {
+            "at_config_loaded_ms": 9.038,
+            "store_split_read_ms": 0.645,
+            "at_store_planned_ms": 9.811,
+            "at_bound_ms": 14.178,
+            "restore_shells_ms": 43.667,
+            "restore_cut_ms": 0.146,
+            "restore_cut_read": 1,
+            "restore_transcript_ms": 1.623,
+            "restore_ms": 45.528,
+            "at_restored_ms": 59.863
+          },
+          "first_snapshot": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "copy_ms": 0.007
+          },
+          "first_save": {
+            "sessions": 1,
+            "past_sessions": 0,
+            "brought_bytes": 319,
+            "appended": 1,
+            "appended_bytes": 319,
+            "rewritten": 0,
+            "rewritten_bytes": 0,
+            "index_bytes": 571,
+            "write_ms": 5.038
+          },
+          "peak_memory_mb": 15,
+          "store_after_bytes": 263225
+        }
+      ]
+    }
+  ],
+  "replay": []
+}

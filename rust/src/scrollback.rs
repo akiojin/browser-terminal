@@ -280,14 +280,91 @@ pub struct History {
     /// Below this length the cut does not move (a closed span's entry,
     /// [`Kept::held_until`]); 0: not known.
     held_to: usize,
+    /// The stream offset just past the exit of the ended alt-screen span
+    /// the history begins with, while the cut is held at its entry
+    /// (`held_to`); 0: there is none.
+    held_end: usize,
     /// How many bytes were looked at to find cuts (not counting the new
     /// bytes, each of which is fed once).
     looked: u64,
+    /// The screen a marker kept, as it was last looked for and the cap it
+    /// was looked for with ([`kept_screen`]; offsets in the stream).
+    /// `None`: not looked for since the last marker.
+    kept: Option<(Option<KeptScreen>, usize)>,
+}
+
+/// What a restore marker (and a reopen marker) carries in front of the
+/// sequence that leaves the alt screen: "keep what is on the screen"
+/// (BT-003 FR-42). A page that knows it puts the alt screen's rows into
+/// its history before it leaves; one that does not reads over it, as over
+/// any OSC it does not know.
+pub const KEEP_SCREEN: &str = "\x1b]7373;bt;keep-screen\x07";
+
+/// A screen kept by a marker: where in a history its span is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptScreen {
+    /// The sequence that entered the alt screen: `entry..entry_end`.
+    pub entry: usize,
+    pub entry_end: usize,
+    /// From here to `keep` is what is sent of the span.
+    pub tail: usize,
+    /// Where [`KEEP_SCREEN`] is.
+    pub keep: usize,
+}
+
+/// The last screen in `buf` that a marker kept: an alt-screen span that
+/// ends with [`KEEP_SCREEN`]. `tail` is the earliest offset at or after
+/// `keep - cap` where a parser inside the span is in the ground state at
+/// the start of an escape sequence (at a character's first byte, when no
+/// sequence starts there any more; the span's first such offset when it
+/// is shorter than `cap`).
+///
+/// A page that is sent the entry, the span from `tail` on and what
+/// follows draws the program's last frames on the alt screen and is told
+/// to keep them. Sending the span whole would do the same exactly — and
+/// take a page 0.2 s to 0.3 s for every megabyte of it (Issue #124). What
+/// the tail does not paint again stays blank: a program that only writes
+/// what changed can leave gaps.
+pub fn kept_screen(buf: &[u8], cap: usize) -> Option<KeptScreen> {
+    let keep_bytes = KEEP_SCREEN.as_bytes();
+    let mut st = Scanner::new();
+    let mut found = None;
+    for (i, &b) in buf.iter().enumerate() {
+        if b == 0x1b && st.state == State::Ground && st.alt && buf[i..].starts_with(keep_bytes) {
+            if let Some(entry) = st.alt_entry_start {
+                found = Some((entry, i));
+            }
+        }
+        st.feed(b, i);
+    }
+    let (entry, keep) = found?;
+    // The entry is a CSI: it ends at its first final byte.
+    let entry_end = (entry + 2..keep).find(|&i| (0x40..=0x7e).contains(&buf[i])).map_or(keep, |i| i + 1);
+    let target = keep.saturating_sub(cap).max(entry_end);
+    let mut st = Scanner::new();
+    let mut tail = keep;
+    for (i, &b) in buf.iter().enumerate().take(keep).skip(entry) {
+        if i >= target && st.state == State::Ground && starts_char(b) {
+            // The start of a sequence, if there is one: a program
+            // positions the cursor before it writes, and text from the
+            // middle of a line would be drawn where the cursor happens
+            // to be.
+            if b == 0x1b {
+                tail = i;
+                break;
+            }
+            if tail == keep {
+                tail = i;
+            }
+        }
+        st.feed(b, i);
+    }
+    Some(KeptScreen { entry, entry_end, tail, keep })
 }
 
 impl Default for History {
     fn default() -> Self {
-        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, looked: 0 }
+        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, held_end: 0, looked: 0, kept: None }
     }
 }
 
@@ -307,6 +384,39 @@ impl History {
         History { buf: bytes, ..History::default() }
     }
 
+    /// A stored history with its marker after it, whose first byte is at
+    /// `base` of the session's stream. `span_end`: the history begins
+    /// with an alt-screen span that ends that many bytes in — its cut
+    /// stays where it is until `cap` bytes follow the span, and the span
+    /// is not read to find that out.
+    pub fn restored(bytes: Vec<u8>, base: usize, span_end: Option<usize>, cap: usize) -> Self {
+        let span_end = span_end.filter(|&end| end <= bytes.len());
+        History {
+            buf: bytes,
+            base,
+            held_to: span_end.map_or(0, |end| end.saturating_add(cap)),
+            held_end: span_end.map_or(0, |end| base + end),
+            ..History::default()
+        }
+    }
+
+    /// The offset, in the session's stream, of the history's first byte.
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    /// The stream offset of the sequence that entered the alt screen the
+    /// history ends in, when it ends in one that it holds from its entry.
+    pub fn open_alt_entry(&self) -> Option<usize> {
+        self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base)
+    }
+
+    /// The stream offset just past the ended alt-screen span the history
+    /// begins with, while its cut is held at that span's entry.
+    pub fn held_span_end(&self) -> Option<usize> {
+        (self.held_end > self.base).then_some(self.held_end)
+    }
+
     /// `data` after the history, which is not cut.
     pub fn append(&mut self, data: &[u8]) {
         let at = self.base + self.len();
@@ -321,6 +431,7 @@ impl History {
     pub fn append_marker(&mut self, marker: &[u8]) {
         self.buf.extend_from_slice(marker);
         self.end = Scanner::new();
+        self.kept = None;
     }
 
     /// `data` after the history, and the history cut to what is kept
@@ -338,13 +449,14 @@ impl History {
             let entry = entry - self.base;
             if entry <= len - cap {
                 self.drop_front(entry);
-                self.held_to = 0;
+                (self.held_to, self.held_end) = (0, 0);
                 return;
             }
         }
         if len >= self.held_to {
             let (kept, looked) = retain_cut_looking(self, cap);
             self.looked += looked as u64;
+            self.held_end = kept.held_until.map_or(0, |end| self.base + end);
             self.drop_front(kept.offset);
             self.held_to = kept.held_until.map_or(0, |end| end - kept.offset + cap);
         }
@@ -353,16 +465,42 @@ impl History {
     /// What a page is sent of the history ([`trim_scrollback`], BT-003
     /// FR-41). Inside an open span entered at or before the target that
     /// is the span from its entry — known without reading the history.
-    pub fn replay(&self, cap: usize) -> &[u8] {
+    ///
+    /// A screen that a marker kept ([`KEEP_SCREEN`]) and that the cut
+    /// would leave out is sent as well, as far as a page needs it to draw
+    /// that screen: see [`kept_screen`].
+    pub fn replay(&mut self, cap: usize) -> Vec<u8> {
         if self.len() > cap {
             if let Some(entry) = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base) {
                 let entry = entry - self.base;
                 if entry <= self.len() - cap {
-                    return &self[entry..];
+                    return self[entry..].to_vec();
                 }
             }
         }
-        trim_scrollback(self, cap)
+        let cut = scrollback_cut_offset(self, cap);
+        if cut == 0 {
+            return self.to_vec();
+        }
+        // (Looked for once: a kept screen comes into a history with a
+        // marker only, and that forgets what was found.)
+        let base = self.base;
+        let kept = match self.kept {
+            Some((found, for_cap)) if for_cap == cap => found,
+            _ => {
+                let found = kept_screen(self, cap).map(|k| KeptScreen { entry: k.entry + base, entry_end: k.entry_end + base, tail: k.tail + base, keep: k.keep + base });
+                self.kept = Some((found, cap));
+                found
+            }
+        };
+        match kept.filter(|k| k.entry >= base && k.keep - base < cut) {
+            Some(k) => {
+                let mut out = self[k.entry - base..k.entry_end - base].to_vec();
+                out.extend_from_slice(&self[k.tail - base..]);
+                out
+            }
+            None => self[cut..].to_vec(),
+        }
     }
 
     /// The history, taken out; nothing is left.
@@ -614,6 +752,88 @@ mod tests {
         assert_eq!(history.len(), marked + short, "one byte short of the cap after the exit: the closed span is held");
         history.push(b"y", cap);
         assert_eq!(history.len(), cap, "the cap is full after the exit: the span is gone");
+    }
+
+    /// What a restore marker is, as far as the cut is concerned: it ends
+    /// what a program left unfinished, says "keep the screen", leaves the
+    /// alt screen and writes its line.
+    fn marker() -> Vec<u8> {
+        format!("\x07\x1b\\\x1b[?2026l{KEEP_SCREEN}\x1b[?1049l\x1b7\x1b[r\x1b8\r\n--- session restored ---\r\n").into_bytes()
+    }
+
+    /// BT-003 FR-42: a restored history that ends inside a full-screen
+    /// program and is longer than the cap is sent as the entry, the last
+    /// `cap` bytes of the program's output and the marker — not the
+    /// marker alone (Issue #124), and not the whole span.
+    #[test]
+    fn a_kept_screen_over_the_cap_is_sent_as_its_entry_and_its_tail() {
+        let cap = 4096;
+        let mut stored = b"\x1b[?1049h\x1b[H\x1b[2J".to_vec();
+        stored.extend_from_slice(&frames(40 * 1024));
+        let span = stored.len();
+        stored.extend_from_slice(&marker());
+        let mut history = History::ending_on_the_main_screen(stored.clone());
+        let replay = history.replay(cap);
+        // The entry first; then a piece of the span that starts where a
+        // parser is in the ground state, no longer than the cap; then
+        // everything from the marker on.
+        assert!(replay.starts_with(b"\x1b[?1049h\x1b["), "{:?}", String::from_utf8_lossy(&replay[..40]));
+        let tail = &replay["\x1b[?1049h".len()..];
+        assert!(stored.ends_with(tail));
+        let of_the_span = tail.len() - marker().len();
+        assert!(of_the_span <= cap && of_the_span > cap - 100, "{of_the_span} bytes of a span of {span}");
+        assert_eq!(tail[0], 0x1b, "the tail starts at a sequence's start");
+        assert!(replay.ends_with(&marker()));
+        // The same again (what was found is remembered), and after the
+        // new shell has written.
+        assert_eq!(history.replay(cap), replay);
+        history.push(b"PS> ", cap);
+        let mut longer = replay.clone();
+        longer.extend_from_slice(b"PS> ");
+        assert_eq!(history.replay(cap), longer);
+    }
+
+    #[test]
+    fn a_kept_screen_under_the_cap_is_sent_with_everything_before_it() {
+        let cap = 64 * 1024;
+        let mut stored = b"shell$ app\r\n\x1b[?1049h".to_vec();
+        stored.extend_from_slice(&frames(3000));
+        stored.extend_from_slice(&marker());
+        let mut history = History::ending_on_the_main_screen(stored.clone());
+        assert_eq!(history.replay(cap), stored);
+    }
+
+    #[test]
+    fn a_span_the_program_left_itself_is_not_a_kept_screen() {
+        // The program quit: its screen went with it, in every terminal.
+        // The marker that came later kept the main screen — nothing.
+        let cap = 256;
+        let mut stored = b"\x1b[?1049h".to_vec();
+        stored.extend_from_slice(&frames(3000));
+        stored.extend_from_slice(b"\x1b[?1049lshell$ ");
+        stored.extend_from_slice(&marker());
+        assert_eq!(kept_screen(&stored, cap), None);
+        let mut history = History::ending_on_the_main_screen(stored.clone());
+        let replay = history.replay(cap);
+        assert_eq!(replay, trim_scrollback(&stored, cap));
+        assert!(!replay.windows(8).any(|w| w == b"\x1b[?1049h"));
+    }
+
+    #[test]
+    fn the_kept_screen_is_the_last_one_a_marker_closed() {
+        // Restored twice: the second marker found the main screen.
+        let cap = 600;
+        let mut stored = b"\x1b[?1049h".to_vec();
+        stored.extend_from_slice(&frames(3000));
+        let keep = stored.len() + "\x07\x1b\\\x1b[?2026l".len();
+        stored.extend_from_slice(&marker());
+        stored.extend_from_slice(b"PS> dir\r\n");
+        stored.extend_from_slice(&marker());
+        let kept = kept_screen(&stored, cap).expect("the first marker kept a screen");
+        assert_eq!((kept.entry, kept.entry_end, kept.keep), (0, 8, keep));
+        assert!(kept.tail >= keep - cap && kept.tail < keep - cap + 100 && stored[kept.tail] == 0x1b, "{kept:?}");
+        // A span shorter than the cap is sent from its first byte.
+        assert_eq!(kept_screen(&stored, 1 << 20).map(|k| k.tail), Some(8));
     }
 
     #[test]

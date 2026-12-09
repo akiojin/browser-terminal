@@ -467,6 +467,72 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(t8.lineText(0), "あ いう", "wide: ICH at a continuation cell does not split the char");
 }
 
+// A screen the restore marker keeps (Issue #124, BT-003 FR-42): a
+// full-screen program was running when the shell ended. The marker says
+// "keep the screen" before it leaves the alt screen, and the program's
+// last screen is in the history — after what the main screen held, before
+// the marker's line.
+{
+  const KEEP = "\x1b]7373;bt;keep-screen\x07";
+  const boundary = (keep) => "\x07\x1b\\\x1b[?2026l" + (keep ? KEEP : "") + "\x1b[?1049l\x1b7\x1b[r\x1b8";
+  const marker = "\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n";
+  const markerLine = "--- session restored after restart; the previous shell and its programs ended ---";
+  const program = "\x1b[?1049h\x1b[H\x1b[2J" + "\x1b[1;1Htitle of the program" + "\x1b[3;5H\x1b[32mthird row, indented\x1b[0m" + "\x1b[6;1Hstatus: working";
+  const lines = (t) => (t.scrollbackText() + "\n" + t.screenText()).split("\n").map((l) => l.replace(/\s+$/, ""));
+  const shown = (t) => { const all = lines(t); while (all.length && all[all.length - 1] === "") all.pop(); while (all.length && all[0] === "") all.shift(); return all; };
+
+  const t = new TermCore(100, 24);
+  t.feed("PS> app\r\n" + program + "\r\n" + boundary(true) + marker + "PS> fresh");
+  eq(t.altActive, false, "kept screen: the alt screen was left");
+  eq(JSON.stringify(shown(t)), JSON.stringify(["PS> app", "title of the program", "", "    third row, indented", "", "", "status: working", "", markerLine, "PS> fresh"]),
+    "kept screen: what the main screen held, the program's last screen, the marker, the new prompt");
+  // The rows keep their styles.
+  const row = t.scrollback.find((r) => t.rowText(r).includes("third row"));
+  ok(row && row[4].s !== row[0].s, "kept screen: a kept row has the colours it was drawn with");
+
+  // Without the request (a marker written by an older version) nothing
+  // of the program is left, as before.
+  const old = new TermCore(100, 24);
+  old.feed("PS> app\r\n" + program + "\r\n" + boundary(false) + marker + "PS> fresh");
+  eq(JSON.stringify(shown(old)), JSON.stringify(["PS> app", "", markerLine, "PS> fresh"]), "kept screen: a marker that does not ask keeps nothing");
+
+  // On the main screen the request does nothing.
+  const plain = new TermCore(80, 24);
+  plain.feed("PS> echo one\r\none\r\nPS> " + "\r\n" + boundary(true) + marker + "PS> fresh");
+  const same = new TermCore(80, 24);
+  same.feed("PS> echo one\r\none\r\nPS> " + "\r\n" + boundary(false) + marker + "PS> fresh");
+  eq(JSON.stringify(lines(plain)), JSON.stringify(lines(same)), "kept screen: asked for on the main screen, nothing changes");
+  eq(plain.cy + "," + plain.cx, same.cy + "," + same.cx, "kept screen: …nor where the cursor is");
+
+  // A program that leaves the alt screen itself takes its screen along,
+  // also after a request that was made earlier on the main screen.
+  const quit = new TermCore(80, 24);
+  quit.feed("PS> app\r\n" + KEEP + program + "\x1b[?1049l" + "PS> ");
+  eq(JSON.stringify(shown(quit)), JSON.stringify(["PS> app", "PS>"]), "kept screen: a program that quits leaves nothing");
+
+  // A screen taller than what the history's cut sent: only the rows that
+  // were drawn are kept, without the blank ones below them; a blank
+  // screen keeps nothing.
+  const blank = new TermCore(100, 24);
+  blank.feed("PS> app\r\n\x1b[?1049h\x1b[H\x1b[2J" + boundary(true) + marker + "PS> fresh");
+  eq(JSON.stringify(shown(blank)), JSON.stringify(["PS> app", "", markerLine, "PS> fresh"]), "kept screen: a blank screen adds no rows");
+
+  // More rows than the screen: the main screen's lines and the kept
+  // screen are all in the history, in order.
+  const tall = new TermCore(40, 6);
+  let main = "";
+  for (let i = 1; i <= 9; i++) main += "main-" + i + "\r\n";
+  let frame = "\x1b[?1049h\x1b[H\x1b[2J";
+  for (let y = 1; y <= 6; y++) frame += "\x1b[" + y + ";1Hframe-row-" + y;
+  tall.feed(main + frame + boundary(true) + marker + "PS> fresh");
+  const got = shown(tall).filter((l) => l !== "");
+  const want = [];
+  for (let i = 1; i <= 9; i++) want.push("main-" + i);
+  for (let y = 1; y <= 6; y++) want.push("frame-row-" + y);
+  want.push("--- session restored after restart; the", "previous shell and its programs ended --", "-", "PS> fresh");
+  eq(JSON.stringify(got), JSON.stringify(want), "kept screen: nothing is lost on a small screen");
+}
+
 // Reopened past session (Issue #72): the marker must land AFTER the
 // history's last line. The boundary resets the scroll region with
 // DECSTBM, which also homes the cursor; the reopen boundary wraps it in

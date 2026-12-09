@@ -28,16 +28,17 @@ use crate::osc7::Osc7Tracker;
 use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
-    StoredSession, PAST_RETENTION_DAYS,
+    StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
 };
 use crate::scrollback::History;
 use crate::stages;
-use crate::store::{self, PastRecord, Record, StoreReading};
+use crate::split::{self, OnDisk, OpenSave, Snapshot};
+use crate::store::{self, PastRecord, StoreReading};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -68,40 +69,86 @@ pub const UPDATING_REFUSAL: &str = "the server is updating";
 /// once).
 pub const PERSIST_DELAY: Duration = Duration::from_secs(1);
 
-/// The session store, as the coordinator uses it: where the file is, and
-/// the thread that writes it.
+/// The session store, as the coordinator uses it: where it is, and the
+/// thread that writes it (the split layout: [`crate::split`]).
 #[derive(Debug, Clone)]
 pub struct StoreTarget {
     pub path: PathBuf,
     pub disk: DiskQueue,
-    /// The snapshot waiting to be written, if any. A newer snapshot
-    /// replaces one the disk thread has not got to yet, so a slow disk
+    /// The snapshot waiting to be written, if any. A newer snapshot takes
+    /// one the disk thread has not got to yet into itself, so a slow disk
     /// holds back at most one — they do not pile up.
     pending: Arc<Mutex<Option<Snapshot>>>,
-}
-
-/// What one save writes: the open tabs and the past sessions.
-#[derive(Debug)]
-struct Snapshot {
-    open: Vec<Record>,
-    past: Vec<Arc<PastRecord>>,
+    /// What is on disk: the disk thread's.
+    writer: Arc<Mutex<split::Writer>>,
+    /// Counted up when what a save brought did not fit what is on disk:
+    /// the next save brings every history whole.
+    resync: Arc<AtomicU64>,
 }
 
 impl StoreTarget {
     pub fn new(path: PathBuf, disk: DiskQueue) -> Self {
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)) }
+        let resync = Arc::new(AtomicU64::new(0));
+        let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone())));
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync }
     }
 
-    /// Hand a snapshot to the disk thread. The newest snapshot always
-    /// gets written; an older one still waiting is dropped for it.
-    fn save(&self, snapshot: Snapshot) {
-        if self.pending.lock().unwrap().replace(snapshot).is_some() {
-            return; // a write is already queued: it will take this one
+    /// What the index is to say about `sessions.json` (format 1) from now
+    /// on, and — `set_aside` — an index and its histories that are not
+    /// what was restored, moved out of the way first. Queued behind the
+    /// writes that are.
+    fn begin(&self, one: Option<split::V1Stamp>, set_aside: bool) {
+        let (path, writer) = (self.path.clone(), self.writer.clone());
+        self.disk.run(move || {
+            let mut writer = writer.lock().unwrap();
+            if set_aside {
+                split::set_aside(&path, &chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S-%3fZ").to_string());
+                *writer = writer.fresh();
+            }
+            writer.set_migrated_from(one);
+        });
+    }
+
+    fn write(writer: &Mutex<split::Writer>, snapshot: &Snapshot) -> std::io::Result<()> {
+        let (saved, write_ms) = stages::timed(|| writer.lock().unwrap().save(snapshot));
+        let saved = saved?;
+        if let Some(write_ms) = write_ms {
+            stages::line(
+                "bt-save",
+                crate::stage_fields![
+                    ("sessions", snapshot.open.len()),
+                    ("past_sessions", snapshot.past.len()),
+                    ("brought_bytes", snapshot.open.iter().map(|o| o.bytes.len()).sum::<usize>()),
+                    ("appended", saved.appended),
+                    ("appended_bytes", saved.appended_bytes),
+                    ("rewritten", saved.rewritten),
+                    ("rewritten_bytes", saved.rewritten_bytes),
+                    ("index_bytes", saved.index_bytes),
+                    ("write_ms", write_ms),
+                ],
+            );
         }
-        let (path, pending) = (self.path.clone(), self.pending.clone());
+        Ok(())
+    }
+
+    /// Hand a snapshot to the disk thread. One that is still waiting is
+    /// older: what it brought goes into this one.
+    fn save(&self, mut snapshot: Snapshot) {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some(earlier) = pending.take() {
+                if snapshot.take_over(&earlier) > 0 {
+                    self.resync.fetch_add(1, Ordering::AcqRel);
+                }
+                *pending = Some(snapshot);
+                return; // a write is already queued: it will take this one
+            }
+            *pending = Some(snapshot);
+        }
+        let (pending, writer) = (self.pending.clone(), self.writer.clone());
         self.disk.run(move || {
             let Some(snapshot) = pending.lock().unwrap().take() else { return };
-            if let Err(e) = store::save_snapshot(&path, &snapshot.open, &snapshot.past) {
+            if let Err(e) = Self::write(&writer, &snapshot) {
                 eprintln!("session persistence: save failed: {e}");
             }
         });
@@ -109,17 +156,25 @@ impl StoreTarget {
 
     /// The final save of a handover (BT-004 FR-11, FR-12): this snapshot,
     /// written by itself, and `done` is told whether it is on disk.
-    fn save_and_report(&self, snapshot: Snapshot, done: impl FnOnce(bool) + Send + 'static) {
+    fn save_and_report(&self, mut snapshot: Snapshot, done: impl FnOnce(bool) + Send + 'static) {
         // A snapshot still waiting is older than this one: the write
-        // queued for it finds nothing and this one is written after it.
-        self.pending.lock().unwrap().take();
-        let path = self.path.clone();
+        // queued for it finds nothing and this one is written after it,
+        // with what that one brought.
+        if let Some(earlier) = self.pending.lock().unwrap().take() {
+            if snapshot.take_over(&earlier) > 0 {
+                self.resync.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let (writer, resync) = (self.writer.clone(), self.resync.clone());
+        let before = resync.load(Ordering::Acquire);
         self.disk.run(move || {
-            let saved = store::save_snapshot(&path, &snapshot.open, &snapshot.past);
+            let saved = Self::write(&writer, &snapshot);
             if let Err(e) = &saved {
                 eprintln!("session persistence: the final save failed: {e}");
             }
-            done(saved.is_ok());
+            // (A history that did not fit what is on disk was not
+            // written: that is not a save of what was confirmed.)
+            done(saved.is_ok() && resync.load(Ordering::Acquire) == before);
         });
     }
 }
@@ -441,6 +496,10 @@ struct Session {
     /// The shell has reported its working directory at least once (OSC 7).
     /// One that never does is restored where it started (BT-004 FR-15).
     cwd_tracked: bool,
+    /// The store holds the history up to this offset of the session's
+    /// stream — as far as the saves that were handed over go. `None`:
+    /// nothing of it is known to be there, and the next save brings all.
+    saved_to: Option<usize>,
 }
 
 impl Session {
@@ -449,8 +508,14 @@ impl Session {
         self.last_active = Some(chrono::Local::now());
     }
 
-    fn record(&self) -> Record {
-        Record {
+    /// This session in a save: who it is, and what of its history the
+    /// store does not hold yet. The store is taken to hold it afterwards.
+    fn save(&mut self) -> OpenSave {
+        let start = self.scrollback.base();
+        let end = start + self.scrollback.len();
+        let from = self.saved_to.filter(|&to| start < to && to <= end).unwrap_or(start);
+        self.saved_to = Some(end);
+        OpenSave {
             id: self.id.clone(),
             name: self.name.clone(),
             user_name: self.user_name.clone(),
@@ -458,7 +523,11 @@ impl Session {
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
             alive: self.alive || self.stopped_by_product,
-            scrollback: self.scrollback.to_vec(),
+            start: start as u64,
+            from: from as u64,
+            bytes: self.scrollback[from - start..].to_vec(),
+            alt_entry: self.scrollback.open_alt_entry().map(|entry| entry as u64),
+            held_end: self.scrollback.held_span_end().map(|end| end as u64),
         }
     }
 
@@ -479,9 +548,48 @@ impl Session {
     }
 }
 
+/// The history of a restored session: `sb` is what the store held
+/// (`stored` bytes) with the marker after it, cut to what is persisted
+/// ([`cap_persist_scrollback`]). Second: how far the store holds it.
+/// Third: whether the history had to be read to find the cut.
+///
+/// Where the index says how the stored history ended, the cut is known
+/// without reading it: inside an alt-screen span entered at `alt_entry`
+/// the marker ends that span, and a target inside it cuts at its entry;
+/// so does a target inside the ended span the history begins with.
+fn restored_history(sb: Vec<u8>, stored: usize, on_disk: Option<OnDisk>, cap: usize) -> (History, Option<usize>, bool) {
+    let origin = on_disk.map_or(0, |on_disk| on_disk.start as usize);
+    let saved_to = on_disk.map(|_| origin + stored);
+    if sb.len() <= PERSIST_SCROLLBACK_BYTES {
+        return (History::restored(sb, origin, None, cap), saved_to, false);
+    }
+    let target = sb.len() - PERSIST_SCROLLBACK_BYTES;
+    // The marker leaves the alt screen: where a span that was open ends.
+    let exit = b"\x1b[?1049l";
+    let marker_exit = sb[stored..].windows(exit.len()).position(|w| w == exit).map(|at| stored + at + exit.len());
+    if let (Some(on_disk), Some(marker_exit)) = (on_disk, marker_exit) {
+        let entry = on_disk.alt_entry.map(|entry| (entry as usize).saturating_sub(origin)).filter(|&entry| entry < stored && sb[entry] == 0x1b);
+        if let Some(entry) = entry.filter(|&entry| entry <= target && target < stored) {
+            let mut sb = sb;
+            sb.drain(..entry);
+            return (History::restored(sb, origin + entry, Some(marker_exit - entry), cap), saved_to, false);
+        }
+        let held = on_disk.held_end.map(|end| (end as usize).saturating_sub(origin)).filter(|&end| end <= stored);
+        if let Some(end) = held.filter(|&end| target < end && sb[0] == 0x1b) {
+            return (History::restored(sb, origin, Some(end), cap), saved_to, false);
+        }
+    }
+    let before = sb.len();
+    let sb = cap_persist_scrollback(sb);
+    let cut = before - sb.len();
+    (History::restored(sb, origin + cut, None, cap), saved_to, true)
+}
+
 /// What a restored (or reopened) session starts from.
 struct Restored {
     scrollback: Vec<u8>,
+    /// Where the store holds it, when it was read from the split layout.
+    on_disk: Option<OnDisk>,
     was_alive: bool,
     /// What goes after the stored history ([`restore_suffix`] or
     /// [`reopen_suffix`]).
@@ -551,6 +659,8 @@ pub struct Core {
     /// saved in this run, because the first save would move that file over
     /// the backup and the second would drop it (Issue #61).
     saves_blocked: bool,
+    /// [`StoreTarget::resync`], as the last snapshot saw it.
+    resync_seen: u64,
     /// The session guard (BT-004): the ticket's generation, and whether a
     /// handover is under way.
     guard: Guard,
@@ -581,6 +691,7 @@ impl Core {
             restore_executed: false,
             persist_due: None,
             saves_blocked: false,
+            resync_seen: 0,
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
             handover_reply: None,
             updating: Arc::new(AtomicBool::new(false)),
@@ -660,7 +771,7 @@ impl Core {
             return self.final_saved(false);
         }
         self.expire_past(chrono::Utc::now());
-        let snapshot = Snapshot { open: self.sessions.iter().map(Session::record).collect(), past: self.past.clone() };
+        let snapshot = self.snapshot();
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
             target.save_and_report(snapshot, move |saved| {
@@ -772,17 +883,36 @@ impl Core {
         // The store holds each shell's directory as it is now (the Node
         // server's `sessionRecords` asks the same way).
         self.refresh_cwds();
+        let (snapshot, copy_ms) = stages::timed(|| self.snapshot());
         let Some(target) = &self.cfg.store else { return };
-        let (snapshot, copy_ms) =
-            stages::timed(|| Snapshot { open: self.sessions.iter().map(Session::record).collect(), past: self.past.clone() });
         if let Some(copy_ms) = copy_ms {
             // (In the coordinator's thread: nothing else moves meanwhile.)
             stages::line(
                 "bt-snapshot",
-                crate::stage_fields![("sessions", snapshot.open.len()), ("past_sessions", snapshot.past.len()), ("copy_ms", copy_ms)],
+                crate::stage_fields![
+                    ("sessions", snapshot.open.len()),
+                    ("past_sessions", snapshot.past.len()),
+                    ("brought_bytes", snapshot.open.iter().map(|o| o.bytes.len()).sum::<usize>()),
+                    ("copy_ms", copy_ms)
+                ],
             );
         }
         target.save(snapshot);
+    }
+
+    /// What a save writes: every open tab with what the store does not
+    /// hold of its history yet, and the past sessions.
+    fn snapshot(&mut self) -> Snapshot {
+        // What a save brought did not fit what is on disk (a write that
+        // failed half-way): every history is brought whole.
+        let resync = self.cfg.store.as_ref().map_or(0, |target| target.resync.load(Ordering::Acquire));
+        if resync != self.resync_seen {
+            self.resync_seen = resync;
+            for session in &mut self.sessions {
+                session.saved_to = None;
+            }
+        }
+        Snapshot { open: self.sessions.iter_mut().map(Session::save).collect(), past: self.past.clone() }
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -974,17 +1104,27 @@ impl Core {
             last_active: None,
             stopped_by_product: false,
             cwd_tracked: false,
+            saved_to: None,
         };
         let fresh = new.restored.is_none();
         if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
             let mut sb = restored.scrollback;
+            let stored = sb.len();
             let suffix = (restored.marker)(&sb);
+            sb.reserve_exact(suffix.len());
             sb.extend_from_slice(&suffix);
             // (The marker is its end: nothing of it has to be read to
             // know where the next output starts.)
-            session.scrollback = History::ending_on_the_main_screen(stages::startup_timed("restore_cut", || cap_persist_scrollback(sb)));
+            let cap = self.cfg.scrollback_cap;
+            let (history, saved_to, read) = stages::startup_timed("restore_cut", || restored_history(sb, stored, restored.on_disk, cap));
+            if read {
+                // (How many histories a start had to read for their cut.)
+                stages::startup("restore_cut_read", 1);
+            }
+            session.scrollback = history;
+            session.saved_to = saved_to;
             // A live restored session's marker sits at the end of the
             // replay, where the fresh shell's ConPTY resize repaint would
             // overwrite it; the first attach is told to seal the replay
@@ -1106,6 +1246,10 @@ impl Core {
         }
         let session = &mut self.sessions[index];
 
+        // What the page is sent of the history: what is kept, cut by the
+        // replay's rule (BT-003 FR-41), with the screen a marker kept
+        // (FR-42).
+        let (replay, cut_ms) = stages::timed(|| session.scrollback.replay(self.cfg.scrollback_cap));
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -1115,14 +1259,12 @@ impl Core {
             alive: session.alive,
             restored: session.restored_replay,
             cwd: &session.cwd,
-            replay_bytes: session.scrollback.len(),
+            // (What is sent, not what is kept: the page counts it.)
+            replay_bytes: replay.len(),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
-        // one binary message, what is kept cut by the replay's rule
-        // (BT-003 FR-41) — an alt-screen span that has ended is kept, but
-        // a page that replays it shows nothing of it.
-        if !session.scrollback.is_empty() {
-            let (replay, cut_ms) = stages::timed(|| session.scrollback.replay(self.cfg.scrollback_cap).to_vec());
+        // one binary message.
+        if !replay.is_empty() {
             if let Some(cut_ms) = cut_ms {
                 stages::line(
                     "bt-replay",
@@ -1353,6 +1495,7 @@ impl Core {
             created_at: text(&record.created_at),
             restored: Some(Restored {
                 scrollback: record.scrollback.clone(),
+                on_disk: None,
                 was_alive: true,
                 marker: reopen_suffix,
                 mark_empty: true,
@@ -1467,6 +1610,7 @@ impl Core {
             return 0;
         }
         let mut restored = 0;
+        let mut migrate = false;
         if let Some(reading) = reading {
             let report = |core: &Core, line: store::OutcomeLine| {
                 if line.problem {
@@ -1481,10 +1625,10 @@ impl Core {
             // aside: a store another process was just replacing (a
             // previous instance finishing its last save) must not be
             // quarantined on the strength of what it was a moment ago.
-            let reading = if reading.needs_quarantine { store::read_store(&reading.path) } else { reading };
+            let mut reading = if reading.needs_quarantine { store::read_store(&reading.path) } else { reading };
             // Before anything can be saved over it.
             let quarantined_to =
-                if reading.needs_quarantine { store::quarantine_store(&reading.path, chrono::Utc::now()) } else { None };
+                if reading.needs_quarantine { store::quarantine_store(&reading.unusable, chrono::Utc::now()) } else { None };
             if let Some(line) = store::load_failure_line(&reading, quarantined_to.as_deref()) {
                 report(self, line);
             }
@@ -1492,11 +1636,30 @@ impl Core {
                 self.saves_blocked = true;
                 report(self, store::saves_off_line());
             }
-            let plan = stages::startup_timed("restore_plan_copy", || reading.plan.clone());
-            restored = stages::startup_timed("restore", || self.execute_restore(plan));
-            report(self, store::restored_line(&reading, restored));
+            for line in store::history_problem_lines(&reading) {
+                report(self, line);
+            }
+            // (Taken, not copied: the histories are in memory once.)
+            let plan = std::mem::take(&mut reading.plan);
+            let planned = plan.sessions.len();
+            let on_disk = std::mem::take(&mut reading.on_disk);
+            restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk));
+            report(self, store::restored_line(&reading, planned, restored));
             if let Some(line) = store::past_kept_line(self.past.len()) {
                 report(self, line);
+            }
+            // What was read from `sessions.json` is written in the split
+            // layout at once; the file stays as it is (BT-003 FR-45).
+            if !self.saves_blocked {
+                if let Some(target) = &self.cfg.store {
+                    target.begin(reading.one.clone(), reading.split_set_aside);
+                }
+                if reading.layout == store::Layout::One && reading.source != store::Source::None {
+                    if let Some(line) = store::migrated_line(&reading) {
+                        report(self, line);
+                    }
+                    migrate = true;
+                }
             }
         }
         self.restore_executed = true;
@@ -1504,7 +1667,7 @@ impl Core {
         stages::startup_done();
         // Past sessions that outlived their retention while the server was
         // not running go now, and the store is saved without them.
-        if self.expire_past(chrono::Utc::now()) > 0 {
+        if self.expire_past(chrono::Utc::now()) > 0 || migrate {
             self.persist_now();
         }
         restored
@@ -1513,7 +1676,14 @@ impl Core {
     /// Recreate the sessions of a plan — the open tabs: start the shells
     /// and append the markers — and take over its past sessions, which get
     /// no shell and no marker. Returns how many sessions were recreated.
+    #[cfg(test)]
     fn execute_restore(&mut self, plan: RestorePlan) -> usize {
+        self.execute_restore_from(plan, &[])
+    }
+
+    /// [`Core::execute_restore`]… `on_disk`: where the store holds each
+    /// session of the plan (empty: nowhere that a save could add to).
+    fn execute_restore_from(&mut self, plan: RestorePlan, on_disk: &[OnDisk]) -> usize {
         // The past sessions first: a label one of them holds must not be
         // generated for a new session (reopening gives it back), and its
         // id must not be issued again.
@@ -1541,17 +1711,18 @@ impl Core {
             }));
         }
         let mut restored = 0;
-        for StoredSession { id, name, user_name, cwd, created_at, alive, scrollback } in plan.sessions {
+        for (at, StoredSession { id, name, user_name, cwd, created_at, alive, scrollback }) in plan.sessions.into_iter().enumerate() {
             if self.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
+            let on_disk = on_disk.get(at).copied().filter(|on_disk| on_disk.saved);
             let new = NewSession {
                 name: Some(name),
                 id: Some(id),
                 user_name,
                 cwd,
                 created_at,
-                restored: Some(Restored { scrollback, was_alive: alive, marker: restore_suffix, mark_empty: false }),
+                restored: Some(Restored { scrollback, on_disk, was_alive: alive, marker: restore_suffix, mark_empty: false }),
             };
             if let Ok(index) = self.create_session(new) {
                 restored += 1;
@@ -1811,6 +1982,7 @@ mod tests {
     use super::*;
     use crate::pty::{EventSink, Pty};
     use crate::restore::{plan_restore, reopen_suffix, REOPEN_BOUNDARY, RESTORE_BOUNDARY};
+    use crate::store::Record;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -1928,6 +2100,9 @@ mod tests {
         }
         fn store(&self) -> PathBuf {
             store::store_path(&self.dir)
+        }
+        fn index(&self) -> PathBuf {
+            split::index_path(&self.store())
         }
         /// A server start on this directory: a fresh core, nothing
         /// restored yet.
@@ -2387,6 +2562,210 @@ mod tests {
         );
     }
 
+    // --- the split store (BT-003 FR-43..FR-48; Issue #124) -------------------
+
+    fn history_file(p: &Persisted, id: &str) -> PathBuf {
+        split::history_dir(&p.store()).join(format!("open-{id}.log"))
+    }
+
+    /// FR-44, NFR-6: a save brings what a session put out since the save
+    /// before — not its history.
+    #[test]
+    fn a_save_brings_what_was_put_out_since_the_save_before() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        rig.output(0, &b"a line of output\r\n".repeat(4096));
+        rig.core.rename(&a.session(), Some("first".into()));
+        p.disk.flush();
+        let size = std::fs::metadata(history_file(&p, &a.session())).unwrap().len();
+        assert_eq!(size, 16 + 18 * 4096);
+
+        // The next snapshot brings the new bytes, from where the last
+        // one ended.
+        rig.output(0, b"PS> next\r\n");
+        let snapshot = rig.core.snapshot();
+        assert_eq!((snapshot.open[0].start, snapshot.open[0].from, snapshot.open[0].bytes.as_slice()), (0, 18 * 4096, b"PS> next\r\n".as_slice()));
+        // With nothing new it brings nothing.
+        assert!(rig.core.snapshot().open[0].bytes.is_empty());
+        // And on disk: appended to the file.
+        rig.output(0, b"PS> more\r\n");
+        rig.core.sessions[0].saved_to = Some(18 * 4096);
+        rig.core.rename(&a.session(), Some("second".into()));
+        p.disk.flush();
+        assert_eq!(std::fs::metadata(history_file(&p, &a.session())).unwrap().len(), size + 20);
+        let saved = p.saved();
+        assert!(saved[0].scrollback.ends_with(b"a line of output\r\nPS> next\r\nPS> more\r\n"));
+        assert_eq!(saved[0].user_name.as_deref(), Some("second"));
+    }
+
+    /// FR-37 with FR-44: where the history is cut at its front, the store
+    /// follows — the cut is in the index at once, and the file is written
+    /// anew only when most of it is no longer wanted.
+    #[test]
+    fn the_store_follows_the_cut_of_the_history() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let line = b"0123456789abcdef0123456789abcd\r\n"; // 32 bytes
+        for round in 0..6 {
+            // (Half of the rig's `scrollback_bytes` at a time.)
+            for _ in 0..(1 << 14) {
+                rig.output(0, line);
+            }
+            rig.core.rename(&a.session(), Some(format!("round-{round}")));
+            p.disk.flush();
+            let saved = p.saved();
+            let kept = rig.core.sessions[0].scrollback.to_vec();
+            assert!(saved[0].scrollback == kept, "round {round}: {} bytes saved, {} kept", saved[0].scrollback.len(), kept.len());
+            assert!(kept.len() <= 1 << 20);
+            // The file never holds much more than twice what is kept.
+            let size = std::fs::metadata(history_file(&p, &a.session())).unwrap().len() as usize;
+            assert!(size <= 2 * (1 << 20) + (1 << 20) + 16, "round {round}: the file has {size} bytes");
+        }
+    }
+
+    /// FR-45, AC-31: `sessions.json` is read once, into the split layout,
+    /// and is never written again.
+    #[test]
+    fn format_1_is_read_once_and_stays_as_it_is() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"PS> old\r\n")]).unwrap();
+        let one = std::fs::read(p.store()).unwrap();
+        {
+            let mut rig = p.started();
+            // Written in the split layout at once, before anything changed.
+            assert_eq!(p.files(), ["audit.log", "history", "sessions.index.json", "sessions.json"]);
+            assert_eq!(store::read_store(&p.store()).layout, store::Layout::Split);
+            rig.output(0, b"PS> new\r\n");
+            rig.core.rename("aaaa1111", Some("renamed".into()));
+            let b = rig.attach_new();
+            assert!(rig.core.close(&b.session()));
+            p.disk.flush();
+        }
+        assert_eq!(std::fs::read(p.store()).unwrap(), one, "sessions.json was written");
+        assert!(!store::backup_path(&p.store()).exists());
+
+        // The next start reads the index: what happened since is there.
+        let reading = store::read_store(&p.store());
+        assert_eq!((reading.layout, reading.source, reading.split_set_aside), (store::Layout::Split, store::Source::Main, false));
+        assert_eq!(reading.plan.sessions[0].user_name.as_deref(), Some("renamed"));
+        assert!(reading.plan.sessions[0].scrollback.ends_with(b"PS> new\r\n"));
+        assert_eq!(reading.plan.past.len(), 1);
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 1);
+        let lines = p.audit_lines();
+        assert!(lines[lines.len() - 2].ends_with(&format!("restored 1 session(s) from {}", p.index().display())), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| **l == MIGRATED_LINE).count(), 1, "said once, by the start that read it");
+        assert_eq!(std::fs::read(p.store()).unwrap(), one);
+    }
+
+    /// FR-46, AC-32: a version that only knows format 1 ran in between —
+    /// what it wrote is the newer store.
+    #[test]
+    fn a_sessions_json_written_after_the_index_is_the_newer_store() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"PS> old\r\n")]).unwrap();
+        {
+            let mut rig = p.started();
+            rig.core.rename("aaaa1111", Some("by the new version".into()));
+            p.disk.flush();
+        }
+        // The old version starts from `sessions.json`, and saves there.
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"PS> old\r\nPS> by the old version\r\n"), stored_record("bbbb2222", "shell-2", b"")]).unwrap();
+        let one = std::fs::read(p.store()).unwrap();
+
+        let reading = store::read_store(&p.store());
+        assert_eq!((reading.layout, reading.split_set_aside), (store::Layout::One, true));
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 2);
+        p.disk.flush();
+        assert_eq!(rig.list().iter().map(|s| s.user_name.clone()).collect::<Vec<_>>(), [None, None]);
+        // The layout it replaces was set aside, not deleted; the new one
+        // holds what `sessions.json` held.
+        let files = p.files();
+        assert!(files.iter().any(|f| f.starts_with("sessions.index.json.stale-")) && files.iter().any(|f| f.starts_with("history.stale-")), "{files:?}");
+        let again = store::read_store(&p.store());
+        assert_eq!((again.layout, again.split_set_aside, again.plan.sessions.len()), (store::Layout::Split, false, 2));
+        assert!(String::from_utf8_lossy(&again.plan.sessions[0].scrollback).starts_with("PS> old\r\nPS> by the old version\r\n"));
+        assert_eq!(std::fs::read(p.store()).unwrap(), one);
+    }
+
+    /// NFR-7, AC-33: the history of a full-screen program is not read to
+    /// restore it — neither for its cut nor at the first output after it.
+    #[test]
+    fn a_restored_history_is_not_read_to_find_its_cut() {
+        let p = Persisted::new();
+        let id = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            rig.output(0, b"PS> app\r\n\x1b[?1049h");
+            for _ in 0..3 {
+                rig.output(0, &b"\x1b[3;9Hworking ".repeat(1 << 16)); // 14 bytes each: 2.6 MiB in all
+            }
+            rig.core.rename(&a.session(), Some("app".into()));
+            p.disk.flush();
+            a.session()
+        };
+        let reading = store::read_store(&p.store());
+        let entry = "PS> app\r\n".len() as u64;
+        assert_eq!(reading.on_disk[0].alt_entry, Some(entry));
+        let stored = reading.plan.sessions[0].scrollback.len();
+        assert_eq!(stored, 8 + 3 * 14 * (1 << 16));
+
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 1);
+        let session = &rig.core.sessions[0];
+        assert_eq!(session.scrollback.looked(), 0);
+        assert_eq!(session.scrollback.base() as u64, entry, "kept from the span's entry");
+        assert!(session.scrollback.starts_with(b"\x1b[?1049h\x1b[3;9Hworking ") && session.scrollback.ends_with(b"---\x1b[0m\r\n"));
+        // The store holds all of it but the marker: that is what the
+        // first save brings.
+        assert_eq!(session.saved_to, Some(entry as usize + stored));
+        // The fresh shell's first output: the span the history begins
+        // with has ended, and is not read to learn that.
+        rig.output(0, b"PS> ");
+        assert_eq!(rig.core.sessions[0].scrollback.looked(), 0);
+        let snapshot = rig.core.snapshot();
+        assert_eq!(snapshot.open[0].from as usize, entry as usize + stored);
+        assert!(snapshot.open[0].bytes.len() < 400, "the marker and the prompt: {} bytes", snapshot.open[0].bytes.len());
+        assert_eq!(snapshot.open[0].id, id);
+
+        // What a restore without the index's knowledge keeps is the same.
+        let sb = [rig.core.sessions[0].scrollback.to_vec()].concat();
+        let (plain, _, read) = restored_history(sb[..sb.len() - 4].to_vec(), stored - "PS> app
+".len(), None, 1 << 20);
+        assert!(read, "without the index it is read");
+        assert_eq!(plain.len() + 4, sb.len());
+        let (known, _, read) = restored_history(sb[..sb.len() - 4].to_vec(), stored - "PS> app
+".len(), Some(OnDisk { start: entry, saved: true, alt_entry: Some(entry), held_end: None }), 1 << 20);
+        assert!(!read, "with it, it is not");
+        assert_eq!(known.to_vec(), plain.to_vec());
+    }
+
+    /// FR-47: a history file that is not what the coordinator takes it
+    /// for is written whole by the save after the one that found out.
+    #[test]
+    fn a_history_file_that_went_away_is_written_whole_again() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        rig.output(0, b"PS> one\r\n");
+        rig.core.rename(&a.session(), Some("first".into()));
+        p.disk.flush();
+        std::fs::remove_file(history_file(&p, &a.session())).unwrap();
+
+        rig.output(0, b"PS> two\r\n");
+        rig.core.rename(&a.session(), Some("second".into()));
+        p.disk.flush();
+        // (That save could not append; the index does not claim what is
+        // not there.)
+        assert_eq!(p.saved()[0].scrollback, b"");
+        rig.output(0, b"PS> three\r\n");
+        rig.core.rename(&a.session(), Some("third".into()));
+        assert_eq!(p.saved()[0].scrollback, b"PS> one\r\nPS> two\r\nPS> three\r\n");
+    }
+
     #[test]
     fn a_slow_disk_holds_back_one_snapshot_not_all_of_them() {
         let p = Persisted::new();
@@ -2412,7 +2791,7 @@ mod tests {
         assert_eq!(p.saved()[0].user_name.as_deref(), Some("name-49"));
         assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
         // The generation it replaced is the one from before the burst.
-        let bak = store::read_store(&store::backup_path(&p.store())).plan.sessions;
+        let bak = split::read_split(&split::index_backup_path(&p.store()), &split::history_dir(&p.store())).unwrap().unwrap().plan.sessions;
         assert_eq!(bak[0].user_name, None);
     }
 
@@ -2431,6 +2810,7 @@ mod tests {
                  restored as exited"
                     .to_string(),
                 format!("session=server\tvia=server\tsession persistence: restored 1 session(s) from {}", p.store().display()),
+                MIGRATED_LINE.to_string(),
             ]
         );
     }
@@ -2485,8 +2865,8 @@ mod tests {
         let mut rig = p.rig();
         assert_eq!(rig.core.execute_startup_restore(Some(stale)), 1);
         assert_eq!(rig.list()[0].id, "aaaa1111");
-        assert_eq!(p.files(), ["audit.log", "sessions.json"]);
-        assert_eq!(p.audit_lines().len(), 1, "only the restored line: nothing failed to load");
+        assert_eq!(p.files(), ["audit.log", "history", "sessions.index.json", "sessions.json"]);
+        assert_eq!(p.audit_lines().len(), 2, "the restored line and the line of format 1: nothing failed to load");
     }
 
     #[test]
@@ -2502,6 +2882,9 @@ mod tests {
     }
 
     // --- the restore at start -----------------------------------------------
+
+    /// The audit line of a start that read `sessions.json` (format 1).
+    const MIGRATED_LINE: &str = "session=server\tvia=server\tsession persistence: sessions.json (format 1) was read; the sessions are kept in sessions.index.json and history/ from now on, and sessions.json stays as it is";
 
     fn stored_record(id: &str, name: &str, scrollback: &[u8]) -> Record {
         Record {
@@ -2537,9 +2920,9 @@ mod tests {
         // The second tab is stored as exited. This server no longer leaves
         // such a tab behind (an exit closes the tab), but a store written
         // by the Node server or by an earlier version can hold one.
-        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.store()).unwrap()).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.index()).unwrap()).unwrap();
         file["sessions"][1]["alive"] = false.into();
-        std::fs::write(p.store(), file.to_string()).unwrap();
+        std::fs::write(p.index(), file.to_string()).unwrap();
         let mut rig = p.rig();
         let reading = store::read_store(&p.store());
         assert_eq!(rig.core.execute_startup_restore(Some(reading)), 2);
@@ -2569,7 +2952,7 @@ mod tests {
         // The restore itself saved nothing; the outcome is in the audit log.
         assert_eq!(
             p.audit_lines().last().unwrap(),
-            &format!("session=server\tvia=server\tsession persistence: restored 2 session(s) from {}", p.store().display())
+            &format!("session=server\tvia=server\tsession persistence: restored 2 session(s) from {}", p.index().display())
         );
         // Saves are open again: a rename lands on disk, with the marker
         // the restored history now carries.
@@ -2590,14 +2973,12 @@ mod tests {
         let again = store::StoreReading {
             path: p.store(),
             plan: RestorePlan { sessions: vec![stored("aaaa1111", "shell-1", b"x\r\n", true)], past: vec![] },
-            source: store::Source::Main,
-            failure: None,
-            needs_quarantine: false,
+            ..store::read_store(&p.store())
         };
         assert_eq!(rig.core.execute_startup_restore(Some(again)), 0);
         assert!(rig.list().is_empty());
         assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
-        assert_eq!(p.audit_lines().len(), 1, "one outcome line, from the one restore");
+        assert_eq!(p.audit_lines().len(), 2, "one outcome line and the line of format 1, from the one restore");
     }
 
     #[test]
@@ -2994,8 +3375,8 @@ mod tests {
             let b = rig.attach_new();
             rig.output(1, b"PS> echo closed\r\nclosed\r\n");
             assert_eq!(p.saved().len(), 2);
-            // Without past sessions the file has the Node server's keys.
-            assert!(!std::fs::read_to_string(p.store()).unwrap().contains("past_sessions"));
+            // Without past sessions the index does not name any.
+            assert!(!std::fs::read_to_string(p.index()).unwrap().contains("past_sessions"));
 
             assert!(rig.core.close(&b.session()));
             // On disk at once: the save timer has not fired, nothing shut down.
@@ -3019,7 +3400,7 @@ mod tests {
         assert_eq!(
             lines[lines.len() - 2..],
             [
-                format!("session=server\tvia=server\tsession persistence: restored 1 session(s) from {}", p.store().display()),
+                format!("session=server\tvia=server\tsession persistence: restored 1 session(s) from {}", p.index().display()),
                 "session=server\tvia=server\tsession persistence: kept 1 past session(s)".to_string(),
             ]
         );
@@ -3055,7 +3436,7 @@ mod tests {
             &format!("session=shell-2\tvia=server\tpast session deleted ({})", reopened.id)
         );
         // No past sessions left: the key is gone from the file again.
-        assert!(!std::fs::read_to_string(p.store()).unwrap().contains("past_sessions"));
+        assert!(!std::fs::read_to_string(p.index()).unwrap().contains("past_sessions"));
     }
 
     #[test]
@@ -3381,12 +3762,8 @@ mod tests {
         p.disk.flush();
         // The store cannot be written: a directory sits where its
         // temporary file goes.
-        let blocked: Vec<PathBuf> = ["tmp", "new"].iter().map(|ext| p.store().with_extension(format!("json.{ext}"))).collect();
-        for path in &blocked {
-            std::fs::create_dir_all(path).unwrap();
-        }
-        std::fs::remove_file(p.store()).unwrap();
-        std::fs::create_dir_all(p.store()).unwrap();
+        let blocked = p.index().with_extension("json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
 
         let ticket = rig.core.ticket();
         let mut answer = proceed(&mut rig, &ticket);
@@ -3401,7 +3778,58 @@ mod tests {
         assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true]);
         assert!(rig.core.create(None).is_ok());
         assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
-        std::fs::remove_dir_all(p.store()).unwrap();
+        std::fs::remove_dir_all(blocked).unwrap();
+    }
+
+    /// AC-5 with BT-003 FR-45: the final save is the histories as well as
+    /// the index. One history that cannot be written is a final save that
+    /// failed — the index went through, and still no shell is ended — and
+    /// once it can be written, the final save brings all of it.
+    #[test]
+    fn a_final_save_whose_history_cannot_be_written_is_a_failed_final_save() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut a = rig.attach_new();
+        let mut b = rig.attach_new();
+        p.disk.flush();
+        rig.output(0, b"PS> not on disk yet\r\n");
+        rig.output(1, b"PS> the other one\r\n");
+        // A directory sits where the first session's history file is.
+        let file = split::history_dir(&p.store()).join(format!("open-{}.log", a.session()));
+        let away = file.with_extension("log.away");
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        (a.drain(), b.drain());
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
+        assert!(!rig.core.updating_flag().load(Ordering::Acquire));
+        assert_eq!(a.drain(), [Outbound::Text(RESUMED_MSG.into())]);
+        assert!(rig.ops(0, 0).is_empty() && rig.ops(1, 0).is_empty(), "a shell was touched");
+        assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
+        // Still in the way: still a failure, however often it is tried.
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
+
+        // Out of the way: the save goes through, with everything.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
+        rig.emit(0, PtyEvent::Exited);
+        rig.emit(1, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        let stored = store::read_store(&p.store());
+        assert!(stored.problems.is_empty(), "{:?}", stored.problems);
+        let held: Vec<String> = stored.plan.sessions.iter().map(|s| String::from_utf8_lossy(&s.scrollback).into_owned()).collect();
+        assert!(held[0].contains("PS> not on disk yet\r\n") && held[1].contains("PS> the other one\r\n"), "{held:?}");
     }
 
     /// AC-8: with nothing alive there is nothing to confirm — but the same
@@ -3901,7 +4329,7 @@ mod tests {
     /// BT-003 AC-25, AC-26 (Issue #110): a session that ended inside the
     /// alt screen with more history than the cap.
     #[test]
-    fn a_restored_alt_screen_history_is_kept_in_the_store_and_left_out_of_the_replay() {
+    fn a_restored_alt_screen_history_is_kept_in_the_store_and_its_last_screen_is_replayed() {
         use base64::Engine;
         let p = Persisted::new();
         let cap = 1 << 20; // the rig's `scrollback_bytes`
@@ -3915,14 +4343,21 @@ mod tests {
         std::fs::write(p.store(), text).unwrap();
         let mut rig = p.started();
 
-        // The page gets what it can show: the alt screen was left, so
-        // the marker and nothing of the frames.
+        // The page gets what it needs to show the program's last screen
+        // (BT-003 FR-42): the entry of the alt screen, the last of the
+        // program's output — a cap of it, not the megabytes before —
+        // and the marker, which says "keep the screen" before it leaves.
         let mut c = rig.attach_to("aaaa1111");
         let msgs = c.drain();
         let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
         let shown = String::from_utf8_lossy(replay);
-        assert!(shown.contains("--- session restored after restart") && !shown.contains("working"), "{} bytes", replay.len());
-        assert!(replay.len() < 1024);
+        assert!(shown.starts_with("\x1b[?1049h\x1b[3;9Hworking "), "{:?}", &shown[..40]);
+        assert!(shown.contains(&format!("working \r\n{RESTORE_BOUNDARY}\r\n\x1b[33m--- session restored after restart")));
+        assert!(replay.len() > cap && replay.len() < cap + 1024, "{} bytes", replay.len());
+        // The hello says how much that is — not how much is kept.
+        let Outbound::Text(hello) = &msgs[0] else { panic!("hello must be text") };
+        let hello: serde_json::Value = serde_json::from_str(hello).unwrap();
+        assert_eq!(hello["replay_bytes"], replay.len());
 
         // The store keeps the history, from the alt screen's entry, and
         // the marker after it.
@@ -3939,7 +4374,9 @@ mod tests {
         }
         rig.core.rename("aaaa1111", Some("later".into()));
         let saved = p.saved();
-        assert!(saved[0].scrollback.len() <= crate::restore::PERSIST_SCROLLBACK_BYTES, "{} bytes saved", saved[0].scrollback.len());
+        // (The store holds what the session keeps — `scrollback_bytes`;
+        // what is persisted of it is cut when it is restored.)
+        assert!(saved[0].scrollback.len() <= cap, "{} bytes saved", saved[0].scrollback.len());
         assert!(!String::from_utf8_lossy(&saved[0].scrollback).contains("working"));
     }
 

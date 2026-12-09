@@ -23,9 +23,12 @@ use super::version::Version;
 pub const SIGNING_PREFIX: &[u8] = b"browser-terminal-manifest-v1\n";
 pub const PRODUCT: &str = "browser-terminal";
 pub const SCHEMA: u64 = 1;
-/// The store format this build reads and writes (`"version": 1` in
-/// sessions.json).
-pub const STORE_FORMAT: u64 = 1;
+/// The store format this build reads and writes: 2, the index and the
+/// history files (`"version": 2` in `sessions.index.json`; BT-003 FR-43).
+/// Format 1 was `sessions.json` alone (`"version": 1`), which this build
+/// reads once and a build of format 1 goes on reading: it cannot read
+/// what is saved in format 2.
+pub const STORE_FORMAT: u64 = 2;
 /// A manifest lists a handful of artifacts; a signature file two
 /// signatures. Anything near these sizes is not one of ours.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -706,6 +709,22 @@ mod tests {
 
     /// BT-002 FR-15: a newer store format is offered, flagged — whether to
     /// go on is the user's explicit decision, made elsewhere.
+    /// Issue #124: the split store is format 2. What this build publishes
+    /// is, to a build of format 1, the end of the way back.
+    #[test]
+    fn this_builds_store_format_is_the_split_one_and_ends_the_way_back_of_format_1() {
+        assert_eq!(STORE_FORMAT, 2);
+        assert_eq!(crate::split::FORMAT as u64, STORE_FORMAT, "the index says another format than the manifest");
+        let mut m = manifest_json("0.5.1", 1234, &"cd".repeat(32));
+        m["store_format"] = json!(STORE_FORMAT);
+        let manifest = bytes(&m);
+        let offer = accept_as(&manifest, &signature_file(&manifest, &[A]), "0.5.1", &installed("0.5.0", Channel::Stable)).unwrap();
+        assert!(offer.fallback_stops, "an installed version of format 1 is not told that there is no way back");
+        // To a version of the same format it is an update like any other.
+        let same = Installed { store_format: STORE_FORMAT, ..installed("0.5.0", Channel::Stable) };
+        assert!(!accept_as(&manifest, &signature_file(&manifest, &[A]), "0.5.1", &same).unwrap().fallback_stops);
+    }
+
     #[test]
     fn a_newer_store_format_is_flagged_as_the_end_of_the_way_back() {
         let mut m = manifest_json("0.5.1", 1234, &"cd".repeat(32));

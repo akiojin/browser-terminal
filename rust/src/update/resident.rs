@@ -230,7 +230,10 @@ enum Mode {
 /// made from, if it is made from one —, or `{}` for what there is to
 /// confirm and then `{"version": …, "ticket": …}` to go on with exactly
 /// that. `"accept_store_format": true` where the answer said
-/// `fallback_stops`.
+/// `fallback_stops` — on the normal ways. `"mode": "now"` is the forced
+/// way: asking for it is the consent (BT-002 FR-15, version 3), and the
+/// answer says so (`"fallback_stops": true`, `"store_format_consent":
+/// "implied"`).
 pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinator, body: &Value) -> (u16, Value) {
     if !host.is_host {
         return (409, json!({ "state": "error", "error": "another running instance of this install is its host; ask that one" }));
@@ -304,15 +307,18 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
         return (503, json!({ "state": "error", "error": "the server is stopping" }));
     };
     // Where the way back to the previous version ends, going on needs the
-    // consent to exactly that — whichever way it is asked for (BT-002
-    // FR-15): it is not about the sessions.
+    // consent to exactly that (BT-002 FR-15): it is not about the
+    // sessions. On the normal ways it is asked for. The forced way — "at
+    // once" — is that consent (version 3, 2026-12-09): it goes on, and
+    // says what was not asked.
     let consent = !offer.fallback_stops || body.get("accept_store_format") == Some(&Value::Bool(true));
+    let implied = matches!(mode, Mode::Now) && !consent;
     let token = match mode {
         Mode::Confirm(token) => match token.filter(|_| consent && wanted == Some(version.as_str())) {
             Some(token) => Some(token),
             None => return confirm(&current, false),
         },
-        Mode::Apply | Mode::Now if !consent => {
+        Mode::Apply if !consent => {
             return (200, json!({ "state": "needs_consent", "version": version, "fallback_stops": true }));
         }
         Mode::Now => None,
@@ -343,7 +349,21 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
     if host.announced.lock().unwrap().take().is_some() {
         host.notice.send_replace(None);
     }
-    go(host, coordinator, &version, staged, token).await.unwrap_or_else(|fresh| confirm(&fresh, true))
+    let (code, mut answer) = go(host, coordinator, &version, staged, token).await.unwrap_or_else(|fresh| confirm(&fresh, true));
+    if implied && code == 202 {
+        eprintln!("{}", implied_consent_line(&version));
+        if let Some(fields) = answer.as_object_mut() {
+            fields.insert("fallback_stops".into(), Value::Bool(true));
+            fields.insert("store_format_consent".into(), Value::String("implied".into()));
+        }
+    }
+    (code, answer)
+}
+
+/// What the product prints when an update that raises the store's format
+/// is applied on the forced way.
+fn implied_consent_line(version: &str) -> String {
+    format!("update: v{version} raises the store's format: the version before cannot read the sessions any more. Applied at once, as asked: the consent was not asked for")
 }
 
 /// The end of a notice: apply what was announced, if it still is.

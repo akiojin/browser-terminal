@@ -226,8 +226,38 @@ async function measureStartup(program, work, scenario, runs) {
     fs.copyFileSync(master, path.join(dir, "sessions.json"));
     // (The copy is in the file cache now, as a store is that the previous
     // run of the product has just written.)
-    const server = await startServer(program, dir, { port: await freePort(), token: "bench-" + crypto.randomBytes(16).toString("hex"), persist: true });
-    const r = { spawn_to_listening_ms: round(server.listening), spawn_to_ready_ms: round(server.ready) };
+    const token = "bench-" + crypto.randomBytes(16).toString("hex");
+    const r = {};
+    // A product that keeps its store as an index and history files reads
+    // sessions.json once and writes it out in that layout: that start is
+    // measured by itself (`migration`), and the start that follows — the
+    // one every later start is like — is the measurement.
+    {
+      const first = await startServer(program, dir, { port: await freePort(), token, persist: true });
+      const until = Date.now() + 120000;
+      let lines = [];
+      while (Date.now() < until) {
+        lines = perfLines(dir);
+        if (lines.some((l) => l.kind === "bt-save")) break;
+        await sleep(100);
+      }
+      await sleep(1500); // the save of the new shells' prompts
+      const split = fs.existsSync(path.join(dir, "sessions.index.json"));
+      if (split) {
+        r.migration = { spawn_to_ready_ms: round(first.ready), startup: strip(lines.find((l) => l.kind === "bt-startup")), first_save: strip(lines.find((l) => l.kind === "bt-save")), peak_memory_mb: peakMemoryMb(first.child.pid) };
+      }
+      await first.stop();
+      if (split) {
+        fs.rmSync(path.join(dir, "perf.log"), { force: true });
+      } else {
+        // A product with the one-file store: every start is the same.
+        fs.copyFileSync(master, path.join(dir, "sessions.json"));
+        fs.rmSync(path.join(dir, "sessions.json.bak"), { force: true });
+        fs.rmSync(path.join(dir, "perf.log"), { force: true });
+      }
+    }
+    const server = await startServer(program, dir, { port: await freePort(), token, persist: true });
+    Object.assign(r, { spawn_to_listening_ms: round(server.listening), spawn_to_ready_ms: round(server.ready) });
     const listed = now();
     const list = await (await fetch(`${server.base}/sessions`, { headers: server.headers })).json();
     r.sessions_listed = list.length;
@@ -246,12 +276,23 @@ async function measureStartup(program, work, scenario, runs) {
     r.first_save = strip(lines.find((l) => l.kind === "bt-save"));
     r.peak_memory_mb = peakMemoryMb(server.child.pid);
     await server.stop();
-    r.store_after_bytes = fs.existsSync(path.join(dir, "sessions.json")) ? fs.statSync(path.join(dir, "sessions.json")).size : null;
+    r.store_after_bytes = storeBytes(dir);
     results.push(r);
     fs.rmSync(dir, { recursive: true, force: true });
   }
   fs.rmSync(master, { force: true });
   return { scenario: scenario.name, ...shape, store_file_bytes: fileBytes, runs: results };
+}
+
+// What the store takes on disk: the index and the history files, or
+// sessions.json where there is no index.
+function storeBytes(dir) {
+  const size = (f) => (fs.existsSync(f) ? fs.statSync(f).size : 0);
+  const index = path.join(dir, "sessions.index.json");
+  if (!fs.existsSync(index)) return fs.existsSync(path.join(dir, "sessions.json")) ? size(path.join(dir, "sessions.json")) : null;
+  const history = path.join(dir, "history");
+  const files = fs.existsSync(history) ? fs.readdirSync(history) : [];
+  return size(index) + files.reduce((n, f) => n + size(path.join(history, f)), 0);
 }
 
 const round = (n) => Math.round(n * 10) / 10;
@@ -494,12 +535,12 @@ function report(result) {
   const parts = [];
   if (result.startup.length) {
     parts.push("startup (median of " + result.runs + " runs, ms)\n" + table(
-      ["scenario", "file MB", "sessions", "past", "listening", "ready", "read", "utf8", "json", "plan", "copy", "restore", "(shells)", "(cut)", "(transcript)", "peak MB", "1st save: copy", "serialize", "write", "file after MB"],
+      ["scenario", "file MB", "sessions", "past", "migration: ready", "listening", "ready", "read", "utf8", "json", "plan", "split read", "restore", "(shells)", "(cut)", "(transcript)", "peak MB", "1st save: copy", "brought B", "write", "file after MB"],
       result.startup.map((s) => [s.scenario, round(s.store_file_bytes / MB), s.sessions, s.past_sessions,
-        med(s.runs, "spawn_to_listening_ms"), med(s.runs, "spawn_to_ready_ms"),
+        med(s.runs, "migration.spawn_to_ready_ms"), med(s.runs, "spawn_to_listening_ms"), med(s.runs, "spawn_to_ready_ms"),
         med(s.runs, "startup.store_read_ms"), med(s.runs, "startup.store_utf8_ms"), med(s.runs, "startup.store_json_ms"), med(s.runs, "startup.store_plan_ms"),
-        med(s.runs, "startup.restore_plan_copy_ms"), med(s.runs, "startup.restore_ms"), med(s.runs, "startup.restore_shells_ms"), med(s.runs, "startup.restore_cut_ms"), med(s.runs, "startup.restore_transcript_ms"),
-        med(s.runs, "peak_memory_mb"), med(s.runs, "first_snapshot.copy_ms"), med(s.runs, "first_save.serialize_ms"), med(s.runs, "first_save.write_ms"),
+        med(s.runs, "startup.store_split_read_ms"), med(s.runs, "startup.restore_ms"), med(s.runs, "startup.restore_shells_ms"), med(s.runs, "startup.restore_cut_ms"), med(s.runs, "startup.restore_transcript_ms"),
+        med(s.runs, "peak_memory_mb"), med(s.runs, "first_snapshot.copy_ms"), med(s.runs, "first_save.brought_bytes"), med(s.runs, "first_save.write_ms"),
         round(med(s.runs, "store_after_bytes") / MB)])));
   }
   if (result.replay.length) {

@@ -32,8 +32,8 @@ cargo run -- --config <path-to-config.toml>      # the product (`default-run`)
 
 Without `--config` the server reads the file the Node server read
 (`%APPDATA%\browser-terminal\config.toml` on Windows) — and therefore wants
-the same port, and reads and WRITES the same `sessions.json` and
-`audit.log` beside it. Do not start a development build next to a running
+the same port, reads the same `sessions.json` (once: see "The store"
+below), and WRITES its store and `audit.log` beside it. Do not start a development build next to a running
 product without a config of its own; the conformance harness always uses a
 temp directory and a free port.
 
@@ -46,9 +46,10 @@ temp directory and a free port.
 | `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). `pty::unix` is the Linux / macOS implementation (see "POSIX" below). |
 | `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`, and the agent API (`/api/sessions`, `/api/exec`, `/api/transcript`) when `api_enabled = true`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
-| `scrollback` | The replay trimming algorithm, ported from `src/scrollback.js`, and the cut of what is KEPT (the store, the history): the same, except that an alt-screen span under the target is kept from its entry (BT-003 FR-37; reading a store never cuts). `History` is a session's history as its output arrives: the parser's state at its end is carried along, so the cut is found from the new bytes and the history is not read again (BT-003 NFR-4). |
+| `scrollback` | The replay trimming algorithm, ported from `src/scrollback.js`, and the cut of what is KEPT (the store, the history): the same, except that an alt-screen span under the target is kept from its entry (BT-003 FR-37; reading a store never cuts). `History` is a session's history as its output arrives: the parser's state at its end is carried along, so the cut is found from the new bytes and the history is not read again (BT-003 NFR-4). Its `replay` is what a page is sent: the replay cut, and the screen a marker kept (`KEEP_SCREEN`, `kept_screen`; BT-003 FR-42) as its entry and its tail. |
 | `restore` | `plan_restore`: the pure half of a restore (BT-003 FR-7). |
-| `store` | `sessions.json` in the Node server's format. `read_store` only reads (it is the plan, including "this file would have to be moved aside"); `save_store` (tmp + rename, previous generation to `.bak`) and `quarantine_store` (`.corrupt-<time>`) write. |
+| `store` | Reading the store, without changing anything: `read_store` is the plan of a restore, from the split layout or from `sessions.json` (format 1, the Node server's), including "this file would have to be moved aside". `quarantine_store` (`.corrupt-<time>`) writes; `save_store` writes format 1 and is what tests and fixtures use — the product no longer does. |
+| `split` | The store the product writes (BT-003 FR-43..FR-48): `sessions.index.json` and one history file per session under `history/`. A save appends what a session put out since the save before and replaces the index; format 1 is read once and left as it is. |
 | `audit` | `audit.log`, in the Node server's line format. |
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
@@ -78,9 +79,11 @@ A start goes in this order:
 2. bind the listener (a start that cannot bind has changed nothing);
 3. serve: `/` and `/version` answer; `/sessions`, `/sessions/:id`, `/ws`
    and the agent API answer **503** (after the token check);
-4. execute the restore, once: an unusable `sessions.json` is moved to
-   `sessions.json.corrupt-<time>` and the previous generation
-   (`sessions.json.bak`) is used instead; shells are started; each restored
+4. execute the restore, once: an unusable index (or `sessions.json`,
+   where that is what is read) is moved to `<name>.corrupt-<time>` and the
+   previous generation (`<name>.bak`) is used instead; a `sessions.json`
+   that was read is written out in the split layout; shells are started;
+   each restored
    history gets the restore marker on a line of its own; the outcome goes
    to the console and the audit log;
 5. sessions are served, and saves are allowed.
@@ -151,6 +154,29 @@ empty, so a store without past sessions is byte for byte what the Node
 server writes. A reader that does not know the key (the Node server, the
 slice-2 build) restores every open tab and drops the past sessions at its
 next save (one generation survives in `sessions.json.bak`).
+
+### The store
+
+```text
+<config>/sessions.json          format 1 — read once, never written again
+<config>/sessions.index.json    the open tabs and the past sessions (+ .bak)
+<config>/history/open-<id>.log  an open tab's history, as bytes
+<config>/history/past-<id>.log  a past session's history
+```
+
+Before this layout the store was `sessions.json` alone, with every history in it
+as base64: each save wrote all of it, and a start decoded all of it before
+it could list the tabs (Issue #124). Now a save appends to the history
+files what the sessions put out since the save before, and replaces the
+index, which is small.
+
+`sessions.json` is read when there is no index — the first start of a
+version that knows the split layout — and stays as it is from then on. A
+version that only knows format 1 (and the Node server) starts from it, with
+the tabs and histories of that moment. If such a version runs and saves,
+the next start of this one sees that `sessions.json` changed, takes it for
+the newer store, and moves the index and `history/` it had to
+`*.stale-<time>` (they are not deleted; nothing removes them later either).
 
 In the page (`src/ui.html`): a tab per open
 session, **+** for a new one, **×** to close; "Past sessions" opens the
@@ -278,9 +304,9 @@ Without the variable nothing is measured and nothing is written.
 
 | `kind` | When | What it holds |
 |---|---|---|
-| `bt-startup` | once, when the restore has been executed | `store_bytes`; `store_read_ms` (the file), `store_utf8_ms`, `store_json_ms` (the parse into a JSON tree), `store_plan_ms` (base64 and the records), `plan_sessions`, `plan_past_sessions`, `plan_bytes`; `restore_plan_copy_ms`, `restore_ms` and, inside it and summed over the sessions, `restore_shells_ms`, `restore_cut_ms`, `restore_transcript_ms`; `at_config_loaded_ms`, `at_store_planned_ms`, `at_bound_ms`, `at_restored_ms` |
-| `bt-snapshot` | each save, in the coordinator's thread | `copy_ms`: copying every session's history for the save |
-| `bt-save` | each save, in the disk thread | `store_bytes`, `kept_bytes`, `serialize_ms` (the cut, base64, JSON), `write_ms` (with the flush to disk), `swap_ms` (the renames) |
+| `bt-startup` | once, when the restore has been executed | `store_bytes`; `store_read_ms` (the file), `store_utf8_ms`, `store_json_ms` (the parse into a JSON tree), `store_plan_ms` (base64 and the records), `plan_sessions`, `plan_past_sessions`, `plan_bytes`; `store_stamp_ms` (the SHA-256 of a `sessions.json` that was read), `store_split_read_ms` (the index and the history files), `restore_ms` and, inside it and summed over the sessions, `restore_shells_ms`, `restore_cut_ms`, `restore_cut_read` (how many histories had to be read for their cut), `restore_transcript_ms`; `at_config_loaded_ms`, `at_store_planned_ms`, `at_bound_ms`, `at_restored_ms` |
+| `bt-snapshot` | each save, in the coordinator's thread | `brought_bytes`, `copy_ms`: copying what each session put out since the save before |
+| `bt-save` | each save, in the disk thread | `brought_bytes`; `appended` / `appended_bytes` (history files added to), `rewritten` / `rewritten_bytes` (history files written whole), `index_bytes`, `write_ms` (all of it, with the flushes to disk) |
 | `bt-replay` | each attach | `kept_bytes`, `replay_bytes`, `cut_ms` (cutting the replay out of what is kept, and copying it) |
 
 `node tests/bench/first-read.js` (from the repository's root, after
@@ -419,8 +445,8 @@ with that terminal as its controlling terminal.
   `proc_pidinfo` on macOS (the Node server runs `lsof` there) — whenever
   the sessions are listed, a client attaches, or the store is saved; a
   change is sent to the attached clients as `{"type":"cwd"}`.
-- **Files**: `config.toml` (when the server creates it) and `sessions.json`
-  are written with mode 0600.
+- **Files**: `config.toml` (when the server creates it), the store's index
+  and the history files are written with mode 0600; `history/` is 0700.
 
 The platform differences live in `pty` and in the paths of `config`; the
 coordinator, the store and the server are the same code on every platform.
@@ -731,9 +757,14 @@ id and name, a fresh shell, the history from the store.
   sessions with a ticket, and `--end-sessions <ticket>` goes on only while
   the set of sessions is the one the ticket was given for.
 
-Whichever way, an update after which the previous version cannot read the
-sessions any more needs `--accept-store-format` (the tray does not apply
-such an update). With no product running, `apply` stages the new version
+An update after which the previous version cannot read the sessions any
+more (the store's format goes up) needs `--accept-store-format` on the
+normal ways — `apply`, with a notice or without, and `--confirm` /
+`--end-sessions`; the tray's update item does not apply it and says which
+command does. `--now` (and the tray's `Update now, without notice`) is the
+forced way: asking for it is that consent. The update is applied, and the
+command and the product's log say that there is no way back with the
+sessions intact and that this was not asked. With no product running, `apply` stages the new version
 into a free slot and stops — nothing is started, nothing is selected.
 Exit codes: 0 done, announced or nothing to do, 1 not applied, 2 usage,
 3 a confirmation or a consent is needed.
@@ -743,7 +774,7 @@ Exit codes: 0 done, announced or nothing to do, 1 not applied, 2 usage,
 | `GET /update/status` | this version, and how the last update went (the record's headline) |
 | `POST /update/check` | what the channel offers; changes nothing |
 | `POST /update/apply` `{mode: "apply", own_session?, accept_store_format?}` | check, verify, stage, apply: 202 `handing_over` — or `announced` (`seconds`, `busy`: the sessions in which something runs) — or `needs_consent`; `up_to_date`, `refused`, `failed`, `busy`, `error` otherwise |
-| `POST /update/apply` `{mode: "now", accept_store_format?}` | the same, without the notice |
+| `POST /update/apply` `{mode: "now"}` | the same, without the notice — and without the consent: where the store's format goes up the answer holds `fallback_stops: true` and `store_format_consent: "implied"` |
 | `POST /update/cancel` | `cancelled` (with the version) or `nothing_announced`; 409 `busy` once the update is being applied |
 | `POST /update/apply` `{}` | check, verify, stage; answers `confirm` with the ticket — the confirmation, for whoever asks for one |
 | `POST /update/apply` `{version, ticket, accept_store_format?}` | 202 `handing_over` — or `confirm` again with `changed: true` when the ticket is old |
@@ -1114,7 +1145,12 @@ itself; the regular way is still `update apply`.
 3. If a version of this install serves: its sessions are shown and the
    consent asked (`--yes`, or `yes` typed). Without it nothing is stopped.
 4. The store is copied to `<install>/backups/before-upgrade-…` once it has
-   stopped changing.
+   stopped changing: every file of it — `sessions.json` and its `.bak`,
+   `sessions.index.json` and its `.bak`, and the files of `history/`. Put
+   back where they were in the config directory (with the product stopped,
+   and the store that is there moved away first), they are the sessions and
+   histories of that moment. A copy is never written over: each run of the
+   installer keeps one more, as large as the store.
 5. The selection record is replaced as an update's commit replaces it:
    confirmed = the new slot, previous = the version before.
 6. The version that serves is stopped: told to end (it saves once more) on
@@ -1217,7 +1253,11 @@ what it always writes).
 1. `"<install>\slots\<slot>\browser-terminal" autostart off` — first, or
    both would be registered once the Node version registers itself.
 2. Quit the Rust version (the tray's Quit, or Ctrl+C in its console).
-3. Copy `sessions.json` and `sessions.json.bak` out of the config directory.
+3. Copy the store out of the config directory: `sessions.json`,
+   `sessions.json.bak`, `sessions.index.json`, `sessions.index.json.bak` and
+   the directory `history/`. (The Node version reads `sessions.json`, which
+   the Rust version has not written since it first started here: the Node
+   version starts from the sessions of that moment.)
    **The Node version does not read past sessions and drops them at its
    first save** — from the store, and with the next save from `.bak`. This
    copy is the only way to get them back, and merging it with what happened

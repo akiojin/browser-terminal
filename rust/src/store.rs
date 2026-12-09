@@ -15,6 +15,7 @@
 //! `sessions.json.bak` for the next start to fall back to.
 
 use crate::restore::{cap_persist_scrollback, plan_restore, RestorePlan};
+use crate::split::{self, IndexFailure, OnDisk, V1Stamp};
 use crate::stages;
 use base64::Engine;
 use serde::Serialize;
@@ -263,6 +264,15 @@ pub enum Source {
     None,
 }
 
+/// Which of the store's two layouts a plan was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// `sessions.json`: format 1, one file.
+    One,
+    /// The index and the history files ([`crate::split`]).
+    Split,
+}
+
 /// What the store holds, and what a restore from it involves. Produced by
 /// [`read_store`] without changing anything on disk.
 #[derive(Debug, Clone, PartialEq)]
@@ -272,14 +282,34 @@ pub struct StoreReading {
     /// The sessions to recreate (empty when nothing usable exists).
     pub plan: RestorePlan,
     pub source: Source,
-    /// The main file's load error, if it had one.
+    /// The load error of the file that was tried first, if it had one.
     pub failure: Option<LoadFailure>,
-    /// The main file exists but is unusable: executing the restore must
-    /// first move it aside ([`quarantine_store`]).
+    /// A file exists but is unusable (`unusable`): executing the restore
+    /// must first move it aside ([`quarantine_store`]).
     pub needs_quarantine: bool,
+    /// The layout the plan was read from.
+    pub layout: Layout,
+    /// The file the plan was read from.
+    pub read_from: PathBuf,
+    /// The file `failure` is about.
+    pub unusable: PathBuf,
+    /// Where each session of the plan is on disk, in the plan's order
+    /// (the split layout; empty otherwise: everything is to be written).
+    pub on_disk: Vec<OnDisk>,
+    /// What `sessions.json` looked like when what the plan holds was read
+    /// from it — just now (`layout` is [`Layout::One`]) or when the index
+    /// was first written.
+    pub one: Option<V1Stamp>,
+    /// There is an index, and it is not what the plan was read from: a
+    /// `sessions.json` written after it is the newer store, or the index
+    /// is unusable. It and its histories are set aside before the plan's
+    /// sessions are written in their place.
+    pub split_set_aside: bool,
+    /// History files the index names that could not be used.
+    pub problems: Vec<String>,
 }
 
-fn load_detailed(path: &Path) -> Result<RestorePlan, LoadFailure> {
+fn load_detailed(path: &Path) -> Result<(RestorePlan, Option<V1Stamp>), LoadFailure> {
     let bytes = stages::startup_timed("store_read", || fs::read(path)).map_err(|e| LoadFailure {
         kind: if e.kind() == io::ErrorKind::NotFound { FailureKind::Missing } else { FailureKind::Read },
         message: e.to_string(),
@@ -288,10 +318,14 @@ fn load_detailed(path: &Path) -> Result<RestorePlan, LoadFailure> {
     // Like Node's readFileSync(…, 'utf8'): invalid UTF-8 does not fail the
     // read; whether the result is session data is the parser's call.
     let text = stages::startup_timed("store_utf8", || String::from_utf8_lossy(&bytes));
-    plan_restore(&text).ok_or_else(|| LoadFailure {
+    let plan = plan_restore(&text).ok_or_else(|| LoadFailure {
         kind: FailureKind::Parse,
         message: "not valid session data (corrupt JSON or unexpected shape)".to_string(),
-    })
+    })?;
+    // What the file looked like: a later start tells by it whether a
+    // version that only knows this format has written it since.
+    let stamp = stages::startup_timed("store_stamp", || fs::metadata(path).ok().map(|meta| V1Stamp::of(&bytes, &meta)));
+    Ok((plan, stamp))
 }
 
 /// The startup load, reading only (`loadStoreRecovered`, minus its rename).
@@ -299,21 +333,103 @@ fn load_detailed(path: &Path) -> Result<RestorePlan, LoadFailure> {
 /// `sessions.json.bak` is the plan — a crash between a save's rotation
 /// steps can leave only the `.bak` behind, so a missing main file tries it
 /// too.
+///
+/// The split layout comes first ([`crate::split`]): its index, or the
+/// index's previous generation. `sessions.json` is the plan when there is
+/// no index yet, when it was written after the index was (a version that
+/// only knows format 1 ran since: it is the newer store), and when no
+/// index can be used.
 pub fn read_store(path: &Path) -> StoreReading {
-    let reading = |plan, source, failure, needs_quarantine| StoreReading {
+    let index = split::index_path(path);
+    let history = split::history_dir(path);
+    let from_split = |read: split::SplitReading, source, failure: Option<LoadFailure>| StoreReading {
+        path: path.to_path_buf(),
+        plan: read.plan,
+        source,
+        needs_quarantine: failure.is_some(),
+        failure,
+        layout: Layout::Split,
+        read_from: if source == Source::Backup { split::index_backup_path(path) } else { index.clone() },
+        unusable: index.clone(),
+        on_disk: read.on_disk,
+        one: read.migrated_from,
+        split_set_aside: false,
+        problems: read.problems,
+    };
+    let index_failure = |failure: IndexFailure| match failure {
+        IndexFailure::Read(message) => LoadFailure { kind: FailureKind::Read, message },
+        IndexFailure::Parse(message) => LoadFailure { kind: FailureKind::Parse, message: format!("not a session index ({message})") },
+    };
+    // `sessions.json` was written since the index took over from it.
+    let one_is_newer = |read: &split::SplitReading| match &read.migrated_from {
+        Some(stamp) => path.is_file() && !stamp.still_holds(path),
+        None => path.is_file(),
+    };
+    let split = match stages::startup_timed("store_split_read", || split::read_split(&index, &history)) {
+        Ok(Some(read)) => Some((read, Source::Main, None)),
+        // (A crash between a save's two renames leaves only the `.bak`.)
+        Ok(None) => split::read_split(&split::index_backup_path(path), &history).ok().flatten().map(|read| (read, Source::Backup, None)),
+        Err(failure) => match split::read_split(&split::index_backup_path(path), &history) {
+            Ok(Some(read)) => Some((read, Source::Backup, Some(index_failure(failure)))),
+            _ => {
+                // No index can be used. What `sessions.json` holds is
+                // older, and it is what there is.
+                let mut reading = read_one(path);
+                if reading.failure.as_ref().is_none_or(|f| f.kind == FailureKind::Missing) {
+                    reading.failure = Some(index_failure(failure));
+                    reading.unusable = index.clone();
+                    reading.needs_quarantine = true;
+                }
+                reading.split_set_aside = true;
+                return reading;
+            }
+        },
+    };
+    match split {
+        Some((read, source, failure)) => {
+            if one_is_newer(&read) {
+                let mut reading = read_one(path);
+                if reading.source != Source::None {
+                    reading.split_set_aside = true;
+                    return reading;
+                }
+                // Written since, and not usable — nor its backup: the
+                // index is what there is, and the file is moved aside.
+                let mut kept = from_split(read, source, failure);
+                (kept.failure, kept.needs_quarantine, kept.unusable) = (reading.failure, reading.needs_quarantine, reading.unusable);
+                return kept;
+            }
+            from_split(read, source, failure)
+        }
+        None => read_one(path),
+    }
+}
+
+/// [`read_store`], of `sessions.json` (format 1) alone.
+fn read_one(path: &Path) -> StoreReading {
+    let reading = |plan, source, failure, needs_quarantine, one| StoreReading {
         path: path.to_path_buf(),
         plan,
         source,
         failure,
         needs_quarantine,
+        layout: Layout::One,
+        read_from: if source == Source::Backup { backup_path(path) } else { path.to_path_buf() },
+        unusable: path.to_path_buf(),
+        on_disk: Vec::new(),
+        one,
+        split_set_aside: false,
+        problems: Vec::new(),
     };
     match load_detailed(path) {
-        Ok(plan) => reading(plan, Source::Main, None, false),
+        Ok((plan, stamp)) => reading(plan, Source::Main, None, false, stamp),
         Err(failure) => {
             let needs_quarantine = failure.kind != FailureKind::Missing;
             match load_detailed(&backup_path(path)) {
-                Ok(plan) => reading(plan, Source::Backup, Some(failure), needs_quarantine),
-                Err(_) => reading(RestorePlan::default(), Source::None, Some(failure), needs_quarantine),
+                // (The stamp is of the file a version of format 1 would
+                // start from: there is none that it could read.)
+                Ok((plan, _)) => reading(plan, Source::Backup, Some(failure), needs_quarantine, None),
+                Err(_) => reading(RestorePlan::default(), Source::None, Some(failure), needs_quarantine, None),
             }
         }
     }
@@ -356,8 +472,8 @@ pub struct OutcomeLine {
 /// what [`quarantine_store`] answered.
 pub fn load_failure_line(reading: &StoreReading, quarantined_to: Option<&Path>) -> Option<OutcomeLine> {
     let failure = reading.failure.as_ref().filter(|f| f.kind != FailureKind::Missing)?;
-    let reason =
-        format!("session persistence: could not load sessions.json ({}: {})", failure.kind.as_str(), failure.message);
+    let file = reading.unusable.file_name().map_or_else(|| "sessions.json".into(), |name| name.to_string_lossy().into_owned());
+    let reason = format!("session persistence: could not load {file} ({}: {})", failure.kind.as_str(), failure.message);
     let text = match quarantined_to.and_then(Path::file_name) {
         Some(name) => format!("{reason}; original preserved at {}", name.to_string_lossy()),
         None => format!("{reason}; WARNING: the original file could not be preserved"),
@@ -384,26 +500,50 @@ pub fn past_kept_line(kept: usize) -> Option<OutcomeLine> {
 }
 
 /// The line reporting how many sessions were restored, and from where.
-pub fn restored_line(reading: &StoreReading, restored: usize) -> OutcomeLine {
-    let text = if reading.plan.sessions.is_empty() {
+/// `planned`: how many the plan held (the plan itself may have been taken
+/// out of `reading` by then).
+pub fn restored_line(reading: &StoreReading, planned: usize, restored: usize) -> OutcomeLine {
+    let backup = reading.read_from.file_name().map_or_else(|| "sessions.json.bak".into(), |name| name.to_string_lossy().into_owned());
+    let text = if planned == 0 {
         if reading.failure.as_ref().is_some_and(|f| f.kind == FailureKind::Missing) {
             "session persistence: no saved sessions to restore".to_string()
         } else if reading.source == Source::Backup {
-            "session persistence: restored 0 session(s) from sessions.json.bak".to_string()
+            format!("session persistence: restored 0 session(s) from {backup}")
         } else {
             "session persistence: restored 0 session(s)".to_string()
         }
     } else if reading.source == Source::Backup {
-        format!("session persistence: restored {restored} session(s) from sessions.json.bak")
+        format!("session persistence: restored {restored} session(s) from {backup}")
     } else {
-        format!("session persistence: restored {restored} session(s) from {}", reading.path.display())
+        format!("session persistence: restored {restored} session(s) from {}", reading.read_from.display())
     };
     OutcomeLine { problem: false, text }
+}
+
+/// The lines reporting history files that could not be used.
+pub fn history_problem_lines(reading: &StoreReading) -> Vec<OutcomeLine> {
+    reading
+        .problems
+        .iter()
+        .map(|problem| OutcomeLine { problem: true, text: format!("session persistence: a history could not be read and is empty ({problem})") })
+        .collect()
+}
+
+/// The line reporting that format 1 was read into the split layout.
+pub fn migrated_line(reading: &StoreReading) -> Option<OutcomeLine> {
+    (reading.layout == Layout::One && reading.source != Source::None).then(|| OutcomeLine {
+        problem: false,
+        text: "session persistence: sessions.json (format 1) was read; the sessions are kept in sessions.index.json and history/ from now on, and sessions.json stays as it is".to_string(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(reading: &StoreReading, restored: usize) -> OutcomeLine {
+        restored_line(reading, reading.plan.sessions.len(), restored)
+    }
     use crate::restore::PERSIST_SCROLLBACK_BYTES;
 
     struct TempDir(PathBuf);
@@ -588,7 +728,7 @@ mod tests {
         assert!(!reading.needs_quarantine);
         assert!(reading.plan.sessions.is_empty());
         assert_eq!(load_failure_line(&reading, None), None);
-        assert_eq!(restored_line(&reading, 0).text, "session persistence: no saved sessions to restore");
+        assert_eq!(line(&reading, 0).text, "session persistence: no saved sessions to restore");
         assert!(dir.names().is_empty(), "reading creates nothing");
     }
 
@@ -599,7 +739,7 @@ mod tests {
         let reading = read_store(&dir.store());
         assert_eq!((reading.source, reading.needs_quarantine), (Source::Backup, false));
         assert_eq!(reading.plan.sessions[0].id, "old");
-        assert_eq!(restored_line(&reading, 1).text, "session persistence: restored 1 session(s) from sessions.json.bak");
+        assert_eq!(line(&reading, 1).text, "session persistence: restored 1 session(s) from sessions.json.bak");
     }
 
     #[test]
@@ -654,19 +794,19 @@ mod tests {
             .text
             .ends_with("; WARNING: the original file could not be preserved"));
         // Corrupt main file, no backup: nothing restored, from nowhere.
-        assert_eq!(restored_line(&reading, 0).text, "session persistence: restored 0 session(s)");
+        assert_eq!(line(&reading, 0).text, "session persistence: restored 0 session(s)");
 
         // An empty backup behind a corrupt main file.
         save_store(&backup_path(&dir.store()), &[]).unwrap();
         assert_eq!(
-            restored_line(&read_store(&dir.store()), 0).text,
+            line(&read_store(&dir.store()), 0).text,
             "session persistence: restored 0 session(s) from sessions.json.bak"
         );
 
         // A healthy store names the file it came from.
         save_store(&dir.store(), &[record("a", "shell-1", b"x"), record("b", "shell-2", b"y")]).unwrap();
         assert_eq!(
-            restored_line(&read_store(&dir.store()), 2).text,
+            line(&read_store(&dir.store()), 2).text,
             format!("session persistence: restored 2 session(s) from {}", dir.store().display())
         );
     }
