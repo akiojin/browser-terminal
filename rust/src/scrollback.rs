@@ -88,17 +88,22 @@ impl Scanner {
     }
 
     /// A saved state is put back. One that was not seen saved is not
-    /// known: an attribute may be set.
+    /// known: an attribute may be set, and G0 may be another set — until
+    /// the stream says so (`CSI m` the attributes, `ESC ( B` the set).
     fn restore(&mut self, saved: Option<Drawn>) {
-        match saved {
-            Some(drawn) => self.drawn = drawn,
-            None => self.drawn.sgr = false,
-        }
+        self.drawn = saved.unwrap_or(Drawn { sgr: false, g0: false });
     }
 
     /// The private modes of the `h` / `l` that just ended, in order:
     /// the alt screen, and what it saves and puts back.
     fn private_modes(&mut self, set: bool) {
+        if self.csi_cut {
+            // Not all of the sequence was kept: it may have saved, or
+            // put back, anything.
+            self.saved = None;
+            self.alt_saved = None;
+            self.restore(None);
+        }
         let modes: Vec<Vec<u8>> = self.csi_params.split(|&b| b == b';').map(|field| field.iter().copied().take_while(u8::is_ascii_digit).skip_while(|&b| b == b'0').collect()).collect();
         for mode in modes {
             match mode.as_slice() {
@@ -418,6 +423,12 @@ pub enum MarkKind {
     /// Just past a marker that ended the alt screen and kept its last
     /// screen ([`KEEP_SCREEN`]).
     AltKept = 4,
+    /// The marks in front of this one and those behind it are not known
+    /// to be all there are between them: marks were lost here (a save
+    /// that was not written; a writer that began, and does not know how
+    /// the one before it ended). Each mark is still true by itself; an
+    /// entry in front is not the entry of an exit behind.
+    Break = 5,
 }
 
 impl MarkKind {
@@ -427,6 +438,7 @@ impl MarkKind {
             2 => MarkKind::AltIn,
             3 => MarkKind::AltOut,
             4 => MarkKind::AltKept,
+            5 => MarkKind::Break,
             _ => return None,
         })
     }
@@ -620,26 +632,64 @@ pub fn kept_screen(buf: &[u8], cap: usize) -> Option<KeptScreen> {
     let (entry, keep) = found?;
     // The entry is a CSI: it ends at its first final byte.
     let entry_end = (entry + 2..keep).find(|&i| (0x40..=0x7e).contains(&buf[i])).map_or(keep, |i| i + 1);
-    let target = keep.saturating_sub(cap).max(entry_end);
-    let mut st = Scanner::new();
-    let mut tail = keep;
-    for (i, &b) in buf.iter().enumerate().take(keep).skip(entry) {
-        if i >= target && st.state == State::Ground && starts_char(b) {
-            // The start of a sequence, if there is one: a program
-            // positions the cursor before it writes, and text from the
-            // middle of a line would be drawn where the cursor happens
-            // to be.
-            if b == 0x1b {
-                tail = i;
-                break;
-            }
-            if tail == keep {
-                tail = i;
-            }
-        }
-        st.feed(b, i);
+    let mut finder = KeptTail::new(entry, entry_end, keep, cap);
+    finder.feed(&buf[entry..keep]);
+    Some(KeptScreen { entry, entry_end, tail: finder.tail(), keep })
+}
+
+/// [`kept_screen`]'s `tail`, found in a span that is read piece by
+/// piece from its entry (a span on disk may be far larger than memory
+/// should hold): the span's bytes are fed in order, and need not be
+/// kept.
+pub struct KeptTail {
+    st: Scanner,
+    at: usize,
+    target: usize,
+    keep: usize,
+    tail: Option<usize>,
+    done: bool,
+}
+
+impl KeptTail {
+    /// `entry..entry_end`: the sequence that entered the alt screen;
+    /// `keep`: where [`KEEP_SCREEN`] is. Offsets in the same stream.
+    pub fn new(entry: usize, entry_end: usize, keep: usize, cap: usize) -> KeptTail {
+        KeptTail { st: Scanner::new(), at: entry, target: keep.saturating_sub(cap).max(entry_end), keep, tail: None, done: false }
     }
-    Some(KeptScreen { entry, entry_end, tail, keep })
+
+    /// The next bytes of the span.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.done || self.at >= self.keep {
+                self.done = true;
+                return;
+            }
+            let i = self.at;
+            if i >= self.target && self.st.state == State::Ground && starts_char(b) {
+                // The start of a sequence, if there is one: a program
+                // positions the cursor before it writes, and text from the
+                // middle of a line would be drawn where the cursor happens
+                // to be.
+                if b == 0x1b {
+                    self.tail = Some(i);
+                    self.done = true;
+                    return;
+                }
+                self.tail.get_or_insert(i);
+            }
+            self.st.feed(b, i);
+            self.at += 1;
+        }
+    }
+
+    /// Nothing more needs to be fed.
+    pub fn done(&self) -> bool {
+        self.done || self.at >= self.keep
+    }
+
+    pub fn tail(&self) -> usize {
+        self.tail.unwrap_or(self.keep)
+    }
 }
 
 impl Default for History {
@@ -930,6 +980,32 @@ mod tests {
     /// A line is marked as a place to begin only where nothing is set —
     /// as the page's emulator would have it, which puts attributes back
     /// with the cursor (`ESC 8`, `CSI u`, leaving `?1049`).
+    /// Where a reader that begins in the middle of a stream cannot know
+    /// what is put back, or what a sequence longer than it holds said,
+    /// no line is a place to begin — until the stream says what is set.
+    #[test]
+    fn a_walk_takes_no_line_where_it_cannot_know_what_is_set() {
+        let lines_seen = |stream: &[u8]| {
+            let mut walk = Walk::new(0, 16, u64::MAX);
+            walk.feed(stream);
+            walk.seen().filter(|seen| seen.what == SeenWhat::Line).count()
+        };
+        assert_eq!(lines_seen(b"a\r\nb\r\n"), 1, "one candidate for every 16 bytes");
+        // Put back what was saved before the walk began (it may have
+        // been the line-drawing set): `CSI m` settles the attributes
+        // only, `ESC ( B` the set.
+        assert_eq!(lines_seen(b"\x1b8\x1b[m0123456789abcdef\r\n0123456789abcdef\r\n"), 0);
+        assert_eq!(lines_seen(b"\x1b8\x1b[m\x1b(B0123456789abcdef\r\n"), 1);
+        assert_eq!(lines_seen(b"\x1b8\x1bc0123456789abcdef\r\n"), 1);
+        // A private-mode sequence longer than is held may have saved, or
+        // put back, anything.
+        let long = [&b"\x1b[?"[..], &[b'0'; 64][..], b";1048h"].concat();
+        let stream = [&b"\x1b[?1048h\x1b[31m"[..], &long[..], b"\x1b[m\x1b[?1048l0123456789abcdef\r\n0123456789abcdef\r\n"].concat();
+        assert_eq!(lines_seen(&stream), 0);
+        let short = b"\x1b[?1048h\x1b[31m\x1b[m\x1b[?1048l0123456789abcdef\r\n";
+        assert_eq!(lines_seen(short), 1, "a short one is known: what was saved was plain");
+    }
+
     #[test]
     fn a_line_is_marked_only_where_no_attribute_can_be_set() {
         let lines = bare_lines(1024 * 1024);
@@ -943,9 +1019,11 @@ mod tests {
         assert!(after(b"\x1b7\x1b[31m\x1b8") >= 3);
         // (`CSI > u` and its like are the keyboard protocol's.)
         assert!(after(b"\x1b[31m\x1b[s\x1b[0m\x1b[>1u") >= 3);
-        // Put back without having been seen saved: not known.
+        // Put back without having been seen saved: not known — neither
+        // the attributes (until `CSI m`) nor the set (until `ESC ( B`).
         assert_eq!(after(b"\x1b8"), 0);
-        assert!(after(b"\x1b8\x1b[m") >= 3);
+        assert_eq!(after(b"\x1b8\x1b[m"), 0);
+        assert!(after(b"\x1b8\x1b[m\x1b(B") >= 3);
         // The alt screen of ?1049 saves on the way in and puts back on
         // the way out; ?47 and ?1047 do not; ?1048 is the saving alone.
         assert_eq!(after(b"\x1b[31m\x1b[?1049h\x1b[0mdrawn\x1b[?1049l"), 0);
