@@ -1886,6 +1886,71 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   }
 }
 
+// --- A replay that begins in the middle of a line (Issue #140 B3 with A4) ------
+// The server cuts the replay where a character begins, not where a line
+// does. The lines put in front must join on to it: the screen says where
+// its first whole line begins, the older output is asked for up to there,
+// and the rows of the cut line are not kept.
+{
+  const has = typeof TermCore.prototype.prependHistory === "function" && "whole" in new TermCore(10, 3);
+  ok(has, "seam: a screen notes where the first whole line of what it read begins (TermCore.whole)");
+  if (has) {
+    const rowsOf = (t) => t.scrollback.concat(t.grid).map((r) => t.rowText(r));
+    const make = (text, cols = 20, rows = 4) => { const t = new TermCore(cols, rows); t.feed(text); return t; };
+    let t = make("fghij\r\nline-2\r\nline-3\r\n");
+    eq(JSON.stringify(t.whole), JSON.stringify({ line: 1, chars: 7 }), "seam: the first whole line begins behind the first line end: one row, 7 characters in");
+    t = make("x".repeat(45) + "\r\nline-2\r\n");
+    eq(JSON.stringify(t.whole), JSON.stringify({ line: 3, chars: 47 }), "seam: a cut line that is wrapped is as many rows as it takes");
+    t = new TermCore(20, 4); t.feed("fgh"); t.feed("ij\r"); t.feed("\nline-2\r\n");
+    eq(JSON.stringify(t.whole), JSON.stringify({ line: 1, chars: 7 }), "seam: ... counted over everything fed, however it was sliced");
+    t = make("日本語\r\nline-2\r\n");
+    eq(JSON.stringify(t.whole), JSON.stringify({ line: 1, chars: 5 }), "seam: ... in the text's own units");
+    t = make("ab\ncd\r\nef\r\n");
+    eq(JSON.stringify(t.whole), JSON.stringify({ line: 2, chars: 7 }), "seam: a line feed that leaves the cursor inside the line is not the start of one");
+    t = make("\x1b[32mgreen\r\nplain\r\nmore\r\n");
+    eq(JSON.stringify(t.whole), JSON.stringify({ line: 1, chars: 12 }), "seam: escape sequences are counted in");
+    t = make("no line end at all");
+    eq(t.whole, null, "seam: no line end: no whole line");
+    t = make("\x1b[?1049h\x1b[2Jtui\r\nrow\r\n\x1b[?1049lshell\r\nnext\r\n");
+    eq(t.whole, null, "seam: a replay that begins with a full-screen program begins at a place of its own: nothing is noted");
+    t = make("abc\r\n\x1b[?1049htui\r\n\x1b[?1049lshell\r\n");
+    eq(JSON.stringify(t.whole), JSON.stringify({ line: 1, chars: 5 }), "seam: (a full-screen program later does not change what was noted)");
+
+    // The whole way: an output cut inside a line, the rest asked for up to
+    // the first whole line, the rows of the cut line let go.
+    let all = "";
+    for (let i = 0; i < 400; i++) all += (i % 9 === 0 ? "\x1b[31mred-" + i + "\x1b[0m" : i % 5 === 0 ? "long-" + i + "-" + "abcdefghij".repeat(6) : "line-" + i + "-日本") + "\r\n";
+    const whole = new TermCore(30, 10); whole.feed(all);
+    for (const cut of [all.indexOf("line-203") + 4, all.indexOf("long-205") + 40, all.indexOf("red-207") - 2, all.indexOf("line-211")]) {
+      const replay = all.slice(cut);
+      const s = new TermCore(30, 10); s.feed(replay);
+      const w = s.whole;
+      ok(w && w.line >= 1, "seam: (the replay from " + cut + " has a whole line)");
+      const held = s.scrollback.length;
+      s.setHistoryStart(1000 + cut, { rows: w.line, bytes: w.chars });
+      eq(s.histFrom, 1000 + cut + w.chars, "seam: the first line's place is the first whole line's (cut at " + cut + ")");
+      eq(s.scrollback.length, held - w.line, "seam: ... and the rows of the cut line are gone");
+      eq(s.sbDropped, 0, "seam: ... not as lines that went at the limit");
+      const reader = new TermCore(30, 10, { scrollbackLimit: Infinity });
+      reader.feed(all.slice(0, cut + w.chars));
+      s.prependHistory(reader.drainRows(), 1000);
+      eq(rowsOf(s).join("\n"), rowsOf(whole).join("\n"), "seam: the lines put in front join on: no line is in two halves (cut at " + cut + ")");
+      eq(s.historyText(), whole.historyText(), "seam: ... the same text as the whole output read at once");
+    }
+    // The rows of the cut line are still on the screen (nothing has
+    // scrolled yet): they stay, and the place is the replay's.
+    t = make("fghij\r\nline-2\r\n", 20, 10);
+    t.setHistoryStart(500, { rows: t.whole.line, bytes: t.whole.chars });
+    eq(t.histFrom, 500, "seam: a cut line that is still on the screen stays: the place is where the replay begins");
+    eq(rowsOf(t)[0], "fghij", "seam: ... with its row");
+    // Without the note the place is the replay's, as before.
+    t = make("fghij\r\n" + "line\r\n".repeat(20));
+    t.setHistoryStart(500);
+    eq(t.histFrom, 500, "seam: asked without it, the place is where the replay begins");
+    eq(rowsOf(t)[0], "fghij", "seam: ... and nothing goes");
+  }
+}
+
 // --- "Show older history" (Issue #140 B3; BT-009 FR-14) -------------------------
 // Older output is read by a second emulator of the same width and its rows
 // are put in front of the history. The screen knows where its first line
