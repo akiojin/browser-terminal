@@ -30,14 +30,14 @@ use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS,
 };
-use crate::scrollback::{retain_in_place, trim_scrollback};
+use crate::scrollback::History;
 use crate::stages;
 use crate::store::{self, PastRecord, Record, StoreReading};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -289,6 +289,71 @@ struct RenamedMsg<'a> {
     user_name: Option<&'a str>,
 }
 
+/// How much of one shell's output the coordinator may have waiting.
+const OUTPUT_WAITING_BYTES: usize = 4 * 1024 * 1024;
+/// How long a piece of output is held back for that. Not for ever: the
+/// coordinator may be waiting for this very shell (to end it), and a
+/// reader that never comes back would hold both.
+const OUTPUT_WAITING_PAUSE: Duration = Duration::from_millis(500);
+
+/// The output of one shell that was handed to the coordinator and has not
+/// been taken up by it yet, counted in bytes.
+///
+/// The queue to the coordinator has no bound, and a shell can write
+/// faster than a busy coordinator reads: what waits then is memory
+/// (Issue #124: 3.6 GB). With more than a limit waiting, the shell's
+/// reader pauses before it hands over the next piece — the shell is
+/// slowed down as it would be by a slow terminal — and goes on after a
+/// while even so.
+#[derive(Clone, Default)]
+pub struct OutputWaiting(Arc<AtomicUsize>);
+
+impl OutputWaiting {
+    /// `data`, counted until what is returned is taken up or dropped.
+    pub fn hold(&self, data: Vec<u8>) -> Waiting {
+        self.0.fetch_add(data.len(), Ordering::AcqRel);
+        Waiting { counted: data.len(), data, of: self.clone() }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Wait until no more than `limit` bytes wait, for `pause` at most.
+    /// Whether there is room now.
+    pub fn pause_for_room(&self, limit: usize, pause: Duration) -> bool {
+        let until = Instant::now() + pause;
+        while self.bytes() > limit {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+}
+
+/// A piece of output on its way to the coordinator ([`OutputWaiting`]).
+pub struct Waiting {
+    data: Vec<u8>,
+    counted: usize,
+    of: OutputWaiting,
+}
+
+impl Waiting {
+    /// The bytes, taken up.
+    pub fn take(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.data)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        // Taken up, or thrown away with the queue: not waiting either way.
+        self.of.0.fetch_sub(self.counted, Ordering::AcqRel);
+    }
+}
+
 pub enum Command {
     Attach { target: AttachTarget, client: ClientTx, reply: oneshot::Sender<Option<Attached>> },
     Detach { session: String, client: u64 },
@@ -313,7 +378,7 @@ pub enum Command {
     Exec { session: String, command: String, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
-    PtyOutput { id: String, data: Vec<u8> },
+    PtyOutput { id: String, data: Waiting },
     PtyExited { id: String },
     /// A request to apply an update: the ticket for the sessions as they
     /// are. Changes nothing (BT-004 FR-8).
@@ -359,10 +424,7 @@ struct Session {
     osc7: Osc7Tracker,
     /// The history that is KEPT (BT-003 FR-37): what the store gets and
     /// what the transcript was made of. A replay is cut from it anew.
-    scrollback: Vec<u8>,
-    /// Below this length of `scrollback` its cut does not move
-    /// ([`retain_in_place`]); 0: not known.
-    scrollback_held_to: usize,
+    scrollback: History,
     clients: Vec<(u64, ClientTx)>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
@@ -396,7 +458,7 @@ impl Session {
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
             alive: self.alive || self.stopped_by_product,
-            scrollback: self.scrollback.clone(),
+            scrollback: self.scrollback.to_vec(),
         }
     }
 
@@ -664,7 +726,7 @@ impl Core {
                     // What follows is a new shell's output: say so, in the
                     // history and to the pages that are attached.
                     let suffix = restore_suffix(&session.scrollback);
-                    session.scrollback.extend_from_slice(&suffix);
+                    session.scrollback.append_marker(&suffix);
                     session.transcript.feed(&suffix, cap.saturating_mul(4));
                     session.restored_replay = true;
                     // The next attach is a restored session's first one:
@@ -818,9 +880,14 @@ impl Core {
         };
         let events = self.events.clone();
         let id = id.to_string();
+        let waiting = OutputWaiting::default();
         let sink = Box::new(move |event: PtyEvent| {
             let cmd = match event {
-                PtyEvent::Output(data) => Command::PtyOutput { id: id.clone(), data },
+                PtyEvent::Output(data) => {
+                    // (On the shell's reader thread: the shell waits with it.)
+                    waiting.pause_for_room(OUTPUT_WAITING_BYTES, OUTPUT_WAITING_PAUSE);
+                    Command::PtyOutput { id: id.clone(), data: waiting.hold(data) }
+                }
                 PtyEvent::Exited => Command::PtyExited { id: id.clone() },
             };
             let _ = events.send(cmd);
@@ -899,8 +966,7 @@ impl Core {
             pty,
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
-            scrollback: Vec::new(),
-            scrollback_held_to: 0,
+            scrollback: History::default(),
             clients: Vec::new(),
             restored_pending_seal: false,
             restored_replay: false,
@@ -916,7 +982,9 @@ impl Core {
             let mut sb = restored.scrollback;
             let suffix = (restored.marker)(&sb);
             sb.extend_from_slice(&suffix);
-            session.scrollback = stages::startup_timed("restore_cut", || cap_persist_scrollback(sb));
+            // (The marker is its end: nothing of it has to be read to
+            // know where the next output starts.)
+            session.scrollback = History::ending_on_the_main_screen(stages::startup_timed("restore_cut", || cap_persist_scrollback(sb)));
             // A live restored session's marker sits at the end of the
             // replay, where the fresh shell's ConPTY resize repaint would
             // overwrite it; the first attach is told to seal the replay
@@ -1054,7 +1122,7 @@ impl Core {
         // (BT-003 FR-41) — an alt-screen span that has ended is kept, but
         // a page that replays it shows nothing of it.
         if !session.scrollback.is_empty() {
-            let (replay, cut_ms) = stages::timed(|| trim_scrollback(&session.scrollback, self.cfg.scrollback_cap).to_vec());
+            let (replay, cut_ms) = stages::timed(|| session.scrollback.replay(self.cfg.scrollback_cap).to_vec());
             if let Some(cut_ms) = cut_ms {
                 stages::line(
                     "bt-replay",
@@ -1091,10 +1159,9 @@ impl Core {
                 session.broadcast(&msg);
             }
         }
-        session.scrollback.extend_from_slice(&data);
-        if session.scrollback.len() > cap && session.scrollback.len() >= session.scrollback_held_to {
-            session.scrollback_held_to = retain_in_place(&mut session.scrollback, cap);
-        }
+        // What is kept of it (BT-003 FR-37), found from the new bytes:
+        // the history is not read again (Issue #124).
+        session.scrollback.push(&data, cap);
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
         session.touch();
@@ -1134,7 +1201,7 @@ impl Core {
         }
         self.guard.process_exited();
         let session = &mut self.sessions[index];
-        session.scrollback.extend_from_slice(EXIT_NOTE);
+        session.scrollback.append(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
         self.close_tab(index, ClosedBy::Exit);
     }
@@ -1191,7 +1258,7 @@ impl Core {
             created_at: session.created_at.clone(),
             last_active_at: session.last_active.map(rfc3339),
             closed_at: now_rfc3339(),
-            scrollback: cap_persist_scrollback(std::mem::take(&mut session.scrollback)),
+            scrollback: cap_persist_scrollback(session.scrollback.take()),
         }));
         // At once: after a restart this session must be a past session,
         // not a tab again.
@@ -1557,7 +1624,7 @@ impl Core {
             Command::Transcript { session, since, reply } => {
                 let _ = reply.send(self.transcript(&session, since));
             }
-            Command::PtyOutput { id, data } => self.pty_output(&id, data),
+            Command::PtyOutput { id, data } => self.pty_output(&id, data.take()),
             Command::PtyExited { id } => self.pty_exited(&id),
             Command::UpdateTicket { reply } => {
                 let _ = reply.send(self.ticket());
@@ -1934,6 +2001,11 @@ mod tests {
         }
         fn output(&mut self, n: usize, bytes: &[u8]) {
             self.emit(n, PtyEvent::Output(bytes.to_vec()));
+        }
+        /// Output of spawn `n` that its reader hands over while the
+        /// coordinator is busy with something else: not taken up yet.
+        fn hand_over(&mut self, n: usize, bytes: &[u8]) {
+            (self.backend.spawns.lock().unwrap()[n].sink)(PtyEvent::Output(bytes.to_vec()));
         }
         /// The operations spawn `n` has executed, once `count` have arrived
         /// (they run on the worker thread).
@@ -3888,7 +3960,94 @@ mod tests {
         assert!(kept.starts_with(b"\x1b[?1049h") && kept.ends_with(&[b'y'; 63]), "one byte short: the span is kept ({} bytes)", kept.len());
         rig.output(0, b"y");
         let kept = &rig.core.sessions[0].scrollback;
-        assert!(kept == &[b'y'; 64], "the cap is full: the span is gone ({} bytes kept)", kept.len());
+        assert!(kept[..] == [b'y'; 64], "the cap is full: the span is gone ({} bytes kept)", kept.len());
+    }
+
+    /// Issue #124: while a full-screen program ran, every piece of its
+    /// output had the session's whole history read again — on the thread
+    /// that answers the list, the input and the attaches.
+    #[test]
+    fn the_output_of_a_full_screen_program_does_not_have_its_history_read_again() {
+        let cap = 4096;
+        let mut rig = rig_with_cap(cap);
+        let _c = rig.attach_new();
+        rig.output(0, b"shell$ app\r\n\x1b[?1049h\x1b[H\x1b[2J");
+        let frame = b"\x1b[3;1H\x1b[2K\x1b[36m000001\x1b[0m working on a step of the program";
+        let pieces = 2000;
+        for _ in 0..pieces {
+            rig.output(0, frame);
+        }
+        let kept = &rig.core.sessions[0].scrollback;
+        assert!(kept.starts_with(b"\x1b[?1049h") && kept.len() > pieces * frame.len(), "kept from the entry: {} bytes", kept.len());
+        assert!(kept.looked() <= 2 * cap as u64, "{} bytes were read again for {} of output", kept.looked(), pieces * frame.len());
+        // The replay is still the whole span, from its entry.
+        let mut second = rig.attach_to(&rig.core.sessions[0].id.clone());
+        let msgs = second.drain();
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
+        assert_eq!(replay.len(), rig.core.sessions[0].scrollback.len());
+    }
+
+    #[test]
+    fn output_that_waits_for_the_coordinator_is_counted_until_it_is_taken_up() {
+        let waiting = OutputWaiting::default();
+        let first = waiting.hold(vec![0; 700]);
+        let second = waiting.hold(vec![0; 300]);
+        assert_eq!(waiting.bytes(), 1000);
+        assert_eq!(first.take().len(), 700);
+        assert_eq!(waiting.bytes(), 300);
+        // Thrown away with its queue: not waiting either.
+        drop(second);
+        assert_eq!(waiting.bytes(), 0);
+    }
+
+    #[test]
+    fn a_reader_pauses_while_too_much_waits_and_not_for_ever() {
+        let waiting = OutputWaiting::default();
+        // Room: no pause at all.
+        let small = waiting.hold(vec![0; 10]);
+        let from = Instant::now();
+        assert!(waiting.pause_for_room(10, Duration::from_secs(30)));
+        assert!(from.elapsed() < Duration::from_secs(5));
+        // Too much, and nobody takes it up: the pause ends by itself.
+        let big = waiting.hold(vec![0; 100]);
+        let from = Instant::now();
+        assert!(!waiting.pause_for_room(10, Duration::from_millis(50)));
+        assert!(from.elapsed() >= Duration::from_millis(50));
+        // Taken up meanwhile: the pause ends when there is room.
+        let taker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            big.take().len()
+        });
+        let from = Instant::now();
+        assert!(waiting.pause_for_room(10, Duration::from_secs(30)));
+        assert!(from.elapsed() < Duration::from_secs(10));
+        assert_eq!(taker.join().unwrap(), 100);
+        drop(small);
+    }
+
+    /// The shell's reader hands its output over through the session's
+    /// sink: what it handed over and the coordinator has not taken up
+    /// holds the next piece back.
+    #[test]
+    fn a_shell_that_writes_faster_than_the_coordinator_reads_is_slowed_down() {
+        let mut rig = rig();
+        let _c = rig.attach_new();
+        // More than the limit, handed over while the coordinator does
+        // nothing (the test has not let it run).
+        let piece = vec![b'x'; 1024 * 1024];
+        let from = Instant::now();
+        for _ in 0..(OUTPUT_WAITING_BYTES / piece.len() + 1) {
+            rig.hand_over(0, &piece);
+        }
+        assert!(from.elapsed() < OUTPUT_WAITING_PAUSE, "up to the limit nothing is held back");
+        let from = Instant::now();
+        rig.hand_over(0, &piece);
+        assert!(from.elapsed() >= OUTPUT_WAITING_PAUSE, "over the limit the reader pauses");
+        // The coordinator takes it up: the next piece is not held back.
+        rig.pump();
+        let from = Instant::now();
+        rig.hand_over(0, &piece);
+        assert!(from.elapsed() < OUTPUT_WAITING_PAUSE);
     }
 
     #[test]
