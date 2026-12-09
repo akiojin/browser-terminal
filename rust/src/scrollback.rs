@@ -291,7 +291,19 @@ pub struct History {
     /// was looked for with ([`kept_screen`]; offsets in the stream).
     /// `None`: not looked for since the last marker.
     kept: Option<(Option<KeptScreen>, usize)>,
+    /// What was let go at the front and is not in the store yet: the
+    /// bytes just in front of `base`. `None`: nothing is held (there is
+    /// no store).
+    unsaved: Option<Vec<u8>>,
+    /// The stream offset up to which the store has the history.
+    saved: usize,
+    /// How many bytes were let go for good without having been saved.
+    lost: u64,
 }
+
+/// How much output is held for a save that does not come (a store that
+/// cannot be written). Past this it is let go, and that is put on record.
+pub const MAX_UNSAVED_BYTES: usize = 256 * 1024 * 1024;
 
 /// What a restore marker (and a reopen marker) carries in front of the
 /// sequence that leaves the alt screen: "keep what is on the screen"
@@ -364,7 +376,7 @@ pub fn kept_screen(buf: &[u8], cap: usize) -> Option<KeptScreen> {
 
 impl Default for History {
     fn default() -> Self {
-        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, held_end: 0, looked: 0, kept: None }
+        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, held_end: 0, looked: 0, kept: None, unsaved: None, saved: 0, lost: 0 }
     }
 }
 
@@ -394,10 +406,43 @@ impl History {
         History {
             buf: bytes,
             base,
+            saved: base,
             held_to: span_end.map_or(0, |end| end.saturating_add(cap)),
             held_end: span_end.map_or(0, |end| base + end),
             ..History::default()
         }
+    }
+
+    /// Whether what is let go at the front is held until a save took it
+    /// (Issue #140: the store keeps the whole history, so nothing may
+    /// leave memory unsaved). Off, what was held is dropped.
+    pub fn keep_unsaved(&mut self, keep: bool) {
+        match (keep, &self.unsaved) {
+            (true, None) => self.unsaved = Some(Vec::new()),
+            (false, Some(_)) => self.unsaved = None,
+            _ => {}
+        }
+    }
+
+    /// The store has the history up to the stream offset `to`.
+    pub fn mark_saved(&mut self, to: usize) {
+        self.saved = to;
+    }
+
+    /// What was let go and not saved: the bytes just in front of
+    /// [`History::base`]. They are the caller's to save now.
+    pub fn take_unsaved(&mut self) -> Vec<u8> {
+        self.unsaved.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// How many bytes are held for the next save.
+    pub fn unsaved(&self) -> usize {
+        self.unsaved.as_ref().map_or(0, Vec::len)
+    }
+
+    /// How many bytes were let go unsaved since this was last asked.
+    pub fn take_lost(&mut self) -> u64 {
+        std::mem::take(&mut self.lost)
     }
 
     /// The offset, in the session's stream, of the history's first byte.
@@ -517,6 +562,21 @@ impl History {
     }
 
     fn drop_front(&mut self, n: usize) {
+        if let Some(unsaved) = &mut self.unsaved {
+            // Of `base..base + n`, what the store does not have.
+            let from = self.saved.max(self.base);
+            let upto = self.base + n;
+            if from < upto {
+                if unsaved.len() + (upto - from) > MAX_UNSAVED_BYTES {
+                    self.lost += (unsaved.len() + (upto - from)) as u64;
+                    *unsaved = Vec::new();
+                    self.saved = upto;
+                } else {
+                    let at = self.start + (from - self.base);
+                    unsaved.extend_from_slice(&self.buf[at..self.start + n]);
+                }
+            }
+        }
         self.start += n;
         self.base += n;
         let live = self.buf.len() - self.start;

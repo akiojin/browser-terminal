@@ -513,8 +513,18 @@ impl Session {
     fn save(&mut self) -> OpenSave {
         let start = self.scrollback.base();
         let end = start + self.scrollback.len();
-        let from = self.saved_to.filter(|&to| start < to && to <= end).unwrap_or(start);
+        // What memory let go since the save before, and had not been
+        // saved (Issue #140): it is brought in front of what memory holds.
+        let unsaved = self.scrollback.take_unsaved();
+        let first = start - unsaved.len();
+        let from = self.saved_to.filter(|&to| first <= to && to <= end).unwrap_or(first);
         self.saved_to = Some(end);
+        self.scrollback.mark_saved(end);
+        let bytes = if from < start {
+            [&unsaved[from - first..], &self.scrollback[..]].concat()
+        } else {
+            self.scrollback[from - start..].to_vec()
+        };
         OpenSave {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -525,7 +535,7 @@ impl Session {
             alive: self.alive || self.stopped_by_product,
             start: start as u64,
             from: from as u64,
-            bytes: self.scrollback[from - start..].to_vec(),
+            bytes,
             alt_entry: self.scrollback.open_alt_entry().map(|entry| entry as u64),
             held_end: self.scrollback.held_span_end().map(|end| end as u64),
         }
@@ -917,7 +927,13 @@ impl Core {
                 session.saved_to = None;
             }
         }
-        Snapshot { open: self.sessions.iter_mut().map(Session::save).collect(), past: self.past.clone() }
+        let open: Vec<OpenSave> = self.sessions.iter_mut().map(Session::save).collect();
+        // (Output that waited for a save longer than memory can hold.)
+        let lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
+        for (name, lost) in lost {
+            self.audit(&name, "server", &format!("history: {lost} bytes of output are not in the store (no save could be written while they came)"));
+        }
+        Snapshot { open, past: self.past.clone() }
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -1111,6 +1127,7 @@ impl Core {
             cwd_tracked: false,
             saved_to: None,
         };
+        session.scrollback.keep_unsaved(self.cfg.store.is_some());
         let fresh = new.restored.is_none();
         if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
@@ -1130,6 +1147,10 @@ impl Core {
             }
             session.scrollback = history;
             session.saved_to = saved_to;
+            if let Some(to) = saved_to {
+                session.scrollback.mark_saved(to);
+            }
+            session.scrollback.keep_unsaved(self.cfg.store.is_some());
             // A live restored session's marker sits at the end of the
             // replay, where the fresh shell's ConPTY resize repaint would
             // overwrite it; the first attach is told to seal the replay
@@ -2619,30 +2640,86 @@ mod tests {
         assert_eq!(saved[0].user_name.as_deref(), Some("second"));
     }
 
-    /// FR-37 with FR-44: where the history is cut at its front, the store
-    /// follows — the cut is in the index at once, and the file is written
-    /// anew only when most of it is no longer wanted.
+    /// Issue #140: memory keeps the newest part of a history, and the
+    /// file keeps all of it. What a start reads is what memory kept.
     #[test]
-    fn the_store_follows_the_cut_of_the_history() {
+    fn the_file_keeps_the_whole_history_while_memory_keeps_its_end() {
         let p = Persisted::new();
         let mut rig = p.started();
         let a = rig.attach_new();
-        let line = b"0123456789abcdef0123456789abcd\r\n"; // 32 bytes
-        for round in 0..6 {
+        let mut all = Vec::new();
+        for round in 0..6u32 {
             // (Half of the rig's `scrollback_bytes` at a time.)
-            for _ in 0..(1 << 14) {
-                rig.output(0, line);
+            for n in 0..(1u32 << 14) {
+                let line = format!("round {round} line {n:08} 0123456789\r\n"); // 32 bytes
+                rig.output(0, line.as_bytes());
+                all.extend_from_slice(line.as_bytes());
             }
             rig.core.rename(&a.session(), Some(format!("round-{round}")));
             p.disk.flush();
             let saved = p.saved();
             let kept = rig.core.sessions[0].scrollback.to_vec();
-            assert!(saved[0].scrollback == kept, "round {round}: {} bytes saved, {} kept", saved[0].scrollback.len(), kept.len());
+            assert!(saved[0].scrollback == kept, "round {round}: {} bytes are read, {} kept", saved[0].scrollback.len(), kept.len());
             assert!(kept.len() <= 1 << 20);
-            // The file never holds much more than twice what is kept.
-            let size = std::fs::metadata(history_file(&p, &a.session())).unwrap().len() as usize;
-            assert!(size <= 2 * (1 << 20) + (1 << 20) + 16, "round {round}: the file has {size} bytes");
+            let file = std::fs::read(history_file(&p, &a.session())).unwrap();
+            assert!(file[16..] == all[..], "round {round}: the file has {} bytes of {}", file.len() - 16, all.len());
         }
+    }
+
+    /// More output between two saves than memory keeps: what memory let
+    /// go before it was saved is brought by the next save all the same.
+    #[test]
+    fn output_that_memory_let_go_before_a_save_is_saved() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        rig.output(0, b"PS> first\r\n");
+        rig.core.rename(&a.session(), Some("first".into()));
+        p.disk.flush();
+        // Three times the rig's `scrollback_bytes`, and no save between.
+        let mut all = b"PS> first\r\n".to_vec();
+        for n in 0..(3u32 << 15) {
+            let line = format!("burst line {n:08} 0123456789abc\r\n"); // 32 bytes
+            rig.output(0, line.as_bytes());
+            all.extend_from_slice(line.as_bytes());
+        }
+        let kept = rig.core.sessions[0].scrollback.len();
+        assert!(kept <= 1 << 20);
+        // On disk: all of it, in one file; no piece was set aside.
+        rig.core.rename(&a.session(), Some("second".into()));
+        p.disk.flush();
+        let file = std::fs::read(history_file(&p, &a.session())).unwrap();
+        assert!(file[16..] == all[..], "the file has {} bytes of {}", file.len() - 16, all.len());
+        assert_eq!(p.saved()[0].scrollback.len(), kept, "a start reads what memory kept");
+        // What a save brings, looked at: what came since the save before…
+        let before = all.len();
+        for n in 0..(3u32 << 15) {
+            let line = format!("again line {n:08} 0123456789abc\r\n");
+            rig.output(0, line.as_bytes());
+            all.extend_from_slice(line.as_bytes());
+        }
+        let snapshot = rig.core.snapshot();
+        let open = &snapshot.open[0];
+        assert_eq!((open.from as usize, open.bytes.len()), (before, all.len() - before));
+        assert_eq!(open.start as usize, all.len() - rig.core.sessions[0].scrollback.len(), "and it says what memory keeps");
+        assert!(open.bytes[..] == all[before..]);
+        // …and the one after it what is new, and no more.
+        rig.output(0, b"PS> ");
+        let snapshot = rig.core.snapshot();
+        assert_eq!((snapshot.open[0].from as usize, snapshot.open[0].bytes.as_slice()), (all.len(), b"PS> ".as_slice()));
+        let names: Vec<String> = std::fs::read_dir(split::history_dir(&p.store())).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, [format!("open-{}.log", a.session())]);
+    }
+
+    /// With no store, nothing is held for a save that never comes.
+    #[test]
+    fn without_a_store_what_memory_lets_go_is_gone() {
+        let mut rig = rig();
+        rig.attach_new();
+        for _ in 0..(3u32 << 15) {
+            rig.output(0, b"burst line 00000000 0123456789abc\r\n");
+        }
+        assert_eq!(rig.core.sessions[0].scrollback.unsaved(), 0);
     }
 
     /// FR-45, AC-31: `sessions.json` is read once, into the split layout,

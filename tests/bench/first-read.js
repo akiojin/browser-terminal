@@ -74,7 +74,7 @@ function args() {
     else if (a[i] === "--headed") out.headed = true;
     else throw new Error("unknown argument: " + a[i]);
   }
-  if (!["startup", "replay", "all", "acceptance"].includes(out.what)) throw new Error("say startup, replay, all or acceptance");
+  if (!["startup", "replay", "all", "acceptance", "whole"].includes(out.what)) throw new Error("say startup, replay, all, acceptance or whole");
   return out;
 }
 
@@ -638,6 +638,62 @@ async function measureRestore(program, work, browser, altMb, runs) {
   return out;
 }
 
+// Issue #140: a history file that holds everything a tab ever put out
+// (`mb` of lines), of which a start reads the end that memory kept
+// (256 KiB). The start, the save after it, a rename's save, and what the
+// product's memory came to — none of which is to depend on `mb`.
+async function measureWhole(program, work, mb, runs) {
+  const dir = path.join(work, "cfg-whole");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(dir, "history"), { recursive: true });
+  const id = id8("whole");
+  const file = path.join(dir, "history", `open-${id}.log`);
+  const head = Buffer.alloc(16);
+  head.write("BTHIST1\n", 0, "latin1");
+  const fd = fs.openSync(file, "w");
+  fs.writeSync(fd, head);
+  let end = 0, start = 0;
+  const kept = 256 * 1024;
+  for (let i = 0; end < mb * MB; i++) {
+    const piece = plainText(Math.min(8 * MB, mb * MB - end), i + 1);
+    fs.writeSync(fd, piece);
+    end += piece.length;
+    // (Where memory's history begins: a line's start, 256 KiB from the end.)
+    if (end >= mb * MB) start = end - piece.length + piece.indexOf("\n", piece.length - kept) + 1;
+  }
+  fs.closeSync(fd);
+  const index = { version: 3, migrated_from: null, sessions: [{ id, name: "shell-1", user_name: null, cwd: null, created_at: null, alive: true, history: { file: `open-${id}.log`, from: 0, start, end } }], past_sessions: [] };
+  const results = [];
+  for (let run = 0; run < runs; run++) {
+    fs.writeFileSync(path.join(dir, "sessions.index.json"), JSON.stringify(index, null, 2) + "\n");
+    fs.rmSync(path.join(dir, "sessions.index.json.bak"), { force: true });
+    fs.rmSync(path.join(dir, "perf.log"), { force: true });
+    fs.truncateSync(file, 16 + end);
+    const token = "bench-" + crypto.randomBytes(16).toString("hex");
+    const server = await startServer(program, dir, { port: await freePort(), token, persist: true });
+    const r = { spawn_to_listening_ms: round(server.listening), spawn_to_ready_ms: round(server.ready) };
+    const saves = () => perfLines(dir).filter((l) => l.kind === "bt-save");
+    const until = Date.now() + 60000;
+    while (Date.now() < until && !saves().length) await sleep(100);
+    await sleep(1500);
+    const lines = perfLines(dir);
+    r.startup = strip(lines.find((l) => l.kind === "bt-startup"));
+    r.first_save = strip(saves()[0]);
+    const before = saves().length;
+    await fetch(`${server.base}/sessions/${id}`, { method: "PATCH", headers: { ...server.headers, "Content-Type": "application/json" }, body: JSON.stringify({ name: `run-${run}` }) });
+    while (Date.now() < until && saves().length <= before) await sleep(50);
+    r.rename_save = strip(saves()[before]);
+    r.peak_memory_mb = peakMemoryMb(server.child.pid);
+    await server.stop();
+    r.file_grew_bytes = fs.statSync(file).size - 16 - end;
+    const after = JSON.parse(fs.readFileSync(path.join(dir, "sessions.index.json"), "utf8")).sessions[0].history;
+    r.index_after = { from: after.from, start: after.start, end: after.end };
+    results.push(r);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { scenario: `whole history ${mb} MB`, history_file_bytes: end, read_at_start_bytes: end - start, runs: results };
+}
+
 function replayScenarios(plainSizes, altSizes) {
   const list = [];
   for (const mb of plainSizes) {
@@ -693,6 +749,13 @@ function report(result) {
         median(s.saves_of_a_rename.map((r) => r.write_ms)), s.saves_of_a_rename.length ? Math.max(...s.saves_of_a_rename.map((r) => r.write_ms)) : null,
         round(s.store_bytes / MB), s.server_peak_memory_mb]]));
   }
+  if ((result.whole || []).length) {
+    parts.push("a history file that holds everything (median of " + result.runs + " runs, ms)\n" + table(
+      ["scenario", "file MB", "read at start KiB", "listening", "ready", "split read", "restore", "peak MB", "first save: brought bytes", "write", "rewritten", "rename save: write", "file grew bytes"],
+      result.whole.map((s) => [s.scenario, round(s.history_file_bytes / MB), round(s.read_at_start_bytes / 1024), med(s.runs, "spawn_to_listening_ms"), med(s.runs, "spawn_to_ready_ms"),
+        med(s.runs, "startup.store_split_read_ms"), med(s.runs, "startup.restore_ms"), med(s.runs, "peak_memory_mb"), med(s.runs, "first_save.brought_bytes"), med(s.runs, "first_save.write_ms"),
+        med(s.runs, "first_save.rewritten"), med(s.runs, "rename_save.write_ms"), med(s.runs, "file_grew_bytes")])));
+  }
   for (const s of result.restore || []) {
     const tabs = (pick) => s.runs.flatMap((r) => r.tabs.filter(pick).map((t) => t.attach_to_painted_ms));
     const big = (t) => t.name === "full screen";
@@ -717,7 +780,7 @@ async function main() {
   const result = {
     measured_at: new Date().toISOString(), runs: opt.runs,
     environment: { os: `${os.type()} ${os.release()} ${os.arch()}`, cpu: os.cpus()[0].model.trim(), cores: os.cpus().length, memory_gb: Math.round(os.totalmem() / 1073741824), node: process.version, server: version, server_program: path.basename(path.dirname(program)) },
-    startup: [], replay: [], printing: [], restore: [],
+    startup: [], replay: [], printing: [], restore: [], whole: [],
   };
   // Kept after every scenario: a run that is cut short leaves what it took.
   const save = () => { if (opt.out) fs.writeFileSync(opt.out, JSON.stringify(result, null, 2) + "\n"); };
@@ -726,10 +789,16 @@ async function main() {
     // A scenario's store is on disk three times at most (the master, the
     // copy, the product's save beside its backup), a third larger than the
     // history each.
-    const need = Math.max(...sizes) * MB * 1.4 * 5 + 2 * 1024 * MB;
+    const need = opt.what === "whole" ? Math.max(...sizes) * MB + 2 * 1024 * MB : Math.max(...sizes) * MB * 1.4 * 5 + 2 * 1024 * MB;
     const free = freeBytes(work);
     if (free !== null && free < need) throw new Error(`not enough free space in ${work}: ${Math.round(free / MB)} MB, and about ${Math.round(need / MB)} MB may be needed`);
-    if (opt.what === "acceptance") {
+    if (opt.what === "whole") {
+      for (const mb of sizes) {
+        process.stderr.write(`whole history: ${mb} MB\n`);
+        result.whole.push(await measureWhole(program, work, mb, opt.runs));
+        save();
+      }
+    } else if (opt.what === "acceptance") {
       const { chromium } = require("@playwright/test");
       const browser = await chromium.launch({ channel: process.env.PW_CHANNEL || "chrome", headless: !opt.headed });
       result.environment.browser = `${browser.browserType().name()} ${browser.version()}${opt.headed ? "" : " (headless)"}`;
