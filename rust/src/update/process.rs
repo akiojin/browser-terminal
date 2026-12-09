@@ -171,10 +171,10 @@ pub fn created_at(pid: u32) -> Option<u64> {
 /// session in which something runs is told from one whose shell waits at
 /// its prompt. Looked up once for all the sessions asked about.
 pub struct Parents {
-    /// Windows and Linux: every process that is some process's parent.
-    /// macOS asks per process instead.
+    /// Windows and Linux: for every process that is named as a parent,
+    /// the processes that name it. macOS asks per process instead.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    all: std::collections::HashSet<u32>,
+    all: std::collections::HashMap<u32, Vec<u32>>,
 }
 
 impl Parents {
@@ -182,7 +182,7 @@ impl Parents {
     pub fn now() -> Parents {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-        let mut all = std::collections::HashSet::new();
+        let mut all: std::collections::HashMap<u32, Vec<u32>> = Default::default();
         // SAFETY: the snapshot handle is checked and closed; the entry is
         // plain data with its size set as the call requires.
         unsafe {
@@ -192,7 +192,7 @@ impl Parents {
                 entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
                 let mut more = Process32FirstW(snapshot, &mut entry) != 0;
                 while more {
-                    all.insert(entry.th32ParentProcessID);
+                    all.entry(entry.th32ParentProcessID).or_default().push(entry.th32ProcessID);
                     more = Process32NextW(snapshot, &mut entry) != 0;
                 }
                 CloseHandle(snapshot);
@@ -209,7 +209,7 @@ impl Parents {
     /// Linux: field 4 of every /proc/<pid>/stat.
     #[cfg(not(any(windows, target_os = "macos")))]
     pub fn now() -> Parents {
-        let mut all = std::collections::HashSet::new();
+        let mut all: std::collections::HashMap<u32, Vec<u32>> = Default::default();
         for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
             if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
                 continue;
@@ -221,17 +221,30 @@ impl Parents {
             if fields.next() == Some("Z") {
                 continue;
             }
-            if let Some(parent) = fields.next().and_then(|p| p.parse().ok()) {
-                all.insert(parent);
+            if let (Some(parent), Ok(child)) = (fields.next().and_then(|p| p.parse().ok()), entry.file_name().to_string_lossy().parse()) {
+                all.entry(parent).or_default().push(child);
             }
         }
         Parents { all }
     }
 
     /// Whether the process `pid` has a child process. Process 0 is nobody's.
-    #[cfg(not(target_os = "macos"))]
+    ///
+    /// Windows keeps the parent's NUMBER with a process, also after the
+    /// parent has ended and the number has gone to another process: a
+    /// process counts as a child only if it was created no earlier than
+    /// the one it names. (Linux and macOS give a process whose parent
+    /// ended another parent.)
+    #[cfg(windows)]
     pub fn has(&self, pid: u32) -> bool {
-        pid != 0 && self.all.contains(&pid)
+        let Some(named_by) = self.all.get(&pid).filter(|_| pid != 0) else { return false };
+        let Some(parent_created) = created_at(pid) else { return false };
+        named_by.iter().any(|child| created_at(*child).is_some_and(|created| created >= parent_created))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn has(&self, pid: u32) -> bool {
+        pid != 0 && self.all.contains_key(&pid)
     }
 
     #[cfg(target_os = "macos")]
@@ -265,6 +278,16 @@ mod tests {
         assert!(parents.has(std::process::id()), "this process has a child");
         assert!(!parents.has(child.id()), "the child has none");
         assert!(!parents.has(0) && !parents.has(u32::MAX - 7));
+        // A process that names a parent older than itself is its child;
+        // one that names a number which a YOUNGER process now has is not
+        // (Windows: the number of a parent that ended was given out again).
+        #[cfg(windows)]
+        {
+            let younger = Parents { all: [(child.id(), vec![std::process::id()])].into_iter().collect() };
+            assert!(!younger.has(child.id()), "this process is older than the child: it is not the child's child");
+            let older = Parents { all: [(std::process::id(), vec![child.id()])].into_iter().collect() };
+            assert!(older.has(std::process::id()));
+        }
         drop(child.stdin.take());
         child.wait().unwrap();
     }

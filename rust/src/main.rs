@@ -22,7 +22,7 @@
 //! * `--trial <order>` — start as the candidate of an update (BT-002): on
 //!   trial, changing nothing, until the predecessor hands over. Only the
 //!   updater starts the product this way.
-//! * `update status | check | apply [--end-sessions <ticket>]` — ask the
+//! * `update status | check | apply [--now] | cancel` — ask the
 //!   running product about updates (see `browser_terminal::update::cli`).
 //!   It has to be the first argument.
 //! * `autostart [on|off]` — say whether the install's fixed entry is

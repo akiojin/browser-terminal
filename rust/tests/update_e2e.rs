@@ -1816,7 +1816,7 @@ fn a_final_save_that_fails_ends_no_session() {
     for way in [&["apply"][..], &["apply", "--now"]] {
         let cli = world.cli(way, &[]);
         let said = String::from_utf8_lossy(&cli.stderr).into_owned();
-        assert_eq!(cli.status.code(), Some(1), "{way:?}: {said}");
+        assert_eq!(cli.status.code(), Some(1), "{way:?}: {said}\n{}", String::from_utf8_lossy(&cli.stdout));
         assert!(said.contains("the update was not applied: failed: final save"), "{way:?}: {said}");
         assert_eq!(world.who(), Some((OLD.to_string(), pid)));
         assert_eq!(world.sessions(), before);
