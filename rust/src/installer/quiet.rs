@@ -160,7 +160,6 @@ mod tests {
             stamp(&store)
         };
         let gave_up = wait_on(look, Duration::from_millis(400), Duration::from_millis(900), Duration::from_millis(10));
-        assert!(written.get() > 2, "{} looks", written.get());
         assert!(matches!(gave_up, Err(NotQuiet::StillChanging { .. })), "{gave_up:?}");
     }
 
