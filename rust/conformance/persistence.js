@@ -129,7 +129,11 @@ const CHECKS = [
       await sleep(1500); // past the save timer: nothing is in flight
       const before = fs.readFileSync(path.join(s.dir, 'sessions.index.json'));
       const historyOf = () => fs.readdirSync(path.join(s.dir, 'history')).sort().map((f) => [f, fs.statSync(path.join(s.dir, 'history', f)).size]);
-      const histories = historyOf();
+      // (The files the index names. The file of the session X01 killed
+      // is named by nothing: such a file goes with the save after the one
+      // that stopped naming it — which may be the rename below.)
+      const named = new Set(JSON.parse(before.toString('utf8')).sessions.concat(JSON.parse(before.toString('utf8')).past_sessions || []).map((r) => r.history.file));
+      const histories = historyOf().filter(([f]) => named.has(f));
       // One more save, with different content: a rename.
       assertEq((await request(s, 'PATCH', `/sessions/${ctx.a}`, { body: { name: 'kept-name-2' } })).status, 200, 'rename');
       const saved = await pollFor(() => readStore(s.dir),
@@ -144,6 +148,8 @@ const CHECKS = [
       assertEq(storeFiles(s.dir), ['sessions.index.json', 'sessions.index.json.bak'], 'store files in the config directory');
       // The histories: one file per session, nothing temporary — and a
       // save that changed a name wrote none of them (BT-003 NFR-6).
+      // After it, nothing else is left: the killed session's file is gone
+      // by now at the latest.
       assertEq(historyOf(), histories, 'the history files, with their sizes, before and after the rename');
       assertEq(histories.map(([f]) => f), [`open-${ctx.a}.log`, `past-${ctx.b}.log`], 'the history files');
       ctx.listed = await (await request(s, 'GET', '/sessions')).json();

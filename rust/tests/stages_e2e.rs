@@ -63,6 +63,12 @@ fn started(name: &str, measuring: bool) -> Product {
         ]}"#,
     )
     .unwrap();
+    spawned(dir, port, measuring, 2)
+}
+
+/// The product, started on the config directory `dir` as it is, and
+/// serving its `sessions` sessions.
+fn spawned(dir: PathBuf, port: u16, measuring: bool, sessions: usize) -> Product {
     let mut command = Command::new(env!("CARGO_BIN_EXE_browser-terminal"));
     command
         .arg("--config")
@@ -82,7 +88,7 @@ fn started(name: &str, measuring: bool) -> Product {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some((200, body)) = get(port, "/sessions") {
-            assert_eq!(body.matches("\"id\"").count(), 2, "{body}");
+            assert_eq!(body.matches("\"id\"").count(), sessions, "{body}");
             break;
         }
         assert!(Instant::now() < deadline, "the product did not start serving");
@@ -188,4 +194,129 @@ fn not_asked_the_product_measures_nothing_and_writes_no_perf_log() {
     });
     assert_eq!(std::fs::read(product.dir.join("sessions.json")).unwrap(), one);
     assert!(!product.dir.join("perf.log").exists());
+}
+
+/// Issue #124's targets, at a size CI can carry (the 100 MB numbers are
+/// taken with `tests/bench/first-read.js`): a store of 14 MB — a tab that
+/// ended inside a full-screen program (8 MB), a tab of ordinary lines, and
+/// thirty closed tabs — is started as after an update, on the index and
+/// the history files the start before wrote.
+///
+/// What is checked is what makes the times what they are, not the times
+/// (but for one generous bound): this start reads the index and not
+/// `sessions.json`; it reads no history of a closed tab (one of them is
+/// gone, and nothing notices); the save after it brings what the new shell
+/// printed and writes no history anew; a rename brings nothing.
+#[test]
+fn a_start_on_a_large_split_store_reads_what_it_needs_and_a_save_brings_what_is_new() {
+    use base64::Engine;
+    const PAST: usize = 30;
+    const PAST_BYTES: usize = 200 * 1024;
+    let dir = std::env::temp_dir().join(format!("bt-stages-large-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = free_port();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("port = {port}\ntoken = \"{TOKEN}\"\nbind = \"127.0.0.1\"\ntray_enabled = false\npersist_sessions = true\n"),
+    )
+    .unwrap();
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let lines_of = |len: usize, tag: &str| {
+        let mut text = Vec::with_capacity(len + 64);
+        let mut n = 0;
+        while text.len() < len {
+            n += 1;
+            text.extend_from_slice(format!("{tag}-{n:07} compiling module::path::item\r\n").as_bytes());
+        }
+        text
+    };
+    // The full-screen program: the entry of the alt screen, and frames.
+    let mut alt = b"\x1b[?1049h\x1b[H\x1b[2J".to_vec();
+    let mut frame = 0;
+    while alt.len() < 8 * 1024 * 1024 {
+        frame += 1;
+        for row in 1..=30 {
+            alt.extend_from_slice(format!("\x1b[{row};1H\x1b[2Kframe-{frame} row {row} working").as_bytes());
+        }
+    }
+    {
+        let mut store = std::io::BufWriter::new(std::fs::File::create(dir.join("sessions.json")).unwrap());
+        write!(store, "{{\"version\":1,\"sessions\":[").unwrap();
+        write!(store, "{{\"id\":\"aaaa1111\",\"name\":\"full screen\",\"user_name\":null,\"cwd\":null,\"created_at\":null,\"alive\":false,\"scrollback\":\"{}\"}},", encode(&alt)).unwrap();
+        write!(store, "{{\"id\":\"bbbb2222\",\"name\":\"lines\",\"user_name\":null,\"cwd\":null,\"created_at\":null,\"alive\":true,\"scrollback\":\"{}\"}}", encode(&lines_of(200 * 1024, "open"))).unwrap();
+        write!(store, "],\"past_sessions\":[").unwrap();
+        for i in 0..PAST {
+            let comma = if i + 1 < PAST { "," } else { "" };
+            write!(store, "{{\"id\":\"past{i:04}\",\"name\":\"closed-{i}\",\"closed_at\":\"2099-01-01T00:00:00Z\",\"scrollback\":\"{}\"}}{comma}", encode(&lines_of(PAST_BYTES, "past")[..PAST_BYTES])).unwrap();
+        }
+        write!(store, "]}}").unwrap();
+    }
+    let one = std::fs::metadata(dir.join("sessions.json")).unwrap();
+    let (one_len, one_written) = (one.len(), one.modified().unwrap());
+    let history = dir.join("history");
+    let written = |name: &str| std::fs::metadata(history.join(name)).unwrap().modified().unwrap();
+
+    // The start that reads `sessions.json` and writes the split store.
+    {
+        let mut first = spawned(dir.clone(), port, true, 2);
+        wait_for("the first start saves", || !of_kind(&lines(&first.dir), "bt-save").is_empty() && first.dir.join("sessions.index.json").exists());
+        // (The new shell's first lines are saved a moment after them.)
+        std::thread::sleep(Duration::from_millis(2500));
+        // Ended, and the directory stays (dropping a `Product` removes it).
+        let _ = first.child.kill();
+        let _ = first.child.wait();
+        std::mem::forget(first);
+    }
+    assert!(history.join("open-aaaa1111.log").is_file() && history.join("past-past0000.log").is_file());
+    assert!(std::fs::metadata(history.join("open-aaaa1111.log")).unwrap().len() >= 8 * 1024 * 1024, "the full-screen program's history is kept whole");
+    let alt_len = std::fs::metadata(history.join("open-aaaa1111.log")).unwrap().len();
+    let past_written = written("past-past0001.log");
+    // One closed tab's history goes away behind the product's back.
+    std::fs::remove_file(history.join("past-past0000.log")).unwrap();
+    std::fs::remove_file(dir.join("perf.log")).unwrap();
+
+    // The start that every later start is like.
+    let asked = Instant::now();
+    let product = spawned(dir.clone(), port, true, 2);
+    let served = asked.elapsed();
+    let all = lines(&product.dir);
+    let startup = of_kind(&all, "bt-startup")[0];
+    assert!(startup["store_split_read_ms"].as_f64().is_some(), "the index was not read: {startup}");
+    assert!(startup.get("store_json_ms").is_none() && startup.get("store_read_ms").is_none(), "sessions.json was read again: {startup}");
+    assert!(startup["restore_cut_ms"].as_f64().is_none_or(|ms| ms < 50.0), "the history was read to find its cut: {startup}");
+    // Generous, and still far below what reading 14 MB of JSON and base64
+    // in this build takes: the product serves its list.
+    assert!(served < Duration::from_secs(5), "the start took {served:?}");
+    // The closed tabs are all listed, with their sizes — the one whose
+    // history is gone as well: no history of a closed tab was looked at.
+    let (status, past) = get(port, "/past-sessions").expect("the past sessions");
+    assert_eq!(status, 200);
+    assert_eq!(past.matches("\"id\"").count(), PAST, "{}", &past[..past.len().min(400)]);
+    assert_eq!(past.matches(&format!("\"bytes\":{PAST_BYTES}")).count(), PAST, "the sizes come from the index");
+
+    // The save after the start: what the new shell printed, appended —
+    // not the megabytes that are in the store already.
+    wait_for("the save after the start", || !of_kind(&lines(&product.dir), "bt-save").is_empty());
+    let all = lines(&product.dir);
+    let save = of_kind(&all, "bt-save")[0];
+    assert_eq!((save["sessions"].as_u64(), save["past_sessions"].as_u64()), (Some(2), Some(PAST as u64)), "{save}");
+    assert_eq!((save["rewritten"].as_u64(), save["rewritten_bytes"].as_u64()), (Some(0), Some(0)), "a history was written anew: {save}");
+    assert!(save["brought_bytes"].as_u64().is_some_and(|n| n < 64 * 1024), "the save brought more than what is new: {save}");
+    // A rename: nothing of any history.
+    let before = of_kind(&all, "bt-save").len();
+    rename(port, "bbbb2222", "renamed");
+    wait_for("the save of the rename", || of_kind(&lines(&product.dir), "bt-save").len() > before);
+    let all = lines(&product.dir);
+    let save = of_kind(&all, "bt-save")[before];
+    assert_eq!((save["brought_bytes"].as_u64(), save["rewritten"].as_u64(), save["appended"].as_u64()), (Some(0), Some(0), Some(0)), "{save}");
+    // The full-screen program's history got this start's restore marker
+    // appended, and nothing else; a closed tab's history file was not
+    // written; and `sessions.json` is the file it was.
+    let grown = std::fs::metadata(history.join("open-aaaa1111.log")).unwrap().len() - alt_len;
+    assert!((1..1024).contains(&grown), "the history of 8 MB grew by {grown} bytes");
+    assert_eq!(written("past-past0001.log"), past_written);
+    assert!(!history.join("past-past0000.log").exists(), "the history that was gone was written from nothing");
+    let one = std::fs::metadata(dir.join("sessions.json")).unwrap();
+    assert_eq!((one.len(), one.modified().unwrap()), (one_len, one_written), "sessions.json was written");
 }
