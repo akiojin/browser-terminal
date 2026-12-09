@@ -2077,5 +2077,38 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   }
 }
 
+// --- the search goes on into older history (Issue #140 B4; BT-009 FR-15) ----------
+{
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { findOlderView: typeof findOlderView === \"undefined\" ? null : findOlderView };")();
+  ok(h.findOlderView, "find older: findOlderView is there");
+  if (h.findOlderView) {
+    const at = { needle: "text", oldest: 0, from: 3 * 1048576, lines: 5000, limit: 200000, seeking: false, outcome: "", updating: false };
+    const view = (more) => h.findOlderView(Object.assign({}, at, more));
+    let v = view({});
+    ok(v.show && v.press && v.label === "Search older" && v.note === "", "find older: a text, and older history on the server: the button");
+    eq(view({ needle: "" }).show, false, "find older: nothing to search for: no button");
+    eq(view({ oldest: null }).show, false, "find older: a server that does not say: no button");
+    eq(view({ oldest: 3 * 1048576 }).show, false, "find older: nothing older: no button");
+    eq(view({ from: null }).show, false, "find older: the first line's place not known: no button");
+    eq(view({ lines: 200000 }).show, false, "find older: the page holds all it can: no button");
+    eq(view({ updating: true }).show, false, "find older: the server is being updated: no button");
+    v = view({ seeking: true });
+    ok(v.show && v.press && v.label === "Stop", "find older: while it searches the button stops it");
+    ok(/Searching older history/.test(v.note) && /3\.0 MB/.test(v.note), "find older: ... and the note says how much is left: " + v.note);
+    v = view({ seeking: true, lines: 200000, from: null });
+    ok(v.show && v.label === "Stop", "find older: ... whatever the state of the history");
+    v = view({ outcome: "start", oldest: 0, from: 0 });
+    ok(!v.show && /first output/.test(v.note) && /Not found/.test(v.note), "find older: the first output reached: said: " + v.note);
+    v = view({ outcome: "limit", lines: 200000, from: null });
+    ok(!v.show && /200,000/.test(v.note) && /Not found/.test(v.note), "find older: the limit reached: said: " + v.note);
+    v = view({ outcome: "failed" });
+    ok(v.show && /could not be loaded/.test(v.note), "find older: a load that failed: said, and the button is there to go on");
+    eq(view({ outcome: "stopped" }).note, "", "find older: stopped: nothing to say");
+    eq(view({ outcome: "start", needle: "" }).note, "", "find older: no text: no note");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
