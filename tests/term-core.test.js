@@ -1835,5 +1835,56 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   }
 }
 
+// --- "Copy history" (Issue #140 B2; BT-009 FR-13) ------------------------------
+// The text of everything a screen holds — the history and the screen —
+// read from the rows' data, a wrapped line as the one line it is.
+{
+  const has = typeof TermCore.prototype.historyText === "function";
+  ok(has, "copy history: TermCore.historyText is there");
+  if (has) {
+    let t = new TermCore(10, 3);
+    for (let i = 1; i <= 6; i++) t.feed("line-" + i + "\r\n");
+    eq(t.historyText().replace(/\n+$/, ""), "line-1\nline-2\nline-3\nline-4\nline-5\nline-6", "copy history: the history and the screen, in order");
+    t = new TermCore(10, 4);
+    t.feed("0123456789abc\r\nnext\r\n");
+    eq(t.historyText().replace(/\n+$/, ""), "0123456789abc\nnext", "copy history: a wrapped line is one line");
+    eq(t.screenText().replace(/\n+$/, ""), "0123456789\nabc\nnext", "copy history: (the screen's own text is the rows as they are)");
+    t = new TermCore(10, 3);
+    t.feed("aaaa bbbb cccc\r\n");
+    for (let i = 0; i < 6; i++) t.feed("\r\n");
+    eq(t.historyText().replace(/\n+$/, ""), "aaaa bbbb cccc", "copy history: a space right before the wrap stays, also from the history");
+    t = new TermCore(5, 4);
+    t.feed("abcd日本\r\n");
+    eq(t.historyText().replace(/\n+$/, ""), "abcd日本", "copy history: the cell a wide character left over at the wrap is no text");
+    t = new TermCore(20, 4);
+    t.feed("text   \r\n\x1b[41m   \x1b[0m\r\nend\r\n");
+    eq(t.historyText().replace(/\n+$/, ""), "text\n\nend", "copy history: no blanks after a line's last character");
+    t = new TermCore(10, 3);
+    for (let i = 1; i <= 5; i++) t.feed("old-" + i + "\r\n");
+    t.feed("\x1b[?1049h\x1b[2J\x1b[1;1Hprogram");
+    eq(t.historyText().replace(/\n+$/, ""), t.scrollbackText() + "\nprogram", "copy history: under a full-screen program, the history and the program's screen");
+    t = new TermCore(10, 3);
+    t.feed("0123456789abc\r\n");
+    for (let i = 0; i < 6; i++) t.feed("\r\n");
+    t.resize(6, 3);
+    eq(t.historyText().replace(/\n+$/, ""), "012345\nabc", "copy history: a row cut off by a narrower window is copied as it is shown");
+    eq(new TermCore(10, 3).historyText().replace(/\n+$/, ""), "", "copy history: nothing printed, nothing copied");
+  }
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { historyCopyNote: typeof historyCopyNote === \"undefined\" ? null : historyCopyNote };")();
+  ok(h.historyCopyNote, "copy history: historyCopyNote is there");
+  if (h.historyCopyNote) {
+    eq(h.historyCopyNote({ dropped: 0, unloaded: null }), "", "copy history: everything was copied, nothing to say");
+    eq(h.historyCopyNote({ dropped: 0, unloaded: 0 }), "", "copy history: ... also when the server says there is nothing older");
+    const dropped = h.historyCopyNote({ dropped: 12345, unloaded: null });
+    ok(/12,345/.test(dropped) && /Not in the copy/.test(dropped), "copy history: the lines the page no longer holds are said: " + dropped);
+    const unloaded = h.historyCopyNote({ dropped: 0, unloaded: 3 * 1048576 });
+    ok(/3\.0 MB/.test(unloaded) && /Not in the copy/.test(unloaded) && /not loaded/.test(unloaded), "copy history: the history that is not loaded is said, with its size: " + unloaded);
+    const both = h.historyCopyNote({ dropped: 7, unloaded: 2048 });
+    ok(/\b7\b/.test(both) && /2 KB/.test(both), "copy history: both are said: " + both);
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
