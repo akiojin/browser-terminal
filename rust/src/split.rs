@@ -252,6 +252,12 @@ fn read_marks(path: &Path) -> Vec<Mark> {
 /// line further back — but not further than this.
 pub const OLDER_PART_MOST: u64 = 16 * 1024 * 1024;
 
+/// The longest sequence entering an alt screen that an older part gives
+/// (a CSI may hold any number of bytes before its final one, and an
+/// entry is not cut): a span with a longer one is left out, as a span
+/// that ended without a kept screen is.
+pub const OLDER_ENTRY_MOST: u64 = 4096;
+
 /// An older part of an open tab's history, for a page that asks for it
 /// (Issue #140).
 #[derive(Debug, PartialEq, Eq)]
@@ -402,7 +408,20 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         // The alt-screen spans that ended — with how much of each is given
         // (the last screen a marker kept: no more than `cap`, and its entry)
         // — and where the part may begin.
-        let mut spans: Vec<(u64, u64, u64, Option<u64>)> = Vec::new();
+        // (A kept span: where its entry ends, and where what is kept of
+        // it ends. An entry is a CSI: it ends at its first final byte.)
+        let mut spans: Vec<(u64, u64, u64, Option<(u64, u64)>)> = Vec::new();
+        let kept_span = |entry: u64, exit: u64, keep_at: u64, slice: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, OlderError>| -> Result<(u64, u64, u64, Option<(u64, u64)>), OlderError> {
+            let head = slice(entry, keep_at.min(entry + OLDER_ENTRY_MOST))?;
+            Ok(match head.iter().skip(2).position(|b| (0x40..=0x7e).contains(b)) {
+                Some(i) => {
+                    let entry_len = i as u64 + 3;
+                    (entry, exit, (exit - entry).min(entry_len + cap as u64 + 64), Some((entry + entry_len, keep_at)))
+                }
+                // An entry longer than one may be: nothing of the span.
+                None => (entry, exit, 0, None),
+            })
+        };
         let mut entered = None;
         for seen in walk.seen() {
             match seen.what {
@@ -411,8 +430,10 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
                     if let Some(entry) = entered.take() {
                         let end_from = seen.at.saturating_sub(keep.len() as u64 + 256).max(entry);
                         let end = slice(end_from, seen.at)?;
-                        let kept = end.windows(keep.len()).rposition(|w| w == keep).map(|at| end_from + at as u64);
-                        spans.push((entry, seen.at, if kept.is_some() { (seen.at - entry).min(cap as u64 + 64) } else { 0 }, kept));
+                        match end.windows(keep.len()).rposition(|w| w == keep) {
+                            Some(at) => spans.push(kept_span(entry, seen.at, end_from + at as u64, &mut slice)?),
+                            None => spans.push((entry, seen.at, 0, None)),
+                        }
                     }
                 }
                 _ => {}
@@ -422,7 +443,7 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         // it is given as a replay gives one — its entry and its end, no
         // more than is kept — and counted so.
         if let Some(entry) = entered {
-            spans.push((entry, before, (before - entry).min(cap as u64 + 64), Some(before)));
+            spans.push(kept_span(entry, before, before, &mut slice)?);
         }
         // Less than was asked for, and not from the history's first byte:
         // a span that no mark told of lay in what was read. Further back.
@@ -477,20 +498,7 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         // entry and its end, as a replay gives it. (The span is read
         // through for where its end may begin, and is not held: it may
         // be far larger than an answer.)
-        if let Some(keep_at) = kept {
-            // (The entry is a CSI: it ends at its first final byte,
-            // however many bytes come before that.)
-            let mut entry_end = keep_at.min(entry + 2);
-            while entry_end < keep_at {
-                let piece = slice(entry_end, keep_at.min(entry_end + 256))?;
-                match piece.iter().position(|b| (0x40..=0x7e).contains(b)) {
-                    Some(i) => {
-                        entry_end += i as u64 + 1;
-                        break;
-                    }
-                    None => entry_end += piece.len() as u64,
-                }
-            }
+        if let Some((entry_end, keep_at)) = kept {
             let mut finder = crate::scrollback::KeptTail::new(entry as usize, entry_end as usize, keep_at as usize, cap);
             let mut pos = entry;
             while pos < keep_at && !finder.done() {
@@ -2193,6 +2201,41 @@ mod tests {
         let middle = &part.bytes[first.len()..part.bytes.len() - after.len()];
         assert!(middle.starts_with(&entry), "{:?}", String::from_utf8_lossy(&middle[..120.min(middle.len())]));
         assert!(middle[entry.len()..].starts_with(b"\x1b[3;9H") && middle.ends_with(&marker));
+    }
+
+    /// An entry may be longer than an answer (megabytes of intermediate
+    /// bytes): such a span is left out of an older part, as one that
+    /// ended without a kept screen is — ended or not. (The history holds
+    /// it, and a download gives it.)
+    #[test]
+    fn a_span_whose_entry_is_longer_than_an_entry_may_be_is_left_out() {
+        let entry = [&b"\x1b[?1049"[..], &vec![b' '; 2 * MIB as usize][..], b"h"].concat();
+        let first = lines(100 * 1024, "first");
+        let after = lines(1024, "after");
+        for ended in [true, false] {
+            let dir = TempDir::new();
+            let span = [&entry[..], b"\x1b[H\x1b[2J\x1b[3;9Hworking "].concat();
+            let (mut w, _) = writer(&dir);
+            let mut history = crate::scrollback::History::default();
+            history.keep_unsaved(true);
+            history.push(&first, 256 * 1024);
+            history.push(&span, 256 * 1024);
+            let mut all = [&first[..], &span[..]].concat();
+            if ended {
+                let marker = crate::restore::restore_suffix(&all);
+                history.append_marker(&marker);
+                history.push(&after, 256 * 1024);
+                all = [&all[..], &marker[..], &after[..]].concat();
+            }
+            let mut o = open("a", history.base() as u64, 0, &all);
+            o.marks = history.take_marks();
+            w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            let part = older(&dir, all.len() as u64, MIB).unwrap();
+            assert!(part.bytes.len() < 2 * MIB as usize, "ended={ended}: {} bytes", part.bytes.len());
+            assert!(!part.bytes.is_empty(), "ended={ended}");
+            assert!(!part.bytes.windows(8).any(|w| w == b"\x1b[?1049 "), "ended={ended}: the entry is not in it");
+            assert!(part.bytes.ends_with(if ended { &after[after.len() - 16..] } else { &first[first.len() - 16..] }), "ended={ended}");
+        }
     }
 
     /// A record of the marks that was cut short (the product ended in
