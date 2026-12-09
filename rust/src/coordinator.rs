@@ -3863,6 +3863,57 @@ mod tests {
         std::fs::remove_dir_all(blocked).unwrap();
     }
 
+    /// AC-5 with BT-003 FR-45: the final save is the histories as well as
+    /// the index. One history that cannot be written is a final save that
+    /// failed — the index went through, and still no shell is ended — and
+    /// once it can be written, the final save brings all of it.
+    #[test]
+    fn a_final_save_whose_history_cannot_be_written_is_a_failed_final_save() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let mut a = rig.attach_new();
+        let mut b = rig.attach_new();
+        p.disk.flush();
+        rig.output(0, b"PS> not on disk yet\r\n");
+        rig.output(1, b"PS> the other one\r\n");
+        // A directory sits where the first session's history file is.
+        let file = split::history_dir(&p.store()).join(format!("open-{}.log", a.session()));
+        let away = file.with_extension("log.away");
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        (a.drain(), b.drain());
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
+        assert!(!rig.core.updating_flag().load(Ordering::Acquire));
+        assert_eq!(a.drain(), [Outbound::Text(RESUMED_MSG.into())]);
+        assert!(rig.ops(0, 0).is_empty() && rig.ops(1, 0).is_empty(), "a shell was touched");
+        assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
+        // Still in the way: still a failure, however often it is tried.
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
+
+        // Out of the way: the save goes through, with everything.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
+        rig.emit(0, PtyEvent::Exited);
+        rig.emit(1, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        let stored = store::read_store(&p.store());
+        assert!(stored.problems.is_empty(), "{:?}", stored.problems);
+        let held: Vec<String> = stored.plan.sessions.iter().map(|s| String::from_utf8_lossy(&s.scrollback).into_owned()).collect();
+        assert!(held[0].contains("PS> not on disk yet\r\n") && held[1].contains("PS> the other one\r\n"), "{held:?}");
+    }
+
     /// AC-8: with nothing alive there is nothing to confirm — but the same
     /// comparison is made, so a session born in between asks.
     #[test]

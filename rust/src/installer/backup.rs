@@ -1,12 +1,20 @@
 //! A copy of the store outside the config directory (BT-007 FR-10, 3;
-//! FR-18): `sessions.json` and its `.bak`, as they are, before the Node
-//! version is stopped — and before going back to it.
+//! FR-18; FR-21): every file of it, as it is, before the Node version is
+//! stopped, before going back to it, and before another version of this
+//! product takes over.
+//!
+//! The store is `sessions.json` and its `.bak` (format 1: what the Node
+//! version writes, and what this product started from) and, since BT-003
+//! version 10, `sessions.index.json`, its `.bak` and the files of
+//! `history/`. A copy without the index and the histories would hold the
+//! sessions as they were when this product first started here, and none
+//! of what was saved since.
 //!
 //! The copy goes into a directory of its own that this call creates: an
 //! earlier copy is never written over, and nothing is written into the
 //! config directory (FR-17).
 
-use crate::store;
+use crate::{split, store};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -38,8 +46,22 @@ impl std::fmt::Display for BackupError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backup {
     pub dir: PathBuf,
-    /// The copies, by file name. Empty: there was no store to copy.
+    /// The copies, by their path in `dir` (`/` between the parts). Empty:
+    /// there was no store to copy.
     pub files: Vec<String>,
+}
+
+impl Backup {
+    /// What was copied, in a line: the files by name, the histories by
+    /// their number (there is one for every session, open or past).
+    pub fn summary(&self) -> String {
+        let (histories, others): (Vec<&String>, Vec<&String>) = self.files.iter().partition(|name| name.contains('/'));
+        let mut parts: Vec<String> = others.into_iter().cloned().collect();
+        if !histories.is_empty() {
+            parts.push(format!("{} history file(s)", histories.len()));
+        }
+        parts.join(", ")
+    }
 }
 
 /// `path` with everything that exists of it resolved (links, case, short
@@ -86,8 +108,63 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-/// Copy the store of `config_dir` and its `.bak` into the new directory
-/// `into`. Each copy is flushed and read back against its original.
+/// The files of the store of `config_dir` that are there: each with its
+/// name in a copy (`/` between the parts). Of `history/` the files in it
+/// — a directory or a link there is not a history, and is not followed.
+fn store_files(config_dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let store = store::store_path(config_dir);
+    let mut files = Vec::new();
+    for original in [store.clone(), store::backup_path(&store), split::index_path(&store), split::index_backup_path(&store)] {
+        if original.is_file() {
+            let name = original.file_name().expect("the store has a name").to_string_lossy().into_owned();
+            files.push((original, name));
+        }
+    }
+    let history = split::history_dir(&store);
+    let entries = match fs::read_dir(&history) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(files),
+        Err(e) => return Err(e),
+    };
+    let dir = history.file_name().expect("the history directory has a name").to_string_lossy().into_owned();
+    let mut histories = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            histories.push((entry.path(), format!("{dir}/{}", entry.file_name().to_string_lossy())));
+        }
+    }
+    histories.sort();
+    files.extend(histories);
+    Ok(files)
+}
+
+/// The stamp of the store of `config_dir` — what [`super::quiet`] waits
+/// on: when any file of it was last written, and how long they are
+/// together. `None` in it: there is no store. A save of the split layout
+/// may write nothing but a history file; one that is replaced, added or
+/// removed changes the length, the time, or both.
+pub fn stamp(config_dir: &Path) -> io::Result<super::quiet::Stamp> {
+    let mut seen: Option<(std::time::SystemTime, u64)> = None;
+    for (file, _) in store_files(config_dir)? {
+        let meta = match fs::metadata(&file) {
+            Ok(meta) => meta,
+            // (Gone between the listing and here: the next look differs.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let (written, len) = (meta.modified()?, meta.len());
+        seen = Some(match seen {
+            Some((latest, total)) => (latest.max(written), total + len),
+            None => (written, len),
+        });
+    }
+    Ok(super::quiet::Stamp(seen))
+}
+
+/// Copy the store of `config_dir` — every file of it — into the new
+/// directory `into`. Each copy is flushed and read back against its
+/// original.
 pub fn take(config_dir: &Path, into: &Path) -> Result<Backup, BackupError> {
     let io = |what: &'static str, path: &Path| {
         let path = path.to_path_buf();
@@ -108,21 +185,19 @@ pub fn take(config_dir: &Path, into: &Path) -> Result<Backup, BackupError> {
         Err(e) => return Err(io("cannot look into", into)(e)),
     }
 
-    let store = store::store_path(config_dir);
     let mut files = Vec::new();
-    for original in [store.clone(), store::backup_path(&store)] {
-        if !original.is_file() {
-            continue;
+    for (original, name) in store_files(config_dir).map_err(io("cannot look into the store of", config_dir))? {
+        let copy = name.split('/').fold(into.to_path_buf(), |path, part| path.join(part));
+        if let Some(parent) = copy.parent() {
+            fs::create_dir_all(parent).map_err(io("cannot create", parent))?;
         }
-        let name = original.file_name().expect("the store has a name").to_owned();
-        let copy = into.join(&name);
         fs::copy(&original, &copy).map_err(io("cannot copy", &original))?;
         // (Flushing takes a handle that may write.)
         fs::OpenOptions::new().write(true).open(&copy).and_then(|file| file.sync_all()).map_err(io("cannot flush", &copy))?;
         if !same_bytes(&original, &copy).map_err(io("cannot read back", &copy))? {
             return Err(BackupError::Differs(copy));
         }
-        files.push(name.to_string_lossy().into_owned());
+        files.push(name);
     }
     Ok(Backup { dir: into.to_path_buf(), files })
 }
@@ -168,6 +243,223 @@ mod tests {
             ]
         );
         assert_eq!(listing(&config), before, "the config directory is as it was");
+    }
+
+    /// A config directory whose store was written by the product in the
+    /// split layout (BT-003 FR-43), after it started from a `sessions.json`
+    /// of format 1: two open tabs, one past session, saved twice (so that
+    /// the index has a `.bak` and one history was appended to).
+    fn config_with_split_store(root: &Path) -> PathBuf {
+        use crate::split::{OpenSave, Snapshot, V1Stamp, Writer};
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        let config = root.join("設定 split");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.toml"), "port = 1\n").unwrap();
+        let one = br#"{"version":1,"sessions":[],"past_sessions":[]}"#;
+        fs::write(config.join("sessions.json"), one).unwrap();
+        let stamp = V1Stamp::of(one, &fs::metadata(config.join("sessions.json")).unwrap());
+        let open = |id: &str, from: u64, bytes: &[u8]| OpenSave {
+            id: id.into(),
+            name: format!("tab {id}"),
+            user_name: None,
+            cwd: String::new(),
+            created_at: "2026-12-05T09:00:00.000+09:00".into(),
+            alive: true,
+            start: 0,
+            from,
+            bytes: bytes.to_vec(),
+            alt_entry: None,
+            held_end: None,
+        };
+        let past = Arc::new(store::PastRecord {
+            id: "cccc3333".into(),
+            name: "closed".into(),
+            user_name: None,
+            cwd: String::new(),
+            created_at: "2026-12-04T09:00:00.000+09:00".into(),
+            last_active_at: None,
+            closed_at: "2026-12-05T10:00:00.000+09:00".into(),
+            scrollback: b"PS> closed long ago\r\n".to_vec(),
+        });
+        let mut writer = Writer::new(&store::store_path(&config), Some(stamp), Arc::new(AtomicU64::new(0)));
+        writer.save(&Snapshot { open: vec![open("aaaa1111", 0, b"PS> one\r\n"), open("bbbb2222", 0, b"\x1b[?1049hfull screen")], past: vec![past.clone()] }).unwrap();
+        writer.save(&Snapshot { open: vec![open("aaaa1111", 9, b"PS> two\r\n"), open("bbbb2222", 20, b"")], past: vec![past] }).unwrap();
+        config
+    }
+
+    /// Every file below `dir`, by its path from there (`/` between the
+    /// parts), with its bytes.
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).unwrap().map(|entry| entry.unwrap()) {
+                let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+                if entry.path().is_dir() {
+                    walk(&entry.path(), &format!("{name}/"), out);
+                } else {
+                    out.push((name, fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out);
+        out.sort();
+        out
+    }
+
+    /// BT-007 FR-10, FR-18, FR-21 with BT-003 FR-43: the store is the
+    /// index, its `.bak` and the history files as well. All of it is in
+    /// the copy — and the copy, put where a store goes, is read as the
+    /// sessions and histories the store held.
+    #[test]
+    fn the_index_and_the_histories_are_copied_and_the_copy_restores_the_sessions() {
+        let root = Scratch::new("backup-split");
+        let config = config_with_split_store(root.path());
+        let before = tree(&config);
+        let held = store::read_store(&store::store_path(&config));
+        assert_eq!(held.plan.sessions.len(), 2);
+        let into = root.path().join("控え").join("before-upgrade");
+
+        let backup = take(&config, &into).unwrap();
+        assert_eq!(
+            backup.files,
+            ["sessions.json", "sessions.index.json", "sessions.index.json.bak", "history/open-aaaa1111.log", "history/open-bbbb2222.log", "history/past-cccc3333.log"]
+        );
+        // Byte for byte what the config directory holds of the store —
+        // and nothing else of it (the config is not a part of the store).
+        let store_files: Vec<_> = before.iter().filter(|(name, _)| name != "config.toml").cloned().collect();
+        assert_eq!(tree(&into), store_files);
+        assert_eq!(tree(&config), before, "the config directory is as it was");
+
+        // Put back: the files of the copy, in a config directory that has
+        // no store. What is read there is what the store held.
+        let restored = root.path().join("戻した先");
+        for (name, bytes) in tree(&into) {
+            let path = restored.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let read = store::read_store(&store::store_path(&restored));
+        assert!(read.failure.is_none() && read.problems.is_empty(), "{:?} {:?}", read.failure, read.problems);
+        assert_eq!(read.layout, store::Layout::Split, "the copy was read as a store of format 1");
+        let history = |reading: &store::StoreReading| reading.plan.sessions.iter().map(|s| (s.id.clone(), s.name.clone(), s.scrollback.clone())).collect::<Vec<_>>();
+        assert_eq!(history(&read), history(&held));
+        assert_eq!(history(&read)[0].2, b"PS> one\r\nPS> two\r\n");
+        assert_eq!(read.plan.past.iter().map(|p| (p.id.as_str(), p.scrollback.as_slice())).collect::<Vec<_>>(), [("cccc3333", &b"PS> closed long ago\r\n"[..])]);
+    }
+
+    /// A history file that is not one of a session's (`history/` holds
+    /// nothing else, but anything may be put there) is not followed out of
+    /// the config directory, and a directory there is not copied.
+    #[test]
+    fn of_history_only_the_files_in_it_are_copied() {
+        let root = Scratch::new("backup-history");
+        let config = config_with_split_store(root.path());
+        fs::create_dir(config.join("history").join("a directory")).unwrap();
+        fs::write(config.join("history").join("a directory").join("inside"), b"x").unwrap();
+        let backup = take(&config, &root.path().join("copy")).unwrap();
+        assert_eq!(backup.files.iter().filter(|name| name.starts_with("history/")).count(), 3, "{:?}", backup.files);
+        assert!(!root.path().join("copy").join("history").join("a directory").exists());
+    }
+
+    /// The stamp the installer waits on (FR-10, 2) is of the whole store:
+    /// a save that only appends to a history file changes it.
+    #[test]
+    fn the_stamp_of_the_store_changes_with_any_file_of_it() {
+        let root = Scratch::new("backup-stamp");
+        let config = config_with_split_store(root.path());
+        let first = stamp(&config).unwrap();
+        assert_eq!(stamp(&config).unwrap(), first);
+        let mut file = fs::OpenOptions::new().append(true).open(config.join("history").join("open-aaaa1111.log")).unwrap();
+        std::io::Write::write_all(&mut file, b"more").unwrap();
+        drop(file);
+        let second = stamp(&config).unwrap();
+        assert_ne!(second, first, "an append to a history file was not seen");
+        fs::remove_file(config.join("history").join("past-cccc3333.log")).unwrap();
+        assert_ne!(stamp(&config).unwrap(), second, "a history file that went away was not seen");
+        // No store at all: a stamp as well, and the same one each time.
+        let empty = root.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(stamp(&empty).unwrap(), stamp(&empty).unwrap());
+        assert_eq!(stamp(&empty).unwrap(), crate::installer::quiet::Stamp(None));
+    }
+
+    /// How long the copy of a large store takes, and how much it holds
+    /// (Issue #124). Not a check: it prints. `BT_BACKUP_MB` is the size of
+    /// the histories (100 by default), in eight open tabs — one holding
+    /// nine tenths of it — and 400 past sessions.
+    #[test]
+    #[ignore = "a measurement: cargo test --release --lib -- --ignored the_copy_of_a_large_store --nocapture"]
+    fn the_copy_of_a_large_store() {
+        use crate::split::{OpenSave, Snapshot, Writer};
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        use std::time::Instant;
+        let mb: usize = std::env::var("BT_BACKUP_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(100);
+        let root = Scratch::new("backup-large");
+        let config = root.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let total = mb * 1024 * 1024;
+        let line = b"PS> a line of output that is about as long as lines are, and no longer\r\n";
+        let filled = |len: usize| line.iter().copied().cycle().take(len).collect::<Vec<u8>>();
+        let open = |i: usize, len: usize| OpenSave {
+            id: format!("open{i:04}"),
+            name: format!("tab {i}"),
+            user_name: None,
+            cwd: String::new(),
+            created_at: String::new(),
+            alive: true,
+            start: 0,
+            from: 0,
+            bytes: filled(len),
+            alt_entry: None,
+            held_end: None,
+        };
+        let past = |i: usize, len: usize| {
+            Arc::new(store::PastRecord {
+                id: format!("past{i:04}"),
+                name: format!("closed {i}"),
+                user_name: None,
+                cwd: String::new(),
+                created_at: String::new(),
+                last_active_at: None,
+                closed_at: "2026-12-05T10:00:00.000+09:00".into(),
+                scrollback: filled(len),
+            })
+        };
+        let small = total / 10 / 407;
+        let snapshot = Snapshot {
+            open: (0..8).map(|i| open(i, if i == 0 { total - total / 10 } else { small })).collect(),
+            past: (0..400).map(|i| past(i, small)).collect(),
+        };
+        let mut writer = Writer::new(&store::store_path(&config), None, Arc::new(AtomicU64::new(0)));
+        writer.save(&snapshot).unwrap();
+        writer.save(&Snapshot { open: snapshot.open.iter().map(|o| OpenSave { from: o.bytes.len() as u64, bytes: Vec::new(), ..o.clone() }).collect(), past: snapshot.past.clone() }).unwrap();
+        drop(snapshot);
+
+        let size = |dir: &Path| tree(dir).iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>();
+        let stamped = Instant::now();
+        let first = stamp(&config).unwrap();
+        let stamp_ms = stamped.elapsed().as_secs_f64() * 1000.0;
+        let mut runs = Vec::new();
+        for run in 0..3 {
+            let into = root.path().join(format!("copy-{run}"));
+            let started = Instant::now();
+            let backup = take(&config, &into).unwrap();
+            runs.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(backup.files.len(), 2 + 408);
+            assert_eq!(size(&into), size(&config));
+        }
+        assert_eq!(stamp(&config).unwrap(), first);
+        println!(
+            "the copy of a store of {mb} MB of history (8 open tabs, 400 past sessions, {} files, {:.1} MB): {:.0} / {:.0} / {:.0} ms; one look at its stamp: {stamp_ms:.1} ms; the copy holds {:.1} MB",
+            2 + 408,
+            size(&config) as f64 / 1048576.0,
+            runs[0],
+            runs[1],
+            runs[2],
+            size(&root.path().join("copy-0")) as f64 / 1048576.0
+        );
     }
 
     #[test]

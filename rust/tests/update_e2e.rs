@@ -684,24 +684,71 @@ impl World {
         (host, sessions)
     }
 
+    /// The files of the store (BT-003 FR-43): the index, its `.bak`, and
+    /// every file of `history/` — each with its length and when it was
+    /// written.
+    fn store_stamp(&self) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
+        let mut files: Vec<PathBuf> = ["sessions.index.json", "sessions.index.json.bak", "sessions.index.json.tmp"].iter().map(|name| self.config_dir.join(name)).collect();
+        if let Ok(entries) = fs::read_dir(self.config_dir.join("history")) {
+            files.extend(entries.map(|entry| entry.unwrap().path()));
+        }
+        files.sort();
+        files
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok().map(|m| (path.strip_prefix(&self.config_dir).unwrap().display().to_string(), m.len(), m.modified().ok())))
+            .collect()
+    }
+
     /// The sessions as the store holds them: id → the history's bytes.
-    /// Read once the store has stood still for a moment (a save that is
-    /// under way replaces the file when it is whole).
+    /// Read once the store — the index and every history file — has stood
+    /// still for a moment (a save that is under way appends to the history
+    /// files and replaces the index when it is whole).
+    ///
+    /// Read here from the files as BT-003 FR-43 describes them, not with
+    /// the product's reader: the index names, for each session, its
+    /// history file and the part `start..end` of the session's output
+    /// that is its history; the file begins with `BTHIST1\n` and the
+    /// offset (eight bytes, little-endian) of its first byte in that
+    /// output. A session whose file is missing, is not a history file or
+    /// is shorter than the index says fails the test: nothing is read as
+    /// "empty".
     fn stored(&self) -> BTreeMap<String, Vec<u8>> {
-        let file = self.config_dir.join("sessions.json");
-        let stamp = || fs::metadata(&file).ok().map(|m| (m.len(), m.modified().ok()));
-        let (mut seen, mut since) = (stamp(), Instant::now());
+        let (mut seen, mut since) = (self.store_stamp(), Instant::now());
         while since.elapsed() < Duration::from_millis(2500) {
             std::thread::sleep(Duration::from_millis(100));
-            let now = stamp();
+            let now = self.store_stamp();
             if now != seen {
                 (seen, since) = (now, Instant::now());
             }
         }
-        let store: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        let decode = |text: &Value| base64::engine::general_purpose::STANDARD.decode(text.as_str().unwrap()).unwrap();
-        assert_eq!(store["past_sessions"].as_array().map_or(0, Vec::len), 0, "a tab became a past session");
-        store["sessions"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap().to_string(), decode(&s["scrollback"]))).collect()
+        let index: Value = serde_json::from_slice(&fs::read(self.config_dir.join("sessions.index.json")).unwrap()).unwrap();
+        assert_eq!(index["version"], 2, "{index}");
+        assert_eq!(index["past_sessions"].as_array().map_or(0, Vec::len), 0, "a tab became a past session");
+        index["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let id = s["id"].as_str().unwrap().to_string();
+                let history = &s["history"];
+                let (start, end) = (history["start"].as_u64().unwrap(), history["end"].as_u64().unwrap());
+                let name = history["file"].as_str().unwrap();
+                assert_eq!(name, format!("open-{id}.log"), "{id}: the history file's name");
+                let file = fs::read(self.config_dir.join("history").join(name)).unwrap_or_else(|e| panic!("{id}: the history file {name} cannot be read: {e}"));
+                assert!(file.len() >= 16 && &file[..8] == b"BTHIST1\n", "{id}: {name} is not a history file");
+                let origin = u64::from_le_bytes(file[8..16].try_into().unwrap());
+                let held = &file[16..];
+                assert!(origin <= start && start <= end, "{id}: the index says {start}..{end} of a file that begins at {origin}");
+                assert!(end - origin <= held.len() as u64, "{id}: the index says {start}..{end}; {name} holds {} bytes from {origin}", held.len());
+                (id, held[(start - origin) as usize..(end - origin) as usize].to_vec())
+            })
+            .collect()
+    }
+
+    /// The names of the history files the index gives the open sessions.
+    fn history_files(&self) -> Vec<String> {
+        let index: Value = serde_json::from_slice(&fs::read(self.config_dir.join("sessions.index.json")).unwrap()).unwrap();
+        index["sessions"].as_array().unwrap().iter().map(|s| Path::new("history").join(s["history"]["file"].as_str().unwrap()).display().to_string()).collect()
     }
 
     /// Start a program in a session: its shell has a child from now on.
@@ -1257,6 +1304,12 @@ fn tabs_stay_open_across_an_update(apply: &[&str], notice_ms: &str) {
         }
         write!(file, "],\n\"past_sessions\": []\n}}\n").unwrap();
     }
+    // (The store of format 1 the old version starts from. It is read once
+    // and stays as it is — BT-003 FR-46: its length, time and content are
+    // compared at the end.)
+    let planted = world.config_dir.join("sessions.json");
+    let planted_stamp = |file: &Path| (fs::metadata(file).unwrap().len(), fs::metadata(file).unwrap().modified().unwrap(), sha256_hex(&fs::read(file).unwrap()));
+    let planted_before = planted_stamp(&planted);
     let mut host = world.start_host(&[("BT_DEBUG_UPDATE_NOTICE_MS", notice_ms)]);
     wait_for("the old version to serve the restored tabs", Duration::from_secs(300), || {
         world.who().is_some_and(|(version, _)| version == OLD) && world.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
@@ -1330,6 +1383,7 @@ fn tabs_stay_open_across_an_update(apply: &[&str], notice_ms: &str) {
         let added = String::from_utf8_lossy(&holds[held.len()..]).into_owned();
         assert_eq!(added.matches("session restored after restart").count(), 1, "{id}: {added:?}");
     }
+    assert_eq!(planted_stamp(&planted), planted_before, "sessions.json was written");
     // …and on the page, for the tab of ordinary lines: the replay holds
     // its first line, its last line, and what was typed before the update.
     let page = world.attach("plain001");
@@ -1511,10 +1565,24 @@ fn start_candidate_with(world: &World, run_id: &str, sha256: &str, stderr: Stdio
 /// session". A damaged store is reported as a plan and left where it is.
 /// Killed before the commit, it leaves a store the current version
 /// restores from, one marker per session.
+///
+/// The store is every file of it (BT-003 FR-43, FR-46): the index and its
+/// `.bak`, the history files, and the `sessions.json` the host started
+/// from, which stays as it was. A `sessions.json` written after the index
+/// — the store a start would read, setting the index aside — is a plan as
+/// well: nothing is set aside on trial.
 #[test]
 fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     let world = World::new();
-    // Two saved sessions, left by a host that was killed.
+    // The host starts from a store of format 1 (one past session)…
+    let planted = format!(
+        "{}\n",
+        json!({ "version": 1, "sessions": [], "past_sessions": [{ "id": "old00001", "name": "old", "user_name": null, "cwd": null,
+            "created_at": "2026-12-01T00:00:00.000+09:00", "last_active_at": null, "closed_at": chrono::Utc::now().to_rfc3339(),
+            "scrollback": base64::engine::general_purpose::STANDARD.encode(b"PS> long ago\r\n") }] })
+    );
+    fs::write(world.config_dir.join("sessions.json"), &planted).unwrap();
+    // …and leaves two saved sessions: it was killed.
     let (mut host, before) = world.host_with_two_tabs(&[]);
     std::thread::sleep(Duration::from_millis(1500)); // the delayed save
     kill_product(world.who().unwrap().1);
@@ -1524,8 +1592,29 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     fs::create_dir_all(layout::product_path(&world.install, Slot::B).parent().unwrap()).unwrap();
     place_product(&layout::product_path(&world.install, Slot::B), &binary);
 
+    // The host wrote the store: the index (which says what it took over
+    // from), a history file for each of the two tabs and for the past
+    // session, each holding what its session put out — and `sessions.json`
+    // is the file it was.
     let files = world.config_files();
-    assert!(files.contains_key("sessions.json"));
+    assert_eq!(files.get("sessions.json").map(Vec::as_slice), Some(planted.as_bytes()), "sessions.json was written");
+    let index: Value = serde_json::from_slice(files.get("sessions.index.json").expect("the host wrote no index")).unwrap();
+    assert_eq!((index["version"].as_u64(), index["migrated_from"]["len"].as_u64()), (Some(2), Some(planted.len() as u64)), "{index}");
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+    let listed = sorted(before.iter().map(|(id, _, _)| id.clone()).collect());
+    assert_eq!(sorted(index["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect()), listed);
+    assert!(files.contains_key("history/"), "{:?}", files.keys().collect::<Vec<_>>());
+    let history_files = world.history_files();
+    assert_eq!(history_files.len(), 2);
+    for (file, typed) in history_files.iter().zip(["cargo build", "tail -f log"]) {
+        let held = files.get(file).unwrap_or_else(|| panic!("the host wrote no {file}"));
+        assert!(held.starts_with(b"BTHIST1\n") && String::from_utf8_lossy(held).contains(typed), "{file} does not hold {typed:?}");
+    }
+    let past_file = Path::new("history").join("past-old00001.log").display().to_string();
+    assert!(files.get(&past_file).is_some_and(|held| held.ends_with(b"PS> long ago\r\n")), "{:?}", files.keys().collect::<Vec<_>>());
     let mut candidate = start_candidate(&world, "run-trial", &sha256_hex(&binary));
     wait_for("the candidate to answer", Duration::from_secs(60), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
 
@@ -1576,20 +1665,49 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     world.wait_nobody_answers();
     assert_eq!(world.config_files(), files, "the config directory changed when the candidate was killed");
 
-    // A damaged store: reported as "would have to be set aside" — and
-    // not set aside, not renamed, not touched.
-    let good = fs::read(world.config_dir.join("sessions.json")).unwrap();
-    fs::write(world.config_dir.join("sessions.json"), b"{ damaged").unwrap();
-    let damaged = world.config_files();
-    let mut candidate = start_candidate(&world, "run-damaged", &sha256_hex(&binary));
+    // A `sessions.json` written after the index (an older version ran
+    // here meanwhile): a start would read it and set the index and the
+    // histories aside. On trial that is the plan — its one session — and
+    // nothing is set aside, renamed or written.
+    let newer = format!(
+        "{}\n",
+        json!({ "version": 1, "sessions": [{ "id": "newer001", "name": "newer", "user_name": null, "cwd": null, "created_at": "2026-12-02T00:00:00.000+09:00",
+            "alive": true, "scrollback": base64::engine::general_purpose::STANDARD.encode(b"PS> written by the version before\r\n") }], "past_sessions": [] })
+    );
+    fs::write(world.config_dir.join("sessions.json"), &newer).unwrap();
+    let with_newer = world.config_files();
+    let mut candidate = start_candidate(&world, "run-newer", &sha256_hex(&binary));
     wait_for("the candidate to answer", Duration::from_secs(60), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
     let report = world.get("/trial").json().unwrap();
-    assert!(report["store"]["needs_setting_aside"]["why"].as_str().is_some_and(|why| why.contains("parse")), "{report}");
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(world.config_files(), damaged);
+    assert_eq!(report["store"], json!({ "readable": { "sessions": 1 } }), "{report}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(world.shell_starts(), 2, "a shell was started on trial");
+    assert_eq!(world.config_files(), with_newer, "the config directory changed on trial");
     candidate.kill().unwrap();
     candidate.wait().unwrap();
     world.wait_nobody_answers();
+    assert_eq!(world.config_files(), with_newer, "the config directory changed when the candidate was killed");
+    fs::write(world.config_dir.join("sessions.json"), &planted).unwrap();
+
+    // A damaged store — the index, and the `sessions.json` beside it:
+    // reported as "would have to be set aside" — and not set aside, not
+    // renamed, not touched.
+    for (name, run) in [("sessions.index.json", "run-damaged-index"), ("sessions.json", "run-damaged-one")] {
+        let good = fs::read(world.config_dir.join(name)).unwrap();
+        fs::write(world.config_dir.join(name), b"{ damaged").unwrap();
+        let damaged = world.config_files();
+        let mut candidate = start_candidate(&world, run, &sha256_hex(&binary));
+        wait_for("the candidate to answer", Duration::from_secs(60), || world.who().is_some_and(|(version, _)| version == "0.5.1"));
+        let report = world.get("/trial").json().unwrap();
+        assert!(report["store"]["needs_setting_aside"]["why"].as_str().is_some_and(|why| why.contains("parse")), "{name}: {report}");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(world.config_files(), damaged, "{name}");
+        candidate.kill().unwrap();
+        candidate.wait().unwrap();
+        world.wait_nobody_answers();
+        assert_eq!(world.config_files(), damaged, "{name}");
+        fs::write(world.config_dir.join(name), &good).unwrap();
+    }
 
     // No config: no trial, and none is created.
     let moved = world.root.join("config.toml.away");
@@ -1629,14 +1747,16 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     fs::rename(&moved, &world.config).unwrap();
 
     // The candidates are gone; the current version starts on the same
-    // directory and restores both sessions, one marker each.
-    fs::write(world.config_dir.join("sessions.json"), &good).unwrap();
+    // directory and restores both sessions, one marker each — from the
+    // index: `sessions.json` is still the file the host started from.
+    assert_eq!(world.config_files(), files, "the store is not what the host left");
     let _ = fs::remove_file(trial::order_path(&world.install));
     let _host = world.start_host(&[]);
     world.wait_serving(OLD);
     assert_eq!(world.sessions(), before);
     assert_eq!(world.shell_starts(), 4);
     assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(fs::read(world.config_dir.join("sessions.json")).unwrap(), planted.as_bytes(), "sessions.json was written");
 }
 
 // ========================================================== fault injection
@@ -1785,21 +1905,54 @@ candidate: {}", host.output(), world.trial_log());
     assert_eq!(first["state"], "confirm", "{first}");
 }
 
+/// What of the store (BT-003 FR-43) a final save cannot write.
+enum Unwritable {
+    /// The index: it is written to `sessions.index.json.tmp` first, and a
+    /// directory of that name is in the way.
+    Index,
+    /// The history of one session: a directory is where its file was.
+    /// The index and the other session's history can be written.
+    OneHistory,
+}
+
 /// BT-004 AC-5, NFR-2: the final save cannot be written. Nothing is
 /// ended: the same shells, the same server, "failed: final save" — and
 /// once the store can be written again, the update goes through.
 #[test]
 fn a_final_save_that_fails_ends_no_session() {
+    a_final_save_that_fails(Unwritable::Index);
+}
+
+/// The same, where it is one session's history that cannot be written
+/// (BT-003 FR-45: the final save is the histories and the index).
+#[test]
+fn a_final_save_that_cannot_write_one_history_ends_no_session() {
+    a_final_save_that_fails(Unwritable::OneHistory);
+}
+
+fn a_final_save_that_fails(unwritable: Unwritable) {
     let world = World::new();
     let (_host, before) = world.host_with_two_tabs(&[]);
     let pid = world.who().unwrap().1;
     let page = world.attach(&before[0].0);
     world.releases.publish("0.5.1", Wrong::Nothing);
-    // The save writes `sessions.json.tmp` first: a directory of that name
-    // is in its way.
-    std::thread::sleep(Duration::from_millis(1500)); // the delayed save of the typing
-    let in_the_way = world.config_dir.join("sessions.json.tmp");
+    // The store as it is before anything is in the way: both sessions,
+    // with what was typed.
+    let stored_before = world.stored();
+    assert_eq!(stored_before.len(), 2);
+    let history = world.config_dir.join("history").join(format!("open-{}.log", before[0].0));
+    let (in_the_way, moved_away) = match unwritable {
+        Unwritable::Index => (world.config_dir.join("sessions.index.json.tmp"), None),
+        Unwritable::OneHistory => (history.clone(), Some(world.config_dir.join("history").join("moved-away"))),
+    };
+    if let Some(away) = &moved_away {
+        fs::rename(&history, away).unwrap();
+    }
     fs::create_dir(&in_the_way).unwrap();
+    // Something to save: the final save has output to bring that is not
+    // on disk yet (the delayed save of it fails as well).
+    world.type_line(&before[0].0, "typed before the final save");
+    world.type_line(&before[1].0, "typed before the final save");
     let (code, answer) = world.apply();
     assert_eq!((code, answer["state"].as_str(), answer["error"].as_str()), (200, Some("failed"), Some("failed: final save")), "{answer}");
     assert_eq!(world.who(), Some((OLD.to_string(), pid)));
@@ -1829,10 +1982,25 @@ fn a_final_save_that_fails_ends_no_session() {
     assert!(headline.starts_with("update to 0.5.1 failed; service running"), "{headline}");
 
     fs::remove_dir(&in_the_way).unwrap();
+    if let Some(away) = &moved_away {
+        fs::rename(away, &history).unwrap();
+    }
     let (code, answer) = world.apply();
     assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
     world.wait_serving("0.5.1");
     assert_eq!(world.sessions(), before);
+    // The final save that went through brought everything: what the store
+    // held before, what was typed while it could not be written, and —
+    // written by the new version — one restore marker.
+    let stored_after = world.stored();
+    assert_eq!(stored_after.keys().collect::<Vec<_>>(), stored_before.keys().collect::<Vec<_>>());
+    for (id, held) in &stored_before {
+        let holds = &stored_after[id];
+        assert!(holds.starts_with(held), "{id}: the store does not begin with what it held before the failed saves");
+        let added = String::from_utf8_lossy(&holds[held.len()..]).into_owned();
+        assert!(added.contains("got: typed before the final save") && added.contains("got: still here") == (*id == before[0].0), "{id}: {added:?}");
+        assert_eq!(added.matches("session restored after restart").count(), 1, "{id}: {added:?}");
+    }
 }
 
 /// The product holds its shells in a Job of its own: killed outright, it
