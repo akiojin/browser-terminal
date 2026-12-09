@@ -2007,6 +2007,33 @@ mod tests {
         assert!(read_older(&history, "a", 300 * 1024, MIB, 1 << 18, (from as u64, &[])).is_ok());
     }
 
+    /// A new tab's first save is not written before the next one comes,
+    /// and memory has let go of what the first one brought: the two are
+    /// joined, there is no file yet, and the file that is made holds all
+    /// of it. (Asked for again, the first part could not be brought: the
+    /// session counts it as saved, and memory does not have it.)
+    #[test]
+    fn a_first_save_joined_with_the_next_is_written_whole_where_there_is_no_file() {
+        let dir = TempDir::new();
+        let (mut w, resync) = writer(&dir);
+        // The first save of the tab: 0..5. It waits.
+        let waiting = Snapshot { open: vec![open("a", 0, 0, b"01234")], past: vec![] };
+        // The next: 5..10. Memory keeps 8..10 by now.
+        let mut next = Snapshot { open: vec![open("a", 8, 5, b"56789")], past: vec![] };
+        assert_eq!(next.take_over(&waiting), 0);
+        assert_eq!((next.open[0].from, next.open[0].start, next.open[0].bytes.as_slice()), (0, 8, &b"0123456789"[..]));
+        w.save(&next).unwrap();
+        assert_eq!(resync.load(Ordering::Acquire), 0, "the save was asked for again: 0..5 cannot be brought again");
+        assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789"[..]);
+        assert_eq!(dir.names(), ["open-a.log"]);
+        let read = dir.read();
+        assert_eq!((read.plan.sessions[0].scrollback.as_slice(), read.on_disk[0].start), (&b"89"[..], 8));
+        // And the one after it is appended.
+        w.save(&Snapshot { open: vec![open("a", 9, 10, b"ab")], past: vec![] }).unwrap();
+        assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789ab"[..]);
+        assert_eq!(resync.load(Ordering::Acquire), 0);
+    }
+
     /// A tab that puts out more than memory keeps before its first save:
     /// what is brought begins in front of what memory keeps, and there
     /// is no file yet. It is written, all of it.
