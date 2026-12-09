@@ -12,9 +12,10 @@
   `update_e2e` の試運転中の 503 が「Connection reset by peer」になった件）
   、版 5：hello の `replay_from`・`history_from` と、古い履歴を 1 回分ずつ返す経路
   （FR-6。Issue #140 の判断 2・7）
+  、版 6：履歴の全量を平文で返す経路（FR-6。Issue #140 の判断 5）
   、版 7：履歴の保持を止めたことの知らせ（hello の `history_stopped`、
   `history_retention`・`history_lost` のメッセージ、`X-BT-History-Gap`。FR-6。
-  Issue #140 の判断 1。版 6 は履歴のダウンロードで、別の PR）
+  Issue #140 の判断 1）
 
 ## 目的
 
@@ -83,6 +84,13 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
       store に履歴が無い。400：`before` が無い、数でない。401、起動直後と更新の途中の
       503 は他の経路と同じ。保存の途中で古い分がまだ読めないときも 503
       （`Retry-After` つき）。
+  - `GET /sessions/<id>/history.txt`（版 6。Issue #140。経路の追加）：開いているタブの
+    履歴の全量を平文にしたもの（BT-003 FR-55）。認証は他の経路と同じ。200：
+    `text/plain; charset=utf-8`、`Content-Disposition: attachment`（`filename` は ASCII、
+    `filename*` は UTF-8）。本文は作りながら送るので `Content-Length` は付かない。
+    404：セッションが無い。401、起動直後と更新の途中の 503 は他の経路と同じ。保存の
+    途中で送り始められないときも 503（`Retry-After` つき）。送り始めた後に読めなく
+    なった場合は、本文がそこで終わる。
   - replay_end はちょうど1回送る。
 - FR-7: エージェント API（/api/sessions、/api/exec、/api/transcript と seq）を現行と
   互換に保つ。

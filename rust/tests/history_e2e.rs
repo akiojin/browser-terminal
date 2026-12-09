@@ -1,6 +1,7 @@
-//! `GET /sessions/<id>/history` (Issue #140): the built product, started
-//! on a store whose history file holds far more than memory keeps, gives
-//! the older parts of the history to a page that asks for them.
+//! `GET /sessions/<id>/history` and `/history.txt` (Issue #140): the
+//! built product, started on a store whose history file holds far more
+//! than memory keeps, gives the older parts of the history to a page that
+//! asks for them, and the whole of it as a text file.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -48,12 +49,34 @@ fn get(port: u16, path: &str, token: Option<&str>) -> Option<Answer> {
     let split = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&answer[..split]).into_owned();
     let status = head.split_whitespace().nth(1)?.parse().ok()?;
-    Some(Answer { status, head, body: answer[split + 4..].to_vec() })
+    let mut body = answer[split + 4..].to_vec();
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        body = unchunked(&body)?;
+    }
+    Some(Answer { status, head, body })
 }
 
-#[test]
-fn a_page_is_given_the_older_parts_of_a_history_down_to_its_first_byte() {
-    let dir = std::env::temp_dir().join(format!("bt-history-e2e-{}", std::process::id()));
+/// The body of an answer that came in chunks.
+fn unchunked(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&rest[..line]).ok()?.split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[line + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+
+/// The product, started on a store with one tab that had ended (no shell
+/// is started for it), whose history file holds 3 MiB of lines; memory
+/// kept the last 200 KiB or so. With it: the port, the history, and
+/// where memory's history began.
+fn product_with_a_long_history(tag: &str, user_name: &str) -> (Product, u16, Vec<u8>, usize) {
+    let dir = std::env::temp_dir().join(format!("bt-history-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("history")).unwrap();
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -62,8 +85,6 @@ fn a_page_is_given_the_older_parts_of_a_history_down_to_its_first_byte() {
         format!("port = {port}\ntoken = \"{TOKEN}\"\nbind = \"127.0.0.1\"\ntray_enabled = false\npersist_sessions = true\n"),
     )
     .unwrap();
-    // A tab that had ended (no shell is started for it), whose history
-    // file holds 3 MiB of lines; memory kept the last 200 KiB or so.
     let mut all = Vec::new();
     let mut n = 0;
     while all.len() < 3 * 1024 * 1024 {
@@ -79,8 +100,9 @@ fn a_page_is_given_the_older_parts_of_a_history_down_to_its_first_byte() {
     std::fs::write(
         dir.join("sessions.index.json"),
         format!(
-            r#"{{"version":{},"migrated_from":null,"sessions":[{{"id":"aaaa1111","name":"shell-1","user_name":null,"cwd":null,"created_at":null,"alive":false,"history":{{"file":"open-aaaa1111.log","from":0,"start":{start},"end":{}}}}}],"past_sessions":[]}}"#,
+            r#"{{"version":{},"migrated_from":null,"sessions":[{{"id":"aaaa1111","name":"shell-1","user_name":{},"cwd":null,"created_at":null,"alive":false,"history":{{"file":"open-aaaa1111.log","from":0,"start":{start},"end":{}}}}}],"past_sessions":[]}}"#,
             browser_terminal::split::FORMAT,
+            serde_json::to_string(user_name).unwrap(),
             all.len()
         ),
     )
@@ -98,12 +120,18 @@ fn a_page_is_given_the_older_parts_of_a_history_down_to_its_first_byte() {
         .stderr(Stdio::null())
         .spawn()
         .expect("start the product");
-    let _product = Product { child, dir: dir.clone() };
+    let product = Product { child, dir };
     let deadline = Instant::now() + Duration::from_secs(60);
     while !matches!(get(port, "/sessions", Some(TOKEN)), Some(Answer { status: 200, .. })) {
         assert!(Instant::now() < deadline, "the product did not start serving");
         std::thread::sleep(Duration::from_millis(50));
     }
+    (product, port, all, start)
+}
+
+#[test]
+fn a_page_is_given_the_older_parts_of_a_history_down_to_its_first_byte() {
+    let (_product, port, all, start) = product_with_a_long_history("parts", "a tab");
 
     let history = |query: &str| get(port, &format!("/sessions/aaaa1111/history?{query}"), Some(TOKEN)).expect("an answer");
     // From where memory's history began, a megabyte at a time (the
@@ -245,4 +273,33 @@ fn a_page_is_told_the_stretch_that_was_not_kept_and_given_what_lies_in_front_of_
     let inside = line_after(piece_end + 1000);
     let answer = history(inside);
     assert_eq!((answer.status, answer.body.len(), answer.header("X-BT-History-Gap")), (200, 0, Some(format!("{piece_end}-{inside}"))));
+}
+
+/// The whole history as a text file: every line of the 3 MiB, without
+/// the colours, under the tab's name — streamed, and a megabyte of it is
+/// not what memory keeps.
+#[test]
+fn the_whole_history_is_downloaded_as_plain_text_under_the_tabs_name() {
+    let (_product, port, all, _) = product_with_a_long_history("text", "ビルド 1");
+    let answer = get(port, &format!("/sessions/aaaa1111/history.txt?token={TOKEN}"), None).expect("an answer");
+    assert_eq!(answer.status, 200, "{}", answer.head);
+    assert_eq!(answer.header("Content-Type").as_deref(), Some("text/plain; charset=utf-8"));
+    assert_eq!(
+        answer.header("Content-Disposition").as_deref(),
+        Some("attachment; filename=\"___-1-history.txt\"; filename*=UTF-8''%E3%83%93%E3%83%AB%E3%83%89-1-history.txt")
+    );
+    assert!(answer.header("Content-Length").is_none(), "the answer is not made before it is sent: {}", answer.head);
+    let text = String::from_utf8(answer.body).expect("UTF-8");
+    let lines = all.iter().filter(|&&b| b == b'\n').count();
+    let mut expected = String::with_capacity(all.len());
+    for n in 1..=lines {
+        expected.push_str(&format!("{n:07} compiling module::path::item\n"));
+    }
+    assert!(text.starts_with(&expected), "{} bytes of text, {} expected; it begins {:?}", text.len(), expected.len(), &text[..80.min(text.len())]);
+    // What follows is what the restore put behind the history: its marker.
+    let rest = &text[expected.len()..];
+    assert!(rest.len() < 400 && !rest.contains('\x1b'), "{rest:?}");
+
+    assert_eq!(get(port, "/sessions/nobody00/history.txt", Some(TOKEN)).unwrap().status, 404);
+    assert_eq!(get(port, "/sessions/aaaa1111/history.txt", None).unwrap().status, 401);
 }

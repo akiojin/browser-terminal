@@ -588,6 +588,21 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         };
     }
 
+    // GET /sessions/<id>/history.txt — the session's whole history as
+    // plain text, to be saved as a file (Issue #140): streamed from the
+    // store, not held in memory, however long it is.
+    if method == Method::GET {
+        if let Some(id) = path_id(&path, "/sessions/", "/history.txt") {
+            if !authed {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            if !state.ready() {
+                return not_ready();
+            }
+            return history_text(&state, id).await;
+        }
+    }
+
     // GET /sessions/<id>/history?before=<offset>&max=<bytes> — an older
     // part of an open tab's history, from the store (Issue #140): the
     // part that ends at the stream offset `before`. A page asks for it
@@ -719,6 +734,123 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     empty(StatusCode::NOT_FOUND)
+}
+
+/// A body that is made while it is sent: the pieces come from a task
+/// that reads them from disk, and no more of them wait here than the
+/// channel holds.
+struct PiecesBody(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl axum::body::HttpBody for PiecesBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        self.0.poll_recv(cx).map(|piece| piece.map(|bytes| Ok(http_body::Frame::data(bytes))))
+    }
+}
+
+/// The name a history is saved under, from the tab's name: its letters
+/// and digits, `-`, `_`, `.` and spaces (as `-`); anything else is left
+/// out. An empty one is "session".
+fn history_file_name(name: &str) -> String {
+    let mut stem: String = name.chars().filter_map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { Some(c) } else if c == ' ' { Some('-') } else { None }).take(80).collect();
+    stem = stem.trim_matches(|c| c == '.' || c == '-').to_string();
+    format!("{}-history.txt", if stem.is_empty() { "session" } else { &stem })
+}
+
+/// `Content-Disposition: attachment` with `name`: plain for a client
+/// that reads only ASCII, and as UTF-8 (RFC 5987) for the others.
+fn attachment(name: &str) -> String {
+    let ascii: String = name.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    let mut encoded = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+/// The answer of `GET /sessions/<id>/history.txt`: the whole history of
+/// the session as plain text ([`crate::plain`]) — the earlier pieces,
+/// the history file, and what memory holds behind it — as a file to be
+/// saved. Where output was not saved, a line says how much.
+///
+/// 404: no such session. 503: the store does not hold yet what memory
+/// has let go (a save is under way) — asked again, it will.
+async fn history_text(state: &AppState, id: String) -> Response {
+    use crate::split::{read_whole, OlderError, Whole};
+    for attempt in 0..20 {
+        let Some(view) = state.coordinator.whole(id.clone()).await else { return empty(StatusCode::NOT_FOUND) };
+        let name = history_file_name(&view.name);
+        let (pieces, body) = tokio::sync::mpsc::channel::<Bytes>(4);
+        // (Whether the answer began; if not, whether asking again helps.)
+        let (began, begun) = tokio::sync::oneshot::channel::<Result<(), bool>>();
+        let session = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut began = Some(began);
+            let mut plain = crate::plain::PlainText::new();
+            let mut text = String::new();
+            let read = read_whole(view.history.as_deref(), &session, (view.memory_from, &view.memory), |part| {
+                // (The first piece: the file and memory meet, and the
+                // answer is a 200.)
+                if let Some(began) = began.take() {
+                    let _ = began.send(Ok(()));
+                }
+                match part {
+                    Whole::Bytes(bytes) => plain.feed(bytes, &mut text),
+                    Whole::Gap(n) => plain.note(&format!("[browser-terminal: {n} bytes of output are not in the store here]"), &mut text),
+                }
+                text.is_empty() || pieces.blocking_send(Bytes::from(std::mem::take(&mut text))).is_ok()
+            });
+            match read {
+                Ok(()) => {
+                    if let Some(began) = began.take() {
+                        let _ = began.send(Ok(())); // an empty history
+                    }
+                    plain.finish(&mut text);
+                    if !text.is_empty() {
+                        let _ = pieces.blocking_send(Bytes::from(text));
+                    }
+                }
+                Err(e) => {
+                    let again = matches!(e, OlderError::NotYet);
+                    if !again {
+                        eprintln!("history of {session}: {e:?}");
+                    }
+                    // (Nothing was sent: the answer says so. After the
+                    // first piece the body just ends.)
+                    if let Some(began) = began.take() {
+                        let _ = began.send(Err(again));
+                    }
+                }
+            }
+        });
+        match begun.await {
+            Ok(Ok(())) => {
+                return (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+                        (header::CONTENT_DISPOSITION, attachment(&name)),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                    ],
+                    Body::new(PiecesBody(body)),
+                )
+                    .into_response();
+            }
+            Ok(Err(true)) if attempt < 19 => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Ok(Err(true)) => break,
+            _ => return empty(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+    (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response()
 }
 
 /// How much of a history one answer of `/sessions/<id>/history` holds
@@ -1153,6 +1285,21 @@ async fn serve_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name a history is saved under is made of the tab's name: what
+    /// a file name may not hold is left out, and it is never empty.
+    #[test]
+    fn a_history_is_saved_under_the_tabs_name() {
+        assert_eq!(history_file_name("shell-1"), "shell-1-history.txt");
+        assert_eq!(history_file_name("my build: /src \"x\" <1>"), "my-build-src-x-1-history.txt");
+        assert_eq!(history_file_name("ビルド 1"), "ビルド-1-history.txt");
+        assert_eq!(history_file_name("../..\\secret"), "secret-history.txt");
+        assert_eq!(history_file_name("\r\n: ?"), "session-history.txt");
+        assert_eq!(history_file_name(&"x".repeat(300)).len(), 80 + "-history.txt".len());
+        // Nothing in the header's value that ends it or begins another.
+        let value = attachment(&history_file_name("a\"b\r\nc;d é"));
+        assert_eq!(value, "attachment; filename=\"abcd-_-history.txt\"; filename*=UTF-8''abcd-%C3%A9-history.txt");
+    }
     use crate::coordinator::CoreConfig;
     use crate::disk::DiskQueue;
     use crate::pty::{EventSink, KillHandle, Pty, PtyBackend, PtyEvent, ShellCommand, SpawnSpec};

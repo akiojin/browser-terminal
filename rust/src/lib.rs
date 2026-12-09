@@ -44,6 +44,7 @@ pub mod osc7;
 pub mod outbox;
 pub mod resume;
 pub mod perf;
+pub mod plain;
 pub mod pty;
 pub mod restore;
 pub mod scrollback;

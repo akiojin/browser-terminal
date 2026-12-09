@@ -460,6 +460,7 @@ pub enum Command {
     /// `GET /api/transcript`.
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
     Older { session: String, before: u64, reply: oneshot::Sender<Option<OlderView>> },
+    Whole { session: String, reply: oneshot::Sender<Option<WholeView>> },
     PtyOutput { id: String, data: Waiting },
     PtyExited { id: String },
     /// A request to apply an update: the ticket for the sessions as they
@@ -655,6 +656,17 @@ fn restored_history(sb: Vec<u8>, stored: usize, on_disk: Option<OnDisk>, cap: us
 pub struct OlderView {
     pub history: PathBuf,
     pub cap: usize,
+    pub memory_from: u64,
+    pub memory: Vec<u8>,
+}
+
+/// What reading a session's whole history takes ([`split::read_whole`]):
+/// where the histories are (`None`: there is no store), and what memory
+/// holds. `name`: the tab's name.
+#[derive(Debug)]
+pub struct WholeView {
+    pub name: String,
+    pub history: Option<PathBuf>,
     pub memory_from: u64,
     pub memory: Vec<u8>,
 }
@@ -1309,6 +1321,20 @@ impl Core {
     /// entry is numbered one above everything the session had, so whatever
     /// `seq` the agent was given while the shell ran reads the history;
     /// after a restart it is entry 1, as a restored session's history is.
+    fn whole(&self, id: &str) -> Option<WholeView> {
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        let unsaved = session.scrollback.unsaved_bytes();
+        let mut memory = Vec::with_capacity(unsaved.len() + session.scrollback.len());
+        memory.extend_from_slice(unsaved);
+        memory.extend_from_slice(&session.scrollback);
+        Some(WholeView {
+            name: session.user_name.clone().unwrap_or_else(|| session.name.clone()),
+            history: self.cfg.store.as_ref().map(|store| split::history_dir(&store.path)),
+            memory_from: (session.scrollback.base() - unsaved.len()) as u64,
+            memory,
+        })
+    }
+
     fn older(&self, id: &str, before: u64) -> Option<OlderView> {
         let store = self.cfg.store.as_ref()?;
         let session = self.sessions.iter().find(|s| s.id == id)?;
@@ -1983,6 +2009,9 @@ impl Core {
             Command::Older { session, before, reply } => {
                 let _ = reply.send(self.older(&session, before));
             }
+            Command::Whole { session, reply } => {
+                let _ = reply.send(self.whole(&session));
+            }
             Command::PtyOutput { id, data } => self.pty_output(&id, data.take()),
             Command::PtyExited { id } => self.pty_exited(&id),
             Command::UpdateTicket { reply } => {
@@ -2163,6 +2192,12 @@ impl Coordinator {
     /// at `before` from the store. `None`: no such session, or no store.
     pub async fn older(&self, session: String, before: u64) -> Option<OlderView> {
         self.ask(|reply| Command::Older { session, before, reply }).await.flatten()
+    }
+
+    /// What is needed to read a session's whole history. `None`: no such
+    /// session.
+    pub async fn whole(&self, session: String) -> Option<WholeView> {
+        self.ask(|reply| Command::Whole { session, reply }).await.flatten()
     }
 
     /// Destroy every session and stop the actor.
@@ -3124,6 +3159,57 @@ mod tests {
         let part = split::read_older(&view.history, &a.session(), end, 64, view.cap, (view.memory_from, &view.memory)).unwrap();
         assert!(part.bytes.ends_with(b"not saved yet\r\n"), "{:?}", String::from_utf8_lossy(&part.bytes));
         assert!(rig.core.older("nobody", 1).is_none());
+    }
+
+    /// The whole history of a session, as a download reads it: the store's
+    /// file and what memory holds behind it are every byte that was put
+    /// out — saved or not yet. With no store it is what memory keeps, and
+    /// what was let go is said as a gap.
+    #[test]
+    fn a_whole_history_is_every_byte_with_a_store_and_what_memory_keeps_without() {
+        fn read(view: &WholeView, id: &str) -> (Vec<u8>, u64) {
+            let (mut bytes, mut gap) = (Vec::new(), 0);
+            split::read_whole(view.history.as_deref(), id, (view.memory_from, &view.memory), |part| {
+                match part {
+                    split::Whole::Bytes(b) => bytes.extend_from_slice(b),
+                    split::Whole::Gap(n) => gap += n,
+                }
+                true
+            })
+            .unwrap();
+            (bytes, gap)
+        }
+        let line = b"line of the output 0123456789ab\r\n"; // 32 bytes
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let mut all = Vec::new();
+        for _ in 0..(3u32 << 15) {
+            rig.output(0, line);
+            all.extend_from_slice(line);
+        }
+        // Not saved yet: all of it is in memory, held for the save.
+        let view = rig.core.whole(&a.session()).unwrap();
+        assert!(read(&view, &a.session()) == (all.clone(), 0));
+        rig.core.rename(&a.session(), Some("saved".into()));
+        p.disk.flush();
+        rig.output(0, b"after the save\r\n");
+        all.extend_from_slice(b"after the save\r\n");
+        let view = rig.core.whole(&a.session()).unwrap();
+        assert_eq!((view.name.as_str(), view.memory_from as usize), ("saved", all.len() - view.memory.len()));
+        assert!(view.memory.len() < all.len() / 2, "memory holds {} bytes", view.memory.len());
+        assert!(read(&view, &a.session()) == (all.clone(), 0));
+        assert!(rig.core.whole("nobody").is_none());
+
+        let mut bare = super::tests::rig();
+        let b = bare.attach_new();
+        for _ in 0..(3u32 << 15) {
+            bare.output(0, line);
+        }
+        let view = bare.core.whole(&b.session()).unwrap();
+        let (bytes, gap) = read(&view, &b.session());
+        assert!(view.history.is_none() && gap > 0 && gap as usize + bytes.len() == (3 << 15) * line.len(), "{gap} + {}", bytes.len());
+        assert!(bytes.ends_with(line));
     }
 
     /// With no store there is nothing older than the replay: the two

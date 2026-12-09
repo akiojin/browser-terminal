@@ -1,0 +1,220 @@
+// "Show older history" against the real server (Issue #140 B3 with A4;
+// BT-009 FR-14): the hello's replay_from and history_from, and
+// GET /sessions/<id>/history, as the product gives them — a store in a
+// directory of the test's own.
+const { test, expect } = require("@playwright/test");
+const { spawn } = require("child_process");
+const fs = require("fs");
+const net = require("net");
+const os = require("os");
+const path = require("path");
+
+const TOKEN = "e2e-" + require("crypto").randomBytes(16).toString("hex");
+let server, tmp, base, say;
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  });
+}
+
+test.beforeAll(async () => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-e2e-older-server-"));
+  say = path.join(tmp, "say.js").replace(/\\/g, "/");
+  fs.writeFileSync(say, `
+const what = process.argv[2];
+const out = (s) => process.stdout.write(s);
+if (what === "wide") {
+  // Lines of 40 characters, numbered from argv[4] (1) on.
+  const n = Number(process.argv[3]), first = Number(process.argv[4] || 1);
+  let s = "";
+  for (let i = first; i < first + n; i++) s += "wide-" + String(i).padStart(6, "0") + "-" + "abcdefghijklmnopqrstuvwxyz01".slice(0, 28) + "\\r\\n";
+  out(s + "PRINTED-" + (first + n - 1) + "\\r\\n");
+} else if (what === "prog") {
+  // A full-screen program that draws a lot and ends.
+  out("\\x1b[?1049h\\x1b[2J");
+  for (let i = 1; i <= 3000; i++) out("\\x1b[" + (1 + i % 20) + ";1HPROGRAM-SCREEN-" + i + "-" + "#".repeat(60));
+  out("\\x1b[?1049l");
+  out("PROG-DONE\\r\\n");
+}
+`);
+  const port = await freePort();
+  const cfg = path.join(tmp, "config.toml");
+  fs.writeFileSync(cfg, `port = ${port}\ntoken = "${TOKEN}"\nbind = "127.0.0.1"\npersist_sessions = true\n`);
+  const built = path.join(__dirname, "..", "..", "rust", "target", "debug", process.platform === "win32" ? "browser-terminal.exe" : "browser-terminal");
+  const program = process.env.BT_E2E_SERVER || built;
+  if (!fs.existsSync(program)) throw new Error(`the server is not built: ${program} (run \`cargo build\` in rust/, or set BT_E2E_SERVER)`);
+  server = spawn(program, ["--config", cfg], { env: { ...process.env, HOME: tmp, BT_NO_TRAY: "1" }, cwd: tmp, stdio: "ignore" });
+  base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 20000;
+  for (;;) {
+    try {
+      const res = await fetch(`${base}/version`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      if (res.ok) break;
+    } catch (e) { /* not listening yet */ }
+    if (Date.now() > deadline) throw new Error("the server did not start");
+    await new Promise((r) => setTimeout(r, 200));
+  }
+});
+
+test.afterAll(async () => {
+  if (server) server.kill();
+  await new Promise((r) => setTimeout(r, 300));
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* a shell may still hold it */ }
+});
+
+test.afterEach(async () => {
+  const list = await (await fetch(`${base}/sessions`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+  for (const s of list) await fetch(`${base}/sessions/${s.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${TOKEN}` } });
+});
+
+async function open(page) {
+  await page.goto(`${base}/?token=${TOKEN}&session=new`);
+  await expect(page.locator("#tabs .tab")).toHaveCount(1);
+  await expect.poll(async () => (await page.locator("#term").innerText()).trim().length, { timeout: 30000 }).toBeGreaterThan(0);
+  await page.waitForTimeout(1500); // the shell's line editor is up
+}
+const allText = (page) => page.evaluate(() => term.scrollbackText() + "\n" + term.screenText());
+async function run(page, args, until) {
+  await page.keyboard.type(`node "${say}" ${args}`);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => allText(page), { timeout: 120000 }).toContain(until);
+  await page.waitForTimeout(300);
+}
+const state = (page) => page.evaluate(() => ({ offset: viewOffset, held: term.scrollback.length, from: term.histFrom, oldest: term.histOldest }));
+async function toTop(page) {
+  await page.evaluate(() => { settleView(); viewOffset = Math.max(viewOffset, term.scrollback.length - term.rows - 1); requestRender(); });
+  for (let i = 0; i < 6; i++) {
+    const s = await state(page);
+    if (s.offset >= s.held) { await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r()))); return; }
+    await page.keyboard.press("Shift+PageUp");
+  }
+  throw new Error("the view did not reach the first line");
+}
+const band = (page) => page.locator("#olderband");
+// Attach again (the page is loaded anew), and wait for the replay.
+async function again(page, until) {
+  const id = await page.evaluate(() => sessionId);
+  await page.goto(`${base}/?token=${TOKEN}&session=${id}`);
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain(until);
+  await page.waitForTimeout(500);
+}
+
+// The numbered lines held, in order, and the rows that are not one of them.
+async function wideRows(page) {
+  const rows = await page.evaluate(() => term.scrollback.concat(term.grid).map((r) => term.rowText(r)));
+  const numbers = [], other = [];
+  rows.forEach((text, i) => {
+    const m = /^wide-(\d{6})-abcdefghijklmnopqrstuvwxyz01$/.exec(text);
+    if (m) numbers.push(Number(m[1]));
+    else if (/wide-|abcdef|xyz01/.test(text) && !/say\.js/.test(text)) other.push({ i, text });
+  });
+  return { rows, numbers, other };
+}
+const upTo = (n) => Array.from({ length: n }, (_, i) => i + 1);
+
+test("the replay begins inside a line: the older lines join on to it, and the first output is reached", async ({ page }) => {
+  test.setTimeout(180000);
+  const asked = [];
+  page.on("response", (res) => { if (/\/history\?/.test(res.url())) asked.push({ before: Number(new URL(res.url()).searchParams.get("before")), status: res.status(), from: Number(res.headers()["x-bt-history-from"]) }); });
+  await open(page);
+  await run(page, "wide 20000", "PRINTED-20000");
+  await page.waitForTimeout(2500); // a save
+  await again(page, "PRINTED-20000");
+  const hello = await page.evaluate(() => helloHistory);
+  expect(hello.oldest, "the server has the session's output from its first byte").toBe(0);
+  expect(hello.from, "the replay is the last part of it").toBeGreaterThan(256 * 1024);
+  const s0 = await state(page);
+  expect(s0.oldest).toBe(0);
+  // 20,000 lines of 42 bytes: the replay's first byte is where a line
+  // begins only by chance. The screen's first line is a whole one.
+  expect(s0.from).toBeGreaterThanOrEqual(hello.from);
+  expect(s0.from - hello.from).toBeLessThan(42);
+  let held = await wideRows(page);
+  expect(held.other, "no half of a line is held").toEqual([]);
+  await toTop(page);
+  await expect(band(page)).toBeVisible();
+  await expect(page.locator("#olderbtn")).toHaveText(/^Show older history \(about \d+ KB more\)$/);
+  await page.locator("#olderbtn").click();
+  await expect.poll(async () => (await state(page)).from, { timeout: 30000 }).toBe(0);
+  expect(asked).toEqual([{ before: s0.from, status: 200, from: 0 }]);
+  held = await wideRows(page);
+  expect(held.other, "no line is in two halves where the older lines join on").toEqual([]);
+  expect(held.numbers, "every line once, in order").toEqual(upTo(20000));
+  expect(held.rows[0], "the first output: the command that printed them").toContain("wide 20000");
+  await toTop(page);
+  await expect(band(page)).toBeHidden();
+});
+
+test("more than one piece: Search older goes through them to a line near the first output", async ({ page }) => {
+  test.setTimeout(240000);
+  const asked = [];
+  page.on("response", (res) => { if (/\/history\?/.test(res.url())) asked.push({ before: Number(new URL(res.url()).searchParams.get("before")), status: res.status(), from: Number(res.headers()["x-bt-history-from"]), more: res.headers()["x-bt-history-more"] }); });
+  await open(page);
+  await run(page, "wide 40000", "PRINTED-40000"); // 1.6 MiB
+  await page.waitForTimeout(2500); // a save
+  await again(page, "PRINTED-40000");
+  await page.keyboard.press("Control+Shift+F");
+  await expect(page.locator("#findq")).toBeFocused();
+  await page.locator("#findq").fill("wide-000003-");
+  await expect(page.locator("#findcount")).toHaveText("0");
+  await expect(page.locator("#findolder")).toHaveText("Search older");
+  await page.locator("#findolder").click();
+  await expect(page.locator("#findcount")).toHaveText("1 / 1", { timeout: 60000 });
+  expect(await page.evaluate(() => { settleView(); return term.visibleText(viewOffset); })).toContain("wide-000003-abcdefghijklmnopqrstuvwxyz01");
+  // Two pieces: each ends where the one before began, and the last one
+  // begins at the first byte.
+  expect(asked.length).toBe(2);
+  expect(asked.every((a) => a.status === 200)).toBe(true);
+  expect(asked[0].from).toBeGreaterThan(0);
+  expect(asked[0].before - asked[0].from, "a piece is 1 MiB at the most").toBeLessThanOrEqual(1048576);
+  expect(asked[0].more).toBe("1");
+  expect(asked[1].before).toBe(asked[0].from);
+  expect([asked[1].from, asked[1].more]).toEqual([0, "0"]);
+  const held = await wideRows(page);
+  expect(held.other, "no line is in two halves where the pieces join").toEqual([]);
+  expect(held.numbers).toEqual(upTo(40000));
+  expect((await state(page)).from).toBe(0);
+});
+
+test("a full-screen program that ended is not among the older lines, and the lines around it join", async ({ page }) => {
+  test.setTimeout(240000);
+  await open(page);
+  await run(page, "wide 3000", "PRINTED-3000");
+  await run(page, "prog", "PROG-DONE");
+  await run(page, "wide 20000 3001", "PRINTED-23000");
+  await page.waitForTimeout(2500); // a save
+  await again(page, "PRINTED-23000");
+  expect((await state(page)).oldest).toBe(0);
+  await toTop(page);
+  await page.locator("#olderbtn").click();
+  await expect.poll(async () => (await state(page)).from, { timeout: 30000 }).toBe(0);
+  const held = await wideRows(page);
+  expect(held.other).toEqual([]);
+  expect(held.numbers).toEqual(upTo(23000));
+  expect(held.rows.filter((r) => r.includes("PROGRAM-SCREEN")), "nothing of the program's screen").toEqual([]);
+  expect(held.rows.filter((r) => r === "PROG-DONE").length, "what it printed after it ended, once").toBe(1);
+});
+
+test("lines went at the page's limit: the band offers to load the tab again, and then the older lines come", async ({ page }) => {
+  test.setTimeout(300000);
+  await open(page);
+  await run(page, "wide 52000", "PRINTED-52000"); // more than the 50,000 lines the page holds
+  await page.waitForTimeout(2500); // a save
+  const s0 = await state(page);
+  expect(s0.from, "the first line's place is not known any more").toBeNull();
+  expect(s0.oldest).toBe(0);
+  await toTop(page);
+  await expect(band(page)).toHaveAttribute("data-kind", "reload");
+  await page.locator("#olderbtn").click();
+  // Attached again; the older history is loaded in front of the new replay.
+  await expect.poll(async () => { const s = await state(page); return s.from !== null && s.from < 1500000 && s.held > 20000; }, { timeout: 60000 }).toBe(true);
+  await expect.poll(async () => (await page.evaluate(() => older)) === null, { timeout: 30000 }).toBe(true);
+  const held = await wideRows(page);
+  expect(held.other).toEqual([]);
+  expect(held.numbers.length).toBeGreaterThan(20000);
+  expect(held.numbers, "one after the other, down to the newest").toEqual(Array.from({ length: held.numbers.length }, (_, i) => 52000 - held.numbers.length + 1 + i));
+  expect(await page.evaluate(() => viewOffset), "the view is on the lines that were loaded").toBeGreaterThan(0);
+});
