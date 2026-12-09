@@ -51,7 +51,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// The index, next to the format 1 store at `store`.
@@ -262,6 +262,12 @@ pub struct OlderPart {
     /// Whether the store holds anything in front of `from`.
     pub more: bool,
     pub bytes: Vec<u8>,
+    /// What was asked for ends where a stretch begins that the store
+    /// does not hold (it was not kept while the disk was short of
+    /// space, or no save could be written): the stretch, which ends at
+    /// what was asked for. `from` is its beginning, and there are no
+    /// bytes: what lies in front of it is asked for next.
+    pub gap: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -293,7 +299,40 @@ pub enum OlderError {
 /// may not have the newest bytes yet; they are taken from here.
 pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, memory: (u64, &[u8])) -> Result<OlderPart, OlderError> {
     let name = file_name("open", id);
-    let mut file = fs::File::open(history.join(&name)).map_err(|e| if e.kind() == io::ErrorKind::NotFound { OlderError::NoFile } else { OlderError::Io(e) })?;
+    // The earlier pieces of the history (what the file held when it
+    // could not be gone on with): they are read as the file is.
+    let mut pieces: Vec<Piece> = fs::read_dir(history)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| piece_of(&entry.file_name().to_string_lossy()))
+        .filter(|(of, _)| *of == name)
+        .map(|(_, piece)| piece)
+        .collect();
+    pieces.sort_by_key(|piece| (piece.from, piece.end));
+    let first = pieces.first().map(|piece| piece.from);
+    let whole = |mut part: OlderPart| {
+        part.more = part.more || first.is_some_and(|first| part.from > first);
+        part
+    };
+    match read_older_in(history, &name, before, max, cap, memory) {
+        Err(OlderError::Gone) if !pieces.is_empty() => {}
+        other => return other.map(whole),
+    }
+    // In front of the file: the piece that holds it…
+    if let Some(piece) = pieces.iter().rev().find(|piece| piece.from < before && before <= piece.end) {
+        return read_older_in(history, &piece.file, before, max, cap, (before, &[])).map(whole);
+    }
+    // …or nothing does: a stretch that was not kept.
+    match pieces.iter().filter(|piece| piece.end < before).map(|piece| piece.end).max() {
+        Some(end) => Ok(OlderPart { from: end, more: true, bytes: Vec::new(), gap: Some((end, before)) }),
+        None => Err(OlderError::Gone),
+    }
+}
+
+/// [`read_older`] of the one history file `name`.
+fn read_older_in(history: &Path, name: &str, before: u64, max: u64, cap: usize, memory: (u64, &[u8])) -> Result<OlderPart, OlderError> {
+    let mut file = fs::File::open(history.join(name)).map_err(|e| if e.kind() == io::ErrorKind::NotFound { OlderError::NoFile } else { OlderError::Io(e) })?;
     let mut head = [0u8; HEADER];
     file.read_exact(&mut head).map_err(OlderError::Io)?;
     if &head[..8] != MAGIC {
@@ -331,7 +370,7 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
     // The marks say where to begin reading, and which alt-screen spans
     // need not be read. What is in the part is decided by the bytes: a
     // history without marks (or with some missing) gives the same part.
-    let marks: Vec<Mark> = read_marks(&history.join(marks_name(&name))).into_iter().filter(|m| m.at >= origin && m.at <= before).collect();
+    let marks: Vec<Mark> = read_marks(&history.join(marks_name(name))).into_iter().filter(|m| m.at >= origin && m.at <= before).collect();
     let mut marked: Vec<(u64, u64)> = Vec::new();
     let mut entered = None;
     for m in &marks {
@@ -465,7 +504,7 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         at = exit;
     }
     bytes.extend_from_slice(&slice(at, before)?);
-    Ok(OlderPart { from, more: from > origin, bytes })
+    Ok(OlderPart { from, more: from > origin, bytes, gap: None })
 }
 
 /// The name of the file that holds `from..end` of the history whose
@@ -600,6 +639,8 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
                 // (A span the history begins with has ended, whatever
                 // came after — as long as it still begins there.)
                 let held_end = s.history.held_end.filter(|&held| start == s.history.start && held > start && held <= end);
+                // (The history on disk begins with its earliest piece.)
+                let from = s.history.earlier.iter().map(|piece| piece.from).fold(from, u64::min);
                 (bytes, OnDisk { start, saved: true, alt_entry, held_end, from })
             }
             Err(e) => {
@@ -761,6 +802,74 @@ impl Snapshot {
     }
 }
 
+/// Below this much free space on the store's volume, histories are no
+/// longer kept whole (Issue #140, decision 1: only when the disk is
+/// truly short)…
+pub const SHORT_BELOW: u64 = 512 << 20;
+/// …and from this much on they are again.
+pub const EASED_FROM: u64 = 1 << 30;
+
+/// Whether histories are kept whole, as the disk thread found it at its
+/// last save: for the coordinator, which tells the pages.
+#[derive(Debug, Default)]
+pub struct Valve {
+    stopped: AtomicBool,
+    free: AtomicU64,
+}
+
+impl Valve {
+    /// Keeping is stopped: the disk is short of space.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// The free space that was found last, in bytes.
+    pub fn free(&self) -> u64 {
+        self.free.load(Ordering::Acquire)
+    }
+}
+
+/// The free space on the volume that holds a directory (`None`: it
+/// cannot be told).
+#[derive(Clone)]
+pub struct FreeSpace(Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>);
+
+impl FreeSpace {
+    pub fn new(ask: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> FreeSpace {
+        FreeSpace(Arc::new(ask))
+    }
+}
+
+impl std::fmt::Debug for FreeSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeSpace")
+    }
+}
+
+/// The free space a user of the volume of `dir` can still write to.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut free = 0u64;
+        // SAFETY: `wide` is NUL-terminated and outlives the call; `free`
+        // is a valid place for the one value asked for.
+        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `path` is NUL-terminated and outlives the call; `stat`
+        // is a valid place for what is asked for.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
+        (ok == 0).then(|| (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileState {
     origin: u64,
@@ -796,6 +905,14 @@ pub struct Writer {
     /// The earlier pieces of each history, by its file's name: from the
     /// directory, once, and from what this writer set aside since.
     pieces: Option<HashMap<String, Vec<Piece>>>,
+    /// How much room the store's volume has ([`free_space`]).
+    free: FreeSpace,
+    valve: Arc<Valve>,
+    /// The histories that, with the disk short of space, were begun
+    /// again as their end only: such a file is begun again whenever it
+    /// has grown, and what it held in front is let go. (Any other file
+    /// is a whole history, and is kept — as an earlier piece.)
+    ends: HashSet<String>,
     /// Histories whose marks could not be written: written anew (from
     /// what the next save brings) rather than left with a hole.
     marks_stale: HashSet<String>,
@@ -861,13 +978,64 @@ impl Writer {
             resync,
             pieces: None,
             marks_stale: HashSet::new(),
+            free: FreeSpace::new(free_space),
+            valve: Arc::new(Valve::default()),
+            ends: HashSet::new(),
         }
+    }
+
+    /// The same writer, told how to find the free space and where to
+    /// say what it found.
+    pub fn with_valve(mut self, valve: Arc<Valve>, free: FreeSpace) -> Writer {
+        self.valve = valve;
+        self.free = free;
+        self
+    }
+
+    /// Whether histories are kept whole from here on: not while the
+    /// volume has less than [`SHORT_BELOW`] free, and again once it has
+    /// [`EASED_FROM`]. (Where the free space cannot be told, nothing
+    /// changes.)
+    fn judge(&mut self) -> bool {
+        let stopped = self.valve.stopped();
+        let Some(free) = (self.free.0)(&self.dir) else { return stopped };
+        self.valve.free.store(free, Ordering::Release);
+        let now = if stopped { free < EASED_FROM } else { free < SHORT_BELOW };
+        if now != stopped {
+            self.valve.stopped.store(now, Ordering::Release);
+        }
+        if !now {
+            self.ends.clear();
+        }
+        now
+    }
+
+    /// The disk is short of space: the file `name` is not to grow. Where
+    /// it holds more than twice what memory keeps of the history
+    /// (`keep..` of the stream), it is begun again with that end. A
+    /// whole history is not lost by it: the file stays, as an earlier
+    /// piece. What a file that was begun again so held in front is let
+    /// go — the stretch that is not kept.
+    fn hold_back(&mut self, name: &str, keep: u64, span: u64) -> io::Result<()> {
+        let Some(state) = self.state(name) else { return Ok(()) };
+        let end = state.origin + state.len;
+        let keep = keep.clamp(state.origin, end);
+        if keep - state.origin <= span.max(64 << 10) {
+            return Ok(());
+        }
+        let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
+        if !self.ends.contains(name) {
+            self.set_piece_aside(name, state)?;
+        }
+        self.rewrite(name, keep, &tail)?;
+        self.ends.insert(name.to_string());
+        Ok(())
     }
 
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -940,11 +1108,20 @@ impl Writer {
     /// The file `name` becomes an earlier piece of its history: what is
     /// to be written next cannot be joined to it.
     fn set_piece_aside(&mut self, name: &str, state: FileState) -> io::Result<()> {
+        if state.len == 0 {
+            // (Nothing to keep.)
+            self.files.remove(name);
+            let _ = fs::remove_file(self.dir.join(marks_name(name)));
+            return fs::remove_file(self.dir.join(name));
+        }
         let piece = Piece { file: piece_name(name, state.origin, state.origin + state.len), from: state.origin, end: state.origin + state.len };
         self.pieces(name);
         self.files.remove(name);
         fs::rename(self.dir.join(name), self.dir.join(&piece.file))?;
-        let _ = fs::remove_file(self.dir.join(marks_name(name)));
+        // (Its marks go with it: a piece is read as the file is.)
+        if fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece.file))).is_err() {
+            let _ = fs::remove_file(self.dir.join(marks_name(name)));
+        }
         self.pieces.get_or_insert_with(HashMap::new).entry(name.to_string()).or_default().push(piece);
         Ok(())
     }
@@ -960,6 +1137,9 @@ impl Writer {
             if let Some(adopt) = &open.adopt {
                 self.adopt(&name, adopt, saved)?;
             }
+        }
+        if self.valve.stopped() {
+            self.hold_back(&name, open.start.min(open.from), open.end().saturating_sub(open.start))?;
         }
         let state = self.state(&name);
         let said = |writer: &mut Writer, state: FileState, start: u64, alt_entry, held_end| HistoryRef {
@@ -1096,6 +1276,9 @@ impl Writer {
         for piece in pieces {
             let file = piece_name(name, piece.from, piece.end);
             link(&self.dir, &piece.file, &file)?;
+            if self.dir.join(marks_name(&piece.file)).exists() {
+                let _ = link(&self.dir, &marks_name(&piece.file), &marks_name(&file));
+            }
             mine.push(Piece { file, from: piece.from, end: piece.end });
         }
         self.pieces(name);
@@ -1146,6 +1329,7 @@ impl Writer {
     /// Write `snapshot`: the histories first, then the index.
     pub fn save(&mut self, snapshot: &Snapshot) -> io::Result<Saved> {
         create_private_dir(&self.dir)?;
+        self.judge();
         let mut saved = Saved::default();
         let mut failed: Option<io::Error> = None;
         let mut sessions = Vec::with_capacity(snapshot.open.len());
@@ -2024,6 +2208,132 @@ mod tests {
         w.save(&Snapshot { open: vec![open("b", 2, 5, b"567")], past: vec![] }).unwrap();
         assert_eq!(resync.load(Ordering::Acquire), 1);
         assert!(!dir.history("open-b.log").exists());
+    }
+
+    // --- the disk is short of space (Issue #140, decision 1) --------------
+
+    /// A writer that is told how much room there is.
+    fn writer_with_room(dir: &TempDir, room: u64) -> (Writer, Arc<AtomicU64>, Arc<Valve>) {
+        let (writer, _) = writer(dir);
+        let (free, valve) = (Arc::new(AtomicU64::new(room)), Arc::new(Valve::default()));
+        let told = free.clone();
+        (writer.with_valve(valve.clone(), FreeSpace::new(move |_: &Path| Some(told.load(Ordering::Acquire)))), free, valve)
+    }
+
+    /// `n` lines of 16 bytes, the first of them line `first`.
+    fn numbered(first: u64, n: u64) -> Vec<u8> {
+        (first..first + n).flat_map(|i| format!("line {i:09}\r\n").into_bytes()).collect()
+    }
+
+    /// With the disk short of space a history is no longer kept whole:
+    /// its file stops growing. What it held is not deleted — it stays as
+    /// an earlier piece — and what memory holds is still saved. With
+    /// room again, the history is kept whole from there on.
+    #[test]
+    fn a_history_stops_growing_while_the_disk_is_short_and_loses_nothing_it_had() {
+        const K: u64 = 16 << 10; // lines in 256 KiB: what "memory" keeps here
+        let dir = TempDir::new();
+        let (mut w, free, valve) = writer_with_room(&dir, EASED_FROM);
+        let at = |line: u64| line * 16;
+        // 1 MiB with room: all of it is in the file.
+        let all = numbered(0, 4 * K);
+        w.save(&Snapshot { open: vec![open("a", at(3 * K), 0, &all)], past: vec![] }).unwrap();
+        assert!(!valve.stopped() && body(&dir, "open-a.log") == all);
+
+        // The disk gets short: the next save keeps the whole history as
+        // a piece, and the file is the history's end.
+        free.store(SHORT_BELOW - 1, Ordering::Release);
+        let mut end = 4 * K;
+        let step = |w: &mut Writer, end: &mut u64| {
+            let more = numbered(*end, K);
+            w.save(&Snapshot { open: vec![open("a", at(*end), at(*end), &more)], past: vec![] }).unwrap();
+            *end += K;
+        };
+        step(&mut w, &mut end);
+        assert!(valve.stopped() && valve.free() == SHORT_BELOW - 1);
+        let piece = format!("open-a.0-{}.log", at(4 * K));
+        assert!(body(&dir, &piece) == all, "what the file held is kept");
+        // 5 MiB more: the file stays within what memory keeps, twice.
+        for _ in 0..20 {
+            step(&mut w, &mut end);
+            assert!(fs::metadata(dir.history("open-a.log")).unwrap().len() <= 16 + 3 * at(K), "the file does not grow");
+        }
+        assert_eq!(dir.names(), [piece.clone(), "open-a.log".to_string()]);
+        // What a start reads is what memory held; the index names the piece.
+        let read = dir.read();
+        assert!(read.plan.sessions[0].scrollback == numbered(end - K, K));
+        assert_eq!((read.on_disk[0].start, read.on_disk[0].from), (at(end - K), 0));
+
+        // Room again: from here on everything is kept.
+        free.store(EASED_FROM, Ordering::Release);
+        let resumed = fs::metadata(dir.history("open-a.log")).unwrap().len();
+        for _ in 0..8 {
+            step(&mut w, &mut end);
+        }
+        assert!(!valve.stopped());
+        assert_eq!(fs::metadata(dir.history("open-a.log")).unwrap().len(), resumed + 8 * at(K));
+        // Between the two thresholds nothing changes, either way.
+        free.store(SHORT_BELOW, Ordering::Release);
+        step(&mut w, &mut end);
+        assert!(!valve.stopped());
+        free.store(SHORT_BELOW - 1, Ordering::Release);
+        step(&mut w, &mut end);
+        free.store(EASED_FROM - 1, Ordering::Release);
+        step(&mut w, &mut end);
+        assert!(valve.stopped());
+        // Short again: the file that grew meanwhile is a history to keep.
+        assert_eq!(dir.names().len(), 3, "{:?}", dir.names());
+    }
+
+    /// Where the free space cannot be told, histories are kept whole.
+    #[test]
+    fn a_volume_that_does_not_say_its_room_changes_nothing() {
+        let dir = TempDir::new();
+        let (w, _) = writer(&dir);
+        let valve = Arc::new(Valve::default());
+        let mut w = w.with_valve(valve.clone(), FreeSpace::new(|_: &Path| None));
+        w.save(&Snapshot { open: vec![open("a", 0, 0, &numbered(0, 1 << 16))], past: vec![] }).unwrap();
+        assert!(!valve.stopped() && dir.names() == ["open-a.log"]);
+        assert!(free_space(&dir.0).is_some_and(|free| free > 0), "this volume says its room");
+    }
+
+    /// An older part is read from the earlier pieces as from the file,
+    /// and where a stretch was not kept, that is what is said: its
+    /// range, and nothing else.
+    #[test]
+    fn an_older_part_is_read_across_the_pieces_and_names_what_was_not_kept() {
+        const K: u64 = 16 << 10;
+        let dir = TempDir::new();
+        let (mut w, free, _) = writer_with_room(&dir, EASED_FROM);
+        let at = |line: u64| line * 16;
+        let all = numbered(0, 12 * K);
+        w.save(&Snapshot { open: vec![open("a", at(3 * K), 0, &all[..at(4 * K) as usize])], past: vec![] }).unwrap();
+        free.store(0, Ordering::Release);
+        for k in 4..12 {
+            w.save(&Snapshot { open: vec![open("a", at(k * K), at(k * K), &all[at(k * K) as usize..at((k + 1) * K) as usize])], past: vec![] }).unwrap();
+        }
+        let origin = fs::read(dir.history("open-a.log")).unwrap()[8..16].try_into().map(u64::from_le_bytes).unwrap();
+        assert!(origin > at(4 * K), "a stretch was let go: {origin}");
+        let history = dir.history("");
+        let older = |before: u64| read_older(&history, "a", before, 64 << 10, 1 << 20, (before, &[]));
+        // Down to the file's first byte…
+        let mut before = at(12 * K);
+        while before > origin {
+            let part = older(before).unwrap();
+            assert!(part.more && part.gap.is_none() && part.bytes == all[part.from as usize..before as usize]);
+            before = part.from;
+        }
+        // …then the stretch that was not kept, and nothing of it…
+        let part = older(before).unwrap();
+        assert_eq!((part.from, part.more, part.bytes.len(), part.gap), (at(4 * K), true, 0, Some((at(4 * K), origin))));
+        // …then the piece, down to the history's first byte.
+        before = part.from;
+        while before > 0 {
+            let part = older(before).unwrap();
+            assert!(part.gap.is_none() && part.bytes == all[part.from as usize..before as usize] && part.more == (part.from > 0));
+            before = part.from;
+        }
+        assert!(matches!(older(0), Err(OlderError::Gone)));
     }
 
     // --- a past session keeps the tab's whole history (Issue #140) -------
