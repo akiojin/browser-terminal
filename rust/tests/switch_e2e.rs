@@ -60,6 +60,22 @@ enum Who {
 }
 
 /// One machine's worth.
+/// A port nothing listens on, that no other test of this run was given:
+/// the system hands the same number out again once it is free, and the
+/// tests here run side by side — one's product would be found on the
+/// port of another ("on the port there is Other").
+fn unused_port() -> u16 {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
+}
+
 struct World {
     root: PathBuf,
     config_dir: PathBuf,
@@ -95,7 +111,7 @@ impl World {
         for file in ["tray.js", "server.js"] {
             fs::copy(stub.join(file), node_tree.join("src").join(file)).unwrap();
         }
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = unused_port();
         World {
             install: root.join("the install"),
             config_dir,
