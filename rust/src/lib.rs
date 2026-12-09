@@ -47,6 +47,7 @@ pub mod perf;
 pub mod pty;
 pub mod restore;
 pub mod scrollback;
+pub mod split;
 pub mod server;
 pub mod stages;
 pub mod store;
