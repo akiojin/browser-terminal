@@ -327,11 +327,13 @@ async function fillSession(server, token, printer, kind, bytes, limitMs) {
   // at each tenth of the way.
   const answers = [];
   const pace = [];
-  let printing = true, timedOut = false;
+  let printing = true, timedOut = false, gaveUp = false, unanswered = 0;
   const asking = (async () => {
     while (printing) {
       const a = now();
-      try { await (await fetch(`${server.base}/sessions`, { headers: server.headers })).arrayBuffer(); } catch (e) { /* counted as it took */ }
+      // (Given up on after 30 s, and counted as that: a product that is
+      // behind on its output does not answer at all.)
+      try { await (await fetch(`${server.base}/sessions`, { headers: server.headers, signal: AbortSignal.timeout(30000) })).arrayBuffer(); } catch (e) { unanswered++; }
       answers.push(now() - a);
       await sleep(100);
     }
@@ -347,9 +349,17 @@ async function fillSession(server, token, printer, kind, bytes, limitMs) {
       await sleep(20);
     }
   })();
-  const limit = setTimeout(() => { timedOut = true; if (!stopSent) { stopSent = true; ws.send(JSON.stringify({ type: "input", data: "q" })); } }, limitMs);
+  // At the time limit the printer is told to stop; a product that has not
+  // shown the end of the printing a minute later is behind on its output
+  // (the key itself waits in its queue): the scenario is given up on.
+  let giveUp = null;
+  const limit = setTimeout(() => {
+    timedOut = true;
+    if (!stopSent) { stopSent = true; ws.send(JSON.stringify({ type: "input", data: "q" })); }
+    giveUp = setTimeout(() => { gaveUp = true; done(); }, 60000);
+  }, limitMs);
   await finished;
-  clearTimeout(limit);
+  clearTimeout(limit); clearTimeout(giveUp);
   const took = now() - t0;
   printing = false;
   await asking; await pacing;
@@ -358,8 +368,8 @@ async function fillSession(server, token, printer, kind, bytes, limitMs) {
   await sleep(300);
   const sorted = answers.slice().sort((a, b) => a - b);
   return {
-    id, printed_bytes: got, print_ms: round(took), print_stopped_at_the_time_limit: timedOut, pace,
-    list_answers_while_printing: { asked: answers.length, median_ms: median(answers), p95_ms: sorted.length ? round(sorted[Math.floor(sorted.length * 0.95)]) : null, max_ms: sorted.length ? round(sorted[sorted.length - 1]) : null },
+    id, printed_bytes: got, print_ms: round(took), print_stopped_at_the_time_limit: timedOut, print_did_not_end: gaveUp, pace,
+    list_answers_while_printing: { asked: answers.length, unanswered_in_30s: unanswered, median_ms: median(answers), p95_ms: sorted.length ? round(sorted[Math.floor(sorted.length * 0.95)]) : null, max_ms: sorted.length ? round(sorted[sorted.length - 1]) : null },
   };
 }
 
@@ -413,7 +423,9 @@ async function measureReplay(program, work, browser, scenario, runs, printLimitM
     const filled = await fillSession(server, token, printer, scenario.kind, scenario.bytes, printLimitMs);
     const { id: _id, ...printing } = filled;
     Object.assign(out, printing);
-    for (let run = 0; run < runs; run++) {
+    // (A product that is still behind on the printing is not asked for a
+    // replay: the attach would wait in the same queue.)
+    for (let run = 0; run < (filled.print_did_not_end ? 0 : runs); run++) {
       const before = perfLines(dir).filter((l) => l.kind === "bt-replay").length;
       const context = await browser.newContext({ viewport: { width: 1100, height: 720 } });
       const page = await context.newPage();

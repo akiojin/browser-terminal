@@ -1,0 +1,74 @@
+{
+  "measured_at": "2026-12-09T00:50:07.518Z",
+  "runs": 3,
+  "environment": {
+    "os": "Windows_NT 10.0.26300 x64",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "cores": 32,
+    "memory_gb": 128,
+    "node": "v24.11.0",
+    "server": "browser-terminal 0.5.1 (unknown, x86_64-pc-windows-msvc)",
+    "server_program": "release",
+    "browser": "chromium 158.0.8127.108 (headless)"
+  },
+  "startup": [],
+  "replay": [
+    {
+      "scenario": "alt (open) 30 MB",
+      "kind": "alt",
+      "wanted_bytes": 31457280,
+      "scrollback_bytes": 262144,
+      "runs": [],
+      "printed_bytes": 31257191,
+      "print_ms": 540012.9,
+      "print_stopped_at_the_time_limit": true,
+      "print_did_not_end": true,
+      "pace": [
+        {
+          "upto_bytes": 3148417,
+          "bytes_per_s": 116313
+        },
+        {
+          "upto_bytes": 6293909,
+          "bytes_per_s": 117443
+        },
+        {
+          "upto_bytes": 9450436,
+          "bytes_per_s": 112603
+        },
+        {
+          "upto_bytes": 12757453,
+          "bytes_per_s": 84293
+        },
+        {
+          "upto_bytes": 15839311,
+          "bytes_per_s": 65502
+        },
+        {
+          "upto_bytes": 18921477,
+          "bytes_per_s": 53575
+        },
+        {
+          "upto_bytes": 22036629,
+          "bytes_per_s": 42036
+        },
+        {
+          "upto_bytes": 25330113,
+          "bytes_per_s": 41313
+        },
+        {
+          "upto_bytes": 28411066,
+          "bytes_per_s": 34406
+        }
+      ],
+      "list_answers_while_printing": {
+        "asked": 657,
+        "unanswered_in_30s": 14,
+        "median_ms": 4,
+        "p95_ms": 330.1,
+        "max_ms": 30015.1
+      },
+      "server_peak_memory_mb": 87
+    }
+  ]
+}
