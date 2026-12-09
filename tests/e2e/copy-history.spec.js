@@ -167,7 +167,7 @@ test("lines the page no longer holds are not in the copy, and the note says how 
   expect(rows[0], "the copy begins where the page's history begins").toBeGreaterThan(1000);
   await expect(note(page)).toBeVisible();
   await expect(note(page)).toContainText(dropped.toLocaleString("en-US"));
-  await expect(note(page)).toContainText("not in the copy");
+  await expect(note(page)).toContainText("Not in the copy");
   // The note stays until it is closed.
   await page.waitForTimeout(1500);
   await expect(note(page)).toBeVisible();

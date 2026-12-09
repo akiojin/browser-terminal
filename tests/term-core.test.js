@@ -1878,9 +1878,9 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     eq(h.historyCopyNote({ dropped: 0, unloaded: null }), "", "copy history: everything was copied, nothing to say");
     eq(h.historyCopyNote({ dropped: 0, unloaded: 0 }), "", "copy history: ... also when the server says there is nothing older");
     const dropped = h.historyCopyNote({ dropped: 12345, unloaded: null });
-    ok(/12,345/.test(dropped) && /not in the copy/.test(dropped), "copy history: the lines the page no longer holds are said: " + dropped);
+    ok(/12,345/.test(dropped) && /Not in the copy/.test(dropped), "copy history: the lines the page no longer holds are said: " + dropped);
     const unloaded = h.historyCopyNote({ dropped: 0, unloaded: 3 * 1048576 });
-    ok(/3\.0 MB/.test(unloaded) && /not in the copy/.test(unloaded) && /not loaded/.test(unloaded), "copy history: the history that is not loaded is said, with its size: " + unloaded);
+    ok(/3\.0 MB/.test(unloaded) && /Not in the copy/.test(unloaded) && /not loaded/.test(unloaded), "copy history: the history that is not loaded is said, with its size: " + unloaded);
     const both = h.historyCopyNote({ dropped: 7, unloaded: 2048 });
     ok(/\b7\b/.test(both) && /2 KB/.test(both), "copy history: both are said: " + both);
   }

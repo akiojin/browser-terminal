@@ -316,6 +316,7 @@
     <button id="clear">Clear</button>
     <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
     <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
+    <button id="copyhistory" title="Copy the whole history of this tab and its screen to the clipboard, as text">Copy history</button>
     <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
   </div>
@@ -576,6 +577,29 @@ class TermCore {
     return lines.join("\n");
   }
   scrollbackText() { return this.scrollback.map(r => this.rowText(r)).join("\n"); }
+  // Everything this screen holds, as text: the history and the screen, a
+  // wrapped line as the one line it is ("Copy history", BT-009 FR-13). A
+  // row that goes on in the next is read to the width it was wrapped at
+  // (see printChar), without a line end after it; every other row as it
+  // is shown, without the blanks after its last character.
+  historyText() {
+    const rows = this.scrollback.concat(this.grid);
+    const lines = [];
+    let line = "";
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (i + 1 < rows.length && typeof row.wrapped === "number" && row.wrapped > 0 && row.wrapped <= this.cols) {
+        const width = row.wrapped - (row.wrapPad || 0);
+        const n = Math.min(row.length, width);
+        for (let x = 0; x < n; x++) { const c = row[x]; if (c.w !== 0) line += c.t; }
+        for (let x = row.length; x < width; x++) line += " "; // (the history keeps a row without the blanks at its end)
+      } else {
+        lines.push((line + this.rowText(row)).replace(/\s+$/, ""));
+        line = "";
+      }
+    }
+    return lines.join("\n");
+  }
   visibleText(viewOffset) { // text of the window shown at this scroll offset (0 = live)
     const off = Math.max(0, Math.min(viewOffset | 0, this.scrollback.length));
     const base = this.scrollback.length - off;
@@ -1536,6 +1560,22 @@ function pickRecoverySession(sessions, excludeId) {
   }
   return null;
 }
+// --- "Copy history": what is not in the copy (Issue #140 B2) -------------------
+// `dropped`: lines the page no longer holds (they went at its limit).
+// `unloaded`: bytes of older history the server has and the page has not
+// loaded; null when the server does not say. "": everything was copied.
+function historyCopyNote(info) {
+  const parts = [];
+  const dropped = Number(info && info.dropped) || 0;
+  const unloaded = Number(info && info.unloaded) || 0;
+  if (dropped > 0) {
+    parts.push("the oldest " + dropped.toLocaleString("en-US") + (dropped === 1 ? " line" : " lines") + " of this tab, which the page no longer holds");
+  }
+  if (unloaded > 0) parts.push("about " + loadSize(unloaded) + " of older history, which is on the server and not loaded");
+  if (!parts.length) return "";
+  return "Copied what the page holds. Not in the copy: " + parts.join("; and ") + ".";
+}
+
 // --- the loading display (Issue #119) ---------------------------------------
 // From the moment a session is asked for until its screen is on show, the
 // page says what it is doing: connecting, receiving the history, drawing
@@ -2688,6 +2728,15 @@ function forgetScreens(open) {
 const REPLAY_SLICE = 32768;
 const REPLAY_BUDGET_MS = 12;
 let replayJob = null; // { fresh, text, pos, restored, raf, timer }: the replay being read
+// The last hello's replay_from and history_from, for the screen its
+// replay makes: { from, oldest }, each a position in the session's output
+// or null.
+let helloHistory = { from: null, oldest: null };
+function historyPositions(msg) {
+  const from = Number(msg && msg.replay_from), oldest = Number(msg && msg.history_from);
+  const said = msg && msg.replay_from != null && msg.history_from != null && Number.isFinite(from) && Number.isFinite(oldest) && oldest >= 0 && oldest <= from;
+  return said ? { from, oldest } : { from: null, oldest: null };
+}
 function adoptReplay(text, restored) {
   // The replay of an attach: the session's screen, rebuilt from what the
   // server kept. Read whole into a new screen and shown in one paint; a
@@ -2699,7 +2748,7 @@ function adoptReplay(text, restored) {
   // read unguarded, the clear erases the history tail and the marker
   // from the grid before they reach scrollback (Issue #53).
   fresh.replayGuard = restored;
-  replayJob = { fresh, text, pos: 0, raf: null, timer: null };
+  replayJob = { fresh, text, pos: 0, raf: null, timer: null, history: helloHistory };
   loadStep("draw", { done: 0 });
   stepReplay();
 }
@@ -2737,6 +2786,7 @@ function stepReplay() {
   fresh.replayGuard = false;
   fresh.sbAdded = 0;
   fresh.loaded = true;
+  fresh.histFrom = job.history.from; fresh.histOldest = job.history.oldest;
   // The window may have changed size while the replay was read.
   if (fresh.cols !== term.cols || fresh.rows !== term.rows) fresh.resize(term.cols, term.rows);
   if (viewOffset > 0) viewOffset = sameView(term, fresh, viewOffset);
@@ -3474,6 +3524,10 @@ function connect() {
           }
           awaitingReplay = true;
           replayRestored = !!msg.restored;
+          // Where the replay begins in the session's output, and the
+          // oldest place the server can still send (Issue #140 §2). A
+          // server that does not say has nothing older to give.
+          helloHistory = historyPositions(msg);
           setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None
@@ -3483,6 +3537,7 @@ function connect() {
             loadStep("receive", { bytes: Number(msg.replay_bytes), open: true });
           } else {
             term.loaded = true;
+            term.histFrom = helloHistory.from; term.histOldest = helloHistory.oldest;
             loadDone();
           }
           const p = new URLSearchParams(location.search);
@@ -4535,6 +4590,21 @@ document.getElementById("copyscreen").onclick = async (ev) => {
   const ok = text ? await copyPlainText(text) : false;
   clipNote(ok || !text ? "" : COPY_FAILED);
   flashLabel(btn, ok ? "Copied" : text ? "Copy failed" : "Nothing to copy");
+  ime.focus({ preventScroll: true });
+};
+// "Copy history" (BT-009 FR-13): everything the page holds of this tab —
+// the history and the screen — from the rows' data. What is not in the
+// copy is said in the note that stays: lines the page no longer holds,
+// and history the server has that the page has not loaded (the hello's
+// replay_from and history_from; a server that does not say has none, as
+// far as the page knows).
+document.getElementById("copyhistory").onclick = async (ev) => {
+  const btn = ev.currentTarget;
+  const text = copyText(term.historyText());
+  const ok = text ? await copyPlainText(text) : false;
+  const unloaded = Number.isFinite(term.histFrom) && Number.isFinite(term.histOldest) ? Math.max(0, term.histFrom - term.histOldest) : null;
+  clipNote(!text ? "" : ok ? historyCopyNote({ dropped: term.sbDropped, unloaded }) : COPY_FAILED);
+  flashLabel(btn, ok ? "Copied " + text.split("\n").length.toLocaleString("en-US") + " lines" : text ? "Copy failed" : "Nothing to copy");
   ime.focus({ preventScroll: true });
 };
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss

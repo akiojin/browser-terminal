@@ -377,6 +377,12 @@ line of the history are both reachable.
   the focus the keys are the field's; with the focus on the terminal every
   key goes to the program — except Ctrl+Shift+F, which the program no
   longer gets. Ctrl+F goes to the program as before.
+- **Copy history** (BT-009 FR-13): the button copies everything the page
+  holds of the tab — the history and the screen — as text, a wrapped line
+  as one line. What is not in the copy (lines that went at the page's
+  limit, history the server has and the page has not loaded) is said in a
+  note that stays. Copy screen, a drag selection and Select All are as
+  they were.
 
 Tests: `tests/term-core.test.js` (the history's data) and
 `tests/e2e/scrollback.spec.js` (the document's size, both ends reached).
