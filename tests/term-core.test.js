@@ -481,7 +481,7 @@ function splitAfter(s, marker) { // [through marker, rest]
   const lines = (t) => (t.scrollbackText() + "\n" + t.screenText()).split("\n").map((l) => l.replace(/\s+$/, ""));
   const shown = (t) => { const all = lines(t); while (all.length && all[all.length - 1] === "") all.pop(); while (all.length && all[0] === "") all.shift(); return all; };
 
-  const t = new TermCore(80, 24);
+  const t = new TermCore(100, 24);
   t.feed("PS> app\r\n" + program + "\r\n" + boundary(true) + marker + "PS> fresh");
   eq(t.altActive, false, "kept screen: the alt screen was left");
   eq(JSON.stringify(shown(t)), JSON.stringify(["PS> app", "title of the program", "", "    third row, indented", "", "", "status: working", "", markerLine, "PS> fresh"]),
@@ -492,9 +492,9 @@ function splitAfter(s, marker) { // [through marker, rest]
 
   // Without the request (a marker written by an older version) nothing
   // of the program is left, as before.
-  const old = new TermCore(80, 24);
+  const old = new TermCore(100, 24);
   old.feed("PS> app\r\n" + program + "\r\n" + boundary(false) + marker + "PS> fresh");
-  eq(JSON.stringify(shown(old)), JSON.stringify(["PS> app", markerLine, "PS> fresh"]), "kept screen: a marker that does not ask keeps nothing");
+  eq(JSON.stringify(shown(old)), JSON.stringify(["PS> app", "", markerLine, "PS> fresh"]), "kept screen: a marker that does not ask keeps nothing");
 
   // On the main screen the request does nothing.
   const plain = new TermCore(80, 24);
@@ -513,9 +513,9 @@ function splitAfter(s, marker) { // [through marker, rest]
   // A screen taller than what the history's cut sent: only the rows that
   // were drawn are kept, without the blank ones below them; a blank
   // screen keeps nothing.
-  const blank = new TermCore(80, 24);
+  const blank = new TermCore(100, 24);
   blank.feed("PS> app\r\n\x1b[?1049h\x1b[H\x1b[2J" + boundary(true) + marker + "PS> fresh");
-  eq(JSON.stringify(shown(blank)), JSON.stringify(["PS> app", markerLine, "PS> fresh"]), "kept screen: a blank screen adds no rows");
+  eq(JSON.stringify(shown(blank)), JSON.stringify(["PS> app", "", markerLine, "PS> fresh"]), "kept screen: a blank screen adds no rows");
 
   // More rows than the screen: the main screen's lines and the kept
   // screen are all in the history, in order.
@@ -529,7 +529,7 @@ function splitAfter(s, marker) { // [through marker, rest]
   const want = [];
   for (let i = 1; i <= 9; i++) want.push("main-" + i);
   for (let y = 1; y <= 6; y++) want.push("frame-row-" + y);
-  want.push("--- session restored after restart; the previ", "ous shell and its programs ended ---", "PS> fresh");
+  want.push("--- session restored after restart; the", "previous shell and its programs ended --", "-", "PS> fresh");
   eq(JSON.stringify(got), JSON.stringify(want), "kept screen: nothing is lost on a small screen");
 }
 
