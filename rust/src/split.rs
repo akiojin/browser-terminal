@@ -340,8 +340,15 @@ pub fn read_older(history: &Path, id: &str, before: u64, max: u64, cap: usize, m
         // begin at, to the first line's start behind it.
         let known = marks.iter().rev().find(|m| m.at <= target && m.kind != MarkKind::AltIn).map_or(origin, |m| m.at);
         let upto = before.min(target + 2 * crate::scrollback::MARK_EVERY as u64);
-        let window = slice(known, upto)?;
-        match crate::scrollback::start_at_or_after(&window, (target - known) as usize) {
+        // (Piece by piece: with no mark near, it is a long way.)
+        let mut finder = crate::scrollback::StartFinder::new((target - known) as usize);
+        let (mut at, mut found) = (known, None);
+        while found.is_none() && at < upto {
+            let next = upto.min(at + crate::scrollback::MARK_EVERY as u64);
+            found = finder.feed(&slice(at, next)?);
+            at = next;
+        }
+        match found.or(finder.other()) {
             Some(found) if known + (found as u64) < before => known + found as u64,
             _ => known,
         }

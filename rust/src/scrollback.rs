@@ -361,18 +361,45 @@ pub const MARK_EVERY: usize = 256 * 1024;
 /// there is none, the first place at or after `target` on the main screen
 /// where a character or a sequence begins.
 pub fn start_at_or_after(buf: &[u8], target: usize) -> Option<usize> {
-    let mut st = Scanner::new();
-    let mut other = None;
-    for (i, &b) in buf.iter().enumerate() {
-        if i >= target && other.is_none() && st.state == State::Ground && !st.alt && starts_char(b) {
-            other = Some(i);
-        }
-        st.feed(b, i);
-        if b == b'\n' && i + 1 >= target && st.state == State::Ground && !st.alt && st.plain {
-            return Some(i + 1);
-        }
+    let mut finder = StartFinder::new(target);
+    finder.feed(buf).or(finder.other())
+}
+
+/// [`start_at_or_after`], for a stretch that is read piece by piece.
+pub struct StartFinder {
+    st: Scanner,
+    at: usize,
+    target: usize,
+    other: Option<usize>,
+}
+
+impl StartFinder {
+    pub fn new(target: usize) -> Self {
+        Self { st: Scanner::new(), at: 0, target, other: None }
     }
-    other
+
+    /// The next bytes of the stretch. `Some`: the start of a line that
+    /// was looked for (an offset in the stretch).
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+        for &b in bytes {
+            let i = self.at;
+            if i >= self.target && self.other.is_none() && self.st.state == State::Ground && !self.st.alt && starts_char(b) {
+                self.other = Some(i);
+            }
+            self.st.feed(b, i);
+            self.at += 1;
+            if b == b'\n' && i + 1 >= self.target && self.st.state == State::Ground && !self.st.alt && self.st.plain {
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+
+    /// With no such start of a line: the first place at or after the
+    /// target on the main screen where a character or a sequence begins.
+    pub fn other(&self) -> Option<usize> {
+        self.other
+    }
 }
 
 /// How much output is held for a save that does not come (a store that
