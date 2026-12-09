@@ -221,6 +221,10 @@
              border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
              font-size: 12.5px; cursor: default; }
   #findbar[hidden] { display: none; }
+  /* "Search older" and the line that says how that search goes (FR-15). */
+  #findbar { flex-wrap: wrap; }
+  #findolder[hidden], #findnote[hidden] { display: none; }
+  #findnote { flex: 0 0 100%; font-size: 12px; white-space: normal; }
   #findq { font: inherit; flex: 1 1 16em; width: 16em; min-width: 5em; background: var(--btn-bg); color: var(--text);
            border: 1px solid var(--btn-border); border-radius: 4px; padding: 3px 6px; }
   #findq:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -357,7 +361,9 @@
     <button id="findcase" title="Match the case of letters" aria-label="Match the case of letters" aria-pressed="false">Aa</button>
     <button id="findprev" title="The match before, older (Enter)" aria-label="The match before">&#8593;</button>
     <button id="findnext" title="The match after, newer (Shift+Enter)" aria-label="The match after">&#8595;</button>
+    <button id="findolder" title="Search older history too: it is loaded piece by piece until the text is found" hidden>Search older</button>
     <button id="findclose" title="Close the search (Esc)" aria-label="Close the search">×</button>
+    <div id="findnote" role="status" aria-live="polite" hidden></div>
   </div>
   <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
             aria-label="terminal input"></textarea>
@@ -1706,6 +1712,30 @@ function olderBandView(s) {
   }
   return { show: true, kind: "more", press: true, text: "Show older history (about " + loadSize(s.from - s.oldest) + " more)" };
 }
+// "Search older" in the search field (BT-009 FR-15): the button and the
+// line under the field. `s`: needle (the text searched for), oldest /
+// from / lines / limit / updating as for the band, seeking (older history
+// is being searched), outcome (how the last such search ended: "start" —
+// the first output was reached, "limit", "failed", "stopped", or "").
+function findOlderView(s) {
+  if (!s.needle) return { show: false, press: false, label: "", note: "" };
+  if (s.seeking) {
+    const left = s.oldest !== null && s.oldest !== undefined && s.from !== null && s.from !== undefined && s.from > s.oldest
+      ? " (about " + loadSize(s.from - s.oldest) + " left)" : "";
+    return { show: true, press: true, label: "Stop", note: "Searching older history…" + left };
+  }
+  const can = s.oldest !== null && s.oldest !== undefined && s.from !== null && s.from !== undefined && s.oldest < s.from &&
+    s.lines < s.limit && !s.updating;
+  const note = s.outcome === "start" ? "Not found: the first output of this tab is reached."
+    : s.outcome === "limit" ? "Not found within the " + Number(s.limit).toLocaleString("en-US") + " lines the page can hold."
+    : s.outcome === "failed" ? "Older history could not be loaded."
+    : "";
+  // Searched through already (to the first output, or to all the page can
+  // hold): what was loaded for that may have gone again at the limit, and
+  // searching it once more finds nothing new. Another text starts afresh.
+  const done = s.outcome === "start" || s.outcome === "limit";
+  return { show: can && !done, press: can && !done, label: "Search older", note };
+}
 // The load of a piece of older history, for the small loading note (the
 // same fields as loadingView gives). A failure is said in the band.
 function olderLoadView(job, now) {
@@ -2305,7 +2335,9 @@ const olderBand = document.getElementById("olderband");
 const olderBtn = document.getElementById("olderbtn");
 let olderPainted = "";
 function syncHistoryLimit() {
-  const limit = viewOffset > 0 ? HISTORY_SEEN_LIMIT : TC_SCROLLBACK_LIMIT;
+  // (Also while older history is searched: what is loaded for that must
+  // stay until the search is over.)
+  const limit = viewOffset > 0 || (findSeek && findSeek.term === term) ? HISTORY_SEEN_LIMIT : TC_SCROLLBACK_LIMIT;
   if (term.scrollbackLimit !== limit) term.setHistoryLimit(limit);
 }
 function olderState() {
@@ -2328,6 +2360,13 @@ function paintOlder() {
   olderBtn.textContent = v.text;
   olderBtn.disabled = !v.press;
 }
+function olderOver(job, how) {
+  // Whoever asked for the load is told how it ended: "added" (the lines
+  // are in front), "failed", "ended" (nothing was put in), "cancelled".
+  const then = job.then;
+  job.then = null;
+  if (then) then(how);
+}
 function cancelOlder() {
   const job = older;
   older = null;
@@ -2337,6 +2376,7 @@ function cancelOlder() {
   if (job.timer !== null) clearTimeout(job.timer);
   if (job.endTimer) clearTimeout(job.endTimer);
   paintLoading();
+  olderOver(job, "cancelled");
 }
 function olderEnd(job) {
   // The load is over with nothing to say.
@@ -2344,6 +2384,7 @@ function olderEnd(job) {
   older = null;
   paintLoading();
   requestRender();
+  olderOver(job, "ended");
 }
 function olderFail(job, why) {
   if (older !== job) return;
@@ -2351,6 +2392,7 @@ function olderFail(job, why) {
   job.error = why;
   paintLoading();
   paintOlder();
+  olderOver(job, "failed");
 }
 function olderPress() {
   // The band was pressed (or Shift+PageUp at the first line).
@@ -2370,7 +2412,7 @@ function olderPress() {
   loadOlder();
   return true;
 }
-async function loadOlder() {
+async function loadOlder(then) {
   // One piece of older output (up to OLDER_MAX bytes, from a place the
   // server chooses up to the first line held) is asked for, read by an
   // emulator of its own in stretches between frames, and its rows are put
@@ -2381,7 +2423,8 @@ async function loadOlder() {
   const now = performance.now();
   const job = older = { term: screen, session: id, before, state: "busy", phase: "receive", since: now, progressAt: now,
                         got: 0, total: 0, done: 0, shown: false, shownAt: 0, error: "", ctl: new AbortController(),
-                        raf: null, timer: null, endTimer: null, reader: null, text: "", pos: 0, from: null, more: true };
+                        raf: null, timer: null, endTimer: null, reader: null, text: "", pos: 0, from: null, more: true,
+                        then: then || null };
   paintOlder();
   paintLoading();
   let bytes;
@@ -2501,6 +2544,7 @@ function stepOlder() {
   else older = null;
   paintLoading();
   requestRender();
+  olderOver(job, "added");
 }
 olderBtn.addEventListener("click", () => { olderPress(); ime.focus({ preventScroll: true }); });
 for (const type of ["mousedown", "mouseup", "wheel", "contextmenu"]) olderBand.addEventListener(type, (e) => e.stopPropagation());
@@ -2542,7 +2586,70 @@ function findReveal() {
   if (idx >= top && idx < top + term.rows) return;
   viewOffset = n - Math.max(0, Math.min(n, idx - Math.floor(term.rows / 2)));
 }
+// The search goes on into older history (BT-009 FR-15): pieces of it are
+// loaded (loadOlder) until a match is in one, the first output is reached,
+// the page holds all the lines it can, a load fails, or it is stopped.
+let findSeek = null;     // { term }: older history is being searched for this screen
+let findOutcome = "";    // how the last such search ended (findOlderView)
+const findOlderBtn = document.getElementById("findolder");
+const findNoteEl = document.getElementById("findnote");
+function endSeek(outcome) {
+  const was = findSeek;
+  findSeek = null;
+  findOutcome = outcome;
+  if (was && older && older.term === was.term && older.state === "busy") cancelOlder(); // the piece on its way is not put in
+  requestRender();
+}
+function seekOlder() {
+  if (findSeek) { endSeek("stopped"); return; }
+  if (!findOpen || finder.needle === "") return;
+  findSeek = { term };
+  findOutcome = "";
+  seekStep();
+  requestRender();
+}
+function seekStep() {
+  const seek = findSeek;
+  if (!seek) return;
+  if (seek.term !== term || !findOpen) { endSeek("stopped"); return; }
+  if (term.scrollback.length >= HISTORY_SEEN_LIMIT) { endSeek("limit"); return; }
+  const from = term.histFrom, oldest = term.histOldest;
+  if (oldest === null || (from !== null && oldest >= from)) { endSeek("start"); return; }
+  if (from === null) { endSeek("stopped"); return; } // the first line's place is not known: the band offers the other way
+  term.setHistoryLimit(HISTORY_SEEN_LIMIT);
+  const first = term.sbDropped;
+  loadOlder((how) => {
+    if (findSeek !== seek) return;
+    if (how !== "added") { endSeek(how === "failed" ? "failed" : "stopped"); return; }
+    // A match in what was put in front: the one nearest to what was there.
+    finder.update(term);
+    const i = finder.lastAtOrBefore(first - 1, Infinity);
+    if (i >= 0) {
+      findSeek = null;
+      findOutcome = "";
+      settleView();
+      findCur = finder.at(i);
+      findTerm = term;
+      findReveal();
+      requestRender();
+      return;
+    }
+    seekStep();
+  });
+}
+function paintFindOlder() {
+  const v = findOlderView({
+    needle: finder.needle, oldest: term.histOldest, from: term.histFrom, lines: term.scrollback.length, limit: HISTORY_SEEN_LIMIT,
+    seeking: !!findSeek, outcome: findOutcome, updating: serverUpdating(),
+  });
+  if (findOlderBtn.hidden !== !v.show) findOlderBtn.hidden = !v.show;
+  if (findOlderBtn.textContent !== v.label && v.show) findOlderBtn.textContent = v.label;
+  if (findNoteEl.textContent !== v.note) findNoteEl.textContent = v.note;
+  if (findNoteEl.hidden !== (v.note === "")) findNoteEl.hidden = v.note === "";
+}
 function findInput() {
+  if (findSeek) endSeek("stopped"); // another text: the search for the old one is over
+  findOutcome = "";
   finder.set(findQ.value, findExact);
   settleView();
   findSync(true);
@@ -2568,6 +2675,7 @@ function paintFind() {
   const none = finder.needle !== "" && finder.count === 0;
   const text = finder.needle === "" ? "" : none ? "0" : (i >= 0 ? String(i + 1) : "–") + " / " + finder.count;
   if (findCountEl.textContent !== text) findCountEl.textContent = text;
+  paintFindOlder();
   findBar.classList.toggle("none", none);
   const from = term.sbDropped + term.scrollback.length - viewOffset;
   const marks = finder.marks(term, from, term.rows, findCur);
@@ -2599,6 +2707,8 @@ function openFind() {
 }
 function closeFind() {
   if (!findOpen) return;
+  if (findSeek) endSeek("stopped");
+  findOutcome = "";
   findOpen = false;
   findBar.hidden = true;
   termwrap.classList.remove("finding");
@@ -2613,7 +2723,7 @@ findQ.addEventListener("keydown", (e) => {
   // handling leaves a key alone that is pressed in a field.)
   if (e.isComposing) return;
   if (e.key === "Enter") { findStep(e.shiftKey ? 1 : -1); e.preventDefault(); }
-  else if (e.key === "Escape") { closeFind(); e.preventDefault(); }
+  else if (e.key === "Escape") { if (findSeek) endSeek("stopped"); else closeFind(); e.preventDefault(); } // (first the search into older history, then the field)
 });
 document.getElementById("findprev").onclick = () => { findStep(-1); findQ.focus({ preventScroll: true }); };
 document.getElementById("findnext").onclick = () => { findStep(1); findQ.focus({ preventScroll: true }); };
@@ -2624,6 +2734,7 @@ document.getElementById("findcase").onclick = (e) => {
   findQ.focus({ preventScroll: true });
 };
 document.getElementById("findclose").onclick = () => closeFind();
+findOlderBtn.onclick = () => { seekOlder(); findQ.focus({ preventScroll: true }); };
 document.getElementById("find").onclick = () => openFind();
 // The field lies over the terminal: what the mouse does on it is not the
 // terminal's (no focus for the terminal, no report to the program, no
