@@ -168,7 +168,9 @@ Before this layout the store was `sessions.json` alone, with every history in it
 as base64: each save wrote all of it, and a start decoded all of it before
 it could list the tabs (Issue #124). Now a save appends to the history
 files what the sessions put out since the save before, and replaces the
-index, which is small.
+index, which is small. The history of a past session is not read at a
+start: it is read when the session is reopened or its transcript is asked
+for.
 
 `sessions.json` is read when there is no index — the first start of a
 version that knows the split layout — and stays as it is from then on. A

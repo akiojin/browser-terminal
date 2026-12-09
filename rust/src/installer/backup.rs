@@ -281,6 +281,7 @@ mod tests {
             last_active_at: None,
             closed_at: "2026-12-05T10:00:00.000+09:00".into(),
             scrollback: b"PS> closed long ago\r\n".to_vec(),
+            on_disk: None,
         });
         let mut writer = Writer::new(&store::store_path(&config), Some(stamp), Arc::new(AtomicU64::new(0)));
         writer.save(&Snapshot { open: vec![open("aaaa1111", 0, b"PS> one\r\n"), open("bbbb2222", 0, b"\x1b[?1049hfull screen")], past: vec![past.clone()] }).unwrap();
@@ -345,7 +346,7 @@ mod tests {
         let history = |reading: &store::StoreReading| reading.plan.sessions.iter().map(|s| (s.id.clone(), s.name.clone(), s.scrollback.clone())).collect::<Vec<_>>();
         assert_eq!(history(&read), history(&held));
         assert_eq!(history(&read)[0].2, b"PS> one\r\nPS> two\r\n");
-        assert_eq!(read.plan.past.iter().map(|p| (p.id.as_str(), p.scrollback.as_slice())).collect::<Vec<_>>(), [("cccc3333", &b"PS> closed long ago\r\n"[..])]);
+        assert_eq!(read.plan.past.iter().map(|p| (p.id.clone(), p.history().unwrap())).collect::<Vec<_>>(), [("cccc3333".to_string(), b"PS> closed long ago\r\n".to_vec())]);
     }
 
     /// A history file that is not one of a session's (`history/` holds
@@ -425,6 +426,7 @@ mod tests {
                 last_active_at: None,
                 closed_at: "2026-12-05T10:00:00.000+09:00".into(),
                 scrollback: filled(len),
+                on_disk: None,
             })
         };
         let small = total / 10 / 407;
