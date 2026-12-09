@@ -133,11 +133,15 @@ fn char_start_from(text: &str, at: usize) -> usize {
 }
 
 /// The end of `replay` that a restored session's text is taken from: all
-/// of it up to four times `limit` (and 64 KiB); of a longer one that
-/// much, from the first place in it where a line or a control sequence
-/// starts — a sequence cut in two would leave its second half as text.
+/// of it up to `limit` (and 64 KiB); of a longer one that much, from the
+/// first place in it where a line or a control sequence starts — a
+/// sequence cut in two would leave its second half as text. (The text is
+/// never longer than the bytes it is taken from: no more than `limit` of
+/// it would be kept anyway. Four times as much was read at first, to get
+/// nearer to `limit` bytes of text out of output that is mostly
+/// sequences: 24 ms for each restored tab of a full-screen program.)
 fn seed_tail(replay: &[u8], limit: usize) -> &[u8] {
-    let window = limit.saturating_mul(4).max(64 * 1024);
+    let window = limit.max(64 * 1024);
     if replay.len() <= window {
         return replay;
     }
