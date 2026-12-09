@@ -142,7 +142,7 @@ fn asked_to_the_product_writes_the_stages_of_the_startup_and_of_a_save() {
     assert_eq!((startup["plan_sessions"].as_u64(), startup["plan_past_sessions"].as_u64()), (Some(2), Some(1)));
     // "PS> one\r\n" and its two likes: nine bytes each.
     assert_eq!(startup["plan_bytes"].as_u64(), Some(27));
-    for stage in ["store_read_ms", "store_utf8_ms", "store_json_ms", "store_plan_ms", "restore_plan_copy_ms", "restore_ms", "restore_cut_ms", "restore_transcript_ms"] {
+    for stage in ["store_read_ms", "store_utf8_ms", "store_json_ms", "store_plan_ms", "store_stamp_ms", "restore_ms", "restore_cut_ms", "restore_transcript_ms"] {
         assert!(startup[stage].as_f64().is_some_and(|ms| ms >= 0.0), "{stage}: {startup}");
     }
     // In the order the start goes through them.
@@ -153,17 +153,24 @@ fn asked_to_the_product_writes_the_stages_of_the_startup_and_of_a_save() {
     // No shell was started for sessions that had ended.
     assert!(startup.get("restore_shells_ms").is_none(), "{startup}");
 
-    // A save: the copy in the coordinator, the write in the disk thread.
-    rename(product.port, "aaaa1111", "renamed");
-    wait_for("the save is measured", || !of_kind(&lines(&product.dir), "bt-save").is_empty());
+    // The first save writes what `sessions.json` held in the split
+    // layout: every history, whole (the copy in the coordinator, the
+    // write in the disk thread).
+    wait_for("the first save is measured", || !of_kind(&lines(&product.dir), "bt-save").is_empty());
     let all = lines(&product.dir);
     let save = of_kind(&all, "bt-save")[0];
     assert_eq!((save["sessions"].as_u64(), save["past_sessions"].as_u64()), (Some(2), Some(1)), "{save}");
-    assert!(save["store_bytes"].as_u64().is_some_and(|n| n > 0));
-    assert!(save["kept_bytes"].as_u64().is_some_and(|n| n > 27), "the histories and their restore markers: {save}");
-    for stage in ["serialize_ms", "write_ms", "swap_ms"] {
-        assert!(save[stage].as_f64().is_some_and(|ms| ms >= 0.0), "{stage}: {save}");
-    }
+    assert_eq!((save["rewritten"].as_u64(), save["appended"].as_u64()), (Some(3), Some(0)), "{save}");
+    assert!(save["rewritten_bytes"].as_u64().is_some_and(|n| n > 27), "the histories and their restore markers: {save}");
+    assert!(save["index_bytes"].as_u64().is_some_and(|n| n > 0));
+    assert!(save["write_ms"].as_f64().is_some_and(|ms| ms >= 0.0), "{save}");
+
+    // A save after it brings what changed: here a name, and no history.
+    rename(product.port, "aaaa1111", "renamed");
+    wait_for("the second save is measured", || of_kind(&lines(&product.dir), "bt-save").len() >= 2);
+    let all = lines(&product.dir);
+    let save = of_kind(&all, "bt-save")[1];
+    assert_eq!((save["brought_bytes"].as_u64(), save["rewritten"].as_u64(), save["appended"].as_u64()), (Some(0), Some(0), Some(0)), "{save}");
     let snapshot = of_kind(&all, "bt-snapshot");
     assert!(!snapshot.is_empty() && snapshot[0]["copy_ms"].as_f64().is_some(), "{all:?}");
     assert_eq!(of_kind(&all, "bt-startup").len(), 1, "the startup is written once");
@@ -172,10 +179,13 @@ fn asked_to_the_product_writes_the_stages_of_the_startup_and_of_a_save() {
 #[test]
 fn not_asked_the_product_measures_nothing_and_writes_no_perf_log() {
     let product = started("off", false);
+    let one = std::fs::read(product.dir.join("sessions.json")).unwrap();
     rename(product.port, "aaaa1111", "renamed");
-    // The save has happened: the store holds the new name.
+    // The save has happened: the store holds the new name — in its
+    // index; `sessions.json` is as it was read (BT-003 FR-45).
     wait_for("the rename is saved", || {
-        std::fs::read_to_string(product.dir.join("sessions.json")).is_ok_and(|text| text.contains("renamed"))
+        std::fs::read_to_string(product.dir.join("sessions.index.json")).is_ok_and(|text| text.contains("renamed"))
     });
+    assert_eq!(std::fs::read(product.dir.join("sessions.json")).unwrap(), one);
     assert!(!product.dir.join("perf.log").exists());
 }

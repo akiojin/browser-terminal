@@ -551,16 +551,17 @@ impl Session {
 /// The history of a restored session: `sb` is what the store held
 /// (`stored` bytes) with the marker after it, cut to what is persisted
 /// ([`cap_persist_scrollback`]). Second: how far the store holds it.
+/// Third: whether the history had to be read to find the cut.
 ///
 /// Where the index says how the stored history ended, the cut is known
 /// without reading it: inside an alt-screen span entered at `alt_entry`
 /// the marker ends that span, and a target inside it cuts at its entry;
 /// so does a target inside the ended span the history begins with.
-fn restored_history(sb: Vec<u8>, stored: usize, on_disk: Option<OnDisk>, cap: usize) -> (History, Option<usize>) {
+fn restored_history(sb: Vec<u8>, stored: usize, on_disk: Option<OnDisk>, cap: usize) -> (History, Option<usize>, bool) {
     let origin = on_disk.map_or(0, |on_disk| on_disk.start as usize);
     let saved_to = on_disk.map(|_| origin + stored);
     if sb.len() <= PERSIST_SCROLLBACK_BYTES {
-        return (History::restored(sb, origin, None, cap), saved_to);
+        return (History::restored(sb, origin, None, cap), saved_to, false);
     }
     let target = sb.len() - PERSIST_SCROLLBACK_BYTES;
     // The marker leaves the alt screen: where a span that was open ends.
@@ -571,17 +572,17 @@ fn restored_history(sb: Vec<u8>, stored: usize, on_disk: Option<OnDisk>, cap: us
         if let Some(entry) = entry.filter(|&entry| entry <= target && target < stored) {
             let mut sb = sb;
             sb.drain(..entry);
-            return (History::restored(sb, origin + entry, Some(marker_exit - entry), cap), saved_to);
+            return (History::restored(sb, origin + entry, Some(marker_exit - entry), cap), saved_to, false);
         }
         let held = on_disk.held_end.map(|end| (end as usize).saturating_sub(origin)).filter(|&end| end <= stored);
         if let Some(end) = held.filter(|&end| target < end && sb[0] == 0x1b) {
-            return (History::restored(sb, origin, Some(end), cap), saved_to);
+            return (History::restored(sb, origin, Some(end), cap), saved_to, false);
         }
     }
     let before = sb.len();
     let sb = cap_persist_scrollback(sb);
     let cut = before - sb.len();
-    (History::restored(sb, origin + cut, None, cap), saved_to)
+    (History::restored(sb, origin + cut, None, cap), saved_to, true)
 }
 
 /// What a restored (or reopened) session starts from.
@@ -1117,7 +1118,11 @@ impl Core {
             // (The marker is its end: nothing of it has to be read to
             // know where the next output starts.)
             let cap = self.cfg.scrollback_cap;
-            let (history, saved_to) = stages::startup_timed("restore_cut", || restored_history(sb, stored, restored.on_disk, cap));
+            let (history, saved_to, read) = stages::startup_timed("restore_cut", || restored_history(sb, stored, restored.on_disk, cap));
+            if read {
+                // (How many histories a start had to read for their cut.)
+                stages::startup("restore_cut_read", 1);
+            }
             session.scrollback = history;
             session.saved_to = saved_to;
             // A live restored session's marker sits at the end of the
@@ -2555,6 +2560,210 @@ mod tests {
                 "session=shell-2\tvia=server\tsession closed: server stopped"
             ]
         );
+    }
+
+    // --- the split store (BT-003 FR-43..FR-48; Issue #124) -------------------
+
+    fn history_file(p: &Persisted, id: &str) -> PathBuf {
+        split::history_dir(&p.store()).join(format!("open-{id}.log"))
+    }
+
+    /// FR-44, NFR-6: a save brings what a session put out since the save
+    /// before — not its history.
+    #[test]
+    fn a_save_brings_what_was_put_out_since_the_save_before() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        rig.output(0, &b"a line of output\r\n".repeat(4096));
+        rig.core.rename(&a.session(), Some("first".into()));
+        p.disk.flush();
+        let size = std::fs::metadata(history_file(&p, &a.session())).unwrap().len();
+        assert_eq!(size, 16 + 18 * 4096);
+
+        // The next snapshot brings the new bytes, from where the last
+        // one ended.
+        rig.output(0, b"PS> next\r\n");
+        let snapshot = rig.core.snapshot();
+        assert_eq!((snapshot.open[0].start, snapshot.open[0].from, snapshot.open[0].bytes.as_slice()), (0, 18 * 4096, b"PS> next\r\n".as_slice()));
+        // With nothing new it brings nothing.
+        assert!(rig.core.snapshot().open[0].bytes.is_empty());
+        // And on disk: appended to the file.
+        rig.output(0, b"PS> more\r\n");
+        rig.core.sessions[0].saved_to = Some(18 * 4096);
+        rig.core.rename(&a.session(), Some("second".into()));
+        p.disk.flush();
+        assert_eq!(std::fs::metadata(history_file(&p, &a.session())).unwrap().len(), size + 20);
+        let saved = p.saved();
+        assert!(saved[0].scrollback.ends_with(b"a line of output\r\nPS> next\r\nPS> more\r\n"));
+        assert_eq!(saved[0].user_name.as_deref(), Some("second"));
+    }
+
+    /// FR-37 with FR-44: where the history is cut at its front, the store
+    /// follows — the cut is in the index at once, and the file is written
+    /// anew only when most of it is no longer wanted.
+    #[test]
+    fn the_store_follows_the_cut_of_the_history() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let line = b"0123456789abcdef0123456789abcd\r\n"; // 32 bytes
+        for round in 0..6 {
+            // (Half of the rig's `scrollback_bytes` at a time.)
+            for _ in 0..(1 << 14) {
+                rig.output(0, line);
+            }
+            rig.core.rename(&a.session(), Some(format!("round-{round}")));
+            p.disk.flush();
+            let saved = p.saved();
+            let kept = rig.core.sessions[0].scrollback.to_vec();
+            assert!(saved[0].scrollback == kept, "round {round}: {} bytes saved, {} kept", saved[0].scrollback.len(), kept.len());
+            assert!(kept.len() <= 1 << 20);
+            // The file never holds much more than twice what is kept.
+            let size = std::fs::metadata(history_file(&p, &a.session())).unwrap().len() as usize;
+            assert!(size <= 2 * (1 << 20) + (1 << 20) + 16, "round {round}: the file has {size} bytes");
+        }
+    }
+
+    /// FR-45, AC-31: `sessions.json` is read once, into the split layout,
+    /// and is never written again.
+    #[test]
+    fn format_1_is_read_once_and_stays_as_it_is() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"PS> old\r\n")]).unwrap();
+        let one = std::fs::read(p.store()).unwrap();
+        {
+            let mut rig = p.started();
+            // Written in the split layout at once, before anything changed.
+            assert_eq!(p.files(), ["audit.log", "history", "sessions.index.json", "sessions.json"]);
+            assert_eq!(store::read_store(&p.store()).layout, store::Layout::Split);
+            rig.output(0, b"PS> new\r\n");
+            rig.core.rename("aaaa1111", Some("renamed".into()));
+            let b = rig.attach_new();
+            assert!(rig.core.close(&b.session()));
+            p.disk.flush();
+        }
+        assert_eq!(std::fs::read(p.store()).unwrap(), one, "sessions.json was written");
+        assert!(!store::backup_path(&p.store()).exists());
+
+        // The next start reads the index: what happened since is there.
+        let reading = store::read_store(&p.store());
+        assert_eq!((reading.layout, reading.source, reading.split_set_aside), (store::Layout::Split, store::Source::Main, false));
+        assert_eq!(reading.plan.sessions[0].user_name.as_deref(), Some("renamed"));
+        assert!(reading.plan.sessions[0].scrollback.ends_with(b"PS> new\r\n"));
+        assert_eq!(reading.plan.past.len(), 1);
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 1);
+        let lines = p.audit_lines();
+        assert!(lines[lines.len() - 2].ends_with(&format!("restored 1 session(s) from {}", p.index().display())), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| **l == MIGRATED_LINE).count(), 1, "said once, by the start that read it");
+        assert_eq!(std::fs::read(p.store()).unwrap(), one);
+    }
+
+    /// FR-46, AC-32: a version that only knows format 1 ran in between —
+    /// what it wrote is the newer store.
+    #[test]
+    fn a_sessions_json_written_after_the_index_is_the_newer_store() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"PS> old\r\n")]).unwrap();
+        {
+            let mut rig = p.started();
+            rig.core.rename("aaaa1111", Some("by the new version".into()));
+            p.disk.flush();
+        }
+        // The old version starts from `sessions.json`, and saves there.
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"PS> old\r\nPS> by the old version\r\n"), stored_record("bbbb2222", "shell-2", b"")]).unwrap();
+        let one = std::fs::read(p.store()).unwrap();
+
+        let reading = store::read_store(&p.store());
+        assert_eq!((reading.layout, reading.split_set_aside), (store::Layout::One, true));
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 2);
+        p.disk.flush();
+        assert_eq!(rig.list().iter().map(|s| s.user_name.clone()).collect::<Vec<_>>(), [None, None]);
+        // The layout it replaces was set aside, not deleted; the new one
+        // holds what `sessions.json` held.
+        let files = p.files();
+        assert!(files.iter().any(|f| f.starts_with("sessions.index.json.stale-")) && files.iter().any(|f| f.starts_with("history.stale-")), "{files:?}");
+        let again = store::read_store(&p.store());
+        assert_eq!((again.layout, again.split_set_aside, again.plan.sessions.len()), (store::Layout::Split, false, 2));
+        assert!(String::from_utf8_lossy(&again.plan.sessions[0].scrollback).starts_with("PS> old\r\nPS> by the old version\r\n"));
+        assert_eq!(std::fs::read(p.store()).unwrap(), one);
+    }
+
+    /// NFR-7, AC-33: the history of a full-screen program is not read to
+    /// restore it — neither for its cut nor at the first output after it.
+    #[test]
+    fn a_restored_history_is_not_read_to_find_its_cut() {
+        let p = Persisted::new();
+        let id = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            rig.output(0, b"PS> app\r\n\x1b[?1049h");
+            for _ in 0..3 {
+                rig.output(0, &b"\x1b[3;9Hworking ".repeat(1 << 16)); // 14 bytes each: 2.6 MiB in all
+            }
+            rig.core.rename(&a.session(), Some("app".into()));
+            p.disk.flush();
+            a.session()
+        };
+        let reading = store::read_store(&p.store());
+        let entry = "PS> app\r\n".len() as u64;
+        assert_eq!(reading.on_disk[0].alt_entry, Some(entry));
+        let stored = reading.plan.sessions[0].scrollback.len();
+        assert_eq!(stored, 8 + 3 * 14 * (1 << 16));
+
+        let mut rig = p.rig();
+        assert_eq!(rig.core.execute_startup_restore(Some(reading)), 1);
+        let session = &rig.core.sessions[0];
+        assert_eq!(session.scrollback.looked(), 0);
+        assert_eq!(session.scrollback.base() as u64, entry, "kept from the span's entry");
+        assert!(session.scrollback.starts_with(b"\x1b[?1049h\x1b[3;9Hworking ") && session.scrollback.ends_with(b"---\x1b[0m\r\n"));
+        // The store holds all of it but the marker: that is what the
+        // first save brings.
+        assert_eq!(session.saved_to, Some(entry as usize + stored));
+        // The fresh shell's first output: the span the history begins
+        // with has ended, and is not read to learn that.
+        rig.output(0, b"PS> ");
+        assert_eq!(rig.core.sessions[0].scrollback.looked(), 0);
+        let snapshot = rig.core.snapshot();
+        assert_eq!(snapshot.open[0].from as usize, entry as usize + stored);
+        assert!(snapshot.open[0].bytes.len() < 400, "the marker and the prompt: {} bytes", snapshot.open[0].bytes.len());
+        assert_eq!(snapshot.open[0].id, id);
+
+        // What a restore without the index's knowledge keeps is the same.
+        let sb = [rig.core.sessions[0].scrollback.to_vec()].concat();
+        let (plain, _, read) = restored_history(sb[..sb.len() - 4].to_vec(), stored - "PS> app
+".len(), None, 1 << 20);
+        assert!(read, "without the index it is read");
+        assert_eq!(plain.len() + 4, sb.len());
+        let (known, _, read) = restored_history(sb[..sb.len() - 4].to_vec(), stored - "PS> app
+".len(), Some(OnDisk { start: entry, saved: true, alt_entry: Some(entry), held_end: None }), 1 << 20);
+        assert!(!read, "with it, it is not");
+        assert_eq!(known.to_vec(), plain.to_vec());
+    }
+
+    /// FR-47: a history file that is not what the coordinator takes it
+    /// for is written whole by the save after the one that found out.
+    #[test]
+    fn a_history_file_that_went_away_is_written_whole_again() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        rig.output(0, b"PS> one\r\n");
+        rig.core.rename(&a.session(), Some("first".into()));
+        p.disk.flush();
+        std::fs::remove_file(history_file(&p, &a.session())).unwrap();
+
+        rig.output(0, b"PS> two\r\n");
+        rig.core.rename(&a.session(), Some("second".into()));
+        p.disk.flush();
+        // (That save could not append; the index does not claim what is
+        // not there.)
+        assert_eq!(p.saved()[0].scrollback, b"");
+        rig.output(0, b"PS> three\r\n");
+        rig.core.rename(&a.session(), Some("third".into()));
+        assert_eq!(p.saved()[0].scrollback, b"PS> one\r\nPS> two\r\nPS> three\r\n");
     }
 
     #[test]

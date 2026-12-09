@@ -132,6 +132,20 @@ fn char_start_from(text: &str, at: usize) -> usize {
     (at..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len())
 }
 
+/// The end of `replay` that a restored session's text is taken from: all
+/// of it up to four times `limit` (and 64 KiB); of a longer one that
+/// much, from the first place in it where a line or a control sequence
+/// starts — a sequence cut in two would leave its second half as text.
+fn seed_tail(replay: &[u8], limit: usize) -> &[u8] {
+    let window = limit.saturating_mul(4).max(64 * 1024);
+    if replay.len() <= window {
+        return replay;
+    }
+    let from = replay.len() - window;
+    let start = (from..replay.len()).find(|&i| replay[i] == 0x1b || replay[i - 1] == b'\n').unwrap_or(from);
+    &replay[start..]
+}
+
 impl Transcript {
     /// The number of the newest entry (0 while there is none).
     pub fn seq(&self) -> u64 {
@@ -153,8 +167,14 @@ impl Transcript {
     /// the newest `limit` bytes of its text, and later output shortens it
     /// from its start instead of dropping it whole — a restored session
     /// keeps about as much of its recent text as a live one does.
+    ///
+    /// Of a history that long only the end is read ([`seed_tail`]): its
+    /// text is found by taking the control sequences out, and doing that
+    /// to all of a full-screen program's output — megabytes of sequences
+    /// for a screenful of text — took a start 0.66 s for every 100 MB,
+    /// and four times the history's size in memory (Issue #124).
     pub fn seed(&mut self, replay: &[u8], limit: usize) {
-        let mut plain = strip_ansi(&String::from_utf8_lossy(replay));
+        let mut plain = strip_ansi(&String::from_utf8_lossy(seed_tail(replay, limit)));
         if plain.len() > limit {
             plain.drain(..char_start_from(&plain, plain.len() - limit));
         }
@@ -297,6 +317,34 @@ mod tests {
             t.feed(b"new output\r\n", 200);
         }
         assert!(!t.text_since(0.0).contains("line-"));
+    }
+
+    /// Issue #124: a full-screen program's history is megabytes of
+    /// sequences; the text of a restored session is taken from its end.
+    #[test]
+    fn of_a_long_restored_history_only_the_end_is_read() {
+        let limit = 1024;
+        let frame = "\x1b[3;9Hworking \x1b[38;5;196mhard\x1b[0m";
+        let mut history = "PS> app\r\n\x1b[?1049h".to_string();
+        while history.len() < 2 * 1024 * 1024 {
+            history.push_str(frame);
+        }
+        history.push_str("\x1b[9;1Hthe last frame");
+        let tail = seed_tail(history.as_bytes(), limit);
+        assert!(tail.len() <= 64 * 1024 && tail.len() > 64 * 1024 - frame.len(), "{} bytes are read", tail.len());
+        assert_eq!(tail[0], 0x1b, "from the start of a sequence");
+        let mut t = Transcript::default();
+        t.seed(history.as_bytes(), limit);
+        let text = t.text_since(0.0);
+        assert!(text.len() <= limit && text.ends_with("working hardthe last frame"), "{text:?}");
+        assert!(text.chars().all(|c| c.is_ascii_lowercase() || c == ' '), "no half of a sequence is in it: {text:?}");
+
+        // Lines: from a line's start. A history that fits is read whole.
+        let lines = "line of plain text\r\n".repeat(8192);
+        let tail = seed_tail(lines.as_bytes(), limit);
+        assert!(tail.len() <= 64 * 1024 && tail.starts_with(b"line of"), "{:?}", String::from_utf8_lossy(&tail[..20]));
+        assert_eq!(seed_tail(&lines.as_bytes()[..64 * 1024], limit).len(), 64 * 1024);
+        assert_eq!(seed_tail(&lines.as_bytes()[..9000], 4096).len(), 9000);
     }
 
     #[test]
