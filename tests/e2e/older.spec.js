@@ -141,7 +141,10 @@ async function run(page, args, until) {
 // the session's output from `oldest` on.
 const hello = (page, from, oldest) => page.evaluate(([f, o]) => { term.setHistoryStart(f); term.histOldest = o; requestRender(); }, [from, oldest]);
 const state = (page) => page.evaluate(() => ({ offset: viewOffset, held: term.scrollback.length, from: term.histFrom, oldest: term.histOldest }));
-const shown = (page) => page.evaluate(() => term.visibleText(viewOffset));
+// The rows on show. (Lines that came since the last paint are counted in
+// first, as the paint does: read between two paints while output comes,
+// the view's number is one paint behind.)
+const shown = (page) => page.evaluate(() => { settleView(); return term.visibleText(viewOffset); });
 async function toTop(page) {
   // Near the first line at once (the history may be long), the last
   // stretch by the key.

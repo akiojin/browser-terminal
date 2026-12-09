@@ -116,7 +116,10 @@ async function open(page) {
 }
 const hello = (page, from, oldest) => page.evaluate(([f, o]) => { term.setHistoryStart(f); term.histOldest = o; requestRender(); }, [from, oldest]);
 const state = (page) => page.evaluate(() => ({ offset: viewOffset, held: term.scrollback.length, from: term.histFrom, oldest: term.histOldest }));
-const shown = (page) => page.evaluate(() => term.visibleText(viewOffset));
+// The rows on show. (Lines that came since the last paint are counted in
+// first, as the paint does: read between two paints while output comes,
+// the view's number is one paint behind.)
+const shown = (page) => page.evaluate(() => { settleView(); return term.visibleText(viewOffset); });
 const olderBtn = (page) => page.locator("#findolder");
 const note = (page) => page.locator("#findnote");
 async function find(page, text) {
