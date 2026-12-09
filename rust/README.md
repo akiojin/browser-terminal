@@ -1140,7 +1140,12 @@ itself; the regular way is still `update apply`.
 3. If a version of this install serves: its sessions are shown and the
    consent asked (`--yes`, or `yes` typed). Without it nothing is stopped.
 4. The store is copied to `<install>/backups/before-upgrade-…` once it has
-   stopped changing.
+   stopped changing: every file of it — `sessions.json` and its `.bak`,
+   `sessions.index.json` and its `.bak`, and the files of `history/`. Put
+   back where they were in the config directory (with the product stopped,
+   and the store that is there moved away first), they are the sessions and
+   histories of that moment. A copy is never written over: each run of the
+   installer keeps one more, as large as the store.
 5. The selection record is replaced as an update's commit replaces it:
    confirmed = the new slot, previous = the version before.
 6. The version that serves is stopped: told to end (it saves once more) on
@@ -1243,7 +1248,11 @@ what it always writes).
 1. `"<install>\slots\<slot>\browser-terminal" autostart off` — first, or
    both would be registered once the Node version registers itself.
 2. Quit the Rust version (the tray's Quit, or Ctrl+C in its console).
-3. Copy `sessions.json` and `sessions.json.bak` out of the config directory.
+3. Copy the store out of the config directory: `sessions.json`,
+   `sessions.json.bak`, `sessions.index.json`, `sessions.index.json.bak` and
+   the directory `history/`. (The Node version reads `sessions.json`, which
+   the Rust version has not written since it first started here: the Node
+   version starts from the sessions of that moment.)
    **The Node version does not read past sessions and drops them at its
    first save** — from the store, and with the next save from `.bak`. This
    copy is the only way to get them back, and merging it with what happened

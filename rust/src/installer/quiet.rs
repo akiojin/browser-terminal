@@ -75,10 +75,16 @@ impl std::fmt::Display for NotQuiet {
 /// `needed`; give up after `limit`. Returns the stamp it settled at —
 /// the caller stops the Node version right after (FR-10).
 pub fn wait(store: &Path, needed: Duration, limit: Duration, every: Duration) -> Result<Stamp, NotQuiet> {
+    wait_on(|| stamp(store), needed, limit, every)
+}
+
+/// [`wait`], on a stamp that `look` takes — of a store that is more than
+/// one file (`backup::stamp`).
+pub fn wait_on(look: impl Fn() -> std::io::Result<Stamp>, needed: Duration, limit: Duration, every: Duration) -> Result<Stamp, NotQuiet> {
     let started = std::time::Instant::now();
     let mut quiet = Quiet::new(needed);
     loop {
-        let seen = stamp(store).map_err(NotQuiet::Unreadable)?;
+        let seen = look().map_err(NotQuiet::Unreadable)?;
         let now = started.elapsed();
         if quiet.observe(seen, now) {
             return Ok(seen);

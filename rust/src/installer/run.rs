@@ -549,16 +549,19 @@ fn stop_ours(running: &ProcessId, version: &str, machine: &Machine) -> Result<()
 /// The store, copied once it has stopped changing (as before the Node
 /// version is stopped: FR-10, 2 and 3).
 fn keep_store(dir: &Path, machine: &Machine, name: &str) -> Result<backup::Backup, String> {
-    let store_file = store::store_path(&machine.config_dir());
+    // (Every file of the store: a save of this product may write nothing
+    // but a history file.)
+    let config_dir = machine.config_dir();
+    let stamp = || backup::stamp(&config_dir);
     let needed = debug_env("BT_DEBUG_SWITCH_QUIET_MS").and_then(|ms| ms.parse().ok()).map(Duration::from_millis).unwrap_or(quiet::QUIET_FOR);
     let mut attempt = 0;
     let copied = loop {
         attempt += 1;
-        let settled = quiet::wait(&store_file, needed, Duration::from_secs(120), Duration::from_millis(100)).map_err(|e| e.to_string())?;
+        let settled = quiet::wait_on(stamp, needed, Duration::from_secs(120), Duration::from_millis(100)).map_err(|e| e.to_string())?;
         let into = dir.join("backups").join(format!("{name}-{}-{attempt}", now_ms()));
-        let copied = backup::take(&machine.config_dir(), &into).map_err(|e| e.to_string());
+        let copied = backup::take(&config_dir, &into).map_err(|e| e.to_string());
         match copied {
-            Ok(copied) if quiet::stamp(&store_file).ok() == Some(settled) => break copied,
+            Ok(copied) if stamp().ok() == Some(settled) => break copied,
             _ if attempt < 5 => {
                 let _ = std::fs::remove_dir_all(&into);
             }
@@ -566,7 +569,7 @@ fn keep_store(dir: &Path, machine: &Machine, name: &str) -> Result<backup::Backu
             Err(why) => return Err(why),
         }
     };
-    say(format!("the store is copied to {} ({})", copied.dir.display(), if copied.files.is_empty() { "there was none".to_string() } else { copied.files.join(", ") }));
+    say(format!("the store is copied to {} ({})", copied.dir.display(), if copied.files.is_empty() { "there was none".to_string() } else { copied.summary() }));
     Ok(copied)
 }
 

@@ -1,12 +1,20 @@
 //! A copy of the store outside the config directory (BT-007 FR-10, 3;
-//! FR-18): `sessions.json` and its `.bak`, as they are, before the Node
-//! version is stopped — and before going back to it.
+//! FR-18; FR-21): every file of it, as it is, before the Node version is
+//! stopped, before going back to it, and before another version of this
+//! product takes over.
+//!
+//! The store is `sessions.json` and its `.bak` (format 1: what the Node
+//! version writes, and what this product started from) and, since BT-003
+//! version 10, `sessions.index.json`, its `.bak` and the files of
+//! `history/`. A copy without the index and the histories would hold the
+//! sessions as they were when this product first started here, and none
+//! of what was saved since.
 //!
 //! The copy goes into a directory of its own that this call creates: an
 //! earlier copy is never written over, and nothing is written into the
 //! config directory (FR-17).
 
-use crate::store;
+use crate::{split, store};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -38,8 +46,22 @@ impl std::fmt::Display for BackupError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backup {
     pub dir: PathBuf,
-    /// The copies, by file name. Empty: there was no store to copy.
+    /// The copies, by their path in `dir` (`/` between the parts). Empty:
+    /// there was no store to copy.
     pub files: Vec<String>,
+}
+
+impl Backup {
+    /// What was copied, in a line: the files by name, the histories by
+    /// their number (there is one for every session, open or past).
+    pub fn summary(&self) -> String {
+        let (histories, others): (Vec<&String>, Vec<&String>) = self.files.iter().partition(|name| name.contains('/'));
+        let mut parts: Vec<String> = others.into_iter().cloned().collect();
+        if !histories.is_empty() {
+            parts.push(format!("{} history file(s)", histories.len()));
+        }
+        parts.join(", ")
+    }
 }
 
 /// `path` with everything that exists of it resolved (links, case, short
@@ -86,13 +108,63 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-/// The stamp of the store of `config_dir` (what [`quiet`] waits on).
-pub fn stamp(config_dir: &Path) -> io::Result<super::quiet::Stamp> {
-    super::quiet::stamp(&store::store_path(config_dir))
+/// The files of the store of `config_dir` that are there: each with its
+/// name in a copy (`/` between the parts). Of `history/` the files in it
+/// — a directory or a link there is not a history, and is not followed.
+fn store_files(config_dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let store = store::store_path(config_dir);
+    let mut files = Vec::new();
+    for original in [store.clone(), store::backup_path(&store), split::index_path(&store), split::index_backup_path(&store)] {
+        if original.is_file() {
+            let name = original.file_name().expect("the store has a name").to_string_lossy().into_owned();
+            files.push((original, name));
+        }
+    }
+    let history = split::history_dir(&store);
+    let entries = match fs::read_dir(&history) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(files),
+        Err(e) => return Err(e),
+    };
+    let dir = history.file_name().expect("the history directory has a name").to_string_lossy().into_owned();
+    let mut histories = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            histories.push((entry.path(), format!("{dir}/{}", entry.file_name().to_string_lossy())));
+        }
+    }
+    histories.sort();
+    files.extend(histories);
+    Ok(files)
 }
 
-/// Copy the store of `config_dir` and its `.bak` into the new directory
-/// `into`. Each copy is flushed and read back against its original.
+/// The stamp of the store of `config_dir` — what [`super::quiet`] waits
+/// on: when any file of it was last written, and how long they are
+/// together. `None` in it: there is no store. A save of the split layout
+/// may write nothing but a history file; one that is replaced, added or
+/// removed changes the length, the time, or both.
+pub fn stamp(config_dir: &Path) -> io::Result<super::quiet::Stamp> {
+    let mut seen: Option<(std::time::SystemTime, u64)> = None;
+    for (file, _) in store_files(config_dir)? {
+        let meta = match fs::metadata(&file) {
+            Ok(meta) => meta,
+            // (Gone between the listing and here: the next look differs.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let (written, len) = (meta.modified()?, meta.len());
+        seen = Some(match seen {
+            Some((latest, total)) => (latest.max(written), total + len),
+            None => (written, len),
+        });
+    }
+    Ok(super::quiet::Stamp(seen))
+}
+
+/// Copy the store of `config_dir` — every file of it — into the new
+/// directory `into`. Each copy is flushed and read back against its
+/// original.
 pub fn take(config_dir: &Path, into: &Path) -> Result<Backup, BackupError> {
     let io = |what: &'static str, path: &Path| {
         let path = path.to_path_buf();
@@ -113,21 +185,19 @@ pub fn take(config_dir: &Path, into: &Path) -> Result<Backup, BackupError> {
         Err(e) => return Err(io("cannot look into", into)(e)),
     }
 
-    let store = store::store_path(config_dir);
     let mut files = Vec::new();
-    for original in [store.clone(), store::backup_path(&store)] {
-        if !original.is_file() {
-            continue;
+    for (original, name) in store_files(config_dir).map_err(io("cannot look into the store of", config_dir))? {
+        let copy = name.split('/').fold(into.to_path_buf(), |path, part| path.join(part));
+        if let Some(parent) = copy.parent() {
+            fs::create_dir_all(parent).map_err(io("cannot create", parent))?;
         }
-        let name = original.file_name().expect("the store has a name").to_owned();
-        let copy = into.join(&name);
         fs::copy(&original, &copy).map_err(io("cannot copy", &original))?;
         // (Flushing takes a handle that may write.)
         fs::OpenOptions::new().write(true).open(&copy).and_then(|file| file.sync_all()).map_err(io("cannot flush", &copy))?;
         if !same_bytes(&original, &copy).map_err(io("cannot read back", &copy))? {
             return Err(BackupError::Differs(copy));
         }
-        files.push(name.to_string_lossy().into_owned());
+        files.push(name);
     }
     Ok(Backup { dir: into.to_path_buf(), files })
 }
@@ -312,6 +382,84 @@ mod tests {
         fs::create_dir_all(&empty).unwrap();
         assert_eq!(stamp(&empty).unwrap(), stamp(&empty).unwrap());
         assert_eq!(stamp(&empty).unwrap(), crate::installer::quiet::Stamp(None));
+    }
+
+    /// How long the copy of a large store takes, and how much it holds
+    /// (Issue #124). Not a check: it prints. `BT_BACKUP_MB` is the size of
+    /// the histories (100 by default), in eight open tabs — one holding
+    /// nine tenths of it — and 400 past sessions.
+    #[test]
+    #[ignore = "a measurement: cargo test --release --lib -- --ignored the_copy_of_a_large_store --nocapture"]
+    fn the_copy_of_a_large_store() {
+        use crate::split::{OpenSave, Snapshot, Writer};
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        use std::time::Instant;
+        let mb: usize = std::env::var("BT_BACKUP_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(100);
+        let root = Scratch::new("backup-large");
+        let config = root.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let total = mb * 1024 * 1024;
+        let line = b"PS> a line of output that is about as long as lines are, and no longer\r\n";
+        let filled = |len: usize| line.iter().copied().cycle().take(len).collect::<Vec<u8>>();
+        let open = |i: usize, len: usize| OpenSave {
+            id: format!("open{i:04}"),
+            name: format!("tab {i}"),
+            user_name: None,
+            cwd: String::new(),
+            created_at: String::new(),
+            alive: true,
+            start: 0,
+            from: 0,
+            bytes: filled(len),
+            alt_entry: None,
+            held_end: None,
+        };
+        let past = |i: usize, len: usize| {
+            Arc::new(store::PastRecord {
+                id: format!("past{i:04}"),
+                name: format!("closed {i}"),
+                user_name: None,
+                cwd: String::new(),
+                created_at: String::new(),
+                last_active_at: None,
+                closed_at: "2026-12-05T10:00:00.000+09:00".into(),
+                scrollback: filled(len),
+            })
+        };
+        let small = total / 10 / 407;
+        let snapshot = Snapshot {
+            open: (0..8).map(|i| open(i, if i == 0 { total - total / 10 } else { small })).collect(),
+            past: (0..400).map(|i| past(i, small)).collect(),
+        };
+        let mut writer = Writer::new(&store::store_path(&config), None, Arc::new(AtomicU64::new(0)));
+        writer.save(&snapshot).unwrap();
+        writer.save(&Snapshot { open: snapshot.open.iter().map(|o| OpenSave { from: o.bytes.len() as u64, bytes: Vec::new(), ..o.clone() }).collect(), past: snapshot.past.clone() }).unwrap();
+        drop(snapshot);
+
+        let size = |dir: &Path| tree(dir).iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>();
+        let stamped = Instant::now();
+        let first = stamp(&config).unwrap();
+        let stamp_ms = stamped.elapsed().as_secs_f64() * 1000.0;
+        let mut runs = Vec::new();
+        for run in 0..3 {
+            let into = root.path().join(format!("copy-{run}"));
+            let started = Instant::now();
+            let backup = take(&config, &into).unwrap();
+            runs.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(backup.files.len(), 2 + 408);
+            assert_eq!(size(&into), size(&config));
+        }
+        assert_eq!(stamp(&config).unwrap(), first);
+        println!(
+            "the copy of a store of {mb} MB of history (8 open tabs, 400 past sessions, {} files, {:.1} MB): {:.0} / {:.0} / {:.0} ms; one look at its stamp: {stamp_ms:.1} ms; the copy holds {:.1} MB",
+            2 + 408,
+            size(&config) as f64 / 1048576.0,
+            runs[0],
+            runs[1],
+            runs[2],
+            size(&root.path().join("copy-0")) as f64 / 1048576.0
+        );
     }
 
     #[test]
