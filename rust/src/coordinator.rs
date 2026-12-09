@@ -2711,6 +2711,26 @@ mod tests {
         assert_eq!(names, [format!("open-{}.log", a.session())]);
     }
 
+    /// A new tab that puts out more than memory keeps before its first
+    /// save: all of it is in the file after that save.
+    #[test]
+    fn a_new_tabs_first_output_is_saved_whole_however_much_it_is() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let mut all = Vec::new();
+        for n in 0..(3u32 << 15) {
+            let line = format!("first line {n:08} 0123456789abc\r\n");
+            rig.output(0, line.as_bytes());
+            all.extend_from_slice(line.as_bytes());
+        }
+        rig.core.rename(&a.session(), Some("first".into()));
+        p.disk.flush();
+        let file = std::fs::read(history_file(&p, &a.session())).expect("the tab's history was not saved");
+        assert!(file[16..] == all[..], "the file has {} bytes of {}", file.len() - 16, all.len());
+        assert_eq!(p.saved()[0].scrollback.len(), rig.core.sessions[0].scrollback.len());
+    }
+
     /// With no store, nothing is held for a save that never comes.
     #[test]
     fn without_a_store_what_memory_lets_go_is_gone() {

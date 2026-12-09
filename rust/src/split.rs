@@ -692,7 +692,10 @@ impl Writer {
                 self.resync.fetch_add(1, Ordering::AcqRel);
                 return Ok(said(self, state, open.start, None, None));
             }
-            None if open.from == open.start => {
+            // No file: what is brought is written, when it is all there
+            // is — it begins where memory's history does, or in front
+            // of it (more came than memory keeps, before a first save).
+            None if open.from <= open.start => {
                 self.rewrite(&name, open.from, &open.bytes)?;
                 saved.rewritten += 1;
                 saved.rewritten_bytes += open.bytes.len() as u64;
@@ -1208,6 +1211,25 @@ mod tests {
         assert_eq!(dir.names(), ["open-a.log"]);
         assert_eq!(resync.load(Ordering::Acquire), 0);
         assert_eq!((dir.read().plan.sessions[0].scrollback.as_slice(), dir.read().on_disk[0].start), (&b"ef"[..], 14));
+    }
+
+    /// A tab that puts out more than memory keeps before its first save:
+    /// what is brought begins in front of what memory keeps, and there
+    /// is no file yet. It is written, all of it.
+    #[test]
+    fn a_first_save_that_brings_more_than_memory_keeps_is_written() {
+        let dir = TempDir::new();
+        let (mut w, resync) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        assert_eq!(resync.load(Ordering::Acquire), 0, "the save was asked for again");
+        assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789"[..]);
+        let read = dir.read();
+        assert_eq!((read.plan.sessions[0].scrollback.as_slice(), read.on_disk[0].start), (&b"6789"[..], 6));
+        // With no file, bytes that begin behind what memory keeps are
+        // not all there is: everything is asked for.
+        w.save(&Snapshot { open: vec![open("b", 2, 5, b"567")], past: vec![] }).unwrap();
+        assert_eq!(resync.load(Ordering::Acquire), 1);
+        assert!(!dir.history("open-b.log").exists());
     }
 
     #[test]
