@@ -280,6 +280,10 @@ pub struct History {
     /// Below this length the cut does not move (a closed span's entry,
     /// [`Kept::held_until`]); 0: not known.
     held_to: usize,
+    /// The stream offset just past the exit of the ended alt-screen span
+    /// the history begins with, while the cut is held at its entry
+    /// (`held_to`); 0: there is none.
+    held_end: usize,
     /// How many bytes were looked at to find cuts (not counting the new
     /// bytes, each of which is fed once).
     looked: u64,
@@ -360,7 +364,7 @@ pub fn kept_screen(buf: &[u8], cap: usize) -> Option<KeptScreen> {
 
 impl Default for History {
     fn default() -> Self {
-        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, looked: 0, kept: None }
+        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, held_end: 0, looked: 0, kept: None }
     }
 }
 
@@ -378,6 +382,39 @@ impl History {
     /// known without reading `bytes`.
     pub fn ending_on_the_main_screen(bytes: Vec<u8>) -> Self {
         History { buf: bytes, ..History::default() }
+    }
+
+    /// A stored history with its marker after it, whose first byte is at
+    /// `base` of the session's stream. `span_end`: the history begins
+    /// with an alt-screen span that ends that many bytes in — its cut
+    /// stays where it is until `cap` bytes follow the span, and the span
+    /// is not read to find that out.
+    pub fn restored(bytes: Vec<u8>, base: usize, span_end: Option<usize>, cap: usize) -> Self {
+        let span_end = span_end.filter(|&end| end <= bytes.len());
+        History {
+            buf: bytes,
+            base,
+            held_to: span_end.map_or(0, |end| end.saturating_add(cap)),
+            held_end: span_end.map_or(0, |end| base + end),
+            ..History::default()
+        }
+    }
+
+    /// The offset, in the session's stream, of the history's first byte.
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    /// The stream offset of the sequence that entered the alt screen the
+    /// history ends in, when it ends in one that it holds from its entry.
+    pub fn open_alt_entry(&self) -> Option<usize> {
+        self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base)
+    }
+
+    /// The stream offset just past the ended alt-screen span the history
+    /// begins with, while its cut is held at that span's entry.
+    pub fn held_span_end(&self) -> Option<usize> {
+        (self.held_end > self.base).then_some(self.held_end)
     }
 
     /// `data` after the history, which is not cut.
@@ -412,13 +449,14 @@ impl History {
             let entry = entry - self.base;
             if entry <= len - cap {
                 self.drop_front(entry);
-                self.held_to = 0;
+                (self.held_to, self.held_end) = (0, 0);
                 return;
             }
         }
         if len >= self.held_to {
             let (kept, looked) = retain_cut_looking(self, cap);
             self.looked += looked as u64;
+            self.held_end = kept.held_until.map_or(0, |end| self.base + end);
             self.drop_front(kept.offset);
             self.held_to = kept.held_until.map_or(0, |end| end - kept.offset + cap);
         }

@@ -130,6 +130,10 @@ struct HistoryRef {
     /// history ends in, if it ends in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alt_entry: Option<u64>,
+    /// The stream offset just past the ended alt-screen span the history
+    /// begins with, if it is kept from such a span's entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_end: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +213,9 @@ pub struct OnDisk {
     /// The history ends inside the alt screen that was entered at this
     /// stream offset.
     pub alt_entry: Option<u64>,
+    /// The history begins with an alt-screen span that has ended, and
+    /// this is the stream offset just past its exit.
+    pub held_end: Option<u64>,
 }
 
 /// Why the index could not be used.
@@ -267,13 +274,16 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
                 // index was written: where the history ends then is not
                 // what the index knows.)
                 let alt_entry = s.history.alt_entry.filter(|&entry| end == s.history.end && entry >= start);
-                (bytes, OnDisk { start, saved: true, alt_entry })
+                // (A span the history begins with has ended, whatever
+                // came after — as long as it still begins there.)
+                let held_end = s.history.held_end.filter(|&held| start == s.history.start && held > start && held <= end);
+                (bytes, OnDisk { start, saved: true, alt_entry, held_end })
             }
             Err(e) => {
                 if s.history.end > s.history.start || e.kind() != io::ErrorKind::NotFound {
                     problems.push(format!("{}: {e}", s.history.file));
                 }
-                (Vec::new(), OnDisk { start: s.history.end, saved: false, alt_entry: None })
+                (Vec::new(), OnDisk { start: s.history.end, saved: false, alt_entry: None, held_end: None })
             }
         };
         on_disk.push(disk);
@@ -333,6 +343,7 @@ pub struct OpenSave {
     pub from: u64,
     pub bytes: Vec<u8>,
     pub alt_entry: Option<u64>,
+    pub held_end: Option<u64>,
 }
 
 impl OpenSave {
@@ -476,6 +487,12 @@ impl Writer {
         }
     }
 
+    /// A writer for the same store that knows nothing of what is on disk
+    /// (the files were moved away).
+    pub fn fresh(&self) -> Writer {
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+    }
+
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
         self.migrated_from = stamp;
     }
@@ -561,12 +578,12 @@ impl Writer {
                 // bring everything.
                 self.resync.fetch_add(1, Ordering::AcqRel);
                 if let Some(state) = state {
-                    return Ok(HistoryRef { file: name, start: open.start.max(state.origin), end: state.origin + state.len, alt_entry: None });
+                    return Ok(HistoryRef { file: name, start: open.start.max(state.origin), end: state.origin + state.len, alt_entry: None, held_end: None });
                 }
-                return Ok(HistoryRef { file: name, start: open.start, end: open.start, alt_entry: None });
+                return Ok(HistoryRef { file: name, start: open.start, end: open.start, alt_entry: None, held_end: None });
             }
         }
-        Ok(HistoryRef { file: name, start: open.start, end: open.end(), alt_entry: open.alt_entry })
+        Ok(HistoryRef { file: name, start: open.start, end: open.end(), alt_entry: open.alt_entry, held_end: open.held_end })
     }
 
     /// Write `snapshot`: the histories first, then the index.
@@ -586,8 +603,8 @@ impl Writer {
                     let state = self.state(&name);
                     failed.get_or_insert(e);
                     match state {
-                        Some(state) => HistoryRef { file: name, start: open.start.max(state.origin), end: state.origin + state.len, alt_entry: None },
-                        None => HistoryRef { file: name, start: open.start, end: open.start, alt_entry: None },
+                        Some(state) => HistoryRef { file: name, start: open.start.max(state.origin), end: state.origin + state.len, alt_entry: None, held_end: None },
+                        None => HistoryRef { file: name, start: open.start, end: open.start, alt_entry: None, held_end: None },
                     }
                 }
             };
@@ -743,6 +760,7 @@ mod tests {
             from,
             bytes: bytes.to_vec(),
             alt_entry: None,
+            held_end: None,
         }
     }
 
@@ -774,7 +792,7 @@ mod tests {
         assert_eq!(read.plan.sessions.len(), 1);
         assert_eq!(read.plan.sessions[0].scrollback, b"PS> one\r\n");
         assert_eq!((read.plan.sessions[0].name.as_str(), read.plan.sessions[0].cwd.as_deref()), ("shell-aaaa1111", Some("/work")));
-        assert_eq!(read.on_disk, [OnDisk { start: 0, saved: true, alt_entry: None }]);
+        assert_eq!(read.on_disk, [OnDisk { start: 0, saved: true, alt_entry: None, held_end: None }]);
         assert_eq!(read.plan.past[0].scrollback, b"old\r\n");
         assert_eq!(read.plan.past[0].user_name.as_deref(), Some("build"));
 
@@ -801,7 +819,7 @@ mod tests {
         w.save(&Snapshot { open: vec![open("a", 4, 10, b"abcdef")], past: vec![] }).unwrap();
         let read = dir.read();
         assert_eq!(read.plan.sessions[0].scrollback, b"456789abcdef");
-        assert_eq!(read.on_disk[0], OnDisk { start: 4, saved: true, alt_entry: None });
+        assert_eq!(read.on_disk[0], OnDisk { start: 4, saved: true, alt_entry: None, held_end: None });
         // (The file still holds the four bytes in front: too few to
         // write it anew for.)
         assert_eq!(fs::metadata(dir.history("open-a.log")).unwrap().len(), 16 + 16);
@@ -871,7 +889,7 @@ mod tests {
         let read = dir.read();
         assert_eq!(read.plan.sessions[0].scrollback, b"\x1b[?1049hframe more\x1b[?1049l");
         // (Where it ends now is not what the index knew.)
-        assert_eq!(read.on_disk[0], OnDisk { start: 0, saved: true, alt_entry: None });
+        assert_eq!(read.on_disk[0], OnDisk { start: 0, saved: true, alt_entry: None, held_end: None });
     }
 
     #[test]
@@ -884,7 +902,7 @@ mod tests {
         fs::write(dir.history("past-p.log"), b"").unwrap();
         let read = dir.read();
         assert_eq!(read.plan.sessions.iter().map(|s| s.scrollback.clone()).collect::<Vec<_>>(), [b"".to_vec(), b"".to_vec(), b"ccc".to_vec()]);
-        assert_eq!(read.on_disk[0], OnDisk { start: 3, saved: false, alt_entry: None });
+        assert_eq!(read.on_disk[0], OnDisk { start: 3, saved: false, alt_entry: None, held_end: None });
         assert_eq!(read.plan.past[0].scrollback, b"");
         assert_eq!(read.problems.len(), 3, "{:?}", read.problems);
         // The save that follows writes them anew (everything is brought
