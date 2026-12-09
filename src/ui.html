@@ -484,6 +484,11 @@ class TermCore {
     this.lastCellRow = null;     // row array holding lastCell
     this.lastChar = null;
     this.sbAdded = 0;            // lines pushed to scrollback since last read
+    // The history's first line, counted from the session's first line:
+    // how many lines went at the limit. A line's number (sbDropped + its
+    // index) stays the same while the history grows and is cut.
+    this.sbDropped = 0;
+    this.sbEpoch = (this.sbEpoch || 0) + 1; // changes when the history is thrown away
     this.replayGuard = false;    // a restored replay is being fed: full clears preserve first
   }
 
@@ -564,6 +569,8 @@ class TermCore {
     const norm = (g) => g.map(row => {
       const nr = new Array(cols);
       for (let i = 0; i < cols; i++) nr[i] = i < row.length ? row[i] : { t: " ", w: 1, s: TC_DEF_STYLE };
+      // (A row cut off by a narrower screen has lost its end: it no longer goes on.)
+      if (row.wrapped && row.wrapped <= cols) { nr.wrapped = row.wrapped; nr.wrapPad = row.wrapPad; }
       return nr;
     });
     // The history is left as it is: its rows are read up to the screen's
@@ -632,7 +639,9 @@ class TermCore {
     // move). A small limit is exact.
     if (this.scrollback.length > this.scrollbackLimit) {
       const batch = Math.min(256, this.scrollbackLimit >> 3);
-      this.scrollback.splice(0, this.scrollback.length - this.scrollbackLimit + batch);
+      const gone = this.scrollback.length - this.scrollbackLimit + batch;
+      this.scrollback.splice(0, gone);
+      this.sbDropped += gone;
     }
   }
 
@@ -738,6 +747,7 @@ class TermCore {
 
   clearView() { // local "Clear" button: drop scrollback, blank the screen
     this.scrollback = [];
+    this.sbDropped = 0; this.sbEpoch++;
     this.grid = this.blankGrid();
     if (this.altGrid) this.altGrid = this.blankGrid();
     this.cx = 0; this.cy = 0; this.wrapPending = false;
@@ -792,7 +802,12 @@ class TermCore {
       }
       return;
     }
+    // A row whose text goes on in the next one says so (`wrapped`: the
+    // width it was wrapped at), for the search, which reads the two as
+    // one line. Nothing else reads it.
     if (this.wrapPending) {
+      const full = this.grid[this.cy];
+      full.wrapped = this.cols; full.wrapPad = 0;
       this.cx = 0; this.index(); this.wrapPending = false;
     }
     if (this.cx + width > this.cols) { // wide char that does not fit: wrap first
@@ -801,6 +816,7 @@ class TermCore {
         lastRow[this.cols - 2] = { t: " ", w: 1, s: this.style };
       lastRow[this.cols - 1] = { t: " ", w: 1, s: this.style };
       this.touchRowArr(lastRow);
+      lastRow.wrapped = this.cols; lastRow.wrapPad = 1; // its last cell is no text: the character went on
       this.cx = 0; this.index();
     }
     const row = this.grid[this.cy];
@@ -854,6 +870,7 @@ class TermCore {
     if (x0 > 0 && row[x0] && row[x0].w === 0) x0--;
     if (x1 < this.cols - 1 && row[x1] && row[x1].w === 2) x1++;
     for (let x = x0; x <= x1 && x < this.cols; x++) row[x] = { t: " ", w: 1, s: es };
+    if (x1 >= this.cols - 1) row.wrapped = 0; // its end is erased: it no longer goes on in the next row
     this.touchRowArr(row);
   }
 
@@ -937,7 +954,7 @@ class TermCore {
           if (this.replayGuard && !this.altActive) this.preserveGrid();
           for (let y = 0; y < this.rows; y++) this.eraseCells(y, 0, this.cols - 1);
         }
-        else if (mode === 3) { this.scrollback = []; }
+        else if (mode === 3) { this.scrollback = []; this.sbDropped = 0; this.sbEpoch++; }
         break;
       }
       case "K": {
@@ -1162,6 +1179,187 @@ class TermCore {
         }
       }
     }
+  }
+}
+// ---------------------------------------------------------------------------
+// TermFind: the product's search over the lines a screen holds (BT-009
+// FR-12). Plain text; no DOM.
+//
+// What is searched: every row of the history and of the screen, as the
+// page would show it (a row is read up to the screen's width). A row that
+// was wrapped and the row it goes on in are one line, and a match may lie
+// across the wrap; a match never goes over the end of a line.
+//
+// A match is kept as the line it starts on and the cell it starts in. The
+// line is counted from the session's first line (TermCore.sbDropped + the
+// row's index), so it is the same line while output arrives and while the
+// oldest lines go at the limit. The history's rows do not change once
+// they are there: they are read once, and an update reads the new rows and
+// the screen only.
+// ---------------------------------------------------------------------------
+const TC_FIND_JOIN_MAX = 200; // rows read as one line at the most (a longer line is read in pieces)
+function tcFindJoins(row, cols) { // does this row's line go on in the next row?
+  return typeof row.wrapped === "number" && row.wrapped > 0 && row.wrapped <= cols;
+}
+class TermFind {
+  constructor() {
+    this.needle = "";
+    this.exact = false;  // letters match only in their own case
+    this.scanned = 0;    // rows read so far (how much work it was)
+    this.forget();
+  }
+  forget() {
+    this.term = null; this.cols = 0; this.epoch = 0;
+    this.lines = []; this.xs = []; // the matches, in order: line, cell
+    this.first = 0;     // the first line that was read
+    this.done = 0;      // lines before this one are read and will not change
+    this.settled = 0;   // ... and these many matches are theirs
+  }
+  set(needle, exact) {
+    needle = String(needle == null ? "" : needle);
+    exact = !!exact;
+    if (needle === this.needle && exact === this.exact) return false;
+    this.needle = needle; this.exact = exact;
+    this.forget();
+    return true;
+  }
+  get count() { return this.lines.length; }
+  at(i) { return i >= 0 && i < this.lines.length ? { line: this.lines[i], x: this.xs[i] } : null; }
+  // The last match at or before the place (line, cell); -1: none.
+  lastAtOrBefore(line, x) {
+    let lo = 0, hi = this.lines.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.lines[mid] < line || (this.lines[mid] === line && this.xs[mid] <= x)) lo = mid + 1; else hi = mid;
+    }
+    return lo - 1;
+  }
+  indexOf(line, x) {
+    const i = this.lastAtOrBefore(line, x);
+    return i >= 0 && this.lines[i] === line && this.xs[i] === x ? i : -1;
+  }
+  // The text of the line made of `rows` (each but the last goes on in the
+  // next), and where each row's text begins in it.
+  lineText(rows, cols, fold) {
+    let s = "";
+    const starts = new Array(rows.length);
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      starts[r] = s.length;
+      const joined = r < rows.length - 1;
+      // A row that goes on is read to the width it was wrapped at, less
+      // the cell a wide character left over; the last row to the screen's.
+      const width = joined ? row.wrapped - (row.wrapPad || 0) : cols;
+      const n = Math.min(row.length, width);
+      for (let x = 0; x < n; x++) { const c = row[x]; if (c.w !== 0) s += fold ? c.t.toLowerCase() : c.t; }
+      // (The history keeps a row without the blanks at its end; at a wrap they are text.)
+      if (joined) for (let x = row.length; x < width; x++) s += " ";
+    }
+    return { s, starts };
+  }
+  // The cell at which the text unit `off` of `row`'s text lies (`end`:
+  // the cell after the unit before it).
+  cellAt(row, off, fold, end) {
+    let acc = 0, x = 0;
+    for (; x < row.length; x++) {
+      const c = row[x];
+      if (c.w === 0) continue;
+      const len = (fold ? c.t.toLowerCase() : c.t).length;
+      if (end ? acc + len >= off : acc + len > off) return end ? x + c.w : x;
+      acc += len;
+    }
+    return x + (off - acc); // in the blanks the history left out
+  }
+  // The matches in one line: fn(rowIndex, cell, startUnit, endUnit, text).
+  eachMatch(rows, cols, fn) {
+    const needle = this.exact ? this.needle : this.needle.toLowerCase();
+    if (!needle) return;
+    // Letters are folded on the whole line at once; where that changes
+    // the length of the text (a few letters do), cell by cell.
+    let text = this.lineText(rows, cols, false), fold = false;
+    if (!this.exact) {
+      const lower = text.s.toLowerCase();
+      if (lower.length === text.s.length) text = { s: lower, starts: text.starts };
+      else { text = this.lineText(rows, cols, true); fold = true; }
+    }
+    let at = text.s.indexOf(needle);
+    while (at >= 0) {
+      let r = text.starts.length - 1;
+      while (r > 0 && text.starts[r] > at) r--;
+      fn(r, this.cellAt(rows[r], at - text.starts[r], fold, false), at, at + needle.length, text, fold);
+      at = text.s.indexOf(needle, at + needle.length);
+    }
+  }
+  // The rows of the line that begins at index `i` (over history + screen).
+  lineAt(term, i, total) {
+    const sb = term.scrollback, n = sb.length;
+    const rows = [i < n ? sb[i] : term.grid[i - n]];
+    while (i + rows.length < total && rows.length < TC_FIND_JOIN_MAX && tcFindJoins(rows[rows.length - 1], term.cols)) {
+      const j = i + rows.length;
+      rows.push(j < n ? sb[j] : term.grid[j - n]);
+    }
+    return rows;
+  }
+  // Bring the matches up to date with `term`.
+  update(term) {
+    const n = term.scrollback.length, total = n + term.grid.length, base = term.sbDropped;
+    if (term !== this.term || term.cols !== this.cols || term.sbEpoch !== this.epoch || base < this.first || this.done > base + n) {
+      const needle = this.needle, exact = this.exact;
+      this.forget();
+      this.needle = needle; this.exact = exact;
+      this.term = term; this.cols = term.cols; this.epoch = term.sbEpoch;
+      this.first = base; this.done = base;
+    }
+    // What was found on the screen (and on a line still going on) last time is found again below.
+    this.lines.length = this.settled; this.xs.length = this.settled;
+    if (!this.needle) return;
+    // The oldest lines went: their matches go.
+    if (base > this.first) {
+      const gone = this.lastAtOrBefore(base, -1) + 1;
+      if (gone > 0) { this.lines.splice(0, gone); this.xs.splice(0, gone); this.settled -= gone; }
+      this.first = base;
+      if (this.done < base) this.done = base;
+    }
+    let i = this.done - base;
+    while (i < total) {
+      const rows = this.lineAt(term, i, total);
+      const line = base + i;
+      this.scanned += rows.length;
+      this.eachMatch(rows, term.cols, (r, x) => { this.lines.push(line + r); this.xs.push(x); });
+      i += rows.length;
+      // A line that lies in the history, whole: read for good.
+      if (i <= n && this.done === line) { this.done = base + i; this.settled = this.lines.length; }
+    }
+  }
+  // What to mark on the `count` lines from `from`: { line, x0, x1, cur }
+  // for every row a match lies on (x1: the cell after its last).
+  marks(term, from, count, cur) {
+    const out = [];
+    if (!this.needle) return out;
+    const n = term.scrollback.length, total = n + term.grid.length, base = term.sbDropped;
+    let i = Math.max(0, from - base);
+    const end = Math.min(total, from - base + count);
+    // The line the first row belongs to may begin above it.
+    for (let back = 0; i > 0 && back < TC_FIND_JOIN_MAX; back++) {
+      const above = i - 1 < n ? term.scrollback[i - 1] : term.grid[i - 1 - n];
+      if (!tcFindJoins(above, term.cols)) break;
+      i--;
+    }
+    while (i < end) {
+      const rows = this.lineAt(term, i, total);
+      const line = base + i;
+      this.eachMatch(rows, term.cols, (r, x, a, b, text, fold) => {
+        const isCur = !!cur && cur.line === line + r && cur.x === x;
+        for (let q = r; q < rows.length && text.starts[q] < b; q++) {
+          const rowEnd = q + 1 < rows.length ? text.starts[q + 1] : text.s.length;
+          const x0 = q === r ? x : 0;
+          const x1 = this.cellAt(rows[q], Math.min(b, rowEnd) - text.starts[q], fold, true);
+          if (line + q >= from && line + q < from + count && x1 > x0) out.push({ line: line + q, x0, x1, cur: isCur });
+        }
+      });
+      i += rows.length;
+    }
+    return out;
   }
 }
 /* === TERM-CORE-END === */
