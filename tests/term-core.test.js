@@ -1896,7 +1896,7 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   ok(has, "older: TermCore.prependHistory and drainRows are there");
   if (has) {
     const rowsOf = (t) => t.scrollback.concat(t.grid).map((r) => t.rowText(r));
-    const cellsOf = (t) => JSON.stringify(t.scrollback.map((r) => r.map((c) => [c.t, c.w, c.fg, c.bg, c.bold ? 1 : 0])));
+    const cellsOf = (t) => JSON.stringify(t.scrollback.map((r) => r.map((c) => [c.t, c.w, c.s])));
     // The session's output, in three pieces that begin at the start of a line.
     const piece = (from, to) => {
       let s = "";
