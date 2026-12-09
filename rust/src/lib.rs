@@ -18,6 +18,7 @@
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
 //! * [`perf`] — `perf.log`, the page's performance snapshots
+//! * [`stages`] — how long the stages of the first read take (opt-in)
 //! * [`outbox`] — one client's outgoing queue: memory first, then a file
 //! * [`osc7`] — working-directory reports from the shell
 //! * [`install`] — how this process was launched, the launch probe, and
@@ -47,6 +48,7 @@ pub mod pty;
 pub mod restore;
 pub mod scrollback;
 pub mod server;
+pub mod stages;
 pub mod store;
 pub mod transcript;
 pub mod tray;

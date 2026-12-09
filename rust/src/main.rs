@@ -60,6 +60,7 @@ use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTa
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
+use browser_terminal::stages;
 use browser_terminal::tray::model::ItemId;
 use browser_terminal::tray::service::{Service, Serving};
 use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, ServiceOutcome};
@@ -292,6 +293,7 @@ fn answer_version() {
 }
 
 fn main() {
+    browser_terminal::stages::process_started();
     answer_version();
     answer_launch_probe();
     browser_terminal::installer::probe::answer_switch_probe();
@@ -559,6 +561,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     }
     let cfg = loaded.cfg;
     let config_dir = loaded.dir;
+    // (Issue #124) How long the stages of the first read take: asked for
+    // by the environment, written to perf.log in the config directory.
+    if stages::asked_for(std::env::var(stages::ENV).ok().as_deref()) {
+        stages::enable(&config_dir);
+    }
+    stages::startup_at("config_loaded");
 
     // Everything that can refuse the start happens BEFORE anything is
     // changed: read the store and plan the restore (reading only), then
@@ -566,6 +574,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // there on goes through `shutdown`.
     let store_file = store::store_path(&config_dir);
     let reading = cfg.persist_sessions.then(|| store::read_store(&store_file));
+    stages::startup_at("store_planned");
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     // A candidate is started the moment its predecessor has let go of the
@@ -622,6 +631,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         pty::native_backend(),
     );
 
+    stages::startup_at("bound");
     println!("browser-terminal v{version} listening on http://{addr}/?token=<redacted>");
     println!("config: {}", cfg_path.display());
     if cfg.api_enabled {

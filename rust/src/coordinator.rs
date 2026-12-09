@@ -31,6 +31,7 @@ use crate::restore::{
     StoredSession, PAST_RETENTION_DAYS,
 };
 use crate::scrollback::{retain_in_place, trim_scrollback};
+use crate::stages;
 use crate::store::{self, PastRecord, Record, StoreReading};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
@@ -710,7 +711,16 @@ impl Core {
         // server's `sessionRecords` asks the same way).
         self.refresh_cwds();
         let Some(target) = &self.cfg.store else { return };
-        target.save(Snapshot { open: self.sessions.iter().map(Session::record).collect(), past: self.past.clone() });
+        let (snapshot, copy_ms) =
+            stages::timed(|| Snapshot { open: self.sessions.iter().map(Session::record).collect(), past: self.past.clone() });
+        if let Some(copy_ms) = copy_ms {
+            // (In the coordinator's thread: nothing else moves meanwhile.)
+            stages::line(
+                "bt-snapshot",
+                crate::stage_fields![("sessions", snapshot.open.len()), ("past_sessions", snapshot.past.len()), ("copy_ms", copy_ms)],
+            );
+        }
+        target.save(snapshot);
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -856,7 +866,12 @@ impl Core {
         let mut pty = None;
         let mut cwd = start_cwd.clone();
         if new.restored.as_ref().is_none_or(|r| r.was_alive) {
-            match self.spawn_shell(&id, &start_cwd) {
+            let spawned = if new.restored.is_some() {
+                stages::startup_timed("restore_shells", || self.spawn_shell(&id, &start_cwd))
+            } else {
+                self.spawn_shell(&id, &start_cwd)
+            };
+            match spawned {
                 Ok(worker) => pty = Some(worker),
                 Err(e) => {
                     if new.restored.is_none() {
@@ -901,7 +916,7 @@ impl Core {
             let mut sb = restored.scrollback;
             let suffix = (restored.marker)(&sb);
             sb.extend_from_slice(&suffix);
-            session.scrollback = cap_persist_scrollback(sb);
+            session.scrollback = stages::startup_timed("restore_cut", || cap_persist_scrollback(sb));
             // A live restored session's marker sits at the end of the
             // replay, where the fresh shell's ConPTY resize repaint would
             // overwrite it; the first attach is told to seal the replay
@@ -909,7 +924,8 @@ impl Core {
             session.restored_pending_seal = session.alive;
             session.restored_replay = true;
             // The agent API reads the restored history as entry 1.
-            session.transcript.seed(&session.scrollback, self.cfg.scrollback_cap.saturating_mul(4));
+            let transcript_limit = self.cfg.scrollback_cap.saturating_mul(4);
+            stages::startup_timed("restore_transcript", || session.transcript.seed(&session.scrollback, transcript_limit));
         }
         self.sessions.push(session);
         // A new session is saved at once. Restored ones are what the store
@@ -1038,7 +1054,14 @@ impl Core {
         // (BT-003 FR-41) — an alt-screen span that has ended is kept, but
         // a page that replays it shows nothing of it.
         if !session.scrollback.is_empty() {
-            let _ = client.send_on_attach(Outbound::Binary(trim_scrollback(&session.scrollback, self.cfg.scrollback_cap).to_vec()));
+            let (replay, cut_ms) = stages::timed(|| trim_scrollback(&session.scrollback, self.cfg.scrollback_cap).to_vec());
+            if let Some(cut_ms) = cut_ms {
+                stages::line(
+                    "bt-replay",
+                    crate::stage_fields![("session", session.id.as_str()), ("kept_bytes", session.scrollback.len()), ("replay_bytes", replay.len()), ("cut_ms", cut_ms)],
+                );
+            }
+            let _ = client.send_on_attach(Outbound::Binary(replay));
             if session.restored_pending_seal {
                 // First attach since the restore: the replay is complete.
                 session.restored_pending_seal = false;
@@ -1402,13 +1425,16 @@ impl Core {
                 self.saves_blocked = true;
                 report(self, store::saves_off_line());
             }
-            restored = self.execute_restore(reading.plan.clone());
+            let plan = stages::startup_timed("restore_plan_copy", || reading.plan.clone());
+            restored = stages::startup_timed("restore", || self.execute_restore(plan));
             report(self, store::restored_line(&reading, restored));
             if let Some(line) = store::past_kept_line(self.past.len()) {
                 report(self, line);
             }
         }
         self.restore_executed = true;
+        stages::startup_at("restored");
+        stages::startup_done();
         // Past sessions that outlived their retention while the server was
         // not running go now, and the store is saved without them.
         if self.expire_past(chrono::Utc::now()) > 0 {
