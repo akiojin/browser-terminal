@@ -378,3 +378,69 @@ test("one piece of 1 MiB is in front within half a second, in stretches that lea
   expect(took.ms).toBeLessThan(1500); // the aim is 500 ms; the margin is for a machine that is busy
   expect(took.longest).toBeLessThan(150); // the aim is 50 ms
 });
+
+test("a screen without history keeps its first row free: the band comes when scrolling up is tried, and goes when something is typed", async ({ page }) => {
+  const hist = history(500, 100);
+  await serve(page, hist);
+  await open(page);
+  await page.evaluate(() => { term.scrollback = []; term.sbDropped = 0; term.setHistoryStart(0); });
+  await hello(page, hist.end, 0);
+  expect((await state(page)).held).toBe(0);
+  await page.waitForTimeout(200);
+  await expect(band(page)).toBeHidden();
+  await page.mouse.move(300, 300);
+  await page.mouse.wheel(0, -200);
+  await expect(band(page)).toBeVisible();
+  await page.keyboard.type("x");
+  await expect(band(page)).toBeHidden();
+  await page.keyboard.press("Backspace");
+  // By the key: the first press asks for the band, the second is a press on it.
+  await page.keyboard.press("Shift+PageUp");
+  await expect(band(page)).toBeVisible();
+  expect((await state(page)).from).toBe(hist.end);
+  await page.keyboard.press("Shift+PageUp");
+  await expect.poll(async () => (await state(page)).from).toBe(0);
+  expect((await state(page)).held).toBe(500);
+  expect((await state(page)).offset, "the view is still at the newest lines").toBe(0);
+});
+
+test("the server says the stretch is gone (410): there is nothing older, and the band goes", async ({ page }) => {
+  const hist = history(500, 100);
+  const calls = await serve(page, hist, { fail: { status: 410, times: 99 } });
+  await open(page);
+  await run(page, "rows 80", "PRINTED-80");
+  await hello(page, hist.end, 0);
+  await toTop(page);
+  const before = await shown(page);
+  await page.locator("#olderbtn").click();
+  await expect(band(page)).toBeHidden();
+  expect(calls.length).toBe(1);
+  expect((await state(page)).oldest).toBe(hist.end);
+  expect(await shown(page)).toBe(before);
+});
+
+test("the server says the place is not one it can begin at (409): the band offers to load the tab again", async ({ page }) => {
+  const hist = history(500, 100);
+  const calls = await serve(page, hist, { fail: { status: 409, times: 99 } });
+  await open(page);
+  await run(page, "rows 80", "PRINTED-80");
+  await hello(page, hist.end, 0);
+  await toTop(page);
+  await page.locator("#olderbtn").click();
+  await expect(band(page)).toHaveAttribute("data-kind", "reload");
+  await expect(page.locator("#olderbtn")).toHaveText("Show older history (the tab is loaded again first)");
+  expect(calls.length).toBe(1);
+  expect((await state(page)).from).toBeNull();
+  // Copy history says that there is older history, without a size.
+  await page.evaluate(() => { window.__copied = []; Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t) => { window.__copied.push(t); } } }); });
+  await page.locator("#copyhistory").click();
+  await expect(page.locator("#clipnote")).toContainText("older history, which is on the server and not loaded");
+  // Pressed: the tab is attached again. (Today's server names no place
+  // in its hello, so nothing older is offered after that; with A4 the
+  // load goes on from the new replay's start.)
+  await page.locator("#clipnoteclose").click();
+  await page.locator("#olderbtn").click();
+  await expect.poll(async () => (await state(page)).oldest).toBeNull();
+  await expect(band(page)).toBeHidden();
+  await expect.poll(() => allText(page)).toContain("PRINTED-80");
+});

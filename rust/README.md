@@ -383,6 +383,15 @@ line of the history are both reachable.
   limit, history the server has and the page has not loaded) is said in a
   note that stays. Copy screen, a drag selection and Select All are as
   they were.
+- **Show older history** (BT-009 FR-14): an attach loads the newest part
+  of a session's history. With the view at the first line the page holds,
+  and older history on the server, a band over the terminal's first row
+  offers it; pressed (or Shift+PageUp there), up to 1 MiB of older output
+  is read and its lines are put in front. The lines on show do not move.
+  While history is on show the page keeps up to 200,000 lines; back at
+  the newest lines it keeps 50,000, and what went can be loaded again.
+  (The server's side — `GET /sessions/<id>/history` and the hello's
+  `replay_from` and `history_from` — is Issue #140's A4.)
 
 Tests: `tests/term-core.test.js` (the history's data) and
 `tests/e2e/scrollback.spec.js` (the document's size, both ends reached).
