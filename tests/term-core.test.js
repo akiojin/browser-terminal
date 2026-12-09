@@ -1886,5 +1886,196 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   }
 }
 
+// --- "Show older history" (Issue #140 B3; BT-009 FR-14) -------------------------
+// Older output is read by a second emulator of the same width and its rows
+// are put in front of the history. The screen knows where its first line
+// begins in the session's output as long as it lets lines go only at a
+// place it knows.
+{
+  const has = typeof TermCore.prototype.prependHistory === "function" && typeof TermCore.prototype.drainRows === "function";
+  ok(has, "older: TermCore.prependHistory and drainRows are there");
+  if (has) {
+    const rowsOf = (t) => t.scrollback.concat(t.grid).map((r) => t.rowText(r));
+    const cellsOf = (t) => JSON.stringify(t.scrollback.map((r) => r.map((c) => [c.t, c.w, c.fg, c.bg, c.bold ? 1 : 0])));
+    // The session's output, in three pieces that begin at the start of a line.
+    const piece = (from, to) => {
+      let s = "";
+      for (let i = from; i < to; i++) {
+        s += i % 7 === 0 ? "\x1b[31mred-" + i + "\x1b[0m\r\n"
+          : i % 11 === 0 ? "wide-日本語-" + i + "\r\n"
+          : i % 13 === 0 ? "long-" + i + "-" + "abcdefghij".repeat(5) + "\r\n"
+          : i % 17 === 0 ? "\r\n"
+          : "line-" + i + "\r\n";
+      }
+      return s;
+    };
+    const a = piece(0, 300), b = piece(300, 700), c = piece(700, 760);
+    const whole = new TermCore(30, 10); whole.feed(a + b + c);
+    const t = new TermCore(30, 10); t.feed(c);
+    t.setHistoryStart(a.length + b.length);
+    eq(t.histFrom, a.length + b.length, "older: the screen knows where its first line begins");
+    const before = rowsOf(t), sbBefore = t.scrollback.length, added0 = t.sbAdded;
+    const load = (text) => { const l = new TermCore(t.cols, t.rows, { scrollbackLimit: Infinity }); l.feed(text); return l.drainRows(); };
+    let rows = load(b);
+    const n1 = t.prependHistory(rows, a.length);
+    eq(n1, rows.length, "older: prependHistory says how many lines it put in front");
+    eq(rowsOf(t).slice(n1).join("\n"), before.join("\n"), "older: the lines that were there are the same, after the ones put in front");
+    eq(t.scrollback.length, sbBefore + n1, "older: the history is longer by that many lines");
+    eq(t.sbAdded, added0, "older: lines put in front are not lines that scrolled in (the view is counted from the end)");
+    eq(t.sbDropped, -n1, "older: the line numbers of the lines that were there do not change");
+    eq(t.histFrom, a.length, "older: the first line's place is the piece's");
+    t.prependHistory(load(a), 0);
+    eq(t.histFrom, 0, "older: ... down to the first output");
+    eq(rowsOf(t).join("\n"), rowsOf(whole).join("\n"), "older: piece by piece, the lines are those of the whole output read at once");
+    eq(cellsOf(t), cellsOf(whole), "older: ... with their colours and widths");
+    eq(t.historyText(), whole.historyText(), "older: ... and a wrapped line is still one line");
+    // The search reaches the lines put in front, and a match keeps its line number.
+    if (TermFind) {
+      const u = new TermCore(30, 10); u.feed(c); u.setHistoryStart(a.length + b.length);
+      const f = new TermFind(); f.set("line-75", false); f.update(u);
+      const was = f.at(0);
+      u.prependHistory(load(b), a.length);
+      f.update(u);
+      ok(f.indexOf(was.line, was.x) >= 0, "older: a match that was there is still at its line number");
+      f.set("line-303", false); f.update(u);
+      eq(f.count, 1, "older: the search finds a line that was put in front");
+      ok(f.at(0).line < 0, "older: ... at a line number before the first one of the replay");
+    }
+
+    // drainRows: every line of what was read, the empty ones too, and not the line the cursor waits on.
+    let l = new TermCore(20, 5); l.feed("one\r\n\r\nthree\r\n");
+    eq(l.drainRows().map((r) => l.rowText(r)).join("|"), "one||three", "older: drainRows gives the lines up to the cursor's (empty) line");
+    l = new TermCore(20, 5); l.feed("one\r\ntwo");
+    eq(l.drainRows().map((r) => l.rowText(r)).join("|"), "one|two", "older: ... and a last line that has no line end");
+    l = new TermCore(20, 3, { scrollbackLimit: Infinity }); for (let i = 0; i < 9; i++) l.feed("r" + i + "\r\n");
+    eq(l.drainRows().map((r) => l.rowText(r)).join("|"), "r0|r1|r2|r3|r4|r5|r6|r7|r8", "older: ... the history and the screen, in order");
+    eq(l.scrollback.length, 0, "older: drainRows leaves nothing behind");
+    l = new TermCore(20, 5); l.feed("shell\r\n\x1b[?1049h\x1b[2Jprogram");
+    eq(l.drainRows().map((r) => l.rowText(r)).join("|"), "shell", "older: a piece that ends under a full-screen program gives the lines of the normal screen");
+
+    // A place that is not known.
+    let k = new TermCore(20, 5); k.feed("x\r\n"); k.setHistoryStart(null);
+    eq(k.histFrom, null, "older: a server that does not say: the place is not known");
+    k = new TermCore(20, 3, { scrollbackLimit: 16 }); for (let i = 0; i < 40; i++) k.feed("r" + i + "\r\n"); k.setHistoryStart(1000);
+    eq(k.histFrom, null, "older: a replay whose first lines went at the limit does not begin where the server says");
+    k = new TermCore(20, 3); k.feed("a\r\nb\r\nc\r\nd\r\n\x1b[3J"); k.setHistoryStart(1000);
+    eq(k.histFrom, null, "older: ... nor one whose history was thrown away on the way");
+    k = new TermCore(20, 3); k.feed("a\r\nb\r\nc\r\nd\r\n"); k.setHistoryStart(1000);
+    eq(k.histFrom, 1000, "older: (a plain replay does)");
+    k.feed("\x1b[3J");
+    eq(k.histFrom, null, "older: the history thrown away later: the place is not known any more");
+    k = new TermCore(20, 3); k.feed("a\r\nb\r\nc\r\nd\r\n"); k.setHistoryStart(1000); k.clearView();
+    eq(k.histFrom, null, "older: ... the same after Clear");
+    eq(k.prependHistory([[]], 500), 0, "older: nothing is put in front of a screen that does not know its place");
+
+    // The limit: lines go at a place the screen knows, as long as there is one.
+    const small = (limit) => { const x = new TermCore(20, 3, { scrollbackLimit: limit }); for (let i = 0; i < 20; i++) x.feed("new-" + i + "\r\n"); x.setHistoryStart(5000); return x; };
+    const older = (name, n) => { const x = new TermCore(20, 3, { scrollbackLimit: Infinity }); for (let i = 0; i < n; i++) x.feed(name + i + "\r\n"); return x.drainRows(); };
+    let m = small(100);
+    m.prependHistory(older("mid-", 30), 4000);
+    m.prependHistory(older("old-", 30), 3000);
+    eq(m.scrollback.length, 18 + 60, "older: (two pieces in front of 18 lines)");
+    for (let i = 20; i < 43; i++) m.feed("new-" + i + "\r\n");
+    eq(m.rowText(m.scrollback[0]), "mid-0", "older: over the limit, the oldest piece goes whole");
+    eq(m.histFrom, 4000, "older: ... and the first line's place is the next piece's");
+    for (let i = 43; i < 80; i++) m.feed("new-" + i + "\r\n");
+    eq(m.rowText(m.scrollback[0]), "new-0", "older: ... then the next piece, down to the replay");
+    eq(m.histFrom, 5000, "older: ... whose place is known");
+    for (let i = 80; i < 200; i++) m.feed("new-" + i + "\r\n");
+    ok(m.scrollback.length <= 100, "older: the limit holds");
+    eq(m.histFrom, null, "older: lines of the replay gone: the place is not known");
+    eq(m.histMarks.length, 0, "older: ... and no place is remembered");
+
+    // setHistoryLimit: seen history is not let go; back at the newest lines the limit is the usual one.
+    m = small(40);
+    m.setHistoryLimit(1000);
+    m.prependHistory(older("mid-", 30), 4000);
+    m.prependHistory(older("old-", 30), 3000);
+    eq(m.scrollback.length, 78, "older: under the wide limit everything stays");
+    m.setHistoryLimit(40);
+    eq(m.rowText(m.scrollback[0]), "new-0", "older: back under the usual limit, whole pieces go until it holds");
+    eq(m.histFrom, 5000, "older: ... and the place is known");
+    // A piece that does not fit under the limit: its newest lines are kept.
+    m = small(60);
+    const fit = m.prependHistory(older("big-", 100), 1000);
+    eq(m.scrollback.length, 60, "older: a piece larger than the room: the history is full");
+    eq(fit, 42, "older: ... with the piece's newest lines");
+    eq(m.rowText(m.scrollback[0]), "big-58", "older: ... (the newest ones)");
+    eq(m.rowText(m.scrollback[41]), "big-99", "older: ... right before the lines that were there");
+    eq(m.histFrom, null, "older: ... and its first line's place is not known");
+
+    // A new attach: older lines held are taken over when the new replay begins at a place the old screen knows.
+    const old = small(1000);
+    old.prependHistory(older("mid-", 30), 4000);
+    old.prependHistory(older("old-", 30), 3000);
+    let fresh = small(1000);
+    eq(fresh.carryOlder(old), 60, "older: a replay that begins where the last one began takes the older lines over");
+    eq(fresh.rowText(fresh.scrollback[0]), "old-0", "older: ... all of them");
+    eq(fresh.rowText(fresh.scrollback[60]), "new-0", "older: ... in front of its own");
+    eq(fresh.histFrom, 3000, "older: ... with the place of the first");
+    eq(fresh.sbDropped, -60, "older: ... and its own lines keep their numbers");
+    fresh.setHistoryLimit(30);
+    eq(fresh.histFrom, 5000, "older: ... and the places between (lines go piece by piece again)");
+    fresh = new TermCore(20, 3, { scrollbackLimit: 1000 }); fresh.feed("mid-0\r\n"); fresh.setHistoryStart(4000);
+    eq(fresh.carryOlder(old), 30, "older: a replay that begins at an older place the old screen knows takes what is before it");
+    eq(fresh.rowText(fresh.scrollback[0]), "old-0", "older: ... (the piece before)");
+    fresh = new TermCore(20, 3, { scrollbackLimit: 1000 }); fresh.feed("x\r\n"); fresh.setHistoryStart(5500);
+    eq(fresh.carryOlder(old), 0, "older: a replay that begins somewhere else takes nothing over");
+    eq(fresh.histFrom, 5500, "older: ... and begins where the server says");
+    fresh = small(1000);
+    eq(fresh.carryOlder(new TermCore(20, 3)), 0, "older: nothing to take over from an empty screen");
+  }
+
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) +
+    "\nreturn { olderBandView: typeof olderBandView === \"undefined\" ? null : olderBandView, olderLoadView: typeof olderLoadView === \"undefined\" ? null : olderLoadView," +
+    " historyCopyNote, LOAD_SHOW_MS, LOAD_STALL_MS };")();
+  ok(h.olderBandView && h.olderLoadView, "older: olderBandView and olderLoadView are there");
+  if (h.olderBandView && h.olderLoadView) {
+    const at = { alt: false, top: true, scrolled: true, asked: false, oldest: 0, from: 3 * 1048576, lines: 5000, limit: 200000, job: null, updating: false };
+    const band = (more) => h.olderBandView(Object.assign({}, at, more));
+    let v = band({});
+    ok(v.show && v.kind === "more" && v.press, "older: at the first line, with older history on the server: the band, and it can be pressed");
+    ok(/3\.0 MB/.test(v.text) && /Show older history/.test(v.text), "older: ... it says how much there is: " + v.text);
+    eq(band({ top: false }).show, false, "older: not at the first line: no band");
+    eq(band({ alt: true }).show, false, "older: under a full-screen program: no band");
+    eq(band({ oldest: null }).show, false, "older: a server that does not say: no band");
+    eq(band({ oldest: 3 * 1048576 }).show, false, "older: nothing older on the server: no band");
+    eq(band({ scrolled: false, lines: 0 }).show, false, "older: a screen without history that was not scrolled: its first row stays free");
+    eq(band({ scrolled: false, lines: 0, asked: true }).show, true, "older: ... asked for by scrolling up: the band");
+    v = band({ from: null });
+    ok(v.show && v.kind === "reload" && v.press, "older: the first line's place not known: the band offers to load the tab again");
+    ok(!/MB/.test(v.text), "older: ... without an amount: " + v.text);
+    v = band({ lines: 200000 });
+    ok(v.show && v.kind === "limit" && !v.press, "older: at the hard limit: the band says so and cannot be pressed");
+    ok(/200,000/.test(v.text), "older: ... with the number: " + v.text);
+    v = band({ job: { state: "busy" } });
+    ok(v.show && v.kind === "loading" && !v.press, "older: while loading: said, not pressable");
+    v = band({ job: { state: "failed", error: "the server answered 500" } });
+    ok(v.show && v.kind === "failed" && v.press, "older: failed: said, and it can be pressed again");
+    ok(/could not be loaded/.test(v.text) && /500/.test(v.text) && /again/i.test(v.text), "older: ... with what went wrong: " + v.text);
+    eq(band({ job: { state: "failed", error: "x" }, top: false }).show, true, "older: a failure stays on show when the view has moved");
+    v = band({ updating: true });
+    ok(v.show && v.kind === "updating" && !v.press, "older: while the server is being updated: said, not pressable");
+    eq(band({ job: { state: "done" } }).kind, "more", "older: a load that is done is no load");
+
+    const job = { state: "busy", phase: "receive", since: 1000, progressAt: 1000, got: 0, total: 0, done: 0, shown: false };
+    eq(h.olderLoadView(null, 5000).show, false, "older: nothing is loading, nothing is shown");
+    eq(h.olderLoadView(job, 1000 + h.LOAD_SHOW_MS - 1).show, false, "older: a load quicker than the threshold is not announced");
+    v = h.olderLoadView(Object.assign({}, job, { got: 524288, total: 1048576, progressAt: 1250 }), 1300);
+    ok(v.show && /Receiving older history/.test(v.title) && /512 KB/.test(v.title) && /1\.0 MB/.test(v.title), "older: receiving: how much has come, of how much: " + v.title);
+    v = h.olderLoadView(Object.assign({}, job, { phase: "draw", done: 0.4, progressAt: 1250 }), 1300);
+    ok(v.show && v.percent === 40 && /Reading older history/.test(v.title) && /40%/.test(v.title), "older: reading: the part done: " + v.title);
+    v = h.olderLoadView(Object.assign({}, job, { shown: true }), 1000 + h.LOAD_STALL_MS);
+    ok(v.state === "stalled" && /No progress/.test(v.note), "older: nothing has moved for 8 s: said as such");
+    eq(h.olderLoadView(Object.assign({}, job, { state: "failed" }), 9000).show, false, "older: a failure is said in the band, not here");
+    v = h.olderLoadView(Object.assign({}, job, { state: "done", shown: true }), 9000);
+    ok(v.show && v.state === "done", "older: done, and announced before: it says so for a moment");
+    const note = h.historyCopyNote({ dropped: 0, unloaded: null, older: true });
+    ok(/Not in the copy/.test(note) && /on the server/.test(note) && !/MB|KB/.test(note), "older: Copy history says there is older history when its size is not known: " + note);
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
