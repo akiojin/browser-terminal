@@ -14,7 +14,7 @@
 //! save can replace it, and every save keeps the generation it replaces as
 //! `sessions.json.bak` for the next start to fall back to.
 
-use crate::restore::{cap_persist_scrollback, plan_restore, RestorePlan};
+use crate::restore::{cap_persist_scrollback, plan_restore, PastOnDisk, RestorePlan};
 use crate::split::{self, IndexFailure, OnDisk, V1Stamp};
 use crate::stages;
 use base64::Engine;
@@ -66,7 +66,26 @@ pub struct PastRecord {
     /// restart — they keep the Node server's fields exactly).
     pub last_active_at: Option<String>,
     pub closed_at: String,
+    /// The history — empty while it is `on_disk`.
     pub scrollback: Vec<u8>,
+    /// The history is in a file of the split store, and is read when the
+    /// session is opened (BT-003 FR-49).
+    pub on_disk: Option<PastOnDisk>,
+}
+
+impl PastRecord {
+    /// How long the history is.
+    pub fn bytes(&self) -> usize {
+        self.on_disk.as_ref().map_or(self.scrollback.len(), |on_disk| on_disk.bytes as usize)
+    }
+
+    /// The history, read from where it is.
+    pub fn history(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+        match &self.on_disk {
+            Some(on_disk) => split::read_past_history(&on_disk.file).map(std::borrow::Cow::Owned),
+            None => Ok(std::borrow::Cow::Borrowed(&self.scrollback)),
+        }
+    }
 }
 
 /// Field order is the file's order.
@@ -141,7 +160,7 @@ pub fn serialize_store(records: &[Record], past: &[Arc<PastRecord>]) -> String {
             created_at: non_empty(&p.created_at),
             last_active_at: p.last_active_at.as_deref().and_then(non_empty),
             closed_at: non_empty(&p.closed_at),
-            scrollback: base64::engine::general_purpose::STANDARD.encode(cap_persist_scrollback(p.scrollback.clone())),
+            scrollback: base64::engine::general_purpose::STANDARD.encode(cap_persist_scrollback(p.history().map(|h| h.into_owned()).unwrap_or_default())),
         })
         .collect();
     let mut text =
@@ -218,7 +237,7 @@ pub fn save_snapshot(path: &Path, records: &[Record], past: &[Arc<PastRecord>]) 
                 ("store_bytes", text.len()),
                 ("sessions", records.len()),
                 ("past_sessions", past.len()),
-                ("kept_bytes", records.iter().map(|r| r.scrollback.len()).sum::<usize>() + past.iter().map(|p| p.scrollback.len()).sum::<usize>()),
+                ("kept_bytes", records.iter().map(|r| r.scrollback.len()).sum::<usize>() + past.iter().map(|p| p.bytes()).sum::<usize>()),
                 ("serialize_ms", serialize_ms),
                 ("write_ms", write_ms),
                 ("swap_ms", swap_ms),
@@ -614,6 +633,7 @@ mod tests {
             last_active_at: Some("2026-12-04T11:00:00.000+09:00".into()),
             closed_at: "2026-12-04T12:00:00.000+09:00".into(),
             scrollback: scrollback.to_vec(),
+            on_disk: None,
         })
     }
 

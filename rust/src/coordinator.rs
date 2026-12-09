@@ -1197,7 +1197,7 @@ impl Core {
             });
         }
         let past = self.past.iter().find(|p| p.id == id)?;
-        let text = strip_ansi(&String::from_utf8_lossy(&past.scrollback));
+        let text = strip_ansi(&String::from_utf8_lossy(&self.past_history(past)));
         let seq = if text.is_empty() { 0 } else { self.past_seq.get(id).copied().unwrap_or(1) };
         Some(TranscriptView {
             session: past.id.clone(),
@@ -1401,6 +1401,7 @@ impl Core {
             last_active_at: session.last_active.map(rfc3339),
             closed_at: now_rfc3339(),
             scrollback: cap_persist_scrollback(session.scrollback.take()),
+            on_disk: None,
         }));
         // At once: after a restart this session must be a past session,
         // not a tab again.
@@ -1469,10 +1470,23 @@ impl Core {
                 last_active_at: p.last_active_at.clone(),
                 closed_at: p.closed_at.clone(),
                 cwd: p.cwd.clone(),
-                bytes: p.scrollback.len(),
+                bytes: p.bytes(),
             })
             .collect();
         PastList { retention_days: PAST_RETENTION_DAYS, sessions }
+    }
+
+    /// A past session's history, read from its file where that is where
+    /// it is (BT-003 FR-49). One that cannot be read is empty, and the
+    /// audit log says so: the session can still be reopened and deleted.
+    fn past_history<'a>(&self, past: &'a PastRecord) -> std::borrow::Cow<'a, [u8]> {
+        past.history().unwrap_or_else(|e| {
+            let file = past.on_disk.as_ref().and_then(|on_disk| on_disk.file.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let line = format!("session persistence: the history of a past session could not be read and is empty ({file}: {e})");
+            eprintln!("{line}");
+            self.audit(&past.name, "server", &line);
+            std::borrow::Cow::Owned(Vec::new())
+        })
     }
 
     /// Reopen a past session (BT-003 FR-25): its history, the reopen
@@ -1494,7 +1508,7 @@ impl Core {
             cwd: text(&record.cwd),
             created_at: text(&record.created_at),
             restored: Some(Restored {
-                scrollback: record.scrollback.clone(),
+                scrollback: self.past_history(&record).into_owned(),
                 on_disk: None,
                 was_alive: true,
                 marker: reopen_suffix,
@@ -1687,7 +1701,7 @@ impl Core {
         // The past sessions first: a label one of them holds must not be
         // generated for a new session (reopening gives it back), and its
         // id must not be issued again.
-        for StoredPast { id, name, user_name, cwd, created_at, last_active_at, closed_at, scrollback } in plan.past {
+        for StoredPast { id, name, user_name, cwd, created_at, last_active_at, closed_at, scrollback, on_disk } in plan.past {
             if self.past.iter().any(|p| p.id == id) || plan.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
@@ -1708,6 +1722,7 @@ impl Core {
                     .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok())
                     .unwrap_or_else(now_rfc3339),
                 scrollback,
+                on_disk,
             }));
         }
         let mut restored = 0;
@@ -2504,7 +2519,7 @@ mod tests {
         assert_eq!(saved.iter().map(|s| (s.id.clone(), s.alive)).collect::<Vec<_>>(), [(a.session(), true)]);
         let past = store::read_store(&p.store()).plan.past;
         assert_eq!(past.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [b.session()]);
-        assert!(past[0].scrollback.ends_with(EXIT_NOTE));
+        assert!(past[0].history().unwrap().ends_with(EXIT_NOTE));
 
         // A killed session must not come back, and is not kept either.
         assert!(rig.core.destroy(&a.session()));
@@ -2764,6 +2779,73 @@ mod tests {
         rig.output(0, b"PS> three\r\n");
         rig.core.rename(&a.session(), Some("third".into()));
         assert_eq!(p.saved()[0].scrollback, b"PS> one\r\nPS> two\r\nPS> three\r\n");
+    }
+
+    /// FR-49, AC-34: a start does not read the histories of past
+    /// sessions; opening one does.
+    #[test]
+    fn a_past_sessions_history_is_read_when_it_is_opened_not_at_the_start() {
+        let p = Persisted::new();
+        let closed = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            rig.output(0, b"PS> echo \x1b[32mkept\x1b[0m\r\nkept\r\n");
+            assert!(rig.core.close(&a.session()));
+            p.disk.flush();
+            a.session()
+        };
+        let file = split::history_dir(&p.store()).join(format!("past-{closed}.log"));
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let mut rig = p.started();
+        let past = rig.core.past[0].clone();
+        assert!(past.scrollback.is_empty(), "the history was read at the start");
+        assert_eq!(past.on_disk.as_ref().map(|on_disk| (on_disk.file.clone(), on_disk.bytes)), Some((file.clone(), 30)));
+        // The list knows how long it is without reading it.
+        assert_eq!(rig.core.list_past().sessions[0].bytes, 30);
+        // A save names it in the index and does not write it again.
+        let b = rig.attach_new();
+        rig.core.rename(&b.session(), Some("another".into()));
+        p.disk.flush();
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
+        assert_eq!(store::read_store(&p.store()).plan.past[0].bytes(), 30);
+
+        // Opened: its text for the agent API, and its history in a tab.
+        assert_eq!(rig.core.transcript(&closed, 0.0).unwrap().text, "PS> echo kept\r\nkept\r\n");
+        let reopened = rig.core.reopen(&closed).unwrap();
+        let session = rig.core.sessions.iter().find(|s| s.id == reopened.id).unwrap();
+        assert!(session.scrollback.starts_with(b"PS> echo \x1b[32mkept\x1b[0m\r\nkept\r\n"));
+        assert!(String::from_utf8_lossy(&session.scrollback).contains("--- session reopened"));
+        assert!(rig.core.past.is_empty());
+        assert!(p.audit_lines().iter().all(|l| !l.contains("could not be read")));
+    }
+
+    /// FR-49 with FR-47: a past session whose history file cannot be read
+    /// is still a past session — reopened with no history, and said.
+    #[test]
+    fn a_past_session_whose_history_is_gone_reopens_empty_and_says_so() {
+        let p = Persisted::new();
+        let closed = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            rig.output(0, b"PS> gone\r\n");
+            assert!(rig.core.close(&a.session()));
+            p.disk.flush();
+            a.session()
+        };
+        std::fs::remove_file(split::history_dir(&p.store()).join(format!("past-{closed}.log"))).unwrap();
+
+        let mut rig = p.started();
+        assert_eq!(rig.core.list_past().sessions.len(), 1, "the start does not look at the file, and loses nothing");
+        let reopened = rig.core.reopen(&closed).unwrap();
+        let session = rig.core.sessions.iter().find(|s| s.id == reopened.id).unwrap();
+        let text = String::from_utf8_lossy(&session.scrollback).into_owned();
+        assert!(!text.contains("gone") && text.contains("--- session reopened"), "{text:?}");
+        let lines = p.audit_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("the history of a past session could not be read and is empty (past-") && l.starts_with("session=shell-1\t")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -3384,7 +3466,7 @@ mod tests {
             let plan = store::read_store(&p.store()).plan;
             assert_eq!(plan.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [a.session()]);
             assert_eq!(plan.past.iter().map(|s| (s.id.clone(), s.name.as_str())).collect::<Vec<_>>(), [(b.session(), "shell-2")]);
-            assert_eq!(plan.past[0].scrollback, b"PS> echo closed\r\nclosed\r\n");
+            assert_eq!(plan.past[0].history().unwrap(), b"PS> echo closed\r\nclosed\r\n");
             (a.session(), b.session())
             // The server is killed here: nothing more is saved.
         };
@@ -3553,7 +3635,7 @@ mod tests {
         assert_eq!(stored.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [keep.session()]);
         let mut history = b"PS> exit".to_vec();
         history.extend_from_slice(EXIT_NOTE);
-        assert_eq!(stored.past[0].scrollback, history);
+        assert_eq!(stored.past[0].history().unwrap(), history);
         assert!(p
             .audit_lines()
             .contains(&format!("session=shell-1\tvia=server\ttab closed: the shell exited ({id})")));

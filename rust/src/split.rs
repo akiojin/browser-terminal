@@ -42,7 +42,7 @@
 //! file looked like then; a `sessions.json` that looks different later was
 //! written by such a version, is the newer of the two, and is read again.
 
-use crate::restore::{sanitize_user_name, RestorePlan, StoredPast, StoredSession};
+use crate::restore::{sanitize_user_name, PastOnDisk, RestorePlan, StoredPast, StoredSession};
 use crate::store::PastRecord;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -209,6 +209,11 @@ fn read_history_file(path: &Path) -> io::Result<(u64, Vec<u8>)> {
     Ok((origin, bytes))
 }
 
+/// A past session's history, from its file.
+pub fn read_past_history(path: &Path) -> io::Result<Vec<u8>> {
+    read_history_file(path).map(|(_, bytes)| bytes)
+}
+
 /// Where an open tab's history is on disk, for the save that follows a
 /// restore: what of its stream the file holds, so that only what comes
 /// after it has to be written.
@@ -311,15 +316,10 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
         if p.id.is_empty() || !seen.insert(p.id.clone()) {
             continue;
         }
-        let scrollback = match read_history_file(&history.join(&p.history.file)) {
-            Ok((_, bytes)) => bytes,
-            Err(e) => {
-                if p.history.bytes > 0 {
-                    problems.push(format!("{}: {e}", p.history.file));
-                }
-                Vec::new()
-            }
-        };
+        // A past session's history is not read here: it is read when the
+        // session is opened (FR-49). A start does not wait for histories
+        // that nobody may ever look at again.
+        let on_disk = PastOnDisk { file: history.join(&p.history.file), bytes: p.history.bytes };
         plan.past.push(StoredPast {
             id: p.id,
             name: p.name,
@@ -328,7 +328,8 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             created_at: p.created_at,
             last_active_at: p.last_active_at,
             closed_at: p.closed_at,
-            scrollback,
+            scrollback: Vec::new(),
+            on_disk: Some(on_disk),
         });
     }
     Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, problems }))
@@ -645,8 +646,10 @@ impl Writer {
         let mut past_sessions = Vec::with_capacity(snapshot.past.len());
         for p in &snapshot.past {
             let name = file_name("past", &p.id);
-            // A past session never changes: its file is written once.
-            let there = self.past.contains(&name) || self.state(&name).is_some_and(|s| s.len == p.scrollback.len() as u64);
+            // A past session never changes: its file is written once. One
+            // whose history is on disk is there by what the index said,
+            // and is not looked at.
+            let there = p.on_disk.is_some() || self.past.contains(&name) || self.state(&name).is_some_and(|s| s.len == p.scrollback.len() as u64);
             if !there {
                 match self.rewrite(&name, 0, &p.scrollback) {
                     Ok(()) => {
@@ -658,7 +661,7 @@ impl Writer {
                     }
                 }
             }
-            if self.files.contains_key(&name) {
+            if p.on_disk.is_some() || self.files.contains_key(&name) {
                 self.past.insert(name.clone());
             }
             past_sessions.push(IndexPast {
@@ -669,7 +672,7 @@ impl Writer {
                 created_at: Some(p.created_at.clone()).filter(|s| !s.is_empty()),
                 last_active_at: p.last_active_at.clone().filter(|s| !s.is_empty()),
                 closed_at: Some(p.closed_at.clone()).filter(|s| !s.is_empty()),
-                history: PastRef { file: name, bytes: p.scrollback.len() as u64 },
+                history: PastRef { file: name, bytes: p.bytes() as u64 },
             });
         }
         sync_dir(&self.dir);
@@ -798,6 +801,7 @@ mod tests {
             last_active_at: None,
             closed_at: "2026-12-05T10:00:00.000+09:00".into(),
             scrollback: bytes.to_vec(),
+            on_disk: None,
         })
     }
 
@@ -817,7 +821,11 @@ mod tests {
         assert_eq!(read.plan.sessions[0].scrollback, b"PS> one\r\n");
         assert_eq!((read.plan.sessions[0].name.as_str(), read.plan.sessions[0].cwd.as_deref()), ("shell-aaaa1111", Some("/work")));
         assert_eq!(read.on_disk, [OnDisk { start: 0, saved: true, alt_entry: None, held_end: None }]);
-        assert_eq!(read.plan.past[0].scrollback, b"old\r\n");
+        // The past session's history is where it is, and was not read
+        // (FR-49): it is read when it is asked for.
+        assert!(read.plan.past[0].scrollback.is_empty());
+        assert_eq!(read.plan.past[0].on_disk, Some(PastOnDisk { file: dir.history("past-cccc3333.log"), bytes: 5 }));
+        assert_eq!((read.plan.past[0].bytes(), read.plan.past[0].history().unwrap()), (5, b"old\r\n".to_vec()));
         assert_eq!(read.plan.past[0].user_name.as_deref(), Some("build"));
 
         // The next save brings what came after: appended, and the past
@@ -927,15 +935,17 @@ mod tests {
         let read = dir.read();
         assert_eq!(read.plan.sessions.iter().map(|s| s.scrollback.clone()).collect::<Vec<_>>(), [b"".to_vec(), b"".to_vec(), b"ccc".to_vec()]);
         assert_eq!(read.on_disk[0], OnDisk { start: 3, saved: false, alt_entry: None, held_end: None });
-        assert_eq!(read.plan.past[0].scrollback, b"");
-        assert_eq!(read.problems.len(), 3, "{:?}", read.problems);
+        // (A past session's file is not looked at by a start: that it
+        // cannot be read shows when the session is opened.)
+        assert!(read.plan.past[0].history().is_err());
+        assert_eq!(read.problems.len(), 2, "{:?}", read.problems);
         // The save that follows writes them anew (everything is brought
         // for a history that no file holds).
         let (mut w, resync) = writer(&dir);
         w.save(&Snapshot { open: vec![open("a", 3, 3, b"new"), open("b", 3, 3, b"new"), open("c", 0, 3, b"+")], past: vec![past("p", b"past")] }).unwrap();
         let read = dir.read();
         assert_eq!(read.plan.sessions.iter().map(|s| s.scrollback.clone()).collect::<Vec<_>>(), [b"new".to_vec(), b"new".to_vec(), b"ccc+".to_vec()]);
-        assert_eq!(read.plan.past[0].scrollback, b"past");
+        assert_eq!(read.plan.past[0].history().unwrap(), b"past");
         assert!(read.problems.is_empty());
         assert_eq!(resync.load(Ordering::Acquire), 0);
     }

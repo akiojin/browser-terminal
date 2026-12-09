@@ -79,6 +79,16 @@ pub struct StoredSession {
     pub scrollback: Vec<u8>,
 }
 
+/// Where a past session's history is, when it is not in memory: a file of
+/// the split store (BT-003 FR-49). It is read when the session is opened —
+/// reopened, or its transcript asked for — and not before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastOnDisk {
+    pub file: std::path::PathBuf,
+    /// How long the history is, as the index says.
+    pub bytes: u64,
+}
+
 /// One past session as a store records it (BT-003 FR-28): a session whose
 /// tab was closed. Kept, never restored on its own.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +100,24 @@ pub struct StoredPast {
     pub created_at: Option<String>,
     pub last_active_at: Option<String>,
     pub closed_at: Option<String>,
+    /// The history — empty while it is `on_disk`.
     pub scrollback: Vec<u8>,
+    pub on_disk: Option<PastOnDisk>,
+}
+
+impl StoredPast {
+    /// How long the history is.
+    pub fn bytes(&self) -> usize {
+        self.on_disk.as_ref().map_or(self.scrollback.len(), |on_disk| on_disk.bytes as usize)
+    }
+
+    /// The history, read from where it is.
+    pub fn history(&self) -> std::io::Result<Vec<u8>> {
+        match &self.on_disk {
+            Some(on_disk) => crate::split::read_past_history(&on_disk.file),
+            None => Ok(self.scrollback.clone()),
+        }
+    }
 }
 
 /// What a restore would do: the sessions to recreate (the open tabs), in
@@ -205,7 +232,7 @@ pub fn plan_restore(text: &str) -> Option<RestorePlan> {
         stages::startup("store_plan_ms", planning.elapsed().as_secs_f64() * 1000.0);
         stages::startup("plan_sessions", sessions.len());
         stages::startup("plan_past_sessions", past.len());
-        stages::startup("plan_bytes", sessions.iter().map(|s| s.scrollback.len()).sum::<usize>() + past.iter().map(|p| p.scrollback.len()).sum::<usize>());
+        stages::startup("plan_bytes", sessions.iter().map(|s| s.scrollback.len()).sum::<usize>() + past.iter().map(|p| p.bytes()).sum::<usize>());
     }
     Some(RestorePlan { sessions, past })
 }
@@ -236,6 +263,7 @@ fn plan_past(raw: Option<&Value>, open: &[StoredSession]) -> Vec<StoredPast> {
             last_active_at: text(r, "last_active_at"),
             closed_at: text(r, "closed_at"),
             scrollback: decode_base64_lenient(scrollback),
+            on_disk: None,
         });
     }
     past
@@ -325,6 +353,7 @@ mod tests {
                 last_active_at: Some("2026-12-04T11:00:00.000+09:00".into()),
                 closed_at: Some("2026-12-04T12:00:00.000+09:00".into()),
                 scrollback: b"kept\r\n".to_vec(),
+                on_disk: None,
             }
         );
         let second = &plan.past[1];
