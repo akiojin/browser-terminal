@@ -321,12 +321,21 @@ function readStore(dir, name = null) {
 
 // A history file: 16 bytes of header (8 of magic, then the stream offset of
 // the first byte that follows, little endian) and the bytes.
+//
+// What is read of an open tab's file is what the index says a start reads,
+// `start..end` (BT-003 FR-43): the history as that save left it. The file
+// is appended to before the index is rewritten (FR-44), and a server that
+// is running does both while a check reads — what the file holds behind
+// `end` is output of a save whose index is not the one that was read.
+// (Read to the file's end, a store read between the two held more than the
+// history: H01 found 262 169 bytes "saved" under a cap of 262 144.)
 function readHistory(dir, ref) {
   const file = fs.readFileSync(path.join(dir, 'history', ref.file));
   if (file.length < 16 || file.subarray(0, 8).toString('latin1') !== 'BTHIST1\n') throw new Error(`${ref.file}: not a history file`);
   const origin = Number(file.readBigUInt64LE(8));
   const skip = 'start' in ref ? Math.min(Math.max(0, ref.start - origin), file.length - 16) : 0;
-  return file.subarray(16 + skip);
+  const held = 'end' in ref ? Math.min(Math.max(0, ref.end - origin), file.length - 16) : file.length - 16;
+  return file.subarray(16 + skip, 16 + Math.max(skip, held));
 }
 
 function readSplitStore(dir, indexName = 'sessions.index.json') {

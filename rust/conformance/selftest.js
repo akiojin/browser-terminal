@@ -7,7 +7,7 @@
 //   node selftest.js
 'use strict';
 
-const { checkIssue73, markerCommand, readMarked, sh, JP_TEXT } = require('./lib');
+const { checkIssue73, markerCommand, readMarked, readStore, sh, JP_TEXT } = require('./lib');
 const { checkIssue73Cmd, readCmdMarked } = require('./shells');
 
 const GARBLED = '譌･譛ｬ隱・繝・せ繝・';
@@ -170,6 +170,41 @@ async function runSelftest(log = () => {}) {
   const echoOnly = readMarked([ECHO('E73', 'x'), 'E73<', 'E73:0'], 'E73');
   if (echoOnly.printed !== undefined) failures.push(`echo taken for output: ${JSON.stringify(echoOnly)}`);
   if (readMarked([ECHO('E73', 'x'), 'E73<', 'out'], 'E73') !== null) failures.push('a missing end marker was accepted');
+  // The saved history of an open tab is what the index says a start reads
+  // (start..end), not whatever its file holds by now: the file is appended
+  // to before the index is rewritten (BT-003 FR-44), so a store read
+  // between the two would otherwise hold output of the next save behind
+  // the history of this one.
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bt-conf-selftest-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'history'));
+    const header = Buffer.alloc(16);
+    header.write('BTHIST1\n', 'latin1');
+    header.writeBigUInt64LE(100n, 8);
+    const file = (name, text) => fs.writeFileSync(path.join(dir, 'history', name), Buffer.concat([header, Buffer.from(text)]));
+    const tab = (id, history) => ({ id, name: id, history });
+    file('open-a.log', '0123456789next-save');
+    file('open-b.log', '01234567');
+    file('past-c.log', '0123456789');
+    fs.writeFileSync(path.join(dir, 'sessions.index.json'), JSON.stringify({
+      version: 3,
+      sessions: [
+        tab('a', { file: 'open-a.log', from: 100, start: 104, end: 110 }),
+        // (A file that ends before the index's end: what there is.)
+        tab('b', { file: 'open-b.log', from: 100, start: 104, end: 110 }),
+      ],
+      // (A past session's file is written once, whole: no end is said.)
+      past_sessions: [tab('c', { file: 'past-c.log', bytes: 10, start: 104 })],
+    }));
+    const read = readStore(dir);
+    const got = read === null ? 'unreadable' : read.sessions.map((r) => r.bytes.toString()).concat(Buffer.from(read.store.past_sessions[0].scrollback, 'base64').toString()).join();
+    if (got !== '456789,4567,456789') failures.push(`the saved histories of a split store: ${got}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
   return failures;
 }
 
