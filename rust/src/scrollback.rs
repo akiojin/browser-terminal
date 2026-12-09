@@ -31,9 +31,35 @@ struct Scanner {
     seq_start: usize,
     csi_prefix: Option<u8>,
     csi_params: Vec<u8>,
-    /// No SGR attribute is set: what is written next is drawn as by a
-    /// terminal that has just started.
-    plain: bool,
+    /// A parameter byte of the sequence was not kept (there are more
+    /// than are held): what the sequence says is not all known.
+    csi_cut: bool,
+    /// `ESC )` rather than `ESC (`: the charset named next is G1's.
+    charset_g1: bool,
+    /// How what is written next is drawn.
+    drawn: Drawn,
+    /// What `ESC 7` / `CSI s` saved, and what `?1049h` / `?1048h` did:
+    /// the page's emulator puts them back on `ESC 8` / `CSI u`, and on
+    /// `?1049l` / `?1048l` (`saveCursor` and `restoreCursor` in
+    /// `src/ui.html`). `None`: nothing was saved since this scanner
+    /// began — which, begun in the middle of a stream, does not know
+    /// what was saved before.
+    saved: Option<Drawn>,
+    alt_saved: Option<Drawn>,
+}
+
+/// What of a terminal's state decides how the next character is drawn,
+/// as far as it is followed here: whether no SGR attribute is set, and
+/// whether G0 is the charset a terminal starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Drawn {
+    sgr: bool,
+    g0: bool,
+}
+
+impl Drawn {
+    /// As by a terminal that has just started.
+    const START: Drawn = Drawn { sgr: true, g0: true };
 }
 
 impl Scanner {
@@ -45,7 +71,55 @@ impl Scanner {
             seq_start: 0,
             csi_prefix: None,
             csi_params: Vec::new(),
-            plain: true,
+            csi_cut: false,
+            charset_g1: false,
+            drawn: Drawn::START,
+            saved: None,
+            alt_saved: None,
+        }
+    }
+
+    /// What is written next is drawn as by a terminal that has just
+    /// started — as far as this scanner can tell. Where it cannot (a
+    /// state was put back that it did not see saved; a sequence was
+    /// longer than it holds), it says no.
+    fn plain(&self) -> bool {
+        self.drawn == Drawn::START
+    }
+
+    /// A saved state is put back. One that was not seen saved is not
+    /// known: an attribute may be set.
+    fn restore(&mut self, saved: Option<Drawn>) {
+        match saved {
+            Some(drawn) => self.drawn = drawn,
+            None => self.drawn.sgr = false,
+        }
+    }
+
+    /// The private modes of the `h` / `l` that just ended, in order:
+    /// the alt screen, and what it saves and puts back.
+    fn private_modes(&mut self, set: bool) {
+        let modes: Vec<Vec<u8>> = self.csi_params.split(|&b| b == b';').map(|field| field.iter().copied().take_while(u8::is_ascii_digit).skip_while(|&b| b == b'0').collect()).collect();
+        for mode in modes {
+            match mode.as_slice() {
+                b"47" | b"1047" => {
+                    self.alt = set;
+                    self.alt_entry_start = set.then_some(self.seq_start);
+                }
+                b"1049" => {
+                    if set && !self.alt {
+                        self.alt_saved = Some(self.drawn);
+                    } else if !set && self.alt {
+                        let saved = self.alt_saved.take();
+                        self.restore(saved);
+                    }
+                    self.alt = set;
+                    self.alt_entry_start = set.then_some(self.seq_start);
+                }
+                b"1048" if set => self.alt_saved = Some(self.drawn),
+                b"1048" => self.restore(self.alt_saved),
+                _ => {}
+            }
         }
     }
 
@@ -62,23 +136,40 @@ impl Scanner {
                     self.state = State::Csi;
                     self.csi_prefix = None;
                     self.csi_params.clear();
+                    self.csi_cut = false;
                 }
                 // ] P X ^ _ — TermCore consumes DCS/SOS/PM/APC like OSC
                 b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Osc,
-                b'(' | b')' => self.state = State::Charset,
+                b'(' | b')' => {
+                    self.state = State::Charset;
+                    self.charset_g1 = b == b')';
+                }
                 b'#' => self.state = State::EscHash,
                 0x1b => self.seq_start = i, // stay in esc
                 _ => {
-                    if b == b'c' {
-                        // RIS resets all
-                        self.alt = false;
-                        self.alt_entry_start = None;
-                        self.plain = true;
+                    match b {
+                        b'c' => {
+                            // RIS resets all
+                            self.alt = false;
+                            self.alt_entry_start = None;
+                            self.drawn = Drawn::START;
+                            self.saved = None;
+                            self.alt_saved = None;
+                        }
+                        b'7' => self.saved = Some(self.drawn),
+                        b'8' => self.restore(self.saved),
+                        _ => {}
                     }
                     self.state = State::Ground;
                 }
             },
-            State::Charset | State::EscHash => self.state = State::Ground,
+            State::Charset => {
+                if !self.charset_g1 {
+                    self.drawn.g0 = b == b'B';
+                }
+                self.state = State::Ground;
+            }
+            State::EscHash => self.state = State::Ground,
             State::Osc => {
                 if b == 0x07 {
                     self.state = State::Ground;
@@ -93,13 +184,14 @@ impl Scanner {
             State::Csi => {
                 if (0x40..=0x7e).contains(&b) {
                     // final byte
-                    if self.csi_prefix == Some(b'?') && (b == b'h' || b == b'l') && self.has_alt_mode() {
-                        self.alt = b == b'h';
-                        self.alt_entry_start = if self.alt { Some(self.seq_start) } else { None };
-                    }
-                    if b == b'm' && self.csi_prefix.is_none() {
-                        // SGR: plain after "reset" alone (no parameter, or zeros).
-                        self.plain = self.csi_params.iter().all(|&p| p == b'0' || p == b';');
+                    match (b, self.csi_prefix) {
+                        (b'h' | b'l', Some(b'?')) => self.private_modes(b == b'h'),
+                        // SGR: no attribute after "reset" alone (no
+                        // parameter, or zeros) — when all of it is known.
+                        (b'm', None) => self.drawn.sgr = !self.csi_cut && self.csi_params.iter().all(|&p| p == b'0' || p == b';'),
+                        (b's', _) => self.saved = Some(self.drawn),
+                        (b'u', None) => self.restore(self.saved),
+                        _ => {}
                     }
                     self.state = State::Ground;
                 } else if (0x30..=0x3f).contains(&b) {
@@ -111,6 +203,8 @@ impl Scanner {
                         self.csi_prefix = Some(b);
                     } else if self.csi_params.len() < 64 {
                         self.csi_params.push(b);
+                    } else {
+                        self.csi_cut = true;
                     }
                 } else if b == 0x1b {
                     self.state = State::Esc;
@@ -119,20 +213,6 @@ impl Scanner {
                 // intermediate bytes 0x20-0x2f: ignored, stay in csi
             }
         }
-    }
-
-    /// Whether the collected parameters name an alt-screen mode (47, 1047,
-    /// 1049). Mirrors `params.split(';').map(p => parseInt(p, 10))`: each
-    /// field counts by its leading run of decimal digits.
-    fn has_alt_mode(&self) -> bool {
-        self.csi_params.split(|&b| b == b';').any(|field| {
-            let digits = field.iter().take_while(|b| b.is_ascii_digit()).count();
-            let mut num = &field[..digits];
-            while num.len() > 1 && num[0] == b'0' {
-                num = &num[1..];
-            }
-            matches!(num, b"47" | b"1047" | b"1049")
-        })
     }
 }
 
@@ -355,50 +435,137 @@ impl MarkKind {
 /// A line's start is marked when this much came since the last one.
 pub const MARK_EVERY: usize = 256 * 1024;
 
-/// In `buf`, read from its first byte as from a place a reader may begin
-/// at: the first start of a line at or after `target` where a reader may
-/// begin again (main screen, ground state, no attribute set) — or, when
-/// there is none, the first place at or after `target` on the main screen
-/// where a character or a sequence begins.
-pub fn start_at_or_after(buf: &[u8], target: usize) -> Option<usize> {
-    let mut finder = StartFinder::new(target);
-    finder.feed(buf).or(finder.other())
-}
-
-/// [`start_at_or_after`], for a stretch that is read piece by piece.
-pub struct StartFinder {
+/// A stretch of a session's stream, read piece by piece from a place a
+/// reader may begin at, for what an older part of the history is made
+/// from ([`crate::split::read_older`]): where the alt screen is entered
+/// and left, and where a reader may begin again.
+///
+/// What it finds is found from the bytes: the marks beside a history say
+/// where to begin reading and which spans need not be read, and nothing
+/// else.
+pub struct Walk {
     st: Scanner,
     at: usize,
-    target: usize,
-    other: Option<usize>,
+    /// How many bytes of the stretch are not inside an alt-screen span.
+    main: u64,
+    /// A place to begin again is noted once in each stretch of this
+    /// many bytes of the stream (counted from the stream's first byte:
+    /// which places are noted does not depend on where the walk began).
+    every: u64,
+    horizon: u64,
+    last_line: Option<u64>,
+    last_char: Option<u64>,
+    seen: std::collections::VecDeque<Seen>,
 }
 
-impl StartFinder {
-    pub fn new(target: usize) -> Self {
-        Self { st: Scanner::new(), at: 0, target, other: None }
+/// What a [`Walk`] saw, with the count of main-screen bytes up to there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub at: u64,
+    pub main: u64,
+    pub what: SeenWhat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeenWhat {
+    /// The sequence that enters the alt screen begins here.
+    AltIn,
+    /// The alt screen was left just in front of here.
+    AltOut,
+    /// A line begins here on the main screen with nothing set: a reader
+    /// may begin here as if nothing had come before.
+    Line,
+    /// A character or a sequence begins here on the main screen (an
+    /// attribute may be set, and it may be inside a line).
+    Char,
+}
+
+impl Walk {
+    /// From the stream offset `at`, a place a reader may begin at.
+    /// `every`: a place to begin again is noted once in so many bytes.
+    /// `horizon`: what lies more main-screen bytes back than this is
+    /// forgotten.
+    pub fn new(at: u64, every: u64, horizon: u64) -> Self {
+        Walk { st: Scanner::new(), at: at as usize, main: 0, every, horizon, last_line: None, last_char: None, seen: std::collections::VecDeque::new() }
     }
 
-    /// The next bytes of the stretch. `Some`: the start of a line that
-    /// was looked for (an offset in the stretch).
-    pub fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+    pub fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
             let i = self.at;
-            if i >= self.target && self.other.is_none() && self.st.state == State::Ground && !self.st.alt && starts_char(b) {
-                self.other = Some(i);
+            let was_alt = self.st.alt;
+            let ground = self.st.state == State::Ground;
+            let stretch = i as u64 / self.every;
+            if !was_alt && ground && starts_char(b) && self.last_char != Some(stretch) {
+                self.last_char = Some(stretch);
+                self.seen.push_back(Seen { at: i as u64, main: self.main, what: SeenWhat::Char });
             }
             self.st.feed(b, i);
             self.at += 1;
-            if b == b'\n' && i + 1 >= self.target && self.st.state == State::Ground && !self.st.alt && self.st.plain {
-                return Some(i + 1);
+            // (The sequence that leaves the alt screen is the span's.)
+            if !self.st.alt && !was_alt {
+                self.main += 1;
+            }
+            if self.st.alt != was_alt {
+                let seen = match self.st.alt_entry_start {
+                    Some(entry) if self.st.alt => {
+                        // (The sequence that entered was counted as it came.)
+                        let of = (i + 1 - entry) as u64 - 1;
+                        self.main -= of.min(self.main);
+                        Seen { at: entry as u64, main: self.main, what: SeenWhat::AltIn }
+                    }
+                    _ => Seen { at: (i + 1) as u64, main: self.main, what: SeenWhat::AltOut },
+                };
+                self.seen.push_back(seen);
+            } else if b == b'\n' && !self.st.alt && self.st.state == State::Ground && self.st.plain() && self.last_line != Some((i as u64 + 1) / self.every) {
+                self.last_line = Some((i as u64 + 1) / self.every);
+                self.seen.push_back(Seen { at: (i + 1) as u64, main: self.main, what: SeenWhat::Line });
             }
         }
-        None
+        while self.seen.front().is_some_and(|seen| self.main - seen.main > self.horizon) {
+            self.seen.pop_front();
+        }
     }
 
-    /// With no such start of a line: the first place at or after the
-    /// target on the main screen where a character or a sequence begins.
-    pub fn other(&self) -> Option<usize> {
-        self.other
+    /// The stretch goes on at `to`, behind an alt-screen span that is
+    /// not read: the walk is inside it (its entry was fed), and `exit`
+    /// is the sequence that left it, which ends at `to`.
+    ///
+    /// Left the way `?1049` leaves it, what was set at its entry is set
+    /// again — as if the span had been read. Otherwise what is set is
+    /// not known. (What `ESC 7` saved inside the span is not known
+    /// either.)
+    pub fn leave(&mut self, exit: &[u8], to: u64) {
+        let saved = self.st.alt_saved.is_some();
+        self.st.state = State::Ground;
+        self.st.saved = None;
+        self.at = to as usize - exit.len();
+        self.feed(exit);
+        let put_back = saved && self.st.alt_saved.is_none() && !self.st.alt;
+        if self.st.alt || self.at != to as usize {
+            // Not the sequence that leaves: the span has ended all the same.
+            self.st.alt = false;
+            self.st.alt_entry_start = None;
+            self.st.state = State::Ground;
+            self.at = to as usize;
+            self.seen.push_back(Seen { at: to, main: self.main, what: SeenWhat::AltOut });
+        }
+        if !put_back {
+            self.st.drawn = Drawn { sgr: false, g0: false };
+        }
+    }
+
+    /// Inside an alt-screen span.
+    pub fn in_alt(&self) -> bool {
+        self.st.alt
+    }
+
+    /// How many main-screen bytes the stretch has so far.
+    pub fn main(&self) -> u64 {
+        self.main
+    }
+
+    pub fn seen(&self) -> impl Iterator<Item = &Seen> {
+        self.seen.iter()
     }
 }
 
@@ -588,7 +755,7 @@ impl History {
                         _ => Mark { at: (at + i + 1) as u64, kind: MarkKind::AltOut },
                     };
                     self.marks.push(mark);
-                } else if b == b'\n' && at + i + 1 - self.marked >= MARK_EVERY && !self.end.alt && self.end.plain && self.end.state == State::Ground {
+                } else if b == b'\n' && at + i + 1 - self.marked >= MARK_EVERY && !self.end.alt && self.end.plain() && self.end.state == State::Ground {
                     self.marked = at + i + 1;
                     self.marks.push(Mark { at: self.marked as u64, kind: MarkKind::Line });
                 }
@@ -745,6 +912,56 @@ mod tests {
     //! suite is covered by `rust/conformance/scrollback-parity.js`, which
     //! runs the Node function and this one on the same inputs.
     use super::*;
+
+    /// The line marks of a history that `stream` was put into.
+    fn line_marks(stream: &[u8]) -> usize {
+        let mut history = History::default();
+        history.keep_unsaved(true);
+        for piece in stream.chunks(4096) {
+            history.push(piece, 256 * 1024);
+        }
+        history.take_marks().iter().filter(|m| m.kind == MarkKind::Line).count()
+    }
+
+    fn bare_lines(bytes: usize) -> Vec<u8> {
+        b"a line with nothing set on it\r\n".iter().copied().cycle().take(bytes / 31 * 31).collect()
+    }
+
+    /// A line is marked as a place to begin only where nothing is set —
+    /// as the page's emulator would have it, which puts attributes back
+    /// with the cursor (`ESC 8`, `CSI u`, leaving `?1049`).
+    #[test]
+    fn a_line_is_marked_only_where_no_attribute_can_be_set() {
+        let lines = bare_lines(1024 * 1024);
+        let after = |prefix: &[u8]| line_marks(&[prefix, &lines[..]].concat());
+        assert!(after(b"") >= 3);
+        assert!(after(b"\x1b[1;32mgreen\x1b[0m\r\n") >= 3);
+        assert_eq!(after(b"\x1b[31m"), 0);
+        // Saved while red, reset, put back: red again.
+        assert_eq!(after(b"\x1b[31m\x1b7\x1b[0m\x1b8"), 0);
+        assert_eq!(after(b"\x1b[31m\x1b[s\x1b[0m\x1b[u"), 0);
+        assert!(after(b"\x1b7\x1b[31m\x1b8") >= 3);
+        // (`CSI > u` and its like are the keyboard protocol's.)
+        assert!(after(b"\x1b[31m\x1b[s\x1b[0m\x1b[>1u") >= 3);
+        // Put back without having been seen saved: not known.
+        assert_eq!(after(b"\x1b8"), 0);
+        assert!(after(b"\x1b8\x1b[m") >= 3);
+        // The alt screen of ?1049 saves on the way in and puts back on
+        // the way out; ?47 and ?1047 do not; ?1048 is the saving alone.
+        assert_eq!(after(b"\x1b[31m\x1b[?1049h\x1b[0mdrawn\x1b[?1049l"), 0);
+        assert!(after(b"\x1b[?1049h\x1b[31mdrawn\x1b[?1049l") >= 3);
+        assert_eq!(after(b"\x1b[?1047h\x1b[31mdrawn\x1b[?1047l"), 0);
+        assert_eq!(after(b"\x1b[31m\x1b[?1048h\x1b[0m\x1b[?1048l"), 0);
+        // A reset whose parameters are more than are held is not known
+        // to be one.
+        let long = [&b"\x1b["[..], &[b'0'; 64][..], &b";31m"[..]].concat();
+        assert_eq!(after(&long), 0);
+        // The line-drawing charset, until the usual one is back; a reset
+        // of the terminal puts everything back.
+        assert_eq!(after(b"\x1b(0"), 0);
+        assert!(after(b"\x1b(0lqqk\x1b(B") >= 3);
+        assert!(after(b"\x1b[31m\x1b(0\x1bc") >= 3);
+    }
 
     fn b(s: &str) -> Vec<u8> {
         s.as_bytes().to_vec()
