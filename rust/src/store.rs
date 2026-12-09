@@ -71,18 +71,30 @@ pub struct PastRecord {
     /// The history is in a file of the split store, and is read when the
     /// session is opened (BT-003 FR-49).
     pub on_disk: Option<PastOnDisk>,
+    /// The tab was closed in this run, with a store that keeps its
+    /// whole history (Issue #140): `scrollback` is what memory held of
+    /// it, and this is what the store needs to make the tab's history
+    /// file the past session's.
+    pub closed: Option<split::Closed>,
 }
 
 impl PastRecord {
     /// How long the history is.
     pub fn bytes(&self) -> usize {
-        self.on_disk.as_ref().map_or(self.scrollback.len(), |on_disk| on_disk.bytes as usize)
+        match (&self.on_disk, &self.closed) {
+            (Some(on_disk), _) => on_disk.bytes as usize,
+            // (The whole history, as the store has it.)
+            (None, Some(closed)) => (closed.last.start + self.scrollback.len() as u64).saturating_sub(closed.disk_from) as usize,
+            (None, None) => self.scrollback.len(),
+        }
     }
 
-    /// The history, read from where it is.
+    /// The history as memory held it when the tab was closed, read from
+    /// where it is. (Of a history that a file holds whole, this is its
+    /// end: what lies in front is not read.)
     pub fn history(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
         match &self.on_disk {
-            Some(on_disk) => split::read_past_history(&on_disk.file).map(std::borrow::Cow::Owned),
+            Some(on_disk) => split::read_past_tail(&on_disk.file, on_disk.start).map(std::borrow::Cow::Owned),
             None => Ok(std::borrow::Cow::Borrowed(&self.scrollback)),
         }
     }
@@ -634,6 +646,7 @@ mod tests {
             closed_at: "2026-12-04T12:00:00.000+09:00".into(),
             scrollback: scrollback.to_vec(),
             on_disk: None,
+            closed: None,
         })
     }
 

@@ -87,6 +87,15 @@ pub struct PastOnDisk {
     pub file: std::path::PathBuf,
     /// How long the history is, as the index says.
     pub bytes: u64,
+    /// The file holds `from..` of the session's stream, of which
+    /// `start..` is what memory kept when the tab was closed: what is
+    /// read when the session is opened (Issue #140: the file is the
+    /// whole history). Both 0: all of the file is.
+    pub from: u64,
+    pub start: u64,
+    /// How the history ended, as an open tab's index entry says it.
+    pub alt_entry: Option<u64>,
+    pub held_end: Option<u64>,
 }
 
 /// One past session as a store records it (BT-003 FR-28): a session whose
@@ -114,7 +123,7 @@ impl StoredPast {
     /// The history, read from where it is.
     pub fn history(&self) -> std::io::Result<Vec<u8>> {
         match &self.on_disk {
-            Some(on_disk) => crate::split::read_past_history(&on_disk.file),
+            Some(on_disk) => crate::split::read_past_tail(&on_disk.file, on_disk.start),
             None => Ok(self.scrollback.clone()),
         }
     }

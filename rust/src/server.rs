@@ -755,7 +755,10 @@ async fn older(state: &AppState, id: String, before: u64, max: u64) -> Response 
                 part.bytes,
             )
                 .into_response(),
-            Ok(Err(OlderError::NotYet)) if attempt < 19 => {
+            // (No file yet: a tab that was opened again from a past
+            // session has that session's file from its first save on,
+            // which is written at once.)
+            Ok(Err(OlderError::NotYet | OlderError::NoFile)) if attempt < 19 => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
