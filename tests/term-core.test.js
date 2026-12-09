@@ -1912,7 +1912,7 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     t = make("no line end at all");
     eq(t.whole, null, "seam: no line end: no whole line");
     t = make("\x1b[?1049h\x1b[2Jtui\r\nrow\r\n\x1b[?1049lshell\r\nnext\r\n");
-    eq(t.whole, null, "seam: a replay that begins with a full-screen program begins at a place of its own: nothing is noted");
+    eq(t.whole, false, "seam: a replay that begins with a full-screen program begins at a place of its own: nothing is noted");
     t = make("abc\r\n\x1b[?1049htui\r\n\x1b[?1049lshell\r\n");
     eq(JSON.stringify(t.whole), JSON.stringify({ line: 1, chars: 5 }), "seam: (a full-screen program later does not change what was noted)");
 

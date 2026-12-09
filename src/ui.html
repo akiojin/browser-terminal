@@ -554,6 +554,14 @@ class TermCore {
     this.histBroken = this.sbEpoch > 1; // lines went where no place is known: this replay's start is not the first line's
     if (this.histOldest === undefined) this.histOldest = null; // the oldest place the server can still send; null: it does not say
     this.replayGuard = false;    // a restored replay is being fed: full clears preserve first
+    // Where the first whole line of what was fed begins: { line, chars } —
+    // the row it begins on (counted from the first row) and how much text
+    // was fed before it. What an attach replays begins where a character
+    // does, not where a line does: the rows before `line` are the rest of
+    // a line whose start was not sent. null: no line has begun yet;
+    // false: there is none to look for (a full-screen program came first:
+    // such a replay begins at the program's start).
+    if (this.fed === undefined) { this.fed = 0; this.whole = null; }
   }
 
   blankRow() {
@@ -755,9 +763,24 @@ class TermCore {
   // After the replay of an attach was read: it began at `at` (the hello's
   // replay_from). That is the first line's place unless lines went on the
   // way (the limit, a history thrown away).
-  setHistoryStart(at) {
+  //
+  // `cut` ({ rows, bytes }): the replay began inside a line — its first
+  // `rows` rows are the rest of that line, and the first whole line
+  // begins `bytes` after `at` (see `whole`). Those rows are let go and
+  // the first line's place is the whole line's: older output is asked for
+  // up to there, so the cut line comes whole with it, and no line is in
+  // two halves. (Rows still on the screen cannot go: then the place is
+  // `at`, with the cut line as it is.)
+  setHistoryStart(at, cut) {
     const known = at !== null && at !== undefined && Number.isFinite(Number(at)) && !this.histBroken && this.sbDropped === 0;
-    this.histMarks = known ? [{ line: 0, at: Number(at) }] : [];
+    this.histMarks = [];
+    if (!known) return;
+    if (cut && cut.rows > 0 && cut.rows <= this.scrollback.length && Number.isFinite(cut.bytes)) {
+      this.scrollback.splice(0, cut.rows);
+      this.histMarks = [{ line: 0, at: Number(at) + cut.bytes }];
+    } else {
+      this.histMarks = [{ line: 0, at: Number(at) }];
+    }
   }
   forgetPlaces() { this.histMarks = []; this.histBroken = true; }
   // Everything read, as rows for a history: the history and the normal
@@ -871,6 +894,7 @@ class TermCore {
 
   setAltScreen(on, saveRestoreCursor) {
     if (on && !this.altActive) {
+      if (this.whole === null) this.whole = false;
       if (saveRestoreCursor) this.altSaved = this.saveCursor();
       this.altGrid = this.grid;
       this.grid = this.blankGrid();
@@ -1290,13 +1314,20 @@ class TermCore {
   }
 
   feed(text) {
+    let at = this.fed;
+    this.fed += text.length;
     for (const ch of text) {
       const cp = ch.codePointAt(0);
+      at += ch.length;
       switch (this.state) {
         case "ground": {
           if (ch === "\x1b") { this.state = "esc"; break; }
           if (ch === "\r") { this.cx = 0; this.wrapPending = false; break; }
-          if (ch === "\n" || ch === "\x0b" || ch === "\x0c") { this.index(); this.wrapPending = false; break; }
+          if (ch === "\n" || ch === "\x0b" || ch === "\x0c") {
+            this.index(); this.wrapPending = false;
+            if (this.whole === null && this.cx === 0 && !this.altActive) this.whole = { line: this.sbDropped + this.scrollback.length + this.cy, chars: at };
+            break;
+          }
           if (ch === "\x08") { if (this.cx > 0) this.cx--; this.wrapPending = false; break; }
           if (ch === "\t") {
             const next = (Math.floor(this.cx / 8) + 1) * 8;
@@ -2453,7 +2484,7 @@ async function loadOlder(then) {
     }
     if (!res.ok) {
       olderFail(job, res.status === 503 ? "the server is starting or being updated (503)"
-        : res.status === 404 ? "the session is not there any more (404)" : "the server answered " + res.status);
+        : res.status === 404 ? "the server has no history of this tab yet, or the tab was closed (404)" : "the server answered " + res.status);
       return;
     }
     const said = res.headers.get("X-BT-History-From");
@@ -3266,7 +3297,11 @@ function stepReplay() {
   // Where its first line begins, and what the server has before it. Older
   // lines held by the screen it replaces are taken over when they join on
   // (the same session's screen, kept from before this attach).
-  fresh.setHistoryStart(job.history.from); fresh.histOldest = job.history.oldest;
+  // A replay begins where a character does, mostly inside a line: with
+  // older output to be had, the first line held is the first whole one.
+  const cut = fresh.whole && job.history.from !== null && job.history.oldest < job.history.from
+    ? { rows: fresh.whole.line, bytes: new TextEncoder().encode(text.slice(0, fresh.whole.chars)).length } : null;
+  fresh.setHistoryStart(job.history.from, cut); fresh.histOldest = job.history.oldest;
   fresh.scrollbackLimit = term.scrollbackLimit;
   if (screenSession && term.loaded) fresh.carryOlder(term);
   // The window may have changed size while the replay was read.
@@ -3275,7 +3310,8 @@ function stepReplay() {
   term = fresh;
   if (olderAfterAttach) {
     // Asked for from the band: on to the older history, from the top.
-    const wanted = olderAfterAttach === sessionId && fresh.histFrom !== null;
+    // (Only if the server has something in front of this replay.)
+    const wanted = olderAfterAttach === sessionId && fresh.histFrom !== null && fresh.histOldest !== null && fresh.histOldest < fresh.histFrom;
     olderAfterAttach = null;
     if (wanted) { viewOffset = fresh.scrollback.length; olderAsked = true; setTimeout(() => { if (term === fresh) loadOlder(); }, 0); }
   }

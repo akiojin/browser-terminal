@@ -438,12 +438,29 @@ test("the server says the place is not one it can begin at (409): the band offer
   await page.evaluate(() => { window.__copied = []; Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t) => { window.__copied.push(t); } } }); });
   await page.locator("#copyhistory").click();
   await expect(page.locator("#clipnote")).toContainText("older history, which is on the server and not loaded");
-  // Pressed: the tab is attached again. (Today's server names no place
-  // in its hello, so nothing older is offered after that; with A4 the
-  // load goes on from the new replay's start.)
+  // Pressed: the tab is attached again, and the places are the ones the
+  // server's hello names. This server keeps no store: its replay is all
+  // there is, nothing older is asked for, and the band goes.
   await page.locator("#clipnoteclose").click();
   await page.locator("#olderbtn").click();
-  await expect.poll(async () => (await state(page)).oldest).toBeNull();
-  await expect(band(page)).toBeHidden();
+  await expect.poll(async () => (await state(page)).from).toBe(0);
+  expect((await state(page)).oldest).toBe(0);
   await expect.poll(() => allText(page)).toContain("PRINTED-80");
+  await toTop(page);
+  await expect(band(page)).toBeHidden();
+  expect(calls.length, "nothing was asked for again").toBe(1);
+});
+
+test("a server without a store has nothing older: its hello says so, and there is no band", async ({ page }) => {
+  // More than the server keeps in memory (256 KiB), with no store.
+  await open(page);
+  await run(page, "rows 30000", "PRINTED-30000");
+  const id = await page.evaluate(() => sessionId);
+  await page.goto(`${base}/?token=${TOKEN}&session=${id}`);
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain("PRINTED-30000");
+  const said = await page.evaluate(() => helloHistory);
+  expect(said.from).toBeGreaterThan(0);
+  expect(said.oldest, "the oldest place is the replay's").toBe(said.from);
+  await toTop(page);
+  await expect(band(page)).toBeHidden();
 });
