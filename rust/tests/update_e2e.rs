@@ -1269,7 +1269,15 @@ fn tabs_stay_open_across_an_update(apply: &[&str], notice_ms: &str) {
     world.type_line("plain001", "before the update");
     world.type_line("bigalt01", "before the update");
     world.make_busy("idle0003");
-    let stored_before = world.stored();
+    // The store, once it holds all of that (a save follows the output
+    // after a moment, and takes its time at this size).
+    let has = |history: &[u8], needle: &[u8]| history.windows(needle.len()).rev().take(4096).any(|w| w == needle);
+    let mut stored_before = BTreeMap::new();
+    wait_for("the store to hold what was typed", Duration::from_secs(180), || {
+        stored_before = world.stored();
+        ["plain001", "bigalt01"].iter().all(|id| stored_before.get(*id).is_some_and(|h| has(h, b"got: before the update")))
+            && stored_before.get("idle0003").is_some_and(|h| has(h, b"spawned: true"))
+    });
     assert_eq!(stored_before.len(), 8);
     for (id, _, data) in &tabs {
         assert!(stored_before[id].starts_with(data), "{id}: the store does not hold the history it was started with");
@@ -1305,7 +1313,11 @@ fn tabs_stay_open_across_an_update(apply: &[&str], notice_ms: &str) {
     // Nothing is missing — in the store: what it held is the beginning
     // of what it holds, and what follows is the restore marker and the
     // new shell.
-    let stored_after = world.stored();
+    let mut stored_after = BTreeMap::new();
+    wait_for("the store to hold the restored tabs", Duration::from_secs(180), || {
+        stored_after = world.stored();
+        stored_after.len() == 8 && stored_after.iter().all(|(id, holds)| stored_before.get(id).is_some_and(|held| holds.len() > held.len()))
+    });
     assert_eq!(stored_after.keys().collect::<Vec<_>>(), stored_before.keys().collect::<Vec<_>>());
     for (id, held) in &stored_before {
         let holds = &stored_after[id];
@@ -1799,7 +1811,19 @@ fn a_final_save_that_fails_ends_no_session() {
     assert!(page.types().contains(&"updating".to_string()) && !page.closed(), "{:?}", page.types());
     // The shells are the ones that were there: they still answer.
     world.type_line(&before[0].0, "still here");
-    let cli = world.cli(&["apply"], &[]);
+    // Without a ticket and at once (BT-004 FR-26, AC-15): the final save
+    // is not skipped by either way — nothing is ended, and it says why.
+    for way in [&["apply"][..], &["apply", "--now"]] {
+        let cli = world.cli(way, &[]);
+        let said = String::from_utf8_lossy(&cli.stderr).into_owned();
+        assert_eq!(cli.status.code(), Some(1), "{way:?}: {said}");
+        assert!(said.contains("the update was not applied: failed: final save"), "{way:?}: {said}");
+        assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+        assert_eq!(world.sessions(), before);
+    }
+    assert_eq!(world.shell_starts(), 2, "a shell was ended and started again");
+    // The confirmation is still there for whoever asks for it.
+    let cli = world.cli(&["apply", "--confirm"], &[]);
     assert_eq!(cli.status.code(), Some(3), "{}", String::from_utf8_lossy(&cli.stderr));
     let headline = world.headline();
     assert!(headline.starts_with("update to 0.5.1 failed; service running"), "{headline}");
