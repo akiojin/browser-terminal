@@ -187,11 +187,18 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// How long a refused body is read on for (see [`too_large`]).
 const REFUSED_BODY_READ: Duration = Duration::from_secs(2);
 
-/// 413, after the rest of the body has been read and dropped — as far as
-/// it comes within [`REFUSED_BODY_READ`] and [`MAX_BODY_BYTES`]: a client
-/// that sends more, or slower, or stops halfway, is answered then all the
-/// same (and may see its connection reset instead of the answer).
+/// 413, after the rest of the body has been read and dropped
+/// ([`read_out`]).
 async fn too_large(body: &mut Body) -> Response {
+    read_out(body).await;
+    empty(StatusCode::PAYLOAD_TOO_LARGE)
+}
+
+/// Read what is left of a request body and drop it — as far as it comes
+/// within [`REFUSED_BODY_READ`] and [`MAX_BODY_BYTES`]: a client that
+/// sends more, or slower, or stops halfway, is answered then all the same
+/// (and may see its connection reset instead of the answer).
+async fn read_out(body: &mut Body) {
     let rest = async {
         let mut read = 0usize;
         while let Some(Ok(data)) = next_data(body).await {
@@ -202,7 +209,31 @@ async fn too_large(body: &mut Body) -> Response {
         }
     };
     let _ = tokio::time::timeout(REFUSED_BODY_READ, rest).await;
-    empty(StatusCode::PAYLOAD_TOO_LARGE)
+}
+
+/// A request body the handler and [`http`] both hold: what the handler
+/// has not read of it is read out before the answer goes.
+struct SharedBody(Arc<std::sync::Mutex<Body>>);
+
+impl axum::body::HttpBody for SharedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let mut body = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::pin::Pin::new(&mut *body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).size_hint()
+    }
 }
 
 /// The next piece of a request body; `None` at its end.
@@ -341,7 +372,35 @@ fn session_path_id(path: &str) -> Option<String> {
     path_id(path, "/sessions/", "")
 }
 
+/// Every request but the WebSocket upgrade. The answer is made by
+/// [`answer`]; before it goes, what the request's body still holds is read
+/// out ([`read_out`]).
+///
+/// Many answers are made by the head alone — not authorized, no such
+/// path, not ready yet, an update under way (a candidate on trial answers
+/// 503 to nearly everything) — and a client may well send a body with
+/// such a request, after the head, in a packet of its own. Answered and
+/// closed with that body unread or still on its way, the connection is
+/// reset under the client: it then gets an error instead of the answer
+/// (seen on macOS as "Connection reset by peer", on Windows as an aborted
+/// connection with no byte of the answer).
 async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let body = Arc::new(std::sync::Mutex::new(body));
+    let response = answer(state, Request::from_parts(parts, Body::new(SharedBody(body.clone())))).await;
+    // (The handler is done with the request: nobody else holds the body.
+    // If somebody did, it is theirs to read.)
+    if let Ok(body) = Arc::try_unwrap(body) {
+        let mut body = body.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use axum::body::HttpBody;
+        if !body.is_end_stream() {
+            read_out(&mut body).await;
+        }
+    }
+    response
+}
+
+async fn answer(state: Arc<AppState>, req: Request) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
@@ -1490,9 +1549,18 @@ mod tests {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let started = std::time::Instant::now();
-            write!(stream, "POST /api/exec HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer t\r\nContent-Length: 500\r\n\r\n{{\"half\":").unwrap();
-            let mut response = String::new();
-            let _ = stream.read_to_string(&mut response);
+            write!(stream, "DELETE /sessions/abc HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer t\r\nContent-Length: 500\r\n\r\n{{\"half\":").unwrap();
+            // (The connection is not closed under a request that is not
+            // whole: the answer is read as far as its head.)
+            let mut response = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => response.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let response = String::from_utf8_lossy(&response).to_string();
             (response.split(' ').nth(1).and_then(|code| code.parse::<u16>().ok()), started.elapsed())
         })
         .await
