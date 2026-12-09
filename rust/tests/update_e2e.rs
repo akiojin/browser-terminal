@@ -1039,6 +1039,28 @@ fn two_updates_in_a_row_keep_the_tabs_open() {
     assert_eq!((code, answer["state"].as_str()), (200, Some("up_to_date")), "{answer}");
 }
 
+/// Issue #129: open tabs are no reason not to apply. `update apply`, with
+/// tabs open and no ticket, applies — and the tabs are open tabs after it.
+#[test]
+fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
+    let world = World::new();
+    let (mut host, before) = world.host_with_two_tabs(&[]);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let applied = world.cli(&["apply"], &[]);
+    let said = format!("{}
+{}", String::from_utf8_lossy(&applied.stdout), String::from_utf8_lossy(&applied.stderr));
+    assert_eq!(applied.status.code(), Some(0), "{said}
+{}", host.output());
+    assert!(!said.contains("--end-sessions"), "{said}");
+    world.wait_serving("0.5.1");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
+    assert_eq!(world.shell_starts(), 4);
+    assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+}
+
 // ====================================================== releases that do not verify
 
 /// BT-002 AC-2: a release signed by an unknown key, a manifest changed
