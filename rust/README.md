@@ -290,8 +290,14 @@ temporary directory, a free port — on made-up data: the startup on stores
 of several sizes and shapes, and, with the Chrome on the machine, a page
 attaching to a session that holds a long history (the socket, the replay
 received, read into the screen, painted). `--sizes 1,10,100` are megabytes
-of history, `--runs 3` the repetitions, `--out <file>` keeps every number
-as JSON. It is not part of CI: the large sizes take minutes and gigabytes.
+of history (`--plain-sizes` and `--alt-sizes` for the two kinds of history
+a page attaches to), `--runs 3` the repetitions, `--out <file>` keeps every
+number as JSON, written after each scenario. A history is printed by a
+program in a session; one that is not printed within `--print-minutes`
+(20) is given up on and recorded as such. It is not part of CI: the large
+sizes take minutes and gigabytes. The numbers that were taken are in
+`tests/bench/results/`; its generators of made-up histories (`plainText`,
+`altFrames`, `writeStore`) can be `require`d by other tests.
 
 ## Stopping the server
 
