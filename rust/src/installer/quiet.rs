@@ -148,22 +148,19 @@ mod tests {
         let settled = wait(&store, Duration::from_millis(60), s(5), Duration::from_millis(10)).unwrap();
         assert_eq!(settled, stamp(&store).unwrap());
 
-        // A writer that never rests.
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let (store, stop) = (store.clone(), stop.clone());
-            std::thread::spawn(move || {
-                let mut n = 0usize;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    n += 1;
-                    std::fs::write(&store, "x".repeat(n % 4096 + 1)).unwrap();
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            })
+        // A writer that never rests: the file is written anew between
+        // every two looks at it. (Not a thread that writes on its own
+        // clock: on a machine under load such a writer stood still for
+        // longer than the time needed, and the file was — rightly —
+        // called quiet.)
+        let written = std::cell::Cell::new(0usize);
+        let look = || {
+            written.set(written.get() + 1);
+            std::fs::write(&store, "x".repeat(written.get() % 4096 + 1))?;
+            stamp(&store)
         };
-        let gave_up = wait(&store, Duration::from_millis(400), Duration::from_millis(900), Duration::from_millis(10));
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        writer.join().unwrap();
+        let gave_up = wait_on(look, Duration::from_millis(400), Duration::from_millis(900), Duration::from_millis(10));
+        assert!(written.get() > 2, "{} looks", written.get());
         assert!(matches!(gave_up, Err(NotQuiet::StillChanging { .. })), "{gave_up:?}");
     }
 
