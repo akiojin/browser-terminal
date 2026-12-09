@@ -2339,7 +2339,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0}}"#
             )
         );
         assert_eq!(id.len(), 8);
@@ -2763,8 +2763,29 @@ mod tests {
         rig.output(0, b"PS> ");
         let snapshot = rig.core.snapshot();
         assert_eq!((snapshot.open[0].from as usize, snapshot.open[0].bytes.as_slice()), (all.len(), b"PS> ".as_slice()));
-        let names: Vec<String> = std::fs::read_dir(split::history_dir(&p.store())).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, [format!("open-{}.log", a.session())]);
+        let mut names: Vec<String> = std::fs::read_dir(split::history_dir(&p.store())).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, [format!("open-{}.log", a.session()), format!("open-{}.marks", a.session())]);
+    }
+
+    /// A new tab that puts out more than memory keeps before its first
+    /// save: all of it is in the file after that save.
+    #[test]
+    fn a_new_tabs_first_output_is_saved_whole_however_much_it_is() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let mut all = Vec::new();
+        for n in 0..(3u32 << 15) {
+            let line = format!("first line {n:08} 0123456789abc\r\n");
+            rig.output(0, line.as_bytes());
+            all.extend_from_slice(line.as_bytes());
+        }
+        rig.core.rename(&a.session(), Some("first".into()));
+        p.disk.flush();
+        let file = std::fs::read(history_file(&p, &a.session())).expect("the tab's history was not saved");
+        assert!(file[16..] == all[..], "the file has {} bytes of {}", file.len() - 16, all.len());
+        assert_eq!(p.saved()[0].scrollback.len(), rig.core.sessions[0].scrollback.len());
     }
 
     /// With no store, nothing is held for a save that never comes.
