@@ -86,6 +86,11 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
+/// The stamp of the store of `config_dir` (what [`quiet`] waits on).
+pub fn stamp(config_dir: &Path) -> io::Result<super::quiet::Stamp> {
+    super::quiet::stamp(&store::store_path(config_dir))
+}
+
 /// Copy the store of `config_dir` and its `.bak` into the new directory
 /// `into`. Each copy is flushed and read back against its original.
 pub fn take(config_dir: &Path, into: &Path) -> Result<Backup, BackupError> {
@@ -168,6 +173,145 @@ mod tests {
             ]
         );
         assert_eq!(listing(&config), before, "the config directory is as it was");
+    }
+
+    /// A config directory whose store was written by the product in the
+    /// split layout (BT-003 FR-43), after it started from a `sessions.json`
+    /// of format 1: two open tabs, one past session, saved twice (so that
+    /// the index has a `.bak` and one history was appended to).
+    fn config_with_split_store(root: &Path) -> PathBuf {
+        use crate::split::{OpenSave, Snapshot, V1Stamp, Writer};
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        let config = root.join("設定 split");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.toml"), "port = 1\n").unwrap();
+        let one = br#"{"version":1,"sessions":[],"past_sessions":[]}"#;
+        fs::write(config.join("sessions.json"), one).unwrap();
+        let stamp = V1Stamp::of(one, &fs::metadata(config.join("sessions.json")).unwrap());
+        let open = |id: &str, from: u64, bytes: &[u8]| OpenSave {
+            id: id.into(),
+            name: format!("tab {id}"),
+            user_name: None,
+            cwd: String::new(),
+            created_at: "2026-12-05T09:00:00.000+09:00".into(),
+            alive: true,
+            start: 0,
+            from,
+            bytes: bytes.to_vec(),
+            alt_entry: None,
+            held_end: None,
+        };
+        let past = Arc::new(store::PastRecord {
+            id: "cccc3333".into(),
+            name: "closed".into(),
+            user_name: None,
+            cwd: String::new(),
+            created_at: "2026-12-04T09:00:00.000+09:00".into(),
+            last_active_at: None,
+            closed_at: "2026-12-05T10:00:00.000+09:00".into(),
+            scrollback: b"PS> closed long ago\r\n".to_vec(),
+        });
+        let mut writer = Writer::new(&store::store_path(&config), Some(stamp), Arc::new(AtomicU64::new(0)));
+        writer.save(&Snapshot { open: vec![open("aaaa1111", 0, b"PS> one\r\n"), open("bbbb2222", 0, b"\x1b[?1049hfull screen")], past: vec![past.clone()] }).unwrap();
+        writer.save(&Snapshot { open: vec![open("aaaa1111", 9, b"PS> two\r\n"), open("bbbb2222", 20, b"")], past: vec![past] }).unwrap();
+        config
+    }
+
+    /// Every file below `dir`, by its path from there (`/` between the
+    /// parts), with its bytes.
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).unwrap().map(|entry| entry.unwrap()) {
+                let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+                if entry.path().is_dir() {
+                    walk(&entry.path(), &format!("{name}/"), out);
+                } else {
+                    out.push((name, fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out);
+        out.sort();
+        out
+    }
+
+    /// BT-007 FR-10, FR-18, FR-21 with BT-003 FR-43: the store is the
+    /// index, its `.bak` and the history files as well. All of it is in
+    /// the copy — and the copy, put where a store goes, is read as the
+    /// sessions and histories the store held.
+    #[test]
+    fn the_index_and_the_histories_are_copied_and_the_copy_restores_the_sessions() {
+        let root = Scratch::new("backup-split");
+        let config = config_with_split_store(root.path());
+        let before = tree(&config);
+        let held = store::read_store(&store::store_path(&config));
+        assert_eq!(held.plan.sessions.len(), 2);
+        let into = root.path().join("控え").join("before-upgrade");
+
+        let backup = take(&config, &into).unwrap();
+        assert_eq!(
+            backup.files,
+            ["sessions.json", "sessions.index.json", "sessions.index.json.bak", "history/open-aaaa1111.log", "history/open-bbbb2222.log", "history/past-cccc3333.log"]
+        );
+        // Byte for byte what the config directory holds of the store —
+        // and nothing else of it (the config is not a part of the store).
+        let store_files: Vec<_> = before.iter().filter(|(name, _)| name != "config.toml").cloned().collect();
+        assert_eq!(tree(&into), store_files);
+        assert_eq!(tree(&config), before, "the config directory is as it was");
+
+        // Put back: the files of the copy, in a config directory that has
+        // no store. What is read there is what the store held.
+        let restored = root.path().join("戻した先");
+        for (name, bytes) in tree(&into) {
+            let path = restored.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let read = store::read_store(&store::store_path(&restored));
+        assert!(read.failure.is_none() && read.problems.is_empty(), "{:?} {:?}", read.failure, read.problems);
+        assert_eq!(read.layout, store::Layout::Split, "the copy was read as a store of format 1");
+        let history = |reading: &store::StoreReading| reading.plan.sessions.iter().map(|s| (s.id.clone(), s.name.clone(), s.scrollback.clone())).collect::<Vec<_>>();
+        assert_eq!(history(&read), history(&held));
+        assert_eq!(history(&read)[0].2, b"PS> one\r\nPS> two\r\n");
+        assert_eq!(read.plan.past.iter().map(|p| (p.id.as_str(), p.scrollback.as_slice())).collect::<Vec<_>>(), [("cccc3333", &b"PS> closed long ago\r\n"[..])]);
+    }
+
+    /// A history file that is not one of a session's (`history/` holds
+    /// nothing else, but anything may be put there) is not followed out of
+    /// the config directory, and a directory there is not copied.
+    #[test]
+    fn of_history_only_the_files_in_it_are_copied() {
+        let root = Scratch::new("backup-history");
+        let config = config_with_split_store(root.path());
+        fs::create_dir(config.join("history").join("a directory")).unwrap();
+        fs::write(config.join("history").join("a directory").join("inside"), b"x").unwrap();
+        let backup = take(&config, &root.path().join("copy")).unwrap();
+        assert_eq!(backup.files.iter().filter(|name| name.starts_with("history/")).count(), 3, "{:?}", backup.files);
+        assert!(!root.path().join("copy").join("history").join("a directory").exists());
+    }
+
+    /// The stamp the installer waits on (FR-10, 2) is of the whole store:
+    /// a save that only appends to a history file changes it.
+    #[test]
+    fn the_stamp_of_the_store_changes_with_any_file_of_it() {
+        let root = Scratch::new("backup-stamp");
+        let config = config_with_split_store(root.path());
+        let first = stamp(&config).unwrap();
+        assert_eq!(stamp(&config).unwrap(), first);
+        let mut file = fs::OpenOptions::new().append(true).open(config.join("history").join("open-aaaa1111.log")).unwrap();
+        std::io::Write::write_all(&mut file, b"more").unwrap();
+        drop(file);
+        let second = stamp(&config).unwrap();
+        assert_ne!(second, first, "an append to a history file was not seen");
+        fs::remove_file(config.join("history").join("past-cccc3333.log")).unwrap();
+        assert_ne!(stamp(&config).unwrap(), second, "a history file that went away was not seen");
+        // No store at all: a stamp as well, and the same one each time.
+        let empty = root.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(stamp(&empty).unwrap(), stamp(&empty).unwrap());
+        assert_eq!(stamp(&empty).unwrap(), crate::installer::quiet::Stamp(None));
     }
 
     #[test]
