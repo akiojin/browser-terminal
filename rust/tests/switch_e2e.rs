@@ -1031,3 +1031,28 @@ fn a_product_that_is_not_this_installs_is_never_ended() {
     assert_eq!(world.serving(), Some(("0.2.0".to_string(), pid)), "it serves on, the same process");
     assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
 }
+
+// ---- the tests' own cleanup ----
+
+/// The cleanup at the end of a test ends the products that test saw, not
+/// whoever has their numbers by then. (The system gives a number to
+/// another process once its process has ended; ended by its number, an
+/// installer or a product of another test went down with exit code 1 and
+/// not a word.)
+#[test]
+fn the_cleanup_leaves_a_later_process_with_a_seen_number_alone() {
+    let world = World::with_node_data();
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    let pid = world.rust_pid();
+    let product = World::process(pid, layout::PRODUCT_FILE).expect("the product that answers");
+    {
+        // Another test's machine, which saw a product with this number
+        // once — an earlier process, which has ended since.
+        let other = World::with_node_data();
+        other.seen.lock().unwrap().push(ProcessId { pid, created: product.created - 1 });
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(world.who(), Who::Rust(pid), "this machine's product was ended by another machine's cleanup");
+    assert!(product.is_running());
+}
