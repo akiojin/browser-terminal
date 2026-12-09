@@ -32,7 +32,12 @@ pub const MAX_USER_NAME_LENGTH: usize = 64;
 /// top of the history — instead of after its last line (Issue #80). DECSC
 /// / DECRC around it (`ESC 7` … `ESC 8`) put the cursor back where the
 /// history ended.
-pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8";
+///
+/// In front of the sequence that leaves the alt screen stands "keep the
+/// screen" ([`crate::scrollback::KEEP_SCREEN`], BT-003 FR-42): a
+/// full-screen program that was running when the shell ended leaves its
+/// last screen in the page's history instead of nothing (Issue #124).
+pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b7\x1b[r\x1b8";
 
 /// Appended to a restored session's scrollback.
 pub const RESTORE_MARKER_TEXT: &str =
@@ -378,7 +383,7 @@ mod tests {
         assert!(mid.starts_with(b"\r\n\x07\x1b\\"));
         let clean = reopen_suffix(b"done\r\n");
         // The scroll region is reset between a cursor save and restore.
-        assert!(clean.starts_with(b"\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8\r\n\x1b[33m--- session reopened"));
+        assert!(clean.starts_with(format!("{REOPEN_BOUNDARY}\r\n\x1b[33m--- session reopened").as_bytes()));
         assert!(!String::from_utf8_lossy(&clean).contains("restored after restart"));
     }
 
@@ -444,7 +449,7 @@ mod tests {
         assert!(mid.starts_with(b"\r\n\x07\x1b\\"));
         // A tail already ending in a newline gets no extra blank line.
         let clean = restore_suffix(b"done\r\n");
-        assert!(clean.starts_with(b"\x07\x1b\\\x1b[?2026l\x1b[?1049l\x1b7\x1b[r\x1b8\r\n\x1b[33m--- session restored"));
+        assert!(clean.starts_with(format!("{RESTORE_BOUNDARY}\r\n\x1b[33m--- session restored").as_bytes()));
         assert!(clean.ends_with(b"ended ---\x1b[0m\r\n"));
         assert_eq!(restore_suffix(b""), clean);
     }

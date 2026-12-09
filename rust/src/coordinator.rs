@@ -1106,6 +1106,10 @@ impl Core {
         }
         let session = &mut self.sessions[index];
 
+        // What the page is sent of the history: what is kept, cut by the
+        // replay's rule (BT-003 FR-41), with the screen a marker kept
+        // (FR-42).
+        let (replay, cut_ms) = stages::timed(|| session.scrollback.replay(self.cfg.scrollback_cap));
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -1115,14 +1119,12 @@ impl Core {
             alive: session.alive,
             restored: session.restored_replay,
             cwd: &session.cwd,
-            replay_bytes: session.scrollback.len(),
+            // (What is sent, not what is kept: the page counts it.)
+            replay_bytes: replay.len(),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
-        // one binary message, what is kept cut by the replay's rule
-        // (BT-003 FR-41) — an alt-screen span that has ended is kept, but
-        // a page that replays it shows nothing of it.
-        if !session.scrollback.is_empty() {
-            let (replay, cut_ms) = stages::timed(|| session.scrollback.replay(self.cfg.scrollback_cap).to_vec());
+        // one binary message.
+        if !replay.is_empty() {
             if let Some(cut_ms) = cut_ms {
                 stages::line(
                     "bt-replay",
@@ -3901,7 +3903,7 @@ mod tests {
     /// BT-003 AC-25, AC-26 (Issue #110): a session that ended inside the
     /// alt screen with more history than the cap.
     #[test]
-    fn a_restored_alt_screen_history_is_kept_in_the_store_and_left_out_of_the_replay() {
+    fn a_restored_alt_screen_history_is_kept_in_the_store_and_its_last_screen_is_replayed() {
         use base64::Engine;
         let p = Persisted::new();
         let cap = 1 << 20; // the rig's `scrollback_bytes`
@@ -3915,14 +3917,21 @@ mod tests {
         std::fs::write(p.store(), text).unwrap();
         let mut rig = p.started();
 
-        // The page gets what it can show: the alt screen was left, so
-        // the marker and nothing of the frames.
+        // The page gets what it needs to show the program's last screen
+        // (BT-003 FR-42): the entry of the alt screen, the last of the
+        // program's output — a cap of it, not the megabytes before —
+        // and the marker, which says "keep the screen" before it leaves.
         let mut c = rig.attach_to("aaaa1111");
         let msgs = c.drain();
         let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
         let shown = String::from_utf8_lossy(replay);
-        assert!(shown.contains("--- session restored after restart") && !shown.contains("working"), "{} bytes", replay.len());
-        assert!(replay.len() < 1024);
+        assert!(shown.starts_with("\x1b[?1049h\x1b[3;9Hworking "), "{:?}", &shown[..40]);
+        assert!(shown.contains(&format!("working \r\n{RESTORE_BOUNDARY}\r\n\x1b[33m--- session restored after restart")));
+        assert!(replay.len() > cap && replay.len() < cap + 1024, "{} bytes", replay.len());
+        // The hello says how much that is — not how much is kept.
+        let Outbound::Text(hello) = &msgs[0] else { panic!("hello must be text") };
+        let hello: serde_json::Value = serde_json::from_str(hello).unwrap();
+        assert_eq!(hello["replay_bytes"], replay.len());
 
         // The store keeps the history, from the alt screen's entry, and
         // the marker after it.
