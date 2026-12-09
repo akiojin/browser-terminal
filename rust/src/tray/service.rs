@@ -226,6 +226,8 @@ impl Service {
     /// otherwise it is announced first if something runs in a session.
     /// The one thing the menu does not take is the consent to an update
     /// after which there is no way back: the item then says who does.
+    /// (`now` is that consent — BT-005 FR-17, version 5: the host applies
+    /// it and prints what was not asked.)
     async fn apply(&self, serving: &Serving, version: String, now: bool) -> Result<(), String> {
         let Some(host) = &serving.update else { return Ok(()) };
         self.change(|state| state.update = Update::Applying(version.clone()));
