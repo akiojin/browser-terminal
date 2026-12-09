@@ -298,8 +298,12 @@ struct World {
     port: u16,
     token: String,
     releases: Releases,
-    /// Every product process seen answering, to end them all at the end.
-    seen: Mutex<Vec<u32>>,
+    /// Every product process seen answering, to end them all at the end:
+    /// the processes, not their numbers. The system gives a number to
+    /// another process once its process has ended — to a command another
+    /// test runs, to another world's product — and that one is not this
+    /// world's to end.
+    seen: Mutex<Vec<ProcessId>>,
 }
 
 fn free_port() -> u16 {
@@ -489,9 +493,13 @@ impl World {
         let reply = self.request("GET", "/version", None).ok()?;
         let answer = reply.json().filter(|_| reply.status == 200)?;
         let pid = answer["pid"].as_u64()? as u32;
-        let mut seen = self.seen.lock().unwrap();
-        if !seen.contains(&pid) {
-            seen.push(pid);
+        // (The process that answers now: its number with the time it was
+        // created.)
+        if let Some(created) = browser_terminal::update::process::created_at(pid) {
+            let mut seen = self.seen.lock().unwrap();
+            if !seen.contains(&ProcessId { pid, created }) {
+                seen.push(ProcessId { pid, created });
+            }
         }
         Some((answer["version"].as_str()?.to_string(), pid))
     }
@@ -775,8 +783,10 @@ impl Drop for World {
         #[cfg(windows)]
         autostart::registry::remove_key(self.autostart().key.trim_end_matches(r"\Run"));
         let _ = self.who();
-        for pid in self.seen.lock().unwrap().iter() {
-            kill_product(*pid);
+        // Exactly the processes that were seen: a number that has gone to
+        // another process since is left alone.
+        for product in self.seen.lock().unwrap().iter() {
+            product.kill();
         }
         for _ in 0..50 {
             // Anything that came up meanwhile.
