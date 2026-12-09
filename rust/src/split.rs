@@ -402,30 +402,22 @@ impl OpenSave {
 
     /// `self` after `earlier`, a save of the same session that was not
     /// written: what both bring, as one. `false`: they do not join.
+    ///
+    /// Everything the earlier one brought is kept, also what memory has
+    /// let go since (`self.start` has moved past it): the file is the
+    /// whole history (Issue #140), and these bytes are nowhere else.
     pub fn take_over(&mut self, earlier: &OpenSave) -> bool {
-        if self.from == self.start {
-            return true; // brings everything anyway
+        if self.from <= earlier.from {
+            return true; // begins where the earlier one began, or before
         }
         if earlier.end() != self.from {
             return false;
         }
-        if earlier.from < self.start {
-            // The cut has moved past where the earlier one began: only
-            // what is still wanted of it.
-            let skip = (self.start - earlier.from) as usize;
-            if skip > earlier.bytes.len() {
-                return false;
-            }
-            let mut bytes = earlier.bytes[skip..].to_vec();
-            bytes.extend_from_slice(&self.bytes);
-            self.bytes = bytes;
-            self.from = self.start;
-        } else {
-            let mut bytes = earlier.bytes.clone();
-            bytes.extend_from_slice(&self.bytes);
-            self.bytes = bytes;
-            self.from = earlier.from;
-        }
+        let mut bytes = Vec::with_capacity(earlier.bytes.len() + self.bytes.len());
+        bytes.extend_from_slice(&earlier.bytes);
+        bytes.extend_from_slice(&self.bytes);
+        self.bytes = bytes;
+        self.from = earlier.from;
         true
     }
 }
@@ -448,7 +440,9 @@ impl Snapshot {
                 if !open.take_over(before) {
                     apart += 1;
                 }
-            } else if open.from != open.start {
+            } else if open.from != 0 && open.from != open.start {
+                // (A session the earlier one did not have began after
+                // it: what it brings begins with its first byte.)
                 apart += 1;
             }
         }
@@ -1170,18 +1164,50 @@ mod tests {
         let mut later = Snapshot { open: vec![open("a", 0, 10, b"cd")], past: vec![] };
         assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 0);
         assert_eq!((later.open[0].from, later.open[0].bytes.as_slice()), (8, b"abcd".as_slice()));
-        // The cut moved into what the earlier one brought.
+        // Memory's cut moved into what the earlier one brought: the file
+        // is the whole history (Issue #140), and all of it is brought.
         let mut later = Snapshot { open: vec![open("a", 9, 10, b"cd")], past: vec![] };
         assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 0);
-        assert_eq!((later.open[0].from, later.open[0].bytes.as_slice()), (9, b"bcd".as_slice()));
-        // One that brings everything needs nothing of the earlier one.
+        assert_eq!((later.open[0].start, later.open[0].from, later.open[0].bytes.as_slice()), (9, 8, b"abcd".as_slice()));
+        // One that brings all memory holds, from where the earlier one
+        // ended: what the earlier one brought is not in memory any more,
+        // and is brought with it.
         let mut later = Snapshot { open: vec![open("a", 5, 5, b"whole")], past: vec![] };
         assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 0, b"01234")], past: vec![] }), 0);
-        assert_eq!(later.open[0].bytes, b"whole");
+        assert_eq!((later.open[0].start, later.open[0].from, later.open[0].bytes.as_slice()), (5, 0, b"01234whole".as_slice()));
+        // One that begins where the earlier one began, or before, has
+        // all of it already.
+        let mut later = Snapshot { open: vec![open("a", 3, 3, b"34567")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 3, 4, b"45")], past: vec![] }), 0);
+        assert_eq!((later.open[0].from, later.open[0].bytes.as_slice()), (3, b"34567".as_slice()));
+        // A session that began after the earlier snapshot, and put out
+        // more than memory keeps before its first save.
+        let mut later = Snapshot { open: vec![open("n", 6, 0, b"0123456789")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { open: vec![], past: vec![] }), 0);
         // Bytes that do not join, and a session the earlier one did not
         // have: counted.
         let mut later = Snapshot { open: vec![open("a", 0, 12, b"cd"), open("b", 0, 4, b"x")], past: vec![] };
         assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 2);
+    }
+
+    /// Saves that queue up while the disk is busy, with more output than
+    /// memory keeps between them: the file still gets every byte, in one
+    /// piece.
+    #[test]
+    fn saves_that_were_not_written_lose_nothing_of_the_history() {
+        let dir = TempDir::new();
+        let (mut w, resync) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123")], past: vec![] }).unwrap();
+        // Not written: 4..10, of which memory kept 8..10.
+        let waiting = Snapshot { open: vec![open("a", 8, 4, b"456789")], past: vec![] };
+        // The next one: 10..16, memory keeps 14..16.
+        let mut next = Snapshot { open: vec![open("a", 14, 10, b"abcdef")], past: vec![] };
+        assert_eq!(next.take_over(&waiting), 0);
+        w.save(&next).unwrap();
+        assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789abcdef"[..]);
+        assert_eq!(dir.names(), ["open-a.log"]);
+        assert_eq!(resync.load(Ordering::Acquire), 0);
+        assert_eq!((dir.read().plan.sessions[0].scrollback.as_slice(), dir.read().on_disk[0].start), (&b"ef"[..], 14));
     }
 
     #[test]
