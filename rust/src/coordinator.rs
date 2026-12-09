@@ -579,10 +579,15 @@ fn restored_history(sb: Vec<u8>, stored: usize, on_disk: Option<OnDisk>, cap: us
             return (History::restored(sb, origin, Some(end), cap), saved_to, false);
         }
     }
-    let before = sb.len();
-    let sb = cap_persist_scrollback(sb);
-    let cut = before - sb.len();
-    (History::restored(sb, origin + cut, None, cap), saved_to, true)
+    // Read, then: the cut, and — where the history is kept from the entry
+    // of a span that has ended — where that span ends. The history says
+    // so from now on (and the index after the next save): it is not read
+    // for this again.
+    let kept = crate::scrollback::retain_cut(&sb, PERSIST_SCROLLBACK_BYTES);
+    let mut sb = sb;
+    sb.drain(..kept.offset);
+    let span_end = kept.held_until.map(|end| end - kept.offset);
+    (History::restored(sb, origin + kept.offset, span_end, cap), saved_to, true)
 }
 
 /// What a restored (or reopened) session starts from.
@@ -2708,6 +2713,31 @@ mod tests {
 
     /// NFR-7, AC-33: the history of a full-screen program is not read to
     /// restore it — neither for its cut nor at the first output after it.
+    /// A history that had to be read for its cut (nothing said how it
+    /// ended: it came from `sessions.json`) and is kept from the entry of
+    /// a full-screen program says where that program's span ends. The
+    /// save after it puts that into the index, and the next start does
+    /// not read the history again — also where no shell follows that
+    /// would print something (a session that had ended).
+    #[test]
+    fn a_history_that_was_read_for_its_cut_says_where_its_span_ends() {
+        let mut sb = b"\x1b[?1049h".to_vec();
+        sb.extend(b"\x1b[3;9Hworking ".repeat(1 << 16));
+        let stored = sb.len();
+        sb.extend(restore_suffix(&sb));
+        let (history, _, read) = restored_history(sb.clone(), stored, None, 1 << 20);
+        assert!(read);
+        assert_eq!((history.base(), history.len()), (0, sb.len()), "kept from the span's entry");
+        let end = history.held_span_end().expect("where the span ends is not known");
+        assert!(end > stored && sb[..end].ends_with(b"\x1b[?1049l"), "{end} of {}", sb.len());
+        // With that in the index, the same history is not read.
+        let again = [&sb[..], &restore_suffix(&sb)[..]].concat();
+        let on_disk = OnDisk { start: 0, saved: true, alt_entry: None, held_end: Some(end as u64) };
+        let (known, _, read) = restored_history(again.clone(), sb.len(), Some(on_disk), 1 << 20);
+        assert!(!read, "the history was read again");
+        assert_eq!((known.base(), known.len()), (0, again.len()));
+    }
+
     #[test]
     fn a_restored_history_is_not_read_to_find_its_cut() {
         let p = Persisted::new();

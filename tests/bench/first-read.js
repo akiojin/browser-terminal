@@ -3,6 +3,7 @@
 //   node tests/bench/first-read.js startup [--sizes 1,10,100] [--runs 3]
 //   node tests/bench/first-read.js replay  [--plain-sizes 0.25,1,10] [--alt-sizes 0.25,1,10,30] [--runs 3]
 //   node tests/bench/first-read.js all     [--out result.json]
+//   node tests/bench/first-read.js acceptance [--print-sizes 30,100] [--restore-alt 30] [--runs 3]
 //
 // It measures the product built in rust/ (`cargo build --release` first;
 // `--server <path>` or BT_BENCH_SERVER names another), started for the
@@ -25,6 +26,20 @@
 //   the navigation to: the socket open, the hello, the replay received,
 //   the replay read into the screen, and the screen painted. The server's
 //   bt-replay line says how long cutting and copying the replay took.
+//
+// acceptance — what Issue #124's table of targets asks for and the two
+//   parts above do not measure:
+//   * printing: a full-screen program prints into a session of a product
+//     that SAVES (the replay part has saving off). While it prints: how
+//     long `GET /sessions` takes, how fast the output comes, and every
+//     save — what it brought and how long the write took. When it has
+//     stopped: saves that have nothing new to bring (a rename), with the
+//     whole history in the store.
+//   * restore: a store of eight tabs — seven of ordinary lines, one that
+//     ended inside a full-screen program — is started as after an update
+//     (the split store, written by the start before): the time to the
+//     list, and for each tab, opened in a fresh page, the time to its
+//     screen painted.
 //
 // Every number is kept as it was measured (`runs`), in milliseconds unless
 // the name says otherwise; the summary printed at the end is the median.
@@ -50,6 +65,8 @@ function args() {
     else if (a[i] === "--alt-sizes") out.altSizes = v().split(",").filter(Boolean).map(Number);
     else if (a[i] === "--plain-sizes") out.plainSizes = v().split(",").filter(Boolean).map(Number);
     else if (a[i] === "--print-minutes") out.printMinutes = Number(v());
+    else if (a[i] === "--print-sizes") out.printSizes = v().split(",").filter(Boolean).map(Number);
+    else if (a[i] === "--restore-alt") out.restoreAlt = Number(v());
     else if (a[i] === "--out") out.out = v();
     else if (a[i] === "--server") out.server = v();
     else if (a[i] === "--work") out.work = v();
@@ -57,7 +74,7 @@ function args() {
     else if (a[i] === "--headed") out.headed = true;
     else throw new Error("unknown argument: " + a[i]);
   }
-  if (!["startup", "replay", "all"].includes(out.what)) throw new Error("say startup, replay or all");
+  if (!["startup", "replay", "all", "acceptance"].includes(out.what)) throw new Error("say startup, replay, all or acceptance");
   return out;
 }
 
@@ -506,6 +523,121 @@ async function measureReplay(program, work, browser, scenario, runs, printLimitM
   return out;
 }
 
+// --- the acceptance measurements ------------------------------------------------
+
+// A fresh page on a session: the marks of `pageProbe`, as numbers.
+async function openPage(browser, server, token, id) {
+  const context = await browser.newContext({ viewport: { width: 1100, height: 720 } });
+  const page = await context.newPage();
+  await page.addInitScript(pageProbe);
+  const t0 = now();
+  await page.goto(`${server.base}/?token=${token}&session=${id}`);
+  await page.waitForFunction(() => window.__bench && window.__bench.painted !== null, null, { timeout: 600000, polling: 20 });
+  const wall = now() - t0;
+  const r = await page.evaluate(() => {
+    const m = window.__bench;
+    return { ws_created_ms: m.ws_created, hello_ms: m.hello, replay_received_ms: m.replay_received, painted_ms: m.painted, replay_bytes: m.replay_bytes, history_lines: term.scrollback.length };
+  });
+  for (const k of Object.keys(r)) if (typeof r[k] === "number") r[k] = round(r[k]);
+  r.wall_ms = round(wall);
+  // From the page asking for the session (its socket) to the screen painted.
+  r.attach_to_painted_ms = round(r.painted_ms - r.ws_created_ms);
+  await context.close();
+  return r;
+}
+
+const saves = (dir) => perfLines(dir).filter((l) => l.kind === "bt-save");
+
+// A full-screen program prints `mb` MB into a session of a product that saves.
+async function measurePrinting(program, work, mb, printLimitMs) {
+  const dir = path.join(work, "cfg");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  const printer = path.join(work, "printer.js").replace(/\\/g, "/");
+  fs.writeFileSync(printer, PRINTER);
+  const token = "bench-" + crypto.randomBytes(16).toString("hex");
+  const server = await startServer(program, dir, { port: await freePort(), token, persist: true });
+  const out = { scenario: `alt (open) ${mb} MB, saving`, wanted_bytes: mb * MB };
+  try {
+    const filled = await fillSession(server, token, printer, "alt", mb * MB, printLimitMs);
+    const { id, ...printing } = filled;
+    Object.assign(out, printing);
+    await sleep(3000); // the save that follows the end of the printing
+    const during = saves(dir);
+    out.saves_while_printing = during.map((l) => ({ brought_bytes: l.brought_bytes, appended_bytes: l.appended_bytes, rewritten_bytes: l.rewritten_bytes, write_ms: l.write_ms }));
+    const brought = during.reduce((n, l) => n + l.brought_bytes, 0);
+    const wrote = during.reduce((n, l) => n + l.write_ms, 0);
+    out.saves_summary = {
+      saves: during.length, brought_bytes: brought, write_ms_total: round(wrote),
+      write_ms_per_mb: brought ? round(wrote / (brought / MB)) : null,
+      write_ms_max: during.length ? Math.max(...during.map((l) => l.write_ms)) : null,
+      brought_bytes_max: during.length ? Math.max(...during.map((l) => l.brought_bytes)) : null,
+      rewritten_bytes: during.reduce((n, l) => n + l.rewritten_bytes, 0),
+    };
+    // With the whole history in the store: saves that bring nothing new.
+    out.saves_of_a_rename = [];
+    for (let i = 0; i < 5; i++) {
+      const before = saves(dir).length;
+      const res = await fetch(`${server.base}/sessions/${id}`, { method: "PATCH", headers: { ...server.headers, "Content-Type": "application/json" }, body: JSON.stringify({ name: `renamed-${i}` }) });
+      await res.arrayBuffer();
+      const until = Date.now() + 10000;
+      while (saves(dir).length === before && Date.now() < until) await sleep(20);
+      const line = saves(dir)[before];
+      if (line) out.saves_of_a_rename.push({ brought_bytes: line.brought_bytes, appended_bytes: line.appended_bytes, rewritten_bytes: line.rewritten_bytes, index_bytes: line.index_bytes, write_ms: line.write_ms });
+      await sleep(300);
+    }
+    out.store_bytes = storeBytes(dir);
+    out.server_peak_memory_mb = peakMemoryMb(server.child.pid);
+  } finally {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return out;
+}
+
+// Eight tabs, one of them `altMb` MB of a full-screen program: started as
+// after an update, and each tab opened in a page.
+async function measureRestore(program, work, browser, altMb, runs) {
+  const master = path.join(work, "master.json");
+  const sessions = Array.from({ length: 7 }, (_, i) => ({ id: id8("r" + i), name: `shell-${i + 1}`, data: plainText(200 * 1024, i + 1) }));
+  sessions.push({ id: id8("r-alt"), name: "full screen", data: altFrames(altMb * MB, 9) });
+  const history = sessions.reduce((n, r) => n + r.data.length, 0);
+  writeStore(master, sessions, []);
+  const ids = sessions.map((r) => ({ id: r.id, name: r.name, bytes: r.data.length }));
+  sessions.length = 0;
+  const out = { scenario: `8 tabs, one of ${altMb} MB in a full-screen program`, history_bytes: history, runs: [] };
+  for (let run = 0; run < runs; run++) {
+    const dir = path.join(work, "cfg");
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(master, path.join(dir, "sessions.json"));
+    const token = "bench-" + crypto.randomBytes(16).toString("hex");
+    // The start that reads sessions.json and writes the split store…
+    const first = await startServer(program, dir, { port: await freePort(), token, persist: true });
+    const until = Date.now() + 120000;
+    while (Date.now() < until && !saves(dir).length) await sleep(100);
+    await sleep(2000);
+    await first.stop();
+    fs.rmSync(path.join(dir, "perf.log"), { force: true });
+    // …and the one that is measured: as the new version starts after an update.
+    const server = await startServer(program, dir, { port: await freePort(), token, persist: true });
+    const r = { spawn_to_listening_ms: round(server.listening), spawn_to_list_ms: round(server.ready), tabs: [] };
+    try {
+      const list = await (await fetch(`${server.base}/sessions`, { headers: server.headers })).json();
+      r.sessions_listed = list.length;
+      r.startup = strip(perfLines(dir).find((l) => l.kind === "bt-startup"));
+      for (const s of ids) r.tabs.push({ name: s.name, history_bytes: s.bytes, ...(await openPage(browser, server, token, s.id)) });
+      r.peak_memory_mb = peakMemoryMb(server.child.pid);
+    } finally {
+      await server.stop();
+    }
+    out.runs.push(r);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  fs.rmSync(master, { force: true });
+  return out;
+}
+
 function replayScenarios(plainSizes, altSizes) {
   const list = [];
   for (const mb of plainSizes) {
@@ -551,6 +683,25 @@ function report(result) {
         med(s.runs, "long_tasks_ms"), med(s.runs, "js_heap_mb"), round(s.print_ms / 1000), round(s.printed_bytes / MB),
         get(s, "list_answers_while_printing.median_ms"), get(s, "list_answers_while_printing.max_ms")])));
   }
+  for (const s of result.printing || []) {
+    const l = s.list_answers_while_printing, sum = s.saves_summary;
+    parts.push(`printing with saving on: ${s.scenario}\n` + table(
+      ["printed MB", "print s", "pace: first tenth MB/s", "last tenth MB/s", "slowest tenth MB/s", "list: asked", "median", "p95", "max", "saves", "brought MB", "largest save MB", "its write ms (max)", "write ms per MB", "rewritten MB", "rename save: write ms (median)", "(max)", "store MB", "peak MB"],
+      [[round(s.printed_bytes / MB), round(s.print_ms / 1000),
+        s.pace.length ? round(s.pace[0].bytes_per_s / MB) : null, s.pace.length ? round(s.pace[s.pace.length - 1].bytes_per_s / MB) : null, s.pace.length ? round(Math.min(...s.pace.map((p) => p.bytes_per_s)) / MB) : null,
+        l.asked, l.median_ms, l.p95_ms, l.max_ms, sum.saves, round(sum.brought_bytes / MB), round(sum.brought_bytes_max / MB), sum.write_ms_max, sum.write_ms_per_mb, round(sum.rewritten_bytes / MB),
+        median(s.saves_of_a_rename.map((r) => r.write_ms)), s.saves_of_a_rename.length ? Math.max(...s.saves_of_a_rename.map((r) => r.write_ms)) : null,
+        round(s.store_bytes / MB), s.server_peak_memory_mb]]));
+  }
+  for (const s of result.restore || []) {
+    const tabs = (pick) => s.runs.flatMap((r) => r.tabs.filter(pick).map((t) => t.attach_to_painted_ms));
+    const big = (t) => t.name === "full screen";
+    parts.push(`restore: ${s.scenario} (${s.runs.length} runs)\n` + table(
+      ["history MB", "spawn to list: median", "max", "(restore)", "tab of lines, attach to painted: median", "max", "full-screen tab: median", "max", "its replay KiB", "peak MB"],
+      [[round(s.history_bytes / MB), med(s.runs, "spawn_to_list_ms"), Math.max(...s.runs.map((r) => r.spawn_to_list_ms)), med(s.runs, "startup.restore_ms"),
+        median(tabs((t) => !big(t))), Math.max(...tabs((t) => !big(t))), median(tabs(big)), Math.max(...tabs(big)),
+        round(median(s.runs.flatMap((r) => r.tabs.filter(big).map((t) => t.replay_bytes))) / 1024), med(s.runs, "peak_memory_mb")]]));
+  }
   return parts.join("\n\n");
 }
 
@@ -566,7 +717,7 @@ async function main() {
   const result = {
     measured_at: new Date().toISOString(), runs: opt.runs,
     environment: { os: `${os.type()} ${os.release()} ${os.arch()}`, cpu: os.cpus()[0].model.trim(), cores: os.cpus().length, memory_gb: Math.round(os.totalmem() / 1073741824), node: process.version, server: version, server_program: path.basename(path.dirname(program)) },
-    startup: [], replay: [],
+    startup: [], replay: [], printing: [], restore: [],
   };
   // Kept after every scenario: a run that is cut short leaves what it took.
   const save = () => { if (opt.out) fs.writeFileSync(opt.out, JSON.stringify(result, null, 2) + "\n"); };
@@ -578,6 +729,25 @@ async function main() {
     const need = Math.max(...sizes) * MB * 1.4 * 5 + 2 * 1024 * MB;
     const free = freeBytes(work);
     if (free !== null && free < need) throw new Error(`not enough free space in ${work}: ${Math.round(free / MB)} MB, and about ${Math.round(need / MB)} MB may be needed`);
+    if (opt.what === "acceptance") {
+      const { chromium } = require("@playwright/test");
+      const browser = await chromium.launch({ channel: process.env.PW_CHANNEL || "chrome", headless: !opt.headed });
+      result.environment.browser = `${browser.browserType().name()} ${browser.version()}${opt.headed ? "" : " (headless)"}`;
+      try {
+        for (const mb of opt.printSizes || [30, 100]) {
+          process.stderr.write(`printing: ${mb} MB\n`);
+          result.printing.push(await measurePrinting(program, work, mb, opt.printMinutes * 60000));
+          save();
+        }
+        if (opt.restoreAlt !== 0) {
+          process.stderr.write("restore: 8 tabs\n");
+          result.restore.push(await measureRestore(program, work, browser, opt.restoreAlt || 30, opt.runs));
+          save();
+        }
+      } finally {
+        await browser.close();
+      }
+    } else {
     if (opt.what !== "replay") {
       for (const scenario of startupScenarios(sizes)) {
         process.stderr.write(`startup: ${scenario.name}\n`);
@@ -603,6 +773,7 @@ async function main() {
       } finally {
         await browser.close();
       }
+    }
     }
   } finally {
     if (!opt.keep) fs.rmSync(work, { recursive: true, force: true });
