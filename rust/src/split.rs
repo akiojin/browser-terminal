@@ -857,24 +857,86 @@ mod tests {
         assert_eq!(fs::metadata(dir.history("open-a.log")).unwrap().len(), 16 + 16);
     }
 
+    /// Issue #140: the file is the whole history. What memory no longer
+    /// keeps of it stays in the file, however much that is.
     #[test]
-    fn a_file_with_much_in_front_of_the_history_is_written_anew() {
+    fn a_file_keeps_what_was_cut_off_the_history() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        let big = vec![b'x'; 2 * DEAD_BYTES as usize];
+        let big: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| b'a' + (i % 23) as u8).collect();
         w.save(&Snapshot { open: vec![open("a", 0, 0, &big)], past: vec![] }).unwrap();
         let cut = big.len() as u64 - 100;
         let saved = w.save(&Snapshot { open: vec![open("a", cut, big.len() as u64, b"tail")], past: vec![] }).unwrap();
-        assert_eq!((saved.appended, saved.rewritten, saved.rewritten_bytes), (1, 1, 104));
-        assert_eq!(fs::metadata(dir.history("open-a.log")).unwrap().len(), 16 + 104);
+        assert_eq!((saved.appended, saved.rewritten, saved.rewritten_bytes), (1, 0, 0));
+        let whole = [&big[..], b"tail"].concat();
+        assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], whole[..], "the file is not the whole history");
+        // What is read at a start is what memory kept: from the cut.
         let read = dir.read();
-        assert_eq!(read.plan.sessions[0].scrollback.len(), 104);
-        assert!(read.plan.sessions[0].scrollback.ends_with(b"xtail"));
+        assert_eq!(read.plan.sessions[0].scrollback, whole[cut as usize..]);
         assert_eq!(read.on_disk[0].start, cut);
-        // And the save after that appends to the new file.
-        let saved = w.save(&Snapshot { open: vec![open("a", cut, big.len() as u64 + 4, b"!")], past: vec![] }).unwrap();
+        // The index says both: what the file holds, and what is read.
+        let index: serde_json::Value = serde_json::from_slice(&fs::read(index_path(&dir.store())).unwrap()).unwrap();
+        let history = &index["sessions"][0]["history"];
+        assert_eq!((history["from"].as_u64(), history["start"].as_u64(), history["end"].as_u64()), (Some(0), Some(cut), Some(whole.len() as u64)), "{history}");
+        // A writer that starts on the file goes on appending to it.
+        let (mut w, _) = writer(&dir);
+        let saved = w.save(&Snapshot { open: vec![open("a", cut + 50, whole.len() as u64, b"!")], past: vec![] }).unwrap();
         assert_eq!((saved.appended, saved.rewritten), (1, 0));
-        assert!(dir.read().plan.sessions[0].scrollback.ends_with(b"xtail!"));
+        assert_eq!(fs::read(dir.history("open-a.log")).unwrap().len(), 16 + whole.len() + 1);
+    }
+
+    /// A save that brings all that memory holds (the first one after a
+    /// start, or one that was asked to) finds the file holding more, in
+    /// front: it appends what the file does not have, and cuts nothing.
+    #[test]
+    fn a_save_that_brings_everything_adds_to_the_file_what_it_does_not_hold() {
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
+        for mut w in [w, writer(&dir).0] {
+            let saved = w.save(&Snapshot { open: vec![open("a", 6, 6, b"6789abc")], past: vec![] }).unwrap();
+            assert_eq!(saved.rewritten, 0, "{saved:?}");
+            assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789abc"[..]);
+            let read = dir.read();
+            assert_eq!((read.plan.sessions[0].scrollback.as_slice(), read.on_disk[0].start), (&b"6789abc"[..], 6));
+        }
+    }
+
+    /// What is brought begins behind the file's end, with nothing to
+    /// bridge the two (a history that could not be written for a while):
+    /// the file is kept as an earlier piece of the history, under a name
+    /// that says what it holds, and the index names it. No later save
+    /// removes it.
+    #[test]
+    fn a_history_that_cannot_be_joined_to_its_file_keeps_the_file_as_an_earlier_piece() {
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { open: vec![open("a", 50, 50, b"later")], past: vec![] }).unwrap();
+        let earlier = "open-a.0-10.log";
+        assert_eq!(fs::read(dir.history(earlier)).unwrap()[16..], b"0123456789"[..]);
+        assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"later"[..]);
+        let index: serde_json::Value = serde_json::from_slice(&fs::read(index_path(&dir.store())).unwrap()).unwrap();
+        let history = &index["sessions"][0]["history"];
+        assert_eq!(history["earlier"], serde_json::json!([{ "file": earlier, "from": 0, "end": 10 }]), "{history}");
+        assert_eq!((history["from"].as_u64(), history["start"].as_u64(), history["end"].as_u64()), (Some(50), Some(50), Some(55)));
+        // Saves go by — also those of a writer that starts on the files —
+        // and the piece stays, named.
+        for mut w in [w, writer(&dir).0] {
+            for n in 0..3u64 {
+                w.save(&Snapshot { open: vec![open("a", 50, 55 + n, b"")], past: vec![] }).unwrap();
+                w.save(&Snapshot { open: vec![open("a", 50, 55, b"")], past: vec![] }).unwrap();
+            }
+            assert!(dir.history(earlier).is_file());
+            let index: serde_json::Value = serde_json::from_slice(&fs::read(index_path(&dir.store())).unwrap()).unwrap();
+            assert_eq!(index["sessions"][0]["history"]["earlier"][0]["file"], earlier);
+        }
+        // Until the session is gone: its pieces go with its file.
+        let (mut w, _) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("a", 50, 55, b"")], past: vec![] }).unwrap();
+        w.save(&Snapshot { open: vec![], past: vec![] }).unwrap();
+        w.save(&Snapshot { open: vec![], past: vec![] }).unwrap();
+        assert_eq!(dir.names(), Vec::<String>::new());
     }
 
     #[test]
