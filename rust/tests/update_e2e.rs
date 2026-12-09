@@ -193,6 +193,13 @@ impl Releases {
 
     /// Publish `version` as the latest release. Returns the binary's hash.
     fn publish(&self, version: &str, wrong: Wrong) -> String {
+        self.publish_with_store_format(version, wrong, browser_terminal::update::manifest::STORE_FORMAT)
+    }
+
+    /// [`Releases::publish`], of a version whose store has the format
+    /// `store_format` (the product under test writes
+    /// `manifest::STORE_FORMAT`: one more is a store it cannot read).
+    fn publish_with_store_format(&self, version: &str, wrong: Wrong, store_format: u64) -> String {
         let binary = versioned(version);
         let sha256 = sha256_hex(&binary);
         let exe = format!("browser-terminal-{version}-{TARGET}{EXE}");
@@ -201,7 +208,7 @@ impl Releases {
             "product": "browser-terminal",
             "version": version,
             "commit": "0123456789abcdef0123456789abcdef01234567",
-            "store_format": 1,
+            "store_format": store_format,
             "min_update_from": "0.5.0-rc.1",
             "launcher_compat": 1,
             "artifacts": [{ "name": exe, "os": std::env::consts::OS, "arch": TARGET.split('-').next().unwrap(), "target": TARGET, "size": binary.len(), "sha256": sha256 }],
@@ -1903,6 +1910,91 @@ candidate: {}", host.output(), world.trial_log());
     // be staged into again.
     let first = world.post("/update/apply", json!({})).json().unwrap();
     assert_eq!(first["state"], "confirm", "{first}");
+}
+
+const NO_WAY_BACK: &str = "After this update the previous version cannot read the sessions any more: there is no way back with the sessions intact.";
+
+/// BT-002 FR-15, BT-006 FR-19 (2026-12-09): an update that raises the
+/// store's format is not applied on the normal way without the consent to
+/// exactly that — not by the command line, not by a request, with a notice
+/// or without sessions to announce it to — and nothing is ended. With the
+/// consent it is applied.
+#[test]
+fn an_update_that_raises_the_store_format_needs_the_consent_on_the_normal_way() {
+    let world = World::new();
+    let (_host, before) = world.host_with_two_tabs(&[]);
+    let pid = world.who().unwrap().1;
+    world.releases.publish_with_store_format("0.5.1", Wrong::Nothing, browser_terminal::update::manifest::STORE_FORMAT + 1);
+
+    let untouched = |what: &str| {
+        assert_eq!(world.who(), Some((OLD.to_string(), pid)), "{what}");
+        assert_eq!(world.sessions(), before, "{what}");
+        assert_eq!(world.selection(), (Slot::A, None), "{what}");
+    };
+    let cli = world.cli(&["apply"], &[]);
+    let said = format!("{}\n{}", String::from_utf8_lossy(&cli.stdout), String::from_utf8_lossy(&cli.stderr));
+    assert_eq!(cli.status.code(), Some(3), "{said}");
+    assert!(said.contains("v0.5.1 is staged and not applied.") && said.contains(NO_WAY_BACK) && said.contains("Applying needs --accept-store-format."), "{said}");
+    untouched("apply");
+    let answer = world.post("/update/apply", json!({ "mode": "apply" })).json().unwrap();
+    assert_eq!((answer["state"].as_str(), answer["fallback_stops"].as_bool()), (Some("needs_consent"), Some(true)), "{answer}");
+    // Confirming first: the ticket alone does not go on either.
+    let confirm = world.post("/update/apply", json!({})).json().unwrap();
+    assert_eq!((confirm["state"].as_str(), confirm["fallback_stops"].as_bool()), (Some("confirm"), Some(true)), "{confirm}");
+    let again = world.post("/update/apply", json!({ "version": "0.5.1", "ticket": confirm["ticket"]["token"] })).json().unwrap();
+    assert_eq!(again["state"], "confirm", "{again}");
+    untouched("the ticket without the consent");
+    assert_eq!(world.shell_starts(), 2, "a shell was ended and started again");
+
+    let cli = world.cli(&["apply", "--accept-store-format"], &[]);
+    let said = format!("{}\n{}", String::from_utf8_lossy(&cli.stdout), String::from_utf8_lossy(&cli.stderr));
+    assert_eq!(cli.status.code(), Some(0), "{said}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+}
+
+/// The same update on the forced way (`--now`; 2026-12-09, Issue #124):
+/// asking for it to be applied at once is the consent. It is applied
+/// without `--accept-store-format` — and it is said, to whoever asked and
+/// in what the product prints, that there is no way back with the
+/// sessions intact, and that this was not asked.
+#[test]
+fn an_update_that_raises_the_store_format_is_applied_at_once_on_the_forced_way_and_says_so() {
+    let world = World::new();
+    let (host, before) = world.host_with_two_tabs(&[]);
+    world.releases.publish_with_store_format("0.5.1", Wrong::Nothing, browser_terminal::update::manifest::STORE_FORMAT + 1);
+
+    let cli = world.cli(&["apply", "--now"], &[]);
+    let said = format!("{}\n{}", String::from_utf8_lossy(&cli.stdout), String::from_utf8_lossy(&cli.stderr));
+    assert_eq!(cli.status.code(), Some(0), "{said}");
+    assert!(said.contains("updating to v0.5.1"), "{said}");
+    assert!(said.contains(NO_WAY_BACK), "it is not said that there is no way back: {said}");
+    assert!(said.contains("--now") && said.contains("--accept-store-format was not asked for"), "{said}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.headline(), "updated to 0.5.1");
+    assert!(
+        host.output().contains("update: v0.5.1 raises the store's format: the version before cannot read the sessions any more. Applied at once, as asked: the consent was not asked for"),
+        "{}",
+        host.output()
+    );
+}
+
+/// The forced way as a request (the tray's "at once" item makes the same
+/// one): `{"mode": "now"}` without `accept_store_format`.
+#[test]
+fn the_forced_request_says_that_the_consent_was_implied() {
+    let world = World::new();
+    let (_host, before) = world.host_with_two_tabs(&[]);
+    world.releases.publish_with_store_format("0.5.1", Wrong::Nothing, browser_terminal::update::manifest::STORE_FORMAT + 1);
+    let reply = world.post("/update/apply", json!({ "mode": "now" }));
+    let answer = reply.json().unwrap();
+    assert_eq!((reply.status, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    assert_eq!((answer["fallback_stops"].as_bool(), answer["store_format_consent"].as_str()), (Some(true), Some("implied")), "{answer}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.sessions(), before);
 }
 
 /// What of the store (BT-003 FR-43) a final save cannot write.
