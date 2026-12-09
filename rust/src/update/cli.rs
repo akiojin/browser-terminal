@@ -14,7 +14,9 @@
 //!   [`EXIT_CONFIRM`]; nothing was ended. `update apply --end-sessions
 //!   <ticket>` then goes on if the sessions are still the ones listed.
 //! * `--accept-store-format` — the consent an update needs after which the
-//!   previous version cannot read the sessions any more.
+//!   previous version cannot read the sessions any more. `--now` does not
+//!   need it: asking for the update at once is that consent, and what was
+//!   not asked is said (BT-002 FR-15, version 3).
 //! * `--config <path>` — the config of the product to ask.
 //!
 //! With no product running, `apply` stages the new version and stops
@@ -37,6 +39,8 @@ pub const EXIT_CONFIRM: i32 = 3;
 /// The update was not applied.
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
+
+const NO_WAY_BACK: &str = "After this update the previous version cannot read the sessions any more: there is no way back with the sessions intact.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Verb {
@@ -121,10 +125,16 @@ fn report(verb: &Verb, status: u16, answer: &Value, own_session: Option<&str>) -
         (_, "up_to_date") => (vec![format!("v{version} is up to date")], 0),
         (_, "available") => (vec![format!("v{version} is available")], 0),
         (_, "refused") => (vec![format!("v{version} is not applied: {error}")], EXIT_FAILED),
-        (_, "handing_over") => (
-            vec![format!("updating to v{version}: the sessions are saved and the new version is taking over; the open tabs come back as open tabs")],
-            0,
-        ),
+        (_, "handing_over") => {
+            let mut lines = vec![format!("updating to v{version}: the sessions are saved and the new version is taking over; the open tabs come back as open tabs")];
+            // The forced way where the store's format goes up (BT-002
+            // FR-15, version 3): not asked, and said.
+            if is_true(answer, "fallback_stops") && text(answer, "store_format_consent") == "implied" {
+                lines.push(NO_WAY_BACK.to_string());
+                lines.push("It is applied at once, as asked (--now): --accept-store-format was not asked for.".to_string());
+            }
+            (lines, 0)
+        }
         (_, "announced") => {
             let seconds = answer.get("seconds").and_then(Value::as_u64).unwrap_or_default();
             let busy: Vec<&Value> = answer.get("busy").and_then(Value::as_array).into_iter().flatten().collect();
@@ -147,7 +157,7 @@ fn report(verb: &Verb, status: u16, answer: &Value, own_session: Option<&str>) -
         (_, "needs_consent") => (
             vec![
                 format!("v{version} is staged and not applied."),
-                "After this update the previous version cannot read the sessions any more: there is no way back with the sessions intact.".to_string(),
+                NO_WAY_BACK.to_string(),
                 "Applying needs --accept-store-format.".to_string(),
             ],
             EXIT_CONFIRM,
@@ -173,10 +183,7 @@ fn report(verb: &Verb, status: u16, answer: &Value, own_session: Option<&str>) -
             }
             let mut go_on = format!("browser-terminal update apply --end-sessions {}", text(&ticket, "token"));
             if is_true(answer, "fallback_stops") {
-                lines.push(
-                    "After this update the previous version cannot read the sessions any more: there is no way back with the sessions intact."
-                        .to_string(),
-                );
+                lines.push(NO_WAY_BACK.to_string());
                 lines.push("Applying needs --accept-store-format.".to_string());
                 go_on.push_str(" --accept-store-format");
             }
@@ -368,6 +375,13 @@ mod tests {
         );
         assert_eq!(line(Verb::Cancel, json!({ "state": "nothing_announced" })), ("no update is announced: there is nothing to cancel".into(), 0));
         assert_eq!(line(Verb::Cancel, json!({ "state": "busy", "error": "an update is already being applied" })).1, EXIT_FAILED);
+        // BT-002 FR-15, version 3: at once, the consent is not asked for —
+        // and that is said. Where the format stays, nothing is added.
+        let (said, code) = line(Verb::Apply, json!({ "state": "handing_over", "version": "0.5.2", "fallback_stops": true, "store_format_consent": "implied" }));
+        assert!(said.contains("there is no way back with the sessions intact") && said.contains("--accept-store-format was not asked for"), "{said}");
+        assert_eq!(code, 0);
+        let (said, _) = line(Verb::Apply, json!({ "state": "handing_over", "version": "0.5.2" }));
+        assert!(!said.contains("no way back") && !said.contains("accept-store-format"), "{said}");
         // BT-002 FR-15: the consent that is about the way back stays.
         let (said, code) = line(Verb::Apply, json!({ "state": "needs_consent", "version": "0.5.2", "fallback_stops": true }));
         assert!(said.contains("there is no way back with the sessions intact") && said.contains("--accept-store-format"), "{said}");

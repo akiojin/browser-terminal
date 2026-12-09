@@ -759,9 +759,14 @@ id and name, a fresh shell, the history from the store.
   sessions with a ticket, and `--end-sessions <ticket>` goes on only while
   the set of sessions is the one the ticket was given for.
 
-Whichever way, an update after which the previous version cannot read the
-sessions any more needs `--accept-store-format` (the tray does not apply
-such an update). With no product running, `apply` stages the new version
+An update after which the previous version cannot read the sessions any
+more (the store's format goes up) needs `--accept-store-format` on the
+normal ways — `apply`, with a notice or without, and `--confirm` /
+`--end-sessions`; the tray's update item does not apply it and says which
+command does. `--now` (and the tray's `Update now, without notice`) is the
+forced way: asking for it is that consent. The update is applied, and the
+command and the product's log say that there is no way back with the
+sessions intact and that this was not asked. With no product running, `apply` stages the new version
 into a free slot and stops — nothing is started, nothing is selected.
 Exit codes: 0 done, announced or nothing to do, 1 not applied, 2 usage,
 3 a confirmation or a consent is needed.
@@ -771,7 +776,7 @@ Exit codes: 0 done, announced or nothing to do, 1 not applied, 2 usage,
 | `GET /update/status` | this version, and how the last update went (the record's headline) |
 | `POST /update/check` | what the channel offers; changes nothing |
 | `POST /update/apply` `{mode: "apply", own_session?, accept_store_format?}` | check, verify, stage, apply: 202 `handing_over` — or `announced` (`seconds`, `busy`: the sessions in which something runs) — or `needs_consent`; `up_to_date`, `refused`, `failed`, `busy`, `error` otherwise |
-| `POST /update/apply` `{mode: "now", accept_store_format?}` | the same, without the notice |
+| `POST /update/apply` `{mode: "now"}` | the same, without the notice — and without the consent: where the store's format goes up the answer holds `fallback_stops: true` and `store_format_consent: "implied"` |
 | `POST /update/cancel` | `cancelled` (with the version) or `nothing_announced`; 409 `busy` once the update is being applied |
 | `POST /update/apply` `{}` | check, verify, stage; answers `confirm` with the ticket — the confirmation, for whoever asks for one |
 | `POST /update/apply` `{version, ticket, accept_store_format?}` | 202 `handing_over` — or `confirm` again with `changed: true` when the ticket is old |
