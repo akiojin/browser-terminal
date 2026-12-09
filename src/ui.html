@@ -212,6 +212,29 @@
   #sbthumb { position: absolute; right: 2px; width: 6px; border-radius: 3px;
              background: #39424f; opacity: 0; transition: opacity 0.2s; }
   #termwrap.scrolled #sbthumb, #sbtrack:hover #sbthumb, #sbtrack.dragging #sbthumb { opacity: 0.9; }
+  /* The search (BT-009 FR-12): a field over the terminal's top right
+     corner — the terminal keeps its size, so the program is not resized —
+     and marks over the cells of what was found. The marks are boxes, not
+     text: nothing of them is selected, copied or put into the image. */
+  #findbar { position: absolute; top: 6px; right: 20px; z-index: 7; display: flex; align-items: center; gap: 4px;
+             max-width: calc(100% - 28px); padding: 4px 6px; background: var(--panel); color: var(--muted);
+             border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+             font-size: 12.5px; cursor: default; }
+  #findbar[hidden] { display: none; }
+  #findq { font: inherit; flex: 1 1 16em; width: 16em; min-width: 5em; background: var(--btn-bg); color: var(--text);
+           border: 1px solid var(--btn-border); border-radius: 4px; padding: 3px 6px; }
+  #findq:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #findcount { flex: none; min-width: 5.5em; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #findbar.none #findq { border-color: var(--err-border); }
+  #findbar.none #findcount { color: var(--err-text); }
+  #findbar button { flex: none; padding: 2px 7px; min-width: 2.1em; }
+  #findcase[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+  #findmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none;
+               user-select: none; -webkit-user-select: none; }
+  #findmarks .fmark { position: absolute; background: rgba(210, 153, 34, 0.38); box-shadow: inset 0 0 0 1px rgba(210, 153, 34, 0.6); }
+  #findmarks .fmark.cur { background: rgba(255, 140, 0, 0.6); box-shadow: inset 0 0 0 1.5px #ffd08a; }
+  /* The small loading note has the same corner: it goes below the field. */
+  #termwrap.finding #loading.compact { top: 46px; }
   /* The loading display (Issue #119): over the terminal until the screen
      of the session asked for is on show. Over an empty screen it takes
      the whole area; over a screen that is there already (kept from the
@@ -294,6 +317,7 @@
     <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
     <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
     <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
+    <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
   </div>
 </header>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
@@ -308,6 +332,16 @@
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="term"></div>
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
+  <div id="findmarks" aria-hidden="true"></div>
+  <div id="findbar" role="search" hidden>
+    <input id="findq" type="text" aria-label="Find in the history and on the screen" placeholder="Find" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+           title="Enter: the match before (older). Shift+Enter: the match after (newer). Esc: close.">
+    <span id="findcount" role="status" aria-live="polite"></span>
+    <button id="findcase" title="Match the case of letters" aria-label="Match the case of letters" aria-pressed="false">Aa</button>
+    <button id="findprev" title="The match before, older (Enter)" aria-label="The match before">&#8593;</button>
+    <button id="findnext" title="The match after, newer (Shift+Enter)" aria-label="The match after">&#8595;</button>
+    <button id="findclose" title="Close the search (Esc)" aria-label="Close the search">×</button>
+  </div>
   <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
             aria-label="terminal input"></textarea>
   <div id="preedit" aria-hidden="true"></div>
@@ -484,6 +518,11 @@ class TermCore {
     this.lastCellRow = null;     // row array holding lastCell
     this.lastChar = null;
     this.sbAdded = 0;            // lines pushed to scrollback since last read
+    // The history's first line, counted from the session's first line:
+    // how many lines went at the limit. A line's number (sbDropped + its
+    // index) stays the same while the history grows and is cut.
+    this.sbDropped = 0;
+    this.sbEpoch = (this.sbEpoch || 0) + 1; // changes when the history is thrown away
     this.replayGuard = false;    // a restored replay is being fed: full clears preserve first
   }
 
@@ -564,6 +603,8 @@ class TermCore {
     const norm = (g) => g.map(row => {
       const nr = new Array(cols);
       for (let i = 0; i < cols; i++) nr[i] = i < row.length ? row[i] : { t: " ", w: 1, s: TC_DEF_STYLE };
+      // (A row cut off by a narrower screen has lost its end: it no longer goes on.)
+      if (row.wrapped && row.wrapped <= cols) { nr.wrapped = row.wrapped; nr.wrapPad = row.wrapPad; }
       return nr;
     });
     // The history is left as it is: its rows are read up to the screen's
@@ -632,7 +673,9 @@ class TermCore {
     // move). A small limit is exact.
     if (this.scrollback.length > this.scrollbackLimit) {
       const batch = Math.min(256, this.scrollbackLimit >> 3);
-      this.scrollback.splice(0, this.scrollback.length - this.scrollbackLimit + batch);
+      const gone = this.scrollback.length - this.scrollbackLimit + batch;
+      this.scrollback.splice(0, gone);
+      this.sbDropped += gone;
     }
   }
 
@@ -738,6 +781,7 @@ class TermCore {
 
   clearView() { // local "Clear" button: drop scrollback, blank the screen
     this.scrollback = [];
+    this.sbDropped = 0; this.sbEpoch++;
     this.grid = this.blankGrid();
     if (this.altGrid) this.altGrid = this.blankGrid();
     this.cx = 0; this.cy = 0; this.wrapPending = false;
@@ -792,7 +836,12 @@ class TermCore {
       }
       return;
     }
+    // A row whose text goes on in the next one says so (`wrapped`: the
+    // width it was wrapped at), for the search, which reads the two as
+    // one line. Nothing else reads it.
     if (this.wrapPending) {
+      const full = this.grid[this.cy];
+      full.wrapped = this.cols; full.wrapPad = 0;
       this.cx = 0; this.index(); this.wrapPending = false;
     }
     if (this.cx + width > this.cols) { // wide char that does not fit: wrap first
@@ -801,6 +850,7 @@ class TermCore {
         lastRow[this.cols - 2] = { t: " ", w: 1, s: this.style };
       lastRow[this.cols - 1] = { t: " ", w: 1, s: this.style };
       this.touchRowArr(lastRow);
+      lastRow.wrapped = this.cols; lastRow.wrapPad = 1; // its last cell is no text: the character went on
       this.cx = 0; this.index();
     }
     const row = this.grid[this.cy];
@@ -854,6 +904,7 @@ class TermCore {
     if (x0 > 0 && row[x0] && row[x0].w === 0) x0--;
     if (x1 < this.cols - 1 && row[x1] && row[x1].w === 2) x1++;
     for (let x = x0; x <= x1 && x < this.cols; x++) row[x] = { t: " ", w: 1, s: es };
+    if (x1 >= this.cols - 1) row.wrapped = 0; // its end is erased: it no longer goes on in the next row
     this.touchRowArr(row);
   }
 
@@ -937,7 +988,7 @@ class TermCore {
           if (this.replayGuard && !this.altActive) this.preserveGrid();
           for (let y = 0; y < this.rows; y++) this.eraseCells(y, 0, this.cols - 1);
         }
-        else if (mode === 3) { this.scrollback = []; }
+        else if (mode === 3) { this.scrollback = []; this.sbDropped = 0; this.sbEpoch++; }
         break;
       }
       case "K": {
@@ -1162,6 +1213,187 @@ class TermCore {
         }
       }
     }
+  }
+}
+// ---------------------------------------------------------------------------
+// TermFind: the product's search over the lines a screen holds (BT-009
+// FR-12). Plain text; no DOM.
+//
+// What is searched: every row of the history and of the screen, as the
+// page would show it (a row is read up to the screen's width). A row that
+// was wrapped and the row it goes on in are one line, and a match may lie
+// across the wrap; a match never goes over the end of a line.
+//
+// A match is kept as the line it starts on and the cell it starts in. The
+// line is counted from the session's first line (TermCore.sbDropped + the
+// row's index), so it is the same line while output arrives and while the
+// oldest lines go at the limit. The history's rows do not change once
+// they are there: they are read once, and an update reads the new rows and
+// the screen only.
+// ---------------------------------------------------------------------------
+const TC_FIND_JOIN_MAX = 200; // rows read as one line at the most (a longer line is read in pieces)
+function tcFindJoins(row, cols) { // does this row's line go on in the next row?
+  return typeof row.wrapped === "number" && row.wrapped > 0 && row.wrapped <= cols;
+}
+class TermFind {
+  constructor() {
+    this.needle = "";
+    this.exact = false;  // letters match only in their own case
+    this.scanned = 0;    // rows read so far (how much work it was)
+    this.forget();
+  }
+  forget() {
+    this.term = null; this.cols = 0; this.epoch = 0;
+    this.lines = []; this.xs = []; // the matches, in order: line, cell
+    this.first = 0;     // the first line that was read
+    this.done = 0;      // lines before this one are read and will not change
+    this.settled = 0;   // ... and these many matches are theirs
+  }
+  set(needle, exact) {
+    needle = String(needle == null ? "" : needle);
+    exact = !!exact;
+    if (needle === this.needle && exact === this.exact) return false;
+    this.needle = needle; this.exact = exact;
+    this.forget();
+    return true;
+  }
+  get count() { return this.lines.length; }
+  at(i) { return i >= 0 && i < this.lines.length ? { line: this.lines[i], x: this.xs[i] } : null; }
+  // The last match at or before the place (line, cell); -1: none.
+  lastAtOrBefore(line, x) {
+    let lo = 0, hi = this.lines.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.lines[mid] < line || (this.lines[mid] === line && this.xs[mid] <= x)) lo = mid + 1; else hi = mid;
+    }
+    return lo - 1;
+  }
+  indexOf(line, x) {
+    const i = this.lastAtOrBefore(line, x);
+    return i >= 0 && this.lines[i] === line && this.xs[i] === x ? i : -1;
+  }
+  // The text of the line made of `rows` (each but the last goes on in the
+  // next), and where each row's text begins in it.
+  lineText(rows, cols, fold) {
+    let s = "";
+    const starts = new Array(rows.length);
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      starts[r] = s.length;
+      const joined = r < rows.length - 1;
+      // A row that goes on is read to the width it was wrapped at, less
+      // the cell a wide character left over; the last row to the screen's.
+      const width = joined ? row.wrapped - (row.wrapPad || 0) : cols;
+      const n = Math.min(row.length, width);
+      for (let x = 0; x < n; x++) { const c = row[x]; if (c.w !== 0) s += fold ? c.t.toLowerCase() : c.t; }
+      // (The history keeps a row without the blanks at its end; at a wrap they are text.)
+      if (joined) for (let x = row.length; x < width; x++) s += " ";
+    }
+    return { s, starts };
+  }
+  // The cell at which the text unit `off` of `row`'s text lies (`end`:
+  // the cell after the unit before it).
+  cellAt(row, off, fold, end) {
+    let acc = 0, x = 0;
+    for (; x < row.length; x++) {
+      const c = row[x];
+      if (c.w === 0) continue;
+      const len = (fold ? c.t.toLowerCase() : c.t).length;
+      if (end ? acc + len >= off : acc + len > off) return end ? x + c.w : x;
+      acc += len;
+    }
+    return x + (off - acc); // in the blanks the history left out
+  }
+  // The matches in one line: fn(rowIndex, cell, startUnit, endUnit, text).
+  eachMatch(rows, cols, fn) {
+    const needle = this.exact ? this.needle : this.needle.toLowerCase();
+    if (!needle) return;
+    // Letters are folded on the whole line at once; where that changes
+    // the length of the text (a few letters do), cell by cell.
+    let text = this.lineText(rows, cols, false), fold = false;
+    if (!this.exact) {
+      const lower = text.s.toLowerCase();
+      if (lower.length === text.s.length) text = { s: lower, starts: text.starts };
+      else { text = this.lineText(rows, cols, true); fold = true; }
+    }
+    let at = text.s.indexOf(needle);
+    while (at >= 0) {
+      let r = text.starts.length - 1;
+      while (r > 0 && text.starts[r] > at) r--;
+      fn(r, this.cellAt(rows[r], at - text.starts[r], fold, false), at, at + needle.length, text, fold);
+      at = text.s.indexOf(needle, at + needle.length);
+    }
+  }
+  // The rows of the line that begins at index `i` (over history + screen).
+  lineAt(term, i, total) {
+    const sb = term.scrollback, n = sb.length;
+    const rows = [i < n ? sb[i] : term.grid[i - n]];
+    while (i + rows.length < total && rows.length < TC_FIND_JOIN_MAX && tcFindJoins(rows[rows.length - 1], term.cols)) {
+      const j = i + rows.length;
+      rows.push(j < n ? sb[j] : term.grid[j - n]);
+    }
+    return rows;
+  }
+  // Bring the matches up to date with `term`.
+  update(term) {
+    const n = term.scrollback.length, total = n + term.grid.length, base = term.sbDropped;
+    if (term !== this.term || term.cols !== this.cols || term.sbEpoch !== this.epoch || base < this.first || this.done > base + n) {
+      const needle = this.needle, exact = this.exact;
+      this.forget();
+      this.needle = needle; this.exact = exact;
+      this.term = term; this.cols = term.cols; this.epoch = term.sbEpoch;
+      this.first = base; this.done = base;
+    }
+    // What was found on the screen (and on a line still going on) last time is found again below.
+    this.lines.length = this.settled; this.xs.length = this.settled;
+    if (!this.needle) return;
+    // The oldest lines went: their matches go.
+    if (base > this.first) {
+      const gone = this.lastAtOrBefore(base, -1) + 1;
+      if (gone > 0) { this.lines.splice(0, gone); this.xs.splice(0, gone); this.settled -= gone; }
+      this.first = base;
+      if (this.done < base) this.done = base;
+    }
+    let i = this.done - base;
+    while (i < total) {
+      const rows = this.lineAt(term, i, total);
+      const line = base + i;
+      this.scanned += rows.length;
+      this.eachMatch(rows, term.cols, (r, x) => { this.lines.push(line + r); this.xs.push(x); });
+      i += rows.length;
+      // A line that lies in the history, whole: read for good.
+      if (i <= n && this.done === line) { this.done = base + i; this.settled = this.lines.length; }
+    }
+  }
+  // What to mark on the `count` lines from `from`: { line, x0, x1, cur }
+  // for every row a match lies on (x1: the cell after its last).
+  marks(term, from, count, cur) {
+    const out = [];
+    if (!this.needle) return out;
+    const n = term.scrollback.length, total = n + term.grid.length, base = term.sbDropped;
+    let i = Math.max(0, from - base);
+    const end = Math.min(total, from - base + count);
+    // The line the first row belongs to may begin above it.
+    for (let back = 0; i > 0 && back < TC_FIND_JOIN_MAX; back++) {
+      const above = i - 1 < n ? term.scrollback[i - 1] : term.grid[i - 1 - n];
+      if (!tcFindJoins(above, term.cols)) break;
+      i--;
+    }
+    while (i < end) {
+      const rows = this.lineAt(term, i, total);
+      const line = base + i;
+      this.eachMatch(rows, term.cols, (r, x, a, b, text, fold) => {
+        const isCur = !!cur && cur.line === line + r && cur.x === x;
+        for (let q = r; q < rows.length && text.starts[q] < b; q++) {
+          const rowEnd = q + 1 < rows.length ? text.starts[q + 1] : text.s.length;
+          const x0 = q === r ? x : 0;
+          const x1 = this.cellAt(rows[q], Math.min(b, rowEnd) - text.starts[q], fold, true);
+          if (line + q >= from && line + q < from + count && x1 > x0) out.push({ line: line + q, x0, x1, cur: isCur });
+        }
+      });
+      i += rows.length;
+    }
+    return out;
   }
 }
 /* === TERM-CORE-END === */
@@ -1855,6 +2087,158 @@ let charW = 8, lineH = 20;
 let termPadL = 0, termPadT = 0; // #term padding, cached by measure() for render()
 let wrapHCache = 0;             // termwrap height, cached by measure() for render()
 
+// --- the search (Issue #140 B1; BT-009 FR-12) --------------------------------
+// The field is open or closed for the page, not for a tab: another tab
+// is searched for the same text. What is found is TermFind's (above);
+// here are the field, the current match, the marks and the view.
+const findBar = document.getElementById("findbar");
+const findQ = document.getElementById("findq");
+const findCountEl = document.getElementById("findcount");
+const findMarksEl = document.getElementById("findmarks");
+const finder = new TermFind();
+let findOpen = false;
+let findExact = false;  // letters match only in their own case
+let findCur = null;     // the current match: { line, x } (TermFind's line numbers)
+let findTerm = null;    // the screen findCur is a place on
+const FIND_MARKS_MAX = 4000; // marks painted at the most (a text that is everywhere on a large screen)
+function settleView() {
+  // Lines that reached the history since the last paint: a view scrolled
+  // up moves with them, as the paint would move it (render()).
+  if (viewOffset > 0 && term.sbAdded > 0) viewOffset = Math.min(term.scrollback.length, viewOffset + term.sbAdded);
+  term.sbAdded = 0;
+  if (viewOffset > term.scrollback.length) viewOffset = term.scrollback.length;
+}
+// Bring the matches up to date and say which one is the current one
+// (-1: none). `pick`: choose one when there is none — the first one at
+// or after the place of the last one (the text was changed: the match
+// stays where it is as long as it still is one), or, with no last one,
+// the last one at or above the bottom of the view.
+function findSync(pick) {
+  finder.update(term);
+  if (findTerm !== term) { findTerm = term; findCur = null; pick = true; } // another screen: its own matches
+  let i = findCur ? finder.indexOf(findCur.line, findCur.x) : -1;
+  if (i < 0 && pick && finder.count > 0) {
+    if (findCur) {
+      i = finder.lastAtOrBefore(findCur.line, findCur.x - 1) + 1;
+      if (i >= finder.count) i = finder.count - 1;
+    } else {
+      i = finder.lastAtOrBefore(term.sbDropped + term.scrollback.length - viewOffset + term.rows - 1, Infinity);
+      if (i < 0) i = 0;
+    }
+    findCur = finder.at(i);
+  } else if (i < 0 && pick) {
+    findCur = null;
+  }
+  return i;
+}
+function findReveal() {
+  // The view goes to the current match if it is not in it.
+  if (!findCur) return;
+  const n = term.scrollback.length;
+  const idx = findCur.line - term.sbDropped, top = n - viewOffset;
+  if (idx >= top && idx < top + term.rows) return;
+  viewOffset = n - Math.max(0, Math.min(n, idx - Math.floor(term.rows / 2)));
+}
+function findInput() {
+  finder.set(findQ.value, findExact);
+  settleView();
+  findSync(true);
+  findReveal();
+  requestRender();
+}
+function findStep(dir) { // -1: the match before (older); +1: the match after (newer)
+  settleView();
+  finder.update(term);
+  const had = findTerm === term && !!findCur && finder.indexOf(findCur.line, findCur.x) >= 0;
+  let i = findSync(true);
+  if (i < 0) return;
+  if (had) i = (i + dir + finder.count) % finder.count; // past the end: round to the other end
+  findCur = finder.at(i);
+  findReveal();
+  requestRender();
+}
+function paintFind() {
+  // Called at the end of every paint while the field is open: new output
+  // is searched as it comes (only the new lines are read), the count is
+  // brought up to date, and the marks are put over the rows in view.
+  const i = findSync(false);
+  const none = finder.needle !== "" && finder.count === 0;
+  const text = finder.needle === "" ? "" : none ? "0" : (i >= 0 ? String(i + 1) : "–") + " / " + finder.count;
+  if (findCountEl.textContent !== text) findCountEl.textContent = text;
+  findBar.classList.toggle("none", none);
+  const from = term.sbDropped + term.scrollback.length - viewOffset;
+  const marks = finder.marks(term, from, term.rows, findCur);
+  const n = Math.min(marks.length, FIND_MARKS_MAX);
+  while (findMarksEl.childElementCount > n) findMarksEl.removeChild(findMarksEl.lastChild);
+  while (findMarksEl.childElementCount < n) findMarksEl.appendChild(document.createElement("div"));
+  for (let k = 0; k < n; k++) {
+    const m = marks[k], el = findMarksEl.children[k];
+    const x1 = Math.min(m.x1, term.cols);
+    el.className = m.cur ? "fmark cur" : "fmark";
+    el.style.cssText = "left:" + (termPadL + m.x0 * charW) + "px;top:" + (termPadT + (m.line - from) * lineH) + "px;width:" +
+      Math.max(0, x1 - m.x0) * charW + "px;height:" + lineH + "px;";
+  }
+}
+function openFind() {
+  if (!findOpen) {
+    findOpen = true;
+    findBar.hidden = false;
+    termwrap.classList.add("finding");
+    findCur = null; // the text from last time is searched from where the view is now
+    finder.set(findQ.value, findExact);
+    settleView();
+    findSync(true);
+    findReveal();
+    requestRender();
+  }
+  findQ.focus({ preventScroll: true });
+  findQ.select();
+}
+function closeFind() {
+  if (!findOpen) return;
+  findOpen = false;
+  findBar.hidden = true;
+  termwrap.classList.remove("finding");
+  findMarksEl.textContent = "";
+  findCur = null;
+  ime.focus({ preventScroll: true }); // the view stays where it is; the keys are the program's again
+}
+findQ.addEventListener("input", (e) => { if (!e.isComposing) findInput(); });
+findQ.addEventListener("compositionend", () => findInput());
+findQ.addEventListener("keydown", (e) => {
+  // The field has the focus: its keys are its own. (The page's key
+  // handling leaves a key alone that is pressed in a field.)
+  if (e.isComposing) return;
+  if (e.key === "Enter") { findStep(e.shiftKey ? 1 : -1); e.preventDefault(); }
+  else if (e.key === "Escape") { closeFind(); e.preventDefault(); }
+});
+document.getElementById("findprev").onclick = () => { findStep(-1); findQ.focus({ preventScroll: true }); };
+document.getElementById("findnext").onclick = () => { findStep(1); findQ.focus({ preventScroll: true }); };
+document.getElementById("findcase").onclick = (e) => {
+  findExact = !findExact;
+  e.currentTarget.setAttribute("aria-pressed", String(findExact));
+  findInput();
+  findQ.focus({ preventScroll: true });
+};
+document.getElementById("findclose").onclick = () => closeFind();
+document.getElementById("find").onclick = () => openFind();
+// The field lies over the terminal: what the mouse does on it is not the
+// terminal's (no focus for the terminal, no report to the program, no
+// scrolling of the view).
+for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", "wheel"]) {
+  findBar.addEventListener(type, (e) => e.stopPropagation());
+}
+// Ctrl+Shift+F (Cmd+Shift+F) is the product's, wherever the focus is: it
+// opens the field, or goes back into it. It is the one key the program
+// no longer gets (it used to arrive as Ctrl+F does; Ctrl+F still does).
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || (e.key !== "F" && e.key !== "f")) return;
+  if (e.isComposing || pastDlg.open) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openFind();
+}, true);
+
 function colorCss(v, bold) {
   if (v === null || v === undefined) return null;
   if (typeof v === "number") {
@@ -2137,6 +2521,7 @@ function render() {
   } else {
     preeditEl.style.display = "none";
   }
+  if (findOpen) paintFind();
   lastPaintAt = performance.now();
   if (perfAgg) perfAgg.noteRender(lastPaintAt - perfT0, pending.length, perfRebuiltRows);
 }
@@ -3454,7 +3839,7 @@ window.addEventListener("mousemove", (e) => {
   if (mouseHeld !== null) {
     if (mouseTracking(term.mouseModes) === null) { dropMouse(); return; } // the program stopped listening
     reportMouse("move", mouseHeld, e);
-  } else if (e.buttons === 0 && termwrap.contains(e.target) && !sbtrack.contains(e.target) && mouseForApp(e)) {
+  } else if (e.buttons === 0 && termwrap.contains(e.target) && !sbtrack.contains(e.target) && !findBar.contains(e.target) && mouseForApp(e)) {
     reportMouse("move", null, e);
   }
 });

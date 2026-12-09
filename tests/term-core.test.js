@@ -12,7 +12,7 @@ const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
 const end = html.indexOf("/* === TERM-CORE-END === */");
 if (begin < 0 || end < 0) { console.error("FAIL: TERM-CORE markers not found"); process.exit(1); }
 const src = html.slice(begin, end);
-const TermCore = new Function(src + "\nreturn TermCore;")();
+const { TermCore, TermFind } = new Function(src + "\nreturn { TermCore, TermFind: typeof TermFind === \"undefined\" ? null : TermFind };")();
 
 let failures = 0;
 function eq(actual, expected, name) {
@@ -1633,6 +1633,206 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(h.loadSize(900), "900 bytes", "loading: small sizes in bytes");
   eq(h.loadSize(262144), "256 KB", "loading: KB");
   eq(h.loadSize(4 * 1024 * 1024), "4.0 MB", "loading: MB");
+}
+
+// --- the product's search (Issue #140 B1; BT-009 FR-12) -----------------------
+// TermFind searches the lines the page holds — the history and the screen —
+// for plain text. A match is known by the line it starts on (counted from
+// the session's first line, so that it stays the same line while the history
+// grows and loses its oldest lines) and the cell it starts in.
+if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else {
+  const found = (t, needle, caseSensitive) => {
+    const f = new TermFind();
+    f.set(needle, !!caseSensitive);
+    f.update(t);
+    return f;
+  };
+  const list = (f) => { const out = []; for (let i = 0; i < f.count; i++) { const m = f.at(i); out.push(m.line + ":" + m.x); } return out.join(" "); };
+  const marks = (f, t, from, n, cur) => f.marks(t, from, n, cur || null).map((m) => m.line + ":" + m.x0 + "-" + m.x1 + (m.cur ? "*" : "")).join(" ");
+
+  { // plain text, on the screen
+    const t = new TermCore(40, 6);
+    t.feed("alpha\r\nbeta alpha\r\n");
+    const f = found(t, "alpha");
+    eq(list(f), "0:0 1:5", "find: every match, by line and cell");
+    eq(marks(f, t, 0, 6), "0:0-5 1:5-10", "find: the cells of each match");
+    eq(marks(f, t, 0, 6, { line: 1, x: 5 }), "0:0-5 1:5-10*", "find: the current match is told apart");
+    eq(found(t, "").count, 0, "find: nothing is searched for nothing");
+    eq(found(t, "gamma").count, 0, "find: no match");
+    eq(list(found(t, "aa")), "", "find: no match across the end of a line");
+  }
+  { // case
+    const t = new TermCore(40, 6);
+    t.feed("Alpha alpha ALPHA\r\n");
+    eq(found(t, "alpha").count, 3, "find: letters match whatever their case");
+    eq(list(found(t, "alpha", true)), "0:6", "find: ... and exactly, when asked");
+    eq(list(found(t, "ALPHA", false)), "0:0 0:6 0:12", "find: the text searched for may be in capitals");
+  }
+  { // matches do not overlap
+    const t = new TermCore(40, 6);
+    t.feed("aaaa\r\n");
+    eq(list(found(t, "aa")), "0:0 0:2", "find: matches do not overlap");
+  }
+  { // a line that was wrapped is one line
+    const t = new TermCore(10, 6);
+    t.feed("0123456789abc\r\nxx89\r\nab\r\n");
+    const f = found(t, "89ab");
+    eq(list(f), "0:8", "find: a match goes on over the wrap of a line (and not over a line's end)");
+    eq(marks(f, t, 0, 6), "0:8-10 1:0-2", "find: ... and is marked on both rows");
+    eq(marks(f, t, 1, 5), "1:0-2", "find: ... also when only its second row is in view");
+  }
+  { // the spaces at a wrap are part of the line, also in the history
+    const t = new TermCore(10, 3);
+    t.feed("aaaa bbbb cccc\r\n");
+    for (let i = 0; i < 6; i++) t.feed("\r\n");
+    ok(t.scrollback.length >= 2, "find: (the wrapped line is in the history)");
+    eq(list(found(t, "bbbb cccc")), "0:5", "find: a space right before the wrap is still there in the history");
+    eq(list(found(t, "bbbbcccc")), "", "find: ... and is not left out");
+  }
+  { // wide characters
+    const t = new TermCore(20, 4);
+    t.feed("日本語abc\r\n");
+    let f = found(t, "本語");
+    eq(list(f), "0:2", "find: a wide character is two cells");
+    eq(marks(f, t, 0, 4), "0:2-6", "find: ... and is marked as two");
+    eq(list(found(t, "abc")), "0:6", "find: text after wide characters is at its cell");
+    eq(found(t, "ａｂｃ").count, 0, "find: a full-width letter is not its half-width letter");
+    // A wide character that did not fit at the end of the row went to
+    // the next one; the cell left over is no part of the line.
+    const n = new TermCore(5, 4);
+    n.feed("abcd日本\r\n");
+    eq(n.lineText(0) + "|" + n.lineText(1), "abcd|日本", "find: (the wide character went to the next row)");
+    f = found(n, "d日");
+    eq(list(f), "0:3", "find: a match over a wrap that a wide character made");
+    eq(marks(f, n, 0, 4), "0:3-4 1:0-2", "find: ... marked without the cell left over");
+  }
+  { // a combining character stays with its letter
+    const t = new TermCore(20, 4);
+    t.feed("e\u0301x e\r\n");
+    eq(list(found(t, "x")), "0:1", "find: a letter after a combining character is at its cell");
+    eq(marks(found(t, "e\u0301"), t, 0, 4), "0:0-1", "find: a letter with its combining character is one cell");
+  }
+  { // colors make no difference
+    const t = new TermCore(40, 4);
+    t.feed("\x1b[31mred\x1b[0m \x1b[1;42mgre\x1b[4men\x1b[0m end\r\n");
+    eq(list(found(t, "red green")), "0:0", "find: a match over text of several colors");
+  }
+  { // a row that was written again is not the wrapped line it was
+    const t = new TermCore(10, 6);
+    t.feed("0123456789ab");
+    t.feed("\x1b[1;1H\x1b[2Kzz");
+    eq(list(found(t, "zzab")), "", "find: an erased row no longer goes on into the next");
+    eq(list(found(t, "ab")), "1:0", "find: (the next row is still there)");
+  }
+  { // a narrower window cuts a wrapped row: what is not shown is not found
+    const t = new TermCore(10, 3);
+    t.feed("0123456789abc\r\n");
+    for (let i = 0; i < 6; i++) t.feed("\r\n");
+    ok(t.scrollback.length >= 2, "find: (the wrapped line is in the history, where a row keeps its text)");
+    t.resize(6, 3);
+    eq(list(found(t, "89ab")), "", "find: a row cut off by a narrower window does not go on into the next");
+    eq(list(found(t, "345")), "0:3", "find: ... what is shown of it is found");
+    eq(list(found(t, "678")), "", "find: ... what is cut off is not");
+    t.resize(20, 3);
+    eq(list(found(t, "89ab")), "0:8", "find: in a wider window it is one line again");
+    // On the screen a narrower window cuts the row for good.
+    const g = new TermCore(10, 6);
+    g.feed("0123456789abc\r\n");
+    g.resize(6, 6); g.resize(20, 6);
+    eq(list(found(g, "89ab")) + "|" + list(found(g, "abc")), "|1:0", "find: a row of the screen that was cut does not go on into the next");
+  }
+  { // the history and the screen; new output; the oldest lines going
+    const t = new TermCore(40, 5, { scrollbackLimit: 400 });
+    for (let i = 0; i < 100; i++) t.feed("line " + i + " needle\r\n");
+    const f = found(t, "needle");
+    eq(f.count, 100, "find: the history and the screen are searched");
+    eq(f.at(0).line + ":" + f.at(99).line, "0:99", "find: lines are counted from the first");
+    const before = f.scanned;
+    ok(before >= 100, "find: (the first search reads every line)");
+    for (let i = 100; i < 110; i++) t.feed("line " + i + " needle\r\n");
+    f.update(t);
+    eq(f.count, 110, "find: new output is searched as it comes");
+    ok(f.scanned - before <= 10 + 2 * t.rows, "find: ... and only the new lines are read (" + (f.scanned - before) + ")");
+    eq(f.indexOf(105, 9), 105, "find: a match is found again by its line and cell");
+    eq(f.indexOf(105, 8), -1, "find: ... and only there");
+    eq(f.lastAtOrBefore(50, 0), 49, "find: the last match before a place");
+    eq(f.lastAtOrBefore(50, 9), 50, "find: ... or at it");
+    eq(f.lastAtOrBefore(-1, 0), -1, "find: ... none before the first");
+    // Past the limit the oldest lines go, and their matches with them.
+    for (let i = 110; i < 1000; i++) t.feed("line " + i + " needle\r\n");
+    f.update(t);
+    ok(t.sbDropped > 0, "find: (the oldest lines went)");
+    eq(f.at(0).line, t.sbDropped, "find: the first match is on the oldest line still held");
+    eq(f.count, t.scrollback.length + 4, "find: one match for every line held");
+    let wrong = 0;
+    for (let i = 0; i < f.count; i++) {
+      const m = f.at(i);
+      const idx = m.line - t.sbDropped;
+      const row = idx < t.scrollback.length ? t.rowText(t.scrollback[idx]) : t.lineText(idx - t.scrollback.length);
+      if (row !== "line " + m.line + " needle" || m.x !== row.indexOf("needle")) wrong++;
+    }
+    eq(wrong, 0, "find: every match is where its line says the text is");
+    // The history is thrown away: nothing of it is found.
+    t.clearView();
+    f.update(t);
+    eq(f.count, 0, "find: after Clear there is nothing");
+    t.feed("needle again\r\n");
+    f.update(t);
+    eq(f.count, 1, "find: ... and what comes after is found");
+  }
+  { // a line that goes on from the history into the screen
+    const t = new TermCore(10, 3);
+    t.feed("x\r\ny\r\n0123456789ABCDEFGHIJabc");
+    ok(t.scrollback.length === 1 || t.scrollback.length === 2, "find: (part of the line is in the history: " + t.scrollback.length + ")");
+    const f = found(t, "9ABCDEFGHIJa");
+    eq(f.count, 1, "find: a line that goes on from the history into the screen is one line");
+    t.feed("9ABCDEFGHIJa\r\n");
+    f.update(t);
+    eq(f.count, 2, "find: ... and a later update does not count its match twice");
+  }
+  { // a full-screen program: the history and the program's screen
+    const t = new TermCore(40, 5);
+    for (let i = 0; i < 20; i++) t.feed("needle " + i + "\r\n");
+    const f = found(t, "needle");
+    const main = f.count;
+    eq(main, 20, "find: (twenty lines before the program)");
+    t.feed("\x1b[?1049h\x1b[2J\x1b[2;3Htui needle here");
+    f.update(t);
+    const history = t.scrollback.length;
+    eq(f.count, history + 1, "find: under a full-screen program, the history and the program's screen");
+    eq(f.at(f.count - 1).line + ":" + f.at(f.count - 1).x, (t.sbDropped + history + 1) + ":6", "find: ... the match on the program's screen is at its row and cell");
+    t.feed("\x1b[?1049l");
+    f.update(t);
+    eq(f.count, main, "find: when the program has left, its screen is not searched any more");
+  }
+  { // another screen, another width: searched afresh
+    const a = new TermCore(40, 5), b = new TermCore(40, 5);
+    a.feed("needle\r\nneedle\r\n"); b.feed("needle\r\n");
+    const f = found(a, "needle");
+    eq(f.count, 2, "find: (two in the first screen)");
+    f.update(b);
+    eq(f.count, 1, "find: another screen is searched afresh");
+    f.set("NEEDLE", true);
+    f.update(b);
+    eq(f.count, 0, "find: another text is searched afresh");
+  }
+  { // 50,000 lines (BT-009: within 0.2 s on the page; here only that it is far from slow)
+    const t = new TermCore(100, 40);
+    const body = "the quick brown fox jumps over the lazy dog 0123456789 ";
+    for (let i = 0; i < 50040; i++) t.feed(body + i + (i % 100 === 0 ? " needle" : "") + "\r\n");
+    ok(t.scrollback.length > 49000, "find: (a full history: " + t.scrollback.length + " lines)");
+    const t0 = process.hrtime.bigint();
+    const f = found(t, "needle");
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    console.log("  (searching " + (t.scrollback.length + t.rows) + " lines took " + ms.toFixed(1) + " ms)");
+    ok(f.count >= 490 && f.count <= 501, "find: a full history is searched (" + f.count + " matches)");
+    ok(ms < 1000, "find: ... in " + ms.toFixed(0) + " ms");
+    const t1 = process.hrtime.bigint();
+    const many = found(t, "o");
+    const ms2 = Number(process.hrtime.bigint() - t1) / 1e6;
+    console.log("  (… and for a letter, " + many.count + " matches, " + ms2.toFixed(1) + " ms)");
+    ok(many.count > 150000, "find: a text that is everywhere is counted, every match");
+  }
 }
 
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
