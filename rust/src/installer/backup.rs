@@ -272,6 +272,7 @@ mod tests {
             alt_entry: None,
             held_end: None,
             marks: Vec::new(),
+            adopt: None,
         };
         let past = Arc::new(store::PastRecord {
             id: "cccc3333".into(),
@@ -283,6 +284,7 @@ mod tests {
             closed_at: "2026-12-05T10:00:00.000+09:00".into(),
             scrollback: b"PS> closed long ago\r\n".to_vec(),
             on_disk: None,
+            closed: None,
         });
         let mut writer = Writer::new(&store::store_path(&config), Some(stamp), Arc::new(AtomicU64::new(0)));
         writer.save(&Snapshot { open: vec![open("aaaa1111", 0, b"PS> one\r\n"), open("bbbb2222", 0, b"\x1b[?1049hfull screen")], past: vec![past.clone()] }).unwrap();
@@ -417,6 +419,7 @@ mod tests {
             alt_entry: None,
             held_end: None,
             marks: Vec::new(),
+            adopt: None,
         };
         let past = |i: usize, len: usize| {
             Arc::new(store::PastRecord {
@@ -429,6 +432,7 @@ mod tests {
                 closed_at: "2026-12-05T10:00:00.000+09:00".into(),
                 scrollback: filled(len),
                 on_disk: None,
+                closed: None,
             })
         };
         let small = total / 10 / 407;

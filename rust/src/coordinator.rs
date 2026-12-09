@@ -511,6 +511,9 @@ struct Session {
     /// The stream offset at which the session's history on disk begins:
     /// what lies between it and a replay's first byte can be asked for.
     disk_from: usize,
+    /// The past session this tab was opened again from, whose history
+    /// file the store makes this tab's ([`split::Adopt`]).
+    adopt: Option<Arc<split::Adopt>>,
 }
 
 impl Session {
@@ -521,6 +524,18 @@ impl Session {
 
     /// This session in a save: who it is, and what of its history the
     /// store does not hold yet. The store is taken to hold it afterwards.
+    /// What this save says of the past session the tab was opened again
+    /// from. That session's last save goes with the first of them only:
+    /// it is taken along by whichever save is written first
+    /// ([`OpenSave::take_over`]).
+    fn adopt(&mut self) -> Option<Arc<split::Adopt>> {
+        let adopt = self.adopt.clone()?;
+        if adopt.closed.is_some() {
+            self.adopt = Some(Arc::new(split::Adopt { past_id: adopt.past_id.clone(), closed: None }));
+        }
+        Some(adopt)
+    }
+
     fn save(&mut self) -> OpenSave {
         let start = self.scrollback.base();
         let end = start + self.scrollback.len();
@@ -548,6 +563,7 @@ impl Session {
             from: from as u64,
             bytes,
             marks: self.scrollback.take_marks(),
+            adopt: self.adopt(),
             alt_entry: self.scrollback.open_alt_entry().map(|entry| entry as u64),
             held_end: self.scrollback.held_span_end().map(|end| end as u64),
         }
@@ -648,6 +664,9 @@ struct Restored {
     /// leaves an empty session unmarked, as the Node server does; a reopen
     /// always says that the shell is a new one (BT-003 FR-25).
     mark_empty: bool,
+    /// The past session this one is opened again from, when the store
+    /// has its history: the session's history file becomes this one's.
+    adopt: Option<split::Adopt>,
 }
 
 #[derive(Default)]
@@ -1162,12 +1181,14 @@ impl Core {
             cwd_tracked: false,
             saved_to: None,
             disk_from: 0,
+            adopt: None,
         };
         session.scrollback.keep_unsaved(self.cfg.store.is_some());
         let fresh = new.restored.is_none();
         if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
+            session.adopt = restored.adopt.map(Arc::new);
             let mut sb = restored.scrollback;
             let stored = sb.len();
             let suffix = (restored.marker)(&sb);
@@ -1491,6 +1512,14 @@ impl Core {
             self.audit(&session.name, "server", &format!("tab closed: the shell exited ({})", session.id));
         }
         self.past_seq.insert(session.id.clone(), session.transcript.seq() + 1);
+        // With a store, the past session keeps the tab's whole history
+        // (Issue #140): the tab's last save, and what memory holds of
+        // the history as it is. Without one, what a store would keep.
+        let closed = self.cfg.store.is_some().then(|| split::Closed { last: session.save(), disk_from: session.disk_from as u64 });
+        let scrollback = match closed {
+            Some(_) => session.scrollback.take(),
+            None => cap_persist_scrollback(session.scrollback.take()),
+        };
         self.past.push(Arc::new(PastRecord {
             id: session.id.clone(),
             name: session.name.clone(),
@@ -1499,8 +1528,9 @@ impl Core {
             created_at: session.created_at.clone(),
             last_active_at: session.last_active.map(rfc3339),
             closed_at: now_rfc3339(),
-            scrollback: cap_persist_scrollback(session.scrollback.take()),
+            scrollback,
             on_disk: None,
+            closed,
         }));
         // At once: after a restart this session must be a past session,
         // not a tab again.
@@ -1600,6 +1630,20 @@ impl Core {
         let position = self.past.iter().position(|p| p.id == id).ok_or(ReopenError::NoSuchSession)?;
         let record = self.past[position].clone();
         let text = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+        // Where the store has the session's whole history (Issue #140),
+        // what is read is its end — what memory held when the tab was
+        // closed — and the file goes on as the new tab's. (A history
+        // that cannot be read is empty, and its file is not taken over.)
+        let adopt = |closed: Option<split::Closed>| Some(split::Adopt { past_id: record.id.clone(), closed });
+        let readable = record.on_disk.is_none() || record.history().is_ok();
+        let (on_disk, adopt) = match (&record.on_disk, &record.closed) {
+            (Some(disk), _) if readable => (Some(OnDisk { start: disk.start, saved: true, alt_entry: disk.alt_entry, held_end: disk.held_end, from: disk.from }), adopt(None)),
+            (None, Some(closed)) => {
+                let last = &closed.last;
+                (Some(OnDisk { start: last.start, saved: true, alt_entry: last.alt_entry, held_end: last.held_end, from: closed.disk_from }), adopt(Some(closed.clone())))
+            }
+            _ => (None, None),
+        };
         let new = NewSession {
             name: Some(record.name.clone()),
             id: None,
@@ -1608,10 +1652,11 @@ impl Core {
             created_at: text(&record.created_at),
             restored: Some(Restored {
                 scrollback: self.past_history(&record).into_owned(),
-                on_disk: None,
+                on_disk,
                 was_alive: true,
                 marker: reopen_suffix,
                 mark_empty: true,
+                adopt,
             }),
         };
         // The session gets its own label back: no label number is used up.
@@ -1822,6 +1867,7 @@ impl Core {
                     .unwrap_or_else(now_rfc3339),
                 scrollback,
                 on_disk,
+                closed: None,
             }));
         }
         let mut restored = 0;
@@ -1836,7 +1882,7 @@ impl Core {
                 user_name,
                 cwd,
                 created_at,
-                restored: Some(Restored { scrollback, on_disk, was_alive: alive, marker: restore_suffix, mark_empty: false }),
+                restored: Some(Restored { scrollback, on_disk, was_alive: alive, marker: restore_suffix, mark_empty: false, adopt: None }),
             };
             if let Ok(index) = self.create_session(new) {
                 restored += 1;
@@ -2729,6 +2775,103 @@ mod tests {
         let saved = p.saved();
         assert!(saved[0].scrollback.ends_with(b"a line of output\r\nPS> next\r\nPS> more\r\n"));
         assert_eq!(saved[0].user_name.as_deref(), Some("second"));
+    }
+
+    /// 3 MiB of lines into session 0 of `rig` (three times what its
+    /// memory keeps), saved once on the way.
+    fn three_mib(rig: &mut Rig, id: &str) -> Vec<u8> {
+        let mut all = Vec::new();
+        for n in 0..(3u32 << 15) {
+            let line = format!("history line {n:08} 0123456789\r\n"); // 32 bytes
+            rig.output(0, line.as_bytes());
+            all.extend_from_slice(line.as_bytes());
+            if n == 1 << 15 {
+                rig.core.rename(id, Some("long".into()));
+            }
+        }
+        all
+    }
+
+    fn file_body(p: &Persisted, name: &str) -> Vec<u8> {
+        p.disk.flush();
+        std::fs::read(split::history_dir(&p.store()).join(name)).unwrap()[16..].to_vec()
+    }
+
+    /// Issue #140 (A2): a tab that is closed keeps its whole history as a
+    /// past session — not what memory held of it — and so does the tab
+    /// the session is opened again as, after a restart.
+    #[test]
+    fn a_closed_tab_keeps_its_whole_history_and_gives_it_to_the_tab_it_is_reopened_as() {
+        let p = Persisted::new();
+        let (closed, all) = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            let all = three_mib(&mut rig, &a.session());
+            assert!(rig.core.close(&a.session()));
+            assert_eq!(rig.core.list_past().sessions[0].bytes, all.len());
+            (a.session(), all)
+        };
+        assert!(file_body(&p, &format!("past-{closed}.log")) == all, "the past session's file is the whole history");
+
+        let mut rig = p.started();
+        assert_eq!(rig.core.list_past().sessions[0].bytes, all.len());
+        assert!(rig.core.past[0].scrollback.is_empty());
+        let info = rig.core.reopen(&closed).expect("reopened");
+        rig.output(0, b"PS> ");
+        let mut c = rig.attach_to(&info.id);
+        let msgs = c.drain();
+        let hello = text_json(&msgs[0]);
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("replay must be binary") };
+        // The replay is what memory kept, the marker, the new output…
+        let from = hello["replay_from"].as_u64().unwrap() as usize;
+        assert!(0 < from && all.len() - from <= 1 << 20, "{from}");
+        let mut tail = all[from..].to_vec();
+        tail.extend(reopen_suffix(&all[from..]));
+        tail.extend(b"PS> ");
+        assert!(replay == &tail);
+        // …and everything in front of it can be asked for (once the
+        // reopen's save is written: the file is the tab's from then on).
+        assert_eq!(hello["history_from"], 0);
+        p.disk.flush();
+        let view = rig.core.older(&info.id, from as u64).expect("an older part");
+        let part = split::read_older(&view.history, &info.id, from as u64, 1 << 20, view.cap, (view.memory_from, &view.memory)).unwrap();
+        assert!(part.more && part.bytes == all[part.from as usize..from]);
+        // The file goes on as the tab's: the history, then what came after.
+        rig.core.rename(&info.id, Some("again".into()));
+        let body = file_body(&p, &format!("open-{}.log", info.id));
+        assert!(body.len() == all.len() + tail.len() - (all.len() - from) && body.starts_with(&all) && body.ends_with(b"PS> "));
+        // The next start has it as a tab with that history.
+        let mut rig = p.started();
+        let hello = text_json(&rig.attach_to(&info.id).drain()[0]);
+        assert_eq!(hello["history_from"], 0);
+        assert!(hello["replay_from"].as_u64().unwrap() > 0);
+    }
+
+    /// The same without a restart between — and with nothing written
+    /// between the close and the reopen: nothing of the history is lost.
+    #[test]
+    fn a_tab_closed_and_reopened_at_once_keeps_its_whole_history() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let all = three_mib(&mut rig, &a.session());
+        assert!(rig.core.close(&a.session()));
+        let info = rig.core.reopen(&a.session()).expect("reopened");
+        rig.output(1, b"PS> ");
+        let hello = text_json(&rig.attach_to(&info.id).drain()[0]);
+        assert_eq!(hello["history_from"], 0);
+        let from = hello["replay_from"].as_u64().unwrap() as usize;
+        rig.core.rename(&info.id, Some("again".into()));
+        let body = file_body(&p, &format!("open-{}.log", info.id));
+        assert!(body.starts_with(&all) && body.ends_with(b"PS> "), "{} of {}", body.len(), all.len());
+        let view = rig.core.older(&info.id, from as u64).expect("an older part");
+        let part = split::read_older(&view.history, &info.id, from as u64, 1 << 20, view.cap, (view.memory_from, &view.memory)).unwrap();
+        assert!(part.bytes == all[part.from as usize..from]);
+        // Closed again: the past session has all of it, with what the
+        // reopened tab put out.
+        assert!(rig.core.close(&info.id));
+        let past = file_body(&p, &format!("past-{}.log", info.id));
+        assert!(past.starts_with(&all) && past.ends_with(b"PS> "));
     }
 
     /// Issue #140: memory keeps the newest part of a history, and the

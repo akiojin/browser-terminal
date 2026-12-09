@@ -172,7 +172,24 @@ struct IndexSession {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PastRef {
     file: String,
+    /// How long the history in the file is.
     bytes: u64,
+    /// The file is the one the tab had while it was open (Issue #140: a
+    /// past session keeps its whole history): it holds `from..` of the
+    /// session's stream, of which `start..` is what memory kept when
+    /// the tab was closed — what is read when the session is opened.
+    /// Not said for a history that was written from memory alone: all
+    /// of that file is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Piece>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alt_entry: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_end: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -618,7 +635,7 @@ fn piece_of(file: &str) -> Option<(String, Piece)> {
     let (of, span) = stem.rsplit_once('.')?;
     let (from, end) = span.split_once('-')?;
     let (from, end) = (from.parse().ok()?, end.parse().ok()?);
-    of.starts_with("open-").then(|| (format!("{of}.log"), Piece { file: file.to_string(), from, end }))
+    (of.starts_with("open-") || of.starts_with("past-")).then(|| (format!("{of}.log"), Piece { file: file.to_string(), from, end }))
 }
 
 /// What a history file holds from the stream offset `start` on: the
@@ -647,6 +664,13 @@ fn read_history_from(path: &Path, start: u64) -> io::Result<(u64, u64, Vec<u8>)>
     let mut bytes = Vec::with_capacity((held - skip) as usize + MARKER_ROOM);
     file.read_to_end(&mut bytes)?;
     Ok((origin, origin + skip, bytes))
+}
+
+/// What a past session's history file holds from the stream offset
+/// `start` on: what memory kept of it when its tab was closed. What lies
+/// in front is not read, however much it is.
+pub fn read_past_tail(path: &Path, start: u64) -> io::Result<Vec<u8>> {
+    read_history_file(path, start).map(|(_, bytes)| bytes)
 }
 
 /// A past session's history, from its file.
@@ -759,7 +783,15 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
         // A past session's history is not read here: it is read when the
         // session is opened (FR-49). A start does not wait for histories
         // that nobody may ever look at again.
-        let on_disk = PastOnDisk { file: history.join(&p.history.file), bytes: p.history.bytes };
+        let from = p.history.from.unwrap_or(0);
+        let on_disk = PastOnDisk {
+            file: history.join(&p.history.file),
+            bytes: p.history.bytes,
+            from,
+            start: p.history.start.unwrap_or(from),
+            alt_entry: p.history.alt_entry,
+            held_end: p.history.held_end,
+        };
         plan.past.push(StoredPast {
             id: p.id,
             name: p.name,
@@ -797,6 +829,28 @@ pub struct OpenSave {
     /// The places found in what is brought ([`Mark`]): written beside
     /// the history, for reading an older part of it.
     pub marks: Vec<Mark>,
+    /// The tab is a past session that was opened again: its history
+    /// file is that session's, taken over.
+    pub adopt: Option<Arc<Adopt>>,
+}
+
+/// A tab's history as it was when the tab was closed, for a store that
+/// keeps it whole (Issue #140): the tab's last save — what the store had
+/// not got of the history yet, and where memory's part of it began.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closed {
+    pub last: OpenSave,
+    /// The stream offset the history on disk began at.
+    pub disk_from: u64,
+}
+
+/// The past session a tab was opened again from: whose history file the
+/// tab's becomes. `closed`: that session was closed in this run, and its
+/// last save may not have been written yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Adopt {
+    pub past_id: String,
+    pub closed: Option<Closed>,
 }
 
 impl OpenSave {
@@ -817,6 +871,10 @@ impl OpenSave {
         let mut marks = earlier.marks.clone();
         marks.append(&mut self.marks);
         self.marks = marks;
+        // (The earlier one says more of what is taken over, or the same.)
+        if earlier.adopt.as_ref().is_some_and(|adopt| adopt.closed.is_some()) || self.adopt.is_none() {
+            self.adopt = earlier.adopt.clone();
+        }
         if self.from <= earlier.from {
             return true; // begins where the earlier one began, or before
         }
@@ -847,9 +905,10 @@ impl Snapshot {
                 if !open.take_over(before) {
                     apart += 1;
                 }
-            } else if open.from != 0 && open.from != open.start {
+            } else if open.from != 0 && open.from != open.start && open.adopt.is_none() {
                 // (A session the earlier one did not have began after
-                // it: what it brings begins with its first byte.)
+                // it: what it brings begins with its first byte — or
+                // goes on from the past session's file it takes over.)
                 apart += 1;
             }
         }
@@ -1060,6 +1119,11 @@ impl Writer {
     /// history (`open.start..`) is what the index says a start reads.
     fn save_open(&mut self, open: &OpenSave, saved: &mut Saved) -> io::Result<HistoryRef> {
         let name = file_name("open", &open.id);
+        if self.state(&name).is_none() {
+            if let Some(adopt) = &open.adopt {
+                self.adopt(&name, adopt, saved)?;
+            }
+        }
         let state = self.state(&name);
         let said = |writer: &mut Writer, state: FileState, start: u64, alt_entry, held_end| HistoryRef {
             earlier: writer.pieces(&name),
@@ -1161,6 +1225,91 @@ impl Writer {
         Ok(said(self, state, open.start, open.alt_entry, open.held_end))
     }
 
+    /// The history file of the tab that was closed, with the tab's last
+    /// save in it: the whole history. Its name; `None` where the save
+    /// cannot be joined to the file and there is nothing else to write.
+    ///
+    /// `memory`: what memory held of the history when the tab was closed
+    /// (from `closed.last.start`). Where the last save does not fit what
+    /// the file holds, it is what is written — beside what the file
+    /// held, which stays as an earlier piece.
+    fn closed_file(&mut self, closed: &Closed, memory: Option<&[u8]>, saved: &mut Saved) -> io::Result<Option<String>> {
+        let last = &closed.last;
+        let name = file_name("open", &last.id);
+        if self.state(&name).is_none() {
+            if let Some(adopt) = &last.adopt {
+                self.adopt(&name, adopt, saved)?;
+            }
+        }
+        let fits = match self.state(&name) {
+            Some(state) => {
+                let end = state.origin + state.len;
+                (state.origin <= last.from && last.from <= end) || (last.from < state.origin && last.end() >= end) || (last.from == last.start && last.from > end)
+            }
+            None => last.from <= last.start,
+        };
+        if fits {
+            self.save_open(last, saved)?;
+            return Ok(Some(name));
+        }
+        let Some(memory) = memory else { return Ok(None) };
+        let all = OpenSave { from: last.start, bytes: memory.to_vec(), marks: Vec::new(), adopt: None, ..last.clone() };
+        self.save_open(&all, saved)?;
+        Ok(self.state(&name).map(|_| name))
+    }
+
+    /// The history file `source` — with its marks and its earlier
+    /// pieces — under the name `name` as well. (A second name for the
+    /// same file, not a copy: the generation of the index before this
+    /// one names `source`, which goes when no index names it any more.
+    /// Where the file system has no such thing, it is copied.)
+    fn link_history(&mut self, source: &str, name: &str) -> io::Result<()> {
+        fn link(dir: &Path, from: &str, to: &str) -> io::Result<()> {
+            let (from, to) = (dir.join(from), dir.join(to));
+            let _ = fs::remove_file(&to);
+            fs::hard_link(&from, &to).or_else(|_| fs::copy(&from, &to).map(|_| ()))
+        }
+        let state = self.state(source);
+        let pieces = self.pieces(source);
+        self.files.remove(name);
+        link(&self.dir, source, name)?;
+        let _ = fs::remove_file(self.dir.join(marks_name(name)));
+        if self.dir.join(marks_name(source)).exists() {
+            // (Best effort, as the marks are.)
+            let _ = link(&self.dir, &marks_name(source), &marks_name(name));
+        }
+        let mut mine = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let file = piece_name(name, piece.from, piece.end);
+            link(&self.dir, &piece.file, &file)?;
+            mine.push(Piece { file, from: piece.from, end: piece.end });
+        }
+        self.pieces(name);
+        self.pieces.get_or_insert_with(HashMap::new).insert(name.to_string(), mine);
+        if let Some(state) = state {
+            self.files.insert(name.to_string(), state);
+        }
+        Ok(())
+    }
+
+    /// The history file `name` of a tab that is a past session opened
+    /// again: that session's file, under the tab's name.
+    fn adopt(&mut self, name: &str, adopt: &Adopt, saved: &mut Saved) -> io::Result<()> {
+        let past = file_name("past", &adopt.past_id);
+        let source = if self.state(&past).is_some() {
+            Some(past)
+        } else if let Some(closed) = &adopt.closed {
+            // Closed and opened again before its last save was written.
+            self.closed_file(closed, None, saved)?
+        } else {
+            None
+        };
+        match source {
+            Some(source) => self.link_history(&source, name),
+            None => Ok(()),
+        }
+    }
+
     /// Append `marks` to the marks of the history file `name` (`anew`:
     /// in place of them). Best effort: without its marks a history is
     /// read on from further back, and is read all the same.
@@ -1236,23 +1385,67 @@ impl Writer {
         let mut past_sessions = Vec::with_capacity(snapshot.past.len());
         for p in &snapshot.past {
             let name = file_name("past", &p.id);
-            // A past session never changes: its file is written once. One
-            // whose history is on disk is there by what the index said,
-            // and is not looked at.
-            let there = p.on_disk.is_some() || self.past.contains(&name) || self.state(&name).is_some_and(|s| s.len == p.scrollback.len() as u64);
-            if !there {
-                match self.rewrite(&name, 0, &p.scrollback) {
-                    Ok(()) => {
-                        saved.rewritten += 1;
-                        saved.rewritten_bytes += p.scrollback.len() as u64;
-                    }
-                    Err(e) => {
-                        failed.get_or_insert(e);
+            let mut history = PastRef { file: name.clone(), bytes: p.bytes() as u64, from: None, start: None, earlier: Vec::new(), alt_entry: None, held_end: None };
+            if let Some(on_disk) = &p.on_disk {
+                // By what the index said: it is not looked at. (A history
+                // that was written from memory alone says no range.)
+                if on_disk.from != 0 || on_disk.start != 0 {
+                    history.from = Some(on_disk.from);
+                    history.start = Some(on_disk.start);
+                }
+                history.alt_entry = on_disk.alt_entry;
+                history.held_end = on_disk.held_end;
+                history.earlier = self.pieces(&name);
+                self.past.insert(name.clone());
+            } else if let Some(closed) = &p.closed {
+                // The file the tab had, whole, with the tab's last save
+                // in it — under the past session's name.
+                if !self.past.contains(&name) {
+                    let there = self.state(&name).is_some_and(|state| state.origin + state.len >= closed.last.end());
+                    let done = if there {
+                        Ok(true)
+                    } else {
+                        self.closed_file(closed, Some(&p.scrollback), &mut saved).and_then(|source| match source {
+                            Some(source) => self.link_history(&source, &name).map(|()| true),
+                            None => Ok(false),
+                        })
+                    };
+                    match done {
+                        Ok(true) => {
+                            self.past.insert(name.clone());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                        }
                     }
                 }
-            }
-            if p.on_disk.is_some() || self.files.contains_key(&name) {
-                self.past.insert(name.clone());
+                if let Some(state) = self.state(&name) {
+                    let end = state.origin + state.len;
+                    history.bytes = state.len;
+                    history.from = Some(state.origin);
+                    history.start = Some(closed.last.start.max(state.origin).min(end));
+                    history.alt_entry = closed.last.alt_entry;
+                    history.held_end = closed.last.held_end;
+                    history.earlier = self.pieces(&name);
+                }
+            } else {
+                // A past session never changes: its file is written once.
+                let there = self.past.contains(&name) || self.state(&name).is_some_and(|s| s.len == p.scrollback.len() as u64);
+                if !there {
+                    match self.rewrite(&name, 0, &p.scrollback) {
+                        Ok(()) => {
+                            saved.rewritten += 1;
+                            saved.rewritten_bytes += p.scrollback.len() as u64;
+                        }
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                        }
+                    }
+                }
+                if self.files.contains_key(&name) {
+                    self.past.insert(name.clone());
+                }
             }
             past_sessions.push(IndexPast {
                 id: p.id.clone(),
@@ -1262,7 +1455,7 @@ impl Writer {
                 created_at: Some(p.created_at.clone()).filter(|s| !s.is_empty()),
                 last_active_at: p.last_active_at.clone().filter(|s| !s.is_empty()),
                 closed_at: Some(p.closed_at.clone()).filter(|s| !s.is_empty()),
-                history: PastRef { file: name, bytes: p.bytes() as u64 },
+                history,
             });
         }
         sync_dir(&self.dir);
@@ -1295,7 +1488,7 @@ impl Writer {
             .sessions
             .iter()
             .flat_map(|s| std::iter::once(s.history.file.as_str()).chain(s.history.earlier.iter().map(|piece| piece.file.as_str())))
-            .chain(index.past_sessions.iter().map(|p| p.history.file.as_str()))
+            .chain(index.past_sessions.iter().flat_map(|p| std::iter::once(p.history.file.as_str()).chain(p.history.earlier.iter().map(|piece| piece.file.as_str()))))
             .collect();
         let mut nameless = HashSet::new();
         if let Ok(entries) = fs::read_dir(&self.dir) {
@@ -1303,7 +1496,7 @@ impl Writer {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // (A history's marks go with its file.)
                 let of = match name.strip_suffix(".marks") {
-                    Some(stem) if name.starts_with("open-") => format!("{stem}.log"),
+                    Some(stem) if name.starts_with("open-") || name.starts_with("past-") => format!("{stem}.log"),
                     _ => name.clone(),
                 };
                 let ours = (of.starts_with("open-") || of.starts_with("past-")) && of.ends_with(".log");
@@ -1393,6 +1586,7 @@ mod tests {
             alt_entry: None,
             held_end: None,
             marks: Vec::new(),
+            adopt: None,
         }
     }
 
@@ -1407,6 +1601,7 @@ mod tests {
             closed_at: "2026-12-05T10:00:00.000+09:00".into(),
             scrollback: bytes.to_vec(),
             on_disk: None,
+            closed: None,
         })
     }
 
@@ -1429,7 +1624,7 @@ mod tests {
         // The past session's history is where it is, and was not read
         // (FR-49): it is read when it is asked for.
         assert!(read.plan.past[0].scrollback.is_empty());
-        assert_eq!(read.plan.past[0].on_disk, Some(PastOnDisk { file: dir.history("past-cccc3333.log"), bytes: 5 }));
+        assert_eq!(read.plan.past[0].on_disk, Some(PastOnDisk { file: dir.history("past-cccc3333.log"), bytes: 5, from: 0, start: 0, alt_entry: None, held_end: None }));
         assert_eq!((read.plan.past[0].bytes(), read.plan.past[0].history().unwrap()), (5, b"old\r\n".to_vec()));
         assert_eq!(read.plan.past[0].user_name.as_deref(), Some("build"));
 
@@ -2291,6 +2486,139 @@ mod tests {
         w.save(&Snapshot { open: vec![open("b", 2, 5, b"567")], past: vec![] }).unwrap();
         assert_eq!(resync.load(Ordering::Acquire), 1);
         assert!(!dir.history("open-b.log").exists());
+    }
+
+    // --- a past session keeps the tab's whole history (Issue #140) -------
+
+    /// The past session `id`, closed in this run: `last` is the tab's
+    /// last save, `memory` what memory held of the history.
+    fn closed(id: &str, last: OpenSave, memory: &[u8]) -> Arc<PastRecord> {
+        let mut record = (*past(id, memory)).clone();
+        record.closed = Some(Closed { last, disk_from: 0 });
+        Arc::new(record)
+    }
+
+    fn body(dir: &TempDir, name: &str) -> Vec<u8> {
+        fs::read(dir.history(name)).unwrap()[16..].to_vec()
+    }
+
+    /// A tab is closed: its history file — everything it ever put out,
+    /// with what its last save brings — is the past session's. What is
+    /// read when the session is opened is what memory held, not the rest.
+    #[test]
+    fn a_closed_tabs_whole_history_is_the_past_sessions() {
+        let dir = TempDir::new();
+        let (mut w, resync) = writer(&dir);
+        let mut first = open("b", 6, 0, b"0123456789");
+        first.marks = vec![Mark { at: 4, kind: MarkKind::Line }];
+        w.save(&Snapshot { open: vec![open("a", 0, 0, b"aaa"), first], past: vec![] }).unwrap();
+        // Closed: 10..13 was not saved yet; memory held 8..13.
+        let snapshot = Snapshot { open: vec![open("a", 0, 3, b"")], past: vec![closed("b", open("b", 8, 10, b"abc"), b"89abc")] };
+        w.save(&snapshot).unwrap();
+        assert_eq!(body(&dir, "past-b.log"), b"0123456789abc");
+        assert_eq!(fs::read(dir.history("past-b.marks")).unwrap().len(), 9, "the marks go with the history");
+        let read = dir.read();
+        let p = &read.plan.past[0];
+        assert_eq!(p.on_disk, Some(PastOnDisk { file: dir.history("past-b.log"), bytes: 13, from: 0, start: 8, alt_entry: None, held_end: None }));
+        assert_eq!((p.bytes(), p.history().unwrap()), (13, b"89abc".to_vec()));
+        // The name the tab's file had goes when no index names it; the
+        // history stays, whoever writes next.
+        for _ in 0..2 {
+            w.save(&snapshot).unwrap();
+        }
+        assert_eq!(dir.names(), ["open-a.log", "past-b.log", "past-b.marks"]);
+        let mut next = w.fresh();
+        next.save(&snapshot).unwrap();
+        next.save(&snapshot).unwrap();
+        assert_eq!(body(&dir, "past-b.log"), b"0123456789abc");
+        assert_eq!(dir.read().plan.past[0].on_disk, p.on_disk);
+        // After a restart the record says where its history is.
+        let restarted = Snapshot { open: vec![open("a", 0, 3, b"")], past: vec![Arc::new(PastRecord { scrollback: Vec::new(), on_disk: p.on_disk.clone(), ..(*past("b", b"")).clone() })] };
+        let (mut w, _) = writer(&dir);
+        w.save(&restarted).unwrap();
+        w.save(&restarted).unwrap();
+        assert_eq!(dir.read().plan.past[0].on_disk, p.on_disk);
+        assert_eq!(dir.names(), ["open-a.log", "past-b.log", "past-b.marks"]);
+        assert_eq!(resync.load(Ordering::Acquire), 0);
+    }
+
+    /// The tab's last save cannot be joined to its file (there is none,
+    /// or it ends before the save begins): what memory held is written,
+    /// and what the file held stays as an earlier piece of the past
+    /// session's history.
+    #[test]
+    fn a_closed_tab_whose_last_save_does_not_fit_keeps_what_there_is() {
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        let snapshot = Snapshot { open: vec![], past: vec![closed("b", open("b", 8, 10, b"abc"), b"89abc")] };
+        w.save(&snapshot).unwrap();
+        assert_eq!(body(&dir, "past-b.log"), b"89abc");
+        let read = dir.read();
+        assert_eq!(read.plan.past[0].on_disk.as_ref().map(|d| (d.bytes, d.from, d.start)), Some((5, 8, 8)));
+        assert_eq!(read.plan.past[0].history().unwrap(), b"89abc");
+
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("b", 0, 0, b"0123")], past: vec![] }).unwrap();
+        for _ in 0..4 {
+            w.save(&snapshot).unwrap();
+        }
+        assert_eq!(dir.names(), ["past-b.0-4.log", "past-b.log"]);
+        assert_eq!((body(&dir, "past-b.0-4.log"), body(&dir, "past-b.log")), (b"0123".to_vec(), b"89abc".to_vec()));
+    }
+
+    /// A past session is opened again: its history file goes on as the
+    /// new tab's — whole — and what the tab puts out is appended to it.
+    #[test]
+    fn a_reopened_sessions_history_file_goes_on_as_the_tabs() {
+        let dir = TempDir::new();
+        let (mut w, resync) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("b", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        let past_b = closed("b", open("b", 8, 10, b"abc"), b"89abc");
+        w.save(&Snapshot { open: vec![], past: vec![past_b.clone()] }).unwrap();
+        // Opened again as `n`: the marker and the new shell's output.
+        let mut n = open("n", 8, 13, b"[reopened]$ ");
+        n.adopt = Some(Arc::new(Adopt { past_id: "b".into(), closed: None }));
+        let saved = w.save(&Snapshot { open: vec![n.clone()], past: vec![] }).unwrap();
+        assert_eq!(body(&dir, "open-n.log"), b"0123456789abc[reopened]$ ");
+        assert_eq!((saved.appended, saved.appended_bytes, saved.rewritten), (1, 12, 0));
+        let read = dir.read();
+        assert_eq!((read.plan.sessions[0].scrollback.as_slice(), read.on_disk[0].start, read.on_disk[0].from), (&b"89abc[reopened]$ "[..], 8, 0));
+        let mut more = open("n", 8, 25, b"ls\r\n");
+        more.adopt = n.adopt.clone();
+        for _ in 0..3 {
+            w.save(&Snapshot { open: vec![more.clone()], past: vec![] }).unwrap();
+        }
+        assert_eq!(dir.names(), ["open-n.log"]);
+        assert_eq!(body(&dir, "open-n.log"), b"0123456789abc[reopened]$ ls\r\n");
+        assert_eq!(resync.load(Ordering::Acquire), 0);
+    }
+
+    /// Closed and opened again before the close's save was written: the
+    /// save that is written brings the closed tab's last save with it,
+    /// and nothing of the history is lost.
+    #[test]
+    fn a_session_reopened_before_its_close_was_saved_loses_nothing() {
+        let dir = TempDir::new();
+        let (mut w, resync) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("b", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        let last = open("b", 8, 10, b"abc");
+        // The close's save waits; the reopen's takes it over.
+        let waiting = Snapshot { open: vec![], past: vec![closed("b", last.clone(), b"89abc")] };
+        let mut n = open("n", 8, 13, b"[reopened]");
+        n.adopt = Some(Arc::new(Adopt { past_id: "b".into(), closed: Some(Closed { last, disk_from: 0 }) }));
+        let mut next = Snapshot { open: vec![n], past: vec![] };
+        assert_eq!(next.take_over(&waiting), 0);
+        w.save(&next).unwrap();
+        assert_eq!(body(&dir, "open-n.log"), b"0123456789abc[reopened]");
+        assert_eq!(resync.load(Ordering::Acquire), 0);
+        // A save of the tab that waited is taken over with what it says
+        // of the session.
+        let mut later = open("n", 8, 23, b"!");
+        later.adopt = Some(Arc::new(Adopt { past_id: "b".into(), closed: None }));
+        let heavy = next.open[0].clone();
+        assert!(later.take_over(&heavy));
+        assert!(later.adopt.as_ref().unwrap().closed.is_some() && later.from == 13);
     }
 
     /// What `read_whole` gives, as one string: the bytes, and `<n>` for
