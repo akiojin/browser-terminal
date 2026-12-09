@@ -309,6 +309,12 @@ struct Hello<'a> {
     /// that much (Issue #119): without the number it cannot tell a replay
     /// that is still on its way from a session that has nothing to replay.
     replay_bytes: usize,
+    /// The stream offset of the replay's first byte, and that of the
+    /// oldest byte of the session's history that can be asked for
+    /// (`GET /sessions/<id>/history`; Issue #140). The same: there is
+    /// nothing older.
+    replay_from: usize,
+    history_from: usize,
 }
 
 /// Control messages, spelled field for field as the Node server writes them.
@@ -433,6 +439,7 @@ pub enum Command {
     Exec { session: String, command: String, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
+    Older { session: String, before: u64, reply: oneshot::Sender<Option<OlderView>> },
     PtyOutput { id: String, data: Waiting },
     PtyExited { id: String },
     /// A request to apply an update: the ticket for the sessions as they
@@ -500,6 +507,9 @@ struct Session {
     /// stream — as far as the saves that were handed over go. `None`:
     /// nothing of it is known to be there, and the next save brings all.
     saved_to: Option<usize>,
+    /// The stream offset at which the session's history on disk begins:
+    /// what lies between it and a replay's first byte can be asked for.
+    disk_from: usize,
 }
 
 impl Session {
@@ -536,6 +546,7 @@ impl Session {
             start: start as u64,
             from: from as u64,
             bytes,
+            marks: self.scrollback.take_marks(),
             alt_entry: self.scrollback.open_alt_entry().map(|entry| entry as u64),
             held_end: self.scrollback.held_span_end().map(|end| end as u64),
         }
@@ -598,6 +609,18 @@ fn restored_history(sb: Vec<u8>, stored: usize, on_disk: Option<OnDisk>, cap: us
     sb.drain(..kept.offset);
     let span_end = kept.held_until.map(|end| end - kept.offset);
     (History::restored(sb, origin + kept.offset, span_end, cap), saved_to, true)
+}
+
+/// What reading an older part of a session's history takes
+/// ([`split::read_older`]): where the histories are, and what memory
+/// holds of the stream in front of the place asked for — the file may
+/// not have it yet.
+#[derive(Debug)]
+pub struct OlderView {
+    pub history: PathBuf,
+    pub cap: usize,
+    pub memory_from: u64,
+    pub memory: Vec<u8>,
 }
 
 /// What a restored (or reopened) session starts from.
@@ -1126,6 +1149,7 @@ impl Core {
             stopped_by_product: false,
             cwd_tracked: false,
             saved_to: None,
+            disk_from: 0,
         };
         session.scrollback.keep_unsaved(self.cfg.store.is_some());
         let fresh = new.restored.is_none();
@@ -1147,6 +1171,9 @@ impl Core {
             }
             session.scrollback = history;
             session.saved_to = saved_to;
+            // The history on disk begins where the file does — or, with
+            // no file yet, where memory's history does.
+            session.disk_from = restored.on_disk.filter(|d| d.saved).map_or(session.scrollback.base(), |d| d.from as usize);
             if let Some(to) = saved_to {
                 session.scrollback.mark_saved(to);
             }
@@ -1212,6 +1239,22 @@ impl Core {
     /// entry is numbered one above everything the session had, so whatever
     /// `seq` the agent was given while the shell ran reads the history;
     /// after a restart it is entry 1, as a restored session's history is.
+    fn older(&self, id: &str, before: u64) -> Option<OlderView> {
+        let store = self.cfg.store.as_ref()?;
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        // What memory holds, with what it let go and has not saved yet —
+        // as far as it lies in front of `before`.
+        let unsaved = session.scrollback.unsaved_bytes();
+        let from = session.scrollback.base() - unsaved.len();
+        let upto = (before as usize).clamp(from, session.scrollback.base() + session.scrollback.len());
+        let mut memory = Vec::with_capacity(upto - from);
+        memory.extend_from_slice(&unsaved[..unsaved.len().min(upto - from)]);
+        if upto > session.scrollback.base() {
+            memory.extend_from_slice(&session.scrollback[..upto - session.scrollback.base()]);
+        }
+        Some(OlderView { history: split::history_dir(&store.path), cap: self.cfg.scrollback_cap, memory_from: from as u64, memory })
+    }
+
     fn transcript(&self, id: &str, since: f64) -> Option<TranscriptView> {
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
             return Some(TranscriptView {
@@ -1275,7 +1318,9 @@ impl Core {
         // What the page is sent of the history: what is kept, cut by the
         // replay's rule (BT-003 FR-41), with the screen a marker kept
         // (FR-42).
-        let (replay, cut_ms) = stages::timed(|| session.scrollback.replay(self.cfg.scrollback_cap));
+        let ((replay_from, replay), cut_ms) = stages::timed(|| session.scrollback.replay_from(self.cfg.scrollback_cap));
+        // What the store holds in front of it. (With no store: nothing.)
+        let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -1287,6 +1332,8 @@ impl Core {
             cwd: &session.cwd,
             // (What is sent, not what is kept: the page counts it.)
             replay_bytes: replay.len(),
+            replay_from,
+            history_from,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -1836,6 +1883,9 @@ impl Core {
             Command::Transcript { session, since, reply } => {
                 let _ = reply.send(self.transcript(&session, since));
             }
+            Command::Older { session, before, reply } => {
+                let _ = reply.send(self.older(&session, before));
+            }
             Command::PtyOutput { id, data } => self.pty_output(&id, data.take()),
             Command::PtyExited { id } => self.pty_exited(&id),
             Command::UpdateTicket { reply } => {
@@ -2010,6 +2060,12 @@ impl Coordinator {
 
     pub async fn transcript(&self, session: String, since: f64) -> Option<TranscriptView> {
         self.ask(|reply| Command::Transcript { session, since, reply }).await.flatten()
+    }
+
+    /// What is needed to read the part of a session's history that ends
+    /// at `before` from the store. `None`: no such session, or no store.
+    pub async fn older(&self, session: String, before: u64) -> Option<OlderView> {
+        self.ask(|reply| Command::Older { session, before, reply }).await.flatten()
     }
 
     /// Destroy every session and stop the actor.
@@ -2283,7 +2339,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0}}"#
             )
         );
         assert_eq!(id.len(), 8);
@@ -2707,8 +2763,9 @@ mod tests {
         rig.output(0, b"PS> ");
         let snapshot = rig.core.snapshot();
         assert_eq!((snapshot.open[0].from as usize, snapshot.open[0].bytes.as_slice()), (all.len(), b"PS> ".as_slice()));
-        let names: Vec<String> = std::fs::read_dir(split::history_dir(&p.store())).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, [format!("open-{}.log", a.session())]);
+        let mut names: Vec<String> = std::fs::read_dir(split::history_dir(&p.store())).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, [format!("open-{}.log", a.session()), format!("open-{}.marks", a.session())]);
     }
 
     /// A new tab that puts out more than memory keeps before its first
@@ -2729,6 +2786,71 @@ mod tests {
         let file = std::fs::read(history_file(&p, &a.session())).expect("the tab's history was not saved");
         assert!(file[16..] == all[..], "the file has {} bytes of {}", file.len() - 16, all.len());
         assert_eq!(p.saved()[0].scrollback.len(), rig.core.sessions[0].scrollback.len());
+    }
+
+    /// Issue #140: the hello says where in the session's stream the
+    /// replay begins, and from where on the store has the history. What
+    /// lies between the two is what a page can ask for — and what the
+    /// store gives it, in parts that join the replay without a seam.
+    #[test]
+    fn the_hello_says_where_the_replay_begins_and_the_store_gives_what_lies_before() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let mut all = Vec::new();
+        for n in 0..(3u32 << 15) {
+            let line = format!("line {n:08} of the output 0123456\r\n"); // 32 bytes
+            rig.output(0, line.as_bytes());
+            all.extend_from_slice(line.as_bytes());
+        }
+        rig.core.rename(&a.session(), Some("saved".into()));
+        p.disk.flush();
+        let mut page = rig.attach_to(&a.session());
+        let msgs = page.drain();
+        let hello = text_json(&msgs[0]);
+        let Outbound::Binary(replay) = &msgs[1] else { panic!("the replay") };
+        let from = hello["replay_from"].as_u64().unwrap();
+        assert_eq!(from as usize, all.len() - replay.len());
+        assert_eq!(hello["history_from"], 0);
+        // What reading the older part takes, and the parts down to the
+        // stream's first byte: with the replay they are the output.
+        let mut before = from;
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let view = rig.core.older(&a.session(), before).expect("a session with a store");
+            let part = split::read_older(&view.history, &a.session(), before, 1 << 20, view.cap, (view.memory_from, &view.memory)).unwrap();
+            before = part.from;
+            parts.push(part.bytes);
+            if !part.more {
+                break;
+            }
+        }
+        assert!(parts.len() >= 2 && before == 0, "{} parts down to {before}", parts.len());
+        parts.reverse();
+        assert!([parts.concat(), replay.clone()].concat() == all);
+        // Output that no save has brought yet is read from memory.
+        rig.output(0, b"not saved yet\r\n");
+        let end = (all.len() + 15) as u64;
+        let view = rig.core.older(&a.session(), end).unwrap();
+        let part = split::read_older(&view.history, &a.session(), end, 64, view.cap, (view.memory_from, &view.memory)).unwrap();
+        assert!(part.bytes.ends_with(b"not saved yet\r\n"), "{:?}", String::from_utf8_lossy(&part.bytes));
+        assert!(rig.core.older("nobody", 1).is_none());
+    }
+
+    /// With no store there is nothing older than the replay: the two
+    /// places are the same, and nothing can be asked for.
+    #[test]
+    fn without_a_store_the_history_begins_where_the_replay_does() {
+        let mut rig = rig();
+        let a = rig.attach_new();
+        for _ in 0..(3u32 << 15) {
+            rig.output(0, b"line of the output 0123456789ab\r\n");
+        }
+        let mut page = rig.attach_to(&a.session());
+        let hello = text_json(&page.drain()[0]);
+        assert!(hello["replay_from"].as_u64().unwrap() > 0);
+        assert_eq!(hello["history_from"], hello["replay_from"]);
+        assert!(rig.core.older(&a.session(), 100).is_none());
     }
 
     /// With no store, nothing is held for a save that never comes.
@@ -2829,7 +2951,7 @@ mod tests {
         assert!(end > stored && sb[..end].ends_with(b"\x1b[?1049l"), "{end} of {}", sb.len());
         // With that in the index, the same history is not read.
         let again = [&sb[..], &restore_suffix(&sb)[..]].concat();
-        let on_disk = OnDisk { start: 0, saved: true, alt_entry: None, held_end: Some(end as u64) };
+        let on_disk = OnDisk { start: 0, saved: true, alt_entry: None, held_end: Some(end as u64), from: 0 };
         let (known, _, read) = restored_history(again.clone(), sb.len(), Some(on_disk), 1 << 20);
         assert!(!read, "the history was read again");
         assert_eq!((known.base(), known.len()), (0, again.len()));
@@ -2880,7 +3002,7 @@ mod tests {
         assert!(read, "without the index it is read");
         assert_eq!(plain.len() + 4, sb.len());
         let (known, _, read) = restored_history(sb[..sb.len() - 4].to_vec(), stored - "PS> app
-".len(), Some(OnDisk { start: entry, saved: true, alt_entry: Some(entry), held_end: None }), 1 << 20);
+".len(), Some(OnDisk { start: entry, saved: true, alt_entry: Some(entry), held_end: None, from: 0 }), 1 << 20);
         assert!(!read, "with it, it is not");
         assert_eq!(known.to_vec(), plain.to_vec());
     }

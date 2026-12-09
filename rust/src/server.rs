@@ -588,6 +588,25 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         };
     }
 
+    // GET /sessions/<id>/history?before=<offset>&max=<bytes> — an older
+    // part of an open tab's history, from the store (Issue #140): the
+    // part that ends at the stream offset `before`. A page asks for it
+    // when its user wants to see what lies in front of the replay.
+    if method == Method::GET {
+        if let Some(id) = path_id(&path, "/sessions/", "/history") {
+            if !authed {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            if !state.ready() {
+                return not_ready();
+            }
+            let number = |name: &str| query_param(query, name).and_then(|v| v.parse::<u64>().ok());
+            let Some(before) = number("before") else { return empty(StatusCode::BAD_REQUEST) };
+            let max = number("max").unwrap_or(OLDER_BYTES).clamp(1, OLDER_BYTES_MAX);
+            return older(&state, id, before, max).await;
+        }
+    }
+
     // ---- Past sessions (BT-003 FR-30) ----
     // Closed tabs: kept, listed here, never restored on their own. Like
     // every route that shows or touches sessions: the token first, then
@@ -700,6 +719,58 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     empty(StatusCode::NOT_FOUND)
+}
+
+/// How much of a history one answer of `/sessions/<id>/history` holds
+/// when the page does not say, and the most it may ask for.
+const OLDER_BYTES: u64 = 1024 * 1024;
+const OLDER_BYTES_MAX: u64 = 16 * 1024 * 1024;
+
+/// The answer of `GET /sessions/<id>/history`: the bytes, and where
+/// they begin (`X-BT-History-From`: what to ask for next ends there),
+/// where they end (`X-BT-History-To`), and whether the store holds
+/// anything older (`X-BT-History-More`: `1` or `0`).
+///
+/// 404: no such session, or it has no history in a store. 410: nothing
+/// older than `before` is held. 409: the history does not reach as far
+/// as `before`. 503: the store does not hold yet what memory has let go
+/// (a save is under way) — asked again, it will.
+async fn older(state: &AppState, id: String, before: u64, max: u64) -> Response {
+    use crate::split::{read_older, OlderError};
+    // (A save that is under way is over in a moment.)
+    for attempt in 0..20 {
+        let Some(view) = state.coordinator.older(id.clone(), before).await else { return empty(StatusCode::NOT_FOUND) };
+        let session = id.clone();
+        let read = tokio::task::spawn_blocking(move || read_older(&view.history, &session, before, max, view.cap, (view.memory_from, &view.memory))).await;
+        return match read {
+            Ok(Ok(part)) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (header::HeaderName::from_static("x-bt-history-from"), part.from.to_string()),
+                    (header::HeaderName::from_static("x-bt-history-to"), before.to_string()),
+                    (header::HeaderName::from_static("x-bt-history-more"), if part.more { "1" } else { "0" }.to_string()),
+                ],
+                part.bytes,
+            )
+                .into_response(),
+            Ok(Err(OlderError::NotYet)) if attempt < 19 => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            Ok(Err(OlderError::NotYet)) => (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response(),
+            Ok(Err(OlderError::NoFile)) => empty(StatusCode::NOT_FOUND),
+            Ok(Err(OlderError::Gone)) => empty(StatusCode::GONE),
+            Ok(Err(OlderError::NotAPlace)) => empty(StatusCode::CONFLICT),
+            Ok(Err(OlderError::Io(e))) => {
+                eprintln!("history of {id}: {e}");
+                empty(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+    }
+    empty(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 enum PastRoute {

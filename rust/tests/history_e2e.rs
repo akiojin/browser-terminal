@@ -1,0 +1,145 @@
+//! `GET /sessions/<id>/history` (Issue #140): the built product, started
+//! on a store whose history file holds far more than memory keeps, gives
+//! the older parts of the history to a page that asks for them.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "history-e2e-0123456789abcdef0123456789abcdef";
+
+struct Product {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Drop for Product {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Answer {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<String> {
+        self.head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+        })
+    }
+}
+
+fn get(port: u16, path: &str, token: Option<&str>) -> Option<Answer> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n").ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).ok()?;
+    let split = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&answer[..split]).into_owned();
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some(Answer { status, head, body: answer[split + 4..].to_vec() })
+}
+
+#[test]
+fn a_page_is_given_the_older_parts_of_a_history_down_to_its_first_byte() {
+    let dir = std::env::temp_dir().join(format!("bt-history-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("history")).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("port = {port}\ntoken = \"{TOKEN}\"\nbind = \"127.0.0.1\"\ntray_enabled = false\npersist_sessions = true\n"),
+    )
+    .unwrap();
+    // A tab that had ended (no shell is started for it), whose history
+    // file holds 3 MiB of lines; memory kept the last 200 KiB or so.
+    let mut all = Vec::new();
+    let mut n = 0;
+    while all.len() < 3 * 1024 * 1024 {
+        n += 1;
+        all.extend_from_slice(format!("\x1b[32m{n:07}\x1b[0m compiling module::path::item\r\n").as_bytes());
+    }
+    let start = all.len() - 200 * 1024;
+    let start = start + all[start..].iter().position(|&b| b == b'\n').unwrap() + 1;
+    let mut file = b"BTHIST1\n".to_vec();
+    file.extend_from_slice(&0u64.to_le_bytes());
+    file.extend_from_slice(&all);
+    std::fs::write(dir.join("history").join("open-aaaa1111.log"), &file).unwrap();
+    std::fs::write(
+        dir.join("sessions.index.json"),
+        format!(
+            r#"{{"version":{},"migrated_from":null,"sessions":[{{"id":"aaaa1111","name":"shell-1","user_name":null,"cwd":null,"created_at":null,"alive":false,"history":{{"file":"open-aaaa1111.log","from":0,"start":{start},"end":{}}}}}],"past_sessions":[]}}"#,
+            browser_terminal::split::FORMAT,
+            all.len()
+        ),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_browser-terminal"))
+        .arg("--config")
+        .arg(dir.join("config.toml"))
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
+        .env("BT_NO_TRAY", "1")
+        .env_remove("BT_PERF_STAGES")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the product");
+    let _product = Product { child, dir: dir.clone() };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !matches!(get(port, "/sessions", Some(TOKEN)), Some(Answer { status: 200, .. })) {
+        assert!(Instant::now() < deadline, "the product did not start serving");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let history = |query: &str| get(port, &format!("/sessions/aaaa1111/history?{query}"), Some(TOKEN)).expect("an answer");
+    // From where memory's history began, a megabyte at a time (the
+    // default), down to the first byte.
+    let mut before = start as u64;
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let answer = history(&format!("before={before}"));
+        assert_eq!(answer.status, 200, "{}", answer.head);
+        let from: u64 = answer.header("X-BT-History-From").expect("where the part begins").parse().unwrap();
+        assert_eq!(answer.header("X-BT-History-To").as_deref(), Some(before.to_string().as_str()));
+        assert_eq!(answer.header("Content-Length").as_deref(), Some(answer.body.len().to_string().as_str()));
+        assert_eq!(answer.header("Content-Type").as_deref(), Some("application/octet-stream"));
+        assert!(from < before && before - from <= 1024 * 1024, "{from}..{before}");
+        assert!(answer.body == all[from as usize..before as usize], "the part {from}..{before} is not that of the history");
+        let more = answer.header("X-BT-History-More").expect("whether there is more");
+        assert_eq!(more, if from > 0 { "1" } else { "0" });
+        if from > 0 {
+            assert_eq!(all[from as usize - 1], b'\n', "the part begins inside a line");
+        }
+        parts.push(answer.body);
+        before = from;
+        if more == "0" {
+            break;
+        }
+    }
+    assert_eq!((before, parts.len()), (0, 3), "{} parts", parts.len());
+    // `max` is the page's to say.
+    let answer = history(&format!("before={start}&max=65536"));
+    assert!(answer.status == 200 && answer.body.len() <= 65536 && answer.body.len() > 60000, "{} bytes", answer.body.len());
+    // Nothing older than the first byte; a place the history does not
+    // reach; a session that is not there; no token; no place.
+    assert_eq!(history("before=0").status, 410);
+    assert_eq!(history(&format!("before={}", all.len() + (1 << 20))).status, 409);
+    assert_eq!(get(port, "/sessions/nobody00/history?before=10", Some(TOKEN)).unwrap().status, 404);
+    assert_eq!(get(port, "/sessions/aaaa1111/history?before=10", None).unwrap().status, 401);
+    assert_eq!(history("max=10").status, 400);
+    assert_eq!(history("before=ten").status, 400);
+}
