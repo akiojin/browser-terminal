@@ -32,6 +32,19 @@ if (what === "wide") {
   let s = "";
   for (let i = first; i < first + n; i++) s += "wide-" + String(i).padStart(6, "0") + "-" + "abcdefghijklmnopqrstuvwxyz01".slice(0, 28) + "\\r\\n";
   out(s + "PRINTED-" + (first + n - 1) + "\\r\\n");
+} else if (what === "fat") {
+  // Lines of 400 characters, numbered: a lot of output.
+  const n = Number(process.argv[3]);
+  const pad = "x".repeat(389);
+  let i = 1;
+  const more = () => {
+    let s = "";
+    for (let k = 0; k < 2000 && i <= n; k++, i++) s += "fat-" + String(i).padStart(6, "0") + "-" + pad + "\\r\\n";
+    if (i > n) s += "PRINTED-" + n + "\\r\\n";
+    if (!process.stdout.write(s) && i <= n) process.stdout.once("drain", more);
+    else if (i <= n) setImmediate(more);
+  };
+  more();
 } else if (what === "prog") {
   // A full-screen program that draws a lot and ends.
   out("\\x1b[?1049h\\x1b[2J");
@@ -301,6 +314,21 @@ test("a full-screen program was up when the product stopped: its last screen is 
 
 // --- "Download history" (Issue #140 B5; BT-009 FR-16) ---------------------------
 const dl = (page) => page.locator("#downloadhistory");
+// The numbered lines of a downloaded text: each one's number where it
+// comes first, and how many came again. (The file is the lines in the
+// order they were written, BT-003 FR-55: where the console draws its
+// screen anew — ConPTY does when a page attaches — those lines are in it
+// once more.)
+function numbered(text) {
+  const first = [], seen = new Set();
+  let again = 0;
+  for (const m of text.matchAll(/^wide-(\d{6})-abcdefghijklmnopqrstuvwxyz01\r?$/gm)) {
+    const n = Number(m[1]);
+    if (seen.has(n)) again++;
+    else { seen.add(n); first.push(n); }
+  }
+  return { first, again };
+}
 async function saved(download) {
   const to = path.join(tmp, "saved-" + Date.now() + ".txt");
   await download.saveAs(to);
@@ -317,19 +345,18 @@ test("Download history saves the whole history as a text file: also what the pag
   await again(page, "PRINTED-20000");
   const s0 = await state(page);
   expect(s0.from, "the page holds the last part only").toBeGreaterThan(256 * 1024);
-  const asked = [];
-  page.on("request", (req) => { if (/history\.txt/.test(req.url())) asked.push(req.url()); });
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), dl(page).click()]);
   expect(download.suggestedFilename(), "the name the server gives: the tab's").toMatch(/^[\w.-]+-history\.txt$/);
-  expect(download.url(), "saved from what the page was sent, not from an address with the token in it").toMatch(/^blob:/);
+  expect(download.url(), "the browser's own download, from the server").toContain(`/sessions/${await page.evaluate(() => sessionId)}/history.txt`);
   const text = await saved(download);
   const lines = text.split(/\r?\n/);
-  const numbers = lines.map((l) => /^wide-(\d{6})-abcdefghijklmnopqrstuvwxyz01$/.exec(l)).filter(Boolean).map((m) => Number(m[1]));
-  expect(numbers, "every line, once and in order").toEqual(upTo(20000));
+  const got = numbered(text);
+  expect(got.first, "every line, in order").toEqual(upTo(20000));
+  const rows = await page.evaluate(() => term.rows);
+  expect(got.again, "lines that are there again: no more than the screens the console drew anew").toBeLessThanOrEqual(2 * rows);
   expect(lines.some((l) => l.includes("wide 20000")), "from the first output on").toBe(true);
   expect(lines.some((l) => l === "PRINTED-20000")).toBe(true);
   expect(text.includes("\x1b"), "plain text: no escape sequences").toBe(false);
-  expect(asked.length).toBe(1);
   // The page is as it was: nothing was loaded into it, and the keys go to the terminal.
   expect(await state(page)).toEqual(s0);
   await expect(dl(page)).toHaveText("Download history");
@@ -338,21 +365,22 @@ test("Download history saves the whole history as a text file: also what the pag
   await expect(page.locator("#ime")).toBeFocused();
 });
 
-test("a download can be stopped, a failure is said, and nothing is saved then", async ({ page }) => {
+test("the server cannot give the file: said in the page, and nothing is downloaded", async ({ page }) => {
   test.setTimeout(120000);
   await open(page);
   await run(page, "wide 200", "PRINTED-200");
   let downloads = 0;
   page.on("download", () => { downloads++; });
-  // The answer does not come: the button stops the download.
+  // The answer takes its time: the button waits.
   let release;
-  await page.route(/history\.txt/, async (route) => { await new Promise((r) => { release = r; }); await route.abort().catch(() => {}); });
+  await page.route(/history\.txt/, async (route) => { await new Promise((r) => { release = r; }); await route.fulfill({ status: 503, body: "" }); });
   await dl(page).click();
-  await expect(dl(page)).toHaveText("Stop download");
-  await dl(page).click();
-  await expect(dl(page)).toHaveText("Download history");
-  await expect(page.locator("#clipnote")).toBeHidden();
+  await expect(dl(page)).toHaveText("Preparing download…");
+  await expect(dl(page)).toBeDisabled();
   release();
+  await expect(page.locator("#clipnote")).toContainText("starting or being updated");
+  await expect(dl(page)).toHaveText("Download history");
+  await page.locator("#clipnoteclose").click();
   await page.unroute(/history\.txt/);
   // The tab is gone on the server (404), the server is not ready (503).
   for (const [status, said] of [[404, "closed"], [503, "starting or being updated"]]) {
@@ -370,24 +398,44 @@ test("a download can be stopped, a failure is said, and nothing is saved then", 
   expect(await saved(download)).toContain("PRINTED-200");
 });
 
-test("a long history is downloaded without the page holding it", async ({ page }) => {
-  test.setTimeout(600000);
+test("a history of 100 MB is downloaded without the page holding it", async ({ page }) => {
+  test.setTimeout(900000);
   await open(page);
-  await run(page, "wide 300000", "PRINTED-300000"); // 12.6 MB
-  await page.waitForTimeout(2500);
-  await again(page, "PRINTED-300000");
+  // 250,000 lines of 402 bytes.
+  await page.keyboard.type(`node "${say}" fat 250000`);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => term.screenText().includes("PRINTED-250000")), { timeout: 600000, intervals: [1000] }).toBe(true);
+  await page.waitForTimeout(3000); // a save
   const heap = () => page.evaluate(() => performance.memory ? performance.memory.usedJSHeapSize : 0);
   const before = await heap();
   let most = 0;
   const watch = setInterval(async () => { try { most = Math.max(most, await heap()); } catch (e) { /* the page is busy */ } }, 100);
   const t0 = Date.now();
-  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), dl(page).click()]);
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 300000 }), dl(page).click()]);
+  const ms = Date.now() - t0;
+  const to = path.join(tmp, "saved-long.txt");
+  await download.saveAs(to); // (waits for the whole file)
   clearInterval(watch);
-  const text = await saved(download);
-  console.log(`download: ${(text.length / 1048576).toFixed(1)} MB in ${Date.now() - t0} ms; the page's heap ${(before / 1048576).toFixed(1)} MB before, ${(most / 1048576).toFixed(1)} MB at the most`);
-  const numbers = [...text.matchAll(/^wide-(\d{6})-abcdefghijklmnopqrstuvwxyz01\r?$/gm)].map((m) => Number(m[1]));
-  expect(numbers.length).toBe(300000);
-  expect(numbers[0]).toBe(1);
-  expect(numbers[299999]).toBe(300000);
-  expect(most - before, "the page's own memory does not grow by the size of the file").toBeLessThan(text.length / 2);
+  most = Math.max(most, await heap());
+  const size = fs.statSync(to).size;
+  console.log(`download: ${(size / 1048576).toFixed(1)} MB in ${ms} ms; the page's heap ${(before / 1048576).toFixed(1)} MB before, ${(most / 1048576).toFixed(1)} MB at the most`);
+  expect(size).toBeGreaterThan(100 * 1048576);
+  // Every line is in it: read in pieces, as it is large.
+  const fd = fs.openSync(to, "r");
+  const buf = Buffer.alloc(1 << 20);
+  let rest = "", next = 1, firstSeen = 0;
+  for (;;) {
+    const n = fs.readSync(fd, buf, 0, buf.length);
+    if (!n) break;
+    const lines = (rest + buf.toString("latin1", 0, n)).split("\n");
+    rest = lines.pop();
+    for (const l of lines) {
+      const m = /^fat-(\d{6})-x/.exec(l); // (how the console wraps a long line is the server's text: BT-003 FR-55)
+      if (m && Number(m[1]) === next) { next++; firstSeen++; }
+    }
+  }
+  fs.closeSync(fd);
+  expect(firstSeen, "the start of every line, in order").toBe(250000);
+  expect(most - before, "the page's own memory does not grow with the file").toBeLessThan(16 * 1048576);
+  await expect(dl(page)).toHaveText("Download history");
 });
