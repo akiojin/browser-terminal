@@ -1,0 +1,155 @@
+name: Version Release
+
+# One-button formal release (owner decision, 2026-12-10):
+#
+# Run this workflow from the Actions tab ("Run workflow") and choose
+# which part to bump: major, minor or patch. The workflow then, with no
+# pull request and no manual git work:
+#
+#   1. reads the current version from rust/Cargo.toml on develop,
+#   2. computes the next version by the chosen bump rule,
+#   3. commits "Version X.Y.Z" (Cargo.toml + Cargo.lock) directly to
+#      develop — that push makes the Release workflow publish the RC,
+#   4. pushes the tag vX.Y.Z on that commit — that makes the Release
+#      workflow publish the formal release.
+#
+# The pushes use PERSONAL_ACCESS_TOKEN on purpose: a push made with
+# GITHUB_TOKEN does not trigger other workflows, so the Release
+# workflow would never fire.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Which part of the version to bump"
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+
+permissions:
+  contents: write
+
+# Never run two releases at once: the RC number and the tag must not race.
+concurrency:
+  group: version-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: bump, tag and release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: develop
+          fetch-depth: 0
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+
+      - name: Compute the next version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          current=$(python3 - <<'PY'
+          import re
+          text = open('rust/Cargo.toml').read()
+          package = text.split('[package]', 1)[1].split('[', 1)[0]
+          print(re.search(r'version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', package).group(1))
+          PY
+          )
+          IFS=. read -r major minor patch <<<"$current"
+          case "$BUMP" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            patch) patch=$((patch + 1)) ;;
+            *) echo "unknown bump: $BUMP" >&2; exit 1 ;;
+          esac
+          next="$major.$minor.$patch"
+          if git rev-parse "v$next" >/dev/null 2>&1; then
+            echo "tag v$next already exists; refusing to release it twice" >&2
+            exit 1
+          fi
+          echo "current=$current" >>"$GITHUB_OUTPUT"
+          echo "next=$next" >>"$GITHUB_OUTPUT"
+          echo "Version $current -> $next (bump: $BUMP)"
+
+      - name: Write the new version into Cargo.toml and Cargo.lock
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -euo pipefail
+          python3 - "$NEXT" <<'PY'
+          import re, sys
+          nxt = sys.argv[1]
+
+          toml_path = 'rust/Cargo.toml'
+          text = open(toml_path).read()
+          head, sep, rest = text.partition('[package]')
+          package, sep2, tail = rest.partition('\n[')
+          package_new, count = re.subn(
+              r'version\s*=\s*"[0-9]+\.[0-9]+\.[0-9]+"',
+              f'version = "{nxt}"', package, count=1)
+          assert count == 1, 'Cargo.toml [package] version not found'
+          open(toml_path, 'w').write(head + sep + package_new + sep2 + tail)
+
+          lock_path = 'rust/Cargo.lock'
+          lock = open(lock_path).read()
+          lock_new, count = re.subn(
+              r'(name = "browser-terminal"\nversion = ")[0-9]+\.[0-9]+\.[0-9]+(")',
+              rf'\g<1>{nxt}\g<2>', lock, count=1)
+          assert count == 1, 'Cargo.lock browser-terminal entry not found'
+          open(lock_path, 'w').write(lock_new)
+          PY
+          git diff --stat
+
+      - name: Commit and push to develop
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Version $NEXT"
+          git push origin develop
+
+      # The tag goes out only after the RC for this exact commit has
+      # been published: if the formal tag already exists when the
+      # Release workflow's plan step runs, it skips the RC entirely,
+      # and a failed RC build must stop the formal release anyway.
+      - name: Wait for the RC run of this commit
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          run_id=""
+          for i in $(seq 1 30); do
+            run_id=$(gh run list --workflow release.yml --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "no Release run appeared for $sha; refusing to tag" >&2
+            exit 1
+          fi
+          gh run watch "$run_id" --exit-status --interval 20
+
+      - name: Push the release tag
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -euo pipefail
+          git tag "v$NEXT"
+          git push origin "v$NEXT"
+          {
+            echo "## Version $NEXT released"
+            echo
+            echo "- Bump: ${{ inputs.bump }} (from ${{ steps.version.outputs.current }})"
+            echo "- The RC for this commit is published; the tag v$NEXT now publishes the formal release."
+            echo "- Watch the Release workflow for the tag run to finish."
+          } >>"$GITHUB_STEP_SUMMARY"
