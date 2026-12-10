@@ -10,7 +10,7 @@ const os = require("os");
 const path = require("path");
 
 const TOKEN = "e2e-" + require("crypto").randomBytes(16).toString("hex");
-let server, tmp, base, say;
+let server, tmp, base, say, cfg;
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -38,17 +38,26 @@ if (what === "wide") {
   for (let i = 1; i <= 3000; i++) out("\\x1b[" + (1 + i % 20) + ";1HPROGRAM-SCREEN-" + i + "-" + "#".repeat(60));
   out("\\x1b[?1049l");
   out("PROG-DONE\\r\\n");
+} else if (what === "tui") {
+  // A full-screen program that stays up.
+  out("\\x1b[?1049h\\x1b[2J\\x1b[3;5Hthe program's screen\\x1b[5;1HTUI-UP");
+  setInterval(() => {}, 1000);
 }
 `);
   const port = await freePort();
-  const cfg = path.join(tmp, "config.toml");
+  cfg = path.join(tmp, "config.toml");
   fs.writeFileSync(cfg, `port = ${port}\ntoken = "${TOKEN}"\nbind = "127.0.0.1"\npersist_sessions = true\n`);
+  base = `http://127.0.0.1:${port}`;
+  await start();
+});
+
+// Start the product on the store in `tmp` (again: it restores what is there).
+async function start() {
   const built = path.join(__dirname, "..", "..", "rust", "target", "debug", process.platform === "win32" ? "browser-terminal.exe" : "browser-terminal");
   const program = process.env.BT_E2E_SERVER || built;
   if (!fs.existsSync(program)) throw new Error(`the server is not built: ${program} (run \`cargo build\` in rust/, or set BT_E2E_SERVER)`);
   server = spawn(program, ["--config", cfg], { env: { ...process.env, HOME: tmp, BT_NO_TRAY: "1" }, cwd: tmp, stdio: "ignore" });
-  base = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + 30000;
   for (;;) {
     try {
       const res = await fetch(`${base}/version`, { headers: { Authorization: `Bearer ${TOKEN}` } });
@@ -57,7 +66,14 @@ if (what === "wide") {
     if (Date.now() > deadline) throw new Error("the server did not start");
     await new Promise((r) => setTimeout(r, 200));
   }
-});
+}
+async function restart() {
+  const gone = new Promise((r) => server.once("exit", r));
+  server.kill();
+  await gone;
+  await new Promise((r) => setTimeout(r, 500));
+  await start();
+}
 
 test.afterAll(async () => {
   if (server) server.kill();
@@ -217,4 +233,68 @@ test("lines went at the page's limit: the band offers to load the tab again, and
   expect(held.numbers.length).toBeGreaterThan(20000);
   expect(held.numbers, "one after the other, down to the newest").toEqual(Array.from({ length: held.numbers.length }, (_, i) => 52000 - held.numbers.length + 1 + i));
   expect(await page.evaluate(() => viewOffset), "the view is on the lines that were loaded").toBeGreaterThan(0);
+});
+
+// The product is stopped and started again: the tab is restored, with the
+// marker behind what it had. More output then puts the marker — and the
+// screen it kept — in front of the replay, where only older history
+// reaches it.
+const MARKER = "session restored after restart";
+async function restored(page, id) {
+  await restart();
+  await page.goto(`${base}/?token=${TOKEN}&session=${id}`);
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain(MARKER);
+  await page.waitForTimeout(2500); // the new shell's line editor is up
+}
+
+test("a stretch with the restore marker: the lines before it, the marker and the lines after it, each once", async ({ page }) => {
+  test.setTimeout(300000);
+  await open(page);
+  const id = await page.evaluate(() => sessionId);
+  await run(page, "wide 3000", "PRINTED-3000");
+  await page.waitForTimeout(2500); // a save
+  await restored(page, id);
+  await run(page, "wide 20000 3001", "PRINTED-23000");
+  await page.waitForTimeout(2500);
+  await again(page, "PRINTED-23000");
+  const s0 = await state(page);
+  expect(s0.oldest).toBe(0);
+  expect(s0.from).toBeGreaterThan(0);
+  expect((await allText(page)).includes(MARKER), "the marker is not in the replay any more").toBe(false);
+  await toTop(page);
+  await page.locator("#olderbtn").click();
+  await expect.poll(async () => (await state(page)).from, { timeout: 30000 }).toBe(0);
+  const held = await wideRows(page);
+  expect(held.other).toEqual([]);
+  expect(held.numbers).toEqual(upTo(23000));
+  const at = held.rows.findIndex((r) => r.includes(MARKER));
+  expect(held.rows.filter((r) => r.includes(MARKER)).length, "the marker, once").toBe(1);
+  expect(held.rows.slice(0, at).filter((r) => /^wide-/.test(r)).length, "the lines from before the restart are above it").toBe(3000);
+  expect(held.rows.slice(0, at).some((r) => r === "PRINTED-3000")).toBe(true);
+});
+
+test("a full-screen program was up when the product stopped: its last screen is among the older lines, above the marker", async ({ page }) => {
+  test.setTimeout(300000);
+  await open(page);
+  const id = await page.evaluate(() => sessionId);
+  await run(page, "wide 3000", "PRINTED-3000");
+  await run(page, "tui", "TUI-UP");
+  await page.waitForTimeout(2500); // a save
+  await restored(page, id);
+  await run(page, "wide 20000 3001", "PRINTED-23000");
+  await page.waitForTimeout(2500);
+  await again(page, "PRINTED-23000");
+  expect((await allText(page)).includes(MARKER)).toBe(false);
+  await toTop(page);
+  await page.locator("#olderbtn").click();
+  await expect.poll(async () => (await state(page)).from, { timeout: 30000 }).toBe(0);
+  const held = await wideRows(page);
+  expect(held.other).toEqual([]);
+  expect(held.numbers).toEqual(upTo(23000));
+  const at = held.rows.findIndex((r) => r.includes(MARKER));
+  expect(held.rows.filter((r) => r.includes(MARKER)).length).toBe(1);
+  const screen = held.rows.findIndex((r) => r.includes("the program's screen"));
+  expect(held.rows.filter((r) => r.includes("the program's screen")).length, "the screen the marker kept, once").toBe(1);
+  expect(screen, "above the marker").toBeLessThan(at);
+  expect(screen, "below the lines printed before the program").toBeGreaterThan(held.rows.findIndex((r) => r === "PRINTED-3000"));
 });
