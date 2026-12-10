@@ -478,14 +478,14 @@ test("the server stops keeping history: a bar says so and stays; saving again is
   await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: true, free_bytes: 300 * 1048576 }));
   await expect(histbar(page)).toBeVisible();
   await expect(page.locator("#histtext")).toContainText("History is not being saved");
-  await expect(page.locator("#histtext")).toContainText("300 MB free");
+  await expect(page.locator("#histtext")).toContainText("300.0 MB free");
   await expect(page.locator("#histclose")).toBeHidden();
   // The terminal is below it, and still the terminal.
   await run(page, "rows 5", "PRINTED-5");
   expect(await page.locator("#term").innerText()).not.toContain("History is not being saved");
   // Said again by the server (another page's attach): one bar.
   await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: true, free_bytes: 200 * 1048576 }));
-  await expect(page.locator("#histtext")).toContainText("200 MB free");
+  await expect(page.locator("#histtext")).toContainText("200.0 MB free");
   // Room again.
   await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: false, free_bytes: 2 * 1073741824 }));
   await expect(page.locator("#histtext")).toContainText("History is being saved again");

@@ -1903,7 +1903,7 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     eq(v.show, false, "not saved: nothing to say, no bar");
     v = h.historyBarView({ stopped: true, resumed: false, free: 300 * 1048576, lost: 0 });
     eq([v.show, v.close, v.kind].join("|"), "true|false|stopped", "not saved: while the server keeps no history the bar stays, and cannot be closed");
-    ok(/not being saved/.test(v.text) && /disk/.test(v.text) && /300 MB free/.test(v.text), "not saved: it says what is not saved, why, and how much room is left: " + v.text);
+    ok(/not being saved/.test(v.text) && /disk/.test(v.text) && /300\.0 MB free/.test(v.text), "not saved: it says what is not saved, why, and how much room is left: " + v.text);
     ok(/by itself/.test(v.text), "not saved: ... and that saving comes back by itself");
     v = h.historyBarView({ stopped: true, resumed: false, free: null, lost: 0 });
     ok(v.show && !/free/.test(v.text) && /not being saved/.test(v.text), "not saved: a hello says only that it is stopped: no number: " + v.text);
