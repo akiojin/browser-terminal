@@ -11,6 +11,10 @@ module.exports = defineConfig({
   reporter: "list",
   outputDir: "test-results",
   use: {
+    // No browser window opens on the machine that runs the tests. Said
+    // here and not left to Playwright's default, so that it is the
+    // project's choice; `--headed` on the command line still overrides it.
+    headless: true,
     channel: process.env.PW_CHANNEL || "chrome",
     viewport: { width: 1100, height: 720 },
     screenshot: "only-on-failure",
