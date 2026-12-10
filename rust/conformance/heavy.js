@@ -553,7 +553,15 @@ const RESIZE_CHECKS = [
         const got = lines.filter((l) => /^h[a-e]-/.test(l));
         const at = got.findIndex((l, i) => l !== wanted[i]);
         const shown = (l) => (l === undefined ? 'nothing' : JSON.stringify(l.length > 60 ? `${l.slice(0, 40)}… (${l.length} characters)` : l));
-        assert(at < 0 && got.length === wanted.length, `${what}: ${got.length} lines of ${wanted.length}; the first that differs is line ${at < 0 ? got.length : at}: ${shown(got[at < 0 ? got.length : at])} where ${shown(wanted[at < 0 ? got.length : at])} belongs`);
+        if (at < 0 && got.length === wanted.length) return;
+        // For whoever reads the failure: the text as it was given, and
+        // what the session sent (out/ is kept with the run's report).
+        const out = path.join(__dirname, 'out');
+        fs.mkdirSync(out, { recursive: true });
+        fs.writeFileSync(path.join(out, 'H11-history.txt'), lines.join('\n'));
+        fs.writeFileSync(path.join(out, 'H11-stream.bin'), c.bytes());
+        const where = at < 0 ? got.length : at;
+        throw new CheckError(`${what}: ${got.length} lines of ${wanted.length}; the first that differs is line ${where}: ${shown(got[where])} where ${shown(wanted[where])} belongs (the text and the session's stream are in out/H11-history.txt and out/H11-stream.bin)`);
       };
       c.resize(100, 20);
       await c.idle(1500);

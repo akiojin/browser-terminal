@@ -1526,7 +1526,21 @@ impl Writer {
         // (Behind whole records only: a record that was cut short — the
         // product ended in the middle of writing it — is taken off, or
         // every record behind it would be read out of step.)
-        let done = fs::OpenOptions::new().create(true).write(true).truncate(anew).open(&path).and_then(|mut file| {
+        // (Private to its owner, like the history beside it — also a
+        // file an earlier version made, which did not see to that.)
+        let mut options = fs::OpenOptions::new();
+        options.create(true).write(true).truncate(anew);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let done = options.open(&path).and_then(|mut file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             let len = file.metadata()?.len();
             let whole = len - len % 9;
             if whole != len {
@@ -2558,6 +2572,20 @@ mod tests {
         w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
         assert_eq!(read_sizes(&history_dir(&dir.store()), "a"), [(0, (80, 24)), (10, (135, 35)), (19, (100, 30))]);
         assert_eq!(read_sizes(&history_dir(&dir.store()), "nobody"), []);
+        // The marks are private to their owner, as the history is — also
+        // a file that was not (an earlier version made it so).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.history("open-a.marks");
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut o = open("a", 0, text.len() as u64 + 6, b"five\r\n");
+            o.marks = vec![Mark { at: text.len() as u64 + 12, kind: MarkKind::Line }];
+            w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            assert_eq!(mode(&path), 0o600);
+        }
         // (The records are in the file in the order they were written.)
         let marks = read_marks(&dir.history("open-a.marks"));
         assert_eq!(marks.iter().map(|m| (m.offset(), m.kind)).collect::<Vec<_>>(), [(0, MarkKind::Size), (5, MarkKind::Line), (10, MarkKind::Size), (19, MarkKind::Size)]);
