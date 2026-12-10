@@ -222,7 +222,7 @@ test("the page holds 200,000 lines and the text is not in them: said, and nothin
   await hello(page, hist.end, 0);
   await find(page, "nowhere-to-be-found");
   await olderBtn(page).click();
-  await expect(note(page)).toHaveText("Not found within the 200,000 lines the page can hold.", { timeout: 60000 });
+  await expect(note(page)).toHaveText("Not found within the 200,000 lines the page can hold. Download history has all of it.", { timeout: 60000 });
   expect(calls.length).toBe(1);
   await expect(olderBtn(page)).toBeHidden();
 });

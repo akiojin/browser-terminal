@@ -335,7 +335,7 @@ test("seen history is kept up to 200,000 lines; back at the newest lines the usu
   expect(calls.length).toBe(1);
   await toTop(page);
   await expect(band(page)).toHaveAttribute("data-kind", "limit");
-  await expect(page.locator("#olderbtn")).toHaveText("The page holds 200,000 lines of this tab and loads no more.");
+  await expect(page.locator("#olderbtn")).toHaveText("The page holds 200,000 lines of this tab and loads no more. Download history has all of it.");
   await expect(page.locator("#olderbtn")).toBeDisabled();
   await page.keyboard.press("Shift+PageUp");
   await page.waitForTimeout(300);

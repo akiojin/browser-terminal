@@ -396,6 +396,12 @@ line of the history are both reachable.
   older history on the server. It loads that history piece by piece until
   the text is found in a piece, the first output is reached, the page
   holds 200,000 lines, or it is stopped (the button, or Esc).
+- **Download history** (BT-009 FR-16): the whole history of the tab — also
+  what the page has not loaded — as a text file, as the server keeps it
+  (`GET /sessions/<id>/history.txt`). The browser downloads it itself; the
+  page only asks first whether the server can give it, and says so when it
+  cannot. No button with a server that does not say where its history
+  begins.
 
 Tests: `tests/term-core.test.js` (the history's data) and
 `tests/e2e/scrollback.spec.js` (the document's size, both ends reached).

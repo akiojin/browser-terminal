@@ -151,6 +151,7 @@
               background: var(--err-bg); color: var(--err-text); border: 1px solid var(--err-border);
               border-radius: 6px; font-size: 13px; line-height: 1.4; }
   #clipnote[hidden] { display: none; }
+  #downloadhistory[hidden] { display: none; }
   #clipnote button { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
   #pastlist { overflow-y: auto; padding: 0 12px 12px; display: flex; flex-direction: column; gap: 6px; }
   .prow { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
@@ -336,6 +337,7 @@
     <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
     <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
     <button id="copyhistory" title="Copy the whole history of this tab and its screen to the clipboard, as text">Copy history</button>
+    <button id="downloadhistory" hidden>Download history</button>
     <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
   </div>
@@ -1714,7 +1716,31 @@ function historyCopyNote(info) {
   if (unloaded > 0) parts.push("about " + loadSize(unloaded) + " of older history, which is on the server and not loaded");
   else if (info && info.older) parts.push("older history, which is on the server and not loaded");
   if (!parts.length) return "";
-  return "Copied what the page holds. Not in the copy: " + parts.join("; and ") + ".";
+  return "Copied what the page holds. Not in the copy: " + parts.join("; and ") + "." + (info && info.download ? " Download history has all of it." : "");
+}
+
+// --- "Download history" (Issue #140 B5; BT-009 FR-16) -------------------------
+// The whole history of a tab as the server keeps it, as a text file
+// (GET /sessions/<id>/history.txt). `s`: said (the server's hello names
+// where its history begins: a server that does not has no such file),
+// busy (the server is being asked whether it can give the file),
+// updating.
+function downloadView(s) {
+  if (!s.said) return { show: false, press: false, label: "", title: "" };
+  if (s.busy) return { show: true, press: false, label: "Preparing download…", title: "The server is asked for the history of this tab" };
+  if (s.updating) return { show: true, press: false, label: "Download history", title: "The server is being updated — the history can be downloaded after that" };
+  return { show: true, press: true, label: "Download history",
+    title: "Save the whole history of this tab — also what this page has not loaded — as a text file, as the server keeps it" };
+}
+// What is said when the server does not give the file. `f`: status (0:
+// no answer).
+function downloadFailure(f) {
+  const status = Number(f && f.status) || 0;
+  const why = status === 0 ? "the server could not be reached, or did not answer"
+    : status === 404 ? "the tab is not on the server any more — it was closed (404)"
+    : status === 503 ? "the server is starting or being updated (503). Try again in a moment"
+    : "the server answered " + status;
+  return "History was not downloaded: " + why + ".";
 }
 
 // --- "Show older history": the band and the load (Issue #140 B3) --------------
@@ -1735,7 +1761,7 @@ function olderBandView(s) {
   // there the band waits to be asked for, and the first row stays free.
   if (!older || s.alt || !s.top || !(s.scrolled || s.asked)) return { show: false };
   if (s.lines >= s.limit) {
-    return { show: true, kind: "limit", press: false, text: "The page holds " + Number(s.limit).toLocaleString("en-US") + " lines of this tab and loads no more." };
+    return { show: true, kind: "limit", press: false, text: "The page holds " + Number(s.limit).toLocaleString("en-US") + " lines of this tab and loads no more. Download history has all of it." };
   }
   if (s.updating) return { show: true, kind: "updating", press: false, text: "The server is being updated — older history can be loaded after that." };
   if (s.from === null || s.from === undefined) {
@@ -1758,7 +1784,7 @@ function findOlderView(s) {
   const can = s.oldest !== null && s.oldest !== undefined && s.from !== null && s.from !== undefined && s.oldest < s.from &&
     s.lines < s.limit && !s.updating;
   const note = s.outcome === "start" ? "Not found: the first output of this tab is reached."
-    : s.outcome === "limit" ? "Not found within the " + Number(s.limit).toLocaleString("en-US") + " lines the page can hold."
+    : s.outcome === "limit" ? "Not found within the " + Number(s.limit).toLocaleString("en-US") + " lines the page can hold. Download history has all of it."
     : s.outcome === "failed" ? "Older history could not be loaded."
     : "";
   // Searched through already (to the first output, or to all the page can
@@ -3069,6 +3095,7 @@ function render() {
   }
   if (findOpen) paintFind();
   paintOlder();
+  paintDownload();
   lastPaintAt = performance.now();
   if (perfAgg) perfAgg.noteRender(lastPaintAt - perfT0, pending.length, perfRebuiltRows);
 }
@@ -5143,10 +5170,59 @@ document.getElementById("copyhistory").onclick = async (ev) => {
   const ok = text ? await copyPlainText(text) : false;
   const unloaded = Number.isFinite(term.histFrom) && Number.isFinite(term.histOldest) ? Math.max(0, term.histFrom - term.histOldest) : null;
   const olderThere = unloaded === null && Number.isFinite(term.histOldest); // the server has history; where the first line held begins is not known
-  clipNote(!text ? "" : ok ? historyCopyNote({ dropped: term.histFrom === null ? term.sbDropped : 0, unloaded, older: olderThere }) : COPY_FAILED);
+  clipNote(!text ? "" : ok ? historyCopyNote({ dropped: term.histFrom === null ? term.sbDropped : 0, unloaded, older: olderThere, download: helloHistory.oldest !== null }) : COPY_FAILED);
   flashLabel(btn, ok ? "Copied " + text.split("\n").length.toLocaleString("en-US") + " lines" : text ? "Copy failed" : "Nothing to copy");
   ime.focus({ preventScroll: true });
 };
+// "Download history" (BT-009 FR-16): the whole history of this tab as
+// the server keeps it — also what this page has not loaded — as a text
+// file. The browser downloads it itself, from the server's address: the
+// page does not read the text, however long it is, and the browser shows
+// how far the download is and can stop it. Before that the page asks for
+// the same file and lets the answer go as soon as its first line is
+// there: so that what the server says when it cannot give the file (the
+// tab is closed, the server is starting) is said here, and not as a
+// download that failed.
+const downloadBtn = document.getElementById("downloadhistory");
+let downloadBusy = null;   // the question in hand: an AbortController
+let downloadPainted = "";
+function paintDownload() {
+  const v = downloadView({ said: helloHistory.oldest !== null, busy: !!downloadBusy, updating: serverUpdating() });
+  const sig = v.show + "\n" + v.press + "\n" + v.label + "\n" + v.title;
+  if (sig === downloadPainted) return;
+  downloadPainted = sig;
+  downloadBtn.hidden = !v.show;
+  downloadBtn.disabled = !v.press;
+  downloadBtn.textContent = v.label;
+  downloadBtn.title = v.title;
+}
+async function downloadHistory() {
+  const id = sessionId;
+  if (!id || downloadBusy) return;
+  const address = "/sessions/" + encodeURIComponent(id) + "/history.txt" + authQuery();
+  const ctl = downloadBusy = new AbortController();
+  paintDownload();
+  let status = 0;
+  try {
+    const wait = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch(address, { signal: ctl.signal, cache: "no-store" });
+      status = res.status;
+    } finally {
+      clearTimeout(wait);
+      ctl.abort(); // the answer's first line is enough: the text is not read here
+    }
+  } catch (e) { /* no answer: status stays 0 */ }
+  downloadBusy = null;
+  paintDownload();
+  if (status < 200 || status >= 300) { clipNote(downloadFailure({ status })); return; }
+  const a = document.createElement("a");
+  a.href = address; a.download = ""; a.hidden = true; // (the name is the one the server gives)
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+downloadBtn.onclick = () => { downloadHistory(); ime.focus({ preventScroll: true }); };
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss
   const s = cell.s;
   let fg = colorCss(s.fg, s.bold), bg = colorCss(s.bg, false);
