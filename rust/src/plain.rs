@@ -344,6 +344,14 @@ impl PlainText {
         self.saved.0 = self.saved.0.saturating_sub(1);
     }
 
+    /// A line feed that the stream says (not a wrap): the row it leaves
+    /// ends there, also one that had wrapped before it was written again
+    /// (a Windows console does the same with its rows).
+    fn feed_line(&mut self, out: &mut String) {
+        self.screen[self.row].wrapped = false;
+        self.line_feed(out);
+    }
+
     fn line_feed(&mut self, out: &mut String) {
         self.wrap_next = false;
         if self.row + 1 == self.rows() {
@@ -432,7 +440,7 @@ impl PlainText {
             State::Ground => match c {
                 '\x1b' => self.state = State::Esc,
                 _ if self.alt => {}
-                '\n' | '\x0b' | '\x0c' => self.line_feed(out),
+                '\n' | '\x0b' | '\x0c' => self.feed_line(out),
                 '\r' => (self.col, self.wrap_next) = (0, false),
                 '\x08' => (self.col, self.wrap_next) = (self.col.saturating_sub(1), false),
                 '\t' => (self.col, self.wrap_next) = (((self.col / 8 + 1) * 8).min(self.cols - 1), false),
@@ -461,10 +469,10 @@ impl PlainText {
                             match c {
                                 '7' => self.saved = (self.row, self.col),
                                 '8' => self.go(self.saved.0, self.saved.1),
-                                'D' => self.line_feed(out),
+                                'D' => self.feed_line(out),
                                 'E' => {
                                     self.col = 0;
-                                    self.line_feed(out);
+                                    self.feed_line(out);
                                 }
                                 'M' => (self.row, self.wrap_next) = (self.row.saturating_sub(1), false),
                                 _ => {}
@@ -797,6 +805,23 @@ mod tests {
         // A row above is written again in place; rows are not added.
         same_on((20, 6), b"p1\r\np2\r\n\x1b[2AP1!\r\nP2!\r\n", "P1!\nP2!\n");
         same_on((20, 6), b"one\r\ntwo\r\n\x1b[1;1Hthe first\x1b[3;1H", "the first\ntwo\n");
+    }
+
+    /// A suggestion behind what was typed, longer than the row: it wraps
+    /// onto the next row. The command line is then drawn again, shorter,
+    /// and the suggestion's rest is erased (captured from a Windows
+    /// console whose shell suggests from its history). The row that had
+    /// wrapped ends where the line feed left it: what follows is a line
+    /// of its own.
+    #[test]
+    fn a_row_that_wrapped_and_is_left_by_a_line_feed_ends_there() {
+        same_on(
+            (20, 6),
+            b"PS> \x1b[97m1\x1b[2m\x1b[3m..60 | % { a long one }\x1b[1;6H\x1b[m\x1b[1;5H1..3            \r\n\x1b[10X\x1b[10C\x1b[1;5H1..3\r\n\x1b[mout-1\r\nout-2\r\n",
+            "PS> 1..3\nout-1\nout-2\n",
+        );
+        // (A line that wrapped and was not written again stays one line.)
+        same_on((10, 6), b"0123456789abc\r\nnext\r\n", "0123456789abc\nnext\n");
     }
 
     #[test]
