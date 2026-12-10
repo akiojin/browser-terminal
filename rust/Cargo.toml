@@ -1,6 +1,6 @@
 [package]
 name = "browser-terminal"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 publish = false
 # `cargo run` in this workspace means the product, not a launcher binary.
@@ -75,6 +75,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_DataExchange",
