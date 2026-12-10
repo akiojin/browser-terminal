@@ -205,6 +205,47 @@ test("the preview route answers like the other past-session routes", async () =>
   for (const s of await past()) expect(Object.keys(s)).toEqual(["id", "name", "user_name", "created_at", "last_active_at", "closed_at", "cwd", "bytes"]);
 });
 
+test("a preview that got no answer leaves its entry as it was, and is asked for again when the dialog is opened again", async ({ page }) => {
+  const seen = watchPreviews(page);
+  let failed = 0;
+  await page.route(`**/past-sessions/${PAST.plain.id}/preview*`, (route) => (failed++ === 0 ? route.fulfill({ status: 500, body: "" }) : route.continue()));
+  await openDialog(page);
+  // The others have theirs; this one shows no preview, and nothing else.
+  await expect(page.locator("#pastlist .ppreview:not([hidden])")).toHaveCount(COUNT - 1);
+  await expect(preview(page, PAST.plain.id)).toBeHidden();
+  await expect(page.locator(`#pastlist .prow[data-id="${PAST.plain.id}"] .pname`)).toHaveText("shell-1");
+  await expect(page.locator("#pasterr")).toBeHidden();
+  // Not asked again while the dialog stays open (the list is polled).
+  await page.waitForTimeout(6000);
+  expect(seen.asked.filter((id) => id === PAST.plain.id)).toHaveLength(1);
+  expect(seen.asked).toHaveLength(COUNT);
+
+  await page.locator("#pastclose").click();
+  await page.locator("#past").click();
+  await expect.poll(() => lines(page, PAST.plain.id)).toHaveLength(6);
+  // Only the one that failed was asked for again.
+  expect(seen.asked).toHaveLength(COUNT + 1);
+  expect(seen.asked[COUNT]).toBe(PAST.plain.id);
+});
+
+test("against a server without previews the list is as it was before, and the page stops asking", async ({ page }) => {
+  // (An older server: the route is not there, and that is a 404.)
+  const seen = watchPreviews(page);
+  await page.route("**/past-sessions/*/preview*", (route) => route.fulfill({ status: 404, body: "" }));
+  await openDialog(page);
+  await page.waitForTimeout(1500);
+  expect(seen.asked).toHaveLength(1);
+  await expect(page.locator("#pastlist .ppreview:not([hidden])")).toHaveCount(0);
+  await expect(page.locator("#pastlist .prow .pname")).toHaveCount(COUNT);
+  await expect(page.locator("#pastlist .prow .preopen")).toHaveCount(COUNT);
+  await expect(page.locator("#pasterr")).toBeHidden();
+  // Opened again: still none asked for.
+  await page.locator("#pastclose").click();
+  await page.locator("#past").click();
+  await page.waitForTimeout(1000);
+  expect(seen.asked).toHaveLength(1);
+});
+
 test("a tab that is closed has its preview at once: what its shell last showed", async ({ page }) => {
   await page.goto(`${base}/?token=${TOKEN}&session=new`);
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
