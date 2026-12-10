@@ -1886,6 +1886,57 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   }
 }
 
+// --- History that is not saved: the notices (Issue #140 B6; BT-009 FR-17) -------
+// The bar that says the server has stopped keeping history (its disk is
+// nearly full), or could not save output; and the line that stands in the
+// history where "Show older history" comes to a stretch the store does
+// not hold.
+{
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const pick = (name) => "typeof " + name + " === \"undefined\" ? null : " + name;
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { historyBarView: " + pick("historyBarView") + ", historyGap: " + pick("historyGap") +
+    ", gapMarker: " + pick("gapMarker") + " };")();
+  ok(h.historyBarView && h.historyGap && h.gapMarker, "not saved: historyBarView, historyGap and gapMarker are there");
+  if (h.historyBarView && h.historyGap && h.gapMarker) {
+    let v = h.historyBarView({ stopped: false, resumed: false, free: null, lost: 0 });
+    eq(v.show, false, "not saved: nothing to say, no bar");
+    v = h.historyBarView({ stopped: true, resumed: false, free: 300 * 1048576, lost: 0 });
+    eq([v.show, v.close, v.kind].join("|"), "true|false|stopped", "not saved: while the server keeps no history the bar stays, and cannot be closed");
+    ok(/not being saved/.test(v.text) && /disk/.test(v.text) && /300\.0 MB free/.test(v.text), "not saved: it says what is not saved, why, and how much room is left: " + v.text);
+    ok(/by itself/.test(v.text), "not saved: ... and that saving comes back by itself");
+    v = h.historyBarView({ stopped: true, resumed: false, free: null, lost: 0 });
+    ok(v.show && !/free/.test(v.text) && /not being saved/.test(v.text), "not saved: a hello says only that it is stopped: no number: " + v.text);
+    v = h.historyBarView({ stopped: false, resumed: true, free: 2 * 1073741824, lost: 0 });
+    eq([v.show, v.close, v.kind].join("|"), "true|true|resumed", "not saved: saving again is said, and that bar can be closed");
+    ok(/saved again/.test(v.text) && /in between/.test(v.text) && /not kept/.test(v.text), "not saved: ... with what happened to the output in between: " + v.text);
+    v = h.historyBarView({ stopped: false, resumed: false, free: null, lost: 5 * 1048576 });
+    eq([v.show, v.close, v.kind].join("|"), "true|true|lost", "not saved: output that could not be saved is said, in a bar that can be closed");
+    ok(/5\.0 MB/.test(v.text) && /this tab/.test(v.text) && /could not be saved/.test(v.text), "not saved: ... with how much, and of which tab: " + v.text);
+    v = h.historyBarView({ stopped: true, resumed: false, free: 100 * 1048576, lost: 3 * 1024 });
+    eq([v.close, v.kind].join("|"), "false|stopped", "not saved: both: the bar stays");
+    ok(/not being saved/.test(v.text) && /3 KB/.test(v.text), "not saved: ... and says both: " + v.text);
+    v = h.historyBarView({ stopped: false, resumed: true, free: null, lost: 2048 });
+    ok(/saved again/.test(v.text) && /2 KB/.test(v.text) && v.close, "not saved: saving again, and output lost: both are said: " + v.text);
+
+    eq(JSON.stringify(h.historyGap("1000-5000", 5000)), JSON.stringify({ from: 1000, to: 5000, bytes: 4000 }), "not saved: the stretch the server names");
+    eq(JSON.stringify(h.historyGap(" 0-12 ", 12)), JSON.stringify({ from: 0, to: 12, bytes: 12 }), "not saved: ... from the first byte");
+    eq(h.historyGap(null, 5000), null, "not saved: no such header: no stretch");
+    eq(h.historyGap("", 5000), null, "not saved: ... an empty one");
+    eq(h.historyGap("abc", 5000), null, "not saved: a header that is not a stretch is none");
+    eq(h.historyGap("5000-1000", 5000), null, "not saved: ... nor one that ends before it begins");
+    eq(h.historyGap("1000-4000", 5000), null, "not saved: ... nor one that does not end where the piece asked for ends");
+    const line = h.gapMarker(3 * 1048576);
+    ok(/3\.0 MB/.test(line) && /not saved/.test(line), "not saved: the line that stands for the stretch says how much was not saved: " + JSON.stringify(line));
+    ok(/\r\n$/.test(line) && line.indexOf("\x1b[") === 0, "not saved: ... a line of its own, in a colour");
+    const t = new TermCore(40, 5, { scrollbackLimit: Infinity });
+    t.feed(line);
+    const rows = t.drainRows();
+    ok(rows.length >= 1 && rows.map((r) => t.rowText(r)).join("").includes("not saved here"), "not saved: read by a screen, it is rows for the history");
+    ok(rows[0][0].s.fg !== null, "not saved: ... in a colour of its own");
+  }
+}
+
 // --- "Download history" (Issue #140 B5; BT-009 FR-16) ---------------------------
 // The button's states, the file's name out of the server's answer, and
 // what is said where the page cannot give everything.

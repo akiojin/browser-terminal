@@ -306,6 +306,14 @@
   #updbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
             border-bottom: 1px solid var(--border); border-left: 3px solid var(--accent); font-size: 13px; }
   #updbar.show { display: flex; }
+  /* History that is not saved (the server's disk is nearly full, or its
+     store could not be written): said, and it stays while that lasts. */
+  #histbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
+             border-bottom: 1px solid var(--border); border-left: 3px solid #d9a441; font-size: 13px; }
+  #histbar.show { display: flex; }
+  #histtext { flex: 1; }
+  #histclose { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
+  #histclose[hidden] { display: none; }
   #updtext { flex: 1; }
   #errtext { flex: 1; white-space: pre-wrap; word-break: break-word; }
   #errdismiss { background: transparent; border: 0; color: var(--err-text);
@@ -351,6 +359,7 @@
 </dialog>
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
 <div id="updbar" role="status"><span id="updtext"></span><button id="updcancel">Cancel update</button></div>
+<div id="histbar" role="status"><span id="histtext"></span><button id="histclose" title="Close" aria-label="Close">×</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="term"></div>
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
@@ -1719,6 +1728,46 @@ function historyCopyNote(info) {
   return "Copied what the page holds. Not in the copy: " + parts.join("; and ") + "." + (info && info.download ? " Download history has all of it." : "");
 }
 
+// --- History that is not saved (Issue #140 B6; BT-009 FR-17) -------------------
+// The bar under the header. `s`: stopped (the server keeps no history
+// now: its disk is nearly full), free (the room it says is left, in
+// bytes; null: it did not say), resumed (it keeps history again, and that
+// has not been closed yet), lost (bytes of this tab's output that the
+// server could not save, since that was last closed).
+function historyBarView(s) {
+  const lost = Number(s.lost) || 0;
+  const also = lost > 0 ? " " + loadSize(lost) + " of this tab's output could not be saved." : "";
+  if (s.stopped) {
+    const free = s.free !== null && s.free !== undefined && Number.isFinite(Number(s.free)) ? " (" + loadSize(s.free) + " free)" : "";
+    return { show: true, close: false, kind: "stopped",
+      text: "History is not being saved: the server's disk is nearly full" + free + ". Output that leaves the newest part of a tab's history is not kept. " +
+        "Saving resumes by itself when there is room again." + also };
+  }
+  if (s.resumed) {
+    return { show: true, close: true, kind: "resumed", text: "History is being saved again. Output from the time in between was not kept." + also };
+  }
+  if (lost > 0) {
+    return { show: true, close: true, kind: "lost",
+      text: loadSize(lost) + " of this tab's output could not be saved (the server could not write its store) and is not in the history." };
+  }
+  return { show: false, close: false, kind: "", text: "" };
+}
+// The stretch the store does not hold, out of an answer's
+// X-BT-History-Gap ("<from>-<to>"; it ends where the piece asked for
+// ends, `before`). null: the answer names none.
+function historyGap(header, before) {
+  const m = /^\s*(\d+)-(\d+)\s*$/.exec(String(header === null || header === undefined ? "" : header));
+  if (!m) return null;
+  const from = Number(m[1]), to = Number(m[2]);
+  if (!(from < to) || to !== Number(before)) return null;
+  return { from, to, bytes: to - from };
+}
+// The line that stands in the history for such a stretch, as output to be
+// read by a screen.
+function gapMarker(bytes) {
+  return "\x1b[33m--- " + loadSize(bytes) + " of output was not saved here ---\x1b[0m\r\n";
+}
+
 // --- "Download history" (Issue #140 B5; BT-009 FR-16) -------------------------
 // The whole history of a tab as the server keeps it, as a text file
 // (GET /sessions/<id>/history.txt). `s`: said (the server's hello names
@@ -2522,6 +2571,9 @@ async function loadOlder(then) {
       return;
     }
     job.from = from;
+    // The stretch before `before` is one the store does not hold: no
+    // body, and a line that says so goes in its place.
+    job.gap = historyGap(res.headers.get("X-BT-History-Gap"), before);
     const parts = [];
     if (res.body && res.body.getReader) {
       const reader = res.body.getReader();
@@ -2547,7 +2599,7 @@ async function loadOlder(then) {
       : "the server could not be reached");
     return;
   }
-  job.text = new TextDecoder("utf-8").decode(bytes);
+  job.text = job.gap ? gapMarker(job.gap.bytes) : new TextDecoder("utf-8").decode(bytes);
   job.reader = new TermCore(screen.cols, screen.rows, { scrollbackLimit: Infinity });
   // A stretch that holds a restore marker is read like a restored
   // session's replay (see adoptReplay): the clear behind the marker does
@@ -3600,6 +3652,60 @@ document.getElementById("updcancel").onclick = async () => {
     // Not cancelled: the notice stays, and says so by still counting.
   }
 };
+// History that is not saved (BT-009 FR-17): what the server says about
+// it — in its hello (history_stopped), when it stops and resumes
+// (history_retention), and when output of a tab could not be saved
+// (history_lost) — is said in a bar under the header.
+const histbar = document.getElementById("histbar");
+const histNote = { stopped: false, free: null, resumed: false, lost: new Map() }; // lost: bytes per session
+function paintHistoryBar() {
+  // What it says is of the tab on show: it is painted again when that
+  // changes (switchToSession, openNewSession, showNoSession).
+  const v = historyBarView({ stopped: histNote.stopped, free: histNote.free, resumed: histNote.resumed, lost: histNote.lost.get(sessionId) || 0 });
+  const was = histbar.offsetHeight;
+  histbar.classList.toggle("show", v.show);
+  histbar.dataset.kind = v.kind;
+  document.getElementById("histtext").textContent = v.text;
+  document.getElementById("histclose").hidden = !v.close;
+  // The bar takes its height from the terminal (it comes, goes, or its
+  // text wraps onto another line): the rows are counted again and the
+  // server is told, or the last rows would be under the window's edge.
+  if (histbar.offsetHeight !== was) { const m = measure(); sendResize(m.cols, m.rows); requestRender(); }
+}
+function setHistoryStopped(stopped, free) {
+  if (stopped) { histNote.stopped = true; histNote.resumed = false; histNote.free = free; }
+  else { if (histNote.stopped) histNote.resumed = true; histNote.stopped = false; histNote.free = null; }
+  paintHistoryBar();
+}
+function noteHistoryRetention(msg) {
+  const free = Number(msg && msg.free_bytes);
+  setHistoryStopped(!!(msg && msg.stopped), Number.isFinite(free) && msg.free_bytes != null ? free : null);
+}
+function noteHistoryHello(msg) {
+  // (A hello says only whether; how much room is left comes with the
+  // message when it changes.)
+  if (!msg || typeof msg.history_stopped !== "boolean") {
+    // A server that does not say (an older one) keeps none of this: what
+    // was known of a stop is let go, and that is not "saving again" —
+    // nobody said so.
+    histNote.stopped = false; histNote.free = null;
+    paintHistoryBar();
+    return;
+  }
+  setHistoryStopped(msg.history_stopped, histNote.stopped ? histNote.free : null);
+}
+function noteHistoryLost(msg) {
+  const bytes = Number(msg && msg.bytes);
+  if (!sessionId || !Number.isFinite(bytes) || bytes <= 0) return;
+  histNote.lost.set(sessionId, (histNote.lost.get(sessionId) || 0) + bytes);
+  paintHistoryBar();
+}
+document.getElementById("histclose").onclick = () => {
+  histNote.resumed = false;
+  histNote.lost.delete(sessionId);
+  paintHistoryBar();
+  ime.focus({ preventScroll: true });
+};
 let ws = null;
 let linkOn = null;        // last setStatus state: true on, false off, null busy
 let currentAlive = false; // the attached session's shell is still running
@@ -3846,6 +3952,7 @@ async function fallbackAttach() {
           const next = pickRecoverySession(list, forId) || tabAfterClose(list, forId);
           if (!next) { showNoSession(); refreshSessions(); return; }
           sessionId = next;
+          paintHistoryBar();
           connect();
           return;
         }
@@ -3854,6 +3961,7 @@ async function fallbackAttach() {
     // No session of its own (the page was opened without one): the one
     // this browser showed last, else the first that is open.
     sessionId = (!forId && lastShownSession(list)) || pickRecoverySession(list, forId);
+    paintHistoryBar();
     if (!sessionId && !newSessionWanted) {
       // None is open: say so, with the past sessions on offer if the
       // server keeps them — and start nothing.
@@ -3950,6 +4058,7 @@ function showNoSession() {
   currentLabel = "";
   currentUserName = null;
   showScreen(null);
+  paintHistoryBar();
   // Said on the screen too (the next attach resets it): a blank page
   // would look broken.
   term.feed("\x1b[2mNo open session. Use + to start one" +
@@ -4084,6 +4193,7 @@ function connect() {
           // oldest place the server can still send (Issue #140 §2). A
           // server that does not say has nothing older to give.
           helloHistory = historyPositions(msg);
+          noteHistoryHello(msg);
           setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None
@@ -4126,6 +4236,10 @@ function connect() {
           currentUserName = msg.user_name || null;
           updateTitle();
           refreshSessions();
+        } else if (msg.type === "history_retention") {
+          noteHistoryRetention(msg);
+        } else if (msg.type === "history_lost") {
+          noteHistoryLost(msg);
         } else if (msg.type === "update-notice") {
           noteUpdateNotice(msg);
         } else if (msg.type === "update-cancelled") {
@@ -4725,6 +4839,7 @@ function switchToSession(id) {
   // brings it up to date.
   showScreen(id);
   sessionId = id; newSessionWanted = false; errorAlertArmed = true; resetRecovery(); connect();
+  paintHistoryBar();
   renderTabs();
 }
 function openNewSession() {
@@ -4732,6 +4847,7 @@ function openNewSession() {
   armInputGuard();
   showScreen(null);
   sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
+  paintHistoryBar();
   renderTabs();
 }
 function leaveClosedTab(sock) {
