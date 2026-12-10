@@ -251,10 +251,29 @@ fn read_marks(path: &Path) -> Vec<Mark> {
 /// say them: each with the stream offset it holds from, oldest first —
 /// of the history file and of its earlier pieces.
 pub fn read_sizes(history: &Path, id: &str) -> Vec<(u64, (u16, u16))> {
-    let name = file_name("open", id);
-    let mut files = vec![marks_name(&name)];
+    sizes_of(history, &file_name("open", id))
+}
+
+/// The history file of the past session `id` (BT-003 FR-56).
+pub fn past_file(history: &Path, id: &str) -> PathBuf {
+    history.join(file_name("past", id))
+}
+
+/// The same of a past session, whose history file is `file` (BT-003
+/// FR-56: the marks and the earlier pieces have its name).
+pub fn read_past_sizes(file: &Path) -> Vec<(u64, (u16, u16))> {
+    match (file.parent(), file.file_name()) {
+        (Some(history), Some(name)) => sizes_of(history, &name.to_string_lossy()),
+        _ => Vec::new(),
+    }
+}
+
+/// The sizes the marks of the history file `name` say, and those of its
+/// earlier pieces.
+fn sizes_of(history: &Path, name: &str) -> Vec<(u64, (u16, u16))> {
+    let mut files = vec![marks_name(name)];
     if let Ok(entries) = fs::read_dir(history) {
-        files.extend(entries.flatten().filter_map(|e| piece_of(&e.file_name().to_string_lossy())).filter(|(of, _)| *of == name).map(|(_, piece)| marks_name(&piece.file)));
+        files.extend(entries.flatten().filter_map(|e| piece_of(&e.file_name().to_string_lossy())).filter(|(of, _)| of == name).map(|(_, piece)| marks_name(&piece.file)));
     }
     let mut sizes: Vec<(u64, (u16, u16))> = files.iter().flat_map(|file| read_marks(&history.join(file))).filter_map(|m| Some((m.offset(), m.sized()?))).collect();
     sizes.sort_by_key(|&(at, _)| at);
@@ -702,8 +721,9 @@ fn read_history_file(path: &Path, start: u64) -> io::Result<(u64, Vec<u8>)> {
     read_history_from(path, start).map(|(_, at, bytes)| (at, bytes))
 }
 
-/// [`read_history_file`], and the stream offset of the file's first byte.
-fn read_history_from(path: &Path, start: u64) -> io::Result<(u64, u64, Vec<u8>)> {
+/// A history file, opened: the stream offset of its first byte, and how
+/// many bytes of the stream it holds. The file is read from there on.
+fn open_history(path: &Path) -> io::Result<(fs::File, u64, u64)> {
     let not_one = || io::Error::new(io::ErrorKind::InvalidData, "not a history file");
     let mut file = fs::File::open(path)?;
     let mut head = [0u8; HEADER];
@@ -713,6 +733,12 @@ fn read_history_from(path: &Path, start: u64) -> io::Result<(u64, u64, Vec<u8>)>
     }
     let origin = u64::from_le_bytes(head[8..].try_into().expect("eight bytes"));
     let held = file.metadata()?.len().saturating_sub(HEADER as u64);
+    Ok((file, origin, held))
+}
+
+/// [`read_history_file`], and the stream offset of the file's first byte.
+fn read_history_from(path: &Path, start: u64) -> io::Result<(u64, u64, Vec<u8>)> {
+    let (mut file, origin, held) = open_history(path)?;
     let skip = start.saturating_sub(origin).min(held);
     if skip > 0 {
         file.seek(SeekFrom::Start(HEADER as u64 + skip))?;
@@ -720,6 +746,21 @@ fn read_history_from(path: &Path, start: u64) -> io::Result<(u64, u64, Vec<u8>)>
     let mut bytes = Vec::with_capacity((held - skip) as usize + MARKER_ROOM);
     file.read_to_end(&mut bytes)?;
     Ok((origin, origin + skip, bytes))
+}
+
+/// The end of `start..end` of a past session's stream, from its history
+/// file (`end`: `None` is the file's end): at most `most` bytes, and the
+/// stream offset of the first of them. Nothing else of the file is read,
+/// however much it holds (a preview: BT-003 FR-58).
+pub fn read_past_end(path: &Path, start: u64, end: Option<u64>, most: u64) -> io::Result<(u64, Vec<u8>)> {
+    let (mut file, origin, held) = open_history(path)?;
+    let file_end = origin + held;
+    let end = end.map_or(file_end, |end| end.clamp(origin, file_end));
+    let from = start.max(origin).max(end.saturating_sub(most)).min(end);
+    file.seek(SeekFrom::Start(HEADER as u64 + (from - origin)))?;
+    let mut bytes = vec![0u8; (end - from) as usize];
+    file.read_exact(&mut bytes)?;
+    Ok((from, bytes))
 }
 
 /// What a past session's history file holds from the stream offset
@@ -1870,6 +1911,35 @@ mod tests {
         // (The file still holds the four bytes in front: too few to
         // write it anew for.)
         assert_eq!(fs::metadata(dir.history("open-a.log")).unwrap().len(), 16 + 16);
+    }
+
+    /// BT-003 FR-58: the end of a history is read for a preview, a part
+    /// of the stream by its offsets and no more than is asked for — the
+    /// rest of the file is not read.
+    #[test]
+    fn the_end_of_a_history_file_is_read_by_itself() {
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        // A file that begins at 4 of the stream, and holds 4..16.
+        w.save(&Snapshot { open: vec![open("a", 4, 4, b"456789abcdef")], past: vec![] }).unwrap();
+        let file = dir.history("open-a.log");
+        assert_eq!(fs::metadata(&file).unwrap().len(), 16 + 12);
+        // All of it, from where it is asked for; no more than the most.
+        assert_eq!(read_past_end(&file, 4, None, 100).unwrap(), (4, b"456789abcdef".to_vec()));
+        assert_eq!(read_past_end(&file, 10, None, 100).unwrap(), (10, b"abcdef".to_vec()));
+        assert_eq!(read_past_end(&file, 4, None, 3).unwrap(), (13, b"def".to_vec()));
+        // Up to an end: what lies behind it is not read either.
+        assert_eq!(read_past_end(&file, 4, Some(10), 100).unwrap(), (4, b"456789".to_vec()));
+        assert_eq!(read_past_end(&file, 4, Some(10), 2).unwrap(), (8, b"89".to_vec()));
+        // Places the file does not hold are its nearest ones.
+        assert_eq!(read_past_end(&file, 0, Some(99), 100).unwrap(), (4, b"456789abcdef".to_vec()));
+        assert_eq!(read_past_end(&file, 4, Some(2), 100).unwrap(), (4, Vec::new()));
+        assert_eq!(read_past_end(&file, 50, None, 100).unwrap(), (16, Vec::new()));
+        assert_eq!(read_past_end(&file, 12, Some(10), 100).unwrap(), (10, Vec::new()));
+        // No file, or not a history file: an error, as the other readers'.
+        assert_eq!(read_past_end(&dir.history("none.log"), 0, None, 100).unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::write(dir.history("other.log"), b"not a history file at all").unwrap();
+        assert_eq!(read_past_end(&dir.history("other.log"), 0, None, 100).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     /// Issue #140: the file is the whole history. What memory no longer

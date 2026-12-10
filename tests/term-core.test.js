@@ -587,7 +587,7 @@ function splitAfter(s, marker) { // [through marker, rest]
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
   const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   const helpers = new Function(html.slice(hBegin, hEnd) +
-    "\nreturn { pickRecoverySession, reconnectDelayMs, tabAfterClose, pastSessionLabel, pastSessionMeta, formatSessionTime };")();
+    "\nreturn { pickRecoverySession, reconnectDelayMs, tabAfterClose, pastSessionLabel, pastSessionMeta, formatSessionTime, pastPreviewLines, nextPastPreview };")();
   const list = [
     { id: "dead1", alive: true },
     { id: "live1", alive: true },
@@ -623,6 +623,39 @@ function splitAfter(s, marker) { // [through marker, rest]
      "closed 2026-12-05 09:07 · C:\\work", "past: unknown times are left out");
   eq(helpers.pastSessionMeta({ closed_at: when.toISOString(), created_at: when.toISOString(), last_active_at: when.toISOString(), cwd: "" }),
      "closed 2026-12-05 09:07 · created 2026-12-05 09:07 · last active 2026-12-05 09:07", "past: closed, created, last active");
+
+  // Past sessions: the preview (Issue #161, BT-003 FR-58). What the
+  // server answered, as the lines to show.
+  const same = (actual, expected, name) => eq(JSON.stringify(actual), JSON.stringify(expected), name);
+  same(helpers.pastPreviewLines({ lines: ["PS> echo hi", "hi", "PS>"] }), ["PS> echo hi", "hi", "PS>"], "preview: the lines as they are");
+  same(helpers.pastPreviewLines({ lines: [] }), [], "preview: no lines is an answer (nothing to preview)");
+  same(helpers.pastPreviewLines({ lines: ["<img src=x onerror=alert(1)>", "<b>&amp;</b>"] }), ["<img src=x onerror=alert(1)>", "<b>&amp;</b>"],
+    "preview: markup is text, and stays as it was written");
+  same(helpers.pastPreviewLines({ lines: ["    indented", "tail   "] }), ["    indented", "tail"], "preview: the indentation stays, blanks at the end go");
+  same(helpers.pastPreviewLines({ lines: ["1", "2", "3", "4", "5", "6", "7", "8"] }), ["3", "4", "5", "6", "7", "8"], "preview: no more than six lines, the last ones");
+  same(helpers.pastPreviewLines({ lines: ["a", 7, null, { x: 1 }, ["b"], "", "   ", "c"] }), ["a", "c"], "preview: only strings that hold something");
+  same(helpers.pastPreviewLines({ lines: ["one\r\ntwo\x1b[31mred\x07\u0085"] }), ["one  two [31mred"], "preview: a line holds no line end and no control character");
+  eq(Array.from(helpers.pastPreviewLines({ lines: ["あ".repeat(500)] })[0]).length, 200, "preview: a line has at most 200 characters");
+  eq(helpers.pastPreviewLines({ lines: ["😀".repeat(300)] })[0], "😀".repeat(200), "preview: cut between characters, not inside one");
+  for (const [answer, what] of [[null, "null"], [undefined, "nothing"], ["text", "a string"], [{}, "no lines"], [{ lines: "PS>" }, "lines that are no list"], [{ lines: null }, "null lines"]]) {
+    eq(helpers.pastPreviewLines(answer), null, "preview: " + what + " is not an answer");
+  }
+  // Which preview is asked for next: in the order shown, each once.
+  {
+    const past = [{ id: "p1" }, { id: "p2" }, null, { name: "no id" }, { id: "p3" }];
+    const known = new Map(), failed = new Set();
+    eq(helpers.nextPastPreview(past, known, failed), "p1", "preview: the first entry first");
+    known.set("p1", ["PS>"]);
+    eq(helpers.nextPastPreview(past, known, failed), "p2", "preview: then the next without one");
+    failed.add("p2");
+    eq(helpers.nextPastPreview(past, known, failed), "p3", "preview: one that was asked in vain is not asked again");
+    known.set("p3", []);
+    eq(helpers.nextPastPreview(past, known, failed), null, "preview: an empty preview is a preview; none is left");
+    failed.clear();
+    eq(helpers.nextPastPreview(past, known, failed), "p2", "preview: asked again once the failures are forgotten (the dialog was opened again)");
+    eq(helpers.nextPastPreview([], known, failed), null, "preview: no past sessions, nothing to ask");
+    eq(helpers.nextPastPreview(null, known, failed), null, "preview: no list, nothing to ask");
+  }
 
   eq(helpers.reconnectDelayMs(0), 500, "recovery: backoff starts at 500ms");
   eq(helpers.reconnectDelayMs(1), 1000, "recovery: backoff doubles");

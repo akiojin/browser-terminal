@@ -159,6 +159,14 @@
   .prow .pinfo { flex: 1; min-width: 0; }
   .prow .pname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .prow .pmeta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* The last lines of the session (BT-003 FR-58): text, as a terminal
+     shows it — one row a line, cut at the row's width. */
+  .prow .ppreview { margin-top: 5px; padding: 3px 0 3px 8px; border-left: 2px solid var(--btn-border);
+                    color: var(--muted); font-size: 12px; line-height: 1.35;
+                    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+  .prow .ppreview[hidden] { display: none; }
+  .prow .ppreview div { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+  .prow .ppreview.none { font-family: inherit; font-style: italic; }
   .prow button { flex: none; }
   .prow .preopen { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
   .prow .preopen:hover { background: var(--accent-hover); }
@@ -1690,6 +1698,32 @@ function pastSessionMeta(s) {
   if (active) parts.push("last active " + active);
   if (s && s.cwd) parts.push(String(s.cwd));
   return parts.join(" · ");
+}
+// A past session's preview (BT-003 FR-58): the last lines of its
+// history, as the server made them into text.
+const PAST_PREVIEW_LINES = 6;
+const PAST_PREVIEW_CHARS = 200;
+function pastPreviewLines(body) {
+  // What an answer of /past-sessions/:id/preview says, as the lines to
+  // show: strings only, no more of them and no longer than a preview
+  // has, without line ends or other control characters. null when the
+  // answer is not one (the request is then counted as failed).
+  if (!body || !Array.isArray(body.lines)) return null;
+  return body.lines
+    .filter((line) => typeof line === "string")
+    .map((line) => Array.from(line.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).slice(0, PAST_PREVIEW_CHARS).join("").replace(/\s+$/, ""))
+    .filter((line) => line.trim() !== "")
+    .slice(-PAST_PREVIEW_LINES);
+}
+function nextPastPreview(sessions, known, failed) {
+  // Which past session's preview is asked for next: the first in the
+  // list (the order shown) that has none yet and was not asked in vain.
+  // null: none is left to ask for.
+  if (!Array.isArray(sessions)) return null;
+  for (const s of sessions) {
+    if (s && s.id && !known.has(s.id) && !failed.has(s.id)) return s.id;
+  }
+  return null;
 }
 function pickRecoverySession(sessions, excludeId) {
   // Fallback target after the attached session turned out to be gone:
@@ -4002,6 +4036,7 @@ function connect() {
     // sessions here" is asked again, or the × would go on discarding
     // sessions through DELETE on a server that keeps them.
     if (pastSupported === false) pastSupported = null;
+    pastPreviewOff = false; // and "no previews here" as well
     // A reattach replays the scrollback: queued bytes are stale then (the
     // hello discards them). With a count to go on from they are not: the
     // server will send only what follows them.
@@ -4613,6 +4648,13 @@ let sessionListSeq = 0;     // numbers the list requests, in the order they were
 let sessionListShown = 0;   // the request whose answer the tabs show
 let tabsSignature = "";
 let pastSignature = "";
+// The previews of the past sessions (BT-003 FR-58), by id: asked for one
+// at a time while the dialog is open, and kept — a past session does not
+// change, so a preview is asked for once.
+const pastPreviews = new Map();
+const pastPreviewFailed = new Set(); // asked in vain since the dialog was opened: not asked again until it is opened again
+let pastPreviewBusy = false;         // a preview is being asked for
+let pastPreviewOff = false;          // the server has no previews (an older one)
 let armedDeleteId = null;  // the past session whose Delete awaits its second click
 let armedDeleteTimer = null;
 const closingTabs = new Set();
@@ -4909,13 +4951,61 @@ async function refreshPast() {
       pastList = body && Array.isArray(body.sessions) ? body.sessions.filter((s) => s && s.id) : [];
       pastRetentionDays = body && Number(body.retention_days) > 0 ? Number(body.retention_days) : 0;
       answered = true;
+      // (A session that is no longer listed never comes back under its id.)
+      for (const id of pastPreviews.keys()) if (!pastList.some((s) => s.id === id)) pastPreviews.delete(id);
     } // anything else (the server is still starting, …): not known yet
   } catch (e) { /* unreachable: not known yet */ }
   pastBtn.hidden = pastSupported !== true;
   pastBtn.dataset.count = String(pastList.length);
   renderTabs();
-  if (pastDlg.open) renderPast();
+  if (pastDlg.open) { renderPast(); loadPastPreviews(); }
   return answered;
+}
+function fillPastPreview(el, lines) {
+  // The preview of one entry: nothing until the server has answered,
+  // then the lines — each put in as text, whatever it holds.
+  el.textContent = "";
+  el.hidden = !lines;
+  el.classList.toggle("none", !!lines && lines.length === 0);
+  if (!lines) return;
+  if (lines.length === 0) { el.textContent = "(nothing to preview)"; return; }
+  for (const line of lines) {
+    const row = document.createElement("div");
+    row.textContent = line;
+    el.appendChild(row);
+  }
+}
+async function loadPastPreviews() {
+  // One request at a time, in the order shown, and only while the dialog
+  // is open. An answer fills its entry where it is: the list is not
+  // built again (a button under the pointer stays the same button).
+  if (pastPreviewBusy) return;
+  pastPreviewBusy = true;
+  try {
+    while (pastDlg.open && !pastPreviewOff) {
+      const id = nextPastPreview(pastList, pastPreviews, pastPreviewFailed);
+      if (!id) break;
+      let lines = null, missing = false;
+      try {
+        const res = await fetchWithin("/past-sessions/" + encodeURIComponent(id) + "/preview" + authQuery());
+        if (res.ok) lines = pastPreviewLines(await res.json());
+        else missing = res.status === 404;
+      } catch (e) { /* no answer: asked again when the dialog is opened again */ }
+      if (!lines) {
+        pastPreviewFailed.add(id);
+        // 404: the session is gone — or the server has no previews (an
+        // older one), and then none of them is asked for.
+        if (missing && await refreshPast() && pastList.some((s) => s.id === id)) pastPreviewOff = true;
+        continue;
+      }
+      pastPreviews.set(id, lines);
+      for (const row of pastListEl.querySelectorAll(".prow")) {
+        if (row.dataset.id === id) fillPastPreview(row.querySelector(".ppreview"), lines);
+      }
+    }
+  } finally {
+    pastPreviewBusy = false;
+  }
 }
 function renderPast() {
   const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList]);
@@ -4951,7 +5041,11 @@ function renderPast() {
     meta.className = "pmeta";
     meta.textContent = pastSessionMeta(s);
     meta.title = meta.textContent;
-    info.append(name, meta);
+    const preview = document.createElement("div");
+    preview.className = "ppreview";
+    preview.title = "The last lines of this session";
+    fillPastPreview(preview, pastPreviews.get(s.id));
+    info.append(name, meta, preview);
     const reopen = document.createElement("button");
     reopen.className = "preopen";
     reopen.textContent = "Reopen";
@@ -5029,8 +5123,10 @@ pastBtn.onclick = async () => {
   showPastError("");
   disarmDelete();
   pastSignature = "";
+  pastPreviewFailed.clear();
   renderPast();
   pastDlg.showModal();
+  loadPastPreviews();
   await refreshPast();
 };
 document.getElementById("pastclose").onclick = () => pastDlg.close();
