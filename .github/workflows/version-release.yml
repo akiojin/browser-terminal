@@ -107,7 +107,7 @@ jobs:
           PY
           git diff --stat
 
-      - name: Commit to develop and push the release tag
+      - name: Commit and push to develop
         env:
           NEXT: ${{ steps.version.outputs.next }}
         run: |
@@ -116,12 +116,40 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "Version $NEXT"
           git push origin develop
+
+      # The tag goes out only after the RC for this exact commit has
+      # been published: if the formal tag already exists when the
+      # Release workflow's plan step runs, it skips the RC entirely,
+      # and a failed RC build must stop the formal release anyway.
+      - name: Wait for the RC run of this commit
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          run_id=""
+          for i in $(seq 1 30); do
+            run_id=$(gh run list --workflow release.yml --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "no Release run appeared for $sha; refusing to tag" >&2
+            exit 1
+          fi
+          gh run watch "$run_id" --exit-status --interval 20
+
+      - name: Push the release tag
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -euo pipefail
           git tag "v$NEXT"
           git push origin "v$NEXT"
           {
             echo "## Version $NEXT released"
             echo
             echo "- Bump: ${{ inputs.bump }} (from ${{ steps.version.outputs.current }})"
-            echo "- The develop push publishes the release candidate; the tag v$NEXT publishes the formal release."
-            echo "- Watch the Release workflow for both runs to finish."
+            echo "- The RC for this commit is published; the tag v$NEXT now publishes the formal release."
+            echo "- Watch the Release workflow for the tag run to finish."
           } >>"$GITHUB_STEP_SUMMARY"
