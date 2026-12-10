@@ -464,3 +464,114 @@ test("a server without a store has nothing older: its hello says so, and there i
   await toTop(page);
   await expect(band(page)).toBeHidden();
 });
+
+// --- History that is not saved (Issue #140 B6; BT-009 FR-17) --------------------
+// The server's side (A6) stops keeping history when its disk is nearly
+// full. The built product has no way to be told that its disk is full, so
+// the messages are handed to the page here as the server sends them, and
+// the history route is answered by the test.
+const histbar = (page) => page.locator("#histbar");
+
+test("the server stops keeping history: a bar says so and stays; saving again is said, and that can be closed", async ({ page }) => {
+  await open(page);
+  await expect(histbar(page)).toBeHidden();
+  await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: true, free_bytes: 300 * 1048576 }));
+  await expect(histbar(page)).toBeVisible();
+  await expect(page.locator("#histtext")).toContainText("History is not being saved");
+  await expect(page.locator("#histtext")).toContainText("300 MB free");
+  await expect(page.locator("#histclose")).toBeHidden();
+  // The terminal is below it, and still the terminal.
+  await run(page, "rows 5", "PRINTED-5");
+  expect(await page.locator("#term").innerText()).not.toContain("History is not being saved");
+  // Said again by the server (another page's attach): one bar.
+  await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: true, free_bytes: 200 * 1048576 }));
+  await expect(page.locator("#histtext")).toContainText("200 MB free");
+  // Room again.
+  await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: false, free_bytes: 2 * 1073741824 }));
+  await expect(page.locator("#histtext")).toContainText("History is being saved again");
+  await expect(page.locator("#histclose")).toBeVisible();
+  await page.locator("#histclose").click();
+  await expect(histbar(page)).toBeHidden();
+  await expect(page.locator("#ime")).toBeFocused();
+  // A server that keeps history and says so changes nothing.
+  await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: false, free_bytes: 3 * 1073741824 }));
+  await expect(histbar(page)).toBeHidden();
+});
+
+test("a hello that says history is stopped shows the bar at once; one that says it is kept takes it away", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => noteHistoryHello({ type: "session", history_stopped: true }));
+  await expect(histbar(page)).toBeVisible();
+  await expect(page.locator("#histtext")).toContainText("History is not being saved");
+  expect(await page.locator("#histtext").innerText()).not.toContain("free");
+  await page.evaluate(() => noteHistoryHello({ type: "session", history_stopped: false }));
+  await expect(page.locator("#histtext")).toContainText("History is being saved again");
+  await page.locator("#histclose").click();
+  // A server that does not say (an older one): nothing.
+  await page.evaluate(() => noteHistoryHello({ type: "session" }));
+  await expect(histbar(page)).toBeHidden();
+  // The real hello of this server says it keeps history: no bar after an attach.
+  const id = await page.evaluate(() => sessionId);
+  await page.goto(`${base}/?token=${TOKEN}&session=${id}`);
+  await expect.poll(() => allText(page)).not.toBe("\n");
+  await page.waitForTimeout(500);
+  await expect(histbar(page)).toBeHidden();
+});
+
+test("output that could not be saved is said for its tab, added up, until closed", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => noteHistoryLost({ type: "history_lost", bytes: 3 * 1048576 }));
+  await expect(page.locator("#histtext")).toContainText("3.0 MB of this tab's output could not be saved");
+  await page.evaluate(() => noteHistoryLost({ type: "history_lost", bytes: 2 * 1048576 }));
+  await expect(page.locator("#histtext")).toContainText("5.0 MB of this tab's output could not be saved");
+  await page.locator("#histclose").click();
+  await expect(histbar(page)).toBeHidden();
+  // More of it is said again, from there on.
+  await page.evaluate(() => noteHistoryLost({ type: "history_lost", bytes: 1048576 }));
+  await expect(page.locator("#histtext")).toContainText("1.0 MB of this tab's output could not be saved");
+});
+
+test("Show older history comes to a stretch that was not saved: a line stands for it, and what is before it follows", async ({ page }) => {
+  // 400 lines the store holds, then 3 MB that it does not, then the replay.
+  const hist = history(400, 100);
+  const gap = 3 * 1048576;
+  const calls = [];
+  await page.route(/\/sessions\/[^/]+\/history\?/, async (route) => {
+    const before = Number(new URL(route.request().url()).searchParams.get("before"));
+    calls.push(before);
+    const head = { "Content-Type": "application/octet-stream", "X-BT-History-To": String(before) };
+    if (before === hist.end + gap) {
+      await route.fulfill({ status: 200, headers: { ...head, "X-BT-History-From": String(hist.end), "X-BT-History-More": "1", "X-BT-History-Gap": `${hist.end}-${hist.end + gap}` }, body: "" });
+    } else if (before === hist.end) {
+      await route.fulfill({ status: 200, headers: { ...head, "X-BT-History-From": "0", "X-BT-History-More": "0" }, body: hist.bytes });
+    } else {
+      await route.fulfill({ status: 409, body: "" });
+    }
+  });
+  await open(page);
+  await run(page, "rows 80", "PRINTED-80");
+  await hello(page, hist.end + gap, 0);
+  await toTop(page);
+  const was = await state(page);
+  await page.locator("#olderbtn").click();
+  await expect.poll(async () => (await state(page)).from).toBe(hist.end);
+  const now = await state(page);
+  expect(now.held, "one line stands for the stretch").toBe(was.held + 1);
+  const first = await page.evaluate(() => ({ text: term.rowText(term.scrollback[0]), fg: term.scrollback[0][0].s.fg }));
+  expect(first.text).toContain("3.0 MB of output was not saved here");
+  expect(first.fg, "in a colour of its own").not.toBeNull();
+  // The band is there for what lies before the stretch.
+  await toTop(page);
+  await expect(band(page)).toBeVisible();
+  await expect(page.locator("#olderbtn")).toHaveText(/^Show older history \(about \d+ KB more\)$/);
+  await page.locator("#olderbtn").click();
+  await expect.poll(async () => (await state(page)).from).toBe(0);
+  expect(calls).toEqual([hist.end + gap, hist.end]);
+  const rows = await page.evaluate(() => term.scrollback.slice(0, 402).map((r) => term.rowText(r)));
+  expect(rows[0]).toBe("old-000001-plain");
+  expect(rows[399]).toBe("old-000400-green");
+  expect(rows[400]).toContain("was not saved here");
+  expect(await oldLines(page)).toEqual(Array.from({ length: 400 }, (_, i) => i + 1));
+  await toTop(page);
+  await expect(band(page)).toBeHidden();
+});
