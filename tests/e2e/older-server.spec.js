@@ -439,3 +439,86 @@ test("a history of 100 MB is downloaded without the page holding it", async ({ p
   expect(most - before, "the page's own memory does not grow with the file").toBeLessThan(16 * 1048576);
   await expect(dl(page)).toHaveText("Download history");
 });
+
+// --- A stretch the store does not hold (Issue #140 B6; BT-009 FR-17) ------------
+// The product stops keeping history when its disk is nearly full, and the
+// built product cannot be told that it is. So the store is written here
+// the way such a time leaves it (as the server's own test does,
+// rust/tests/history_e2e.rs): an earlier piece, then output that was not
+// kept, then the history file. The index's format is version 3.
+test("the store has a stretch it does not hold: a line stands for it among the older lines, and the history before it follows", async ({ page }) => {
+  test.setTimeout(240000);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bt-e2e-older-gap-"));
+  fs.mkdirSync(path.join(dir, "history"));
+  const port = await freePort();
+  const config = path.join(dir, "config.toml");
+  fs.writeFileSync(config, `port = ${port}\ntoken = "${TOKEN}"\nbind = "127.0.0.1"\npersist_sessions = true\n`);
+  // 2 MiB of numbered lines: the first 1 MiB is in an earlier piece, the
+  // next 400 KiB or so were not kept, the file holds the rest, and memory
+  // kept the last 100 KiB or so of that.
+  const lines = [];
+  let size = 0;
+  while (size < 2 * 1048576) { const l = `${String(lines.length + 1).padStart(7, "0")} compiling module::path::item\r\n`; lines.push(l); size += l.length; }
+  const all = Buffer.from(lines.join(""), "latin1");
+  const lineAfter = (at) => all.indexOf(0x0a, at) + 1;
+  const pieceEnd = lineAfter(1 << 20), origin = lineAfter((1 << 20) + 400 * 1024), start = lineAfter(all.length - 100 * 1024);
+  const file = (from, end) => { const head = Buffer.alloc(16); head.write("BTHIST1\n", "latin1"); head.writeBigUInt64LE(BigInt(from), 8); return Buffer.concat([head, all.subarray(from, end)]); };
+  const piece = `open-bbbb2222.0-${pieceEnd}.log`;
+  fs.writeFileSync(path.join(dir, "history", piece), file(0, pieceEnd));
+  fs.writeFileSync(path.join(dir, "history", "open-bbbb2222.log"), file(origin, all.length));
+  fs.writeFileSync(path.join(dir, "sessions.index.json"), JSON.stringify({
+    version: 3, migrated_from: null, past_sessions: [],
+    sessions: [{ id: "bbbb2222", name: "shell-1", user_name: null, cwd: null, created_at: null, alive: false,
+      history: { file: "open-bbbb2222.log", from: origin, start, end: all.length, earlier: [{ file: piece, from: 0, end: pieceEnd }] } }],
+  }));
+  const built = path.join(__dirname, "..", "..", "rust", "target", "debug", process.platform === "win32" ? "browser-terminal.exe" : "browser-terminal");
+  const product = spawn(process.env.BT_E2E_SERVER || built, ["--config", config], { env: { ...process.env, HOME: dir, BT_NO_TRAY: "1" }, cwd: dir, stdio: "ignore" });
+  try {
+    const at = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 30000;
+    for (;;) {
+      try { const res = await fetch(`${at}/sessions`, { headers: { Authorization: `Bearer ${TOKEN}` } }); if (res.ok && (await res.json()).length === 1) break; } catch (e) { /* not listening yet */ }
+      if (Date.now() > deadline) throw new Error("the server did not restore the session");
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const asked = [];
+    page.on("response", (res) => { if (/\/history\?/.test(res.url())) asked.push({ before: Number(new URL(res.url()).searchParams.get("before")), status: res.status(), from: Number(res.headers()["x-bt-history-from"]), gap: res.headers()["x-bt-history-gap"] || null }); });
+    await page.goto(`${at}/?token=${TOKEN}&session=bbbb2222`);
+    await expect.poll(() => allText(page), { timeout: 30000 }).toContain("session restored after restart");
+    await page.waitForTimeout(1000);
+    const s0 = await state(page);
+    expect(s0.oldest, "the history begins with the earlier piece").toBe(0);
+    expect(s0.from).toBeGreaterThanOrEqual(start);
+    // Up, piece by piece, to the first byte.
+    for (let i = 0; i < 12 && (await state(page)).from > 0; i++) {
+      const was = (await state(page)).from;
+      await toTop(page);
+      await expect(band(page)).toBeVisible();
+      await page.locator("#olderbtn").click();
+      await expect.poll(async () => (await state(page)).from, { timeout: 30000 }).toBeLessThan(was);
+      await expect.poll(() => page.evaluate(() => older === null), { timeout: 30000 }).toBe(true);
+    }
+    expect((await state(page)).from).toBe(0);
+    const gaps = asked.filter((a) => a.gap);
+    expect(gaps, "the server said once that a stretch is not there").toEqual([{ before: origin, status: 200, from: pieceEnd, gap: `${pieceEnd}-${origin}` }]);
+    expect(asked.every((a) => a.status === 200)).toBe(true);
+    // The rows: the lines of the piece, the line that stands for the
+    // stretch, the lines of the file.
+    const rows = await page.evaluate(() => term.scrollback.concat(term.grid).map((r) => term.rowText(r)));
+    const marks = rows.map((r, i) => (/of output was not saved here/.test(r) ? i : -1)).filter((i) => i >= 0);
+    expect(marks.length, "one line stands for it").toBe(1);
+    const kb = Math.round((origin - pieceEnd) / 1024);
+    expect(rows[marks[0]]).toBe(`--- ${kb} KB of output was not saved here ---`);
+    const number = (r) => { const m = /^(\d{7}) compiling module::path::item$/.exec(r); return m ? Number(m[1]) : null; };
+    const above = rows.slice(0, marks[0]).map(number), below = rows.slice(marks[0] + 1).map(number).filter((n) => n !== null);
+    const lineNo = (at) => all.subarray(0, at).toString("latin1").split("\n").length; // the number of the line that begins at `at`
+    expect(above, "the earlier piece, every line once, up to the stretch").toEqual(Array.from({ length: lineNo(pieceEnd) - 1 }, (_, i) => i + 1));
+    expect(below, "the file, every line once, from the stretch on").toEqual(Array.from({ length: lines.length - lineNo(origin) + 1 }, (_, i) => lineNo(origin) + i));
+    await toTop(page);
+    await expect(band(page)).toBeHidden();
+  } finally {
+    product.kill();
+    await new Promise((r) => setTimeout(r, 500));
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* a shell may still hold it */ }
+  }
+});

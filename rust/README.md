@@ -404,6 +404,11 @@ line of the history are both reachable.
   page only asks first whether the server can give it, and says so when it
   cannot. No button with a server that does not say where its history
   begins.
+- **History that is not saved** (BT-009 FR-17): when the server stops
+  keeping history (its disk is nearly full) a bar under the header says
+  so and stays until it resumes; output of a tab that could not be saved
+  is said there too. Where "Show older history" comes to a stretch the
+  store does not hold, a line in the history says how much was not saved.
 
 Tests: `tests/term-core.test.js` (the history's data) and
 `tests/e2e/scrollback.spec.js` (the document's size, both ends reached).
