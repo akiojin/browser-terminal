@@ -531,6 +531,66 @@ test("output that could not be saved is said for its tab, added up, until closed
   await expect(page.locator("#histtext")).toContainText("1.0 MB of this tab's output could not be saved");
 });
 
+test("the bar is of the tab on show: another tab does not show this one's amount, and coming back shows it again", async ({ page }) => {
+  await open(page);
+  const first = await page.evaluate(() => sessionId);
+  await page.evaluate(() => noteHistoryLost({ type: "history_lost", bytes: 3 * 1048576 }));
+  await expect(page.locator("#histtext")).toContainText("3.0 MB of this tab's output could not be saved");
+  // At the switch itself, before the other tab's server has said
+  // anything (it may never: the attach can fail).
+  const shown = () => ({ show: document.getElementById("histbar").classList.contains("show"), text: document.getElementById("histtext").textContent });
+  const atNew = await page.evaluate(`(() => { openNewSession(); return (${shown})(); })()`);
+  expect(atNew.show, "a new tab has lost nothing: " + atNew.text).toBe(false);
+  await expect(page.locator("#tabs .tab")).toHaveCount(2);
+  await expect.poll(() => page.evaluate(() => sessionId), { timeout: 30000 }).not.toBe(null);
+  await expect(histbar(page)).toBeHidden();
+  // Back: the amount was kept for its tab.
+  const atBack = await page.evaluate(`((id) => { switchToSession(id); return (${shown})(); })(${JSON.stringify(first)})`);
+  expect(atBack.show).toBe(true);
+  expect(atBack.text).toContain("3.0 MB of this tab's output could not be saved");
+  await expect.poll(() => page.evaluate(() => streamSession), { timeout: 30000 }).toBe(first);
+  // No session at all (the last tab was closed): no tab's amount.
+  const atNone = await page.evaluate(`(() => { showNoSession(); return (${shown})(); })()`);
+  expect(atNone.show, "no tab is on show: " + atNone.text).toBe(false);
+});
+
+test("the bar takes its height from the terminal: the rows are counted again, and the server is told", async ({ page }) => {
+  await open(page);
+  const fits = () => page.evaluate(() => ({ rows: term.rows, room: Math.max(5, Math.floor(document.getElementById("termwrap").clientHeight / lineH)) }));
+  const before = await fits();
+  expect(before.rows).toBe(before.room);
+  await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: true, free_bytes: 300 * 1048576 }));
+  await expect(histbar(page)).toBeVisible();
+  const under = await fits();
+  expect(under.room, "the bar is higher than a row").toBeLessThan(before.rows);
+  expect(under.rows, "the terminal has the rows there is room for").toBe(under.room);
+  // The program in the tab is told the same number.
+  await page.keyboard.type(`node -e "console.log('ROWS='+process.stdout.rows+'=')"`);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain(`ROWS=${under.rows}=`);
+  // The bar goes: the rows come back.
+  await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: false, free_bytes: 2 * 1073741824 }));
+  await page.locator("#histclose").click();
+  await expect(histbar(page)).toBeHidden();
+  const after = await fits();
+  expect(after.rows).toBe(before.rows);
+  await page.keyboard.type(`node -e "console.log('AGAIN='+process.stdout.rows+'=')"`);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain(`AGAIN=${before.rows}=`);
+});
+
+test("a hello that does not say (an older server), while history is known to be stopped: the bar goes, and saving again is not said", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => noteHistoryRetention({ type: "history_retention", stopped: true, free_bytes: 300 * 1048576 }));
+  await expect(page.locator("#histtext")).toContainText("History is not being saved");
+  await page.evaluate(() => noteHistoryHello({ type: "session" }));
+  await expect(histbar(page)).toBeHidden();
+  expect(await page.locator("#histtext").innerText()).not.toContain("saved again");
+  // ... and a later one that says it keeps history has nothing to take back.
+  await page.evaluate(() => noteHistoryHello({ type: "session", history_stopped: false }));
+  await expect(histbar(page)).toBeHidden();
+});
+
 test("Show older history comes to a stretch that was not saved: a line stands for it, and what is before it follows", async ({ page }) => {
   // 400 lines the store holds, then 3 MB that it does not, then the replay.
   const hist = history(400, 100);

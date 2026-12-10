@@ -3659,11 +3659,18 @@ document.getElementById("updcancel").onclick = async () => {
 const histbar = document.getElementById("histbar");
 const histNote = { stopped: false, free: null, resumed: false, lost: new Map() }; // lost: bytes per session
 function paintHistoryBar() {
+  // What it says is of the tab on show: it is painted again when that
+  // changes (switchToSession, openNewSession, showNoSession).
   const v = historyBarView({ stopped: histNote.stopped, free: histNote.free, resumed: histNote.resumed, lost: histNote.lost.get(sessionId) || 0 });
+  const was = histbar.offsetHeight;
   histbar.classList.toggle("show", v.show);
   histbar.dataset.kind = v.kind;
   document.getElementById("histtext").textContent = v.text;
   document.getElementById("histclose").hidden = !v.close;
+  // The bar takes its height from the terminal (it comes, goes, or its
+  // text wraps onto another line): the rows are counted again and the
+  // server is told, or the last rows would be under the window's edge.
+  if (histbar.offsetHeight !== was) { const m = measure(); sendResize(m.cols, m.rows); requestRender(); }
 }
 function setHistoryStopped(stopped, free) {
   if (stopped) { histNote.stopped = true; histNote.resumed = false; histNote.free = free; }
@@ -3676,9 +3683,16 @@ function noteHistoryRetention(msg) {
 }
 function noteHistoryHello(msg) {
   // (A hello says only whether; how much room is left comes with the
-  // message when it changes. A server that does not say keeps none of
-  // this.)
-  setHistoryStopped(!!(msg && msg.history_stopped === true), histNote.stopped ? histNote.free : null);
+  // message when it changes.)
+  if (!msg || typeof msg.history_stopped !== "boolean") {
+    // A server that does not say (an older one) keeps none of this: what
+    // was known of a stop is let go, and that is not "saving again" —
+    // nobody said so.
+    histNote.stopped = false; histNote.free = null;
+    paintHistoryBar();
+    return;
+  }
+  setHistoryStopped(msg.history_stopped, histNote.stopped ? histNote.free : null);
 }
 function noteHistoryLost(msg) {
   const bytes = Number(msg && msg.bytes);
@@ -3938,6 +3952,7 @@ async function fallbackAttach() {
           const next = pickRecoverySession(list, forId) || tabAfterClose(list, forId);
           if (!next) { showNoSession(); refreshSessions(); return; }
           sessionId = next;
+          paintHistoryBar();
           connect();
           return;
         }
@@ -3946,6 +3961,7 @@ async function fallbackAttach() {
     // No session of its own (the page was opened without one): the one
     // this browser showed last, else the first that is open.
     sessionId = (!forId && lastShownSession(list)) || pickRecoverySession(list, forId);
+    paintHistoryBar();
     if (!sessionId && !newSessionWanted) {
       // None is open: say so, with the past sessions on offer if the
       // server keeps them — and start nothing.
@@ -4042,6 +4058,7 @@ function showNoSession() {
   currentLabel = "";
   currentUserName = null;
   showScreen(null);
+  paintHistoryBar();
   // Said on the screen too (the next attach resets it): a blank page
   // would look broken.
   term.feed("\x1b[2mNo open session. Use + to start one" +
@@ -4822,6 +4839,7 @@ function switchToSession(id) {
   // brings it up to date.
   showScreen(id);
   sessionId = id; newSessionWanted = false; errorAlertArmed = true; resetRecovery(); connect();
+  paintHistoryBar();
   renderTabs();
 }
 function openNewSession() {
@@ -4829,6 +4847,7 @@ function openNewSession() {
   armInputGuard();
   showScreen(null);
   sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
+  paintHistoryBar();
   renderTabs();
 }
 function leaveClosedTab(sock) {
