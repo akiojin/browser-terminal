@@ -419,7 +419,10 @@ test("a history of 100 MB is downloaded without the page holding it", async ({ p
   most = Math.max(most, await heap());
   const size = fs.statSync(to).size;
   console.log(`download: ${(size / 1048576).toFixed(1)} MB in ${ms} ms; the page's heap ${(before / 1048576).toFixed(1)} MB before, ${(most / 1048576).toFixed(1)} MB at the most`);
-  expect(size).toBeGreaterThan(100 * 1048576);
+  // 100 MB as the lines were printed (250,000 of 400 characters and a line
+  // end): the file is the lines and no more than them, since the text is
+  // read as the screen it was drawn on (BT-003 FR-55, version 17).
+  expect(size).toBeGreaterThan(100 * 1000 * 1000);
   // Every line is in it: read in pieces, as it is large.
   const fd = fs.openSync(to, "r");
   const buf = Buffer.alloc(1 << 20);
