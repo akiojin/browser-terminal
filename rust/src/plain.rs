@@ -804,6 +804,81 @@ mod tests {
         same_on((20, 4), b"a\r\n\r\n\r\nb\r\n1\r\n2\r\n3\r\n\r\n4\r\n", "a\n\n\nb\n1\n2\n3\n\n4\n");
     }
 
+    /// The text of `stream` read with the sizes its terminal had (each
+    /// from the offset it holds from), in pieces of `step` bytes.
+    fn history_text(sizes: &[(u64, (u16, u16))], now: (u16, u16), stream: &[u8], step: usize) -> String {
+        let mut plain = PlainHistory::new(sizes.to_vec(), now);
+        let mut out = String::new();
+        for (n, piece) in stream.chunks(step).enumerate() {
+            plain.feed((n * step) as u64, piece, &mut out);
+        }
+        plain.finish(&mut out);
+        out
+    }
+
+    /// The page becomes smaller and larger again (captured from a
+    /// Windows console, on a smaller screen): after each change the
+    /// console draws its screen again — fewer rows, the top ones gone;
+    /// then more rows, blank ones at the bottom. No line is lost and
+    /// none is there twice, as long as the sizes are known.
+    #[test]
+    fn a_terminal_that_changes_its_height_loses_no_line_and_adds_none() {
+        let mut stream = Vec::new();
+        for n in 1..=8 {
+            stream.extend_from_slice(format!("line-{n}\r\n").as_bytes());
+        }
+        stream.extend_from_slice(b"PS> ");
+        let smaller = stream.len() as u64;
+        // (Three rows: line-7, line-8 and the prompt.)
+        stream.extend_from_slice(b"\x1b[?25l\x1b[Hline-7\x1b[K\r\nline-8\x1b[K\r\nPS>\x1b[K\x1b[1C\x1b[?25h");
+        let larger = stream.len() as u64;
+        stream.extend_from_slice(b"\x1b[?25l\x1b[Hline-7\x1b[K\r\nline-8\x1b[K\r\nPS>\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[3;5H\x1b[?25h");
+        stream.extend_from_slice(b"echo done\r\ndone\r\nPS> ");
+        let expected = "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\nline-7\nline-8\nPS> echo done\ndone\nPS>";
+        let sizes = [(0, (20, 5)), (smaller, (20, 3)), (larger, (20, 5))];
+        for step in [1, 2, 3, 7, 4096] {
+            assert_eq!(history_text(&sizes, (20, 5), &stream, step), expected, "in pieces of {step}");
+        }
+        // Read at one size throughout (a history from before the sizes
+        // were kept), the smaller screen's redraw lands on the rows of
+        // other lines: this is what the sizes are kept for.
+        assert_ne!(history_text(&[], (20, 5), &stream, 4096), expected);
+    }
+
+    /// Another width: the lines on the screen are wrapped anew, and the
+    /// console draws them again as they are wrapped now.
+    #[test]
+    fn a_terminal_that_changes_its_width_wraps_its_lines_anew() {
+        let line = "abcdefghijklmnopqrstuvwxy"; // 25: three rows of 10, two of 20
+        let mut stream = format!("one\r\n{line}\r\nPS> ").into_bytes();
+        let wider = stream.len() as u64;
+        stream.extend_from_slice(format!("\x1b[?25l\x1b[Hone\x1b[K\r\n{line}\x1b[K\r\nPS>\x1b[K\r\n\x1b[K\x1b[4;5H\x1b[?25h").as_bytes());
+        let narrower = stream.len() as u64;
+        // (Five columns: the line takes five rows, and four rows are the
+        // screen — "one" and the line's first row have left it. A row
+        // that is full is not followed by "erase to the end".)
+        stream.extend_from_slice(b"\x1b[?25l\x1b[Hfghijklmnopqrstuvwxy\r\nPS>\x1b[K\x1b[1C\x1b[?25h");
+        stream.extend_from_slice(b"next\r\n");
+        let sizes = [(0, (10, 5)), (wider, (20, 5)), (narrower, (5, 5))];
+        for step in [1, 3, 4096] {
+            assert_eq!(history_text(&sizes, (5, 5), &stream, step), format!("one\n{line}\nPS> next\n"), "in pieces of {step}");
+        }
+    }
+
+    /// A size that holds from before the first byte, two at one offset
+    /// (the later one counts), and a history without any: the size now.
+    #[test]
+    fn a_history_is_read_at_the_sizes_that_are_known() {
+        let stream = b"0123456789abcdefghij\r\nend\r\n";
+        // (Wrapped or not, a line is a line: the width shows in what a
+        // position means.)
+        let at_ten = b"0123456789\r\n\x1b[1;10H9abc\r\n";
+        assert_eq!(history_text(&[(0, (10, 4))], (80, 24), at_ten, 4096), "0123456789abc\n");
+        assert_eq!(history_text(&[(0, (40, 4)), (0, (10, 4))], (80, 24), at_ten, 4096), "0123456789abc\n");
+        assert_eq!(history_text(&[], (10, 4), at_ten, 4096), "0123456789abc\n");
+        assert_eq!(history_text(&[], (80, 24), stream, 4096), "0123456789abcdefghij\nend\n");
+    }
+
     /// A line that never ends: no more of it is held than a screen holds.
     #[test]
     fn a_line_that_never_ends_is_given_out_as_it_leaves_the_screen() {
