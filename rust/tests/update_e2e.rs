@@ -1631,7 +1631,16 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
     fs::write(world.config_dir.join("sessions.json"), &planted).unwrap();
     // …and leaves two saved sessions: it was killed.
     let (mut host, before) = world.host_with_two_tabs(&[]);
-    std::thread::sleep(Duration::from_millis(1500)); // the delayed save
+    // The delayed save: until the store holds what the two tabs put out.
+    // (A wait of 1.5 s was not always enough: on a loaded machine the host
+    // was killed with an index that listed no session yet — CI's Windows,
+    // run 48434276150.) Read leniently: the host is writing these files.
+    wait_for("the host to save its two tabs", Duration::from_secs(30), || {
+        let Some(index) = fs::read(world.config_dir.join("sessions.index.json")).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return false };
+        let Some(sessions) = index["sessions"].as_array() else { return false };
+        let held = |s: &Value| s["history"]["file"].as_str().and_then(|file| fs::read(world.config_dir.join("history").join(file)).ok()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+        sessions.len() == 2 && sessions.iter().zip(["cargo build", "tail -f log"]).all(|(s, typed)| held(s).contains(typed))
+    });
     kill_product(world.who().unwrap().1);
     let _ = host.exit_code(Duration::from_secs(10));
     world.wait_nobody_answers();
