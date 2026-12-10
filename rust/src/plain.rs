@@ -3,24 +3,36 @@
 //!
 //! The stream is read piece by piece and its state carries over from one
 //! piece to the next: a sequence or a character cut by a boundary is read
-//! as one. What comes out is the text of the lines as they were written —
-//! not a terminal: there is one line, the one being written, and no
-//! screen.
+//! as one. What comes out is the text of the lines that left the screen —
+//! the stream is read onto a screen of the terminal's size, as a terminal
+//! reads it, and a row that scrolls off its top is a line of the text.
 //!
 //! - Escape sequences and control characters are left out.
 //! - What a full-screen program drew (the alt screen) is left out.
-//! - Within the line being written, a carriage return, a backspace, a
-//!   tab, "erase in line" and the cursor's moves along the line are
-//!   followed: a progress line that is rewritten in place is one line,
-//!   with its last state.
-//! - Moves between lines are not followed (there is no screen to move
-//!   on): what a program draws by addressing rows comes out in the order
-//!   it was written.
+//! - The cursor is followed, along the row and between the rows: a
+//!   progress line that is rewritten in place is one line, with its last
+//!   state; a screen that is drawn again over itself (a Windows console
+//!   does that for every page that attaches) adds no line.
+//! - A line that wrapped at the screen's last column is one line.
+//! - What a row held when the screen was cleared stays in the text: a
+//!   clear from the top down gives the rows out before it erases them.
+//!
+//! The stream does not say how large the terminal was. The reader is
+//! told (the session's size); a position beyond that size makes the
+//! screen that much larger from there on.
 
 use crate::transcript::Utf8Stream;
+use std::collections::VecDeque;
 
-/// A line that never ends is given out in pieces of this many characters.
-const LINE_MAX: usize = 64 * 1024;
+/// A screen is at most this large (a position beyond is the edge).
+const COLS_MOST: usize = 2000;
+const ROWS_MOST: usize = 500;
+
+/// A cell nothing was written to (a blank; behind the last written cell
+/// of a row it is not text at all).
+const UNSET: char = '\0';
+/// The second cell of a character two columns wide.
+const SECOND: char = '\u{1}';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum State {
@@ -38,23 +50,233 @@ enum State {
     StrEsc(bool),
 }
 
-#[derive(Debug, Default)]
+/// How many columns a character takes: none (it joins the one before),
+/// one or two. The page's rule (`tcCharWidth` in `src/ui.html`).
+fn width(c: char) -> usize {
+    let cp = c as u32;
+    let none = [
+        (0x300, 0x36f),
+        (0x483, 0x489),
+        (0x591, 0x5bd),
+        (0x610, 0x61a),
+        (0x64b, 0x65f),
+        (0x670, 0x670),
+        (0x6d6, 0x6dc),
+        (0xe31, 0xe3a),
+        (0xe47, 0xe4e),
+        (0x1ab0, 0x1aff),
+        (0x1dc0, 0x1dff),
+        (0x200d, 0x200d),
+        (0x20d0, 0x20ff),
+        (0xfe00, 0xfe0f),
+        (0xfe20, 0xfe2f),
+        (0xe0100, 0xe01ef),
+    ];
+    let two = [
+        (0x1100, 0x115f),
+        (0x2e80, 0xa4cf),
+        (0xac00, 0xd7a3),
+        (0xf900, 0xfaff),
+        (0xfe30, 0xfe4f),
+        (0xff00, 0xff60),
+        (0xffe0, 0xffe6),
+        (0x1f300, 0x1f64f),
+        (0x1f900, 0x1f9ff),
+        (0x20000, 0x3fffd),
+    ];
+    if cp < 0x300 {
+        1
+    } else if none.iter().any(|&(a, b)| (a..=b).contains(&cp)) {
+        0
+    } else if two.iter().any(|&(a, b)| (a..=b).contains(&cp)) {
+        2
+    } else {
+        1
+    }
+}
+
+/// One row of the screen.
+#[derive(Debug, Clone, Default)]
+struct Row {
+    cells: Vec<char>,
+    /// The line goes on in the row below: it wrapped at the last column.
+    wrapped: bool,
+    /// Characters without a width, each behind the cell it joins.
+    joined: Vec<(usize, char)>,
+}
+
+impl Row {
+    fn new(cols: usize) -> Row {
+        Row { cells: vec![UNSET; cols], wrapped: false, joined: Vec::new() }
+    }
+
+    fn blank(&self) -> bool {
+        self.cells.iter().all(|&c| c == UNSET)
+    }
+
+    fn clear(&mut self) {
+        self.cells.fill(UNSET);
+        self.joined.clear();
+        self.wrapped = false;
+    }
+
+    /// Cells `from..to` are erased.
+    fn erase(&mut self, from: usize, to: usize) {
+        let to = to.min(self.cells.len());
+        if from >= to {
+            return;
+        }
+        // (A character two columns wide goes whole.)
+        if self.cells[from] == SECOND && from > 0 {
+            self.cells[from - 1] = UNSET;
+        }
+        if to < self.cells.len() && self.cells[to] == SECOND {
+            self.cells[to] = UNSET;
+        }
+        self.cells[from..to].fill(UNSET);
+        self.joined.retain(|&(at, _)| at < from || at >= to);
+    }
+
+    /// The row's text: up to its last written cell — and, where the line
+    /// ends in this row, without the blanks at its end (a console pads
+    /// rows with them, and erases with them).
+    fn text(&self, out: &mut String) {
+        let ends = |c: char| c == UNSET || (c == ' ' && !self.wrapped);
+        let len = self.cells.iter().rposition(|&c| !ends(c)).map_or(0, |last| last + 1);
+        for (at, &c) in self.cells[..len].iter().enumerate() {
+            match c {
+                SECOND => {}
+                UNSET => out.push(' '),
+                c => out.push(c),
+            }
+            if !self.joined.is_empty() {
+                out.extend(self.joined.iter().filter(|&&(cell, _)| cell == at).map(|&(_, c)| c));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct PlainText {
     utf8: Utf8Stream,
     state: State,
     params: String,
     alt: bool,
-    line: Vec<char>,
+    cols: usize,
+    /// The screen, top row first: always `rows` of them.
+    screen: VecDeque<Row>,
+    row: usize,
     col: usize,
+    /// The last column was written: the next character wraps.
+    wrap_next: bool,
+    saved: (usize, usize),
+    /// This many rows from the top were given out by a clear and are
+    /// blank since: they are not lines again when they scroll off.
+    cleared: usize,
+    /// The text ends inside a line (a wrapped row was given out).
+    open: bool,
 }
 
 impl PlainText {
-    pub fn new() -> Self {
-        Self::default()
+    /// A reader for a terminal of `cols` × `rows`.
+    pub fn new(cols: u16, rows: u16) -> Self {
+        let (cols, rows) = ((cols as usize).clamp(2, COLS_MOST), (rows as usize).clamp(1, ROWS_MOST));
+        PlainText {
+            utf8: Utf8Stream::default(),
+            state: State::Ground,
+            params: String::new(),
+            alt: false,
+            cols,
+            screen: (0..rows).map(|_| Row::new(cols)).collect(),
+            row: 0,
+            col: 0,
+            wrap_next: false,
+            saved: (0, 0),
+            cleared: 0,
+            open: false,
+        }
     }
 
-    /// The next bytes of the stream; the text of the lines they end is
-    /// appended to `out`.
+    /// The terminal is `cols` × `rows` from here on. Rows that no longer
+    /// fit leave at the top, as lines (blank rows below the cursor go
+    /// first, without a trace); more rows are blank rows at the bottom —
+    /// as a Windows console does it. Another width wraps the lines of
+    /// the screen anew.
+    pub fn resize(&mut self, cols: u16, rows: u16, out: &mut String) {
+        let (cols, rows) = ((cols as usize).clamp(2, COLS_MOST), (rows as usize).clamp(1, ROWS_MOST));
+        if cols != self.cols {
+            self.rewrap(cols);
+        }
+        while self.rows() > rows {
+            if self.rows() - 1 > self.row && self.screen.back().is_some_and(Row::blank) {
+                self.screen.pop_back();
+            } else {
+                self.scroll(out);
+                self.screen.pop_back();
+                self.row = self.row.saturating_sub(1);
+            }
+        }
+        while self.rows() < rows {
+            self.screen.push_back(Row::new(self.cols));
+        }
+        self.wrap_next = false;
+    }
+
+    /// The screen's lines, wrapped at `cols` instead of the width they
+    /// have. The screen has as many rows afterwards as that takes (never
+    /// fewer than it had): [`PlainText::resize`] lets the surplus go.
+    /// (Characters without a width are not carried over.)
+    fn rewrap(&mut self, cols: usize) {
+        let had = self.rows();
+        // The lines: each the cells of the rows it wrapped over.
+        let last = self.screen.iter().rposition(|row| !row.blank()).map_or(self.row, |last| last.max(self.row));
+        let mut lines: Vec<Vec<char>> = Vec::new();
+        let mut line: Vec<char> = Vec::new();
+        // (Where the cursor is: its line, and the cell in it.)
+        let mut cursor = (0, 0);
+        for (at, row) in self.screen.iter().enumerate().take(last + 1) {
+            if at == self.row {
+                cursor = (lines.len(), line.len() + self.col);
+            }
+            let len = if row.wrapped { row.cells.len() } else { row.cells.iter().rposition(|&c| c != UNSET).map_or(0, |last| last + 1) };
+            line.extend_from_slice(&row.cells[..len]);
+            if !row.wrapped || at == last {
+                lines.push(std::mem::take(&mut line));
+            }
+        }
+        let mut screen: VecDeque<Row> = VecDeque::new();
+        let mut place = (0, 0);
+        for (n, cells) in lines.iter().enumerate() {
+            screen.push_back(Row::new(cols));
+            let mut col = 0;
+            for (i, &c) in cells.iter().enumerate() {
+                // (A character two columns wide is not cut in two.)
+                let wide = cells.get(i + 1) == Some(&SECOND);
+                if col == cols || (wide && col + 1 == cols) {
+                    screen.back_mut().expect("a row").wrapped = true;
+                    screen.push_back(Row::new(cols));
+                    col = 0;
+                }
+                if n == cursor.0 && i == cursor.1 {
+                    place = (screen.len() - 1, col);
+                }
+                screen.back_mut().expect("a row").cells[col] = c;
+                col += 1;
+            }
+            if n == cursor.0 && cursor.1 >= cells.len() {
+                place = (screen.len() - 1, (col + cursor.1 - cells.len()).min(cols - 1));
+            }
+        }
+        while screen.len() < had {
+            screen.push_back(Row::new(cols));
+        }
+        self.cols = cols;
+        self.screen = screen;
+        (self.row, self.col) = place;
+    }
+
+    /// The next bytes of the stream; the text of the lines that left the
+    /// screen is appended to `out`.
     pub fn feed(&mut self, bytes: &[u8], out: &mut String) {
         let text = self.utf8.feed(bytes);
         for c in text.chars() {
@@ -62,59 +284,166 @@ impl PlainText {
         }
     }
 
-    /// The stream's end: the line being written, as far as it got.
+    /// The stream's end: the lines the screen still shows, down to the
+    /// last one that holds anything (or the cursor's, if that is below).
     pub fn finish(&mut self, out: &mut String) {
-        self.flush(out);
+        let last = self.screen.iter().rposition(|row| !row.blank()).map_or(self.row, |last| last.max(self.row));
+        for at in self.cleared.min(last)..=last {
+            let row = &self.screen[at];
+            row.text(out);
+            self.open = row.wrapped;
+            if at < last && !row.wrapped {
+                out.push('\n');
+            }
+        }
+        if !self.screen[last].blank() {
+            self.open = true;
+        }
+        for row in self.screen.iter_mut() {
+            row.clear();
+        }
+        (self.row, self.col, self.wrap_next, self.cleared) = (0, 0, false, 0);
     }
 
-    /// Something that is not of the stream, on a line of its own.
+    /// Something that is not of the stream, on a line of its own. (What
+    /// the stream did in between is not known: the screen begins anew.)
     pub fn note(&mut self, note: &str, out: &mut String) {
-        if !self.line.is_empty() {
-            self.flush(out);
+        self.finish(out);
+        if self.open {
             out.push('\n');
         }
+        self.open = false;
         out.push_str(note);
         out.push('\n');
     }
 
-    fn flush(&mut self, out: &mut String) {
-        out.extend(self.line.drain(..));
-        self.col = 0;
+    fn rows(&self) -> usize {
+        self.screen.len()
+    }
+
+    /// A row leaves the screen at the top: it is a line of the text.
+    fn give(&mut self, row: &Row, out: &mut String) {
+        row.text(out);
+        if !row.wrapped {
+            out.push('\n');
+        }
+        self.open = row.wrapped;
+    }
+
+    fn scroll(&mut self, out: &mut String) {
+        let top = self.screen.pop_front().expect("a screen has a row");
+        if self.cleared > 0 {
+            self.cleared -= 1;
+        } else {
+            self.give(&top, out);
+        }
+        let mut top = top;
+        top.clear();
+        self.screen.push_back(top);
+        // (What was saved moves with the text.)
+        self.saved.0 = self.saved.0.saturating_sub(1);
+    }
+
+    /// A line feed that the stream says (not a wrap): the row it leaves
+    /// ends there, also one that had wrapped before it was written again
+    /// (a Windows console does the same with its rows).
+    fn feed_line(&mut self, out: &mut String) {
+        self.screen[self.row].wrapped = false;
+        self.line_feed(out);
+    }
+
+    fn line_feed(&mut self, out: &mut String) {
+        self.wrap_next = false;
+        if self.row + 1 == self.rows() {
+            self.scroll(out);
+        } else {
+            self.row += 1;
+        }
+    }
+
+    /// The cursor goes to `row`, `col` (from 0). A position beyond the
+    /// screen: the terminal was larger than was said.
+    fn go(&mut self, row: usize, col: usize) {
+        let (row, col) = (row.min(ROWS_MOST - 1), col.min(COLS_MOST - 1));
+        if col >= self.cols {
+            self.cols = col + 1;
+            for r in self.screen.iter_mut() {
+                r.cells.resize(self.cols, UNSET);
+            }
+        }
+        while row >= self.rows() {
+            self.screen.push_back(Row::new(self.cols));
+        }
+        (self.row, self.col, self.wrap_next) = (row, col, false);
     }
 
     fn put(&mut self, c: char, out: &mut String) {
         if self.alt {
             return;
         }
-        if self.col < self.line.len() {
-            self.line[self.col] = c;
+        let wide = width(c);
+        if wide == 0 {
+            // (It joins the character before the cursor, if there is one.)
+            let at = if self.wrap_next { Some(self.col) } else { self.col.checked_sub(1) };
+            if let Some(at) = at {
+                let row = &mut self.screen[self.row];
+                let at = if row.cells[at] == SECOND && at > 0 { at - 1 } else { at };
+                if row.cells[at] != UNSET {
+                    row.joined.push((at, c));
+                }
+            }
+            return;
+        }
+        // (A character two columns wide does not fit in the last column.)
+        if self.wrap_next || (wide == 2 && self.col + 1 >= self.cols) {
+            self.screen[self.row].wrapped = true;
+            self.col = 0;
+            self.line_feed(out);
+        }
+        let row = &mut self.screen[self.row];
+        row.erase(self.col, self.col + wide);
+        row.cells[self.col] = c;
+        if wide == 2 {
+            row.cells[self.col + 1] = SECOND;
+        }
+        self.cleared = 0;
+        if self.col + wide >= self.cols {
+            self.col = self.cols - 1;
+            self.wrap_next = true;
         } else {
-            self.line.resize(self.col, ' ');
-            self.line.push(c);
+            self.col += wide;
         }
-        self.col += 1;
-        if self.line.len() >= LINE_MAX {
-            self.flush(out);
+    }
+
+    /// The whole of row `at` is erased. In a clear from the top down —
+    /// every row above is blank — what the row held is given out first.
+    fn erase_row(&mut self, at: usize, out: &mut String) {
+        if self.screen[at].blank() {
+            self.screen[at].wrapped = false;
+            return;
         }
+        if self.screen.iter().take(at).all(Row::blank) {
+            // (The blank rows above it that no clear gave out are lines.)
+            for _ in self.cleared.min(at)..at {
+                out.push('\n');
+            }
+            let row = std::mem::take(&mut self.screen[at]);
+            self.give(&row, out);
+            self.screen[at] = row;
+            self.cleared = at + 1;
+        }
+        self.screen[at].clear();
     }
 
     fn take(&mut self, c: char, out: &mut String) {
         match self.state {
             State::Ground => match c {
                 '\x1b' => self.state = State::Esc,
-                '\n' if !self.alt => {
-                    self.flush(out);
-                    out.push('\n');
-                }
-                '\r' if !self.alt => self.col = 0,
-                '\x08' if !self.alt => self.col = self.col.saturating_sub(1),
-                '\t' if !self.alt => {
-                    let to = (self.col / 8 + 1) * 8;
-                    if self.line.len() < to {
-                        self.line.resize(to, ' ');
-                    }
-                    self.col = to;
-                }
+                _ if self.alt => {}
+                '\n' | '\x0b' | '\x0c' => self.feed_line(out),
+                '\r' => (self.col, self.wrap_next) = (0, false),
+                '\x08' => (self.col, self.wrap_next) = (self.col.saturating_sub(1), false),
+                '\t' => (self.col, self.wrap_next) = (((self.col / 8 + 1) * 8).min(self.cols - 1), false),
                 c if c.is_control() => {}
                 c => self.put(c, out),
             },
@@ -129,10 +458,28 @@ impl PlainText {
                     '(' | ')' | '*' | '+' | '#' | '%' | ' ' => State::Charset,
                     '\x1b' => State::Esc,
                     'c' => {
-                        self.alt = false; // a reset of the terminal
+                        // A reset of the terminal: the main screen, cleared.
+                        self.alt = false;
+                        self.erase_display(2, out);
+                        (self.row, self.col, self.wrap_next, self.saved) = (0, 0, false, (0, 0));
                         State::Ground
                     }
-                    _ => State::Ground,
+                    _ => {
+                        if !self.alt {
+                            match c {
+                                '7' => self.saved = (self.row, self.col),
+                                '8' => self.go(self.saved.0, self.saved.1),
+                                'D' => self.feed_line(out),
+                                'E' => {
+                                    self.col = 0;
+                                    self.feed_line(out);
+                                }
+                                'M' => (self.row, self.wrap_next) = (self.row.saturating_sub(1), false),
+                                _ => {}
+                            }
+                        }
+                        State::Ground
+                    }
                 }
             }
             State::Charset => self.state = State::Ground,
@@ -141,7 +488,7 @@ impl PlainText {
                 '\x18' | '\x1a' => self.state = State::Ground,
                 c if ('\x40'..='\x7e').contains(&c) => {
                     self.state = State::Ground;
-                    self.csi(c);
+                    self.csi(c, out);
                 }
                 // (A sequence is not this long: what follows is not one.)
                 c if (' '..='?').contains(&c) && self.params.len() < 64 => self.params.push(c),
@@ -170,32 +517,151 @@ impl PlainText {
         }
     }
 
-    fn csi(&mut self, last: char) {
-        let private = self.params.starts_with('?');
-        let numbers: Vec<usize> = self.params.trim_start_matches('?').split(';').map(|n| n.parse().unwrap_or(0)).collect();
-        let first = numbers.first().copied().unwrap_or(0);
-        match last {
-            'h' | 'l' if private => {
-                if numbers.iter().any(|n| matches!(n, 47 | 1047 | 1049)) {
-                    self.alt = last == 'h';
+    /// "Erase in display": below the cursor (0), above it (1), all (2).
+    fn erase_display(&mut self, what: usize, out: &mut String) {
+        let (row, col) = (self.row, self.col);
+        match what {
+            0 => {
+                if col == 0 {
+                    self.erase_row(row, out);
+                } else {
+                    let cols = self.cols;
+                    self.screen[row].erase(col, cols);
+                    self.screen[row].wrapped = false;
+                }
+                for at in row + 1..self.rows() {
+                    self.erase_row(at, out);
                 }
             }
-            _ if self.alt || private => {}
-            'K' => match first {
-                0 => self.line.truncate(self.col),
-                1 => {
-                    let upto = (self.col + 1).min(self.line.len());
-                    self.line[..upto].fill(' ');
+            1 => {
+                for at in 0..row {
+                    self.erase_row(at, out);
                 }
-                2 => self.line.clear(),
+                self.screen[row].erase(0, col + 1);
+            }
+            2 => {
+                for at in 0..self.rows() {
+                    self.erase_row(at, out);
+                }
+            }
+            _ => {} // (3: what scrolled off is the text; it stays.)
+        }
+    }
+
+    fn csi(&mut self, last: char, out: &mut String) {
+        let private = self.params.starts_with(['?', '>', '<', '=']);
+        let numbers: Vec<usize> = self.params.trim_start_matches(['?', '>', '<', '=']).split(';').map(|n| n.parse().unwrap_or(0)).collect();
+        let first = numbers.first().copied().unwrap_or(0);
+        let n = first.max(1);
+        if private {
+            if matches!(last, 'h' | 'l') && self.params.starts_with('?') && numbers.iter().any(|n| matches!(n, 47 | 1047 | 1049)) {
+                self.alt = last == 'h';
+            }
+            return;
+        }
+        // (A sequence with an intermediate — `ESC[0 q` — is none of these.)
+        if self.alt || self.params.ends_with(|c: char| (' '..='/').contains(&c)) {
+            return;
+        }
+        let (row, col, cols, rows) = (self.row, self.col, self.cols, self.rows());
+        match last {
+            'K' => match first {
+                0 if col == 0 => self.erase_row(row, out),
+                0 => {
+                    self.screen[row].erase(col, cols);
+                    self.screen[row].wrapped = false;
+                }
+                1 => self.screen[row].erase(0, col + 1),
+                2 => self.erase_row(row, out),
                 _ => {}
             },
-            'C' => self.col = (self.col + first.max(1)).min(LINE_MAX),
-            'D' => self.col = self.col.saturating_sub(first.max(1)),
-            'G' | '`' => self.col = first.max(1).min(LINE_MAX) - 1,
-            'H' | 'f' => self.col = numbers.get(1).copied().unwrap_or(1).max(1).min(LINE_MAX) - 1,
+            'J' => self.erase_display(first, out),
+            'X' => self.screen[row].erase(col, col + n),
+            'P' => {
+                let cells = &mut self.screen[row];
+                let n = n.min(cols - col);
+                cells.erase(col, col + n);
+                cells.cells.drain(col..col + n);
+                cells.cells.resize(cols, UNSET);
+                cells.joined.retain_mut(|(at, _)| {
+                    if *at >= col {
+                        *at -= n;
+                    }
+                    true
+                });
+            }
+            '@' => {
+                let cells = &mut self.screen[row];
+                let n = n.min(cols - col);
+                cells.erase(col, col); // (nothing; a wide character at the cursor stays whole)
+                cells.cells.splice(col..col, std::iter::repeat(UNSET).take(n));
+                cells.cells.truncate(cols);
+                cells.joined.retain_mut(|(at, _)| {
+                    if *at >= col {
+                        *at += n;
+                    }
+                    *at < cols
+                });
+            }
+            'A' => (self.row, self.wrap_next) = (row.saturating_sub(n), false),
+            'B' | 'e' => (self.row, self.wrap_next) = ((row + n).min(rows - 1), false),
+            'C' | 'a' => (self.col, self.wrap_next) = ((col + n).min(cols - 1), false),
+            'D' => (self.col, self.wrap_next) = (col.saturating_sub(n), false),
+            'E' => (self.row, self.col, self.wrap_next) = ((row + n).min(rows - 1), 0, false),
+            'F' => (self.row, self.col, self.wrap_next) = (row.saturating_sub(n), 0, false),
+            'G' | '`' => self.go(row, n - 1),
+            'd' => self.go(n - 1, col),
+            'H' | 'f' => self.go(n - 1, numbers.get(1).copied().unwrap_or(1).max(1) - 1),
+            'S' => {
+                for _ in 0..n.min(rows) {
+                    self.scroll(out);
+                }
+            }
+            's' => self.saved = (row, col),
+            'u' => self.go(self.saved.0, self.saved.1),
             _ => {}
         }
+    }
+}
+
+/// A history as plain text: the stream with the sizes its terminal had
+/// (each with the stream offset it holds from, oldest first).
+#[derive(Debug)]
+pub struct PlainHistory {
+    plain: PlainText,
+    sizes: Vec<(u64, (u16, u16))>,
+    next: usize,
+}
+
+impl PlainHistory {
+    /// `now`: the size where none is known. (What came before the first
+    /// size that is known is read at that size.)
+    pub fn new(sizes: Vec<(u64, (u16, u16))>, now: (u16, u16)) -> Self {
+        let (cols, rows) = sizes.first().map_or(now, |&(_, size)| size);
+        PlainHistory { plain: PlainText::new(cols, rows), sizes, next: 0 }
+    }
+
+    /// `bytes` of the stream, the first of them at the offset `at`.
+    pub fn feed(&mut self, at: u64, bytes: &[u8], out: &mut String) {
+        let mut from = 0;
+        while let Some(&(since, (cols, rows))) = self.sizes.get(self.next).filter(|&&(since, _)| since < at + bytes.len() as u64) {
+            let cut = (since.saturating_sub(at) as usize).max(from);
+            self.plain.feed(&bytes[from..cut], out);
+            self.plain.resize(cols, rows, out);
+            from = cut;
+            self.next += 1;
+        }
+        self.plain.feed(&bytes[from..], out);
+    }
+
+    /// See [`PlainText::note`].
+    pub fn note(&mut self, note: &str, out: &mut String) {
+        self.plain.note(note, out);
+    }
+
+    /// See [`PlainText::finish`].
+    pub fn finish(&mut self, out: &mut String) {
+        self.plain.finish(out);
     }
 }
 
@@ -205,7 +671,12 @@ mod tests {
 
     /// The text of `stream`, fed in pieces of `step` bytes.
     fn text(stream: &[u8], step: usize) -> String {
-        let mut plain = PlainText::new();
+        text_on((80, 24), stream, step)
+    }
+
+    /// The same, on a screen of `size` (columns, rows).
+    fn text_on(size: (u16, u16), stream: &[u8], step: usize) -> String {
+        let mut plain = PlainText::new(size.0, size.1);
         let mut out = String::new();
         for piece in stream.chunks(step) {
             plain.feed(piece, &mut out);
@@ -242,24 +713,213 @@ mod tests {
             b"before\r\n$ vim\x1b[?1049h\x1b[2J\x1b[3;5Hthe program's screen\r\nmore of it\x1b[?1049l\r\nafter\r\n",
             "before\n$ vim\nafter\n",
         );
-        // The older ways in and out; a reset of the terminal ends it too.
-        same_in_any_pieces(b"a\x1b[?47hX\x1b[?47lb\x1b[?1047hY\x1b[?1047lc\x1b[?1049hZ\x1bcd\r\n", "abcd\n");
+        // The older ways in and out; a reset of the terminal ends it too (and clears the screen).
+        same_in_any_pieces(b"a\x1b[?47hX\x1b[?47lb\x1b[?1047hY\x1b[?1047lc\x1b[?1049hZ\x1bcd\r\n", "abc\nd\n");
+    }
+
+    /// On a screen of `size`: whatever the pieces, the same text.
+    fn same_on(size: (u16, u16), stream: &[u8], expected: &str) {
+        for step in [1, 2, 3, 7, 4096] {
+            assert_eq!(text_on(size, stream, step), expected, "in pieces of {step}");
+        }
+    }
+
+    // What follows is what a Windows console (ConPTY) sends, as it was
+    // captured from one (Issue #140, the two findings in history.txt) —
+    // on a smaller screen, with shorter lines.
+
+    /// A page attaches: the console draws its whole screen again, from
+    /// the top row down, each row as `text ESC[K CR LF`. The rows are
+    /// the lines the screen already shows: none of them is a new line.
+    #[test]
+    fn a_console_that_draws_its_screen_again_adds_no_line() {
+        let mut stream = Vec::new();
+        for n in 1..=8 {
+            stream.extend_from_slice(format!("line-{n}\r\n").as_bytes());
+        }
+        stream.extend_from_slice(b"PS> ");
+        let before = text_on((20, 5), &stream, 4096);
+        assert_eq!(before, "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\nline-7\nline-8\nPS>");
+        // (The screen shows line-5 … line-8 and the prompt.)
+        let again = b"\x1b[?25l\x1b[Hline-5\x1b[K\r\nline-6\x1b[K\r\nline-7\x1b[K\r\nline-8\x1b[K\r\nPS>\x1b[K\x1b[1C\x1b[?25h";
+        stream.extend_from_slice(again);
+        stream.extend_from_slice(again); // and a second page
+        stream.extend_from_slice(b"echo done\r\ndone\r\nPS> ");
+        same_on((20, 5), &stream, "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\nline-7\nline-8\nPS> echo done\ndone\nPS>");
+    }
+
+    /// A line longer than the screen is wide, while the screen scrolls:
+    /// the console sends a row, CR LF, goes back to the last column of
+    /// the row above (`ESC[r;cH`), writes that column's character again
+    /// and goes on — the line wraps there. It is one line.
+    #[test]
+    fn a_line_the_console_wraps_is_one_line() {
+        let mut stream = Vec::new();
+        // (Four short lines first: the cursor is on the last row.)
+        stream.extend_from_slice(b"a\r\nb\r\nc\r\n");
+        let mut expected = String::from("a\nb\nc\n");
+        for n in 0..6 {
+            // 25 characters on a screen of 10 columns: 10, 10 and 5.
+            let line = format!("L{n}-abcdefghijklmnopqrstuv");
+            assert_eq!(line.len(), 25);
+            stream.extend_from_slice(line[..10].as_bytes());
+            stream.extend_from_slice(b"\r\n\x1b[3;10H");
+            stream.extend_from_slice(line[9..20].as_bytes());
+            stream.extend_from_slice(b"\r\n\x1b[3;10H");
+            stream.extend_from_slice(line[19..].as_bytes());
+            stream.extend_from_slice(b"\r\n");
+            expected.push_str(&line);
+            expected.push('\n');
+        }
+        same_on((10, 4), &stream, &expected);
+        // The same line written in one go (a screen that does not scroll
+        // yet, any other terminal): one line as well.
+        same_on((10, 4), b"L0-abcdefghijklmnopqrstu\r\nnext\r\n", "L0-abcdefghijklmnopqrstu\nnext\n");
+    }
+
+    /// `cls`: the console erases its rows one by one from the top and
+    /// writes the prompt on the first. What the rows held was written:
+    /// it stays in the text.
+    #[test]
+    fn what_a_cleared_screen_held_stays_in_the_text() {
+        same_on(
+            (20, 4),
+            b"a\r\n\r\nPS> cls\r\n\x1b[?25l\x1b[m\x1b[H\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[H\x1b[?25h\x1b[3JPS> next\r\nout\r\n",
+            "a\n\nPS> cls\nPS> next\nout\n",
+        );
+        // "Erase the display" itself (`clear` elsewhere), and a reset.
+        same_on((20, 4), b"one\r\ntwo\r\n\x1b[H\x1b[2J\x1b[3Jthree\r\n", "one\ntwo\nthree\n");
+        same_on((20, 4), b"one\r\ntwo\x1bcthree\r\n", "one\ntwo\nthree\n");
+    }
+
+    /// The console draws a command line as it is edited: with positions,
+    /// "erase characters", and characters two columns wide in front.
+    #[test]
+    fn a_command_line_drawn_by_positions_is_the_line_as_it_ended() {
+        // (A suggestion behind what was typed, then erased.)
+        same_on(
+            (40, 6),
+            "PS C:\\日本> \x1b[97m1\x1b[2m..4000 | % x\x1b[1;14H\x1b[m\x1b[97m\x081\x1b[90m..\x1b[97m5\x1b[20X\r\n\x1b[mout\r\n".as_bytes(),
+            "PS C:\\日本> 1..5\nout\n",
+        );
+        // A row above is written again in place; rows are not added.
+        same_on((20, 6), b"p1\r\np2\r\n\x1b[2AP1!\r\nP2!\r\n", "P1!\nP2!\n");
+        same_on((20, 6), b"one\r\ntwo\r\n\x1b[1;1Hthe first\x1b[3;1H", "the first\ntwo\n");
+    }
+
+    /// A suggestion behind what was typed, longer than the row: it wraps
+    /// onto the next row. The command line is then drawn again, shorter,
+    /// and the suggestion's rest is erased (captured from a Windows
+    /// console whose shell suggests from its history). The row that had
+    /// wrapped ends where the line feed left it: what follows is a line
+    /// of its own.
+    #[test]
+    fn a_row_that_wrapped_and_is_left_by_a_line_feed_ends_there() {
+        same_on(
+            (20, 6),
+            b"PS> \x1b[97m1\x1b[2m\x1b[3m..60 | % { a long one }\x1b[1;6H\x1b[m\x1b[1;5H1..3            \r\n\x1b[10X\x1b[10C\x1b[1;5H1..3\r\n\x1b[mout-1\r\nout-2\r\n",
+            "PS> 1..3\nout-1\nout-2\n",
+        );
+        // (A line that wrapped and was not written again stays one line.)
+        same_on((10, 6), b"0123456789abc\r\nnext\r\n", "0123456789abc\nnext\n");
     }
 
     #[test]
-    fn a_line_that_never_ends_is_given_out_in_pieces() {
-        let stream = vec![b'x'; LINE_MAX * 2 + 10];
-        let mut plain = PlainText::new();
+    fn empty_lines_are_lines() {
+        same_on((20, 4), b"a\r\n\r\n\r\nb\r\n1\r\n2\r\n3\r\n\r\n4\r\n", "a\n\n\nb\n1\n2\n3\n\n4\n");
+    }
+
+    /// The text of `stream` read with the sizes its terminal had (each
+    /// from the offset it holds from), in pieces of `step` bytes.
+    fn history_text(sizes: &[(u64, (u16, u16))], now: (u16, u16), stream: &[u8], step: usize) -> String {
+        let mut plain = PlainHistory::new(sizes.to_vec(), now);
+        let mut out = String::new();
+        for (n, piece) in stream.chunks(step).enumerate() {
+            plain.feed((n * step) as u64, piece, &mut out);
+        }
+        plain.finish(&mut out);
+        out
+    }
+
+    /// The page becomes smaller and larger again (captured from a
+    /// Windows console, on a smaller screen): after each change the
+    /// console draws its screen again — fewer rows, the top ones gone;
+    /// then more rows, blank ones at the bottom. No line is lost and
+    /// none is there twice, as long as the sizes are known.
+    #[test]
+    fn a_terminal_that_changes_its_height_loses_no_line_and_adds_none() {
+        let mut stream = Vec::new();
+        for n in 1..=8 {
+            stream.extend_from_slice(format!("line-{n}\r\n").as_bytes());
+        }
+        stream.extend_from_slice(b"PS> ");
+        let smaller = stream.len() as u64;
+        // (Three rows: line-7, line-8 and the prompt.)
+        stream.extend_from_slice(b"\x1b[?25l\x1b[Hline-7\x1b[K\r\nline-8\x1b[K\r\nPS>\x1b[K\x1b[1C\x1b[?25h");
+        let larger = stream.len() as u64;
+        stream.extend_from_slice(b"\x1b[?25l\x1b[Hline-7\x1b[K\r\nline-8\x1b[K\r\nPS>\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[3;5H\x1b[?25h");
+        stream.extend_from_slice(b"echo done\r\ndone\r\nPS> ");
+        let expected = "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\nline-7\nline-8\nPS> echo done\ndone\nPS>";
+        let sizes = [(0, (20, 5)), (smaller, (20, 3)), (larger, (20, 5))];
+        for step in [1, 2, 3, 7, 4096] {
+            assert_eq!(history_text(&sizes, (20, 5), &stream, step), expected, "in pieces of {step}");
+        }
+        // Read at one size throughout (a history from before the sizes
+        // were kept), the smaller screen's redraw lands on the rows of
+        // other lines: this is what the sizes are kept for.
+        assert_ne!(history_text(&[], (20, 5), &stream, 4096), expected);
+    }
+
+    /// Another width: the lines on the screen are wrapped anew, and the
+    /// console draws them again as they are wrapped now.
+    #[test]
+    fn a_terminal_that_changes_its_width_wraps_its_lines_anew() {
+        let line = "abcdefghijklmnopqrstuvwxy"; // 25: three rows of 10, two of 20
+        let mut stream = format!("one\r\n{line}\r\nPS> ").into_bytes();
+        let wider = stream.len() as u64;
+        stream.extend_from_slice(format!("\x1b[?25l\x1b[Hone\x1b[K\r\n{line}\x1b[K\r\nPS>\x1b[K\r\n\x1b[K\x1b[4;5H\x1b[?25h").as_bytes());
+        let narrower = stream.len() as u64;
+        // (Five columns: the line takes five rows, and four rows are the
+        // screen — "one" and the line's first row have left it. A row
+        // that is full is not followed by "erase to the end".)
+        stream.extend_from_slice(b"\x1b[?25l\x1b[Hfghijklmnopqrstuvwxy\r\nPS>\x1b[K\x1b[1C\x1b[?25h");
+        stream.extend_from_slice(b"next\r\n");
+        let sizes = [(0, (10, 5)), (wider, (20, 5)), (narrower, (5, 5))];
+        for step in [1, 3, 4096] {
+            assert_eq!(history_text(&sizes, (5, 5), &stream, step), format!("one\n{line}\nPS> next\n"), "in pieces of {step}");
+        }
+    }
+
+    /// A size that holds from before the first byte, two at one offset
+    /// (the later one counts), and a history without any: the size now.
+    #[test]
+    fn a_history_is_read_at_the_sizes_that_are_known() {
+        let stream = b"0123456789abcdefghij\r\nend\r\n";
+        // (Wrapped or not, a line is a line: the width shows in what a
+        // position means.)
+        let at_ten = b"0123456789\r\n\x1b[1;10H9abc\r\n";
+        assert_eq!(history_text(&[(0, (10, 4))], (80, 24), at_ten, 4096), "0123456789abc\n");
+        assert_eq!(history_text(&[(0, (40, 4)), (0, (10, 4))], (80, 24), at_ten, 4096), "0123456789abc\n");
+        assert_eq!(history_text(&[], (10, 4), at_ten, 4096), "0123456789abc\n");
+        assert_eq!(history_text(&[], (80, 24), stream, 4096), "0123456789abcdefghij\nend\n");
+    }
+
+    /// A line that never ends: no more of it is held than a screen holds.
+    #[test]
+    fn a_line_that_never_ends_is_given_out_as_it_leaves_the_screen() {
+        let stream = vec![b'x'; 300_000];
+        let mut plain = PlainText::new(80, 24);
         let mut out = String::new();
         plain.feed(&stream, &mut out);
-        assert_eq!(out.len(), LINE_MAX * 2, "held back: {}", stream.len() - out.len());
+        assert!(stream.len() - out.len() <= 80 * 24, "held back: {}", stream.len() - out.len());
         plain.finish(&mut out);
         assert_eq!(out.len(), stream.len());
+        assert!(!out.contains(char::from(10)));
     }
 
     #[test]
     fn a_note_is_on_a_line_of_its_own() {
-        let mut plain = PlainText::new();
+        let mut plain = PlainText::new(80, 24);
         let mut out = String::new();
         plain.feed(b"one\r\ntwo", &mut out);
         plain.note("[a note]", &mut out);

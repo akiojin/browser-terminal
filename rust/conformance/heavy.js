@@ -528,6 +528,75 @@ const RESIZE_CHECKS = [
       }
     },
   },
+  {
+    id: 'H11', title: 'the history as a text file (history.txt), from a real console: every line is there once and whole — after another client attached (the console draws its screen again), for lines longer than the terminal is wide (the console wraps them by positions), after the terminal became smaller, larger and of another width, and after a clear (Issue #140; BT-003 FR-55)',
+    async run({ s }) {
+      const c = await wsOpen(s, {});
+      await c.waitFor((x) => x.hello());
+      const id = c.hello().id;
+      const text = async () => {
+        const res = await request(s, 'GET', `/sessions/${id}/history.txt`);
+        assertEq(res.status, 200, 'history.txt status');
+        return (await res.text()).split('\n');
+      };
+      // `tag`-1 … `tag`-n, each with `fill` characters behind it; back
+      // when the last one and the end marker are through.
+      const print = async (tag, n, fill) => {
+        c.input(`1..${n} | % { '${tag}-' + $_ + '-' + '${tag[1]}'*${fill} }; echo ('E'+'ND-${tag}')\r`);
+        assert(await c.waitFor((x) => x.plain().includes(`END-${tag}`), 120000), `the lines of ${tag} did not end`);
+        await c.idle(1000);
+      };
+      const wanted = [];
+      const want = (tag, n, fill) => { for (let i = 1; i <= n; i++) wanted.push(`${tag}-${i}-${tag[1].repeat(fill)}`); };
+      // Each wanted line once, in order, and no other line that looks like one.
+      const judge = (lines, what) => {
+        const got = lines.filter((l) => /^h[a-e]-/.test(l));
+        const at = got.findIndex((l, i) => l !== wanted[i]);
+        const shown = (l) => (l === undefined ? 'nothing' : JSON.stringify(l.length > 60 ? `${l.slice(0, 40)}… (${l.length} characters)` : l));
+        if (at < 0 && got.length === wanted.length) return;
+        // For whoever reads the failure: the text as it was given, and
+        // what the session sent (out/ is kept with the run's report).
+        const out = path.join(__dirname, 'out');
+        fs.mkdirSync(out, { recursive: true });
+        fs.writeFileSync(path.join(out, 'H11-history.txt'), lines.join('\n'));
+        fs.writeFileSync(path.join(out, 'H11-stream.bin'), c.bytes());
+        const where = at < 0 ? got.length : at;
+        throw new CheckError(`${what}: ${got.length} lines of ${wanted.length}; the first that differs is line ${where}: ${shown(got[where])} where ${shown(wanted[where])} belongs (the text and the session's stream are in out/H11-history.txt and out/H11-stream.bin)`);
+      };
+      c.resize(100, 20);
+      await c.idle(1500);
+      // Lines longer than the terminal is wide, more of them than a screen.
+      await print('ha', 300, 150); want('ha', 300, 150);
+      const before = await text();
+      judge(before, 'lines wider than the terminal');
+      // Another client attaches, as a page that is loaded again does.
+      const again = await wsOpen(s, { session: id });
+      await again.waitFor((x) => x.frames.some((f) => f.kind === 'binary'));
+      again.resize(100, 20);
+      await c.idle(1500);
+      assertEq((await text()).join('\n'), before.join('\n'), 'the text after another client attached');
+      // Smaller, with another width; larger; a clear; and small again.
+      again.resize(60, 12);
+      await c.idle(1500);
+      judge(await text(), 'after the terminal became smaller');
+      await print('hb', 120, 150); want('hb', 120, 150);
+      again.resize(120, 30);
+      await c.idle(1500);
+      await print('hc', 120, 150); want('hc', 120, 150);
+      judge(await text(), 'after the terminal became larger');
+      c.input('cls\r');
+      await c.idle(1500);
+      await print('hd', 5, 3); want('hd', 5, 3);
+      again.resize(80, 10);
+      await c.idle(1500);
+      await print('he', 60, 100); want('he', 60, 100);
+      const all = await text();
+      judge(all, 'at the end');
+      again.close();
+      c.close();
+      return `${wanted.length} lines, each once and whole, in ${all.length} lines of text`;
+    },
+  },
 ];
 
 // --- restore of a long history (AT-PTY-2) -------------------------------------------

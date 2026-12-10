@@ -429,6 +429,40 @@ pub enum MarkKind {
     /// the one before it ended). Each mark is still true by itself; an
     /// entry in front is not the entry of an exit behind.
     Break = 5,
+    /// The terminal's size from here on ([`Mark::size`]): the mark's
+    /// number holds the size beside the offset. (A reader that does not
+    /// know the kind leaves the record out.)
+    Size = 6,
+}
+
+/// A size mark's number: the stream offset in its low 40 bits, the
+/// columns and the rows in 12 bits each above them.
+const SIZE_AT_BITS: u32 = 40;
+const SIZE_MOST: u64 = (1 << 12) - 1;
+
+impl Mark {
+    /// "From `at` on the terminal is `cols` × `rows`." `None`: the offset
+    /// is beyond what such a mark can say (a tebibyte of output).
+    pub fn size(at: u64, cols: u16, rows: u16) -> Option<Mark> {
+        (at < 1 << SIZE_AT_BITS).then(|| Mark {
+            at: at | (u64::from(cols).min(SIZE_MOST) << SIZE_AT_BITS) | (u64::from(rows).min(SIZE_MOST) << (SIZE_AT_BITS + 12)),
+            kind: MarkKind::Size,
+        })
+    }
+
+    /// The stream offset the mark is at.
+    pub fn offset(&self) -> u64 {
+        if self.kind == MarkKind::Size {
+            self.at & ((1 << SIZE_AT_BITS) - 1)
+        } else {
+            self.at
+        }
+    }
+
+    /// The size a size mark says (columns, rows).
+    pub fn sized(&self) -> Option<(u16, u16)> {
+        (self.kind == MarkKind::Size).then(|| (((self.at >> SIZE_AT_BITS) & SIZE_MOST) as u16, ((self.at >> (SIZE_AT_BITS + 12)) & SIZE_MOST) as u16))
+    }
 }
 
 impl MarkKind {
@@ -439,6 +473,7 @@ impl MarkKind {
             3 => MarkKind::AltOut,
             4 => MarkKind::AltKept,
             5 => MarkKind::Break,
+            6 => MarkKind::Size,
             _ => return None,
         })
     }
@@ -814,6 +849,15 @@ impl History {
         self.buf.extend_from_slice(data);
     }
 
+    /// The terminal is `cols` × `rows` from the history's end on: a mark
+    /// for the store (kept only while there is one), so that the history
+    /// can be read as the terminal read it.
+    pub fn mark_size(&mut self, cols: u16, rows: u16) {
+        if self.unsaved.is_some() {
+            self.marks.extend(Mark::size((self.base + self.len()) as u64, cols, rows));
+        }
+    }
+
     /// The places found in the output since this was last asked.
     pub fn take_marks(&mut self) -> Vec<Mark> {
         std::mem::take(&mut self.marks)
@@ -964,6 +1008,31 @@ mod tests {
     use super::*;
 
     /// The line marks of a history that `stream` was put into.
+    /// A size mark holds the offset and the size in one number; a record
+    /// of it is nine bytes like every mark's, and a reader that does not
+    /// know the kind leaves it out.
+    #[test]
+    fn a_size_mark_says_where_and_how_large() {
+        let mark = Mark::size(123_456_789_012, 135, 35).unwrap();
+        assert_eq!((mark.kind, mark.offset(), mark.sized()), (MarkKind::Size, 123_456_789_012, Some((135, 35))));
+        assert_eq!(MarkKind::from_u8(mark.kind as u8), Some(MarkKind::Size));
+        // The largest that fits; beyond a tebibyte of output there is none.
+        let most = Mark::size((1 << 40) - 1, 4095, 4095).unwrap();
+        assert_eq!((most.offset(), most.sized()), ((1 << 40) - 1, Some((4095, 4095))));
+        assert_eq!(Mark::size(1 << 40, 80, 24), None);
+        // A mark of another kind is where its number says, and says no size.
+        let line = Mark { at: 77, kind: MarkKind::Line };
+        assert_eq!((line.offset(), line.sized()), (77, None));
+        // Kept only while there is a store, like every mark.
+        let mut history = History::default();
+        history.mark_size(80, 24);
+        assert!(history.take_marks().is_empty());
+        history.keep_unsaved(true);
+        history.push(b"0123456789", 256 * 1024);
+        history.mark_size(100, 30);
+        assert_eq!(history.take_marks(), [Mark::size(10, 100, 30).unwrap()]);
+    }
+
     fn line_marks(stream: &[u8]) -> usize {
         let mut history = History::default();
         history.keep_unsaved(true);

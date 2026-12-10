@@ -133,7 +133,9 @@ const CHECKS = [
       // is named by nothing: such a file goes with the save after the one
       // that stopped naming it — which may be the rename below.)
       const named = new Set(JSON.parse(before.toString('utf8')).sessions.concat(JSON.parse(before.toString('utf8')).past_sessions || []).map((r) => r.history.file));
-      const histories = historyOf().filter(([f]) => named.has(f));
+      // (Beside each history its marks: where the shell's terminal got
+      // its size, at the least — BT-003 FR-53.)
+      const histories = historyOf().filter(([f]) => named.has(f.replace(/\.marks$/, '.log')));
       // One more save, with different content: a rename.
       assertEq((await request(s, 'PATCH', `/sessions/${ctx.a}`, { body: { name: 'kept-name-2' } })).status, 200, 'rename');
       const saved = await pollFor(() => readStore(s.dir),
@@ -151,7 +153,7 @@ const CHECKS = [
       // After it, nothing else is left: the killed session's file is gone
       // by now at the latest.
       assertEq(historyOf(), histories, 'the history files, with their sizes, before and after the rename');
-      assertEq(histories.map(([f]) => f), [`open-${ctx.a}.log`, `past-${ctx.b}.log`], 'the history files');
+      assertEq(histories.map(([f]) => f), [`open-${ctx.a}.log`, `open-${ctx.a}.marks`, `past-${ctx.b}.log`, `past-${ctx.b}.marks`], 'the history files');
       ctx.listed = await (await request(s, 'GET', '/sessions')).json();
     },
   },

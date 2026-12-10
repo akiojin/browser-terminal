@@ -534,9 +534,34 @@ struct Session {
     /// The past session this tab was opened again from, whose history
     /// file the store makes this tab's ([`split::Adopt`]).
     adopt: Option<Arc<split::Adopt>>,
+    /// The terminal's size (columns, rows) as it was last set: the size
+    /// the shell's console draws for.
+    size: (u16, u16),
+    /// The sizes it had in this run, each with the stream offset it
+    /// holds from (the newest [`SIZES_KEPT`] of them): a history is read
+    /// as text at the sizes it was drawn for (BT-003 FR-55). The store
+    /// gets them as marks.
+    sizes: Vec<(u64, (u16, u16))>,
 }
 
+/// How many changes of a session's size are remembered in memory.
+const SIZES_KEPT: usize = 1024;
+
 impl Session {
+    /// The shell's console is `cols` × `rows` from the history's end on.
+    fn sized(&mut self, cols: u16, rows: u16) {
+        if self.sizes.last().is_some_and(|&(_, size)| size == (cols, rows)) {
+            return;
+        }
+        let at = (self.scrollback.base() + self.scrollback.len()) as u64;
+        self.size = (cols, rows);
+        if self.sizes.len() >= SIZES_KEPT {
+            self.sizes.remove(0);
+        }
+        self.sizes.push((at, (cols, rows)));
+        self.scrollback.mark_size(cols, rows);
+    }
+
     /// Input or output just happened.
     fn touch(&mut self) {
         self.last_active = Some(chrono::Local::now());
@@ -666,6 +691,10 @@ pub struct OlderView {
 #[derive(Debug)]
 pub struct WholeView {
     pub name: String,
+    /// The terminal's size (columns, rows) now, and the sizes it had in
+    /// this run with the stream offsets they hold from.
+    pub size: (u16, u16),
+    pub sizes: Vec<(u64, (u16, u16))>,
     pub history: Option<PathBuf>,
     pub memory_from: u64,
     pub memory: Vec<u8>,
@@ -1231,8 +1260,14 @@ impl Core {
             saved_to: None,
             disk_from: 0,
             adopt: None,
+            size: (INITIAL_COLS, INITIAL_ROWS),
+            sizes: Vec::new(),
         };
         session.scrollback.keep_unsaved(self.cfg.store.is_some());
+        if session.pty.is_some() {
+            // (The shell that was just started draws for this size.)
+            session.sized(INITIAL_COLS, INITIAL_ROWS);
+        }
         let fresh = new.restored.is_none();
         if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
@@ -1329,6 +1364,8 @@ impl Core {
         memory.extend_from_slice(&session.scrollback);
         Some(WholeView {
             name: session.user_name.clone().unwrap_or_else(|| session.name.clone()),
+            size: session.size,
+            sizes: session.sizes.clone(),
             history: self.cfg.store.as_ref().map(|store| split::history_dir(&store.path)),
             memory_from: (session.scrollback.base() - unsaved.len()) as u64,
             memory,
@@ -1968,8 +2005,14 @@ impl Core {
             Command::Input { session, data } => self.input(&session, data),
             Command::Resize { session, cols, rows } => {
                 if cols > 0 && rows > 0 {
-                    if let Some(pty) = self.session_mut(&session).and_then(|s| s.pty.as_ref()) {
-                        pty.send(PtyOp::Resize(cols, rows));
+                    if let Some(s) = self.session_mut(&session) {
+                        // (A session without a shell has no console to
+                        // draw for: its history was drawn at the size
+                        // it had.)
+                        if let Some(pty) = s.pty.as_ref() {
+                            pty.send(PtyOp::Resize(cols, rows));
+                            s.sized(cols, rows);
+                        }
                     }
                 }
             }
@@ -3171,7 +3214,7 @@ mod tests {
             let (mut bytes, mut gap) = (Vec::new(), 0);
             split::read_whole(view.history.as_deref(), id, (view.memory_from, &view.memory), |part| {
                 match part {
-                    split::Whole::Bytes(b) => bytes.extend_from_slice(b),
+                    split::Whole::Bytes(_, b) => bytes.extend_from_slice(b),
                     split::Whole::Gap(n) => gap += n,
                 }
                 true
@@ -3210,6 +3253,40 @@ mod tests {
         let (bytes, gap) = read(&view, &b.session());
         assert!(view.history.is_none() && gap > 0 && gap as usize + bytes.len() == (3 << 15) * line.len(), "{gap} + {}", bytes.len());
         assert!(bytes.ends_with(line));
+    }
+
+    /// The sizes a session's terminal had are kept with the places in its
+    /// stream they hold from — in memory for this run, and as marks in
+    /// the store — so that its history can be read as text at the sizes
+    /// it was drawn for (BT-003 FR-55). A size that is not usable, the
+    /// size it has already, and a session without a shell change nothing.
+    #[test]
+    fn a_sessions_sizes_are_kept_with_the_places_they_hold_from() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let id = a.session();
+        rig.output(0, b"0123456789");
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 120, rows: 40 });
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 120, rows: 40 });
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 0, rows: 40 });
+        rig.output(0, b"abcde");
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 100, rows: 30 });
+        // (Twice at one place: both are kept, and the later one counts.)
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 90, rows: 20 });
+        let view = rig.core.whole(&id).unwrap();
+        let sizes = vec![(0, (INITIAL_COLS, INITIAL_ROWS)), (10, (120, 40)), (15, (100, 30)), (15, (90, 20))];
+        assert_eq!((view.size, &view.sizes), ((90, 20), &sizes));
+        // The store has them once the session is saved.
+        rig.core.rename(&id, Some("saved".into()));
+        p.disk.flush();
+        assert_eq!(split::read_sizes(view.history.as_deref().unwrap(), &id), sizes);
+
+        // Without a store they are in memory all the same.
+        let mut bare = super::tests::rig();
+        let b = bare.attach_new();
+        bare.core.handle(Command::Resize { session: b.session(), cols: 100, rows: 30 });
+        assert_eq!(bare.core.whole(&b.session()).unwrap().sizes, [(0, (INITIAL_COLS, INITIAL_ROWS)), (0, (100, 30))]);
     }
 
     /// With no store there is nothing older than the replay: the two
