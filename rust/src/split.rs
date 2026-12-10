@@ -243,8 +243,22 @@ fn read_marks(path: &Path) -> Vec<Mark> {
         .chunks_exact(9)
         .filter_map(|r| Some(Mark { at: u64::from_le_bytes(r[..8].try_into().ok()?), kind: MarkKind::from_u8(r[8])? }))
         .collect();
-    marks.sort_by_key(|m| m.at);
+    marks.sort_by_key(Mark::offset);
     marks
+}
+
+/// The sizes the terminal of the open tab `id` had, as the store's marks
+/// say them: each with the stream offset it holds from, oldest first —
+/// of the history file and of its earlier pieces.
+pub fn read_sizes(history: &Path, id: &str) -> Vec<(u64, (u16, u16))> {
+    let name = file_name("open", id);
+    let mut files = vec![marks_name(&name)];
+    if let Ok(entries) = fs::read_dir(history) {
+        files.extend(entries.flatten().filter_map(|e| piece_of(&e.file_name().to_string_lossy())).filter(|(of, _)| *of == name).map(|(_, piece)| marks_name(&piece.file)));
+    }
+    let mut sizes: Vec<(u64, (u16, u16))> = files.iter().flat_map(|file| read_marks(&history.join(file))).filter_map(|m| Some((m.offset(), m.sized()?))).collect();
+    sizes.sort_by_key(|&(at, _)| at);
+    sizes
 }
 
 /// The most one older part holds, whatever it is asked for: where no line
@@ -376,7 +390,7 @@ fn read_older_in(history: &Path, name: &str, before: u64, max: u64, cap: usize, 
     // The marks say where to begin reading, and which alt-screen spans
     // need not be read. What is in the part is decided by the bytes: a
     // history without marks (or with some missing) gives the same part.
-    let marks: Vec<Mark> = read_marks(&history.join(marks_name(name))).into_iter().filter(|m| m.at >= origin && m.at <= before).collect();
+    let marks: Vec<Mark> = read_marks(&history.join(marks_name(name))).into_iter().filter(|m| m.kind != MarkKind::Size && m.at >= origin && m.at <= before).collect();
     let mut marked: Vec<(u64, u64)> = Vec::new();
     let mut entered = None;
     for m in &marks {
@@ -390,7 +404,7 @@ fn read_older_in(history: &Path, name: &str, before: u64, max: u64, cap: usize, 
                     marked.push((entry, m.at));
                 }
             }
-            MarkKind::Line => {}
+            MarkKind::Line | MarkKind::Size => {}
         }
     }
     // About where the part begins: `max` bytes of what is not in such a
@@ -563,7 +577,8 @@ fn read_older_in(history: &Path, name: &str, before: u64, max: u64, cap: usize, 
 /// A part of a whole history, in the stream's order ([`read_whole`]).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Whole<'a> {
-    Bytes(&'a [u8]),
+    /// Bytes of the stream, and the stream offset of the first of them.
+    Bytes(u64, &'a [u8]),
     /// This many bytes of the stream are not held here: they came while
     /// no save could be written.
     Gap(u64),
@@ -627,7 +642,7 @@ pub fn read_whole(history: Option<&Path>, id: &str, memory: (u64, &[u8]), mut si
         while pos < end {
             let n = ((end - pos) as usize).min(STEP);
             file.read_exact(&mut buf[..n]).map_err(OlderError::Io)?;
-            if !sink(Whole::Bytes(&buf[..n])) {
+            if !sink(Whole::Bytes(pos, &buf[..n])) {
                 return Ok(false);
             }
             pos += n as u64;
@@ -654,10 +669,12 @@ pub fn read_whole(history: Option<&Path>, id: &str, memory: (u64, &[u8]), mut si
     }
     // What the file does not hold yet.
     let rest = &mem[((end - mem_from) as usize).min(mem.len())..];
+    let mut pos = end.max(mem_from);
     for piece in rest.chunks(STEP) {
-        if !sink(Whole::Bytes(piece)) {
+        if !sink(Whole::Bytes(pos, piece)) {
             break;
         }
+        pos += piece.len() as u64;
     }
     Ok(())
 }
@@ -2938,7 +2955,7 @@ mod tests {
         let history = dir.map(|d| history_dir(&d.store()));
         read_whole(history.as_deref(), "a", memory, |part| {
             match part {
-                Whole::Bytes(bytes) => out.push_str(std::str::from_utf8(bytes).unwrap()),
+                Whole::Bytes(_, bytes) => out.push_str(std::str::from_utf8(bytes).unwrap()),
                 Whole::Gap(n) => out.push_str(&format!("<{n}>")),
             }
             true
@@ -2964,7 +2981,7 @@ mod tests {
         w.save(&Snapshot { open: vec![open("b", 0, 0, &big)], past: vec![] }).unwrap();
         let (mut parts, mut got) = (0, Vec::new());
         read_whole(Some(&history_dir(&dir.store())), "b", (big.len() as u64, &[]), |part| {
-            let Whole::Bytes(bytes) = part else { panic!("a gap") };
+            let Whole::Bytes(_, bytes) = part else { panic!("a gap") };
             assert!(bytes.len() <= 256 * 1024);
             got.extend_from_slice(bytes);
             parts += 1;

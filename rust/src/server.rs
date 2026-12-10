@@ -795,7 +795,12 @@ async fn history_text(state: &AppState, id: String) -> Response {
         let session = id.clone();
         tokio::task::spawn_blocking(move || {
             let mut began = Some(began);
-            let mut plain = crate::plain::PlainText::new();
+            // (The sizes the terminal had: what the store's marks say,
+            // then what this run knows — the same sizes, where both do.)
+            let mut sizes = view.history.as_deref().map(|dir| crate::split::read_sizes(dir, &session)).unwrap_or_default();
+            sizes.extend_from_slice(&view.sizes);
+            sizes.sort_by_key(|&(at, _)| at);
+            let mut plain = crate::plain::PlainHistory::new(sizes, view.size);
             let mut text = String::new();
             let read = read_whole(view.history.as_deref(), &session, (view.memory_from, &view.memory), |part| {
                 // (The first piece: the file and memory meet, and the
@@ -804,7 +809,7 @@ async fn history_text(state: &AppState, id: String) -> Response {
                     let _ = began.send(Ok(()));
                 }
                 match part {
-                    Whole::Bytes(bytes) => plain.feed(bytes, &mut text),
+                    Whole::Bytes(at, bytes) => plain.feed(at, bytes, &mut text),
                     Whole::Gap(n) => plain.note(&format!("[browser-terminal: {n} bytes of output are not in the store here]"), &mut text),
                 }
                 text.is_empty() || pieces.blocking_send(Bytes::from(std::mem::take(&mut text))).is_ok()

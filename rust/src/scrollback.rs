@@ -429,6 +429,40 @@ pub enum MarkKind {
     /// the one before it ended). Each mark is still true by itself; an
     /// entry in front is not the entry of an exit behind.
     Break = 5,
+    /// The terminal's size from here on ([`Mark::size`]): the mark's
+    /// number holds the size beside the offset. (A reader that does not
+    /// know the kind leaves the record out.)
+    Size = 6,
+}
+
+/// A size mark's number: the stream offset in its low 40 bits, the
+/// columns and the rows in 12 bits each above them.
+const SIZE_AT_BITS: u32 = 40;
+const SIZE_MOST: u64 = (1 << 12) - 1;
+
+impl Mark {
+    /// "From `at` on the terminal is `cols` × `rows`." `None`: the offset
+    /// is beyond what such a mark can say (a tebibyte of output).
+    pub fn size(at: u64, cols: u16, rows: u16) -> Option<Mark> {
+        (at < 1 << SIZE_AT_BITS).then(|| Mark {
+            at: at | (u64::from(cols).min(SIZE_MOST) << SIZE_AT_BITS) | (u64::from(rows).min(SIZE_MOST) << (SIZE_AT_BITS + 12)),
+            kind: MarkKind::Size,
+        })
+    }
+
+    /// The stream offset the mark is at.
+    pub fn offset(&self) -> u64 {
+        if self.kind == MarkKind::Size {
+            self.at & ((1 << SIZE_AT_BITS) - 1)
+        } else {
+            self.at
+        }
+    }
+
+    /// The size a size mark says (columns, rows).
+    pub fn sized(&self) -> Option<(u16, u16)> {
+        (self.kind == MarkKind::Size).then(|| (((self.at >> SIZE_AT_BITS) & SIZE_MOST) as u16, ((self.at >> (SIZE_AT_BITS + 12)) & SIZE_MOST) as u16))
+    }
 }
 
 impl MarkKind {
@@ -439,6 +473,7 @@ impl MarkKind {
             3 => MarkKind::AltOut,
             4 => MarkKind::AltKept,
             5 => MarkKind::Break,
+            6 => MarkKind::Size,
             _ => return None,
         })
     }
@@ -812,6 +847,15 @@ impl History {
             }
         }
         self.buf.extend_from_slice(data);
+    }
+
+    /// The terminal is `cols` × `rows` from the history's end on: a mark
+    /// for the store (kept only while there is one), so that the history
+    /// can be read as the terminal read it.
+    pub fn mark_size(&mut self, cols: u16, rows: u16) {
+        if self.unsaved.is_some() {
+            self.marks.extend(Mark::size((self.base + self.len()) as u64, cols, rows));
+        }
     }
 
     /// The places found in the output since this was last asked.
