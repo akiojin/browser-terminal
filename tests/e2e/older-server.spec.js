@@ -298,3 +298,96 @@ test("a full-screen program was up when the product stopped: its last screen is 
   expect(screen, "above the marker").toBeLessThan(at);
   expect(screen, "below the lines printed before the program").toBeGreaterThan(held.rows.findIndex((r) => r === "PRINTED-3000"));
 });
+
+// --- "Download history" (Issue #140 B5; BT-009 FR-16) ---------------------------
+const dl = (page) => page.locator("#downloadhistory");
+async function saved(download) {
+  const to = path.join(tmp, "saved-" + Date.now() + ".txt");
+  await download.saveAs(to);
+  return fs.readFileSync(to, "utf8");
+}
+
+test("Download history saves the whole history as a text file: also what the page has not loaded", async ({ page }) => {
+  test.setTimeout(240000);
+  await open(page);
+  await expect(dl(page)).toBeVisible();
+  await expect(dl(page)).toHaveText("Download history");
+  await run(page, "wide 20000", "PRINTED-20000");
+  await page.waitForTimeout(2500); // a save
+  await again(page, "PRINTED-20000");
+  const s0 = await state(page);
+  expect(s0.from, "the page holds the last part only").toBeGreaterThan(256 * 1024);
+  const asked = [];
+  page.on("request", (req) => { if (/history\.txt/.test(req.url())) asked.push(req.url()); });
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), dl(page).click()]);
+  expect(download.suggestedFilename(), "the name the server gives: the tab's").toMatch(/^[\w.-]+-history\.txt$/);
+  expect(download.url(), "saved from what the page was sent, not from an address with the token in it").toMatch(/^blob:/);
+  const text = await saved(download);
+  const lines = text.split(/\r?\n/);
+  const numbers = lines.map((l) => /^wide-(\d{6})-abcdefghijklmnopqrstuvwxyz01$/.exec(l)).filter(Boolean).map((m) => Number(m[1]));
+  expect(numbers, "every line, once and in order").toEqual(upTo(20000));
+  expect(lines.some((l) => l.includes("wide 20000")), "from the first output on").toBe(true);
+  expect(lines.some((l) => l === "PRINTED-20000")).toBe(true);
+  expect(text.includes("\x1b"), "plain text: no escape sequences").toBe(false);
+  expect(asked.length).toBe(1);
+  // The page is as it was: nothing was loaded into it, and the keys go to the terminal.
+  expect(await state(page)).toEqual(s0);
+  await expect(dl(page)).toHaveText("Download history");
+  await expect(dl(page)).toBeEnabled();
+  await expect(page.locator("#clipnote")).toBeHidden();
+  await expect(page.locator("#ime")).toBeFocused();
+});
+
+test("a download can be stopped, a failure is said, and nothing is saved then", async ({ page }) => {
+  test.setTimeout(120000);
+  await open(page);
+  await run(page, "wide 200", "PRINTED-200");
+  let downloads = 0;
+  page.on("download", () => { downloads++; });
+  // The answer does not come: the button stops the download.
+  let release;
+  await page.route(/history\.txt/, async (route) => { await new Promise((r) => { release = r; }); await route.abort().catch(() => {}); });
+  await dl(page).click();
+  await expect(dl(page)).toHaveText("Stop download");
+  await dl(page).click();
+  await expect(dl(page)).toHaveText("Download history");
+  await expect(page.locator("#clipnote")).toBeHidden();
+  release();
+  await page.unroute(/history\.txt/);
+  // The tab is gone on the server (404), the server is not ready (503).
+  for (const [status, said] of [[404, "closed"], [503, "starting or being updated"]]) {
+    await page.route(/history\.txt/, (route) => route.fulfill({ status, body: "" }));
+    await dl(page).click();
+    await expect(page.locator("#clipnote")).toContainText("History was not downloaded: ");
+    await expect(page.locator("#clipnote")).toContainText(said);
+    await expect(dl(page)).toHaveText("Download history");
+    await page.locator("#clipnoteclose").click();
+    await page.unroute(/history\.txt/);
+  }
+  expect(downloads, "no file was made").toBe(0);
+  // And then it works.
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), dl(page).click()]);
+  expect(await saved(download)).toContain("PRINTED-200");
+});
+
+test("a long history is downloaded without the page holding it", async ({ page }) => {
+  test.setTimeout(600000);
+  await open(page);
+  await run(page, "wide 300000", "PRINTED-300000"); // 12.6 MB
+  await page.waitForTimeout(2500);
+  await again(page, "PRINTED-300000");
+  const heap = () => page.evaluate(() => performance.memory ? performance.memory.usedJSHeapSize : 0);
+  const before = await heap();
+  let most = 0;
+  const watch = setInterval(async () => { try { most = Math.max(most, await heap()); } catch (e) { /* the page is busy */ } }, 100);
+  const t0 = Date.now();
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), dl(page).click()]);
+  clearInterval(watch);
+  const text = await saved(download);
+  console.log(`download: ${(text.length / 1048576).toFixed(1)} MB in ${Date.now() - t0} ms; the page's heap ${(before / 1048576).toFixed(1)} MB before, ${(most / 1048576).toFixed(1)} MB at the most`);
+  const numbers = [...text.matchAll(/^wide-(\d{6})-abcdefghijklmnopqrstuvwxyz01\r?$/gm)].map((m) => Number(m[1]));
+  expect(numbers.length).toBe(300000);
+  expect(numbers[0]).toBe(1);
+  expect(numbers[299999]).toBe(300000);
+  expect(most - before, "the page's own memory does not grow by the size of the file").toBeLessThan(text.length / 2);
+});

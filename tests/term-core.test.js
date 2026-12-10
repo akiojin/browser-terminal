@@ -1886,6 +1886,58 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   }
 }
 
+// --- "Download history" (Issue #140 B5; BT-009 FR-16) ---------------------------
+// The button's states, the file's name out of the server's answer, and
+// what is said where the page cannot give everything.
+{
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
+  const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const pick = (name) => "typeof " + name + " === \"undefined\" ? null : " + name;
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { downloadView: " + pick("downloadView") + ", downloadName: " + pick("downloadName") +
+    ", downloadFailure: " + pick("downloadFailure") + ", historyCopyNote, olderBandView, findOlderView };")();
+  ok(h.downloadView && h.downloadName && h.downloadFailure, "download: downloadView, downloadName and downloadFailure are there");
+  if (h.downloadView && h.downloadName && h.downloadFailure) {
+    let v = h.downloadView({ said: false, job: null, updating: false });
+    eq(v.show, false, "download: a server that does not say where its history begins has no such file: no button");
+    v = h.downloadView({ said: true, job: null, updating: false });
+    eq([v.show, v.press, v.label].join("|"), "true|true|Download history", "download: the button");
+    ok(/text file/.test(v.title) && /server/.test(v.title), "download: its title says what it gives: " + v.title);
+    v = h.downloadView({ said: true, job: null, updating: true });
+    eq([v.show, v.press, v.label].join("|"), "true|false|Download history", "download: not while the server is being updated");
+    ok(/updated/.test(v.title), "download: ... and the title says why: " + v.title);
+    v = h.downloadView({ said: true, job: { got: 0 }, updating: false });
+    eq([v.show, v.press, v.label].join("|"), "true|true|Stop download", "download: under way, the button stops it");
+    v = h.downloadView({ said: true, job: { got: 5 * 1048576 }, updating: true });
+    eq([v.press, v.label].join("|"), "true|Stop download (5.0 MB)", "download: ... and says how much has come");
+
+    eq(h.downloadName("attachment; filename=\"shell-1-history.txt\"; filename*=UTF-8''shell-1-history.txt"), "shell-1-history.txt", "download: the file's name is the server's");
+    eq(h.downloadName("attachment; filename=\"___-history.txt\"; filename*=UTF-8''%E4%BD%9C%E6%A5%AD-history.txt"), "作業-history.txt", "download: ... the UTF-8 one when there is one");
+    eq(h.downloadName("attachment; filename=\"plain.txt\""), "plain.txt", "download: ... or the plain one");
+    eq(h.downloadName("attachment; filename*=UTF-8''..%2F..%2Fx%5Cy.txt"), ".._.._x_y.txt", "download: a name is no path");
+    eq(h.downloadName("attachment; filename*=UTF-8''%E4%ZZ"), "session-history.txt", "download: a name that cannot be read: the usual one");
+    eq(h.downloadName(null), "session-history.txt", "download: no name said: the usual one");
+    eq(h.downloadName("attachment"), "session-history.txt", "download: ... the same");
+
+    ok(/closed/.test(h.downloadFailure({ status: 404 })) && /404/.test(h.downloadFailure({ status: 404 })), "download: 404 is said: " + h.downloadFailure({ status: 404 }));
+    ok(/starting or being updated/.test(h.downloadFailure({ status: 503 })), "download: 503 is said: " + h.downloadFailure({ status: 503 }));
+    ok(/500/.test(h.downloadFailure({ status: 500 })), "download: another status is said with its number");
+    ok(/could not be reached/.test(h.downloadFailure({ status: 0 })), "download: no answer is said");
+    const cut = h.downloadFailure({ status: 200, got: 3 * 1048576 });
+    ok(/3\.0 MB/.test(cut) && /nothing was saved/i.test(cut), "download: an answer that broke off is said, with how far it came, and that no file was made: " + cut);
+    ok(/^History was not downloaded: /.test(cut), "download: every such note begins the same way");
+
+    // Where the page cannot give everything, it points at the download.
+    ok(/Download history/.test(h.olderBandView({ alt: false, top: true, scrolled: true, asked: false, oldest: 0, from: 5000, lines: 200000, limit: 200000, job: null, updating: false }).text),
+      "download: the band at 200,000 lines points at it");
+    ok(/Download history/.test(h.findOlderView({ needle: "x", seeking: false, oldest: 0, from: 5000, lines: 200000, limit: 200000, updating: false, outcome: "limit" }).note),
+      "download: the search that ended at 200,000 lines points at it");
+    ok(/Download history has all of it\.$/.test(h.historyCopyNote({ dropped: 0, unloaded: 3 * 1048576, download: true })), "download: Copy history points at it when history is not loaded");
+    ok(/Download history has all of it\.$/.test(h.historyCopyNote({ dropped: 12, unloaded: 0, download: true })), "download: ... and when lines went at the limit");
+    ok(!/Download/.test(h.historyCopyNote({ dropped: 12, unloaded: 0 })), "download: ... not with a server that has no such file");
+    eq(h.historyCopyNote({ dropped: 0, unloaded: 0, download: true }), "", "download: nothing missing, nothing said");
+  }
+}
+
 // --- A replay that begins in the middle of a line (Issue #140 B3 with A4) ------
 // The server cuts the replay where a character begins, not where a line
 // does. The lines put in front must join on to it: the screen says where
