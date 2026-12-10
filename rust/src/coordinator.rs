@@ -445,6 +445,8 @@ pub enum Command {
     /// Close a tab: end the shell and keep the session as a past session.
     Close { id: String, reply: oneshot::Sender<bool> },
     ListPast { reply: oneshot::Sender<PastList> },
+    /// What the preview of a past session is made of.
+    PastPreview { id: String, reply: oneshot::Sender<Option<crate::preview::Source>> },
     /// Reopen a past session as a new tab with a fresh shell.
     Reopen { id: String, reply: oneshot::Sender<Result<SessionInfo, ReopenError>> },
     /// Remove a past session for good.
@@ -763,6 +765,11 @@ pub struct Core {
     /// (see [`Core::transcript`]). Not saved: after a restart a past
     /// session's history is entry 1, as a restored session's is.
     past_seq: HashMap<String, u64>,
+    /// Of each past session closed in this run: the stream offset its
+    /// kept history begins at, and the sizes its terminal had — its
+    /// preview is read at them (BT-003 FR-58). (Of the others the
+    /// store's marks say the sizes.)
+    past_sizes: HashMap<String, (u64, Vec<(u64, (u16, u16))>)>,
     session_counter: u64,
     next_client: u64,
     /// Proposes ids for new sessions (replaceable in tests).
@@ -806,6 +813,7 @@ impl Core {
             sessions: Vec::new(),
             past: Vec::new(),
             past_seq: HashMap::new(),
+            past_sizes: HashMap::new(),
             session_counter: 0,
             next_client: 0,
             id_source: Box::new(random_session_id),
@@ -1604,10 +1612,12 @@ impl Core {
         // (Issue #140): the tab's last save, and what memory holds of
         // the history as it is. Without one, what a store would keep.
         let closed = self.cfg.store.is_some().then(|| split::Closed { last: session.save(), disk_from: session.disk_from as u64 });
+        let end = (session.scrollback.base() + session.scrollback.len()) as u64;
         let scrollback = match closed {
             Some(_) => session.scrollback.take(),
             None => cap_persist_scrollback(session.scrollback.take()),
         };
+        self.past_sizes.insert(session.id.clone(), (end - scrollback.len() as u64, std::mem::take(&mut session.sizes)));
         self.past.push(Arc::new(PastRecord {
             id: session.id.clone(),
             name: session.name.clone(),
@@ -1644,6 +1654,7 @@ impl Core {
         self.past = kept;
         for dropped in &expired {
             self.past_seq.remove(&dropped.id);
+            self.past_sizes.remove(&dropped.id);
             let line = format!(
                 "past session dropped ({}, closed {}): older than {PAST_RETENTION_DAYS} days",
                 dropped.id, dropped.closed_at
@@ -1691,6 +1702,15 @@ impl Core {
             })
             .collect();
         PastList { retention_days: PAST_RETENTION_DAYS, sessions }
+    }
+
+    /// What the preview of the past session `id` is made of (BT-003
+    /// FR-58). Nothing is read here: the history is read, and made into
+    /// text, by whoever asked.
+    fn past_preview(&self, id: &str) -> Option<crate::preview::Source> {
+        let record = self.past.iter().find(|p| p.id == id)?.clone();
+        let history = self.cfg.store.as_ref().map(|store| split::history_dir(&store.path));
+        Some(crate::preview::Source { record, known: self.past_sizes.get(id).cloned(), history })
     }
 
     /// A past session's history, read from its file where that is where
@@ -1759,6 +1779,7 @@ impl Core {
         }
         self.past.remove(position);
         self.past_seq.remove(id);
+        self.past_sizes.remove(id);
         self.persist_now();
         Ok(self.sessions[index].info())
     }
@@ -1769,6 +1790,7 @@ impl Core {
         let Some(position) = self.past.iter().position(|p| p.id == id) else { return false };
         let deleted = self.past.remove(position);
         self.past_seq.remove(id);
+        self.past_sizes.remove(id);
         self.audit(&deleted.name, "server", &format!("past session deleted ({})", deleted.id));
         self.persist_now();
         true
@@ -2028,6 +2050,9 @@ impl Core {
             Command::ListPast { reply } => {
                 let _ = reply.send(self.list_past());
             }
+            Command::PastPreview { id, reply } => {
+                let _ = reply.send(self.past_preview(&id));
+            }
             Command::Reopen { id, reply } => {
                 let _ = reply.send(self.reopen(&id));
             }
@@ -2192,6 +2217,12 @@ impl Coordinator {
 
     pub async fn list_past(&self) -> PastList {
         self.ask(|reply| Command::ListPast { reply }).await.unwrap_or_default()
+    }
+
+    /// What the preview of a past session is made of. `None`: no such
+    /// past session.
+    pub async fn past_preview(&self, id: String) -> Option<crate::preview::Source> {
+        self.ask(|reply| Command::PastPreview { id, reply }).await.flatten()
     }
 
     pub async fn reopen(&self, id: String) -> Result<SessionInfo, ReopenError> {
@@ -3547,6 +3578,130 @@ mod tests {
             lines.iter().any(|l| l.contains("the history of a past session could not be read and is empty (past-") && l.starts_with("session=shell-1\t")),
             "{lines:?}"
         );
+    }
+
+    /// BT-003 FR-58: the preview of a past session is its last lines,
+    /// read at the sizes its terminal had — in the run that closed the
+    /// tab (from memory) and after a restart (from its file and the
+    /// marks beside it), and the same in both.
+    #[test]
+    fn a_past_session_has_a_preview_in_the_run_that_closed_it_and_after_a_restart() {
+        let p = Persisted::new();
+        let preview = |rig: &Rig, id: &str| crate::preview::lines(&rig.core.past_preview(id).expect("a past session")).unwrap();
+        // A console of five rows: six lines, and the last row written
+        // again by its position (which row that is, the size says).
+        let stream = b"PS> echo a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[5;1H\x1b[KF";
+        let lines = ["PS> echo a", "b", "c", "d", "e", "F"].map(String::from).to_vec();
+        let (closed, quiet) = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            let id = a.session();
+            assert!(rig.core.past_preview(&id).is_none(), "an open tab is no past session");
+            rig.core.handle(Command::Resize { session: id.clone(), cols: 40, rows: 5 });
+            rig.output(0, stream);
+            assert!(rig.core.close(&id));
+            assert_eq!(preview(&rig, &id), lines);
+            // A session that wrote nothing.
+            let b = rig.attach_new();
+            assert!(rig.core.close(&b.session()));
+            assert_eq!(preview(&rig, &b.session()), [] as [String; 0]);
+            p.disk.flush();
+            (id, b.session())
+        };
+
+        let mut rig = p.started();
+        let source = rig.core.past_preview(&closed).unwrap();
+        assert!(source.record.scrollback.is_empty() && source.record.on_disk.is_some() && source.known.is_none(), "read from the store");
+        assert_eq!(crate::preview::lines(&source).unwrap(), lines);
+        assert_eq!(preview(&rig, &quiet), [] as [String; 0]);
+        // Asking opens nothing and changes nothing.
+        assert_eq!(rig.core.list_past().sessions.len(), 2);
+        assert!(rig.core.sessions.is_empty());
+        // A history that cannot be read: an error (the session is still
+        // there — FR-47); gone from the past sessions: no preview.
+        std::fs::remove_file(split::history_dir(&p.store()).join(format!("past-{closed}.log"))).unwrap();
+        assert!(crate::preview::lines(&rig.core.past_preview(&closed).unwrap()).is_err());
+        assert!(rig.core.delete_past(&closed));
+        assert!(rig.core.past_preview(&closed).is_none());
+        assert!(rig.core.past_sizes.is_empty());
+    }
+
+    /// BT-003 FR-58: a history far longer than memory keeps of it. The
+    /// preview reads the end of the file — no more than
+    /// [`crate::preview::READ_MOST`], however long the file is.
+    #[test]
+    fn the_preview_of_a_long_history_reads_its_end_only() {
+        let p = Persisted::new();
+        let closed = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            let mut n = 0;
+            // (Memory keeps 1 MiB here; the file keeps all of it.)
+            for _ in 0..40 {
+                let mut piece = Vec::new();
+                while piece.len() < 128 * 1024 {
+                    piece.extend_from_slice(format!("line {n} of a long history\r\n").as_bytes());
+                    n += 1;
+                }
+                rig.output(0, &piece);
+                rig.core.persist_now();
+                p.disk.flush();
+            }
+            rig.output(0, b"PS> echo the end\r\nthe end\r\nPS> ");
+            assert!(rig.core.close(&a.session()));
+            let source = rig.core.past_preview(&a.session()).unwrap();
+            let read = crate::preview::tail(&source).unwrap();
+            assert!(read.bytes.len() as u64 <= crate::preview::READ_MOST, "{}", read.bytes.len());
+            assert_eq!(crate::preview::last_lines(&read)[3..], ["PS> echo the end", "the end", "PS>"]);
+            p.disk.flush();
+            a.session()
+        };
+        let file = split::history_dir(&p.store()).join(format!("past-{closed}.log"));
+        let held = std::fs::metadata(&file).unwrap().len();
+        assert!(held > 5 * 1024 * 1024, "the file holds the whole history: {held}");
+
+        let rig = p.started();
+        let source = rig.core.past_preview(&closed).unwrap();
+        let read = crate::preview::tail(&source).unwrap();
+        assert!(read.bytes.len() as u64 <= crate::preview::READ_MOST, "{} of {held}", read.bytes.len());
+        assert_eq!(read.at + read.bytes.len() as u64, held - 16, "the end of the file");
+        let lines = crate::preview::last_lines(&read);
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].starts_with("line ") && lines[2].starts_with("line "), "{lines:?}");
+        assert_eq!(lines[3..], ["PS> echo the end", "the end", "PS>"]);
+    }
+
+    /// BT-003 FR-58: a tab that was closed while a full-screen program
+    /// was on show. Its preview is what the main screen held before the
+    /// program — also when the program drew more than memory keeps, and
+    /// after a restart (the store says where the program began).
+    #[test]
+    fn the_preview_of_a_session_closed_in_a_full_screen_program_is_what_was_before_it() {
+        let p = Persisted::new();
+        let before = ["PS> echo before", "before", "PS> vim notes.txt"].map(String::from).to_vec();
+        let closed = {
+            let mut rig = p.started();
+            let a = rig.attach_new();
+            rig.output(0, b"PS> echo before\r\nbefore\r\nPS> vim notes.txt\r\n\x1b[?1049h\x1b[2J\x1b[H");
+            for n in 0..30 {
+                let mut frames = Vec::new();
+                while frames.len() < 100 * 1024 {
+                    frames.extend_from_slice(format!("\x1b[{};1H\x1b[Kframe {n} drawn by the program", frames.len() % 24 + 1).as_bytes());
+                }
+                rig.output(0, &frames);
+            }
+            assert!(rig.core.close(&a.session()));
+            // (Memory let go of what was in front of the program: it is
+            // in the file, once the close is saved.)
+            p.disk.flush();
+            assert_eq!(crate::preview::lines(&rig.core.past_preview(&a.session()).unwrap()).unwrap(), before);
+            a.session()
+        };
+        let rig = p.started();
+        let source = rig.core.past_preview(&closed).unwrap();
+        let read = crate::preview::tail(&source).unwrap();
+        assert!(read.bytes.len() < 1024, "only what was in front of the program is read: {}", read.bytes.len());
+        assert_eq!(crate::preview::last_lines(&read), before);
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! Routes: `GET /`, `GET /sessions`, `GET /version`, `DELETE /sessions/:id`,
 //! `PATCH /sessions/:id`, the `/ws` upgrade, the past-session routes
 //! (BT-003 FR-30: `GET /past-sessions`, `POST /sessions/:id/close`,
-//! `POST /past-sessions/:id/reopen`, `DELETE /past-sessions/:id` — an
+//! `POST /past-sessions/:id/reopen`, `DELETE /past-sessions/:id`, and
+//! FR-58: `GET /past-sessions/:id/preview` — an
 //! addition the Node server does not have), and the agent API
 //! (`/api/sessions`, `/api/exec`, `/api/transcript`) when the config has
 //! `api_enabled = true`. Everything else answers 404, as does the agent
@@ -628,6 +629,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     // 503 until the restore at start has been executed.
     let past_route = if method == Method::GET && path == "/past-sessions" {
         Some(PastRoute::List)
+    } else if method == Method::GET {
+        path_id(&path, "/past-sessions/", "/preview").map(PastRoute::Preview)
     } else if method == Method::POST {
         path_id(&path, "/sessions/", "/close")
             .map(PastRoute::Close)
@@ -653,6 +656,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         };
         return match route {
             PastRoute::List => send_json(StatusCode::OK, &state.coordinator.list_past().await),
+            // The last lines of a past session, without opening it.
+            PastRoute::Preview(id) => past_preview(&state, id).await,
             // Close a tab: the shell ends, the session becomes a past session.
             PastRoute::Close(_) if state.coordinator.updating() => updating(),
             PastRoute::Close(id) => done(state.coordinator.close(id).await),
@@ -923,8 +928,31 @@ async fn older(state: &AppState, id: String, before: u64, max: u64) -> Response 
     empty(StatusCode::SERVICE_UNAVAILABLE)
 }
 
+/// The answer of `GET /past-sessions/<id>/preview` (BT-003 FR-58): the
+/// last lines of the session's history that are not blank, as text
+/// ([`crate::preview`]) — `{"lines":[…]}`, the oldest first. The history
+/// is read (its end only) and made into text off the coordinator.
+///
+/// 404: no such past session. 500: its history could not be read.
+async fn past_preview(state: &AppState, id: String) -> Response {
+    let Some(source) = state.coordinator.past_preview(id.clone()).await else { return empty(StatusCode::NOT_FOUND) };
+    match tokio::task::spawn_blocking(move || crate::preview::lines(&source)).await {
+        Ok(Ok(lines)) => {
+            let mut response = send_json(StatusCode::OK, &json!({ "lines": lines }));
+            response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            response
+        }
+        Ok(Err(e)) => {
+            eprintln!("preview of {id}: {e}");
+            empty(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 enum PastRoute {
     List,
+    Preview(String),
     Close(String),
     Reopen(String),
     Delete(String),
@@ -1621,6 +1649,7 @@ mod tests {
         assert_eq!(server.get("/past-sessions").await, (503, String::new()));
         assert_eq!(server.post("/sessions/abc/close", "").await.0, 503);
         assert_eq!(server.post("/past-sessions/abc/reopen", "").await.0, 503);
+        assert_eq!(server.get("/past-sessions/abc/preview").await, (503, String::new()));
         assert_eq!(server.status("DELETE", "/past-sessions/abc", "Authorization: Bearer t\r
 ", "").await, 503);
         assert!(server.backend.0.lock().unwrap().is_empty(), "no shell was started");
@@ -1995,6 +2024,7 @@ mod tests {
         assert_eq!(server.status("GET", "/past-sessions", "", "").await, 401);
         assert_eq!(server.status("POST", "/sessions/abc/close", "", "").await, 401);
         assert_eq!(server.status("POST", "/past-sessions/abc/reopen", "", "").await, 401);
+        assert_eq!(server.status("GET", "/past-sessions/abc/preview", "", "").await, 401);
         assert_eq!(server.status("DELETE", "/past-sessions/abc", "", "").await, 401);
         // Nothing closed yet; unknown ids are 404.
         assert_eq!(server.get("/past-sessions").await, (200, format!(r#"{{"retention_days":90,"sessions":[]}}"#)));
@@ -2045,11 +2075,61 @@ mod tests {
         assert_eq!(server.get("/sessions").await.1, "[]");
     }
 
+    /// BT-003 FR-58: the last lines of a past session, without opening
+    /// it — as text, whatever the session wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_past_session_has_a_preview_of_its_last_lines() {
+        let server = test_server(true, true).await;
+        let auth = "Authorization: Bearer t\r\n";
+        // The token first; an id that is no past session is 404 — an
+        // open tab's too. Only GET is the preview.
+        assert_eq!(server.status("GET", "/past-sessions/nope/preview", "", "").await, 401);
+        assert_eq!(server.status("GET", "/past-sessions/nope/preview?token=wrong", "", "").await, 401);
+        assert_eq!(server.get("/past-sessions/nope/preview").await, (404, String::new()));
+        let open = || async {
+            let (_, body) = server.post("/api/sessions", "{}").await;
+            serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string()
+        };
+        let id = open().await;
+        assert_eq!(server.get(&format!("/past-sessions/{id}/preview")).await.0, 404, "an open tab");
+
+        let mut output = b"PS> echo one\r\none\r\n\r\n".to_vec();
+        for n in 2..=7 {
+            output.extend_from_slice(format!("line {n}\r\n").as_bytes());
+        }
+        output.extend_from_slice(b"<b onclick=\"x()\">\x1b[31m&amp;\x1b[0m</b> \"q\"\r\nPS> ");
+        (server.backend.0.lock().unwrap()[0])(PtyEvent::Output(output));
+        assert_eq!(server.post(&format!("/sessions/{id}/close"), "").await.0, 200);
+
+        // The exact wire text: six lines, the oldest first, as JSON.
+        let (status, body) = server.get(&format!("/past-sessions/{id}/preview")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"lines":["line 4","line 5","line 6","line 7","<b onclick=\"x()\">&amp;</b> \"q\"","PS>"]}"#);
+        // The token in the query string, as the page sends it; and asked
+        // again, the same (nothing was opened, nothing has changed).
+        assert_eq!(server.status("GET", &format!("/past-sessions/{id}/preview?token=t"), "", "").await, 200);
+        assert_eq!(server.get(&format!("/past-sessions/{id}/preview")).await.1, body);
+        assert!(server.get("/past-sessions").await.1.contains(&format!(r#""id":"{id}""#)), "still a past session");
+        assert_eq!(server.get("/sessions").await.1, "[]", "and not a tab");
+        assert_eq!(server.status("POST", &format!("/past-sessions/{id}/preview"), auth, "").await, 404);
+
+        // A session that wrote nothing: no lines.
+        let quiet = open().await;
+        assert_eq!(server.post(&format!("/sessions/{quiet}/close"), "").await.0, 200);
+        assert_eq!(server.get(&format!("/past-sessions/{quiet}/preview")).await, (200, r#"{"lines":[]}"#.to_string()));
+
+        // Deleted: no preview any more.
+        assert_eq!(server.status("DELETE", &format!("/past-sessions/{id}"), auth, "").await, 200);
+        assert_eq!(server.get(&format!("/past-sessions/{id}/preview")).await.0, 404);
+    }
+
     #[test]
     fn past_session_ids_come_from_the_path() {
         assert_eq!(path_id("/sessions/abc12345/close", "/sessions/", "/close").as_deref(), Some("abc12345"));
         assert_eq!(path_id("/past-sessions/a%20b/reopen", "/past-sessions/", "/reopen").as_deref(), Some("a b"));
         assert_eq!(path_id("/past-sessions/abc", "/past-sessions/", "").as_deref(), Some("abc"));
+        assert_eq!(path_id("/past-sessions/abc/preview", "/past-sessions/", "/preview").as_deref(), Some("abc"));
+        assert_eq!(path_id("/past-sessions/abc/preview", "/past-sessions/", "/reopen"), None);
         assert_eq!(path_id("/sessions//close", "/sessions/", "/close"), None);
         assert_eq!(path_id("/sessions/a/b/close", "/sessions/", "/close"), None);
         assert_eq!(path_id("/sessions/close", "/sessions/", "/close"), None);

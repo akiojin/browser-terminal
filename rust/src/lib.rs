@@ -18,6 +18,7 @@
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
 //! * [`perf`] — `perf.log`, the page's performance snapshots
+//! * [`preview`] — the last lines of a past session, for the list of them
 //! * [`stages`] — how long the stages of the first read take (opt-in)
 //! * [`outbox`] — one client's outgoing queue: memory first, then a file
 //! * [`osc7`] — working-directory reports from the shell
@@ -45,6 +46,7 @@ pub mod outbox;
 pub mod resume;
 pub mod perf;
 pub mod plain;
+pub mod preview;
 pub mod pty;
 pub mod restore;
 pub mod scrollback;

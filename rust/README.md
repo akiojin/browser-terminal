@@ -135,8 +135,9 @@ next start. It stays until its × closes it.
 | `POST /sessions/:id/close` | close a tab: end the shell, keep the session as a past session |
 | `POST /past-sessions/:id/reopen` | the kept history, a reopen marker on a line of its own, and a fresh shell, as a new tab (new id; name, cwd and creation time carry over) |
 | `DELETE /past-sessions/:id` | remove a past session for good — the only request that discards kept history |
+| `GET /past-sessions/:id/preview` | `{ lines }`: the last lines of the session as text (at most six, not blank), made from the end of its history without opening it (BT-003 FR-58, Issue #161) |
 
-These four, and the `closed` message, are an addition to the Node server's
+These five, and the `closed` message, are an addition to the Node server's
 protocol; the routes go through the coordinator, take the token and answer
 503 until the restore has been executed. `DELETE /sessions/:id` is
 unchanged (the session ends and is not kept); the page does not use it
@@ -182,7 +183,8 @@ the newer store, and moves the index and `history/` it had to
 
 In the page (`src/ui.html`): a tab per open
 session, **+** for a new one, **×** to close; "Past sessions" opens the
-dialog with Reopen and Delete. The tab strip works by keyboard (arrow
+dialog with Reopen and Delete, and under each entry the last lines of
+the session (its preview). The tab strip works by keyboard (arrow
 keys, Home / End, Enter or Space to select, Delete to close). Activating a
 session arms the input guard of Issue #78: text that lands in the input
 path while the switch settles is dropped, and an attach does not take the
