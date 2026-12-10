@@ -352,24 +352,28 @@ function splitAfter(s, marker) { // [through marker, rest]
   const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   if (hBegin < 0 || hEnd < 0) { console.error("FAIL: UI-HELPERS markers not found"); process.exit(1); }
   const helpers = new Function(html.slice(hBegin, hEnd) +
-    "\nreturn { clickShouldFocusIme, screenshotFileName, canShareScreenshot, shareFallbackAction, formatSessionError, errorBarAfterEvent };")();
+    "\nreturn { clickShouldFocusIme, screenshotFileName, canCopyImage, screenshotNotCopiedNote, formatSessionError, errorBarAfterEvent };")();
   eq(helpers.clickShouldFocusIme(""), true, "ui: plain click (no selection) focuses IME");
   eq(helpers.clickShouldFocusIme("selected text"), false, "ui: click ending a drag selection keeps the selection");
   eq(helpers.screenshotFileName(new Date("2026-11-16T16:06:27.891Z")), "browser-terminal-2026-11-16T16-06-27.png",
      "ui: screenshot file name format");
-  const fakeFile = { name: "x.png", type: "image/png" };
-  eq(helpers.canShareScreenshot(null, fakeFile), false, "ui: no navigator -> no share");
-  eq(helpers.canShareScreenshot({}, fakeFile), false, "ui: share API missing -> no share");
-  eq(helpers.canShareScreenshot({ share() {} }, fakeFile), false, "ui: canShare missing -> no share");
-  eq(helpers.canShareScreenshot({ share() {}, canShare: () => false }, fakeFile), false,
-     "ui: canShare false for files -> no share");
-  eq(helpers.canShareScreenshot({ share() {}, canShare: () => true }, fakeFile), true,
-     "ui: canShare true for files -> share");
-  eq(helpers.canShareScreenshot({ share() {}, canShare() { throw new Error("x"); } }, fakeFile), false,
-     "ui: canShare throwing -> no share");
-  eq(helpers.shareFallbackAction({ name: "AbortError" }), "ignore", "ui: share cancel -> do nothing");
-  eq(helpers.shareFallbackAction({ name: "NotAllowedError" }), "download", "ui: other share error -> download");
-  eq(helpers.shareFallbackAction(null), "download", "ui: unknown share error -> download");
+  // Screenshot (BT-009 FR-18): the picture goes to the clipboard where the
+  // page can write one; where it cannot, the note says it was not copied.
+  const Item = function () {};
+  eq(helpers.canCopyImage(null, Item), false, "ui: no navigator -> no picture on the clipboard");
+  eq(helpers.canCopyImage({}, Item), false, "ui: no clipboard (plain http that is not localhost) -> no");
+  eq(helpers.canCopyImage({ clipboard: { writeText() {} } }, Item), false, "ui: a clipboard for text only -> no");
+  eq(helpers.canCopyImage({ clipboard: { write() {} } }, undefined), false, "ui: no ClipboardItem -> no");
+  eq(helpers.canCopyImage({ clipboard: { write() {} } }, Item), true, "ui: clipboard.write and ClipboardItem -> yes");
+  eq(helpers.screenshotNotCopiedNote({ secure: false, error: "", name: "a.png" }),
+     "A browser lets a page write to the clipboard only on https or localhost, and this address is neither: the screenshot was not copied. It was saved as a file (a.png) instead.",
+     "ui: screenshot note on an address that has no clipboard");
+  eq(helpers.screenshotNotCopiedNote({ secure: true, error: "NotAllowedError", name: "a.png" }),
+     "The browser did not let this page put the picture on the clipboard (NotAllowedError): the screenshot was not copied. It was saved as a file (a.png) instead.",
+     "ui: screenshot note after a refusal");
+  eq(helpers.screenshotNotCopiedNote({ secure: true, error: "", name: "a.png" }),
+     "This browser gives a page no way to put a picture on the clipboard: the screenshot was not copied. It was saved as a file (a.png) instead.",
+     "ui: screenshot note in a browser without the means");
 }
 
 // 25. UI helpers: the session error bar shows a creation failure only

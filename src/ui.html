@@ -354,7 +354,7 @@
     <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
     <button id="copyhistory" title="Copy the whole history of this tab and its screen to the clipboard, as text">Copy history</button>
     <button id="downloadhistory" hidden>Download history</button>
-    <button id="shot" title="Share or save the visible screen as a PNG image">Screenshot</button>
+    <button id="shot" title="Copy the visible screen to the clipboard as a PNG image, to paste elsewhere">Screenshot</button>
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
   </div>
 </header>
@@ -1594,15 +1594,22 @@ function clickShouldFocusIme(selText) {
 function screenshotFileName(date) {
   return "browser-terminal-" + date.toISOString().replace(/[:.]/g, "-").slice(0, 19) + ".png";
 }
-function canShareScreenshot(nav, file) {
-  // Web Share Level 2 (files) availability; anything odd counts as no.
-  if (!nav || typeof nav.share !== "function" || typeof nav.canShare !== "function") return false;
-  try { return !!nav.canShare({ files: [file] }); } catch (e) { return false; }
+function canCopyImage(nav, ItemCtor) {
+  // Can this page put a picture on the clipboard at all (BT-009 FR-18)?
+  // A browser gives a page the clipboard on https and localhost only.
+  return !!(nav && nav.clipboard && typeof nav.clipboard.write === "function" && typeof ItemCtor === "function");
 }
-function shareFallbackAction(err) {
-  // After navigator.share() rejects: a user cancel (AbortError) means do
-  // nothing at all; any other failure falls back to the PNG download.
-  return err && err.name === "AbortError" ? "ignore" : "download";
+function screenshotNotCopiedNote(o) {
+  // The note for a screenshot that did not get onto the clipboard and was
+  // saved as a file instead: that it is not there, why, and what was done.
+  // o.secure: window.isSecureContext; o.error: the name of what the
+  // browser's refusal was, when it had the clipboard and refused.
+  const why = o && o.error
+    ? `The browser did not let this page put the picture on the clipboard (${o.error})`
+    : o && o.secure === false
+      ? "A browser lets a page write to the clipboard only on https or localhost, and this address is neither"
+      : "This browser gives a page no way to put a picture on the clipboard";
+  return `${why}: the screenshot was not copied. It was saved as a file (${(o && o.name) || "a PNG"}) instead.`;
 }
 function formatCwdLabel(cwd) {
   // Header label for the attached session's current directory. Blank
@@ -5517,25 +5524,41 @@ function downloadPng(blob, name) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
-document.getElementById("shot").onclick = (ev) => {
+// Screenshot (BT-009 FR-18): the picture of the visible screen goes to the
+// clipboard as image data (a PNG), which the paste key puts into another
+// page's input. Not a share sheet, which the button opened before: the
+// page itself then put nothing on the clipboard, and what the sheet's own
+// "Copy" puts there is a file, not a picture a paste into a page takes
+// (Issue #164). "Copied" is said only when the write resolved. Where the
+// picture cannot be put there (no clipboard for the page; a refusal), the
+// clipboard is left as it was, the picture is saved as a file, and a note
+// that stays says so.
+document.getElementById("shot").onclick = async (ev) => {
   const btn = ev.currentTarget;
-  screenToCanvas().toBlob(async (blob) => {
-    if (!blob) { flashLabel(btn, "Failed"); return; }
-    const name = screenshotFileName(new Date());
-    const file = new File([blob], name, { type: "image/png" });
-    if (canShareScreenshot(navigator, file)) {
-      try {
-        await navigator.share({ files: [file] });
-        flashLabel(btn, "Shared");
-        return;
-      } catch (err) {
-        if (shareFallbackAction(err) === "ignore") return; // share sheet cancelled
-        // Any other share failure falls through to the download below.
-      }
-    }
-    downloadPng(blob, name);
-    flashLabel(btn, "Saved");
-  }, "image/png");
+  const png = new Promise((resolve, reject) => {
+    screenToCanvas().toBlob((blob) => { if (blob) resolve(blob); else reject(new Error("no picture")); }, "image/png");
+  });
+  png.catch(() => {}); // handled below; not an unhandled rejection meanwhile
+  let error = "";
+  if (canCopyImage(navigator, window.ClipboardItem)) {
+    try {
+      // The write is asked for now, in the click itself, with the picture
+      // as a promise: asked for after the picture is ready, a browser may
+      // no longer count it as the user's doing.
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+      clipNote("");
+      flashLabel(btn, "Copied");
+      ime.focus({ preventScroll: true });
+      return;
+    } catch (err) { error = (err && err.name) || "error"; }
+  }
+  let blob = null;
+  try { blob = await png; } catch (e) { /* no picture */ }
+  if (!blob) { flashLabel(btn, "Failed"); ime.focus({ preventScroll: true }); return; }
+  const name = screenshotFileName(new Date());
+  downloadPng(blob, name);
+  clipNote(screenshotNotCopiedNote({ secure: window.isSecureContext, error, name }));
+  flashLabel(btn, "Saved");
   ime.focus({ preventScroll: true });
 };
 function retryNow() {
