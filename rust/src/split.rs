@@ -2541,6 +2541,30 @@ mod tests {
         }
     }
 
+    /// The sizes a tab's terminal had are among its marks: they are read
+    /// back in the stream's order, and an older part of the history is
+    /// read as if they were not there.
+    #[test]
+    fn the_sizes_among_a_historys_marks_are_read_back() {
+        use crate::scrollback::{Mark, MarkKind};
+        let dir = TempDir::new();
+        let (mut w, _) = writer(&dir);
+        let text = b"one\r\ntwo\r\nthree\r\n";
+        let mut o = open("a", 0, 0, text);
+        o.marks = vec![Mark::size(0, 80, 24).unwrap(), Mark { at: 5, kind: MarkKind::Line }, Mark::size(10, 135, 35).unwrap()];
+        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        let mut o = open("a", 0, text.len() as u64, b"four\r\n");
+        o.marks = vec![Mark::size(text.len() as u64 + 2, 100, 30).unwrap()];
+        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        assert_eq!(read_sizes(&history_dir(&dir.store()), "a"), [(0, (80, 24)), (10, (135, 35)), (19, (100, 30))]);
+        assert_eq!(read_sizes(&history_dir(&dir.store()), "nobody"), []);
+        // (The records are in the file in the order they were written.)
+        let marks = read_marks(&dir.history("open-a.marks"));
+        assert_eq!(marks.iter().map(|m| (m.offset(), m.kind)).collect::<Vec<_>>(), [(0, MarkKind::Size), (5, MarkKind::Line), (10, MarkKind::Size), (19, MarkKind::Size)]);
+        let part = read_older(&history_dir(&dir.store()), "a", 17, 1024, 256 * 1024, (17, &[])).unwrap();
+        assert_eq!((part.from, part.bytes.as_slice()), (0, &text[..]));
+    }
+
     /// A record of the marks that was cut short (the product ended in
     /// the middle of writing it) is taken off before more are written:
     /// what follows is read as what it is.

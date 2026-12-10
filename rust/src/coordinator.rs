@@ -3255,6 +3255,40 @@ mod tests {
         assert!(bytes.ends_with(line));
     }
 
+    /// The sizes a session's terminal had are kept with the places in its
+    /// stream they hold from — in memory for this run, and as marks in
+    /// the store — so that its history can be read as text at the sizes
+    /// it was drawn for (BT-003 FR-55). A size that is not usable, the
+    /// size it has already, and a session without a shell change nothing.
+    #[test]
+    fn a_sessions_sizes_are_kept_with_the_places_they_hold_from() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let a = rig.attach_new();
+        let id = a.session();
+        rig.output(0, b"0123456789");
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 120, rows: 40 });
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 120, rows: 40 });
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 0, rows: 40 });
+        rig.output(0, b"abcde");
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 100, rows: 30 });
+        // (Twice at one place: both are kept, and the later one counts.)
+        rig.core.handle(Command::Resize { session: id.clone(), cols: 90, rows: 20 });
+        let view = rig.core.whole(&id).unwrap();
+        let sizes = vec![(0, (INITIAL_COLS, INITIAL_ROWS)), (10, (120, 40)), (15, (100, 30)), (15, (90, 20))];
+        assert_eq!((view.size, &view.sizes), ((90, 20), &sizes));
+        // The store has them once the session is saved.
+        rig.core.rename(&id, Some("saved".into()));
+        p.disk.flush();
+        assert_eq!(split::read_sizes(view.history.as_deref().unwrap(), &id), sizes);
+
+        // Without a store they are in memory all the same.
+        let mut bare = super::tests::rig();
+        let b = bare.attach_new();
+        bare.core.handle(Command::Resize { session: b.session(), cols: 100, rows: 30 });
+        assert_eq!(bare.core.whole(&b.session()).unwrap().sizes, [(0, (INITIAL_COLS, INITIAL_ROWS)), (0, (100, 30))]);
+    }
+
     /// With no store there is nothing older than the replay: the two
     /// places are the same, and nothing can be asked for.
     #[test]

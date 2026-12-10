@@ -1008,6 +1008,31 @@ mod tests {
     use super::*;
 
     /// The line marks of a history that `stream` was put into.
+    /// A size mark holds the offset and the size in one number; a record
+    /// of it is nine bytes like every mark's, and a reader that does not
+    /// know the kind leaves it out.
+    #[test]
+    fn a_size_mark_says_where_and_how_large() {
+        let mark = Mark::size(123_456_789_012, 135, 35).unwrap();
+        assert_eq!((mark.kind, mark.offset(), mark.sized()), (MarkKind::Size, 123_456_789_012, Some((135, 35))));
+        assert_eq!(MarkKind::from_u8(mark.kind as u8), Some(MarkKind::Size));
+        // The largest that fits; beyond a tebibyte of output there is none.
+        let most = Mark::size((1 << 40) - 1, 4095, 4095).unwrap();
+        assert_eq!((most.offset(), most.sized()), ((1 << 40) - 1, Some((4095, 4095))));
+        assert_eq!(Mark::size(1 << 40, 80, 24), None);
+        // A mark of another kind is where its number says, and says no size.
+        let line = Mark { at: 77, kind: MarkKind::Line };
+        assert_eq!((line.offset(), line.sized()), (77, None));
+        // Kept only while there is a store, like every mark.
+        let mut history = History::default();
+        history.mark_size(80, 24);
+        assert!(history.take_marks().is_empty());
+        history.keep_unsaved(true);
+        history.push(b"0123456789", 256 * 1024);
+        history.mark_size(100, 30);
+        assert_eq!(history.take_marks(), [Mark::size(10, 100, 30).unwrap()]);
+    }
+
     fn line_marks(stream: &[u8]) -> usize {
         let mut history = History::default();
         history.keep_unsaved(true);
