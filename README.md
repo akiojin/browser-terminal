@@ -173,8 +173,42 @@ curl -X POST http://127.0.0.1:17337/api/exec \
 # read new output since a seq (plain text, ANSI stripped)
 curl "http://127.0.0.1:17337/api/transcript?session=<id>&since=<seq>" \
   -H "Authorization: Bearer <token>"
+
+# the commands of a session, each with its exit code (needs shell integration, below)
+curl "http://127.0.0.1:17337/api/commands?session=<id>&since=<n>" \
+  -H "Authorization: Bearer <token>"
+# -> {"session":"…","name":"…","alive":true,"integrated":true,
+#     "commands":[{"n":7,"state":"done","exit":0,"command":"cargo test","output":"…","truncated":false}]}
 ```
 
+### Shell integration (OSC 133)
+
+A shell that marks its prompts and commands with OSC 133 gets two things: the page marks each prompt's row and `Ctrl+Shift+Up` / `Ctrl+Shift+Down` scroll from prompt to prompt, and `/api/commands` tells an agent when a command it sent has ended and with which exit code (`state` is `typing`, `running` or `done`; poll with `since`). `integrated` is `false` until the shell has said a mark. The product does not touch your shell's configuration; these are examples to put in it:
+
+```powershell
+# PowerShell ($PROFILE)
+function prompt {
+  $code = if ($?) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else { 1 }
+  $e = [char]27; $b = [char]7
+  "$e]133;D;$code$b$e]133;A$b" + "PS $($executionContext.SessionState.Path.CurrentLocation)> " + "$e]133;B$b"
+}
+```
+
+```bash
+# bash (~/.bashrc; PS0 needs bash 4.4 or newer)
+PS0='\e]133;C\a'
+PROMPT_COMMAND='printf "\e]133;D;%s\a" "$?"'"${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+PS1='\[\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
+```
+
+```zsh
+# zsh (~/.zshrc)
+precmd()  { print -Pn "\e]133;D;%?\a\e]133;A\a" }
+preexec() { print -n "\e]133;C\a" }
+PS1="$PS1%{"$'\e]133;B\a'"%}"
+```
+
+The command text is read from what the shell echoes, so it is a best effort (a shell that redraws the line while you type may leave only part of it); the exit code and the boundaries do not depend on it. The list is kept for the last 100 commands of an open tab and starts empty after a restart.
 ## Tests
 
 ```sh

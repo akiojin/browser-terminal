@@ -854,6 +854,22 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
 
     // GET /api/transcript?session=<id>&since=<seq> — the output as plain
     // text, after entry `since`
+    // The commands of a session, by the shell's marks (BT-003 FR-71).
+    if method == Method::GET && path == "/api/commands" {
+        if let Some(code) = api_guard(&state, authed) {
+            return empty(code);
+        }
+        let Some(session) = query_param(query, "session").filter(|id| !id.is_empty()) else {
+            return empty(StatusCode::NOT_FOUND);
+        };
+        // (`since`: a whole number; anything else is 0 — all of them.)
+        let since = query_param(query, "since").and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+        return match state.coordinator.commands(session, since).await {
+            Some(view) => send_json(StatusCode::OK, &view),
+            None => empty(StatusCode::NOT_FOUND),
+        };
+    }
+
     if method == Method::GET && path == "/api/transcript" {
         if let Some(code) = api_guard(&state, authed) {
             return empty(code);
@@ -2056,6 +2072,14 @@ mod tests {
         assert_eq!(server.post("/api/exec", r#"{"session":"nope","command":"x"}"#).await.0, 404);
         assert_eq!(server.get("/api/transcript?session=nope").await.0, 404);
         assert_eq!(server.get("/api/transcript").await.0, 404);
+        // The commands (BT-003 FR-71): none are known of a shell that says no marks.
+        assert_eq!(
+            server.get(&format!("/api/commands?session={id}")).await,
+            (200, format!(r#"{{"session":"{id}","name":"agent","alive":true,"integrated":false,"commands":[]}}"#))
+        );
+        assert_eq!(server.get(&format!("/api/commands?session={id}&since=x")).await.0, 200);
+        assert_eq!(server.get("/api/commands").await.0, 404);
+        assert_eq!(server.get("/api/commands?session=nope").await.0, 404);
 
         // A shell that exits closes its tab (BT-003 FR-32): the session is
         // a past session from then on. Nothing can be typed into it (404;

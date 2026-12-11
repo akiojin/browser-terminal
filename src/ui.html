@@ -330,6 +330,10 @@
   #linkmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none;
                user-select: none; -webkit-user-select: none; }
   #linkmarks .lmark { position: absolute; box-sizing: border-box; border-bottom: 1px solid #58a6ff; }
+  /* The prompts (BT-009 FR-26): a thin bar at the left of each row a prompt starts on. */
+  #promptmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none; }
+  #promptmarks .pmark { position: absolute; left: 0; width: 3px; background: #3f6fb5; border-radius: 0 2px 2px 0; }
+  #promptmarks .pmark.failed { background: #d0605a; }
   #linktip { position: absolute; z-index: 6; max-width: min(90%, 60em); padding: 3px 8px; border-radius: 6px;
              background: #1c2230; border: 1px solid #3a4560; color: #d8dee9; font: 12px/1.4 system-ui, sans-serif;
              box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); pointer-events: none; user-select: none; -webkit-user-select: none; }
@@ -472,6 +476,7 @@
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
   <div id="findmarks" aria-hidden="true"></div>
   <div id="linkmarks" aria-hidden="true"></div>
+<div id="promptmarks" aria-hidden="true"></div>
   <div id="linktip" role="tooltip" hidden><span class="lurl"></span><span class="lhow"></span></div>
   <div id="olderband" hidden><button id="olderbtn" type="button"></button></div>
   <div id="findbar" role="search" hidden>
@@ -905,6 +910,7 @@ class TermCore {
       for (let i = 0; i < cols; i++) nr[i] = i < row.length ? row[i] : { t: " ", w: 1, s: TC_DEF_STYLE };
       // (A row cut off by a narrower screen has lost its end: it no longer goes on.)
       if (row.wrapped && row.wrapped <= cols) { nr.wrapped = row.wrapped; nr.wrapPad = row.wrapPad; }
+      if (row.prompt) nr.prompt = row.prompt;
       return nr;
     });
     // The history is left as it is: its rows are read up to the screen's
@@ -958,6 +964,23 @@ class TermCore {
     this.cy = Math.min(this.cy, rows - 1);
     this.scrollTop = 0; this.scrollBottom = rows - 1;
     this.wrapPending = false;
+  }
+
+  // The prompts (BT-009 FR-26). Rows are counted from the oldest line of
+  // the history; the screen's rows follow it. (While the alternate screen
+  // is shown, the rows after the history are its rows: none is a prompt's.)
+  rowAtAbs(i) { return i < this.scrollback.length ? this.scrollback[i] : this.grid[i - this.scrollback.length]; }
+  // 0: no prompt starts on the row; 1: one does; 2: one whose command failed.
+  promptOf(i) { const row = i >= 0 ? this.rowAtAbs(i) : null; return row && row.prompt ? row.prompt : 0; }
+  // The nearest row before / after row `i` that a prompt starts on (-1: none).
+  promptBefore(i) {
+    for (let k = Math.min(i, this.scrollback.length + this.grid.length) - 1; k >= 0; k--) if (this.rowAtAbs(k).prompt) return k;
+    return -1;
+  }
+  promptAfter(i) {
+    const total = this.scrollback.length + this.grid.length;
+    for (let k = Math.max(i, -1) + 1; k < total; k++) if (this.rowAtAbs(k).prompt) return k;
+    return -1;
   }
 
   pushScrollback(row) {
@@ -1302,6 +1325,7 @@ class TermCore {
     if (x1 < this.cols - 1 && row[x1] && row[x1].w === 2) x1++;
     for (let x = x0; x <= x1 && x < this.cols; x++) row[x] = { t: " ", w: 1, s: es };
     if (x1 >= this.cols - 1) row.wrapped = 0; // its end is erased: it no longer goes on in the next row
+    if (x0 === 0 && x1 >= this.cols - 1 && row.prompt) row.prompt = 0; // erased whole: no prompt's row any more
     this.touchRowArr(row);
   }
 
@@ -1537,6 +1561,22 @@ class TermCore {
     // Ours: "keep the screen" (see keepRows). It counts for the leaving
     // of the alt screen that follows, and only inside the alt screen.
     if (payload === "7373;bt;keep-screen") { this.keepScreen = this.altActive; return; }
+    // OSC 133 ; A: a prompt starts on this row. OSC 133 ; D ; code: the
+    // command of the last prompt ended, and with a code that is not 0 it
+    // failed (shell integration; BT-009 FR-26). Nothing is drawn for them
+    // here: the rows are marked.
+    if (payload.startsWith("133;") && (payload.length === 5 || payload[5] === ";")) {
+      if (this.altActive) return;
+      if (payload[4] === "A") this.grid[this.cy].prompt = 1;
+      else if (payload[4] === "D") {
+        const code = payload.length > 6 ? payload.slice(6).split(";")[0] : "";
+        if (/^-?\d+$/.test(code) && Number(code) !== 0) {
+          const at = this.promptBefore(this.scrollback.length + this.cy + 1);
+          if (at >= 0) this.rowAtAbs(at).prompt = 2;
+        }
+      }
+      return;
+    }
     // OSC 8 ; params ; URI: the text from here on links to URI (an empty
     // one: to nothing). Only http and https are links (BT-009 FR-23); a
     // URI that was too long to keep is none.
@@ -3483,6 +3523,7 @@ function render() {
   }
   if (findOpen) paintFind();
   if (linkPoint || linkKey) paintLink(); // (what is under the pointer may have changed)
+  paintPrompts();
   paintOlder();
   paintDownload();
   lastPaintAt = performance.now();
@@ -4722,6 +4763,10 @@ function onTerminalKey(e) {
     requestRender(); e.preventDefault(); return;
   }
   if (e.shiftKey && e.key === "PageDown") { olderAsked = false; viewOffset = Math.max(0, viewOffset - term.rows); requestRender(); e.preventDefault(); return; }
+  // To the prompt before / after (BT-009 FR-26) — when the shell marks its prompts.
+  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    if (promptJump(e.key === "ArrowUp" ? -1 : 1)) { e.preventDefault(); return; }
+  }
   const seq = keyToSeq(e);
   if (seq === null) return;           // IME/dead key: the input event will deliver text
   if (seq === undefined) return;      // unhandled combo: browser default
@@ -4987,6 +5032,46 @@ function linkUnder(clientX, clientY) {
   if (x < 0 || x >= term.cols || y < 0 || y >= term.rows) return null;
   const link = term.linkAt(term.scrollback.length - viewOffset + y, x);
   return link ? { url: link.url, parts: link.parts, y } : null;
+}
+// --- the prompts (shell integration; BT-009 FR-26) ---------------------------
+// A shell that is set up for it says where each prompt starts (OSC 133).
+// Those rows get a thin bar at their left — red when the command typed at
+// the prompt failed — and Ctrl+Shift+Up / Down bring the prompt before /
+// after the top of the view to the top. A shell that says nothing has no
+// marks, and the two keys go to the program as they always did.
+var promptKey = "";
+function paintPrompts() {
+  const from = term.scrollback.length - viewOffset;
+  let key = "";
+  for (let y = 0; y < term.rows; y++) { const p = term.promptOf(from + y); if (p) key += y + ":" + p + ","; }
+  if (key) key += lineH + "/" + termPadT;
+  if (key === (promptKey || "")) return;
+  promptKey = key;
+  const promptMarksEl = document.getElementById("promptmarks"); // (looked up here: the first paint comes before this part of the page is run)
+  promptMarksEl.textContent = "";
+  if (!key) return;
+  for (let y = 0; y < term.rows; y++) {
+    const p = term.promptOf(from + y);
+    if (!p) continue;
+    const el = document.createElement("div");
+    el.className = p === 2 ? "pmark failed" : "pmark";
+    el.style.cssText = "top:" + (termPadT + y * lineH + 2) + "px;height:" + Math.max(2, lineH - 4) + "px;";
+    promptMarksEl.appendChild(el);
+  }
+}
+// Scroll to the prompt before (`dir` -1) or after (1) the top of the view.
+// False: the terminal has no prompt marks at all (the key is not ours).
+function promptJump(dir) {
+  if (term.altActive) return false;
+  settleView();
+  const top = term.scrollback.length - viewOffset;
+  if (term.promptBefore(term.scrollback.length + term.rows) < 0) return false;
+  const to = dir < 0 ? term.promptBefore(top) : term.promptAfter(top);
+  if (dir < 0) { if (to >= 0) viewOffset = term.scrollback.length - to; }
+  else viewOffset = to < 0 ? 0 : Math.max(0, term.scrollback.length - to);
+  olderAsked = false;
+  requestRender();
+  return true;
 }
 function paintLink() {
   const link = linkPoint ? linkUnder(linkPoint.x, linkPoint.y) : null;
