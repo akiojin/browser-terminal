@@ -34,6 +34,7 @@ use crate::scrollback::History;
 use crate::stages;
 use crate::split::{self, OnDisk, OpenSave, Snapshot};
 use crate::store::{self, PastRecord, StoreReading};
+use crate::tabs::{self, Group, Layout};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -303,8 +304,28 @@ pub enum MoveError {
     NoSuchTab,
     /// The tab to move it in front of is not there (any more).
     NoSuchPlace,
+    /// The group that was named is not there (any more).
+    NoSuchGroup,
+    /// The place and the group do not go together (BT-003 FR-65): the tab
+    /// would stand inside a group it is not in, or apart from its own.
+    Conflict,
+    /// What was sent is not a name, a colour or a list of tabs.
+    Invalid,
     /// An update handover is under way: nothing is changed.
     Updating,
+}
+
+impl From<crate::tabs::Refused> for MoveError {
+    fn from(why: crate::tabs::Refused) -> Self {
+        use crate::tabs::Refused;
+        match why {
+            Refused::NoSuchTab => MoveError::NoSuchTab,
+            Refused::NoSuchPlace => MoveError::NoSuchPlace,
+            Refused::NoSuchGroup => MoveError::NoSuchGroup,
+            Refused::Conflict => MoveError::Conflict,
+            Refused::Invalid => MoveError::Invalid,
+        }
+    }
 }
 
 /// Why a past session was not reopened.
@@ -468,7 +489,17 @@ pub enum Command {
     DeletePast { id: String, reply: oneshot::Sender<bool> },
     Rename { id: String, name: Option<String>, reply: oneshot::Sender<Option<SessionInfo>> },
     /// Move a tab to in front of another one (`None`: to the end).
-    MoveTab { id: String, before: Option<String>, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
+    MoveTab { id: String, before: Option<String>, into: crate::tabs::Into, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
+    /// The groups of tabs, in the order of the row (BT-003 FR-63).
+    Groups { reply: oneshot::Sender<Vec<Group>> },
+    /// Put tabs into a new group.
+    GroupCreate { name: String, color: Option<String>, sessions: Vec<String>, reply: oneshot::Sender<Result<Group, MoveError>> },
+    /// Change a group's name, colour or folding (`None`: as it is).
+    GroupEdit { id: String, name: Option<String>, color: Option<String>, collapsed: Option<bool>, reply: oneshot::Sender<Result<Group, MoveError>> },
+    /// Take a group apart: its tabs stay, in no group.
+    GroupDelete { id: String, reply: oneshot::Sender<Result<(), MoveError>> },
+    /// Move a group, all of it, to in front of a tab (`None`: to the end).
+    GroupMove { id: String, before: Option<String>, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
     /// The executing half of the restore at start. `None`: persistence is
     /// off — nothing is restored, but the start is complete all the same.
     ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
@@ -787,6 +818,10 @@ pub struct Core {
     /// preview is read at them (BT-003 FR-58). (Of the others the
     /// store's marks say the sizes.)
     past_sizes: HashMap<String, (u64, Vec<(u64, (u16, u16))>)>,
+    /// The groups of tabs (BT-003 FR-63). What they hold of sessions that
+    /// have no tab any more is dropped when they are next looked at
+    /// ([`Core::tidy_groups`]).
+    groups: Vec<Group>,
     session_counter: u64,
     next_client: u64,
     /// Proposes ids for new sessions (replaceable in tests).
@@ -831,6 +866,7 @@ impl Core {
             past: Vec::new(),
             past_seq: HashMap::new(),
             past_sizes: HashMap::new(),
+            groups: Vec::new(),
             session_counter: 0,
             next_client: 0,
             id_source: Box::new(random_session_id),
@@ -1090,7 +1126,8 @@ impl Core {
                 session.broadcast(&Outbound::Text(format!(r#"{{"type":"history_lost","bytes":{lost}}}"#)));
             }
         }
-        Snapshot { open, past: self.past.clone() }
+        self.tidy_groups();
+        Snapshot { groups: self.groups.clone(), open, past: self.past.clone() }
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -1867,34 +1904,85 @@ impl Core {
         self.sessions.iter().map(Session::info).collect()
     }
 
-    /// Move the tab of the session `id` to in front of the tab of
-    /// `before` — `None`: to the end (BT-003 FR-60). Only the order of
-    /// the tabs changes: no session, no shell and no history is touched.
-    /// Saved at once, and every attached page is told, so that the tabs of
-    /// another page follow. The answer is the list as it is then.
-    fn move_tab(&mut self, id: &str, before: Option<&str>) -> Result<Vec<SessionInfo>, MoveError> {
+    /// The row as it is: the tabs in their order, and the groups as far
+    /// as their tabs are still there.
+    fn layout(&self) -> Layout {
+        Layout::new(self.sessions.iter().map(|s| s.id.clone()).collect(), self.groups.clone())
+    }
+
+    /// Hold the row `layout`: the sessions in its order, and its groups.
+    fn hold(&mut self, layout: Layout) {
+        let place = |id: &str| layout.order.iter().position(|s| s == id).unwrap_or(usize::MAX);
+        self.sessions.sort_by_key(|s| place(&s.id)); // stable
+        self.groups = layout.groups;
+    }
+
+    /// The groups without what a closed tab left in them (a group whose
+    /// last tab was closed is gone: BT-003 FR-63).
+    fn tidy_groups(&mut self) {
+        if !self.groups.is_empty() {
+            let layout = self.layout();
+            self.hold(layout);
+        }
+    }
+
+    /// Change the row with `change`, if the product takes work: saved at
+    /// once, and every attached page is told (BT-003 FR-61), when it
+    /// changed anything.
+    fn change_row<T>(&mut self, change: impl FnOnce(&mut Layout) -> Result<T, tabs::Refused>) -> Result<T, MoveError> {
         if !self.guard.accepts_work() {
             // (The final save of a handover is what the next version
-            // reads — BT-004 FR-11: an order changed now would be lost.)
+            // reads — BT-004 FR-11: a row changed now would be lost.)
             return Err(MoveError::Updating);
         }
-        let from = self.sessions.iter().position(|s| s.id == id).ok_or(MoveError::NoSuchTab)?;
-        let before = match before {
-            Some(before) => Some(self.sessions.iter().position(|s| s.id == before).ok_or(MoveError::NoSuchPlace)?),
-            None => None,
-        };
-        // Where it is once it has been taken out of the row.
-        let to = match before {
-            Some(before) if before > from => before - 1,
-            Some(before) => before,
-            None => self.sessions.len() - 1,
-        };
-        if to != from {
-            let session = self.sessions.remove(from);
-            self.sessions.insert(to, session);
+        let was = self.layout();
+        let mut layout = was.clone();
+        let answer = change(&mut layout)?;
+        if layout != was {
+            self.hold(layout);
             self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
             self.persist_now();
         }
+        Ok(answer)
+    }
+
+    /// Move the tab of the session `id` to in front of the tab of
+    /// `before` — `None`: to the end (BT-003 FR-60) — and into the group
+    /// `into` (FR-65). Only the row changes: no session, no shell and no
+    /// history is touched. Saved at once, and every attached page is told,
+    /// so that the tabs of another page follow. The answer is the list as
+    /// it is then.
+    fn move_tab(&mut self, id: &str, before: Option<&str>, into: tabs::Into) -> Result<Vec<SessionInfo>, MoveError> {
+        self.change_row(|row| row.move_tab(id, before, into))?;
+        Ok(self.list())
+    }
+
+    /// The groups of tabs, in the order of the row (BT-003 FR-63).
+    fn list_groups(&mut self) -> Vec<Group> {
+        self.tidy_groups();
+        self.groups.clone()
+    }
+
+    /// Put the tabs `sessions` into a new group (BT-003 FR-64).
+    fn create_group(&mut self, name: &str, color: Option<&str>, sessions: &[String]) -> Result<Group, MoveError> {
+        let mut id = random_session_id();
+        while self.groups.iter().any(|g| g.id == id) {
+            id = random_session_id();
+        }
+        self.change_row(|row| row.group(id, name, color, sessions))
+    }
+
+    fn edit_group(&mut self, id: &str, name: Option<&str>, color: Option<&str>, collapsed: Option<bool>) -> Result<Group, MoveError> {
+        self.change_row(|row| row.edit(id, name, color, collapsed))
+    }
+
+    /// Take a group apart. Its tabs stay open, where they are.
+    fn delete_group(&mut self, id: &str) -> Result<(), MoveError> {
+        self.change_row(|row| row.ungroup(id))
+    }
+
+    fn move_group(&mut self, id: &str, before: Option<&str>) -> Result<Vec<SessionInfo>, MoveError> {
+        self.change_row(|row| row.move_group(id, before))?;
         Ok(self.list())
     }
 
@@ -1958,6 +2046,9 @@ impl Core {
             let planned = plan.sessions.len();
             let on_disk = std::mem::take(&mut reading.on_disk);
             restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk, reading.tab_order));
+            // The groups the store names, as far as their tabs came back.
+            self.groups = std::mem::take(&mut reading.groups);
+            self.tidy_groups();
             report(self, store::restored_line(&reading, planned, restored));
             if let Some(line) = store::past_kept_line(self.past.len()) {
                 report(self, line);
@@ -2118,8 +2209,23 @@ impl Core {
             Command::Rename { id, name, reply } => {
                 let _ = reply.send(self.rename(&id, name));
             }
-            Command::MoveTab { id, before, reply } => {
-                let _ = reply.send(self.move_tab(&id, before.as_deref()));
+            Command::MoveTab { id, before, into, reply } => {
+                let _ = reply.send(self.move_tab(&id, before.as_deref(), into));
+            }
+            Command::Groups { reply } => {
+                let _ = reply.send(self.list_groups());
+            }
+            Command::GroupCreate { name, color, sessions, reply } => {
+                let _ = reply.send(self.create_group(&name, color.as_deref(), &sessions));
+            }
+            Command::GroupEdit { id, name, color, collapsed, reply } => {
+                let _ = reply.send(self.edit_group(&id, name.as_deref(), color.as_deref(), collapsed));
+            }
+            Command::GroupDelete { id, reply } => {
+                let _ = reply.send(self.delete_group(&id));
+            }
+            Command::GroupMove { id, before, reply } => {
+                let _ = reply.send(self.move_group(&id, before.as_deref()));
             }
             Command::ExecuteRestore { reading, reply } => {
                 let _ = reply.send(self.execute_startup_restore(reading));
@@ -2300,8 +2406,29 @@ impl Coordinator {
 
     /// Move the tab of `id` to in front of the tab of `before` (`None`:
     /// to the end). The answer is the list as it is then.
-    pub async fn move_tab(&self, id: String, before: Option<String>) -> Result<Vec<SessionInfo>, MoveError> {
-        self.ask(|reply| Command::MoveTab { id, before, reply }).await.unwrap_or(Err(MoveError::Updating))
+    pub async fn move_tab(&self, id: String, before: Option<String>, into: crate::tabs::Into) -> Result<Vec<SessionInfo>, MoveError> {
+        self.ask(|reply| Command::MoveTab { id, before, into, reply }).await.unwrap_or(Err(MoveError::Updating))
+    }
+
+    /// The groups of tabs, in the order of the row.
+    pub async fn groups(&self) -> Vec<Group> {
+        self.ask(|reply| Command::Groups { reply }).await.unwrap_or_default()
+    }
+
+    pub async fn create_group(&self, name: String, color: Option<String>, sessions: Vec<String>) -> Result<Group, MoveError> {
+        self.ask(|reply| Command::GroupCreate { name, color, sessions, reply }).await.unwrap_or(Err(MoveError::Updating))
+    }
+
+    pub async fn edit_group(&self, id: String, name: Option<String>, color: Option<String>, collapsed: Option<bool>) -> Result<Group, MoveError> {
+        self.ask(|reply| Command::GroupEdit { id, name, color, collapsed, reply }).await.unwrap_or(Err(MoveError::Updating))
+    }
+
+    pub async fn delete_group(&self, id: String) -> Result<(), MoveError> {
+        self.ask(|reply| Command::GroupDelete { id, reply }).await.unwrap_or(Err(MoveError::Updating))
+    }
+
+    pub async fn move_group(&self, id: String, before: Option<String>) -> Result<Vec<SessionInfo>, MoveError> {
+        self.ask(|reply| Command::GroupMove { id, before, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     /// Queue the restore at start and return at once; the receiver answers
@@ -5018,27 +5145,27 @@ mod tests {
 
         // The last tab to the front: the answer is the list as it is now.
         let moved = r#"{"type":"tabs_moved"}"#;
-        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ia)).unwrap()), [ic.clone(), ia.clone(), ib.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ia), tabs::Into::AsPlaced).unwrap()), [ic.clone(), ia.clone(), ib.clone()]);
         assert_eq!(ids(&rig.list()), [ic.clone(), ia.clone(), ib.clone()]);
         // Every page is told, whichever tab it shows.
         for client in [&mut a, &mut b, &mut c] {
             assert_eq!(client.drain(), [Outbound::Text(moved.into())]);
         }
         // Forward, to in front of a later tab; and to the end.
-        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ib)).unwrap()), [ia.clone(), ic.clone(), ib.clone()]);
-        assert_eq!(ids(&rig.core.move_tab(&ia, None).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ib), tabs::Into::AsPlaced).unwrap()), [ia.clone(), ic.clone(), ib.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ia, None, tabs::Into::AsPlaced).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
         for client in [&mut a, &mut b, &mut c] {
             assert_eq!(client.drain().len(), 2);
         }
 
         // A move to where the tab is: nothing changes, nothing is said.
-        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ic)).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
-        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ib)).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
-        assert_eq!(ids(&rig.core.move_tab(&ia, None).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ic), tabs::Into::AsPlaced).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ib), tabs::Into::AsPlaced).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ia, None, tabs::Into::AsPlaced).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
         // A tab that is not there (closed meanwhile), as the one to move
         // or as the place: refused, and nothing changes.
-        assert_eq!(rig.core.move_tab("nope", Some(&ia)).unwrap_err(), MoveError::NoSuchTab);
-        assert_eq!(rig.core.move_tab(&ia, Some("nope")).unwrap_err(), MoveError::NoSuchPlace);
+        assert_eq!(rig.core.move_tab("nope", Some(&ia), tabs::Into::AsPlaced).unwrap_err(), MoveError::NoSuchTab);
+        assert_eq!(rig.core.move_tab(&ia, Some("nope"), tabs::Into::AsPlaced).unwrap_err(), MoveError::NoSuchPlace);
         assert_eq!(ids(&rig.list()), [ic.clone(), ib.clone(), ia.clone()]);
         for client in [&mut a, &mut b, &mut c] {
             assert_eq!(client.drain(), []);
@@ -5065,7 +5192,7 @@ mod tests {
         {
             let mut rig = p.started();
             (ia, ib, ic) = (rig.attach_new().session(), rig.attach_new().session(), rig.attach_new().session());
-            rig.core.move_tab(&ic, Some(&ia)).unwrap();
+            rig.core.move_tab(&ic, Some(&ia), tabs::Into::AsPlaced).unwrap();
             // At once: no timer is waited for.
             assert_eq!(p.saved().iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [ic.clone(), ia.clone(), ib.clone()]);
         }
@@ -5074,7 +5201,7 @@ mod tests {
         // though they were created in another.
         let mut rig = p.started();
         assert_eq!(ids(&rig.list()), [ic.clone(), ia.clone(), ib.clone()]);
-        rig.core.move_tab(&ib, Some(&ic)).unwrap();
+        rig.core.move_tab(&ib, Some(&ic), tabs::Into::AsPlaced).unwrap();
         p.disk.flush();
         drop(rig);
         assert_eq!(ids(&p.started().list()), [ib, ic, ia]);
@@ -5099,7 +5226,7 @@ mod tests {
             let mut rig = p.started();
             assert_eq!(ids(&rig.list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
             // From here on the order is the one the tabs are given.
-            rig.core.move_tab("aaaa1111", None).unwrap();
+            rig.core.move_tab("aaaa1111", None, tabs::Into::AsPlaced).unwrap();
             p.disk.flush();
         }
         assert_eq!(ids(&p.started().list()), ["bbbb2222", "cccc3333", "aaaa1111"]);
@@ -5123,8 +5250,91 @@ mod tests {
         let b = rig.attach_new().session();
         let (reply, _answer) = oneshot::channel();
         rig.core.handle(Command::UpdateProceed { token: None, reply });
-        assert_eq!(rig.core.move_tab(&b, Some(&a)).unwrap_err(), MoveError::Updating);
+        assert_eq!(rig.core.move_tab(&b, Some(&a), tabs::Into::AsPlaced).unwrap_err(), MoveError::Updating);
         assert_eq!(ids(&rig.list()), [a, b]);
+    }
+
+    #[test]
+    fn tabs_are_grouped_every_page_is_told_and_no_session_is_touched() {
+        // BT-003 FR-63 to FR-65.
+        let mut rig = rig();
+        let (mut a, mut b, mut c) = (rig.attach_new(), rig.attach_new(), rig.attach_new());
+        let (ia, ib, ic) = (a.session(), b.session(), c.session());
+        for client in [&mut a, &mut b, &mut c] {
+            client.drain();
+        }
+        let told = Outbound::Text(TABS_MOVED_MSG.to_string());
+        let g = rig.core.create_group("work", None, &[ic.clone(), ia.clone()]).unwrap();
+        assert_eq!((g.name.as_str(), g.color.as_str(), g.collapsed, g.sessions.clone()), ("work", "blue", false, vec![ia.clone(), ic.clone()]));
+        assert_eq!(ids(&rig.list()), [ia.clone(), ic.clone(), ib.clone()]);
+        assert_eq!(rig.core.list_groups(), [g.clone()]);
+        rig.core.edit_group(&g.id, None, Some("red"), Some(true)).unwrap();
+        rig.core.move_tab(&ib, Some(&ic), tabs::Into::Group(g.id.clone())).unwrap();
+        rig.core.move_group(&g.id, None).unwrap(); // (where it is: nothing is said)
+        for client in [&mut a, &mut b, &mut c] {
+            assert_eq!(client.drain(), [told.clone(), told.clone(), told.clone()]);
+        }
+        assert_eq!(rig.core.list_groups()[0].sessions, [ia.clone(), ib.clone(), ic.clone()]);
+        // What is refused changes nothing and says nothing.
+        assert_eq!(rig.core.move_tab(&ia, None, tabs::Into::Group("nope".into())).unwrap_err(), MoveError::NoSuchGroup);
+        assert_eq!(rig.core.move_tab(&ia, Some(&ic), tabs::Into::None).unwrap_err(), MoveError::Conflict);
+        assert_eq!(rig.core.edit_group(&g.id, None, Some("mauve"), None).unwrap_err(), MoveError::Invalid);
+        assert_eq!(rig.core.create_group("", None, &["nope".to_string()]).unwrap_err(), MoveError::NoSuchTab);
+        assert_eq!(a.drain(), []);
+
+        // A tab that is closed leaves its group; the group is taken apart
+        // and every tab is still there.
+        assert!(rig.core.close(&ib));
+        assert_eq!(rig.core.list_groups()[0].sessions, [ia.clone(), ic.clone()]);
+        rig.core.delete_group(&g.id).unwrap();
+        assert_eq!(rig.core.delete_group(&g.id).unwrap_err(), MoveError::NoSuchGroup);
+        assert_eq!(rig.core.list_groups(), []);
+        assert_eq!(ids(&rig.list()), [ia.clone(), ic.clone()]);
+        // No session was touched by any of it: the shells of the start,
+        // nothing sent to those that are open, each page with its own.
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 3);
+        assert_eq!((rig.ops(0, 0), rig.ops(2, 0)), (vec![], vec![]));
+        rig.output(2, b"for c");
+        assert_eq!(c.drain().last(), Some(&Outbound::Binary(b"for c".to_vec())));
+        assert!(rig.list().iter().all(|s| s.alive));
+
+        // A group whose last tab is closed is gone.
+        let g = rig.core.create_group("", None, &[ic.clone()]).unwrap();
+        assert!(rig.core.close(&ic));
+        assert_eq!(rig.core.list_groups(), []);
+        // Not while an update is handed over.
+        let (reply, _answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        assert_eq!(rig.core.create_group("", None, &[ia.clone()]).unwrap_err(), MoveError::Updating);
+        assert_eq!(rig.core.delete_group(&g.id).unwrap_err(), MoveError::Updating);
+    }
+
+    #[test]
+    fn the_groups_are_saved_at_once_and_a_restart_keeps_them() {
+        // BT-003 FR-66.
+        let p = Persisted::new();
+        let (ia, ib, ic, g);
+        {
+            let mut rig = p.started();
+            (ia, ib, ic) = (rig.attach_new().session(), rig.attach_new().session(), rig.attach_new().session());
+            g = rig.core.create_group("work", Some("pink"), &[ic.clone(), ib.clone()]).unwrap();
+            rig.core.edit_group(&g.id, None, None, Some(true)).unwrap();
+            rig.core.move_group(&g.id, Some(&ia)).unwrap();
+            p.disk.flush();
+            let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.index()).unwrap()).unwrap();
+            assert_eq!(index["groups"], serde_json::json!([{ "id": g.id, "name": "work", "color": "pink", "collapsed": true, "sessions": [ib, ic] }]));
+        }
+        // The next start (a restart, or the version an update starts).
+        let mut rig = p.started();
+        assert_eq!(ids(&rig.list()), [ib.clone(), ic.clone(), ia.clone()]);
+        assert_eq!(rig.core.list_groups(), [Group { collapsed: true, ..g.clone() }]);
+        // Taken apart: the index names no groups (as before there were any).
+        rig.core.delete_group(&g.id).unwrap();
+        p.disk.flush();
+        drop(rig);
+        assert!(!std::fs::read_to_string(p.index()).unwrap().contains("\"groups\""));
+        let mut rig = p.started();
+        assert_eq!((rig.core.list_groups(), ids(&rig.list())), (vec![], vec![ib, ic, ia]));
     }
 
     #[test]
