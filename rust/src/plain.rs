@@ -419,6 +419,19 @@ impl PlainText {
         self.screen[at].clear();
     }
 
+    /// An OSC ended. An image's reference (BT-003 FR-74) is said in
+    /// words, where the image is: `[image 640x480]`. Every other OSC is
+    /// nothing in the text.
+    fn osc(&mut self, out: &mut String) {
+        let said = crate::image::said(&self.params);
+        if self.alt {
+            return;
+        }
+        for c in said.iter().flat_map(|s| s.chars()) {
+            self.put(c, out);
+        }
+    }
+
     fn take(&mut self, c: char, out: &mut String) {
         match self.state {
             State::Ground => match c {
@@ -437,7 +450,10 @@ impl PlainText {
                         self.params.clear();
                         State::Csi
                     }
-                    ']' => State::Osc,
+                    ']' => {
+                        self.params.clear();
+                        State::Osc
+                    }
                     'P' | 'X' | '^' | '_' => State::Str,
                     '(' | ')' | '*' | '+' | '#' | '%' | ' ' => State::Charset,
                     '\x1b' => State::Esc,
@@ -480,8 +496,13 @@ impl PlainText {
                 _ => {} // a control character inside a sequence
             },
             State::Osc => match c {
-                '\x07' => self.state = State::Ground,
+                '\x07' => {
+                    self.state = State::Ground;
+                    self.osc(out);
+                }
                 '\x1b' => self.state = State::StrEsc(true),
+                // (Its start is kept: enough to know an image's reference.)
+                _ if self.params.len() < 64 => self.params.push(c),
                 _ => {}
             },
             State::Str => {
@@ -490,6 +511,9 @@ impl PlainText {
                 }
             }
             State::StrEsc(osc) => {
+                if osc && (c == '\\' || c == '\x07') {
+                    self.osc(out);
+                }
                 self.state = match c {
                     '\\' => State::Ground,
                     '\x1b' => State::StrEsc(osc),
@@ -667,6 +691,17 @@ mod tests {
         }
         plain.finish(&mut out);
         out
+    }
+
+    #[test]
+    fn an_image_is_said_in_words_where_it_is() {
+        // BT-003 FR-74: the reference the server leaves for an image.
+        same_in_any_pieces(b"plot: \x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\r\nnext\r\n", "plot: [image 640x480]\nnext\n");
+        same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b\\b\r\n", "a[image 2x3]b\n");
+        // One that could not be shown, other OSCs, and what only looks like one: nothing.
+        same_in_any_pieces(b"a\x1b]7373;bt;image;0;big\x07b\x1b]0;title\x07c\x1b]7373;bt;image;1;x;2\x07d\x1b]7373;bt;image;1;640\x07e\r\n", "abcde\n");
+        // In the alternate screen nothing is text.
+        same_in_any_pieces(b"m\x1b[?1049h\x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\x1b[?1049l\r\n", "m\n");
     }
 
     /// Whatever the pieces: one byte at a time is the same text.

@@ -27,6 +27,7 @@ use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, Ticke
 use crate::bell::BellTracker;
 use crate::commands::{CommandView, Commands};
 use crate::osc7::Osc7Tracker;
+use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
@@ -552,6 +553,7 @@ pub enum Command {
     Create { name: Option<String>, profile: Option<String>, cwd_of: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
     /// `GET /profiles`: the names a tab can be opened with.
     Profiles { reply: oneshot::Sender<Vec<String>> },
+    Image { session: String, image: u64, reply: oneshot::Sender<Option<Image>> },
     /// `POST /api/exec`: type a command line into a session.
     Exec { session: String, command: String, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
@@ -611,6 +613,8 @@ struct Session {
     /// of the output; empty: none. Not saved: a new shell has none.
     title: String,
     titles: TitleTracker,
+    /// The images its programs showed, lifted out of its output (BT-003 FR-74).
+    images: Images,
     /// The profile it was opened with (BT-003 FR-70): the shell it gets
     /// again when it is restored. `None`: the shell of `+`.
     profile: Option<String>,
@@ -1117,6 +1121,9 @@ impl Core {
                     // (The title was the old shell's programs'.)
                     session.titles = TitleTracker::default();
                     session.title.clear();
+                    // (An image the old shell left unfinished is none. Those
+                    // that were shown stay: the history still refers to them.)
+                    session.images.restart();
                     session.restored_replay = true;
                     // The next attach is a restored session's first one:
                     // its replay is sealed before the new console draws.
@@ -1452,6 +1459,9 @@ impl Core {
             osc7: Osc7Tracker::default(),
             title: String::new(),
             titles: TitleTracker::default(),
+            // (Numbered from the time of now, in milliseconds: past every
+            // number an earlier run of the server gave out.)
+            images: Images::numbered_after(chrono::Utc::now().timestamp_millis().max(0) as u64),
             profile: profile.as_ref().map(|p| p.name.clone()),
             bells: BellTracker::default(),
             commands: Commands::default(),
@@ -1750,6 +1760,12 @@ impl Core {
             // tab is restored — here or by the next version — from exactly
             // that.
             return;
+        }
+        // The images are lifted out first (BT-003 FR-74): the history, the
+        // pages and the plain text get the short reference, not the data.
+        let data = session.images.lift(&data);
+        if data.is_empty() {
+            return; // (all of it is an image that has not ended yet)
         }
         if let Some(cwd) = session.osc7.feed(&data) {
             session.cwd_tracked = true;
@@ -2455,6 +2471,10 @@ impl Core {
             Command::Create { name, profile, cwd_of, reply } => {
                 let _ = reply.send(self.create(name, profile, cwd_of));
             }
+            Command::Image { session, image, reply } => {
+                let found = self.sessions.iter().find(|s| s.id == session).and_then(|s| s.images.get(image)).cloned();
+                let _ = reply.send(found);
+            }
             Command::Profiles { reply } => {
                 let _ = reply.send(self.profile_names());
             }
@@ -2677,6 +2697,11 @@ impl Coordinator {
         self.ask(|reply| Command::Create { name, profile, cwd_of, reply })
             .await
             .unwrap_or_else(|| Err("the server is shutting down".to_string()))
+    }
+
+    /// Image `image` of the session (BT-003 FR-74); `None`: it is not kept.
+    pub async fn image(&self, session: String, image: u64) -> Option<Image> {
+        self.ask(|reply| Command::Image { session, image, reply }).await.flatten()
     }
 
     pub async fn profiles(&self) -> Vec<String> {
@@ -3072,6 +3097,37 @@ mod tests {
     fn started(rig: &Rig, n: usize) -> (String, Vec<String>, String) {
         let spec = rig.backend.spawns.lock().unwrap()[n].spec.clone();
         (spec.program, spec.args, spec.cwd.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn an_image_in_the_output_is_kept_apart_and_the_history_gets_its_reference() {
+        // BT-003 FR-74.
+        let mut rig = rig();
+        let mut page = rig.attach_new();
+        let id = page.session();
+        page.drain();
+        let file = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x02\x80\0\0\x01\xe0\x08\x06\0\0\0".to_vec();
+        let sequence = format!("\x1b]1337;File=inline=1:{}\x07", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &file));
+        // In two pieces of output: nothing is sent for the first.
+        let (head, rest) = sequence.as_bytes().split_at(30);
+        rig.output(0, b"see ");
+        rig.output(0, head);
+        rig.output(0, rest);
+        rig.output(0, b" done");
+        let sent: Vec<u8> = page.drain().into_iter().filter_map(|m| if let Outbound::Binary(b) = m { Some(b) } else { None }).flatten().collect();
+        let sent = String::from_utf8(sent).unwrap();
+        let number: u64 = sent.strip_prefix("see \x1b]7373;bt;image;").and_then(|rest| rest.split(';').next()).unwrap().parse().unwrap();
+        assert!(number > 1_600_000_000_000, "numbered past an earlier run's: {number}");
+        assert_eq!(sent, format!("see \x1b]7373;bt;image;{number};640;480;auto;auto;1;0\x07 done"));
+        // A page that comes later gets the same from the history.
+        let mut later = rig.attach_to(&id);
+        let replay: Vec<u8> = later.drain().into_iter().filter_map(|m| if let Outbound::Binary(b) = m { Some(b) } else { None }).flatten().collect();
+        assert_eq!(String::from_utf8(replay).unwrap(), sent);
+        // The image itself is the session's, by its number.
+        let find = |core: &Core, session: &str, image: u64| core.sessions.iter().find(|s| s.id == session).and_then(|s| s.images.get(image)).cloned();
+        let kept = find(&rig.core, &id, number).unwrap();
+        assert_eq!((kept.kind.mime(), kept.width, kept.height, kept.bytes.as_slice() == file.as_slice()), ("image/png", 640, 480, true));
+        assert!(find(&rig.core, &id, number + 1).is_none() && find(&rig.core, &id, 1).is_none() && find(&rig.core, "nope", number).is_none());
     }
 
     #[test]

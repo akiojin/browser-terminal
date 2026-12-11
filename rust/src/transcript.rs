@@ -33,11 +33,18 @@ pub fn strip_ansi(input: &str) -> String {
                 Some(']') => {
                     // OSC: consume until BEL or ESC \
                     i += 2;
+                    let from = i;
                     let mut prev = '\0';
                     while i < chars.len() {
                         let c2 = chars[i];
                         i += 1;
                         if c2 == '\x07' || (prev == '\x1b' && c2 == '\\') {
+                            // (An image, lifted out of the output, is said
+                            // in words: BT-003 FR-74.)
+                            let start: String = chars[from..i.min(from + 64)].iter().collect();
+                            if let Some(said) = crate::image::said(&start) {
+                                out.push_str(&said);
+                            }
                             break;
                         }
                         prev = c2;
@@ -240,6 +247,9 @@ mod tests {
         // An unterminated sequence swallows the rest of the chunk.
         assert_eq!(strip_ansi("x\x1b[12;3"), "x");
         assert_eq!(strip_ansi("x\x1b]0;never ends"), "x");
+        // An image the server lifted out of the output is said in words.
+        assert_eq!(strip_ansi("pic:\x1b]7373;bt;image;1700000000001;640;480;auto;auto;1;0\x07."), "pic:[image 640x480].");
+        assert_eq!(strip_ansi("a\x1b]7373;bt;image;3;2;1;auto;auto;1;0\x1b\\b\x1b]7373;bt;image;0;big\x07c"), "a[image 2x1]bc");
     }
 
     #[test]

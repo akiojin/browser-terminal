@@ -159,6 +159,18 @@ The look of the page is a setting of the browser, not of the server: the **Setti
 
 A tab shows the title the program in it gives its terminal (OSC 0 / 2: what `ssh`, `vim` or a shell's prompt set) — after its number while the tab has no name of its own, and in its tooltip always. The number and a name you give are never replaced by it.
 
+Programs can show images with iTerm2's inline image sequence (`OSC 1337 ; File=…`: what `imgcat` and `wezterm imgcat` write): PNG, JPEG, GIF and WebP, up to 8 MiB each. The image scrolls with the text and is there again when the page is reloaded; the server keeps it in memory only (32 MiB a tab, the oldest go first), so after a restart of the server its place is an empty frame. Sixel and the kitty protocol are not supported.
+
+On a Windows host the console (ConPTY) knows nothing of the image, so a tool has to make room for it itself. In PowerShell:
+
+```powershell
+function Show-Image($Path, $Rows = 12) {
+  $e = [char]27
+  [Console]::Write(("`n" * $Rows) + "$e[${Rows}A " + "$e]1337;File=inline=1;height=$Rows;doNotMoveCursor=1:" +
+    [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path $Path).Path)) + [char]7 + "`r$e[${Rows}B")
+}
+```
+
 A program in the terminal can put text on your clipboard (OSC 52 — what `vim` or `tmux` over `ssh` use to copy to the machine you sit at) once you allow it: **Settings → Programs may copy**. It is off by default, a program can never read the clipboard, and the page says each time a program copied.
 
 **Split** shows two tabs side by side: right-click a tab and choose *Show to the side* (or press **Split** and pick one). Each pane is a whole terminal with its own size; click a pane, or press **Alt+Shift+P**, to type in it; drag the border between them. Closing the side pane (×, or **Split** again) leaves its tab open.
