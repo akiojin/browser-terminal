@@ -196,3 +196,40 @@ test("the history keys reach the program after the connection was made again", a
   await page.waitForTimeout(1700);
   await historyKeysArrive(page, "after a reconnect");
 });
+
+// Issue #173, BT-009 FR-21: the keys that are not text say their
+// modifiers the xterm way — through the real PTY, to the program.
+test("the arrow keys and their kin reach the program with their modifiers", async ({ page }) => {
+  await openWithReader(page);
+  const hex = (s) => [...Buffer.from(s, "latin1")].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+  const cases = [
+    ["Control+ArrowRight", "\x1b[1;5C"],
+    ["Control+ArrowLeft", "\x1b[1;5D"],
+    ["Shift+ArrowUp", "\x1b[1;2A"],
+    ["Alt+ArrowLeft", "\x1b[1;3D"], // (the browser's "back": the page stays)
+    ["Alt+ArrowRight", "\x1b[1;3C"],
+    ["Control+Shift+ArrowDown", "\x1b[1;6B"],
+    ["Control+Home", "\x1b[1;5H"],
+    ["Shift+End", "\x1b[1;2F"],
+    ["Control+Delete", "\x1b[3;5~"],
+    ["Shift+F5", "\x1b[15;2~"],
+    ["Control+F2", "\x1b[1;5Q"],
+    ["ArrowLeft", "\x1b[D"],
+    ["Home", "\x1b[H"],
+  ];
+  for (const [key, seq] of cases) {
+    const before = (await got(page)).length;
+    await page.keyboard.press(key);
+    await expect.poll(async () => (await got(page)).slice(before).join(" "), { timeout: 5000, message: key }).toBe(hex(seq));
+  }
+  // The page is the one it was: no key took the browser anywhere.
+  expect(new URL(page.url()).origin).toBe(base);
+  await expect(page.locator("#tabs .tab")).toHaveCount(1);
+  await expect(page.locator("#dot")).toHaveClass(/on/);
+  // Shift+PageUp is the view's, as before: nothing is sent.
+  const before = (await got(page)).length;
+  await page.keyboard.press("Shift+PageUp");
+  await page.keyboard.press("Shift+PageDown");
+  await page.keyboard.press("x");
+  await expect.poll(async () => (await got(page)).slice(before).join(" "), { timeout: 5000 }).toBe("78");
+});

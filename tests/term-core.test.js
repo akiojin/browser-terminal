@@ -12,7 +12,7 @@ const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
 const end = html.indexOf("/* === TERM-CORE-END === */");
 if (begin < 0 || end < 0) { console.error("FAIL: TERM-CORE markers not found"); process.exit(1); }
 const src = html.slice(begin, end);
-const { TermCore, TermFind } = new Function(src + "\nreturn { TermCore, TermFind: typeof TermFind === \"undefined\" ? null : TermFind };")();
+const { TermCore, TermFind, tcKeySeq } = new Function(src + "\nreturn { TermCore, TermFind: typeof TermFind === \"undefined\" ? null : TermFind, tcKeySeq: typeof tcKeySeq === \"undefined\" ? null : tcKeySeq };")();
 
 let failures = 0;
 function eq(actual, expected, name) {
@@ -2306,5 +2306,81 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
   }
 }
 
+// --- Keys with modifiers (Issue #173; BT-009 FR-21) ---
+// What a key sends: tcKeySeq(key, { ctrl, alt, shift, meta }, appCursor).
+// A string is sent; null is left to the input event (text, IME);
+// undefined is left to the browser.
+if (!tcKeySeq) { failures++; console.log("FAIL: tcKeySeq is not in the terminal core"); }
+else {
+  const none = {};
+  const m = (names) => ({ ctrl: names.includes("C"), alt: names.includes("A"), shift: names.includes("S"), meta: names.includes("M") });
+  // Without a modifier: as before.
+  eq(tcKeySeq("ArrowUp", none, false), "\x1b[A", "key: Up");
+  eq(tcKeySeq("ArrowLeft", none, true), "\x1bOD", "key: Left, application cursor keys");
+  eq(tcKeySeq("Home", none, false), "\x1b[H", "key: Home");
+  eq(tcKeySeq("End", none, true), "\x1bOF", "key: End, application cursor keys");
+  eq(tcKeySeq("PageUp", none, false), "\x1b[5~", "key: PageUp");
+  eq(tcKeySeq("Delete", none, false), "\x1b[3~", "key: Delete");
+  eq(tcKeySeq("F1", none, false), "\x1bOP", "key: F1");
+  eq(tcKeySeq("F5", none, false), "\x1b[15~", "key: F5");
+  eq(tcKeySeq("F12", none, false), "\x1b[24~", "key: F12");
+  eq(tcKeySeq("Enter", none, false), "\r", "key: Enter");
+  eq(tcKeySeq("Backspace", none, false), "\x7f", "key: Backspace");
+  eq(tcKeySeq("Tab", none, false), "\t", "key: Tab");
+  eq(tcKeySeq("Escape", none, false), "\x1b", "key: Escape");
+  // The modifier is 1 + Shift(1) + Alt(2) + Ctrl(4), the xterm way.
+  eq(tcKeySeq("ArrowRight", m("C"), false), "\x1b[1;5C", "key: Ctrl+Right (a word to the right)");
+  eq(tcKeySeq("ArrowLeft", m("C"), false), "\x1b[1;5D", "key: Ctrl+Left");
+  eq(tcKeySeq("ArrowUp", m("S"), false), "\x1b[1;2A", "key: Shift+Up");
+  eq(tcKeySeq("ArrowDown", m("A"), false), "\x1b[1;3B", "key: Alt+Down");
+  eq(tcKeySeq("ArrowLeft", m("SA"), false), "\x1b[1;4D", "key: Shift+Alt+Left");
+  eq(tcKeySeq("ArrowRight", m("CS"), false), "\x1b[1;6C", "key: Ctrl+Shift+Right");
+  eq(tcKeySeq("ArrowUp", m("CA"), false), "\x1b[1;7A", "key: Ctrl+Alt+Up");
+  eq(tcKeySeq("ArrowDown", m("CAS"), false), "\x1b[1;8B", "key: Ctrl+Alt+Shift+Down");
+  // With a modifier the form is CSI whatever the cursor-key mode.
+  eq(tcKeySeq("ArrowRight", m("C"), true), "\x1b[1;5C", "key: Ctrl+Right, application cursor keys");
+  eq(tcKeySeq("Home", m("C"), true), "\x1b[1;5H", "key: Ctrl+Home, application cursor keys");
+  eq(tcKeySeq("Home", m("S"), false), "\x1b[1;2H", "key: Shift+Home");
+  eq(tcKeySeq("End", m("C"), false), "\x1b[1;5F", "key: Ctrl+End");
+  eq(tcKeySeq("PageUp", m("C"), false), "\x1b[5;5~", "key: Ctrl+PageUp");
+  eq(tcKeySeq("PageDown", m("A"), false), "\x1b[6;3~", "key: Alt+PageDown");
+  eq(tcKeySeq("Delete", m("C"), false), "\x1b[3;5~", "key: Ctrl+Delete (delete a word)");
+  eq(tcKeySeq("Delete", m("S"), false), "\x1b[3;2~", "key: Shift+Delete");
+  eq(tcKeySeq("Insert", m("C"), false), "\x1b[2;5~", "key: Ctrl+Insert");
+  eq(tcKeySeq("F1", m("S"), false), "\x1b[1;2P", "key: Shift+F1");
+  eq(tcKeySeq("F4", m("C"), false), "\x1b[1;5S", "key: Ctrl+F4");
+  eq(tcKeySeq("F5", m("C"), false), "\x1b[15;5~", "key: Ctrl+F5");
+  eq(tcKeySeq("F12", m("SA"), false), "\x1b[24;4~", "key: Shift+Alt+F12");
+  // The command key is no modifier of these keys.
+  eq(tcKeySeq("ArrowLeft", m("M"), false), "\x1b[D", "key: Cmd+Left is Left");
+  eq(tcKeySeq("ArrowLeft", m("MS"), false), "\x1b[1;2D", "key: Cmd+Shift+Left is Shift+Left");
+  // Alt is the escape before the key, as with a letter.
+  eq(tcKeySeq("Enter", m("A"), false), "\x1b\r", "key: Alt+Enter");
+  eq(tcKeySeq("Backspace", m("A"), false), "\x1b\x7f", "key: Alt+Backspace (delete a word)");
+  eq(tcKeySeq("b", m("A"), false), "\x1bb", "key: Alt+b");
+  // What stays as it was.
+  eq(tcKeySeq("Enter", m("S"), false), "\r", "key: Shift+Enter");
+  eq(tcKeySeq("Enter", m("C"), false), "\r", "key: Ctrl+Enter");
+  eq(tcKeySeq("Backspace", m("C"), false), "\x08", "key: Ctrl+Backspace");
+  eq(tcKeySeq("Backspace", m("M"), false), "\x08", "key: Cmd+Backspace");
+  eq(tcKeySeq("Tab", m("S"), false), "\x1b[Z", "key: Shift+Tab");
+  eq(tcKeySeq("Escape", m("S"), false), "\x1b", "key: Shift+Escape");
+  eq(tcKeySeq("a", m("C"), false), "\x01", "key: Ctrl+A");
+  eq(tcKeySeq("[", m("C"), false), "\x1b", "key: Ctrl+[");
+  eq(tcKeySeq(" ", m("C"), false), "\x00", "key: Ctrl+Space");
+  eq(tcKeySeq("k", m("M"), false), "\x0b", "key: Cmd+K");
+  eq(tcKeySeq("1", m("C"), false), undefined, "key: Ctrl+1 is the browser's");
+  eq(tcKeySeq("=", m("C"), false), undefined, "key: Ctrl+= (zoom) is the browser's");
+  eq(tcKeySeq("a", none, false), null, "key: a letter comes with the input event");
+  eq(tcKeySeq("A", m("S"), false), null, "key: a capital comes with the input event");
+  eq(tcKeySeq("Dead", none, false), null, "key: a dead key");
+  eq(tcKeySeq("Process", none, false), null, "key: the IME's key");
+  eq(tcKeySeq("Unidentified", none, false), null, "key: a key without a name");
+  eq(tcKeySeq("Shift", m("S"), false), undefined, "key: a modifier alone");
+  eq(tcKeySeq("CapsLock", none, false), undefined, "key: a key that sends nothing");
+  // Shift+Insert pastes (the browser's paste event), as in other terminals.
+  eq(tcKeySeq("Insert", m("S"), false), undefined, "key: Shift+Insert is left to the browser (paste)");
+  eq(tcKeySeq("Insert", none, false), "\x1b[2~", "key: Insert");
+}
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
