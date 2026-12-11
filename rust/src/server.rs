@@ -2012,7 +2012,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{}}}"#,
+                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false}}"#,
                 info["created_at"], info["cwd"]
             )
         );

@@ -2534,5 +2534,23 @@ else {
     eq(JSON.stringify(e.linkAt(0, 1)), "null", "osc8: an erased cell is no link");
   }
 }
+// --- The bell (Issue #174; BT-009 FR-24) ---
+// TermCore.bells counts the bells that rang: a BEL in the text, not the
+// BEL that ends an escape string.
+{
+  const t = new TermCore(20, 3);
+  eq(t.bells, 0, "bell: none yet");
+  t.feed("a\x07b");
+  eq(t.bells, 1, "bell: a BEL in the text");
+  eq(t.lineText(0), "ab", "bell: it prints nothing");
+  t.feed("\x1b]0;title\x07");
+  eq(t.bells, 1, "bell: the BEL that ends a string is none");
+  t.feed("\x1b]0;title\x1b\\\x07\x07");
+  eq(t.bells, 3, "bell: two after a string that ESC \\ ended");
+  t.feed("\x1bc");
+  eq(t.bells, 3, "bell: a reset of the terminal does not forget them");
+  t.feed("\x1b[31m\x07");
+  eq(t.bells, 4, "bell: after a control sequence");
+}
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

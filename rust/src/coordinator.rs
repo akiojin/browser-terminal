@@ -24,6 +24,7 @@
 use crate::audit::AuditLog;
 use crate::disk::DiskQueue;
 use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, TicketSession, Token};
+use crate::bell::BellTracker;
 use crate::osc7::Osc7Tracker;
 use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
@@ -58,6 +59,10 @@ pub const UPDATING_MSG: &str = r#"{"type":"updating"}"#;
 /// Sent to every attached page when a tab was moved (BT-003 FR-61): the
 /// page asks for the list again, and its tabs follow.
 pub const TABS_MOVED_MSG: &str = r#"{"type":"tabs_moved"}"#;
+/// Sent to every attached page when a tab nobody is looking at got its
+/// mark — output, a bell — or lost it by being shown (BT-003 FR-68): the
+/// page asks for the list again.
+pub const TAB_MARKS_MSG: &str = r#"{"type":"tab_marks"}"#;
 
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
@@ -262,6 +267,11 @@ pub struct SessionInfo {
     pub created_at: String,
     pub alive: bool,
     pub cwd: String,
+    /// There was output since the tab was last looked at, while nobody
+    /// was looking (BT-003 FR-68).
+    pub unseen: bool,
+    /// …and the bell rang in it.
+    pub bell: bool,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -397,6 +407,16 @@ struct ClosedMsg {
     #[serde(rename = "type")]
     kind: &'static str,
     reason: &'static str,
+}
+
+/// Sent to every other attached page when a shell ended on its own and
+/// its tab was closed for it (BT-003 FR-69).
+#[derive(Serialize)]
+struct TabEndedMsg<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    name: &'a str,
 }
 
 #[derive(Serialize)]
@@ -555,6 +575,15 @@ struct Session {
     pty: Option<PtyWorker>,
     cwd: String,
     osc7: Osc7Tracker,
+    /// Where the output is, as far as telling a bell takes.
+    bells: BellTracker,
+    /// A page has shown this tab in this run. One that was never shown
+    /// is not marked: what a shell prints as it starts is not news.
+    shown: bool,
+    /// Since the tab was last shown, while no page was showing it: there
+    /// was output; the bell rang (BT-003 FR-68). Not saved.
+    unseen: bool,
+    bell: bool,
     /// The history that is KEPT (BT-003 FR-37): what the store gets and
     /// what the transcript was made of. A replay is cut from it anew.
     scrollback: History,
@@ -672,6 +701,8 @@ impl Session {
             created_at: self.created_at.clone(),
             alive: self.alive,
             cwd: self.cwd.clone(),
+            unseen: self.unseen,
+            bell: self.bell,
         }
     }
 
@@ -1311,6 +1342,10 @@ impl Core {
             pty,
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
+            bells: BellTracker::default(),
+            shown: false,
+            unseen: false,
+            bell: false,
             scrollback: History::default(),
             clients: Vec::new(),
             restored_pending_seal: false,
@@ -1548,8 +1583,16 @@ impl Core {
                 let _ = client.send_on_attach(Outbound::Text(r#"{"type":"replay_end","restored":true}"#.to_string()));
             }
         }
-        session.clients.push((client_id, client));
-        Some(Attached { session: session.id.clone(), name: session.name.clone(), client: client_id })
+        // The tab is shown: its marks go (BT-003 FR-68), and the pages
+        // that list it are told. (This page lists the tabs as it attaches.)
+        session.shown = true;
+        let marked = std::mem::take(&mut session.unseen) | std::mem::take(&mut session.bell);
+        let attached = Attached { session: session.id.clone(), name: session.name.clone(), client: client_id };
+        if marked {
+            self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
+        }
+        self.sessions[index].clients.push((client_id, client));
+        Some(attached)
     }
 
     fn pty_output(&mut self, id: &str, data: Vec<u8>) {
@@ -1577,7 +1620,19 @@ impl Core {
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
         session.touch();
+        let rang = session.bells.feed(&data);
         session.broadcast(&Outbound::Binary(data));
+        // Nobody is looking at a tab that was shown before: it is marked
+        // (BT-003 FR-68). (The pages that are gone were dropped just now.)
+        let mut news = false;
+        if session.shown && session.clients.is_empty() {
+            news = !session.unseen || (rang && !session.bell);
+            session.unseen = true;
+            session.bell |= rang;
+        }
+        if news {
+            self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
+        }
         self.schedule_persist();
     }
 
@@ -1691,6 +1746,13 @@ impl Core {
         // tab instead of trying to get this session back.
         session.broadcast(&Outbound::Text(json(&ClosedMsg { kind: "closed", reason })));
         session.broadcast(&Outbound::Close);
+        if by == ClosedBy::Exit {
+            // The pages that were not looking at it see a tab go that
+            // nobody closed: they are told which, and why (BT-003 FR-69).
+            let name = session.user_name.as_deref().unwrap_or(&session.name);
+            let msg = Outbound::Text(json(&TabEndedMsg { kind: "tab_ended", id: &session.id, name }));
+            self.broadcast_all(&msg);
+        }
         if let Some(pty) = session.pty.take() {
             pty.kill();
         }
@@ -2821,6 +2883,109 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(bytes, b"AB");
+    }
+
+    fn marks(rig: &mut Rig) -> Vec<(bool, bool)> {
+        rig.list().iter().map(|s| (s.unseen, s.bell)).collect()
+    }
+
+    #[test]
+    fn a_tab_nobody_looks_at_is_marked_for_output_and_for_a_bell_until_it_is_shown() {
+        // BT-003 FR-68.
+        let mut rig = rig();
+        let (mut a, mut b) = (rig.attach_new(), rig.attach_new());
+        let ia = a.session();
+        let told = Outbound::Text(TAB_MARKS_MSG.to_string());
+        // A tab that is looked at is not marked, whatever it prints.
+        rig.output(0, b"x\x07");
+        assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
+        // Its page goes to another tab.
+        let attached = a.attached.clone().unwrap();
+        rig.core.handle(Command::Detach { session: attached.session, client: attached.client });
+        a.drain();
+        b.drain();
+        assert_eq!(marks(&mut rig), [(false, false), (false, false)], "nothing was printed since");
+        rig.output(0, b"more");
+        assert_eq!(marks(&mut rig), [(true, false), (false, false)]);
+        // Every page is told, once: not for every piece of output.
+        assert_eq!(b.drain(), [told.clone()]);
+        rig.output(0, b"and more");
+        // The BEL that ends a string is no bell.
+        rig.output(0, b"\x1b]0;a title\x07");
+        assert_eq!(marks(&mut rig), [(true, false), (false, false)]);
+        assert_eq!(b.drain(), []);
+        // A bell: told again, once.
+        rig.output(0, b"done\x07");
+        rig.output(0, b"\x07\x07");
+        assert_eq!(marks(&mut rig), [(true, true), (false, false)]);
+        assert_eq!(b.drain(), [told.clone()]);
+        // Shown again — by any page: the marks go, and every page is told.
+        let mut again = rig.attach_to(&ia);
+        assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
+        assert_eq!(b.drain(), [told.clone()]);
+        assert!(!again.drain().contains(&told), "the page that shows it lists the tabs anyway");
+        // While it is shown nothing is marked.
+        rig.output(0, b"\x07");
+        assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
+        assert_eq!(b.drain(), []);
+    }
+
+    #[test]
+    fn a_bell_alone_marks_a_tab_nobody_looks_at_and_a_page_that_is_gone_is_nobody() {
+        let mut rig = rig();
+        let (a, mut b) = (rig.attach_new(), rig.attach_new());
+        b.drain();
+        // The page is gone without a word (its connection broke).
+        drop(a);
+        rig.output(0, b"\x07");
+        assert_eq!(marks(&mut rig), [(true, true), (false, false)]);
+        assert_eq!(b.drain(), [Outbound::Text(TAB_MARKS_MSG.to_string())]);
+    }
+
+    #[test]
+    fn a_tab_that_was_never_shown_in_this_run_is_not_marked() {
+        // A tab made by the API, or restored at the start: what its shell
+        // prints as it starts is not news.
+        let mut rig = rig();
+        let mut a = rig.attach_new();
+        let info = rig.core.create(Some("agent".into())).unwrap();
+        a.drain();
+        rig.output(1, b"PS> \x07");
+        assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
+        assert_eq!(a.drain(), []);
+        // Once it was shown and left, it is a tab like the others.
+        let c = rig.attach_to(&info.id);
+        let attached = c.attached.clone().unwrap();
+        rig.core.handle(Command::Detach { session: attached.session, client: attached.client });
+        rig.output(1, b"x");
+        assert_eq!(marks(&mut rig), [(false, false), (true, false)]);
+    }
+
+    #[test]
+    fn every_page_is_told_when_a_shell_ends_on_its_own_and_its_tab_goes() {
+        // BT-003 FR-69.
+        let mut rig = rig();
+        let (mut a, mut b, mut c) = (rig.attach_new(), rig.attach_new(), rig.attach_new());
+        let (ia, ib) = (a.session(), b.session());
+        rig.core.rename(&ib, Some("build".into()));
+        for client in [&mut a, &mut b, &mut c] {
+            client.drain();
+        }
+        rig.emit(1, PtyEvent::Exited);
+        let ended = |msgs: Vec<Outbound>| -> Vec<serde_json::Value> {
+            msgs.iter().filter_map(|m| match m { Outbound::Text(t) => serde_json::from_str::<serde_json::Value>(t).ok(), _ => None })
+                .filter(|v| v["type"] == "tab_ended").collect()
+        };
+        let want = serde_json::json!({ "type": "tab_ended", "id": ib, "name": "build" });
+        assert_eq!(ended(a.drain()), [want.clone()]);
+        assert_eq!(ended(c.drain()), [want]);
+        // The page that was looking at it is told as before: its tab was closed.
+        let own = b.drain();
+        assert!(ended(own.clone()).is_empty(), "{own:?}");
+        assert!(own.contains(&Outbound::Text(r#"{"type":"closed","reason":"exit"}"#.into())), "{own:?}");
+        // A tab the user closes is not news of this kind.
+        assert!(rig.core.close(&ia));
+        assert!(ended(c.drain()).is_empty());
     }
 
     #[test]
