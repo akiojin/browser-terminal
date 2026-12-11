@@ -165,6 +165,11 @@
   #setpanel button { padding: 3px 10px; font-size: 12.5px; }
   #setpanel button[aria-checked="true"] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
   #setpanel button:disabled { opacity: 0.45; cursor: default; }
+  #setpanel .setkeys { border-top: 1px solid var(--pop-border); padding-top: 8px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+  #setpanel .setkeystitle { color: var(--pop-muted); }
+  #setpanel .setkeys > div:not(.setkeystitle) { display: flex; align-items: center; gap: 3px; }
+  #setpanel .setkeys span { margin-left: auto; padding-left: 14px; color: var(--pop-muted); }
+  #setpanel kbd { font: inherit; padding: 0 5px; border: 1px solid var(--pop-border); border-radius: 4px; background: var(--btn-bg); }
   #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
   #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
@@ -520,7 +525,7 @@
     <span id="machine" title="This machine"></span>
     <div id="tabs" role="tablist" aria-label="Sessions"></div>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
-    <button id="new" title="New session" aria-label="New session">+</button>
+    <button id="new" title="New session (Alt+Shift+T)" aria-label="New session" aria-keyshortcuts="Alt+Shift+T">+</button>
 <button id="newwith" hidden aria-haspopup="menu" aria-expanded="false" title="New session with a profile" aria-label="New session with a profile">&#9662;</button>
     <span class="grow"></span>
     <span id="cwd" title="Current directory of the attached session"></span>
@@ -552,6 +557,11 @@
       <output id="fontnow" aria-live="polite">14 px</output>
       <button type="button" id="fontup" aria-label="Larger text">+</button>
     </span></div>
+  <div class="setkeys" id="setkeys">
+    <div class="setkeystitle">Keys</div>
+    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd><span>New tab</span></div>
+    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>&larr;</kbd> / <kbd>&rarr;</kbd><span>Previous / next tab</span></div>
+  </div>
 </div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
@@ -2923,6 +2933,27 @@ const TERM_PALETTES = {
                     "#57606a", "#a40e26", "#1a7f37", "#9a6700", "#0969da", "#a475f9", "#3192aa", "#8c959f"] },
 };
 function termPalette(theme) { return TERM_PALETTES[themeFrom(theme)]; }
+// --- the keys for the tabs (BT-009 FR-29) -----------------------------------
+// Alt+Shift+T: a new tab. Alt+Shift+Left / Right: the tab before / after.
+// (Keys a browser leaves to the page. They no longer reach the program.)
+// `e` is a keydown event; the answer is "new", "prev", "next" or null.
+function tabKeyAction(e) {
+  if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return null;
+  if (e.code === "KeyT" || e.key === "T" || e.key === "t") return "new";
+  if (e.key === "ArrowLeft") return "prev";
+  if (e.key === "ArrowRight") return "next";
+  return null;
+}
+// The tab to go to from tab `at` among `ids` (the tabs of the row, in
+// order): the next one (`dir` 1) or the one before (-1), round the ends.
+// Null: there is no other tab.
+function tabKeyTarget(ids, at, dir) {
+  if (!ids.length) return null;
+  const i = ids.indexOf(at);
+  if (i < 0) return dir < 0 ? ids[ids.length - 1] : ids[0];
+  if (ids.length === 1) return null;
+  return ids[(i + (dir < 0 ? ids.length - 1 : 1)) % ids.length];
+}
 /* === UI-HELPERS-END === */
 
 // --- token handling -------------------------------------------------------
@@ -6629,6 +6660,22 @@ async function refreshSessions() {
 // OS in that case).
 setInterval(() => { refreshSessions(); if (pastSupported !== false) refreshPast(); }, 5000);
 document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ preventScroll: true }); };
+// --- the keys for the tabs (BT-009 FR-29) -----------------------------------
+// Wherever the focus is in the page — the terminal, the row of tabs, the
+// search field — but not while a dialog is open over it. They are taken
+// before the terminal sees them: the program does not get them.
+window.addEventListener("keydown", (e) => {
+  const action = tabKeyAction(e);
+  if (!action || e.isComposing || document.querySelector("dialog[open]")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.repeat && action === "new") return; // (a key held down opens one tab)
+  if (action === "new") { openNewSession(); ime.focus({ preventScroll: true }); return; }
+  // The tabs of the row, as they are shown (those of a folded group are not).
+  const ids = Array.from(tabsEl.querySelectorAll(".tab")).filter((el) => el.offsetParent !== null && el.dataset.id).map((el) => el.dataset.id);
+  const to = tabKeyTarget(ids, sessionId, action === "prev" ? -1 : 1);
+  if (to && to !== sessionId) { switchToSession(to); ime.focus({ preventScroll: true }); }
+}, true);
 // --- profiles (BT-009 FR-25) -------------------------------------------------
 // The config can name shells (BT-006 FR-28). When it does, a small button
 // beside + lists them: the shell of + first, then the profiles by name.
