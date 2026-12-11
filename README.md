@@ -137,7 +137,18 @@ persist_sessions = true   # restore sessions after a server restart
                           # header, so tabs from several machines stay
                           # tellable apart (default: the OS hostname)
 # audit_log = "audit.log" # path (relative to the config directory)
+
+# Profiles: more shells to open a tab with, by name. With any, a small
+# button beside "+" lists them ("+" itself opens `shell`, as always).
+# [[profiles]]
+# name = "Ubuntu"
+# program = "wsl.exe"
+# args = ["-d", "Ubuntu"]  # optional; without it PowerShell, cmd and the
+#                          # POSIX shells get what `shell` would give them
+# cwd = "C:\\work"         # optional start directory
 ```
+
+The agent API opens a session with a profile by its name: `POST /api/sessions` with `{"profile": "Ubuntu"}`. Only names from the config can be asked for.
 
 Every key, and how keys written by earlier versions are treated, is in
 [specs/BT-006](specs/BT-006-config-and-compatibility.md).

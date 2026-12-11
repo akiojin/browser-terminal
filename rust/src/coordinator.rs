@@ -572,7 +572,7 @@ pub struct CoreConfig {
     /// Where the sessions are saved; `None` when persistence is off.
     pub store: Option<StoreTarget>,
     pub audit: Option<AuditLog>,
-    /// The shells a tab can be opened with besides `shell` (BT-006 FR-14).
+    /// The shells a tab can be opened with besides `shell` (BT-006 FR-28).
     pub profiles: Vec<Profile>,
 }
 

@@ -32,7 +32,7 @@ pub struct Config {
     /// and no key at all, starts one.
     pub tray_enabled: bool,
     /// `[[profiles]]`: the shells a new tab can be opened with besides
-    /// the one of `shell` (BT-006 FR-14).
+    /// the one of `shell` (BT-006 FR-28).
     pub profiles: Vec<ProfileConfig>,
 }
 
@@ -326,7 +326,7 @@ impl std::fmt::Display for LoadError {
 }
 
 /// The name this machine goes by in the UI header: `machine_label` when set
-/// to something non-blank, else the OS hostname (BT-006 FR-14).
+/// to something non-blank, else the OS hostname (BT-006 FR-28).
 pub fn resolve_machine_label(cfg: &Config) -> String {
     match cfg.machine_label.as_deref().map(str::trim) {
         Some(label) if !label.is_empty() => label.to_string(),
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn profiles_are_read_and_one_that_is_malformed_is_left_out_alone() {
-        // BT-006 FR-14.
+        // BT-006 FR-28.
         let cfg = parse_config(
             r#"
 token = "t"

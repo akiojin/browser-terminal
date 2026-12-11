@@ -81,6 +81,16 @@
            width: 220px; }
   #renameinput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   #new { flex: none; background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
+  /* Profiles (BT-009 FR-25): beside +, the list of the shells a tab can be opened with. */
+  #newwith { flex: none; padding-left: 5px; padding-right: 5px; margin-left: -4px; }
+  #newwith[hidden] { display: none; }
+  #profmenu { position: fixed; z-index: 40; min-width: 170px; max-width: 320px; padding: 4px; border-radius: 8px;
+              background: #1c2230; border: 1px solid #3a4560; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55); display: flex; flex-direction: column; }
+  #profmenu[hidden] { display: none; }
+  #profmenu button { text-align: left; border: 0; background: transparent; color: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 5px;
+                     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #profmenu button:hover, #profmenu button:focus-visible { background: var(--tab-sunk-hover); outline: none; }
+  #profmenu .pmdefault { color: #8b96a8; }
   #new:hover { background: var(--accent-hover); }
   /* Session tabs: one per open session. The strip scrolls sideways when
      the tabs do not fit; the active tab is kept in view. */
@@ -422,6 +432,7 @@
     <div id="tabs" role="tablist" aria-label="Sessions"></div>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
     <button id="new" title="New session" aria-label="New session">+</button>
+<button id="newwith" hidden aria-haspopup="menu" aria-expanded="false" title="New session with a profile" aria-label="New session with a profile">&#9662;</button>
     <span class="grow"></span>
     <span id="cwd" title="Current directory of the attached session"></span>
     <button id="past" hidden title="Sessions whose tab was closed: reopen or delete them">Past<span class="opt"> sessions</span></button>
@@ -438,6 +449,7 @@
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
   </div>
 </header>
+<div id="profmenu" role="menu" aria-label="Profiles" hidden></div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
 <dialog id="pastdlg" aria-labelledby="pasttitle">
@@ -2611,6 +2623,7 @@ let sessionId = params.get("session") || null;
 // naming a session — the tray's "Open in browser", a bookmark — shows a
 // session that is open already, and starts none.
 let newSessionWanted = sessionId === "new";
+let newProfile = null; // the profile the new session is asked for with (BT-009 FR-25); null: the shell of +
 if (newSessionWanted) sessionId = null;
 // The session this browser showed last (in any of its tabs): where a page
 // opened without a session goes, while that session is still open.
@@ -4425,6 +4438,7 @@ function connect() {
   dropSocket();
   const q = new URLSearchParams({ token });
   q.set("session", sessionId || "new");
+  if (!sessionId && newProfile) q.set("profile", newProfile);
   // The count belongs to one session, and to the screen as it is now.
   if (!sessionId || streamSession !== sessionId) streamSession = null;
   q.set("client", streamClient);
@@ -4509,7 +4523,7 @@ function connect() {
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
-          newSessionWanted = false; // the one asked for is this one
+          newSessionWanted = false; newProfile = null; // the one asked for is this one
           try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
           streamSession = numbered ? msg.id : null;
@@ -5339,7 +5353,8 @@ function paintTabMarks() {
     const s = byId.get(el.dataset.id);
     if (!s) continue;
     const mark = tabSays(s);
-    put(el, mark, sessionOptionLabel(s) + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
+    // (A tab opened with a profile says which.)
+    put(el, mark, sessionOptionLabel(s) + (typeof s.profile === "string" && s.profile ? " (" + s.profile + ")" : "") + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
   }
   // A folded group says it for its tabs: the bell if one of them rang.
   for (const el of tabsEl.querySelectorAll(".tgroup")) {
@@ -5425,10 +5440,12 @@ function switchToSession(id) {
   paintHistoryBar();
   renderTabs();
 }
-function openNewSession() {
+function openNewSession(profile) {
   // A new session in this page: its tab appears and becomes the active one.
+  // (`profile`: the name of the profile to open it with; none: the shell of +.)
   armInputGuard();
   showScreen(null);
+  newProfile = profile || null;
   sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
   paintHistoryBar();
   renderTabs();
@@ -6151,6 +6168,68 @@ async function refreshSessions() {
 // OS in that case).
 setInterval(() => { refreshSessions(); if (pastSupported !== false) refreshPast(); }, 5000);
 document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ preventScroll: true }); };
+// --- profiles (BT-009 FR-25) -------------------------------------------------
+// The config can name shells (BT-006 FR-28). When it does, a small button
+// beside + lists them: the shell of + first, then the profiles by name.
+// + itself opens what it always opened.
+const newWithBtn = document.getElementById("newwith");
+const profMenu = document.getElementById("profmenu");
+let profileNames = [];
+async function loadProfiles() {
+  try {
+    const res = await fetchWithin("/profiles" + authQuery());
+    const list = res.ok ? await res.json() : [];
+    profileNames = Array.isArray(list) ? list.map((p) => (p && typeof p.name === "string" ? p.name : "")).filter(Boolean) : [];
+  } catch (_) { /* (a server without profiles, or one that did not answer: the list is as it was) */ }
+  newWithBtn.hidden = profileNames.length === 0;
+  if (newWithBtn.hidden) closeProfMenu(false);
+}
+function closeProfMenu(refocus) {
+  if (profMenu.hidden) return;
+  profMenu.hidden = true;
+  profMenu.textContent = "";
+  newWithBtn.setAttribute("aria-expanded", "false");
+  if (refocus) ime.focus({ preventScroll: true });
+}
+function openProfMenu() {
+  profMenu.textContent = "";
+  const item = (text, profile, cls) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.textContent = text;
+    b.title = text;
+    if (cls) b.className = cls;
+    if (profile) b.dataset.profile = profile;
+    b.onclick = () => { closeProfMenu(false); openNewSession(profile); ime.focus({ preventScroll: true }); };
+    profMenu.appendChild(b);
+  };
+  item("Default shell", null, "pmdefault");
+  for (const name of profileNames) item(name, name, "");
+  profMenu.hidden = false;
+  newWithBtn.setAttribute("aria-expanded", "true");
+  // Under the button, inside the window.
+  const at = newWithBtn.getBoundingClientRect();
+  profMenu.style.top = (at.bottom + 4) + "px";
+  profMenu.style.left = Math.max(4, Math.min(at.left, window.innerWidth - profMenu.offsetWidth - 4)) + "px";
+  profMenu.firstElementChild.focus({ preventScroll: true });
+}
+newWithBtn.onclick = async () => {
+  if (!profMenu.hidden) { closeProfMenu(true); return; }
+  await loadProfiles(); // (the config may have been changed and the server started again)
+  if (profileNames.length) openProfMenu();
+};
+profMenu.addEventListener("keydown", (e) => {
+  const items = Array.from(profMenu.children), at = items.indexOf(document.activeElement);
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeProfMenu(false); newWithBtn.focus({ preventScroll: true }); }
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault(); e.stopPropagation();
+    items[(at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus({ preventScroll: true });
+  } else if (e.key === "Tab") { closeProfMenu(false); }
+});
+document.addEventListener("mousedown", (e) => { if (!profMenu.hidden && !profMenu.contains(e.target) && e.target !== newWithBtn) closeProfMenu(false); }, true);
+window.addEventListener("blur", () => closeProfMenu(false));
+loadProfiles();
 
 // --- Past sessions (Issue #72, BT-003 FR-24..FR-27) ------------------------------
 async function refreshPast() {

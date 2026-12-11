@@ -300,7 +300,7 @@ pub fn shell_command(config_shell: Option<&str>) -> ShellCommand {
     }
 }
 
-/// A shell with a name, as a new tab can be opened with it (BT-006 FR-14).
+/// A shell with a name, as a new tab can be opened with it (BT-006 FR-28).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
     pub name: String,
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_profile_without_args_gets_what_its_shell_needs_and_one_with_args_gets_those() {
-        // BT-006 FR-14. Windows: PowerShell and cmd get their UTF-8 setting.
+        // BT-006 FR-28. Windows: PowerShell and cmd get their UTF-8 setting.
         for program in ["pwsh", "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "powershell.exe", "CMD.EXE"] {
             assert_eq!(profile_args(program, true), windows_shell_args(program), "{program}");
         }
