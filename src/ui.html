@@ -172,6 +172,11 @@
   #setpanel .setkeys > div:not(.setkeystitle) { display: flex; align-items: center; gap: 3px; }
   #setpanel .setkeys span { margin-left: auto; padding-left: 14px; color: var(--pop-muted); }
   #setpanel kbd { font: inherit; padding: 0 5px; border: 1px solid var(--pop-border); border-radius: 4px; background: var(--btn-bg); }
+  /* What a program did with the clipboard (BT-009 FR-34): said for a moment, over the terminal's bottom edge. */
+  #prognote { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 29; max-width: min(46em, calc(100vw - 24px));
+              box-sizing: border-box; padding: 7px 12px; border-radius: 6px; font-size: 13px; line-height: 1.4;
+              background: var(--pop-bg); color: var(--pop-text); border: 1px solid var(--pop-border); box-shadow: 0 6px 20px var(--shadow); }
+  #prognote[hidden] { display: none; }
   #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
   #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
@@ -651,6 +656,8 @@
       <output id="fontnow" aria-live="polite">14 px</output>
       <button type="button" id="fontup" aria-label="Larger text">+</button>
     </span></div>
+  <div class="setrow"><span id="osc52label" title="OSC 52: a program in the terminal (vim or tmux over ssh, say) puts text on this computer's clipboard. A program can never read the clipboard.">Programs may copy</span>
+    <button type="button" id="osc52" role="switch" aria-checked="false" aria-labelledby="osc52label">Off</button></div>
   <div class="setkeys" id="setkeys">
     <div class="setkeystitle">Keys</div>
     <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd><span>New tab</span></div>
@@ -660,6 +667,7 @@
   </div>
 </div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
+<div id="prognote" role="status" aria-live="polite" hidden></div>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
 <dialog id="pastdlg" aria-labelledby="pasttitle">
   <div class="dhead"><span id="pasttitle">Past sessions</span><span class="grow"></span><button id="pastclose" title="Close" aria-label="Close">×</button></div>
@@ -929,6 +937,19 @@ const TC_WIDTH_WIDE = [
   0x1f93c,0x1f945,0x1f947,0x1f9ff,0x1fa70,0x1fa7c,0x1fa80,0x1fa89,0x1fa8f,0x1fac6,0x1face,0x1fadc,0x1fadf,0x1fae9,0x1faf0,0x1faf8,
   0x20000,0x2fffd,0x30000,0x3fffd
 ];
+// OSC 52 (BT-009 FR-34): the most base64 of one, and its text. More than
+// that is not handed over cut short: it is dropped.
+const TC_OSC52_MAX = 1024 * 1024;
+// The text of base64 `data` (UTF-8; padding or none); null: it is not base64.
+function tcBase64Text(data) {
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data) || data.replace(/=+$/, "").length % 4 === 1) return null;
+  try {
+    const bin = atob(data.replace(/=+$/, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch (e) { return null; }
+}
 function tcInRanges(table, cp) {
   let lo = 0, hi = (table.length >> 1) - 1;
   while (lo <= hi) {
@@ -952,6 +973,7 @@ class TermCore {
     this.scrollbackLimit = opts.scrollbackLimit || TC_SCROLLBACK_LIMIT;
     this.rowVer = new WeakMap(); // row array -> mutation version (render reuse key)
     this.onResponse = null;      // (string) => void, for DSR/DA/OSC replies
+    this.onClipboard = null;     // (string) => void: a program set the clipboard (OSC 52)
     this.termFg = tcHexColor(opts.fg) || TC_TERM_FG; // reported for OSC 10;?
     this.termBg = tcHexColor(opts.bg) || TC_TERM_BG; // reported for OSC 11;?
     this.cols = Math.max(2, cols | 0);
@@ -990,6 +1012,7 @@ class TermCore {
     this.g0 = "B"; this.g1 = "B"; this.gl = 0;
     this.state = "ground"; this.escBuf = ""; this.csiPrefix = "";
     this.oscBuf = ""; this.oscKind = ""; // escape-string content / opener kind
+    this.oscMax = 2048;                  // the most of it that is kept (OSC 52: more)
     this.oscOver = false;        // the string was longer than is kept
     this.link = null;            // OSC 8: what the text written now links to
     this.lastCell = null;        // for combining chars / REP
@@ -1935,13 +1958,26 @@ class TermCore {
       this.link = !this.oscOver && tcIsLinkUrl(url) ? url : null;
       return;
     }
+    // OSC 52 ; Pc ; Pd: a program sets the clipboard to the text Pd holds
+    // in base64 (BT-009 FR-34). Which clipboard Pc names does not matter
+    // here. Pd "?" asks what the clipboard holds: that is never told. Empty
+    // or bad data sets nothing (a program does not empty the clipboard).
+    // What to do with the text is the page's to decide (onClipboard).
+    if (payload.startsWith("52;")) {
+      const i = payload.indexOf(";", 3);
+      const data = i < 0 ? "" : payload.slice(i + 1);
+      if (!this.onClipboard || this.oscOver || data === "" || data === "?") return;
+      const text = tcBase64Text(data);
+      if (text) this.onClipboard(text);
+      return;
+    }
     if (!this.onResponse) return;
     if (payload === "10;?") this.onResponse(tcOscColorReply(10, this.termFg));
     else if (payload === "11;?") this.onResponse(tcOscColorReply(11, this.termBg));
   }
   endString() { // BEL or ST terminated an escape string (OSC / DCS / APC ...)
     if (this.oscKind === "osc") this.doOsc(this.oscBuf);
-    this.oscBuf = ""; this.oscOver = false;
+    this.oscBuf = ""; this.oscOver = false; this.oscMax = 2048;
     this.state = "ground";
   }
   doDecAln() { // ESC # 8: fill screen with E
@@ -1977,8 +2013,8 @@ class TermCore {
         }
         case "esc": {
           if (ch === "[") { this.state = "csi"; this.escBuf = ""; this.csiPrefix = ""; this.csiInter = ""; }
-          else if (ch === "]") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "osc"; this.oscOver = false; }
-          else if (ch === "P" || ch === "X" || ch === "^" || ch === "_") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "str"; }
+          else if (ch === "]") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "osc"; this.oscOver = false; this.oscMax = 2048; }
+          else if (ch === "P" || ch === "X" || ch === "^" || ch === "_") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "str"; this.oscMax = 2048; }
           else if (ch === "(") this.state = "charset0";
           else if (ch === ")") this.state = "charset1";
           else if (ch === "#") this.state = "escHash";
@@ -1994,7 +2030,13 @@ class TermCore {
           // string types (DCS/APC/...) are buffered too but never acted on.
           if (ch === "\x07") this.endString();
           else if (ch === "\x1b") this.state = "oscEsc";
-          else if (this.oscBuf.length < 2048) this.oscBuf += ch;
+          else if (this.oscBuf.length < this.oscMax) {
+            this.oscBuf += ch;
+            // (A clipboard's text is long. Decided once, at its third
+            // character: asking a long string how it begins, a character
+            // at a time, takes a time that grows with its square.)
+            if (this.oscBuf.length === 3 && this.oscKind === "osc" && this.oscBuf === "52;") this.oscMax = TC_OSC52_MAX + 16;
+          }
           else this.oscOver = true;
           break;
         }
@@ -3067,6 +3109,10 @@ function tabKeyAction(e) {
   if (e.code === "KeyP" || e.key === "P" || e.key === "p") return "pane"; // (the other pane, while there are two: FR-33)
   return null;
 }
+// --- a program sets the clipboard: OSC 52 (BT-009 FR-34) --------------------
+// Allowed only when the user turned it on (`stored`: the setting as kept).
+function osc52From(stored) { return stored === "on"; }
+function osc52Said(n) { return "A program copied " + n.toLocaleString("en-US") + (n === 1 ? " character" : " characters") + " to the clipboard."; }
 // --- two panes side by side (BT-009 FR-33) ----------------------------------
 // The share of the width that the left pane has: neither pane can be
 // dragged away.
@@ -3568,6 +3614,7 @@ function newScreen(cols, rows) {
     fg: TERM_FG, bg: TERM_BG, // (what a program is told when it asks: OSC 10 / 11)
   });
   screen.onResponse = (s) => sendInput(s);
+  screen.onClipboard = (text) => programCopies(screen, text);
   return screen;
 }
 let term = newScreen(80, 24);
@@ -4060,6 +4107,45 @@ function paintSettings() {
   document.getElementById("fontnow").textContent = fontSizeNow + " px";
   document.getElementById("fontdown").disabled = fontSizeStep(fontSizeNow, -1) === fontSizeNow;
   document.getElementById("fontup").disabled = fontSizeStep(fontSizeNow, 1) === fontSizeNow;
+  const sw = document.getElementById("osc52");
+  sw.setAttribute("aria-checked", String(osc52Allowed));
+  sw.textContent = osc52Allowed ? "On" : "Off";
+}
+// --- a program sets the clipboard: OSC 52 (BT-009 FR-34) --------------------
+// Off until the user turns it on (a setting of this browser). Only the
+// output that arrives now counts — not what a replay of the history
+// holds — and only of the screen on show. A program is never given the
+// clipboard to read. What was done is said; so is that a program tried
+// while it is off (once a tab).
+var osc52Allowed = osc52From(settingStored("bt.osc52"));
+var osc52Told = new Set();   // the sessions whose "a program tried" was said
+var progNoteTimer = null;
+function progNote(text, ms) {
+  const el = document.getElementById("prognote");
+  clearTimeout(progNoteTimer);
+  el.textContent = text || "";
+  el.hidden = !text;
+  if (text) progNoteTimer = setTimeout(() => progNote(""), ms || 4000);
+}
+function setOsc52(on) {
+  osc52Allowed = !!on;
+  storeSetting("bt.osc52", osc52Allowed ? "on" : "off");
+  osc52Told.clear();
+  paintSettings();
+}
+async function programCopies(screen, text) {
+  if (screen !== term || (replayJob && replayJob.fresh === screen)) return; // (not the output of now, on show)
+  if (!osc52Allowed) {
+    if (osc52Told.has(sessionId)) return;
+    osc52Told.add(sessionId);
+    progNote("A program in this tab tried to copy to the clipboard. That is off: turn on \u201cPrograms may copy\u201d in Settings to allow it.", 9000);
+    return;
+  }
+  let done = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); done = true; }
+  } catch (e) { /* (said below) */ }
+  progNote(done ? osc52Said(Array.from(text).length) : "A program tried to copy to the clipboard, but the browser did not let this page write to it (the page must be the one in front).", done ? 4000 : 9000);
 }
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
@@ -4080,6 +4166,7 @@ settingsBtn.onclick = () => { if (setPanel.hidden) openSettings(); else closeSet
 for (const b of setPanel.querySelectorAll("[data-theme-pick]")) b.onclick = () => setTheme(b.dataset.themePick);
 document.getElementById("fontdown").onclick = () => setFontSize(fontSizeStep(fontSizeNow, -1));
 document.getElementById("fontup").onclick = () => setFontSize(fontSizeStep(fontSizeNow, 1));
+document.getElementById("osc52").onclick = () => setOsc52(!osc52Allowed);
 setPanel.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSettings(false); settingsBtn.focus({ preventScroll: true }); }
 });
@@ -8100,6 +8187,7 @@ if (PANE) ime.addEventListener("focus", () => toOuter({ type: "focus" }));
 window.addEventListener("storage", (e) => {
   if (e.key === "bt.theme" && themeFrom(e.newValue) !== themeNow) setTheme(themeFrom(e.newValue));
   else if (e.key === "bt.fontSize" && fontSizeFrom(e.newValue) !== fontSizeNow) setFontSize(fontSizeFrom(e.newValue));
+  else if (e.key === "bt.osc52" && osc52From(e.newValue) !== osc52Allowed) { osc52Allowed = osc52From(e.newValue); paintSettings(); }
 });
 sideKeep();
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss

@@ -157,6 +157,8 @@ The look of the page is a setting of the browser, not of the server: the **Setti
 
 A tab shows the title the program in it gives its terminal (OSC 0 / 2: what `ssh`, `vim` or a shell's prompt set) — after its number while the tab has no name of its own, and in its tooltip always. The number and a name you give are never replaced by it.
 
+A program in the terminal can put text on your clipboard (OSC 52 — what `vim` or `tmux` over `ssh` use to copy to the machine you sit at) once you allow it: **Settings → Programs may copy**. It is off by default, a program can never read the clipboard, and the page says each time a program copied.
+
 **Split** shows two tabs side by side: right-click a tab and choose *Show to the side* (or press **Split** and pick one). Each pane is a whole terminal with its own size; click a pane, or press **Alt+Shift+P**, to type in it; drag the border between them. Closing the side pane (×, or **Split** again) leaves its tab open.
 
 **Read** in the toolbar shows the tab's output as a document instead of a terminal: Markdown in it is drawn (headings, lists, tables, code blocks, links), which is what an agent's answers are written in. It reads the end of the history (the last 512 KB), follows new output, and Esc goes back to the terminal; while it is open, nothing typed goes to the program.
