@@ -106,7 +106,19 @@ impl Commands {
                 (State::Esc, 0x1b) => State::Esc,
                 (State::Esc, _) => State::Ground,
                 (State::EscOne, _) => State::Ground,
-                (State::Csi, 0x40..=0x7e) => State::Ground,
+                (State::Csi, 0x40..=0x7e) => {
+                    // The cursor is put somewhere while a line is typed: the
+                    // screen is drawn again (a Windows console does so when
+                    // its size changes), and what was read so far is that
+                    // drawing — the prompt, empty rows — not what is typed.
+                    // What is typed is what follows.
+                    if matches!(b, b'H' | b'f') {
+                        if let Some(typed) = &mut self.typing {
+                            typed.clear();
+                        }
+                    }
+                    State::Ground
+                }
                 (State::Csi, 0x1b) => State::Esc,
                 (State::Csi, _) => State::Csi,
                 (State::Osc, 0x07) => {
@@ -366,6 +378,18 @@ mod tests {
         let c = fed(&[b"\x1b]133;D;0\x07"]);
         assert!(c.integrated());
         assert_eq!(brief(&c), []);
+    }
+
+    #[test]
+    fn a_screen_drawn_again_while_a_line_is_typed_is_not_what_was_typed() {
+        // As a Windows console does it when the page that attaches has
+        // another size: the rows of the screen, then the cursor back in
+        // its place, then the echo of the keys.
+        let c = fed(&[b"\x1b]133;A\x07marked> \x1b]133;B\x07", b"\x1b[2J\x1b[Hmarked>\r\n\r\n\r\n\r\n\x1b[1;9H", b"lines 23\r\n\x1b]133;C\x07out"]);
+        assert_eq!(brief(&c), [(1, "running", None, "lines 23".to_string(), "out".to_string())]);
+        // (Colours and the like do not count as that.)
+        let c = fed(&[b"\x1b]133;B\x07\x1b[32mgit\x1b[0m \x1b[Kstatus\r\n\x1b]133;C\x07"]);
+        assert_eq!(brief(&c), [(1, "running", None, "git status".to_string(), String::new())]);
     }
 
     #[test]

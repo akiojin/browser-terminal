@@ -1,6 +1,6 @@
 # BT-006 設定と互換
 
-- 版: 11
+- 版: 12
 - 状態: 確定
 - 出典: 設計書 v0.2 §2（互換を維持するもの）、§3（設定の読み書き、機械名ラベル、
   診断出力）、§8（互換の義務のうち store の形式の版数と `min_update_from`）、§12-U4、
@@ -164,6 +164,18 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
      - これらの経路を持たないサーバーは `GET /groups` に 404 を返す。UI は、その
        サーバーにはグループを求めるのをやめ、グループの表示もメニューも出さない
        （タブの並べ替えは 7 のまま働く）。
+  9. タブの印と、閉じたタブの知らせ（版 12 で列挙。Issue #174。規則は BT-003
+     FR-68・FR-69）：`GET /sessions` の各要素の `unseen`・`bell`、制御メッセージ
+     `{"type":"tab_marks"}` と `{"type":"tab_ended","id":…,"name":…}`。知らない UI は
+     無視する。これらを持たないサーバーに対して、UI は印を出さないだけである。
+  10. プロファイル（版 12 で列挙。Issue #176。規則は FR-28、BT-003 FR-70）：
+     `GET /profiles`、`/ws` の問い合わせ `profile`、`POST /api/sessions` の本文の
+     `profile`、`GET /sessions` の各要素の `profile`。`/profiles` を持たないサーバーに
+     対して、UI は一覧のボタンを出さない。
+  11. コマンドの一覧（版 12。Issue #178。規則は BT-003 FR-71）：
+     `GET /api/commands?session=<id>[&since=<n>]`。エージェント API のほかの経路と
+     同じ扱い（`api_enabled`、認証、起動直後と更新の途中の 503）。`/api/sessions`・
+     `/api/exec`・`/api/transcript` の形は変えない。
 - FR-23（版 2。Issue #82）: `GET /api/transcript` は、開いているタブに加えて、過去の
   セッションの id にも答える。応答の形（`session`、`name`、`seq`、`alive`、`text`）と
   `since` の意味は変えない。

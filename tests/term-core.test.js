@@ -2560,5 +2560,48 @@ else {
   eq(t.bells, 5, "bell: the character ESC ( takes is none");
   t.feed("\x1b(B");
 }
+// --- shell integration: the prompts (OSC 133; BT-009 FR-26) -----------------
+{
+  const t = new TermCore(20, 4);
+  eq(t.promptBefore(100), -1, "prompts: none before a shell says one");
+  eq(t.promptAfter(-1), -1, "prompts: none after");
+  const prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+  t.feed(prompt + "one\r\n\x1b]133;C\x07out 1\r\nout 2\r\n\x1b]133;D;0\x07");
+  t.feed(prompt + "two\r\n\x1b]133;C\x07bad\r\n\x1b]133;D;3\x1b\\");
+  t.feed(prompt + "three\r\n\x1b]133;C\x07x\r\n\x1b]133;D\x07" + prompt);
+  // Rows (history first): 0 "$ one", 1 out 1, 2 out 2, 3 "$ two", 4 bad, 5 "$ three", 6 x, 7 "$ ".
+  const total = t.scrollback.length + t.rows;
+  eq(total, 8, "prompts: the rows of the test");
+  const marks = [];
+  for (let i = 0; i < total; i++) marks.push(t.promptOf(i));
+  eq(marks.join(""), "10020101", "prompts: each prompt's row is marked, and the one whose command failed says so");
+  eq(t.promptBefore(7), 5, "prompts: the one before a row");
+  eq(t.promptBefore(5), 3, "prompts: before a prompt, the one before it");
+  eq(t.promptBefore(1), 0, "prompts: the first");
+  eq(t.promptBefore(0), -1, "prompts: none before the first");
+  eq(t.promptAfter(0), 3, "prompts: the one after a row");
+  eq(t.promptAfter(4), 5, "prompts: after an output row");
+  eq(t.promptAfter(7), -1, "prompts: none after the last");
+  eq(t.screenText().includes("133"), false, "prompts: the marks are not drawn");
+  // A narrower and a wider screen keep the marks of the rows on it.
+  t.resize(30, 4);
+  eq(t.promptOf(t.scrollback.length + t.cy), 1, "prompts: kept over a resize");
+  // A row that is erased whole is no prompt's row any more (a cleared screen).
+  t.feed("\x1b[2J\x1b[H");
+  eq(t.promptOf(t.scrollback.length), 0, "prompts: gone from a cleared screen");
+  eq(t.promptBefore(t.scrollback.length + 1), 3, "prompts: those of the history stay (the screen's own went with it)");
+  // The alternate screen has none, and a mark there marks nothing.
+  t.feed("\x1b[?1049h\x1b]133;A\x07full screen");
+  eq(t.promptOf(t.scrollback.length), 0, "prompts: none on the alternate screen");
+  t.feed("\x1b[?1049l");
+  // Not ours: other numbers, a letter with more to it.
+  const u = new TermCore(20, 4);
+  u.feed("\x1b]1337;A\x07\x1b]133;AB\x07\x1b]133\x07x");
+  eq(u.promptOf(0), 0, "prompts: only OSC 133 ; A is one");
+  // Extra fields are read past.
+  u.feed("\r\n\x1b]133;A;cl=m;aid=1\x07> ");
+  eq(u.promptOf(1), 1, "prompts: a mark with more fields");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
