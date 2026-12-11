@@ -153,7 +153,7 @@ The agent API opens a session with a profile by its name: `POST /api/sessions` w
 Every key, and how keys written by earlier versions are treated, is in
 [specs/BT-006](specs/BT-006-config-and-compatibility.md).
 
-The look of the page is a setting of the browser, not of the server: the **Settings** button in the toolbar chooses a dark or a light theme and the terminal's text size, and the browser remembers them. Tabs have keys: **Alt+Shift+T** opens a new tab, **Alt+Shift+←** / **→** go to the tab before / after (these three keys are the page's; a program in the terminal does not get them).
+The look of the page is a setting of the browser, not of the server: the **Settings** button in the toolbar chooses a dark or a light theme and the terminal's text size, and the browser remembers them. Tabs have keys: **Alt+Shift+T** opens a new tab, **Alt+Shift+←** / **→** go to the tab before / after, and **Alt+Shift+F** (or the **Tabs** button) lists the open tabs with a filter by name, number or directory — Up / Down choose one, Enter goes to it (these four keys are the page's; a program in the terminal does not get them). The past sessions have the same filter.
 
 ## Agent API (when `api_enabled = true`)
 

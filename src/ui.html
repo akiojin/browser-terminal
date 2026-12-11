@@ -298,6 +298,31 @@
                            font-size: 15px; line-height: 1; }
   #pastdlg .dhead button:hover { color: var(--text); }
   #pastnote { margin: 0; padding: 8px 12px; color: var(--muted); font-size: 12px; }
+  /* The list of the open tabs (BT-009 FR-30): made as the past sessions'. */
+  #tabsdlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+             padding: 0; width: min(560px, 94vw); max-height: 80vh; font-size: 13px; }
+  #tabsdlg[open] { display: flex; flex-direction: column; }
+  #tabsdlg::backdrop { background: var(--backdrop); }
+  #tabsdlg .dhead { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+                    border-bottom: 1px solid var(--border); font-weight: 600; }
+  #tabsdlg .dhead button { background: transparent; border: 0; color: var(--muted); padding: 0 0.3em;
+                           font-size: 15px; line-height: 1; }
+  #tabsdlg .dhead button:hover { color: var(--text); }
+  .dfilter { flex: none; margin: 0 12px 8px; padding: 5px 8px; font: inherit; color: var(--text); background: var(--bg);
+             border: 1px solid var(--btn-border); border-radius: 6px; }
+  .dfilter:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .dfilter[hidden] { display: none; }
+  #tabsdlg .dfilter { margin-top: 10px; }
+  #tabslist { overflow-y: auto; padding: 0 12px 12px; display: flex; flex-direction: column; gap: 4px; }
+  .tpick { display: flex; align-items: center; gap: 8px; padding: 6px 10px; cursor: pointer;
+           background: var(--btn-bg); border: 1px solid var(--btn-border); border-radius: 6px; }
+  .tpick:hover { border-color: var(--muted); }
+  .tpick[aria-selected="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .tpick .pinfo { flex: 1; min-width: 0; }
+  .tpick .pname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tpick .pmeta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tpick .pmeta:empty { display: none; }
+  .tpick .tnow { flex: none; color: var(--muted); font-size: 12px; }
   #pasterr { margin: 0 12px 8px; padding: 6px 10px; background: var(--err-bg); color: var(--err-text);
              border: 1px solid var(--err-border); border-radius: 6px; }
   #pasterr[hidden] { display: none; }
@@ -529,6 +554,7 @@
 <button id="newwith" hidden aria-haspopup="menu" aria-expanded="false" title="New session with a profile" aria-label="New session with a profile">&#9662;</button>
     <span class="grow"></span>
     <span id="cwd" title="Current directory of the attached session"></span>
+    <button id="alltabs" title="Find a tab: the open tabs, filtered by name, number or directory (Alt+Shift+F)" aria-keyshortcuts="Alt+Shift+F" aria-haspopup="dialog">Tabs</button>
     <button id="past" hidden title="Sessions whose tab was closed: reopen or delete them">Past<span class="opt"> sessions</span></button>
   </div>
   <div class="hrow keys">
@@ -561,6 +587,7 @@
     <div class="setkeystitle">Keys</div>
     <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd><span>New tab</span></div>
     <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>&larr;</kbd> / <kbd>&rarr;</kbd><span>Previous / next tab</span></div>
+    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd><span>Find a tab</span></div>
   </div>
 </div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
@@ -569,7 +596,13 @@
   <div class="dhead"><span id="pasttitle">Past sessions</span><span class="grow"></span><button id="pastclose" title="Close" aria-label="Close">×</button></div>
   <p id="pastnote"></p>
   <p id="pasterr" role="alert" hidden></p>
+  <input id="pastq" class="dfilter" type="text" aria-label="Filter the past sessions by name, number or directory" placeholder="Filter by name, number or directory" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
   <div id="pastlist"></div>
+</dialog>
+<dialog id="tabsdlg" aria-labelledby="tabstitle">
+  <div class="dhead"><span id="tabstitle">Tabs</span><span class="grow"></span><button id="tabsclose" title="Close" aria-label="Close">×</button></div>
+  <input id="tabsq" class="dfilter" type="text" role="combobox" aria-controls="tabslist" aria-expanded="true" aria-autocomplete="list" aria-label="Filter the tabs by name, number or directory" placeholder="Filter by name, number or directory" title="Up / Down: choose a tab. Enter: go to it." autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <div id="tabslist" role="listbox" aria-label="Open tabs"></div>
 </dialog>
 <dialog id="pastedlg" aria-labelledby="pastetitle" aria-describedby="pastenote">
   <div class="dhead"><span id="pastetitle"></span></div>
@@ -2942,7 +2975,34 @@ function tabKeyAction(e) {
   if (e.code === "KeyT" || e.key === "T" || e.key === "t") return "new";
   if (e.key === "ArrowLeft") return "prev";
   if (e.key === "ArrowRight") return "next";
+  if (e.code === "KeyF" || e.key === "F" || e.key === "f") return "find"; // (the list of the tabs: FR-30)
   return null;
+}
+// --- the list of the tabs, filtered (BT-009 FR-30) --------------------------
+// Does the session have every word of `query`? The words are looked for,
+// whatever their case, in its label (shell-N: the number), the name the
+// user gave it, its directory, its profile and `extra` (what the caller
+// adds: the name of its group).
+function sessionMatches(s, query, extra) {
+  const words = String(query == null ? "" : query).toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  if (!s) return false;
+  const text = [s.name, s.user_name, s.cwd, s.profile, extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
+  return words.every((w) => text.includes(w));
+}
+// The sessions of `list` that match, in the list's order. (`extraOf`: what
+// to add for a session, if anything.)
+function filterSessions(list, query, extraOf) {
+  return list.filter((s) => sessionMatches(s, query, extraOf ? extraOf(s) : ""));
+}
+// The row to choose from row `at` of `ids`: the one below (`dir` 1) or
+// above (-1), round the ends. From a row that is not there: the first or
+// the last. Null: there is no row.
+function pickStep(ids, at, dir) {
+  if (!ids.length) return null;
+  const i = ids.indexOf(at);
+  if (i < 0) return dir < 0 ? ids[ids.length - 1] : ids[0];
+  return ids[(i + (dir < 0 ? ids.length - 1 : 1)) % ids.length];
 }
 // The tab to go to from tab `at` among `ids` (the tabs of the row, in
 // order): the next one (`dir` 1) or the one before (-1), round the ends.
@@ -3607,7 +3667,7 @@ for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", 
 // no longer gets (it used to arrive as Ctrl+F does; Ctrl+F still does).
 document.addEventListener("keydown", (e) => {
   if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || (e.key !== "F" && e.key !== "f")) return;
-  if (e.isComposing || pastDlg.open || pasteDlg.open) return;
+  if (e.isComposing || pastDlg.open || pasteDlg.open || tabsDlg.open) return;
   e.preventDefault();
   e.stopPropagation();
   openFind();
@@ -5317,7 +5377,7 @@ async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
 // whatever has the focus, and goes to the shell once. Not taken: a paste
 // into another field of the page (the tab's name), which is that field's.
 document.addEventListener("paste", (e) => {
-  if (pastDlg.open) return; // the dialog is in front: not a paste into the shell
+  if (pastDlg.open || tabsDlg.open) return; // the dialog is in front: not a paste into the shell (its field takes it)
   if (pasteDlg.open) { e.preventDefault(); return; } // a paste is being asked about: not a second one
   const target = e.target;
   const field = target && target !== ime && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ""));
@@ -5679,6 +5739,15 @@ const pastBtn = document.getElementById("past");
 const pastDlg = document.getElementById("pastdlg");
 const pastListEl = document.getElementById("pastlist");
 const pastNoteEl = document.getElementById("pastnote");
+const pastQEl = document.getElementById("pastq");
+// The list of the open tabs (BT-009 FR-30). (`var`: the tabs are drawn
+// before this line has run.)
+var tabsDlg = document.getElementById("tabsdlg");
+var tabsQEl = document.getElementById("tabsq");
+var tabsListEl = document.getElementById("tabslist");
+var tabsPicked = null;       // the id of the row that is chosen
+var tabsSwitched = false;    // the dialog closed by going to a tab
+var tabsOpener = null;       // what had the focus when it was opened
 const pastErrEl = document.getElementById("pasterr");
 let sessionList = [];      // the last list /sessions answered
 let groupList = [];        // the groups of tabs, as /groups answered last (Issue #169)
@@ -5723,6 +5792,7 @@ async function fetchWithin(url, options, ms) {
 }
 
 function renderTabs() {
+  if (tabsDlg && tabsDlg.open) renderTabPicker(); // (the list of the tabs shows the same sessions)
   // Rebuilt only when something shown has changed: the list is polled,
   // and replacing a tab under the pointer would swallow a click.
   // The tab being renamed holds the input: it is left alone until the
@@ -6678,6 +6748,7 @@ window.addEventListener("keydown", (e) => {
   e.stopPropagation();
   if (e.repeat && action === "new") return; // (a key held down opens one tab)
   if (action === "new") { openNewSession(); ime.focus({ preventScroll: true }); return; }
+  if (action === "find") { if (!e.repeat) openTabPicker(); return; }
   // The tabs of the row, as they are shown (those of a folded group are not).
   const ids = Array.from(tabsEl.querySelectorAll(".tab")).filter((el) => el.offsetParent !== null && el.dataset.id).map((el) => el.dataset.id);
   const to = tabKeyTarget(ids, sessionId, action === "prev" ? -1 : 1);
@@ -6819,7 +6890,9 @@ async function loadPastPreviews() {
   }
 }
 function renderPast() {
-  const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList]);
+  const shown = filterSessions(pastList, pastQEl.value);
+  pastQEl.hidden = pastList.length === 0;
+  const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList, pastQEl.value]);
   if (signature === pastSignature) return;
   pastSignature = signature;
   pastNoteEl.textContent = "A session whose tab was closed, or whose shell exited, is kept here. Reopen brings the history back in a new tab with a fresh shell; Delete removes it for good." +
@@ -6839,7 +6912,15 @@ function renderPast() {
     if (focused) document.getElementById("pastclose").focus({ preventScroll: true });
     return;
   }
-  for (const s of pastList) {
+  if (shown.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "pempty";
+    empty.textContent = "No past session matches.";
+    pastListEl.appendChild(empty);
+    if (focused) pastQEl.focus({ preventScroll: true });
+    return;
+  }
+  for (const s of shown) {
     const row = document.createElement("div");
     row.className = "prow";
     row.dataset.id = s.id;
@@ -6930,7 +7011,97 @@ pastListEl.addEventListener("click", (ev) => {
   if (ev.target.closest(".preopen")) reopenPast(row.dataset.id);
   else if (ev.target.closest(".pdelete")) deletePast(row.dataset.id);
 });
+pastQEl.addEventListener("input", () => { renderPast(); loadPastPreviews(); });
+// --- the list of the open tabs (BT-009 FR-30) -------------------------------
+// The tabs of the row, in its order — those of a folded group too — with a
+// field that filters them. Up / Down choose a row, Enter goes to its tab.
+function tabPickerRows() {
+  return filterSessions(sessionList, tabsQEl.value, (s) => { const g = groupOf(s.id); return g && g.name ? g.name : ""; });
+}
+function renderTabPicker() {
+  const rows = tabPickerRows();
+  if (!rows.some((s) => s.id === tabsPicked)) tabsPicked = rows.some((s) => s.id === sessionId) ? sessionId : (rows.length ? rows[0].id : null);
+  tabsListEl.textContent = "";
+  tabsQEl.removeAttribute("aria-activedescendant");
+  if (rows.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "pempty";
+    empty.textContent = sessionList.length ? "No tab matches." : "No open tab.";
+    tabsListEl.appendChild(empty);
+    return;
+  }
+  for (const s of rows) {
+    const row = document.createElement("div");
+    row.className = "tpick";
+    row.id = "tpick-" + s.id;
+    row.dataset.id = s.id;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", s.id === tabsPicked ? "true" : "false");
+    const info = document.createElement("div");
+    info.className = "pinfo";
+    const name = document.createElement("div");
+    name.className = "pname";
+    name.textContent = sessionOptionLabel(s);
+    const meta = document.createElement("div");
+    meta.className = "pmeta";
+    const group = groupOf(s.id);
+    meta.textContent = [group ? "group " + (group.name || "(unnamed)") : "", typeof s.profile === "string" ? s.profile : "", s.cwd ? String(s.cwd) : ""].filter(Boolean).join(" · ");
+    meta.title = meta.textContent;
+    info.append(name, meta);
+    row.append(info);
+    if (s.id === sessionId) {
+      const now = document.createElement("span");
+      now.className = "tnow";
+      now.textContent = "shown";
+      row.append(now);
+    }
+    tabsListEl.appendChild(row);
+    if (s.id === tabsPicked) { tabsQEl.setAttribute("aria-activedescendant", row.id); row.scrollIntoView({ block: "nearest" }); }
+  }
+}
+function openTabPicker() {
+  if (tabsDlg.open) return;
+  tabsOpener = document.activeElement;
+  tabsQEl.value = "";
+  tabsPicked = null;
+  tabsSwitched = false;
+  renderTabPicker();
+  tabsDlg.showModal();
+  tabsQEl.focus({ preventScroll: true });
+}
+function pickTab(id) {
+  if (!id) return;
+  tabsSwitched = true;
+  tabsDlg.close();
+  switchToSession(id);
+}
+document.getElementById("alltabs").onclick = openTabPicker;
+document.getElementById("tabsclose").onclick = () => tabsDlg.close();
+tabsDlg.addEventListener("click", (ev) => { if (ev.target === tabsDlg) tabsDlg.close(); }); // the backdrop
+tabsQEl.addEventListener("input", () => { tabsPicked = null; renderTabPicker(); });
+tabsQEl.addEventListener("keydown", (ev) => {
+  if (ev.isComposing) return;
+  if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    tabsPicked = pickStep(tabPickerRows().map((s) => s.id), tabsPicked, ev.key === "ArrowUp" ? -1 : 1);
+    renderTabPicker();
+  } else if (ev.key === "Enter") {
+    ev.preventDefault();
+    pickTab(tabsPicked);
+  }
+});
+tabsListEl.addEventListener("click", (ev) => {
+  const row = ev.target.closest(".tpick");
+  if (row) pickTab(row.dataset.id);
+});
+tabsDlg.addEventListener("close", () => {
+  // To the terminal after going to a tab; else back to where it was opened from.
+  const back = !tabsSwitched && tabsOpener && tabsOpener !== document.body && document.contains(tabsOpener) && tabsOpener.offsetParent !== null ? tabsOpener : ime;
+  back.focus({ preventScroll: true });
+  tabsOpener = null;
+});
 pastBtn.onclick = async () => {
+  pastQEl.value = "";
   showPastError("");
   disarmDelete();
   pastSignature = "";
