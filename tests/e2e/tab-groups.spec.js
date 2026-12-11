@@ -278,7 +278,23 @@ test("a group is dragged whole by its label, between the others and never into o
   await expect.poll(serverOrder).toEqual([c, d, e, a, b]);
   expect((await groups()).map((g) => [g.id, g.sessions])).toEqual([[y, [d, e]], [x, [a, b]]]);
   await expect.poll(() => pageRow(page)).toEqual([c, "[y]", d + "*", e + "*", "[x]", a + "*", b + "*"]);
-
+  // The row the page showed at the drop is the row the server answers:
+  // it is not built a second time when the answer comes (a press on a
+  // label in that moment would be lost). The answer is held back here, so
+  // that the label of the moment in between can be told from a later one.
+  await page.route("**/groups/*/move*", async (route) => { await new Promise((r) => setTimeout(r, 700)); await route.continue(); });
+  await drag(page, chip(page, x), await along(tab(page, d), 0.3));
+  await page.mouse.up();
+  await expect.poll(() => pageRow(page)).toEqual([c, "[x]", a + "*", b + "*", "[y]", d + "*", e + "*"]);
+  await chip(page, x).evaluate((el) => { el.dataset.seen = "1"; });
+  await expect.poll(serverOrder).toEqual([c, a, b, d, e]);
+  await page.waitForTimeout(800); // the answer, the list asked for after it, and what the server said to every page
+  expect(await chip(page, x).getAttribute("data-seen"), "the row was built again after the move was answered").toBe("1");
+  await page.unroute("**/groups/*/move*");
+  await drag(page, chip(page, x), await along(tab(page, e), 0.4));
+  await page.mouse.up();
+  await expect.poll(serverOrder).toEqual([c, d, e, a, b]);
+  await page.waitForTimeout(500);
   // A press on the label that hardly moves is the click that folds it.
   const at = await along(chip(page, x), 0.5);
   await page.mouse.move(at.x, at.y);

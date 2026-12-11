@@ -5317,7 +5317,12 @@ function showRow(sessions, groups) {
   // Shown at once; the server's answer is the row that stays. (An answer
   // to a list request made before this is the row before it.)
   sessionList = sessions;
-  groupList = groups;
+  // The groups in the order of the row, as the server lists them: the row
+  // shown now is then the one its answer brings, and is not built again
+  // when it comes (a press on a label in that moment would be lost).
+  const place = new Map(sessions.map((s, n) => [s.id, n]));
+  const first = (g) => (place.has(g.sessions[0]) ? place.get(g.sessions[0]) : Infinity);
+  groupList = groups.slice().sort((a, b) => first(a) - first(b));
   sessionListShown = ++sessionListSeq;
   renderTabs();
 }
