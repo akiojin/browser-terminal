@@ -54,6 +54,7 @@ pub mod split;
 pub mod server;
 pub mod stages;
 pub mod store;
+pub mod tabs;
 pub mod transcript;
 pub mod tray;
 pub mod update;

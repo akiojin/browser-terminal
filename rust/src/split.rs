@@ -216,6 +216,10 @@ struct Index {
     /// wrote by `created_at` again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     tab_order: bool,
+    /// The groups of tabs (BT-003 FR-66, Issue #169), in the order of the
+    /// row. A version that knows none reads past them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<crate::tabs::Group>,
     sessions: Vec<IndexSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     past_sessions: Vec<IndexPast>,
@@ -819,6 +823,8 @@ pub struct SplitReading {
     pub migrated_from: Option<V1Stamp>,
     /// The plan's sessions are in the order of the tabs (the index says so).
     pub tab_order: bool,
+    /// The groups of tabs, as the index names them.
+    pub groups: Vec<crate::tabs::Group>,
     /// History files that were named and could not be used.
     pub problems: Vec<String>,
 }
@@ -912,7 +918,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             on_disk: Some(on_disk),
         });
     }
-    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, problems }))
+    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, groups: index.groups, problems }))
 }
 
 /// One open tab in a save: who it is, and what of its history the save
@@ -998,6 +1004,8 @@ impl OpenSave {
 /// What one save writes.
 #[derive(Debug, Default)]
 pub struct Snapshot {
+    /// The groups of tabs, as they are.
+    pub groups: Vec<crate::tabs::Group>,
     pub open: Vec<OpenSave>,
     pub past: Vec<Arc<PastRecord>>,
 }
@@ -1725,7 +1733,7 @@ impl Writer {
         }
         sync_dir(&self.dir);
 
-        let index = Index { version: FORMAT, migrated_from: self.migrated_from.clone(), tab_order: true, sessions, past_sessions };
+        let index = Index { version: FORMAT, migrated_from: self.migrated_from.clone(), tab_order: true, groups: snapshot.groups.clone(), sessions, past_sessions };
         let mut text = serde_json::to_string_pretty(&index).expect("serialize the index");
         text.push('\n');
         saved.index_bytes = text.len() as u64;
@@ -1879,7 +1887,7 @@ mod tests {
     fn what_is_saved_is_read_back_and_a_later_save_appends() {
         let dir = TempDir::new();
         let (mut w, resync) = writer(&dir);
-        let first = w.save(&Snapshot { open: vec![open("aaaa1111", 0, 0, b"PS> one\r\n")], past: vec![past("cccc3333", b"old\r\n")] }).unwrap();
+        let first = w.save(&Snapshot { groups: vec![], open: vec![open("aaaa1111", 0, 0, b"PS> one\r\n")], past: vec![past("cccc3333", b"old\r\n")] }).unwrap();
         assert_eq!((first.rewritten, first.appended), (2, 0));
         let read = dir.read();
         assert_eq!(read.plan.sessions.len(), 1);
@@ -1896,12 +1904,12 @@ mod tests {
         // The next save brings what came after: appended, and the past
         // session's file is not written again.
         let size = fs::metadata(dir.history("open-aaaa1111.log")).unwrap().len();
-        let second = w.save(&Snapshot { open: vec![open("aaaa1111", 0, 9, b"PS> two\r\n")], past: vec![past("cccc3333", b"old\r\n")] }).unwrap();
+        let second = w.save(&Snapshot { groups: vec![], open: vec![open("aaaa1111", 0, 9, b"PS> two\r\n")], past: vec![past("cccc3333", b"old\r\n")] }).unwrap();
         assert_eq!((second.appended, second.appended_bytes, second.rewritten), (1, 9, 0));
         assert_eq!(fs::metadata(dir.history("open-aaaa1111.log")).unwrap().len(), size + 9);
         assert_eq!(dir.read().plan.sessions[0].scrollback, b"PS> one\r\nPS> two\r\n");
         // Nothing to bring: nothing is written to the histories.
-        let third = w.save(&Snapshot { open: vec![open("aaaa1111", 0, 18, b"")], past: vec![past("cccc3333", b"old\r\n")] }).unwrap();
+        let third = w.save(&Snapshot { groups: vec![], open: vec![open("aaaa1111", 0, 18, b"")], past: vec![past("cccc3333", b"old\r\n")] }).unwrap();
         assert_eq!((third.appended, third.rewritten), (0, 0));
         assert_eq!(resync.load(Ordering::Acquire), 0);
         assert!(index_backup_path(&dir.store()).exists(), "the generation before is kept");
@@ -1911,9 +1919,9 @@ mod tests {
     fn a_history_cut_at_its_front_is_read_from_the_cut() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
         // The cut moved to 4; six more bytes came.
-        w.save(&Snapshot { open: vec![open("a", 4, 10, b"abcdef")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 4, 10, b"abcdef")], past: vec![] }).unwrap();
         let read = dir.read();
         assert_eq!(read.plan.sessions[0].scrollback, b"456789abcdef");
         assert_eq!(read.on_disk[0], OnDisk { start: 4, saved: true, alt_entry: None, held_end: None, from: 0 });
@@ -1930,7 +1938,7 @@ mod tests {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
         // A file that begins at 4 of the stream, and holds 4..16.
-        w.save(&Snapshot { open: vec![open("a", 4, 4, b"456789abcdef")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 4, 4, b"456789abcdef")], past: vec![] }).unwrap();
         let file = dir.history("open-a.log");
         assert_eq!(fs::metadata(&file).unwrap().len(), 16 + 12);
         // All of it, from where it is asked for; no more than the most.
@@ -1958,9 +1966,9 @@ mod tests {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
         let big: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| b'a' + (i % 23) as u8).collect();
-        w.save(&Snapshot { open: vec![open("a", 0, 0, &big)], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, &big)], past: vec![] }).unwrap();
         let cut = big.len() as u64 - 100;
-        let saved = w.save(&Snapshot { open: vec![open("a", cut, big.len() as u64, b"tail")], past: vec![] }).unwrap();
+        let saved = w.save(&Snapshot { groups: vec![], open: vec![open("a", cut, big.len() as u64, b"tail")], past: vec![] }).unwrap();
         assert_eq!((saved.appended, saved.rewritten, saved.rewritten_bytes), (1, 0, 0));
         let whole = [&big[..], b"tail"].concat();
         assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], whole[..], "the file is not the whole history");
@@ -1974,7 +1982,7 @@ mod tests {
         assert_eq!((history["from"].as_u64(), history["start"].as_u64(), history["end"].as_u64()), (Some(0), Some(cut), Some(whole.len() as u64)), "{history}");
         // A writer that starts on the file goes on appending to it.
         let (mut w, _) = writer(&dir);
-        let saved = w.save(&Snapshot { open: vec![open("a", cut + 50, whole.len() as u64, b"!")], past: vec![] }).unwrap();
+        let saved = w.save(&Snapshot { groups: vec![], open: vec![open("a", cut + 50, whole.len() as u64, b"!")], past: vec![] }).unwrap();
         assert_eq!((saved.appended, saved.rewritten), (1, 0));
         assert_eq!(fs::read(dir.history("open-a.log")).unwrap().len(), 16 + whole.len() + 1);
     }
@@ -1986,9 +1994,9 @@ mod tests {
     fn a_save_that_brings_everything_adds_to_the_file_what_it_does_not_hold() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
         for mut w in [w, writer(&dir).0] {
-            let saved = w.save(&Snapshot { open: vec![open("a", 6, 6, b"6789abc")], past: vec![] }).unwrap();
+            let saved = w.save(&Snapshot { groups: vec![], open: vec![open("a", 6, 6, b"6789abc")], past: vec![] }).unwrap();
             assert_eq!(saved.rewritten, 0, "{saved:?}");
             assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789abc"[..]);
             let read = dir.read();
@@ -2005,8 +2013,8 @@ mod tests {
     fn a_history_that_cannot_be_joined_to_its_file_keeps_the_file_as_an_earlier_piece() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
-        w.save(&Snapshot { open: vec![open("a", 50, 50, b"later")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 50, 50, b"later")], past: vec![] }).unwrap();
         let earlier = "open-a.0-10.log";
         assert_eq!(fs::read(dir.history(earlier)).unwrap()[16..], b"0123456789"[..]);
         assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"later"[..]);
@@ -2018,8 +2026,8 @@ mod tests {
         // and the piece stays, named.
         for mut w in [w, writer(&dir).0] {
             for n in 0..3u64 {
-                w.save(&Snapshot { open: vec![open("a", 50, 55 + n, b"")], past: vec![] }).unwrap();
-                w.save(&Snapshot { open: vec![open("a", 50, 55, b"")], past: vec![] }).unwrap();
+                w.save(&Snapshot { groups: vec![], open: vec![open("a", 50, 55 + n, b"")], past: vec![] }).unwrap();
+                w.save(&Snapshot { groups: vec![], open: vec![open("a", 50, 55, b"")], past: vec![] }).unwrap();
             }
             assert!(dir.history(earlier).is_file());
             let index: serde_json::Value = serde_json::from_slice(&fs::read(index_path(&dir.store())).unwrap()).unwrap();
@@ -2027,9 +2035,9 @@ mod tests {
         }
         // Until the session is gone: its pieces go with its file.
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 50, 55, b"")], past: vec![] }).unwrap();
-        w.save(&Snapshot { open: vec![], past: vec![] }).unwrap();
-        w.save(&Snapshot { open: vec![], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 50, 55, b"")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![], past: vec![] }).unwrap();
         assert_eq!(dir.names(), Vec::<String>::new());
     }
 
@@ -2037,14 +2045,14 @@ mod tests {
     fn bytes_that_do_not_start_where_the_file_ends_ask_for_everything() {
         let dir = TempDir::new();
         let (mut w, resync) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"0123456789")], past: vec![] }).unwrap();
         // A save was lost in between: these bytes start at 15.
-        w.save(&Snapshot { open: vec![open("a", 0, 15, b"later")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 15, b"later")], past: vec![] }).unwrap();
         assert_eq!(resync.load(Ordering::Acquire), 1);
         // The file was left alone, and the index says what it holds.
         assert_eq!(dir.read().plan.sessions[0].scrollback, b"0123456789");
         // Everything, brought again: the file is that.
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123456789abcdelater")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"0123456789abcdelater")], past: vec![] }).unwrap();
         assert_eq!(dir.read().plan.sessions[0].scrollback, b"0123456789abcdelater");
         assert_eq!(resync.load(Ordering::Acquire), 1);
     }
@@ -2053,10 +2061,10 @@ mod tests {
     fn a_writer_that_starts_on_files_that_are_there_appends_to_them() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 3, 3, b"3456789")], past: vec![past("p", b"past")] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 3, 3, b"3456789")], past: vec![past("p", b"past")] }).unwrap();
         // A new process: what the files hold is read from them.
         let (mut w, resync) = writer(&dir);
-        let saved = w.save(&Snapshot { open: vec![open("a", 3, 10, b"ab")], past: vec![past("p", b"past")] }).unwrap();
+        let saved = w.save(&Snapshot { groups: vec![], open: vec![open("a", 3, 10, b"ab")], past: vec![past("p", b"past")] }).unwrap();
         assert_eq!((saved.appended, saved.rewritten), (1, 0), "{saved:?}");
         assert_eq!(resync.load(Ordering::Acquire), 0);
         assert_eq!(dir.read().plan.sessions[0].scrollback, b"3456789ab");
@@ -2069,7 +2077,7 @@ mod tests {
         let (mut w, _) = writer(&dir);
         let mut first = open("a", 0, 0, b"\x1b[?1049hframe");
         first.alt_entry = Some(0);
-        w.save(&Snapshot { open: vec![first], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![first], past: vec![] }).unwrap();
         assert_eq!(dir.read().on_disk[0].alt_entry, Some(0));
         let mut file = fs::OpenOptions::new().append(true).open(dir.history("open-a.log")).unwrap();
         file.write_all(b" more\x1b[?1049l").unwrap();
@@ -2084,7 +2092,7 @@ mod tests {
     fn a_history_file_that_is_missing_or_damaged_costs_that_history_only() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"aaa"), open("b", 0, 0, b"bbb"), open("c", 0, 0, b"ccc")], past: vec![past("p", b"past")] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"aaa"), open("b", 0, 0, b"bbb"), open("c", 0, 0, b"ccc")], past: vec![past("p", b"past")] }).unwrap();
         fs::remove_file(dir.history("open-a.log")).unwrap();
         fs::write(dir.history("open-b.log"), b"not a history file").unwrap();
         fs::write(dir.history("past-p.log"), b"").unwrap();
@@ -2098,7 +2106,7 @@ mod tests {
         // The save that follows writes them anew (everything is brought
         // for a history that no file holds).
         let (mut w, resync) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 3, 3, b"new"), open("b", 3, 3, b"new"), open("c", 0, 3, b"+")], past: vec![past("p", b"past")] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 3, 3, b"new"), open("b", 3, 3, b"new"), open("c", 0, 3, b"+")], past: vec![past("p", b"past")] }).unwrap();
         let read = dir.read();
         assert_eq!(read.plan.sessions.iter().map(|s| s.scrollback.clone()).collect::<Vec<_>>(), [b"new".to_vec(), b"new".to_vec(), b"ccc+".to_vec()]);
         assert_eq!(read.plan.past[0].history().unwrap(), b"past");
@@ -2110,9 +2118,9 @@ mod tests {
     fn files_nobody_names_go_one_save_later() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"aaa"), open("b", 0, 0, b"bbb")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"aaa"), open("b", 0, 0, b"bbb")], past: vec![] }).unwrap();
         // `b` was closed: it is a past session now.
-        let closed = Snapshot { open: vec![open("a", 0, 3, b"")], past: vec![past("b", b"bbb")] };
+        let closed = Snapshot { groups: vec![], open: vec![open("a", 0, 3, b"")], past: vec![past("b", b"bbb")] };
         w.save(&closed).unwrap();
         // The index before this one (in `.bak`) still names the open
         // tab's file: it stays for one more save.
@@ -2121,8 +2129,8 @@ mod tests {
         assert_eq!(dir.names(), ["open-a.log", "past-b.log"]);
         // A file that is not one of ours is never touched.
         fs::write(dir.history("notes.txt"), b"mine").unwrap();
-        w.save(&Snapshot { open: vec![open("a", 0, 3, b"")], past: vec![] }).unwrap();
-        w.save(&Snapshot { open: vec![open("a", 0, 3, b"")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 3, b"")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 3, b"")], past: vec![] }).unwrap();
         assert_eq!(dir.names(), ["notes.txt", "open-a.log"]);
     }
 
@@ -2134,7 +2142,7 @@ mod tests {
         assert_eq!(file_name("open", "日"), "open-xe697a5.log");
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("../../etc", 0, 0, b"safe")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("../../etc", 0, 0, b"safe")], past: vec![] }).unwrap();
         assert_eq!(dir.names().len(), 1);
         assert_eq!(dir.read().plan.sessions[0].id, "../../etc");
     }
@@ -2142,33 +2150,33 @@ mod tests {
     #[test]
     fn a_save_that_was_not_written_is_taken_over_by_the_next() {
         // Appends join.
-        let mut later = Snapshot { open: vec![open("a", 0, 10, b"cd")], past: vec![] };
-        assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 0);
+        let mut later = Snapshot { groups: vec![], open: vec![open("a", 0, 10, b"cd")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { groups: vec![], open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 0);
         assert_eq!((later.open[0].from, later.open[0].bytes.as_slice()), (8, b"abcd".as_slice()));
         // Memory's cut moved into what the earlier one brought: the file
         // is the whole history (Issue #140), and all of it is brought.
-        let mut later = Snapshot { open: vec![open("a", 9, 10, b"cd")], past: vec![] };
-        assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 0);
+        let mut later = Snapshot { groups: vec![], open: vec![open("a", 9, 10, b"cd")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { groups: vec![], open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 0);
         assert_eq!((later.open[0].start, later.open[0].from, later.open[0].bytes.as_slice()), (9, 8, b"abcd".as_slice()));
         // One that brings all memory holds, from where the earlier one
         // ended: what the earlier one brought is not in memory any more,
         // and is brought with it.
-        let mut later = Snapshot { open: vec![open("a", 5, 5, b"whole")], past: vec![] };
-        assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 0, b"01234")], past: vec![] }), 0);
+        let mut later = Snapshot { groups: vec![], open: vec![open("a", 5, 5, b"whole")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"01234")], past: vec![] }), 0);
         assert_eq!((later.open[0].start, later.open[0].from, later.open[0].bytes.as_slice()), (5, 0, b"01234whole".as_slice()));
         // One that begins where the earlier one began, or before, has
         // all of it already.
-        let mut later = Snapshot { open: vec![open("a", 3, 3, b"34567")], past: vec![] };
-        assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 3, 4, b"45")], past: vec![] }), 0);
+        let mut later = Snapshot { groups: vec![], open: vec![open("a", 3, 3, b"34567")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { groups: vec![], open: vec![open("a", 3, 4, b"45")], past: vec![] }), 0);
         assert_eq!((later.open[0].from, later.open[0].bytes.as_slice()), (3, b"34567".as_slice()));
         // A session that began after the earlier snapshot, and put out
         // more than memory keeps before its first save.
-        let mut later = Snapshot { open: vec![open("n", 6, 0, b"0123456789")], past: vec![] };
-        assert_eq!(later.take_over(&Snapshot { open: vec![], past: vec![] }), 0);
+        let mut later = Snapshot { groups: vec![], open: vec![open("n", 6, 0, b"0123456789")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { groups: vec![], open: vec![], past: vec![] }), 0);
         // Bytes that do not join, and a session the earlier one did not
         // have: counted.
-        let mut later = Snapshot { open: vec![open("a", 0, 12, b"cd"), open("b", 0, 4, b"x")], past: vec![] };
-        assert_eq!(later.take_over(&Snapshot { open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 2);
+        let mut later = Snapshot { groups: vec![], open: vec![open("a", 0, 12, b"cd"), open("b", 0, 4, b"x")], past: vec![] };
+        assert_eq!(later.take_over(&Snapshot { groups: vec![], open: vec![open("a", 0, 8, b"ab")], past: vec![] }), 2);
     }
 
     /// Saves that queue up while the disk is busy, with more output than
@@ -2178,11 +2186,11 @@ mod tests {
     fn saves_that_were_not_written_lose_nothing_of_the_history() {
         let dir = TempDir::new();
         let (mut w, resync) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"0123")], past: vec![] }).unwrap();
         // Not written: 4..10, of which memory kept 8..10.
-        let waiting = Snapshot { open: vec![open("a", 8, 4, b"456789")], past: vec![] };
+        let waiting = Snapshot { groups: vec![], open: vec![open("a", 8, 4, b"456789")], past: vec![] };
         // The next one: 10..16, memory keeps 14..16.
-        let mut next = Snapshot { open: vec![open("a", 14, 10, b"abcdef")], past: vec![] };
+        let mut next = Snapshot { groups: vec![], open: vec![open("a", 14, 10, b"abcdef")], past: vec![] };
         assert_eq!(next.take_over(&waiting), 0);
         w.save(&next).unwrap();
         assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789abcdef"[..]);
@@ -2207,7 +2215,7 @@ mod tests {
             o.marks = history.take_marks();
             history.take_unsaved();
             history.mark_saved(all.len());
-            w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
             *saved = all.len();
         };
         for piece in pieces {
@@ -2321,7 +2329,7 @@ mod tests {
         let all = [&stored[..], &marker[..], &after[..]].concat();
         let mut o = open("a", history.base() as u64, 0, &all);
         o.marks = history.take_marks();
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
 
         let part = older(&dir, all.len() as u64, MIB).unwrap();
         assert_eq!(part.from, 0);
@@ -2410,7 +2418,7 @@ mod tests {
         let dir = TempDir::new();
         let first = lines(200 * 1024, "first");
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, &first)], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, &first)], past: vec![] }).unwrap();
         let mut rest = b"\x1b[?1049h".to_vec();
         while rest.len() < 300 * 1024 {
             rest.extend_from_slice(b"\x1b[3;9Hworking\r\n");
@@ -2592,7 +2600,7 @@ mod tests {
         let all = [&stored[..], &marker[..], &after[..]].concat();
         let mut o = open("a", history.base() as u64, 0, &all);
         o.marks = history.take_marks();
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         let part = older(&dir, all.len() as u64, MIB).unwrap();
         let middle = &part.bytes[first.len()..part.bytes.len() - after.len()];
         assert!(middle.starts_with(&entry), "{:?}", String::from_utf8_lossy(&middle[..120.min(middle.len())]));
@@ -2625,7 +2633,7 @@ mod tests {
             }
             let mut o = open("a", history.base() as u64, 0, &all);
             o.marks = history.take_marks();
-            w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
             let part = older(&dir, all.len() as u64, MIB).unwrap();
             assert!(part.bytes.len() < 2 * MIB as usize, "ended={ended}: {} bytes", part.bytes.len());
             assert!(!part.bytes.is_empty(), "ended={ended}");
@@ -2645,10 +2653,10 @@ mod tests {
         let text = b"one\r\ntwo\r\nthree\r\n";
         let mut o = open("a", 0, 0, text);
         o.marks = vec![Mark::size(0, 80, 24).unwrap(), Mark { at: 5, kind: MarkKind::Line }, Mark::size(10, 135, 35).unwrap()];
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         let mut o = open("a", 0, text.len() as u64, b"four\r\n");
         o.marks = vec![Mark::size(text.len() as u64 + 2, 100, 30).unwrap()];
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         assert_eq!(read_sizes(&history_dir(&dir.store()), "a"), [(0, (80, 24)), (10, (135, 35)), (19, (100, 30))]);
         assert_eq!(read_sizes(&history_dir(&dir.store()), "nobody"), []);
         // (The records are in the file in the order they were written.)
@@ -2667,7 +2675,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             let mut o = open("a", 0, text.len() as u64 + 6, b"five\r\n");
             o.marks = vec![Mark { at: text.len() as u64 + 12, kind: MarkKind::Line }];
-            w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
             assert_eq!(mode(&path), 0o600);
         }
     }
@@ -2682,7 +2690,7 @@ mod tests {
         let (mut w, _) = writer(&dir);
         let mut o = open("a", 0, 0, b"0123456789");
         o.marks = vec![Mark { at: 3, kind: MarkKind::Line }];
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         let path = dir.history("open-a.marks");
         let mut cut = fs::read(&path).unwrap();
         cut.extend_from_slice(&[7, 0, 0, 0]);
@@ -2693,7 +2701,7 @@ mod tests {
             let end = fs::metadata(dir.history("open-a.log")).unwrap().len() - 16;
             let mut o = open("a", 0, end, b"ab\n");
             o.marks = vec![Mark { at: end + 3, kind: MarkKind::Line }];
-            writer.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+            writer.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
             fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[9, 9]).unwrap();
         }
         let marks = read_marks(&path);
@@ -2721,18 +2729,18 @@ mod tests {
         let saved = first.len() + a_in.len();
         let mut o = open("a", 0, 0, &all[..saved]);
         o.marks = vec![Mark { at: a_at, kind: MarkKind::AltIn }];
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         // Not written: A's exit, the output between, B's entry — and
         // their marks. (What was brought does not fit the file.)
         let mut o = open("a", 0, saved as u64 + 10, &all[saved + 10..b_out as usize - 100]);
         o.start = 1;
         o.marks = vec![Mark { at: (saved + a_out.len()) as u64, kind: MarkKind::AltOut }, Mark { at: (saved + a_out.len() + between.len()) as u64, kind: MarkKind::AltIn }];
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         assert_eq!(resync.load(Ordering::Acquire), 1);
         // Brought again, whole — with the marks since: B's exit.
         let mut o = open("a", 0, 0, &all);
         o.marks = vec![Mark { at: b_out, kind: MarkKind::AltOut }];
-        w.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         let part = older(&dir, all.len() as u64, MIB).unwrap();
         let expected = [&first[..], &between, &last].concat();
         assert_eq!(part.from, 0);
@@ -2744,7 +2752,7 @@ mod tests {
         let grown = [&all[..], &more].concat();
         let mut o = open("a", 0, all.len() as u64, &more);
         o.marks = vec![Mark { at: all.len() as u64, kind: MarkKind::Line }];
-        next.save(&Snapshot { open: vec![o], past: vec![] }).unwrap();
+        next.save(&Snapshot { groups: vec![], open: vec![o], past: vec![] }).unwrap();
         let marks = fs::read(dir.history("open-a.marks")).unwrap();
         assert_eq!(marks.chunks_exact(9).filter(|r| r[8] == MarkKind::Break as u8).count(), 2, "one where marks were lost, one where the writer began");
         let part = older(&dir, grown.len() as u64, MIB).unwrap();
@@ -2759,7 +2767,7 @@ mod tests {
         let all = lines(600 * 1024, "plain");
         let (mut w, _) = writer(&dir);
         let on_file = 400 * 1024;
-        w.save(&Snapshot { open: vec![open("a", 0, 0, &all[..on_file])], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, &all[..on_file])], past: vec![] }).unwrap();
         let history = history_dir(&dir.store());
         let before = all.len() as u64;
         // Memory holds from 350 KiB on: the two overlap.
@@ -2784,9 +2792,9 @@ mod tests {
         let dir = TempDir::new();
         let (mut w, resync) = writer(&dir);
         // The first save of the tab: 0..5. It waits.
-        let waiting = Snapshot { open: vec![open("a", 0, 0, b"01234")], past: vec![] };
+        let waiting = Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"01234")], past: vec![] };
         // The next: 5..10. Memory keeps 8..10 by now.
-        let mut next = Snapshot { open: vec![open("a", 8, 5, b"56789")], past: vec![] };
+        let mut next = Snapshot { groups: vec![], open: vec![open("a", 8, 5, b"56789")], past: vec![] };
         assert_eq!(next.take_over(&waiting), 0);
         assert_eq!((next.open[0].from, next.open[0].start, next.open[0].bytes.as_slice()), (0, 8, &b"0123456789"[..]));
         w.save(&next).unwrap();
@@ -2796,7 +2804,7 @@ mod tests {
         let read = dir.read();
         assert_eq!((read.plan.sessions[0].scrollback.as_slice(), read.on_disk[0].start), (&b"89"[..], 8));
         // And the one after it is appended.
-        w.save(&Snapshot { open: vec![open("a", 9, 10, b"ab")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 9, 10, b"ab")], past: vec![] }).unwrap();
         assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789ab"[..]);
         assert_eq!(resync.load(Ordering::Acquire), 0);
     }
@@ -2808,14 +2816,14 @@ mod tests {
     fn a_first_save_that_brings_more_than_memory_keeps_is_written() {
         let dir = TempDir::new();
         let (mut w, resync) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 6, 0, b"0123456789")], past: vec![] }).unwrap();
         assert_eq!(resync.load(Ordering::Acquire), 0, "the save was asked for again");
         assert_eq!(fs::read(dir.history("open-a.log")).unwrap()[16..], b"0123456789"[..]);
         let read = dir.read();
         assert_eq!((read.plan.sessions[0].scrollback.as_slice(), read.on_disk[0].start), (&b"6789"[..], 6));
         // With no file, bytes that begin behind what memory keeps are
         // not all there is: everything is asked for.
-        w.save(&Snapshot { open: vec![open("b", 2, 5, b"567")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("b", 2, 5, b"567")], past: vec![] }).unwrap();
         assert_eq!(resync.load(Ordering::Acquire), 1);
         assert!(!dir.history("open-b.log").exists());
     }
@@ -2847,7 +2855,7 @@ mod tests {
         let at = |line: u64| line * 16;
         // 1 MiB with room: all of it is in the file.
         let all = numbered(0, 4 * K);
-        w.save(&Snapshot { open: vec![open("a", at(3 * K), 0, &all)], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", at(3 * K), 0, &all)], past: vec![] }).unwrap();
         assert!(!valve.stopped() && body(&dir, "open-a.log") == all);
 
         // The disk gets short: the next save keeps the whole history as
@@ -2856,7 +2864,7 @@ mod tests {
         let mut end = 4 * K;
         let step = |w: &mut Writer, end: &mut u64| {
             let more = numbered(*end, K);
-            w.save(&Snapshot { open: vec![open("a", at(*end), at(*end), &more)], past: vec![] }).unwrap();
+            w.save(&Snapshot { groups: vec![], open: vec![open("a", at(*end), at(*end), &more)], past: vec![] }).unwrap();
             *end += K;
         };
         step(&mut w, &mut end);
@@ -2902,7 +2910,7 @@ mod tests {
         let (w, _) = writer(&dir);
         let valve = Arc::new(Valve::default());
         let mut w = w.with_valve(valve.clone(), FreeSpace::new(|_: &Path| None));
-        w.save(&Snapshot { open: vec![open("a", 0, 0, &numbered(0, 1 << 16))], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, &numbered(0, 1 << 16))], past: vec![] }).unwrap();
         assert!(!valve.stopped() && dir.names() == ["open-a.log"]);
         assert!(free_space(&dir.0).is_some_and(|free| free > 0), "this volume says its room");
     }
@@ -2917,10 +2925,10 @@ mod tests {
         let (mut w, free, _) = writer_with_room(&dir, EASED_FROM);
         let at = |line: u64| line * 16;
         let all = numbered(0, 12 * K);
-        w.save(&Snapshot { open: vec![open("a", at(3 * K), 0, &all[..at(4 * K) as usize])], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", at(3 * K), 0, &all[..at(4 * K) as usize])], past: vec![] }).unwrap();
         free.store(0, Ordering::Release);
         for k in 4..12 {
-            w.save(&Snapshot { open: vec![open("a", at(k * K), at(k * K), &all[at(k * K) as usize..at((k + 1) * K) as usize])], past: vec![] }).unwrap();
+            w.save(&Snapshot { groups: vec![], open: vec![open("a", at(k * K), at(k * K), &all[at(k * K) as usize..at((k + 1) * K) as usize])], past: vec![] }).unwrap();
         }
         let origin = fs::read(dir.history("open-a.log")).unwrap()[8..16].try_into().map(u64::from_le_bytes).unwrap();
         assert!(origin > at(4 * K), "a stretch was let go: {origin}");
@@ -2969,9 +2977,9 @@ mod tests {
         let (mut w, resync) = writer(&dir);
         let mut first = open("b", 6, 0, b"0123456789");
         first.marks = vec![Mark { at: 4, kind: MarkKind::Line }];
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"aaa"), first], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"aaa"), first], past: vec![] }).unwrap();
         // Closed: 10..13 was not saved yet; memory held 8..13.
-        let snapshot = Snapshot { open: vec![open("a", 0, 3, b"")], past: vec![closed("b", open("b", 8, 10, b"abc"), b"89abc")] };
+        let snapshot = Snapshot { groups: vec![], open: vec![open("a", 0, 3, b"")], past: vec![closed("b", open("b", 8, 10, b"abc"), b"89abc")] };
         w.save(&snapshot).unwrap();
         assert_eq!(body(&dir, "past-b.log"), b"0123456789abc");
         assert_eq!(fs::read(dir.history("past-b.marks")).unwrap().len(), 9, "the marks go with the history");
@@ -2991,7 +2999,7 @@ mod tests {
         assert_eq!(body(&dir, "past-b.log"), b"0123456789abc");
         assert_eq!(dir.read().plan.past[0].on_disk, p.on_disk);
         // After a restart the record says where its history is.
-        let restarted = Snapshot { open: vec![open("a", 0, 3, b"")], past: vec![Arc::new(PastRecord { scrollback: Vec::new(), on_disk: p.on_disk.clone(), ..(*past("b", b"")).clone() })] };
+        let restarted = Snapshot { groups: vec![], open: vec![open("a", 0, 3, b"")], past: vec![Arc::new(PastRecord { scrollback: Vec::new(), on_disk: p.on_disk.clone(), ..(*past("b", b"")).clone() })] };
         let (mut w, _) = writer(&dir);
         w.save(&restarted).unwrap();
         w.save(&restarted).unwrap();
@@ -3008,7 +3016,7 @@ mod tests {
     fn a_closed_tab_whose_last_save_does_not_fit_keeps_what_there_is() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        let snapshot = Snapshot { open: vec![], past: vec![closed("b", open("b", 8, 10, b"abc"), b"89abc")] };
+        let snapshot = Snapshot { groups: vec![], open: vec![], past: vec![closed("b", open("b", 8, 10, b"abc"), b"89abc")] };
         w.save(&snapshot).unwrap();
         assert_eq!(body(&dir, "past-b.log"), b"89abc");
         let read = dir.read();
@@ -3017,7 +3025,7 @@ mod tests {
 
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("b", 0, 0, b"0123")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("b", 0, 0, b"0123")], past: vec![] }).unwrap();
         for _ in 0..4 {
             w.save(&snapshot).unwrap();
         }
@@ -3031,13 +3039,13 @@ mod tests {
     fn a_reopened_sessions_history_file_goes_on_as_the_tabs() {
         let dir = TempDir::new();
         let (mut w, resync) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("b", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("b", 6, 0, b"0123456789")], past: vec![] }).unwrap();
         let past_b = closed("b", open("b", 8, 10, b"abc"), b"89abc");
-        w.save(&Snapshot { open: vec![], past: vec![past_b.clone()] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![], past: vec![past_b.clone()] }).unwrap();
         // Opened again as `n`: the marker and the new shell's output.
         let mut n = open("n", 8, 13, b"[reopened]$ ");
         n.adopt = Some(Arc::new(Adopt { past_id: "b".into(), closed: None }));
-        let saved = w.save(&Snapshot { open: vec![n.clone()], past: vec![] }).unwrap();
+        let saved = w.save(&Snapshot { groups: vec![], open: vec![n.clone()], past: vec![] }).unwrap();
         assert_eq!(body(&dir, "open-n.log"), b"0123456789abc[reopened]$ ");
         assert_eq!((saved.appended, saved.appended_bytes, saved.rewritten), (1, 12, 0));
         let read = dir.read();
@@ -3045,7 +3053,7 @@ mod tests {
         let mut more = open("n", 8, 25, b"ls\r\n");
         more.adopt = n.adopt.clone();
         for _ in 0..3 {
-            w.save(&Snapshot { open: vec![more.clone()], past: vec![] }).unwrap();
+            w.save(&Snapshot { groups: vec![], open: vec![more.clone()], past: vec![] }).unwrap();
         }
         assert_eq!(dir.names(), ["open-n.log"]);
         assert_eq!(body(&dir, "open-n.log"), b"0123456789abc[reopened]$ ls\r\n");
@@ -3059,13 +3067,13 @@ mod tests {
     fn a_session_reopened_before_its_close_was_saved_loses_nothing() {
         let dir = TempDir::new();
         let (mut w, resync) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("b", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("b", 6, 0, b"0123456789")], past: vec![] }).unwrap();
         let last = open("b", 8, 10, b"abc");
         // The close's save waits; the reopen's takes it over.
-        let waiting = Snapshot { open: vec![], past: vec![closed("b", last.clone(), b"89abc")] };
+        let waiting = Snapshot { groups: vec![], open: vec![], past: vec![closed("b", last.clone(), b"89abc")] };
         let mut n = open("n", 8, 13, b"[reopened]");
         n.adopt = Some(Arc::new(Adopt { past_id: "b".into(), closed: Some(Closed { last, disk_from: 0 }) }));
-        let mut next = Snapshot { open: vec![n], past: vec![] };
+        let mut next = Snapshot { groups: vec![], open: vec![n], past: vec![] };
         assert_eq!(next.take_over(&waiting), 0);
         w.save(&next).unwrap();
         assert_eq!(body(&dir, "open-n.log"), b"0123456789abc[reopened]");
@@ -3101,7 +3109,7 @@ mod tests {
     fn a_whole_history_is_the_file_and_what_memory_holds_behind_it() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 6, 0, b"0123456789")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 6, 0, b"0123456789")], past: vec![] }).unwrap();
         assert_eq!(whole(Some(&dir), (6, b"6789abc")).unwrap(), "0123456789abc");
         assert_eq!(whole(Some(&dir), (10, b"abc")).unwrap(), "0123456789abc");
         assert_eq!(whole(Some(&dir), (8, b"89")).unwrap(), "0123456789");
@@ -3109,7 +3117,7 @@ mod tests {
         assert!(matches!(whole(Some(&dir), (12, b"cd")), Err(OlderError::NotYet)));
         // A large one comes in pieces, and a reader that stops is not read to.
         let big = lines(700 * 1024, "plain");
-        w.save(&Snapshot { open: vec![open("b", 0, 0, &big)], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("b", 0, 0, &big)], past: vec![] }).unwrap();
         let (mut parts, mut got) = (0, Vec::new());
         read_whole(Some(&history_dir(&dir.store())), "b", (big.len() as u64, &[]), |part| {
             let Whole::Bytes(_, bytes) = part else { panic!("a gap") };
@@ -3146,10 +3154,10 @@ mod tests {
     fn a_whole_history_begins_with_its_earlier_pieces_and_says_the_gaps() {
         let dir = TempDir::new();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"0123")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"0123")], past: vec![] }).unwrap();
         // 4..10 was never brought: what comes begins at 10.
-        w.save(&Snapshot { open: vec![open("a", 10, 10, b"abcd")], past: vec![] }).unwrap();
-        w.save(&Snapshot { open: vec![open("a", 20, 20, b"UVW")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 10, 10, b"abcd")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 20, 20, b"UVW")], past: vec![] }).unwrap();
         assert_eq!(dir.names(), ["open-a.0-4.log", "open-a.10-14.log", "open-a.log"]);
         assert_eq!(whole(Some(&dir), (21, b"VWXYZ")).unwrap(), "0123<6>abcd<6>UVWXYZ");
     }
@@ -3198,7 +3206,7 @@ mod tests {
         let dir = TempDir::new();
         fs::write(dir.store(), b"{}").unwrap();
         let (mut w, _) = writer(&dir);
-        w.save(&Snapshot { open: vec![open("a", 0, 0, b"aaa")], past: vec![] }).unwrap();
+        w.save(&Snapshot { groups: vec![], open: vec![open("a", 0, 0, b"aaa")], past: vec![] }).unwrap();
         set_aside(&dir.store(), "2026-12-09T01-02-03-045Z");
         assert!(!index_path(&dir.store()).exists() && !history_dir(&dir.store()).exists());
         assert!(dir.0.join("sessions.index.json.stale-2026-12-09T01-02-03-045Z").exists());

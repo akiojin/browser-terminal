@@ -340,6 +340,8 @@ pub struct StoreReading {
     /// Not so for a store written before tabs could be moved: its
     /// sessions are listed as such a version listed them, by `created_at`.
     pub tab_order: bool,
+    /// The groups of tabs the store names (none in format 1).
+    pub groups: Vec<crate::tabs::Group>,
     /// History files the index names that could not be used.
     pub problems: Vec<String>,
 }
@@ -390,6 +392,7 @@ pub fn read_store(path: &Path) -> StoreReading {
         one: read.migrated_from,
         split_set_aside: false,
         tab_order: read.tab_order,
+        groups: read.groups,
         problems: read.problems,
     };
     let index_failure = |failure: IndexFailure| match failure {
@@ -457,6 +460,7 @@ fn read_one(path: &Path) -> StoreReading {
         split_set_aside: false,
         // (A store of format 1 does not say the order of the tabs.)
         tab_order: false,
+        groups: Vec::new(),
         problems: Vec::new(),
     };
     match load_detailed(path) {

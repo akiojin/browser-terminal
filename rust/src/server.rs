@@ -369,6 +369,17 @@ fn path_id(path: &str, prefix: &str, suffix: &str) -> Option<String> {
     crate::osc7::percent_decode(raw).filter(|id| !id.is_empty())
 }
 
+/// The answer to a change of the row of tabs that was not made.
+fn row_refused(why: MoveError) -> Response {
+    match why {
+        MoveError::NoSuchTab | MoveError::NoSuchGroup => empty(StatusCode::NOT_FOUND),
+        MoveError::NoSuchPlace => send_json(StatusCode::CONFLICT, &json!({ "error": "the tab to move in front of is not there" })),
+        MoveError::Conflict => send_json(StatusCode::CONFLICT, &json!({ "error": "that place is not in that group" })),
+        MoveError::Invalid => empty(StatusCode::BAD_REQUEST),
+        MoveError::Updating => updating(),
+    }
+}
+
 /// `/sessions/<id>` → the decoded id.
 fn session_path_id(path: &str) -> Option<String> {
     path_id(path, "/sessions/", "")
@@ -517,11 +528,87 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => return empty(StatusCode::BAD_REQUEST),
             };
-            return match state.coordinator.move_tab(id, before).await {
+            // `group` (BT-003 FR-65): the group the tab is to be in —
+            // null: none. Not said (a caller that knows no groups): the
+            // group the place lies inside of.
+            let into = match body.get("group") {
+                None => crate::tabs::Into::AsPlaced,
+                Some(Value::Null) => crate::tabs::Into::None,
+                Some(Value::String(s)) => crate::tabs::Into::Group(s.clone()),
+                Some(_) => return empty(StatusCode::BAD_REQUEST),
+            };
+            return match state.coordinator.move_tab(id, before, into).await {
                 Ok(list) => send_json(StatusCode::OK, &list),
-                Err(MoveError::NoSuchTab) => empty(StatusCode::NOT_FOUND),
-                Err(MoveError::NoSuchPlace) => send_json(StatusCode::CONFLICT, &json!({ "error": "the tab to move in front of is not there" })),
-                Err(MoveError::Updating) => updating(),
+                Err(why) => row_refused(why),
+            };
+        }
+    }
+
+    // The groups of tabs (BT-003 FR-63 to FR-65; UI-facing).
+    //   GET    /groups           the groups, in the order of the row
+    //   POST   /groups           {sessions, name?, color?} → the new group
+    //   PATCH  /groups/:id       {name?, color?, collapsed?} → the group
+    //   DELETE /groups/:id       take it apart (its tabs stay open)
+    //   POST   /groups/:id/move  {before} → the list of sessions
+    // 404: no such group (or, creating one, a session without a tab).
+    // 409: the place is gone, or lies inside another group. 400: not a
+    // name, a colour or a list of tabs.
+    if path == "/groups" || path.starts_with("/groups/") {
+        let moved = path_id(&path, "/groups/", "/move");
+        let one = path_id(&path, "/groups/", "");
+        let known = (path == "/groups" && (method == Method::GET || method == Method::POST))
+            || (moved.is_some() && method == Method::POST)
+            || (one.is_some() && (method == Method::PATCH || method == Method::DELETE));
+        if known {
+            if !authed {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            if !state.ready() {
+                return not_ready();
+            }
+            if method == Method::GET {
+                return send_json(StatusCode::OK, &state.coordinator.groups().await);
+            }
+            if method == Method::DELETE {
+                return match state.coordinator.delete_group(one.unwrap_or_default()).await {
+                    Ok(()) => send_json(StatusCode::OK, &json!({ "ok": true })),
+                    Err(why) => row_refused(why),
+                };
+            }
+            let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+            let Some(body) = body.as_object() else { return empty(StatusCode::BAD_REQUEST) };
+            // A string, or not there (null counts as not there).
+            let text = |key: &str| -> Result<Option<String>, ()> {
+                match body.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(()),
+                }
+            };
+            if let Some(id) = moved {
+                let Ok(before) = text("before") else { return empty(StatusCode::BAD_REQUEST) };
+                return match state.coordinator.move_group(id, before).await {
+                    Ok(list) => send_json(StatusCode::OK, &list),
+                    Err(why) => row_refused(why),
+                };
+            }
+            let (Ok(name), Ok(color)) = (text("name"), text("color")) else { return empty(StatusCode::BAD_REQUEST) };
+            if let Some(id) = one {
+                let collapsed = match body.get("collapsed") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => return empty(StatusCode::BAD_REQUEST),
+                };
+                return match state.coordinator.edit_group(id, name, color, collapsed).await {
+                    Ok(group) => send_json(StatusCode::OK, &group),
+                    Err(why) => row_refused(why),
+                };
+            }
+            let sessions: Option<Vec<String>> = body.get("sessions").and_then(Value::as_array).and_then(|list| list.iter().map(|s| s.as_str().map(str::to_string)).collect());
+            let Some(sessions) = sessions else { return empty(StatusCode::BAD_REQUEST) };
+            return match state.coordinator.create_group(name.unwrap_or_default(), color, sessions).await {
+                Ok(group) => send_json(StatusCode::OK, &group),
+                Err(why) => row_refused(why),
             };
         }
     }
@@ -2085,6 +2172,80 @@ mod tests {
         // Not before the restore at start has been executed.
         let starting = test_server(true, false).await;
         assert_eq!(starting.post("/sessions/abc/move", "{}").await.0, 503);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tabs_are_grouped_over_http() {
+        // BT-003 FR-63 to FR-65.
+        let server = test_server(true, true).await;
+        let auth = "Authorization: Bearer t\r\n";
+        for (method, path) in [("GET", "/groups"), ("POST", "/groups"), ("PATCH", "/groups/abc"), ("DELETE", "/groups/abc"), ("POST", "/groups/abc/move")] {
+            assert_eq!(server.status(method, path, "", "{}").await, 401, "{method} {path}: the token first");
+        }
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let info: Value = serde_json::from_str(&server.post("/api/sessions", "{}").await.1).unwrap();
+            ids.push(info["id"].as_str().unwrap().to_string());
+        }
+        let (a, b, c, d) = (ids[0].clone(), ids[1].clone(), ids[2].clone(), ids[3].clone());
+        let listed = |body: &str| -> Vec<String> {
+            let list: Value = serde_json::from_str(body).unwrap();
+            list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(server.get("/groups").await, (200, "[]".to_string()));
+
+        // A new group of two tabs: they stand together where the first stood.
+        let (code, body) = server.post("/groups", &format!(r#"{{"name":" build ","sessions":["{c}","{a}"]}}"#)).await;
+        let group: Value = serde_json::from_str(&body).unwrap();
+        let g = group["id"].as_str().unwrap().to_string();
+        assert_eq!(code, 200);
+        assert_eq!(body, format!(r#"{{"id":"{g}","name":"build","color":"blue","collapsed":false,"sessions":["{a}","{c}"]}}"#));
+        assert_eq!(server.get("/groups").await.1, format!("[{body}]"));
+        assert_eq!(listed(&server.get("/sessions").await.1), [a.clone(), c.clone(), b.clone(), d.clone()]);
+
+        // Its name, its colour, its folding.
+        assert_eq!(server.status("PATCH", &format!("/groups/{g}"), auth, r#"{"name":"api","color":"red","collapsed":true}"#).await, 200);
+        let now: Value = serde_json::from_str(&server.get("/groups").await.1).unwrap();
+        assert_eq!((now[0]["name"].as_str(), now[0]["color"].as_str(), now[0]["collapsed"].as_bool()), (Some("api"), Some("red"), Some(true)));
+        assert_eq!(server.status("PATCH", &format!("/groups/{g}"), auth, r#"{"color":"mauve"}"#).await, 400);
+        assert_eq!(server.status("PATCH", &format!("/groups/{g}"), auth, r#"{"collapsed":"yes"}"#).await, 400);
+        assert_eq!(server.status("PATCH", "/groups/nope", auth, r#"{"name":"n"}"#).await, 404);
+
+        // A tab into the group, and out of it; a place that is not in the
+        // group that is named is refused, and nothing moves.
+        let (code, body) = server.post(&format!("/sessions/{d}/move"), &format!(r#"{{"before":"{c}","group":"{g}"}}"#)).await;
+        assert_eq!((code, listed(&body)), (200, vec![a.clone(), d.clone(), c.clone(), b.clone()]));
+        assert_eq!(server.post(&format!("/sessions/{b}/move"), &format!(r#"{{"before":"{c}","group":null}}"#)).await.0, 409);
+        assert_eq!(server.post(&format!("/sessions/{b}/move"), &format!(r#"{{"before":null,"group":"{g}"}}"#)).await.0, 200, "behind its last tab is in it");
+        assert_eq!(server.post(&format!("/sessions/{b}/move"), r#"{"before":null,"group":"nope"}"#).await.0, 404);
+        assert_eq!(server.post(&format!("/sessions/{b}/move"), r#"{"before":null,"group":7}"#).await.0, 400);
+        let (code, body) = server.post(&format!("/sessions/{d}/move"), r#"{"before":null,"group":null}"#).await;
+        assert_eq!((code, listed(&body)), (200, vec![a.clone(), c.clone(), b.clone(), d.clone()]));
+        let now: Value = serde_json::from_str(&server.get("/groups").await.1).unwrap();
+        assert_eq!(now[0]["sessions"], json!([a, c, b]));
+
+        // The group, whole.
+        let (code, body) = server.post(&format!("/groups/{g}/move"), "{}").await;
+        assert_eq!((code, listed(&body)), (200, vec![d.clone(), a.clone(), c.clone(), b.clone()]));
+        assert_eq!(server.post(&format!("/groups/{g}/move"), r#"{"before":"nope"}"#).await.0, 409);
+        assert_eq!(server.post("/groups/nope/move", "{}").await.0, 404);
+
+        // What cannot be a group.
+        assert_eq!(server.post("/groups", r#"{"sessions":[]}"#).await.0, 400);
+        assert_eq!(server.post("/groups", r#"{"name":"n"}"#).await.0, 400);
+        assert_eq!(server.post("/groups", r#"{"sessions":["nope"]}"#).await.0, 404);
+        assert_eq!(server.post("/groups", &format!(r#"{{"sessions":["{d}"],"color":"mauve"}}"#)).await.0, 400);
+
+        // Taken apart: the tabs are all still there, in no group.
+        assert_eq!(server.status("DELETE", &format!("/groups/{g}"), auth, "").await, 200);
+        assert_eq!(server.status("DELETE", &format!("/groups/{g}"), auth, "").await, 404);
+        assert_eq!(server.get("/groups").await.1, "[]");
+        assert_eq!(listed(&server.get("/sessions").await.1), [d, a, c, b]);
+
+        // Not before the restore at start has been executed.
+        let starting = test_server(true, false).await;
+        assert_eq!(starting.get("/groups").await.0, 503);
+        assert_eq!(starting.post("/groups", "{}").await.0, 503);
     }
 
     #[tokio::test]
