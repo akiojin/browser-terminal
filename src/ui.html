@@ -135,6 +135,40 @@
   #tabmark { position: fixed; z-index: 30; width: 3px; margin-left: -1.5px; border-radius: 2px;
              background: var(--accent); pointer-events: none; }
   #tabmark[hidden] { display: none; }
+  /* Groups of tabs (Issue #169): a label in front of the group's tabs, in
+     the group's colour, and a line of that colour under each of them. A
+     folded group is its label alone. */
+  .tgroup { flex: none; align-self: center; display: inline-flex; align-items: center; gap: 5px;
+            max-width: 22ch; margin: 0 1px 3px 5px; padding: 2px 8px; border-radius: 6px;
+            font-size: 11.5px; font-weight: 600; line-height: 1.35; cursor: pointer;
+            background: var(--gcolor); color: #0d1117; border: 1px solid transparent;
+            user-select: none; -webkit-user-select: none; }
+  .tgroup:first-child { margin-left: 0; }
+  .tgroup .tgname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tgroup.unnamed:not(.collapsed):not(.renaming) { padding: 0; width: 14px; height: 14px; border-radius: 50%; }
+  .tgroup .tgcount { flex: none; font-variant-numeric: tabular-nums; opacity: 0.75; }
+  .tgroup.collapsed { background: transparent; color: var(--gcolor); border-color: var(--gcolor); }
+  .tgroup.collapsed.holds-active { box-shadow: 0 0 0 2px var(--accent); }
+  .tgroup:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .tgroup.moving { opacity: 0.45; }
+  .tgroup.renaming { padding: 1px 3px; background: transparent; border-color: var(--gcolor); }
+  .tgroup .tginput { width: 14ch; font-size: 11.5px; line-height: 1.3; padding: 0 4px; border-radius: 4px;
+                     background: var(--bg); }
+  .tab.grouped { box-shadow: inset 0 -2px 0 var(--gcolor), inset 0 2px 3px rgba(0, 0, 0, 0.45); }
+  .tab.grouped.active { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--gcolor); }
+  /* The menu of a tab or of a group's label (right-click; Shift+F10). */
+  #tabmenu { position: fixed; z-index: 40; min-width: 190px; max-width: 320px; padding: 4px;
+             background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+             box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); display: flex; flex-direction: column; gap: 1px; }
+  #tabmenu[hidden] { display: none; }
+  #tabmenu button.tmitem { text-align: left; border: 0; background: transparent; color: inherit; font-size: 12.5px;
+                           padding: 6px 10px; border-radius: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #tabmenu button.tmitem:hover, #tabmenu button.tmitem:focus-visible { background: var(--tab-sunk-hover); outline: none; }
+  #tabmenu .tmcolors { display: flex; gap: 6px; padding: 6px 10px; }
+  #tabmenu .tmcolors button { width: 16px; height: 16px; padding: 0; border-radius: 50%; border: 2px solid transparent;
+                              background: var(--gcolor); }
+  #tabmenu .tmcolors button[aria-checked="true"] { border-color: var(--text); }
+  #tabmenu .tmcolors button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   #past[hidden] { display: none; }
   #past { flex: none; }
   /* Past sessions: closed tabs, kept until reopened or deleted. */
@@ -4048,7 +4082,7 @@ function headerControlFocused() {
   const ae = document.activeElement;
   if (!ae || ae === ime) return false;
   return ae.tagName === "SELECT" || ae.tagName === "INPUT" || ae.tagName === "BUTTON" ||
-    !!(ae.closest && ae.closest('[role="tab"]'));
+    !!(ae.closest && ae.closest('[role="tab"], .tgroup, #tabmenu'));
 }
 // Counts the attaches (and the moves to "no session"): work that waited
 // on the server compares it to see whether the user has moved on.
@@ -4774,6 +4808,9 @@ const pastListEl = document.getElementById("pastlist");
 const pastNoteEl = document.getElementById("pastnote");
 const pastErrEl = document.getElementById("pasterr");
 let sessionList = [];      // the last list /sessions answered
+let groupList = [];        // the groups of tabs, as /groups answered last (Issue #169)
+let groupsOff = false;     // the server has no groups (an older one)
+let groupRename = null;    // the group whose name is being typed: { id, input, was }
 let pastSupported = null;  // the server keeps past sessions: null until known
 let pastList = [];         // the last list /past-sessions answered
 let pastRetentionDays = 0;  // how long the server keeps a past session
@@ -4823,7 +4860,13 @@ function renderTabs() {
     endRename(false);
     return;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id)])]);
+  // (So does the label of a group whose name is being typed.)
+  if (groupRename) {
+    if (groupList.some((g) => g.id === groupRename.id)) return;
+    groupRename = null;
+  }
+  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id)]),
+    groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) return;
   tabsSignature = signature;
   // The rebuild replaces the focused element: remember which tab (or
@@ -4832,18 +4875,31 @@ function renderTabs() {
   const focusedTab = focused && focused.closest(".tab");
   const focusedId = focusedTab ? focusedTab.dataset.id : null;
   const focusedClose = !!(focused && focused.classList.contains("tclose"));
+  const focusedChip = focused && focused.closest(".tgroup");
+  const focusedGroup = focusedChip ? focusedChip.dataset.group : null;
   tabsEl.textContent = "";
   let activeEl = null;
   // One tab stop for the whole strip (the arrow keys move between tabs):
   // the active tab, or the first one while no session is attached.
   const stopId = sessionList.some((s) => s.id === sessionId) ? sessionId : (sessionList[0] && sessionList[0].id);
+  let shownGroup = null; // the group whose label was put out last
   for (const s of sessionList) {
+    // A group: its label, then its tabs — or, folded, its label alone.
+    const group = groupOf(s.id);
+    if (group && group !== shownGroup) tabsEl.appendChild(groupChip(group));
+    shownGroup = group;
+    if (group && group.collapsed) continue;
     const label = sessionOptionLabel(s);
     const active = s.id === sessionId;
     const tab = document.createElement("div");
     const closing = closingTabs.has(s.id);
+    const moving = tabDrag && tabDrag.active && (tabDrag.group ? !!group && group.id === tabDrag.group : tabDrag.id === s.id);
     tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited") + (closing ? " closing" : "")
-      + (tabDrag && tabDrag.active && tabDrag.id === s.id ? " moving" : "");
+      + (moving ? " moving" : "") + (group ? " grouped" : "");
+    if (group) {
+      tab.dataset.group = group.id;
+      tab.style.setProperty("--gcolor", groupColor(group));
+    }
     if (closing) tab.setAttribute("aria-busy", "true");
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", active ? "true" : "false");
@@ -4883,10 +4939,12 @@ function renderTabs() {
   }
   // (Not under a drag: the row is where the drag has scrolled it to.)
   if (activeEl && !(tabDrag && tabDrag.active)) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  // (The one tab stop, when the tab that would be it is folded away.)
+  if (!tabsEl.querySelector('[tabindex="0"]') && tabsEl.firstElementChild) tabsEl.firstElementChild.tabIndex = 0;
   tabsRebuiltUnderDrag();
   if (focused) {
-    const again = focusedId ? tabElement(focusedId) : null;
-    const target = again ? (focusedClose ? again.querySelector(".tclose") : again) : (activeEl || tabsEl.querySelector(".tab"));
+    const again = focusedId ? tabElement(focusedId) : focusedGroup ? chipElement(focusedGroup) : null;
+    const target = again ? (focusedClose ? again.querySelector(".tclose") : again) : (activeEl || tabsEl.querySelector(".tab, .tgroup"));
     if (target) target.focus({ preventScroll: true });
     else ime.focus({ preventScroll: true }); // no tab is left
   }
@@ -4894,6 +4952,47 @@ function renderTabs() {
 function tabElement(id) {
   for (const el of tabsEl.querySelectorAll(".tab")) if (el.dataset.id === id) return el;
   return null;
+}
+// The colours a group can have (the server's names for them).
+const GROUP_COLORS = { blue: "#8ab4f8", green: "#81c995", yellow: "#fdd663", orange: "#fcad70",
+                       red: "#f28b82", pink: "#ff8bcb", purple: "#c58af9", grey: "#9aa0a6" };
+function groupColor(group) { return GROUP_COLORS[group.color] || GROUP_COLORS.blue; }
+function groupOf(id) {
+  // The group the tab of the session `id` is in.
+  for (const g of groupList) if (g.sessions.includes(id)) return g;
+  return null;
+}
+function groupById(id) { return groupList.find((g) => g.id === id) || null; }
+function groupSaid(group) { return group.name || "the " + group.color + " group"; }
+function chipElement(id) {
+  for (const el of tabsEl.querySelectorAll(".tgroup")) if (el.dataset.group === id) return el;
+  return null;
+}
+function groupChip(group) {
+  // The label of a group: in front of its tabs, or — folded — in their place.
+  const el = document.createElement("div");
+  const n = group.sessions.length;
+  const moving = tabDrag && tabDrag.active && tabDrag.group === group.id;
+  el.className = "tgroup" + (group.collapsed ? " collapsed" : "") + (group.name ? "" : " unnamed")
+    + (group.collapsed && group.sessions.includes(sessionId) ? " holds-active" : "") + (moving ? " moving" : "");
+  el.dataset.group = group.id;
+  el.style.setProperty("--gcolor", groupColor(group));
+  el.setAttribute("role", "button");
+  el.setAttribute("aria-expanded", group.collapsed ? "false" : "true");
+  el.setAttribute("aria-label", "Group " + groupSaid(group) + ", " + n + (n === 1 ? " tab" : " tabs") + (group.collapsed ? ", collapsed" : ""));
+  el.tabIndex = -1;
+  el.title = (group.name || "Group") + " (" + n + (n === 1 ? " tab" : " tabs") + "): click to " + (group.collapsed ? "expand" : "collapse") + ", right-click for more";
+  const nameEl = document.createElement("span");
+  nameEl.className = "tgname";
+  nameEl.textContent = group.name;
+  el.appendChild(nameEl);
+  if (group.collapsed) {
+    const countEl = document.createElement("span");
+    countEl.className = "tgcount";
+    countEl.textContent = String(n);
+    el.appendChild(countEl);
+  }
+  return el;
 }
 function switchToSession(id) {
   if (!id || id === sessionId) return;
@@ -5033,19 +5132,47 @@ document.body.appendChild(tabMark);
 
 function tabDragPlace() {
   // Where the dragged tab would go, and the mark there.
+  //
+  // With groups (Issue #169) the place also says the group: between two
+  // tabs of a group it is that group; at an end of a group it is the group
+  // while the pointer is still over the group's last tab (or past the
+  // middle of its label), and no group once it is past. A group that is
+  // dragged (by its label) goes between the others, never into one.
   if (!tabDrag || !tabDrag.active) return;
-  const tabs = Array.from(tabsEl.querySelectorAll(".tab"));
+  const els = Array.from(tabsEl.children).filter((el) => el.classList.contains("tab") || el.classList.contains("tgroup"));
+  const boxes = els.map((el) => el.getBoundingClientRect());
   const row = tabsEl.getBoundingClientRect();
-  let before = null, at = null;
-  for (const el of tabs) {
-    const box = el.getBoundingClientRect();
-    if (tabDrag.x < box.left + box.width / 2) { before = el.dataset.id; at = box.left - 1; break; }
+  const x = tabDrag.x;
+  const isChip = (i) => els[i].classList.contains("tgroup");
+  const groupAt = (i) => (i >= 0 && i < els.length ? els[i].dataset.group || null : null);
+  let i = boxes.findIndex((box) => x < box.left + box.width / 2);
+  if (i < 0) i = els.length;
+  let into = null;
+  if (tabDrag.group) {
+    const g = groupAt(i);
+    if (g && g !== tabDrag.group && !isChip(i)) {
+      // Over the tabs of another group: to the nearer end of it.
+      let a = i, z = i;
+      while (a > 0 && groupAt(a - 1) === g) a--;
+      while (z < els.length && groupAt(z) === g) z++;
+      i = x < (boxes[a].left + boxes[z - 1].right) / 2 ? a : z;
+    }
+  } else if (i < els.length && !isChip(i) && groupAt(i)) {
+    into = groupAt(i);
+  } else if (i > 0 && !isChip(i - 1) && groupAt(i - 1) && x <= boxes[i - 1].right) {
+    into = groupAt(i - 1);
   }
-  if (at === null) {
-    const last = tabs[tabs.length - 1];
-    at = last ? last.getBoundingClientRect().right + 1 : row.left;
+  // In front of a group is in front of its first tab (shown or folded away).
+  let before = null;
+  if (i < els.length) {
+    const g = isChip(i) ? groupById(els[i].dataset.group) : null;
+    before = isChip(i) ? (g && g.sessions[0]) || null : els[i].dataset.id;
   }
+  const at = i < els.length ? boxes[i].left - 1 : els.length ? boxes[els.length - 1].right + 1 : row.left;
   tabDrag.before = before;
+  tabDrag.into = into;
+  const intoGroup = into ? groupById(into) : null;
+  tabMark.style.background = intoGroup ? groupColor(intoGroup) : "";
   // (Within the part of the row that shows.)
   tabMark.style.left = Math.max(row.left + 1, Math.min(row.right - 1, at)) + "px";
   tabMark.style.top = (row.top + 3) + "px";
@@ -5072,7 +5199,7 @@ function tabDragEnd() {
   if (tabDragFrame) { cancelAnimationFrame(tabDragFrame); tabDragFrame = 0; }
   tabMark.hidden = true;
   tabsEl.classList.remove("dragging");
-  for (const el of tabsEl.querySelectorAll(".tab.moving")) el.classList.remove("moving");
+  for (const el of tabsEl.querySelectorAll(".moving")) el.classList.remove("moving");
   if (tabDrag && tabDrag.active) {
     try { tabsEl.releasePointerCapture(tabDrag.pointer); } catch (e) { /* not held */ }
   }
@@ -5088,26 +5215,39 @@ function tabDragGiveUp() {
 function tabsRebuiltUnderDrag() {
   // The row was built again (the list changed) while a tab is pressed.
   if (!tabDrag || tabDrag.over) return;
-  if (!sessionList.some((s) => s.id === tabDrag.id) || closingTabs.has(tabDrag.id)) { tabDragGiveUp(); return; }
+  // (A dragged group that was taken apart meanwhile is given up too.)
+  const gone = tabDrag.group ? !groupById(tabDrag.group) : !sessionList.some((s) => s.id === tabDrag.id) || closingTabs.has(tabDrag.id);
+  if (gone) { tabDragGiveUp(); return; }
   if (tabDrag.active) tabDragPlace();
 }
 tabsEl.addEventListener("pointerdown", (ev) => {
-  if (ev.button !== 0 || ev.pointerType === "touch" || tabDrag || tabMoveOff) return;
+  if (ev.button !== 0 || ev.pointerType === "touch" || tabDrag || tabMoveOff || renaming || groupRename) return;
+  // The label of a group: the group is dragged, all of it.
+  const chip = ev.target.closest(".tgroup");
+  if (chip) {
+    tabDrag = { id: null, group: chip.dataset.group, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, active: false, over: false, before: null, into: null };
+    return;
+  }
   const tab = ev.target.closest(".tab");
-  if (!tab || renaming || ev.target.closest(".tclose") || closingTabs.has(tab.dataset.id)) return;
-  tabDrag = { id: tab.dataset.id, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, active: false, over: false, before: null };
+  if (!tab || ev.target.closest(".tclose") || closingTabs.has(tab.dataset.id)) return;
+  tabDrag = { id: tab.dataset.id, group: null, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, active: false, over: false, before: null, into: null };
 });
 window.addEventListener("pointermove", (ev) => {
   if (!tabDrag || tabDrag.over || ev.pointerId !== tabDrag.pointer) return;
   tabDrag.x = ev.clientX;
   if (!tabDrag.active) {
     if (Math.abs(ev.clientX - tabDrag.x0) < TAB_DRAG_PX) return;
-    if (renaming || !tabElement(tabDrag.id)) { tabDrag = null; return; }
+    const held = tabDrag.group ? chipElement(tabDrag.group) : tabElement(tabDrag.id);
+    if (renaming || groupRename || !held) { tabDrag = null; return; }
     tabDrag.active = true;
+    closeTabMenu(false);
     // From here on the moves come here wherever the pointer is.
     try { tabsEl.setPointerCapture(tabDrag.pointer); } catch (e) { /* the pointer is gone */ }
     tabsEl.classList.add("dragging");
-    tabElement(tabDrag.id).classList.add("moving");
+    held.classList.add("moving");
+    if (tabDrag.group) {
+      for (const el of tabsEl.querySelectorAll(".tab")) if (el.dataset.group === tabDrag.group) el.classList.add("moving");
+    }
     tabDragFrame = requestAnimationFrame(tabDragScroll);
   }
   ev.preventDefault();
@@ -5129,7 +5269,8 @@ window.addEventListener("pointerup", (ev) => {
   tabDragPlace();
   tabDragEnd();
   tabDrag = null;
-  moveTab(drag.id, drag.before);
+  if (drag.group) moveGroup(drag.group, drag.before);
+  else moveTab(drag.id, drag.before, drag.into);
 });
 window.addEventListener("pointercancel", (ev) => {
   if (!tabDrag || ev.pointerId !== tabDrag.pointer) return;
@@ -5146,52 +5287,330 @@ window.addEventListener("keydown", (ev) => {
 }, true);
 tabsEl.addEventListener("scroll", () => { if (tabDrag && tabDrag.active) tabDragPlace(); });
 
-async function moveTab(id, before) {
-  // Move the tab of `id` to in front of the tab of `before` (null: to
-  // the end). Shown at once; the server's answer is the order that stays.
-  const from = sessionList.findIndex((s) => s.id === id);
-  if (from < 0 || before === id || tabMoveOff) return;
-  const rest = sessionList.filter((s) => s.id !== id);
-  const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
-  if (to < 0 || to === from) return; // the place is gone, or it is there already
-  rest.splice(to, 0, sessionList[from]);
-  sessionList = rest;
-  // (An answer to a list request made before this is the order before it.)
-  const seq = ++sessionListSeq;
-  sessionListShown = seq;
-  renderTabs();
-  let why = "", notFound = false;
+async function rowRequest(method, path, body, what, tail) {
+  // A change of the row asked of the server: → { ok, status, data }. One
+  // the server could not be asked, or would not hear, is said in the error
+  // bar. 404 and 409 are not: the row is not the one that was shown (a tab
+  // was closed, a group taken apart meanwhile), and it shows what there is.
+  let why = "", status = 0;
   try {
-    const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + "/move" + authQuery(), {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ before }),
-    });
+    const options = { method, headers: { "Content-Type": "application/json" } };
+    if (body !== undefined) options.body = JSON.stringify(body);
+    const res = await fetchWithin(path + authQuery(), options);
+    status = res.status;
     if (res.ok) {
-      const list = await res.json();
-      if (seq >= sessionListShown && Array.isArray(list)) {
-        sessionList = list.filter((s) => s && s.id);
-        renderTabs();
-      }
-      return;
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* no body to read */ }
+      return { ok: true, status, data };
     }
-    // 404, 409: the tabs are not the ones that were shown (one was closed
-    // meanwhile). Nothing to say: the row shows what there is.
-    notFound = res.status === 404;
-    if (res.status !== 404 && res.status !== 409) {
-      why =res.status === 503 ? "the server is starting or being updated (503)" : "the server answered " + res.status;
+    if (status !== 404 && status !== 409) {
+      why = status === 503 ? "the server is starting or being updated (503)" : "the server answered " + status;
     }
   } catch (e) {
     why = e && e.name === "AbortError" ? "the server did not answer" : "the server could not be reached";
   }
-  if (why) applyErrorBar("Could not move the tab: " + why + ". The tabs are in the order they were.");
-  // Not moved: the order the server has.
-  const answered = await refreshSessions();
-  // 404 for a tab the server still lists: a server that moves no tabs
-  // (one before BT-003 FR-60). Its tabs are not dragged from here on.
-  if (notFound && answered && sessionList.some((s) => s.id === id)) tabMoveOff = true;
+  if (why) applyErrorBar("Could not " + what + ": " + why + "." + (tail ? " " + tail : ""));
+  return { ok: false, status, data: null };
 }
+function rowText() { return JSON.stringify([sessionList.map((s) => s.id), groupList.map((g) => [g.id, g.sessions])]); }
+function showRow(sessions, groups) {
+  // Shown at once; the server's answer is the row that stays. (An answer
+  // to a list request made before this is the row before it.)
+  sessionList = sessions;
+  groupList = groups;
+  sessionListShown = ++sessionListSeq;
+  renderTabs();
+}
+
+async function moveTab(id, before, into) {
+  // Move the tab of `id` to in front of the tab of `before` (null: to
+  // the end), into the group `into` (null: into none).
+  into = into || null;
+  const from = sessionList.findIndex((s) => s.id === id);
+  if (from < 0 || tabMoveOff) return;
+  // (In front of itself: where it is.)
+  if (before === id) before = from + 1 < sessionList.length ? sessionList[from + 1].id : null;
+  const rest = sessionList.filter((s) => s.id !== id);
+  const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
+  if (to < 0 || (into && !groupById(into))) return; // the place is gone
+  rest.splice(to, 0, sessionList[from]);
+  const place = new Map(rest.map((s, n) => [s.id, n]));
+  const groups = groupList
+    .map((g) => {
+      const sessions = g.sessions.filter((s) => s !== id);
+      if (g.id === into) sessions.push(id);
+      sessions.sort((a, b) => place.get(a) - place.get(b));
+      return Object.assign({}, g, { sessions });
+    })
+    .filter((g) => g.sessions.length);
+  const was = rowText();
+  const held = [sessionList, groupList];
+  showRow(rest, groups);
+  if (rowText() === was) return; // it is there already
+  const answer = await rowRequest("POST", "/sessions/" + encodeURIComponent(id) + "/move", { before, group: into },
+    "move the tab", "The tabs are in the order they were.");
+  // Not moved: the row it was — and then the one the server has (which
+  // cannot be asked for when the server cannot be reached).
+  if (!answer.ok && sessionList === rest) showRow(held[0], held[1]);
+  // Moved or not: the row the server has.
+  const answered = await refreshSessions();
+  // 404 for a tab the server still lists, and no group named: a server
+  // that moves no tabs (one before BT-003 FR-60). Its tabs are not dragged
+  // from here on.
+  if (!answer.ok && answer.status === 404 && !into && answered && sessionList.some((s) => s.id === id)) tabMoveOff = true;
+}
+async function moveGroup(id, before) {
+  // Move the group `id`, all of it, to in front of the tab of `before`.
+  const group = groupById(id);
+  if (!group || tabMoveOff || (before !== null && group.sessions.includes(before))) return;
+  const rest = sessionList.filter((s) => !group.sessions.includes(s.id));
+  const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
+  if (to < 0) return;
+  rest.splice(to, 0, ...sessionList.filter((s) => group.sessions.includes(s.id)));
+  const was = rowText();
+  const held = sessionList;
+  showRow(rest, groupList);
+  if (rowText() === was) return;
+  const answer = await rowRequest("POST", "/groups/" + encodeURIComponent(id) + "/move", { before }, "move the group", "The tabs are in the order they were.");
+  if (!answer.ok && sessionList === rest) showRow(held, groupList);
+  await refreshSessions();
+}
+function stepTab(id, right) {
+  // Move the tab of `id` one place (the keyboard's move). At the edge of
+  // its group the step takes it out of the group, and the step after that
+  // on; a step towards a group takes it into the group — a folded one is
+  // stepped over.
+  const at = sessionList.findIndex((s) => s.id === id);
+  if (at < 0) return;
+  const own = groupOf(id);
+  const next = sessionList[right ? at + 1 : at - 1] || null;
+  const other = next ? groupOf(next.id) : null;
+  const idAt = (n) => (n >= 0 && n < sessionList.length ? sessionList[n].id : null);
+  if (own && other !== own) return moveTab(id, id, null); // out of its group, where it stands
+  if (!next) return;
+  if (own) return moveTab(id, right ? idAt(at + 2) : next.id, own.id);
+  if (other && other.collapsed) {
+    const edge = sessionList.findIndex((s) => s.id === other.sessions[right ? other.sessions.length - 1 : 0]);
+    return moveTab(id, right ? idAt(edge + 1) : idAt(edge), null);
+  }
+  if (other) return moveTab(id, id, other.id); // into the group, where it stands
+  return moveTab(id, right ? idAt(at + 2) : next.id, null);
+}
+function stepGroup(id, right) {
+  // Move the group `id` one place: past the tab, or the group, next to it.
+  const group = groupById(id);
+  if (!group) return;
+  const first = sessionList.findIndex((s) => s.id === group.sessions[0]);
+  const last = first + group.sessions.length - 1;
+  const next = sessionList[right ? last + 1 : first - 1] || null;
+  if (first < 0 || !next) return;
+  const other = groupOf(next.id);
+  const idAt = (n) => (n >= 0 && n < sessionList.length ? sessionList[n].id : null);
+  if (right) return moveGroup(id, idAt(last + 1 + (other ? other.sessions.length : 1)));
+  return moveGroup(id, other ? other.sessions[0] : next.id);
+}
+
+// --- Groups of tabs (Issue #169; BT-009 FR-20) ------------------------------
+// A group is the server's (BT-003 FR-63): the page asks for each change and
+// shows what the server then has. A tab's menu (right-click, or Shift+F10 /
+// the menu key on the focused tab) puts it into a new group, into another
+// one, or takes it out; the menu of a group's label names, colours, folds
+// and takes apart the group. Taking a group apart closes no tab.
+const tabMenu = document.createElement("div");
+tabMenu.id = "tabmenu";
+tabMenu.hidden = true;
+tabMenu.setAttribute("role", "menu");
+document.body.appendChild(tabMenu);
+let tabMenuBack = null; // what had the focus when the menu was opened
+function closeTabMenu(refocus) {
+  if (tabMenu.hidden) return;
+  tabMenu.hidden = true;
+  tabMenu.textContent = "";
+  const back = tabMenuBack;
+  tabMenuBack = null;
+  if (refocus) {
+    if (back && back.isConnected) back.focus({ preventScroll: true });
+    else ime.focus({ preventScroll: true });
+  }
+}
+function openTabMenu(x, y, label, items, back) {
+  closeTabMenu(false);
+  tabMenu.setAttribute("aria-label", label);
+  for (const item of items) {
+    if (item.colors) {
+      const rowEl = document.createElement("div");
+      rowEl.className = "tmcolors";
+      rowEl.setAttribute("role", "group");
+      rowEl.setAttribute("aria-label", "Colour");
+      for (const name of Object.keys(GROUP_COLORS)) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.setAttribute("role", "menuitemradio");
+        b.setAttribute("aria-checked", name === item.colors ? "true" : "false");
+        b.setAttribute("aria-label", name);
+        b.title = name;
+        b.dataset.color = name;
+        b.style.setProperty("--gcolor", GROUP_COLORS[name]);
+        b.onclick = () => { closeTabMenu(true); item.run(name); };
+        rowEl.appendChild(b);
+      }
+      tabMenu.appendChild(rowEl);
+      continue;
+    }
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "tmitem";
+    b.setAttribute("role", "menuitem");
+    b.textContent = item.label;
+    if (item.key) b.dataset.item = item.key;
+    b.onclick = () => { closeTabMenu(true); item.run(); };
+    tabMenu.appendChild(b);
+  }
+  tabMenuBack = back || null;
+  tabMenu.hidden = false;
+  // Within the window.
+  const box = tabMenu.getBoundingClientRect();
+  tabMenu.style.left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4)) + "px";
+  tabMenu.style.top = Math.max(4, Math.min(y, window.innerHeight - box.height - 4)) + "px";
+  const first = tabMenu.querySelector("button");
+  if (first) first.focus({ preventScroll: true });
+}
+tabMenu.addEventListener("keydown", (ev) => {
+  const buttons = Array.from(tabMenu.querySelectorAll("button"));
+  const at = buttons.indexOf(document.activeElement);
+  let to = -1;
+  if (ev.key === "ArrowDown" || ev.key === "ArrowRight") to = (at + 1) % buttons.length;
+  else if (ev.key === "ArrowUp" || ev.key === "ArrowLeft") to = (at - 1 + buttons.length) % buttons.length;
+  else if (ev.key === "Home") to = 0;
+  else if (ev.key === "End") to = buttons.length - 1;
+  else if (ev.key === "Escape" || ev.key === "Tab") { ev.preventDefault(); closeTabMenu(true); }
+  if (to >= 0) { ev.preventDefault(); buttons[to].focus(); }
+  ev.stopPropagation(); // the keys of the menu are nobody else's
+});
+tabMenu.addEventListener("contextmenu", (ev) => ev.preventDefault());
+window.addEventListener("pointerdown", (ev) => { if (!tabMenu.hidden && !tabMenu.contains(ev.target)) closeTabMenu(false); }, true);
+window.addEventListener("blur", () => closeTabMenu(false));
+window.addEventListener("resize", () => closeTabMenu(false));
+
+async function newGroupOf(id) {
+  // The tab in a new group; its name is asked for at once (it can stay empty).
+  const answer = await rowRequest("POST", "/groups", { sessions: [id] }, "group the tab");
+  await refreshSessions();
+  if (answer.ok && answer.data && answer.data.id) beginGroupRename(answer.data.id);
+}
+function intoGroup(id, group) {
+  // Behind the group's last tab.
+  const last = sessionList.findIndex((s) => s.id === group.sessions[group.sessions.length - 1]);
+  const after = sessionList.slice(last + 1).find((s) => s.id !== id);
+  return moveTab(id, after ? after.id : null, group.id);
+}
+function outOfGroup(id) {
+  // Behind its group, in none.
+  const group = groupOf(id);
+  if (!group) return;
+  const last = sessionList.findIndex((s) => s.id === group.sessions[group.sessions.length - 1]);
+  const after = sessionList[last + 1];
+  return moveTab(id, after ? after.id : null, null);
+}
+async function editGroup(id, change) {
+  const group = groupById(id);
+  if (!group) return;
+  // Shown at once.
+  const was = groupList;
+  const shown = groupList.map((g) => (g.id === id ? Object.assign({}, g, change) : g));
+  groupList = shown;
+  sessionListShown = ++sessionListSeq;
+  renderTabs();
+  const answer = await rowRequest("PATCH", "/groups/" + encodeURIComponent(id), change, "change the group");
+  // Not changed: not shown as changed (even if the server cannot be asked
+  // what it has).
+  if (!answer.ok && groupList === shown) { groupList = was; renderTabs(); }
+  await refreshSessions();
+}
+async function ungroup(id) {
+  await rowRequest("DELETE", "/groups/" + encodeURIComponent(id), undefined, "take the group apart");
+  await refreshSessions();
+}
+function beginGroupRename(id) {
+  // The name is typed where it is shown: in the group's label.
+  const chip = chipElement(id);
+  const group = groupById(id);
+  if (!chip || !group || renaming || groupRename) return;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "tginput";
+  input.maxLength = 64;
+  input.value = group.name;
+  input.placeholder = "Group name";
+  input.setAttribute("aria-label", "Group name");
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  chip.textContent = "";
+  chip.classList.add("renaming");
+  chip.appendChild(input);
+  groupRename = { id, input, was: group.name };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); endGroupRename(true); }
+    else if (e.key === "Escape") { e.preventDefault(); endGroupRename(false); }
+    e.stopPropagation();
+  });
+  input.addEventListener("blur", () => { if (groupRename && groupRename.input === input) endGroupRename(true); });
+  input.focus();
+  input.select();
+}
+function endGroupRename(commit) {
+  if (!groupRename) return;
+  const { id, input, was } = groupRename;
+  groupRename = null;
+  tabsSignature = "";
+  renderTabs();
+  ime.focus({ preventScroll: true });
+  const name = input.value.trim();
+  if (commit && name !== was) editGroup(id, { name });
+}
+function tabMenuFor(el, x, y) {
+  // The menu of the tab or the group's label `el`, at (x, y).
+  if (groupsOff || renaming || groupRename) return false;
+  if (el.classList.contains("tgroup")) {
+    const group = groupById(el.dataset.group);
+    if (!group) return false;
+    openTabMenu(x, y, "Group " + groupSaid(group), [
+      { key: "rename", label: "Name the group…", run: () => beginGroupRename(group.id) },
+      { colors: group.color, run: (color) => editGroup(group.id, { color }) },
+      { key: "fold", label: group.collapsed ? "Expand" : "Collapse", run: () => editGroup(group.id, { collapsed: !group.collapsed }) },
+      { key: "ungroup", label: "Ungroup (the tabs stay open)", run: () => ungroup(group.id) },
+    ], el);
+    return true;
+  }
+  const id = el.dataset.id;
+  if (!id || closingTabs.has(id)) return false;
+  const own = groupOf(id);
+  const items = [{ key: "new", label: "Add to a new group", run: () => newGroupOf(id) }];
+  for (const g of groupList) {
+    if (g !== own) items.push({ key: "into:" + g.id, label: "Add to " + groupSaid(g), run: () => intoGroup(id, g) });
+  }
+  if (own) items.push({ key: "out", label: "Remove from " + groupSaid(own), run: () => outOfGroup(id) });
+  openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
+  return true;
+}
+tabsEl.addEventListener("contextmenu", (ev) => {
+  const el = ev.target.closest(".tab, .tgroup");
+  if (!el || ev.target.closest("input")) return;
+  // (By keyboard the event has no place of its own: under the tab.)
+  const box = el.getBoundingClientRect();
+  const inside = ev.clientX >= box.left && ev.clientX <= box.right && ev.clientY >= box.top && ev.clientY <= box.bottom;
+  if (tabMenuFor(el, inside ? ev.clientX : box.left, inside ? ev.clientY : box.bottom + 2)) ev.preventDefault();
+});
 
 tabsEl.addEventListener("click", (ev) => {
   if (tabClickVoid) { tabClickVoid = false; return; }
+  // The label of a group: a click folds the group, or unfolds it.
+  const chip = ev.target.closest(".tgroup");
+  if (chip) {
+    const group = groupById(chip.dataset.group);
+    if (group && !groupRename) editGroup(group.id, { collapsed: !group.collapsed });
+    return;
+  }
   const tab = ev.target.closest(".tab");
   if (!tab) return;
   if (ev.target.closest(".tclose")) {
@@ -5213,17 +5632,29 @@ tabsEl.addEventListener("keydown", (ev) => {
   // The tab strip by keyboard: the arrow keys (and Home / End) move the
   // focus between tabs without switching, Enter / Space selects the
   // focused tab, Delete closes it. The × is a button of its own.
-  if (!ev.target.classList.contains("tab")) return;
-  const tabs = Array.from(tabsEl.querySelectorAll(".tab"));
+  // The labels of the groups are in the row too: the arrows reach them,
+  // Enter / Space folds or unfolds the group, F2 names it.
+  const onChip = ev.target.classList.contains("tgroup");
+  if (!ev.target.classList.contains("tab") && !onChip) return;
+  const tabs = Array.from(tabsEl.querySelectorAll(".tab, .tgroup"));
   const at = tabs.indexOf(ev.target);
   if (ev.ctrlKey && ev.shiftKey && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
-    // Ctrl+Shift+arrow moves the focused tab one place (Issue #168); the
-    // focus stays on it. At the end of the row there is nowhere to go.
+    // Ctrl+Shift+arrow moves the focused tab — or group — one place
+    // (Issues #168, #169); the focus stays on it. At the end of the row
+    // there is nowhere to go.
     ev.preventDefault();
-    if (ev.key === "ArrowLeft" && at > 0) moveTab(ev.target.dataset.id, tabs[at - 1].dataset.id);
-    else if (ev.key === "ArrowRight" && at < tabs.length - 1) moveTab(ev.target.dataset.id, at + 2 < tabs.length ? tabs[at + 2].dataset.id : null);
+    if (onChip) stepGroup(ev.target.dataset.group, ev.key === "ArrowRight");
+    else stepTab(ev.target.dataset.id, ev.key === "ArrowRight");
     return;
   }
+  if (onChip && (ev.key === "Enter" || ev.key === " " || ev.key === "F2")) {
+    ev.preventDefault();
+    const group = groupById(ev.target.dataset.group);
+    if (group && ev.key === "F2") beginGroupRename(group.id);
+    else if (group) editGroup(group.id, { collapsed: !group.collapsed });
+    return;
+  }
+  if (onChip && ev.key === "Delete") return; // (closes nothing)
   let to = -1;
   if (ev.key === "ArrowRight") to = (at + 1) % tabs.length;
   else if (ev.key === "ArrowLeft") to = (at - 1 + tabs.length) % tabs.length;
@@ -5250,12 +5681,27 @@ async function refreshSessions() {
   // dropped, or a tab closed in between would come back for a while.
   const seq = ++sessionListSeq;
   try {
-    const res = await fetchWithin("/sessions" + authQuery());
+    // The groups with the tabs (Issue #169). A server without groups
+    // (404) is not asked again; an answer that did not come leaves the
+    // groups as they were.
+    const [res, groupsRes] = await Promise.all([
+      fetchWithin("/sessions" + authQuery()),
+      groupsOff ? null : fetchWithin("/groups" + authQuery()).catch(() => null),
+    ]);
     if (!res.ok) return false;
     const list = await res.json();
+    let groups = null;
+    if (groupsRes && groupsRes.status === 404) { groupsOff = true; groups = []; }
+    else if (groupsRes && groupsRes.ok) {
+      try {
+        const answered = await groupsRes.json();
+        groups = Array.isArray(answered) ? answered.filter((g) => g && g.id && Array.isArray(g.sessions) && g.sessions.length) : [];
+      } catch (e) { /* as they were */ }
+    }
     if (seq < sessionListShown) return false;
     sessionListShown = seq;
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
+    if (groups) groupList = groups;
     forgetScreens(new Set(sessionList.map((s) => s.id)));
     renderTabs();
     const cur = sessionList.find((s) => s.id === sessionId);

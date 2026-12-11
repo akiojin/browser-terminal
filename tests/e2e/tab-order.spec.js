@@ -50,7 +50,8 @@ async function start() {
 
 async function stop() {
   const gone = new Promise((resolve) => server.once("exit", resolve));
-  server.kill();
+  // Killed, not asked to end: what is kept was saved when it was changed.
+  server.kill("SIGKILL");
   await gone;
   server = null;
 }
@@ -294,6 +295,15 @@ test("a move the server refuses is not shown as done", async ({ page }) => {
   await page.mouse.up();
   await expect(page.locator("#errtext")).toContainText("Could not move the tab");
   await expect.poll(() => pageOrder(page)).toEqual([a, b, c]);
+  // …and so they are when the list cannot be asked for either.
+  await page.unroute("**/sessions/*/move*");
+  await page.route("**/sessions**", (route) => route.abort());
+  await dragTo(page, c, await spot(page, a, false));
+  await page.mouse.up();
+  await expect.poll(() => pageOrder(page)).toEqual([a, b, c]);
+  await page.waitForTimeout(300);
+  expect(await pageOrder(page)).toEqual([a, b, c]);
+  await page.unroute("**/sessions**");
 });
 
 test("on a server that moves no tabs, a drag is tried once and the tabs are not dragged after it", async ({ page }) => {

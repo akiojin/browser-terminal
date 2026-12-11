@@ -1231,6 +1231,47 @@ fn the_order_of_the_tabs_is_kept_across_an_update() {
     assert_eq!(world.tab_order(), [build, third, logs]);
 }
 
+/// Issue #169, BT-003 FR-66: the groups of tabs — who is in them, their
+/// names, colours and folding, and where they stand — are what they were
+/// after an update, and grouping starts no shell.
+#[test]
+fn the_groups_of_tabs_are_kept_across_an_update() {
+    let world = World::new();
+    let (mut host, before) = world.host_with_two_tabs(&[]);
+    let third = world.create_session("notes");
+    let (build, logs) = (world.tab_order()[0].clone(), world.tab_order()[1].clone());
+    assert_eq!(before.len(), 2);
+
+    // The first and the last tab in a group, folded, and moved to the end.
+    let made = world.post("/groups", json!({ "name": "work", "color": "pink", "sessions": [third, build] }));
+    assert_eq!(made.status, 200, "{}", String::from_utf8_lossy(&made.body));
+    let group = made.json().unwrap()["id"].as_str().unwrap().to_string();
+    let folded = world.request("PATCH", &format!("/groups/{group}"), Some(json!({ "collapsed": true }))).unwrap();
+    assert_eq!(folded.status, 200, "{}", String::from_utf8_lossy(&folded.body));
+    let moved = world.post(&format!("/groups/{group}/move"), json!({ "before": null }));
+    assert_eq!(moved.status, 200, "{}", String::from_utf8_lossy(&moved.body));
+    let groups = json!([{ "id": group, "name": "work", "color": "pink", "collapsed": true, "sessions": [build, third] }]);
+    let order = [logs.clone(), build.clone(), third.clone()];
+    assert_eq!(world.get("/groups").json().unwrap(), groups);
+    assert_eq!(world.tab_order(), order);
+    assert_eq!(world.shell_starts(), 3, "grouping started a shell");
+
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let applied = world.cli(&["apply"], &[]);
+    assert_eq!(applied.status.code(), Some(0), "{}\n{}\n{}", String::from_utf8_lossy(&applied.stdout), String::from_utf8_lossy(&applied.stderr), host.output());
+    world.wait_serving("0.5.1");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    // The groups of before, as they were left.
+    assert_eq!(world.get("/groups").json().unwrap(), groups, "{}", world.trial_log());
+    assert_eq!(world.tab_order(), order);
+    assert_eq!(world.shell_starts(), 6);
+    // And the new version takes the group apart: its tabs stay.
+    let apart = world.request("DELETE", &format!("/groups/{group}"), None).unwrap();
+    assert_eq!(apart.status, 200, "{}", String::from_utf8_lossy(&apart.body));
+    assert_eq!(world.get("/groups").json().unwrap(), json!([]));
+    assert_eq!(world.tab_order(), order);
+}
+
 /// Issue #129, BT-004 FR-21 – FR-24: with something running in a session
 /// the update is announced — the pages are told, nothing is ended — and
 /// for the length of the notice it can be cancelled. Not cancelled, it is

@@ -20,6 +20,11 @@ directly. Humans can of course use it as a plain browser terminal too.
 - Tabs can be put in any order: drag a tab along the row (or press
   Ctrl+Shift+← / → on the focused tab). The order is kept by the server:
   every page shows it, and it is still there after a restart or an update.
+- Tabs can be grouped: right-click a tab to put it into a new group or an
+  existing one, drag tabs into and out of a group, drag a group by its
+  label, click the label to fold the group away. Right-click the label to
+  name, colour or ungroup it (ungrouping closes no tab). Groups are kept by
+  the server too, across restarts and updates.
 - Sessions persist across server restarts: names, working directories and
   history are restored from `sessions.json` in the config directory, with a
   fresh shell per session.
