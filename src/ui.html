@@ -276,7 +276,9 @@
                  user-select: none; -webkit-user-select: none; }
   #term .cur { background: var(--term-fg); color: var(--bg); }
   #termwrap.focused #term .cur { animation: curblink 1.1s steps(1) infinite; }
-  @keyframes curblink { 0%, 55% { background: var(--term-fg); color: var(--bg); }
+  @keyframes tblink { 0%, 60% { visibility: visible; } 61%, 100% { visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) { #term span:not(.cur) { animation-name: none !important; } }
+@keyframes curblink { 0%, 55% { background: var(--term-fg); color: var(--bg); }
                         56%, 100% { background: transparent; color: inherit; } }
   #termwrap:not(.focused) #term .cur { background: transparent; color: inherit;
                         box-shadow: inset 0 0 0 1px #6e7787; animation: none; }
@@ -558,7 +560,7 @@ function tcSharedCell(c) {
   if (!style) {
     const s = c.s;
     const key = s.fg + "|" + s.bg + "|" + (s.bold ? 1 : 0) + (s.dim ? 1 : 0) + (s.italic ? 1 : 0) +
-                (s.underline ? 1 : 0) + (s.blink ? 1 : 0) + (s.reverse ? 1 : 0) + (s.strike ? 1 : 0);
+                (s.underline ? 1 : 0) + (s.blink ? 1 : 0) + (s.reverse ? 1 : 0) + (s.strike ? 1 : 0) + (s.conceal ? 1 : 0);
     style = tcSharedStyles.get(key);
     if (!style) {
       if (tcSharedCount > TC_SHARED_MAX) { tcSharedStyles = new Map(); tcSharedCells = new Map(); tcSharedOf = new WeakMap(); tcSharedCount = 0; }
@@ -694,6 +696,8 @@ class TermCore {
     this.scrollTop = 0; this.scrollBottom = this.rows - 1;
     this.insertMode = false;
     this.wrapMode = true;        // DECAWM
+    this.originMode = false;     // DECOM (?6): rows are counted from the scroll region's top
+    this.tabStops = null;        // the columns with a tab stop (null: every 8, as at the start)
     this.appCursor = false;      // DECCKM (?1)
     this.cursorVisible = true;   // ?25
     this.bracketedPaste = false; // ?2004
@@ -905,6 +909,10 @@ class TermCore {
   resize(cols, rows) {
     cols = Math.max(2, cols | 0); rows = Math.max(1, rows | 0);
     if (cols === this.cols && rows === this.rows) return;
+    if (this.tabStops) {
+      for (let x = this.tabStops.length; x < cols; x++) this.tabStops.push(x % 8 === 0);
+      this.tabStops.length = cols;
+    }
     const norm = (g) => g.map(row => {
       const nr = new Array(cols);
       for (let i = 0; i < cols; i++) nr[i] = i < row.length ? row[i] : { t: " ", w: 1, s: TC_DEF_STYLE };
@@ -1145,13 +1153,37 @@ class TermCore {
 
   saveCursor() {
     return { x: this.cx, y: this.cy, style: this.style, g0: this.g0, g1: this.g1, gl: this.gl,
-             wrapPending: this.wrapPending };
+             wrapPending: this.wrapPending, origin: this.originMode };
   }
   restoreCursor(sv) {
     if (!sv) return;
     this.cx = Math.min(sv.x, this.cols - 1); this.cy = Math.min(sv.y, this.rows - 1);
     this.style = sv.style; this.g0 = sv.g0; this.g1 = sv.g1; this.gl = sv.gl;
+    this.originMode = !!sv.origin;
     this.wrapPending = false;
+  }
+
+  // A row given by a program (0-based), as the screen's row: counted from
+  // the scroll region's top and kept inside the region in origin mode
+  // (DECOM), from the screen's top otherwise.
+  rowGiven(r) {
+    if (this.originMode) return Math.max(this.scrollTop, Math.min(this.scrollBottom, this.scrollTop + r));
+    return Math.max(0, Math.min(this.rows - 1, r));
+  }
+  // Tab stops. To begin with one every 8 columns; HTS and TBC change them
+  // (then they are kept column by column).
+  tabStopAt(x) { return this.tabStops ? !!this.tabStops[x] : x % 8 === 0; }
+  ownTabStops() {
+    if (!this.tabStops) { this.tabStops = []; for (let x = 0; x < this.cols; x++) this.tabStops.push(x % 8 === 0); }
+    return this.tabStops;
+  }
+  nextTabStop(x) { // the next stop after column x; the last column when there is none
+    for (let i = x + 1; i < this.cols; i++) if (this.tabStopAt(i)) return i;
+    return this.cols - 1;
+  }
+  prevTabStop(x) { // the stop before column x; the first column when there is none
+    for (let i = x - 1; i > 0; i--) if (this.tabStopAt(i)) return i;
+    return 0;
   }
 
   setAltScreen(on, saveRestoreCursor) {
@@ -1341,13 +1373,14 @@ class TermCore {
       else if (c === 4) s.underline = true;
       else if (c === 5 || c === 6) s.blink = true;
       else if (c === 7) s.reverse = true;
-      else if (c === 8) { /* invisible: keep rendering, harmless */ }
+      else if (c === 8) s.conceal = true;
       else if (c === 9) s.strike = true;
       else if (c === 22) { s.bold = false; s.dim = false; }
       else if (c === 23) s.italic = false;
       else if (c === 24) s.underline = false;
       else if (c === 25) s.blink = false;
       else if (c === 27) s.reverse = false;
+      else if (c === 28) s.conceal = false;
       else if (c === 29) s.strike = false;
       else if (c >= 30 && c <= 37) s.fg = c - 30;
       else if (c === 38) {
@@ -1389,11 +1422,11 @@ class TermCore {
       case "H": case "f": {
         const r = (nums.length > 0 && nums[0] !== 0 ? nums[0] : 1) - 1;
         const c = (nums.length > 1 && nums[1] !== 0 ? nums[1] : 1) - 1;
-        this.cy = Math.max(0, Math.min(this.rows - 1, r));
+        this.cy = this.rowGiven(r);
         this.cx = Math.max(0, Math.min(this.cols - 1, c));
         this.wrapPending = false; break;
       }
-      case "d": this.cy = Math.max(0, Math.min(this.rows - 1, p1 - 1)); this.wrapPending = false; break;
+      case "d": this.cy = this.rowGiven(p1 - 1); this.wrapPending = false; break;
       case "e": this.cy = Math.min(this.rows - 1, this.cy + p1); this.wrapPending = false; break;
       case "J": {
         const mode = nums.length > 0 ? nums[0] : 0;
@@ -1463,9 +1496,20 @@ class TermCore {
       case "X": this.eraseCells(this.cy, this.cx, Math.min(this.cols - 1, this.cx + p1 - 1)); break;
       case "S": this.scrollUp(this.scrollTop, this.scrollBottom, p1); break;
       case "T": this.scrollDown(this.scrollTop, this.scrollBottom, p1); break;
-      case "Z": { // backtab
-        this.cx = Math.max(0, (Math.floor(this.cx / 8) - p1) * 8); if (this.cx < 0) this.cx = 0;
+      case "Z": { // backtab (CBT): back by that many stops
+        for (let i = 0; i < p1 && this.cx > 0; i++) this.cx = this.prevTabStop(this.cx);
         this.wrapPending = false; break;
+      }
+      case "I": { // CHT: forward by that many stops
+        for (let i = 0; i < p1 && this.cx < this.cols - 1; i++) this.cx = this.nextTabStop(this.cx);
+        this.wrapPending = false; break;
+      }
+      case "g": { // TBC: clear the stop at the cursor (0), or all of them (3)
+        if (prefix !== "") break;
+        const what = nums.length > 0 ? nums[0] : 0;
+        if (what === 0) this.ownTabStops()[this.cx] = false;
+        else if (what === 3) this.ownTabStops().fill(false);
+        break;
       }
       case "b": { // REP: repeat last printed char
         if (this.lastChar !== null) { const ch = this.lastChar; for (let i = 0; i < p1; i++) this.printChar(ch, ch.codePointAt(0)); }
@@ -1474,7 +1518,7 @@ class TermCore {
       case "r": { // DECSTBM scroll region
         const t = (nums.length > 0 && nums[0] !== 0 ? nums[0] : 1) - 1;
         const b = (nums.length > 1 && nums[1] !== 0 ? nums[1] : this.rows) - 1;
-        if (t < b && b < this.rows) { this.scrollTop = t; this.scrollBottom = b; this.cx = 0; this.cy = 0; this.wrapPending = false; }
+        if (t < b && b < this.rows) { this.scrollTop = t; this.scrollBottom = b; this.cx = 0; this.cy = this.rowGiven(0); this.wrapPending = false; }
         break;
       }
       case "s": this.saved = this.saveCursor(); break;
@@ -1497,6 +1541,7 @@ class TermCore {
         if (priv) {
           for (const n of nums) {
             if (n === 1) this.appCursor = set;
+            else if (n === 6) { this.originMode = set; this.cx = 0; this.cy = this.rowGiven(0); this.wrapPending = false; }
             else if (n === 7) this.wrapMode = set;
             else if (n === 12) { /* cursor blink style: ignored */ }
             else if (n === 25) this.cursorVisible = set;
@@ -1528,7 +1573,7 @@ class TermCore {
       }
       case "n": { // device status report
         if (this.onResponse) {
-          if (nums[0] === 6) this.onResponse("\x1b[" + (this.cy + 1) + ";" + (this.cx + 1) + "R");
+          if (nums[0] === 6) this.onResponse("\x1b[" + (this.cy - (this.originMode ? this.scrollTop : 0) + 1) + ";" + (this.cx + 1) + "R");
           else if (nums[0] === 5) this.onResponse("\x1b[0n");
         }
         break;
@@ -1545,9 +1590,7 @@ class TermCore {
       case "D": this.index(); break;
       case "E": this.cx = 0; this.index(); break;
       case "M": this.reverseIndex(); break;
-      case "H": { // HTS: no dynamic tab stops; defaults every 8 are fine
-        break;
-      }
+      case "H": this.ownTabStops()[this.cx] = true; break; // HTS: a tab stop at this column
       default: break; // =, >, etc: ignored
     }
   }
@@ -1618,10 +1661,9 @@ class TermCore {
             break;
           }
           if (ch === "\x08") { if (this.cx > 0) this.cx--; this.wrapPending = false; break; }
-          if (ch === "\t") {
-            const next = (Math.floor(this.cx / 8) + 1) * 8;
-            this.cx = Math.min(next, this.cols - 1); this.wrapPending = false; break;
-          }
+          if (ch === "\t") { this.cx = this.nextTabStop(this.cx); this.wrapPending = false; break; }
+          if (ch === "\x0e") { this.gl = 1; break; } // SO: the characters come from G1
+          if (ch === "\x0f") { this.gl = 0; break; } // SI: from G0 again
           if (ch === "\x07") { this.bells++; break; } // the bell (the BEL that ends a string is not here)
           if (cp < 0x20 || cp === 0x7f) break; // other C0 controls ignored
           this.printChar(ch, cp);
@@ -3255,6 +3297,11 @@ function spanCss(s) {
   // No background-color here: cell backgrounds are painted by the row's
   // .bgseg layer (paintRowBackground), because an inline span's background
   // only covers the font's content area and leaves stripes between rows.
+  // Concealed text (SGR 8) is there — it is selected and copied — and not
+  // seen. Blinking text (SGR 5) blinks, unless the system asks for less
+  // motion (the style sheet's tblink).
+  if (s.conceal) css = "color:transparent;";
+  if (s.blink) css += "animation:tblink 1.2s steps(1) infinite;";
   if (s.bold) css += "font-weight:bold;";
   if (s.dim) css += "opacity:0.6;";
   if (s.italic) css += "font-style:italic;";
@@ -3263,7 +3310,7 @@ function spanCss(s) {
   return css;
 }
 function styleKeyOf(s) {
-  return [s.fg, s.bg, s.bold, s.dim, s.italic, s.underline, s.blink, s.reverse, s.strike].join("|");
+  return [s.fg, s.bg, s.bold, s.dim, s.italic, s.underline, s.blink, s.reverse, s.strike, !!s.conceal].join("|");
 }
 function combinedRow(idx) { // idx over scrollback+grid
   return idx < term.scrollback.length ? term.scrollback[idx] : term.grid[idx - term.scrollback.length];
@@ -6709,6 +6756,7 @@ function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss
   const s = cell.s;
   let fg = colorCss(s.fg, s.bold), bg = colorCss(s.bg, false);
   if (s.reverse) { const t = fg; fg = bg; bg = t; if (fg === null) fg = "#0c0f14"; if (bg === null) bg = "#d8dee9"; }
+  if (s.conceal) fg = bg || "#0c0f14"; // (concealed: the colour of what is behind it)
   return { fg: fg || "#d8dee9", bg: bg || "#0c0f14" };
 }
 function screenToCanvas() { // redraw the visible window from the cell grid

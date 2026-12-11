@@ -2603,5 +2603,92 @@ else {
   eq(u.promptOf(1), 1, "prompts: a mark with more fields");
 }
 
+// --- emulation gaps (Issue #179; BT-009 FR-27) ------------------------------
+{
+  // Origin mode (DECOM): rows are counted from the top of the scroll region,
+  // and the cursor does not leave the region.
+  const t = new TermCore(20, 10);
+  const said = [];
+  t.onResponse = (s) => said.push(s);
+  t.feed("\x1b[3;6r");
+  eq(t.cx + "," + t.cy, "0,0", "DECOM: off, the region's setting homes to the screen's first row");
+  t.feed("\x1b[?6h");
+  eq(t.cx + "," + t.cy, "0,2", "DECOM: setting it homes to the region's first row");
+  t.feed("\x1b[2;5H");
+  eq(t.cx + "," + t.cy, "4,3", "DECOM: CUP counts from the region's top");
+  t.feed("\x1b[6n");
+  eq(said.pop(), "\x1b[2;5R", "DECOM: the position reported counts from it too");
+  t.feed("\x1b[99;1H");
+  eq(t.cy, 5, "DECOM: CUP stops at the region's last row");
+  t.feed("\x1b[1d");
+  eq(t.cy, 2, "DECOM: VPA counts from the region's top");
+  t.feed("\x1b[99d");
+  eq(t.cy, 5, "DECOM: VPA stops at the region's last row");
+  t.feed("\x1b[4;8r");
+  eq(t.cx + "," + t.cy, "0,3", "DECOM: a new region homes to its first row");
+  // Saved and restored with the cursor.
+  t.feed("\x1b[2;2H\x1b7\x1b[?6l");
+  eq(t.cx + "," + t.cy, "0,0", "DECOM: resetting it homes to the screen's first row");
+  t.feed("\x1b[9;1H");
+  eq(t.cy, 8, "DECOM: off, CUP counts from the screen's top");
+  t.feed("\x1b8\x1b[1;1H");
+  eq(t.cy, 3, "DECOM: restored with the cursor");
+  t.feed("\x1bc\x1b[5;1H");
+  eq(t.cy, 4, "DECOM: a reset turns it off");
+}
+{
+  // Tab stops: HTS sets one, TBC clears one or all; every 8 columns to begin with.
+  const t = new TermCore(40, 4);
+  const tabTo = (from) => { t.feed("\r\x1b[" + (from + 1) + "G\t"); return t.cx; };
+  eq([tabTo(0), tabTo(7), tabTo(8), tabTo(35)].join(","), "8,8,16,39", "tabs: every 8 columns, and the last column after the last stop");
+  t.feed("\r\x1b[4G\x1bH\x1b[12G\x1bH");
+  eq([tabTo(0), tabTo(3), tabTo(8), tabTo(11)].join(","), "3,8,11,16", "tabs: HTS adds stops");
+  t.feed("\r\x1b[9G\x1b[g");
+  eq([tabTo(3), tabTo(11)].join(","), "11,16", "tabs: TBC clears the stop at the cursor");
+  t.feed("\r\x1b[9G\x1b[0g");
+  eq(tabTo(3), 11, "tabs: clearing where there is none changes nothing");
+  // Forward and back by several stops.
+  t.feed("\r\x1b[2I");
+  eq(t.cx, 11, "tabs: CHT goes forward by stops");
+  t.feed("\x1b[Z");
+  eq(t.cx, 3, "tabs: CBT goes back by stops");
+  t.feed("\x1b[5Z");
+  eq(t.cx, 0, "tabs: CBT stops at the first column");
+  t.feed("\x1b[3g");
+  eq(tabTo(0), 39, "tabs: with all of them cleared a tab goes to the last column");
+  t.feed("\r\x1b[6G\x1bH");
+  eq([tabTo(0), tabTo(5)].join(","), "5,39", "tabs: one set after that is the only one");
+  // A wider screen has the default stops in its new columns; a reset gives all of them back.
+  t.resize(60, 4);
+  eq(tabTo(41), 48, "tabs: the new columns of a wider screen have the default stops");
+  t.feed("\x1bc");
+  eq([tabTo(0), tabTo(5)].join(","), "8,8", "tabs: a reset gives the default stops back");
+}
+{
+  // SO / SI: the characters come from G1 / G0.
+  const t = new TermCore(20, 3);
+  t.feed("\x1b)0q\x0eq\x0fq");
+  eq(t.cell(0, 0).t + t.cell(1, 0).t + t.cell(2, 0).t, "q\u2500q", "SO/SI: SO calls G1 (line drawing here), SI calls G0 back");
+  t.feed("\r\n\x0e\x1b7\x0f\x1b8q");
+  eq(t.cell(0, 1).t, "\u2500", "SO/SI: which one is called is saved with the cursor");
+  t.feed("\x1bc\x0eq");
+  eq(t.cell(0, 0).t, "q", "SO/SI: after a reset G1 is plain again");
+}
+{
+  // SGR 8 (concealed) and 28; SGR 5 (blinking) and 25.
+  const t = new TermCore(20, 3);
+  t.feed("a\x1b[8mb\x1b[28mc\x1b[5md\x1b[25me\x1b[8;5mf\x1b[0mg");
+  const flags = (x) => (t.cell(x, 0).s.conceal ? "c" : "-") + (t.cell(x, 0).s.blink ? "b" : "-");
+  eq([0, 1, 2, 3, 4, 5, 6].map(flags).join(" "), "-- c- -- -b -- cb --", "SGR 8/28 and 5/25 turn concealed and blinking on and off");
+  eq(t.screenText().split("\n")[0], "abcdefg", "concealed text is still the screen's text");
+  // Erased cells are neither.
+  t.feed("\x1b[8;5m\x1b[2K");
+  eq(flags(0), "--", "an erased cell is not concealed");
+  // Two cells that differ only in being concealed do not share a style.
+  const u = new TermCore(4, 2);
+  u.feed("\x1b[8ma\x1b[0mb\r\n\r\n\r\n");
+  eq(!!u.scrollback[0][0].s.conceal + "," + !!u.scrollback[0][1].s.conceal, "true,false", "concealed survives the history's shared styles");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
