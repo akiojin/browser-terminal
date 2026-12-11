@@ -137,6 +137,101 @@ async function arrivesOnce(page, from, text, where) {
   expect(await arrived(page, from), `${where}: delivered more than once`).toBe(text);
 }
 
+// Issue #177, BT-009 FR-22: a paste of several lines into a program that
+// has not turned bracketed paste on is asked about before anything is sent.
+test.describe("a paste of several lines", () => {
+  const LINES = "echo one\necho two\r\necho three\n";
+  const dlg = (page) => page.locator("#pastedlg");
+
+  test("is asked about with its number of lines; Paste sends it once, Cancel and Esc send nothing", async ({ page, context }) => {
+    const clipboard = await clipboardOf(context);
+    await openWithReader(page);
+    await clipboard.write(LINES);
+    await page.bringToFront();
+    const from = (await got(page)).length;
+
+    // The paste key: the question, and nothing sent.
+    await page.locator("#termwrap").click();
+    await page.keyboard.press(PRESS_PASTE);
+    await expect(dlg(page)).toBeVisible();
+    await expect(page.locator("#pastetitle")).toHaveText("Paste 3 lines?");
+    await expect(page.locator("#pastetext")).toHaveText("echo one\necho two\necho three");
+    await page.screenshot({ path: test.info().outputPath("paste-question.png") });
+    // Esc: not pasted. Keys typed while it was asked went nowhere.
+    await page.keyboard.press("Escape");
+    await expect(dlg(page)).toBeHidden();
+    await expect(page.locator("#ime")).toBeFocused();
+    await page.waitForTimeout(500);
+    expect(await arrived(page, from)).toBe("");
+
+    // The Paste button of the header: asked as well; Cancel sends nothing.
+    await page.locator("#paste").click();
+    await expect(dlg(page)).toBeVisible();
+    await expect(page.locator("#paste")).not.toHaveText("Pasted");
+    // (A second paste while one is asked about is not a second question, and is not sent.)
+    await page.keyboard.press(PRESS_PASTE);
+    await page.locator("#pastecancel").click();
+    await expect(dlg(page)).toBeHidden();
+    await page.waitForTimeout(500);
+    expect(await arrived(page, from)).toBe("");
+
+    // Ctrl+Shift+V, answered with Paste (it has the focus: Enter): sent
+    // once, each line with its Enter.
+    await page.keyboard.press("Control+Shift+V");
+    await expect(dlg(page)).toBeVisible();
+    await expect(page.locator("#pasteok")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(dlg(page)).toBeHidden();
+    await arrivesOnce(page, from, "echo one\recho two\recho three\r", "after Paste");
+    await expect(page.locator("#ime")).toBeFocused();
+
+    // One line that ends in a line break runs as it is pasted: asked about.
+    await clipboard.write("rm -rf nothing\n");
+    await page.bringToFront();
+    await page.locator("#termwrap").click();
+    await page.keyboard.press(PRESS_PASTE);
+    await expect(page.locator("#pastetitle")).toHaveText("Paste 1 line and run it?");
+    await page.keyboard.press("Escape");
+  });
+
+  test("is not asked about when it runs nothing by itself: one line, or a program that takes pastes as pastes", async ({ page, context }) => {
+    const clipboard = await clipboardOf(context);
+    await openWithReader(page);
+    // One line without a line break.
+    let from = (await got(page)).length;
+    await clipboard.write("just-one-line");
+    await page.bringToFront();
+    await page.locator("#termwrap").click();
+    await page.keyboard.press(PRESS_PASTE);
+    await arrivesOnce(page, from, "just-one-line", "one line");
+    await expect(dlg(page)).toBeHidden();
+    // The program has turned bracketed paste on (as a shell's line editor
+    // does): the lines arrive as one paste, between the markers.
+    await page.evaluate(() => term.feed("\x1b[?2004h"));
+    from = (await got(page)).length;
+    await clipboard.write(LINES);
+    await page.bringToFront();
+    await page.locator("#termwrap").click();
+    await page.keyboard.press(PRESS_PASTE);
+    await expect.poll(() => arrived(page, from), { timeout: 5000 }).toContain("echo three");
+    await expect(dlg(page)).toBeHidden();
+    expect((await arrived(page, from)).replace(/\x1b\[20[01]~/g, "").replace(/\r/g, "\n")).toBe("echo one\necho two\necho three\n");
+  });
+
+  test("that is asked about is dropped when its session goes away", async ({ page, context }) => {
+    const clipboard = await clipboardOf(context);
+    await openWithReader(page);
+    await clipboard.write(LINES);
+    await page.bringToFront();
+    await page.locator("#termwrap").click();
+    await page.keyboard.press(PRESS_PASTE);
+    await expect(dlg(page)).toBeVisible();
+    // The tab is closed elsewhere while the question is open.
+    const list = await (await fetch(`${base}/sessions`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+    await fetch(`${base}/sessions/${list[0].id}`, { method: "DELETE", headers: { Authorization: `Bearer ${TOKEN}` } });
+    await expect(dlg(page)).toBeHidden();
+  });
+});
 test.describe("on a secure origin (navigator.clipboard is there)", () => {
   test("Copy screen puts the screen's text on the clipboard, with no blank lines after it", async ({ page, context }) => {
     const clipboard = await clipboardOf(context);
@@ -200,6 +295,9 @@ test.describe("on a secure origin (navigator.clipboard is there)", () => {
     await page.bringToFront();
     await page.locator("#termwrap").click();
     await page.keyboard.press(PRESS_PASTE);
+    // (Several lines, and the reader takes them as typing: asked about first.)
+    await expect(page.locator("#pastetitle")).toHaveText("Paste 3 lines?");
+    await page.locator("#pasteok").click();
     // The reader has not asked for bracketed paste: each line end is one CR.
     await arrivesOnce(page, from, "one\rtwo\rthree", "three lines");
   });
@@ -214,6 +312,7 @@ test.describe("on a secure origin (navigator.clipboard is there)", () => {
     const from = (await got(page)).length;
     await page.bringToFront();
     await page.locator("#paste").click();
+    await page.locator("#pasteok").click(); // (several lines: asked about first)
     await expect.poll(() => arrived(page, from), { timeout: 5000 }).toContain("READY");
     await page.waitForTimeout(700);
     const pasted = await arrived(page, from);
