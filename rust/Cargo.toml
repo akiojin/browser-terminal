@@ -1,6 +1,6 @@
 [package]
 name = "browser-terminal"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 publish = false
 # `cargo run` in this workspace means the product, not a launcher binary.
