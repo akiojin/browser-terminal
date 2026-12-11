@@ -2968,5 +2968,28 @@ else {
   ok(h.sessionMatches(plain, "readme") && h.sessionMatches(named, "MAKE build") && !h.sessionMatches(plain, "make"), "title: the list of the tabs is filtered by it too");
 }
 
+// --- two panes side by side (Issue #185; BT-009 FR-33) ----------------------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { tabKeyAction, splitRatioFrom, splitRatioAt, splitRatioStep, sidePaneCan, SPLIT_MIN, SPLIT_MAX };")();
+  const key = (key, code, mods) => h.tabKeyAction(Object.assign({ key, code, altKey: false, shiftKey: false, ctrlKey: false, metaKey: false }, mods));
+  eq([key("P", "KeyP", { altKey: true, shiftKey: true }), key("p", "KeyP", { altKey: true, shiftKey: true }), key("P", "KeyP", { altKey: true }), key("P", "KeyP", { ctrlKey: true, shiftKey: true })].map(String).join(","),
+     "pane,pane,null,null", "split: Alt+Shift+P goes to the other pane");
+  // The share of the width the left pane has: what was kept, or half.
+  eq([h.splitRatioFrom("0.3"), h.splitRatioFrom("0.5"), h.splitRatioFrom(null), h.splitRatioFrom(""), h.splitRatioFrom("wide"), h.splitRatioFrom("0.01"), h.splitRatioFrom("7"), h.splitRatioFrom("NaN")].join(","),
+     "0.3,0.5,0.5,0.5,0.5," + h.SPLIT_MIN + "," + h.SPLIT_MAX + ",0.5", "split: the kept share, held between the least and the most; half when there is none");
+  ok(h.SPLIT_MIN > 0 && h.SPLIT_MIN < 0.5 && h.SPLIT_MAX === 1 - h.SPLIT_MIN, "split: neither pane can be dragged away");
+  // Where the border is dragged to: x within the box that holds the panes.
+  eq([h.splitRatioAt(500, 0, 1000), h.splitRatioAt(350, 100, 1000), h.splitRatioAt(-50, 0, 1000), h.splitRatioAt(5000, 0, 1000), h.splitRatioAt(10, 0, 0)].join(","),
+     "0.5,0.25," + h.SPLIT_MIN + "," + h.SPLIT_MAX + ",0.5", "split: the share at a place, held as the kept one is");
+  eq([h.splitRatioStep(0.5, 1), h.splitRatioStep(0.5, -1), h.splitRatioStep(h.SPLIT_MAX, 1), h.splitRatioStep(h.SPLIT_MIN, -1)].join(","),
+     "0.52,0.48," + h.SPLIT_MAX + "," + h.SPLIT_MIN, "split: a step by the keyboard");
+  // Which session may be shown to the side: an open one that is not the one on the left.
+  const list = [{ id: "a" }, { id: "b" }];
+  eq([h.sidePaneCan(list, "a", "b"), h.sidePaneCan(list, "a", "a"), h.sidePaneCan(list, "a", "zz"), h.sidePaneCan(list, null, "b"), h.sidePaneCan(list, "a", null), h.sidePaneCan([], "a", "b")].join(","),
+     "true,false,false,false,false,false", "split: the side pane shows another open tab, never the one on the left");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

@@ -13,6 +13,8 @@
     var size = Number(localStorage.getItem("bt.fontSize"));
     if ([12, 13, 14, 16, 18, 20].indexOf(size) >= 0) document.documentElement.style.setProperty("--term-font", size + "px");
   } catch (e) { /* (no storage in this browser: the usual look) */ }
+  // The page as a pane of another page (BT-009 FR-33): a terminal and nothing else.
+  if (/[?&]pane=1(&|$)/.test(location.search)) document.documentElement.classList.add("pane");
 })();
 </script>
 <style>
@@ -363,6 +365,30 @@
   .prow .pdelete:hover, .prow .pdelete.armed { background: var(--danger-soft); border-color: var(--danger-soft-border); color: var(--err-text); }
   .pempty { color: var(--muted); padding: 14px 2px; }
   #termwrap { position: relative; flex: 1; overflow: hidden; background: var(--bg); cursor: text; }
+  /* Two panes side by side (BT-009 FR-33): the terminal of this page on the
+     left; on the right this same page once more, in a frame, as a pane —
+     its header is not shown — on another session. */
+  html.pane header, html.pane #tabnote { display: none; }
+  #panes { flex: 1; display: flex; min-height: 0; min-width: 0; }
+  #panes > #termwrap { min-width: 0; }
+  #panesplit { flex: none; width: 5px; cursor: col-resize; background: var(--border); touch-action: none; }
+  #panesplit:hover, #panesplit:focus-visible, #panes.dragging #panesplit { background: var(--accent); outline: none; }
+  #panesplit[hidden], #sidepane[hidden] { display: none; }
+  #sidepane { display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  #sidehead { flex: none; display: flex; align-items: center; gap: 8px; padding: 3px 6px 3px 10px; font-size: 12px; color: var(--muted);
+              background: var(--panel); border-bottom: 1px solid var(--border); border-top: 2px solid transparent; }
+  #sidename { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #sidehead button { background: transparent; border: 0; color: var(--muted); padding: 0 0.3em; font-size: 15px; line-height: 1; }
+  #sidehead button:hover { color: var(--text); }
+  #sideframe { flex: 1; width: 100%; min-height: 0; border: 0; background: var(--bg); }
+  #panes.dragging #sideframe { pointer-events: none; }
+  /* Which pane the typing goes to: a line along its top. */
+  #panes.split > #termwrap { box-shadow: inset 0 2px 0 transparent; }
+  #panes.split > #termwrap.focused { box-shadow: inset 0 2px 0 var(--accent); }
+  #sidepane.focused #sidehead { border-top-color: var(--accent); color: var(--text); }
+  #split[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+  /* The tab that is shown in the side pane. */
+  .tab.side .tdot { box-shadow: 0 0 0 2px var(--accent); }
   /* The reading view (BT-009 FR-31): the tab's output as a document, over
      the terminal (which stays as it is underneath). */
   #mdview { --md-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; /* (the terminal's) */
@@ -607,7 +633,8 @@
     <button id="downloadhistory" hidden>Download history</button>
     <button id="shot" title="Copy the visible screen to the clipboard as a PNG image, to paste elsewhere">Screenshot</button>
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
-    <button id="readview" aria-pressed="false" title="Read this tab's output as a document: Markdown is drawn (headings, lists, tables, code). Press again, or Esc, for the terminal.">Read</button>
+    <button id="split" aria-pressed="false" title="Show another tab beside this one: two panes, side by side. Press again to close the side pane (its tab stays open).">Split</button>
+<button id="readview" aria-pressed="false" title="Read this tab's output as a document: Markdown is drawn (headings, lists, tables, code). Press again, or Esc, for the terminal.">Read</button>
 <button id="settings" aria-haspopup="dialog" aria-expanded="false" title="Theme and text size">Settings</button>
   </div>
 </header>
@@ -629,6 +656,7 @@
     <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd><span>New tab</span></div>
     <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>&larr;</kbd> / <kbd>&rarr;</kbd><span>Previous / next tab</span></div>
     <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd><span>Find a tab</span></div>
+    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd><span>The other pane (when split)</span></div>
   </div>
 </div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
@@ -3036,7 +3064,30 @@ function tabKeyAction(e) {
   if (e.key === "ArrowLeft") return "prev";
   if (e.key === "ArrowRight") return "next";
   if (e.code === "KeyF" || e.key === "F" || e.key === "f") return "find"; // (the list of the tabs: FR-30)
+  if (e.code === "KeyP" || e.key === "P" || e.key === "p") return "pane"; // (the other pane, while there are two: FR-33)
   return null;
+}
+// --- two panes side by side (BT-009 FR-33) ----------------------------------
+// The share of the width that the left pane has: neither pane can be
+// dragged away.
+const SPLIT_MIN = 0.2, SPLIT_MAX = 0.8;
+function splitRatioFrom(stored) {
+  const v = stored === null || stored === undefined || stored === "" ? NaN : Number(stored);
+  return Number.isFinite(v) ? Math.min(SPLIT_MAX, Math.max(SPLIT_MIN, v)) : 0.5;
+}
+// The share when the border is at `x`, in a box that begins at `left`
+// and is `width` wide.
+function splitRatioAt(x, left, width) {
+  return width > 0 ? splitRatioFrom(String(Math.round(((x - left) / width) * 1000) / 1000)) : 0.5;
+}
+// A step by the keyboard (`dir` 1: the left pane grows).
+function splitRatioStep(ratio, dir) {
+  return splitRatioFrom(String(Math.round((ratio + (dir < 0 ? -0.02 : 0.02)) * 100) / 100));
+}
+// May session `id` be shown to the side, while `shown` is on the left?
+// An open one, and not the same one.
+function sidePaneCan(list, shown, id) {
+  return !!id && !!shown && id !== shown && list.some((s) => s && s.id === id);
 }
 // --- the list of the tabs, filtered (BT-009 FR-30) --------------------------
 // Does the session have every word of `query`? The words are looked for,
@@ -3394,6 +3445,12 @@ if (params.get("token")) {
   sessionStorage.setItem("bt_token", token);
   params.delete("token");
   history.replaceState(null, "", location.pathname + (params.toString() ? "?" + params : ""));
+}
+// This page as a pane of another one (BT-009 FR-33): a frame in the page
+// that holds the tabs. It shows the session it was opened on, and no other.
+const PANE = params.get("pane") === "1" && window.parent !== window;
+function toOuter(msg) {
+  try { window.parent.postMessage(Object.assign({ bt: "pane" }, msg), location.origin); } catch (e) { /* (no outer page) */ }
 }
 let sessionId = params.get("session") || null;
 // A session is started only when somebody asks for one (Issue #111): the
@@ -5382,7 +5439,7 @@ function connect() {
           errorAlertArmed = false;
           sessionId = msg.id;
           newSessionWanted = false; newProfile = null; // the one asked for is this one
-          try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
+          if (!PANE) try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
           streamSession = numbered ? msg.id : null;
           currentLabel = msg.name || "";
@@ -6120,6 +6177,8 @@ var tabsListEl = document.getElementById("tabslist");
 var tabsPicked = null;       // the id of the row that is chosen
 var tabsSwitched = false;    // the dialog closed by going to a tab
 var tabsOpener = null;       // what had the focus when it was opened
+var tabsFor = "go";          // what a chosen tab is for: "go" to it, or show it to the "side"
+var sideId = null;           // the session in the side pane (BT-009 FR-33); null: one pane
 const pastErrEl = document.getElementById("pasterr");
 let sessionList = [];      // the last list /sessions answered
 let groupList = [];        // the groups of tabs, as /groups answered last (Issue #169)
@@ -6165,6 +6224,7 @@ async function fetchWithin(url, options, ms) {
 
 function renderTabs() {
   if (tabsDlg && tabsDlg.open) renderTabPicker(); // (the list of the tabs shows the same sessions)
+  if (typeof sideKeep === "function") sideKeep();  // (the side pane shows one of them)
   // Rebuilt only when something shown has changed: the list is polled,
   // and replacing a tab under the pointer would swallow a click.
   // The tab being renamed holds the input: it is left alone until the
@@ -6289,7 +6349,8 @@ function paintTabMarks() {
     if (!s) continue;
     const mark = tabSays(s);
     // (A tab opened with a profile says which.)
-    put(el, mark, sessionTabTip(s) + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
+    put(el, mark, sessionTabTip(s) + (s.id === sideId ? " — shown in the side pane" : "") + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
+    el.classList.toggle("side", s.id === sideId); // (shown in the side pane)
     // The title the program gave (a tab without a name shows it): it changes often.
     const titleEl = el.querySelector(".ttitle");
     const title = sessionTabParts(s).title;
@@ -6368,7 +6429,8 @@ function groupChip(group) {
   return el;
 }
 function switchToSession(id) {
-  if (!id || id === sessionId) return;
+  if (!id || id === sessionId || PANE) return;
+  if (id === sideId) closeSide(false); // (one session is not shown twice: it comes to the left)
   // Activating a session: nothing typed around the switch may reach it
   // (Issue #78).
   armInputGuard();
@@ -6380,6 +6442,7 @@ function switchToSession(id) {
   renderTabs();
 }
 function openNewSession(profile) {
+  if (PANE) return;
   // A new session in this page: its tab appears and becomes the active one.
   // (`profile`: the name of the profile to open it with; none: the shell of +.)
   armInputGuard();
@@ -6393,6 +6456,8 @@ function leaveClosedTab(sock) {
   // The server said the attached session's tab was closed. `sock` is the
   // connection it said so on: a message of an older connection is void.
   if (ws !== sock || !sessionId) return;
+  // (A pane shows no other session: the outer page takes the pane away.)
+  if (PANE) { toOuter({ type: "closed", id: sessionId }); showNoSession(); return; }
   const id = sessionId;
   const next = tabAfterClose(sessionList, id);
   sessionList = sessionList.filter((s) => s.id !== id);
@@ -6970,6 +7035,9 @@ function tabMenuFor(el, x, y) {
     if (g !== own) items.push({ key: "into:" + g.id, label: "Add to " + groupSaid(g), run: () => intoGroup(id, g) });
   }
   if (own) items.push({ key: "out", label: "Remove from " + groupSaid(own), run: () => outOfGroup(id) });
+  // Two panes (BT-009 FR-33): this tab beside the one that is shown.
+  if (id === sideId) items.unshift({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
+  else if (sidePaneCan(sessionList, sessionId, id)) items.unshift({ key: "side", label: "Show to the side", run: () => openSide(id) });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
   return true;
 }
@@ -7114,16 +7182,31 @@ document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ p
 window.addEventListener("keydown", (e) => {
   const action = tabKeyAction(e);
   if (!action || e.isComposing || document.querySelector("dialog[open]")) return;
+  if (action === "pane" && !PANE && !sideId) return; // (there is no other pane: the key is the program's)
   e.preventDefault();
   e.stopPropagation();
-  if (e.repeat && action === "new") return; // (a key held down opens one tab)
+  // In a pane: the keys are the outer page's (the tabs are there).
+  if (PANE) { if (!e.repeat || action === "prev" || action === "next") toOuter({ type: "key", action }); return; }
+  if (e.repeat && action !== "prev" && action !== "next") return; // (a key held down opens one tab)
+  runTabKey(action, false);
+}, true);
+// What a key for the tabs does (`fromPane`: it was pressed in the side pane).
+function runTabKey(action, fromPane) {
+  if (action === "pane") {
+    if (fromPane) { window.focus(); ime.focus({ preventScroll: true }); }
+    else focusSide();
+    return;
+  }
+  if (document.querySelector("dialog[open]")) return;
+  if (fromPane) window.focus();
   if (action === "new") { openNewSession(); ime.focus({ preventScroll: true }); return; }
-  if (action === "find") { if (!e.repeat) openTabPicker(); return; }
+  if (action === "find") { openTabPicker(); return; }
+  if (action !== "prev" && action !== "next") return;
   // The tabs of the row, as they are shown (those of a folded group are not).
   const ids = Array.from(tabsEl.querySelectorAll(".tab")).filter((el) => el.offsetParent !== null && el.dataset.id).map((el) => el.dataset.id);
   const to = tabKeyTarget(ids, sessionId, action === "prev" ? -1 : 1);
   if (to && to !== sessionId) { switchToSession(to); ime.focus({ preventScroll: true }); }
-}, true);
+}
 // --- profiles (BT-009 FR-25) -------------------------------------------------
 // The config can name shells (BT-006 FR-28). When it does, a small button
 // beside + lists them: the shell of + first, then the profiles by name.
@@ -7386,7 +7469,8 @@ pastQEl.addEventListener("input", () => { renderPast(); loadPastPreviews(); });
 // The tabs of the row, in its order — those of a folded group too — with a
 // field that filters them. Up / Down choose a row, Enter goes to its tab.
 function tabPickerRows() {
-  return filterSessions(sessionList, tabsQEl.value, (s) => { const g = groupOf(s.id); return g && g.name ? g.name : ""; });
+  return filterSessions(sessionList, tabsQEl.value, (s) => { const g = groupOf(s.id); return g && g.name ? g.name : ""; })
+    .filter((s) => tabsFor !== "side" || s.id !== sessionId); // (beside the tab that is shown: another one)
 }
 function renderTabPicker() {
   const rows = tabPickerRows();
@@ -7429,8 +7513,11 @@ function renderTabPicker() {
     if (s.id === tabsPicked) { tabsQEl.setAttribute("aria-activedescendant", row.id); row.scrollIntoView({ block: "nearest" }); }
   }
 }
-function openTabPicker() {
+// (`purpose` "side": the tab chosen is shown in the side pane — FR-33.)
+function openTabPicker(purpose) {
   if (tabsDlg.open) return;
+  tabsFor = purpose === "side" ? "side" : "go";
+  document.getElementById("tabstitle").textContent = tabsFor === "side" ? "Show to the side" : "Tabs";
   tabsOpener = document.activeElement;
   tabsQEl.value = "";
   tabsPicked = null;
@@ -7443,9 +7530,10 @@ function pickTab(id) {
   if (!id) return;
   tabsSwitched = true;
   tabsDlg.close();
-  switchToSession(id);
+  if (tabsFor === "side") openSide(id);
+  else switchToSession(id);
 }
-document.getElementById("alltabs").onclick = openTabPicker;
+document.getElementById("alltabs").onclick = () => openTabPicker();
 document.getElementById("tabsclose").onclick = () => tabsDlg.close();
 tabsDlg.addEventListener("click", (ev) => { if (ev.target === tabsDlg) tabsDlg.close(); }); // the backdrop
 tabsQEl.addEventListener("input", () => { tabsPicked = null; renderTabPicker(); });
@@ -7845,6 +7933,175 @@ for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", 
 // While it is open, typing does not go to the program: whatever gives the
 // focus to where typing is taken, the view takes it back.
 ime.addEventListener("focus", () => { if (mdOpen) mdBody.focus({ preventScroll: true }); });
+// --- two panes side by side (BT-009 FR-33) ----------------------------------
+// The side pane is this same page, opened once more in a frame as a pane
+// (?pane=1&session=<id>): a whole terminal of its own — its connection,
+// its screen, its scrolling, its selection — on another session. To the
+// server it is one more page attached to that session. The server gives
+// the page only with the token, so the frame's address carries it, as
+// the address this page was opened with did (the pane takes it out of
+// its address as this page does).
+const SPLIT_KEY = "bt.split";           // the left pane's share of the width (localStorage)
+const SIDE_KEY = "bt_side";             // the session in the side pane (sessionStorage: this browser tab's)
+const splitBtn = document.getElementById("split");
+// The box that holds the panes: put around the terminal here, once.
+const panesEl = document.createElement("div");
+panesEl.id = "panes";
+termwrap.parentNode.insertBefore(panesEl, termwrap);
+panesEl.appendChild(termwrap);
+const paneSplit = document.createElement("div");
+paneSplit.id = "panesplit";
+paneSplit.hidden = true;
+paneSplit.tabIndex = 0;
+paneSplit.setAttribute("role", "separator");
+paneSplit.setAttribute("aria-orientation", "vertical");
+paneSplit.setAttribute("aria-label", "The border between the panes: drag it, or use the arrow keys");
+paneSplit.title = "Drag to give a pane more room; double-click for halves";
+const sidePane = document.createElement("div");
+sidePane.id = "sidepane";
+sidePane.hidden = true;
+const sideHead = document.createElement("div");
+sideHead.id = "sidehead";
+const sideName = document.createElement("span");
+sideName.id = "sidename";
+const sideGrow = document.createElement("span");
+sideGrow.className = "grow";
+const sideClose = document.createElement("button");
+sideClose.id = "sideclose";
+sideClose.type = "button";
+sideClose.textContent = "×";
+sideClose.title = "Close the side pane (its tab stays open)";
+sideClose.setAttribute("aria-label", "Close the side pane");
+sideHead.append(sideName, sideGrow, sideClose);
+const sideFrame = document.createElement("iframe");
+sideFrame.id = "sideframe";
+sideFrame.title = "The side pane's terminal";
+sidePane.append(sideHead, sideFrame);
+panesEl.append(paneSplit, sidePane);
+var splitRatio = splitRatioFrom(settingStored(SPLIT_KEY));
+if (PANE) splitBtn.hidden = true;
+function refit() { window.dispatchEvent(new Event("resize")); } // (the terminal measures itself again, and tells the shell)
+function applySplit() {
+  termwrap.style.flex = sideId ? splitRatio + " 1 0" : "";
+  sidePane.style.flex = (1 - splitRatio) + " 1 0";
+  paneSplit.setAttribute("aria-valuenow", String(Math.round(splitRatio * 100)));
+  refit();
+}
+function paintSide() {
+  const s = sideId ? sessionList.find((x) => x.id === sideId) : null;
+  const text = s ? sessionTabTip(s) : "";
+  if (sideName.textContent !== text) { sideName.textContent = text; sideName.title = text; }
+}
+function openSide(id) {
+  if (PANE || !sidePaneCan(sessionList, sessionId, id)) return;
+  if (id !== sideId) sideFrame.src = "/" + authQuery() + "&pane=1&session=" + encodeURIComponent(id);
+  sideId = id;
+  try { sessionStorage.setItem(SIDE_KEY, id); } catch (e) { /* (not kept over a reload) */ }
+  sidePane.hidden = false;
+  paneSplit.hidden = false;
+  panesEl.classList.add("split");
+  splitBtn.setAttribute("aria-pressed", "true");
+  applySplit();
+  paintSide();
+  paintTabMarks();
+}
+function closeSide(refocus) {
+  if (!sideId) return;
+  sideId = null;
+  try { sessionStorage.removeItem(SIDE_KEY); } catch (e) { /* */ }
+  sideFrame.src = "about:blank";
+  sidePane.hidden = true;
+  paneSplit.hidden = true;
+  sidePane.classList.remove("focused");
+  panesEl.classList.remove("split");
+  splitBtn.setAttribute("aria-pressed", "false");
+  applySplit();
+  paintTabMarks();
+  if (refocus) { window.focus(); ime.focus({ preventScroll: true }); }
+}
+function focusSide() {
+  if (!sideId || !sideFrame.contentWindow) return;
+  sideFrame.contentWindow.focus();
+  sideFrame.contentWindow.postMessage({ bt: "pane", type: "focus" }, location.origin);
+}
+// The side pane goes with the list of the tabs: a session that is closed,
+// or that is the one on the left now, is not in it any more. After a
+// reload the pane that was open comes back.
+var sideWanted = null;
+if (!PANE) try { sideWanted = sessionStorage.getItem(SIDE_KEY); } catch (e) { /* */ }
+function sideKeep() {
+  if (PANE) return;
+  if (sideId && !sidePaneCan(sessionList, sessionId, sideId)) closeSide(document.activeElement === sideFrame);
+  else if (sideId) paintSide();
+  else if (sideWanted && sessionId && sessionList.length) {
+    const id = sideWanted;
+    sideWanted = null;
+    if (sidePaneCan(sessionList, sessionId, id)) openSide(id);
+  }
+}
+splitBtn.onclick = () => {
+  if (sideId) { closeSide(true); return; }
+  if (!sessionList.some((s) => s.id !== sessionId) || !sessionId) { tabNote("Split shows another tab beside this one: open a second tab first."); return; }
+  openTabPicker("side");
+};
+sideClose.onclick = () => closeSide(true);
+// The border: dragged, or moved by the arrow keys; a double click makes halves.
+function setSplit(ratio, keep) {
+  splitRatio = ratio;
+  applySplit();
+  if (keep) storeSetting(SPLIT_KEY, String(splitRatio));
+}
+paneSplit.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  paneSplit.setPointerCapture(e.pointerId);
+  panesEl.classList.add("dragging");
+});
+paneSplit.addEventListener("pointermove", (e) => {
+  if (!panesEl.classList.contains("dragging")) return;
+  const box = panesEl.getBoundingClientRect();
+  setSplit(splitRatioAt(e.clientX, box.left, box.width), false);
+});
+const endSplitDrag = () => {
+  if (!panesEl.classList.contains("dragging")) return;
+  panesEl.classList.remove("dragging");
+  storeSetting(SPLIT_KEY, String(splitRatio));
+};
+paneSplit.addEventListener("pointerup", endSplitDrag);
+paneSplit.addEventListener("pointercancel", endSplitDrag);
+paneSplit.addEventListener("dblclick", () => setSplit(0.5, true));
+paneSplit.addEventListener("keydown", (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); e.stopPropagation(); setSplit(splitRatioStep(splitRatio, e.key === "ArrowRight" ? 1 : -1), true); }
+  else if (e.key === "Home" || e.key === "End") { e.preventDefault(); e.stopPropagation(); setSplit(e.key === "Home" ? SPLIT_MIN : SPLIT_MAX, true); }
+});
+// Which pane has the typing: the frame takes the focus out of this
+// document (its window loses it to the frame), and gives it back.
+function paintSideFocus() { sidePane.classList.toggle("focused", !!sideId && document.activeElement === sideFrame); }
+window.addEventListener("blur", () => setTimeout(paintSideFocus, 0));
+window.addEventListener("focus", () => setTimeout(paintSideFocus, 0));
+// What the side pane says to this page, and this page to its pane.
+window.addEventListener("message", (e) => {
+  const msg = e.data;
+  if (e.origin !== location.origin || !msg || msg.bt !== "pane") return;
+  if (PANE) {
+    if (e.source !== window.parent) return;
+    if (msg.type === "focus") ime.focus({ preventScroll: true });
+    return;
+  }
+  if (e.source !== sideFrame.contentWindow || !sideId) return;
+  if (msg.type === "key" && typeof msg.action === "string") runTabKey(msg.action, true);
+  else if (msg.type === "closed" && msg.id === sideId) refreshSessions(); // (its tab was closed: the list says so, and the pane goes)
+  else if (msg.type === "focus") paintSideFocus();
+});
+if (PANE) ime.addEventListener("focus", () => toOuter({ type: "focus" }));
+// The settings of the look are this browser's: changed in another page
+// (the outer page of a pane, another window), they are taken here too.
+window.addEventListener("storage", (e) => {
+  if (e.key === "bt.theme" && themeFrom(e.newValue) !== themeNow) setTheme(themeFrom(e.newValue));
+  else if (e.key === "bt.fontSize" && fontSizeFrom(e.newValue) !== fontSizeNow) setFontSize(fontSizeFrom(e.newValue));
+});
+sideKeep();
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss
   const s = cell.s;
   let fg = colorCss(s.fg, s.bold), bg = colorCss(s.bg, false);
