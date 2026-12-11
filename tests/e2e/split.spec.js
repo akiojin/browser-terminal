@@ -38,9 +38,12 @@ async function start() {
 }
 async function stop() {
   if (!server) return;
-  const gone = new Promise((r) => server.once("exit", r));
-  server.kill();
-  await gone;
+  // (One that has ended already says "exit" no more: it is not waited for.)
+  if (server.exitCode === null && server.signalCode === null) {
+    const gone = new Promise((r) => server.once("exit", r));
+    server.kill();
+    await gone;
+  }
   server = null;
 }
 
