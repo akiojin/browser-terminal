@@ -58,6 +58,7 @@ pub mod stages;
 pub mod store;
 pub mod tabs;
 pub mod transcript;
+pub mod title;
 pub mod tray;
 pub mod update;
 pub mod width_table;

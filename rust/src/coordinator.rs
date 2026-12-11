@@ -27,6 +27,7 @@ use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, Ticke
 use crate::bell::BellTracker;
 use crate::commands::{CommandView, Commands};
 use crate::osc7::Osc7Tracker;
+use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
@@ -279,6 +280,9 @@ pub struct SessionInfo {
     /// The profile the tab was opened with (BT-003 FR-70); `null`: the
     /// shell of `+`.
     pub profile: Option<String>,
+    /// The title the program in it gave its terminal (OSC 0 / 2; BT-003
+    /// FR-72); empty: none.
+    pub title: String,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -598,6 +602,10 @@ struct Session {
     pty: Option<PtyWorker>,
     cwd: String,
     osc7: Osc7Tracker,
+    /// The title the program gave its terminal (BT-003 FR-72), read out
+    /// of the output; empty: none. Not saved: a new shell has none.
+    title: String,
+    titles: TitleTracker,
     /// The profile it was opened with (BT-003 FR-70): the shell it gets
     /// again when it is restored. `None`: the shell of `+`.
     profile: Option<String>,
@@ -737,6 +745,7 @@ impl Session {
             unseen: self.unseen,
             bell: self.bell,
             profile: self.profile.clone(),
+            title: self.title.clone(),
         }
     }
 
@@ -1098,6 +1107,9 @@ impl Core {
                     // escape string, say: the new shell's output is read anew.)
                     session.bells = BellTracker::default();
                     session.commands.shell_restarted();
+                    // (The title was the old shell's programs'.)
+                    session.titles = TitleTracker::default();
+                    session.title.clear();
                     session.restored_replay = true;
                     // The next attach is a restored session's first one:
                     // its replay is sealed before the new console draws.
@@ -1416,6 +1428,8 @@ impl Core {
             pty,
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
+            title: String::new(),
+            titles: TitleTracker::default(),
             profile: profile.as_ref().map(|p| p.name.clone()),
             bells: BellTracker::default(),
             commands: Commands::default(),
@@ -1722,6 +1736,10 @@ impl Core {
                 let msg = Outbound::Text(json(&CwdMsg { kind: "cwd", cwd: &session.cwd }));
                 session.broadcast(&msg);
             }
+        }
+        // (The title: pages read it in the list of the sessions.)
+        if let Some(title) = session.titles.feed(&data) {
+            session.title = title;
         }
         // What is kept of it (BT-003 FR-37), found from the new bytes:
         // the history is not read again (Issue #124).
@@ -5899,6 +5917,34 @@ mod tests {
         // The same directory again is not news.
         rig.output(0, b"\x1b]7;file:///srv/app\x07");
         assert_eq!(c.drain().len(), 1);
+    }
+
+    /// The title a program gives its terminal (Issue #184) is the
+    /// session's, as the list shows it: the last one, until it is taken
+    /// away.
+    #[test]
+    fn a_title_the_program_sets_is_listed_with_the_session() {
+        let mut rig = rig();
+        let _c = rig.attach_new();
+        let _d = rig.attach_new();
+        assert_eq!(rig.list().iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["", ""]);
+        rig.output(0, b"\x1b]0;vim README.md\x07text");
+        assert_eq!(rig.list().iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["vim README.md", ""]);
+        // In pieces; by OSC 2; the other session has its own.
+        rig.output(0, b"\x1b]2;me@host");
+        rig.output(1, b"\x1b]0;other\x1b\\");
+        rig.output(0, b": ~/src\x1b\\$ ");
+        assert_eq!(rig.list().iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["me@host: ~/src", "other"]);
+        // Neither the name nor the label is the title's.
+        assert_eq!(rig.list()[0].name, "shell-1");
+        assert_eq!(rig.list()[0].user_name, None);
+        // An empty title takes it away.
+        rig.output(0, b"\x1b]0;\x07");
+        assert_eq!(rig.list().iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["", "other"]);
+        // On the wire: a field after the others.
+        let wire = serde_json::to_value(&rig.list()[1]).unwrap();
+        assert_eq!(wire["title"], "other");
+        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other"}"#));
     }
 
     // --- review hardening: counter, ids, worker release, backlog -------------

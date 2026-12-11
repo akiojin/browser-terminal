@@ -220,6 +220,11 @@
   .tab .tnum { flex: none; font-variant-numeric: tabular-nums; }
   .tab .tsep { flex: none; white-space: pre; opacity: 0.6; }
   .tab .tuser { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  /* The title the program gave its terminal (a tab without a name): an aid, said softly. */
+  .tab .ttitle { flex: 0 1 auto; min-width: 0; max-width: 18em; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+  .tab .ttitle:empty { display: none; }
+  .tab .ttitle::before { content: " \00b7  "; white-space: pre; opacity: 0.6; }
+  .tab.renaming .ttitle { display: none; }
   .tab .tstate { flex: none; white-space: pre; }
   .tab:not(.active) .tnum { color: var(--text); opacity: 0.85; }
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
@@ -2320,11 +2325,26 @@ function sessionTabParts(s) {
   // the label the session was made with (shell-N — the number seats are
   // called by; a rename never changes it), the name the user gave it,
   // if any, and the state when the shell has exited (as the header chip).
+  // A tab without a name says, after its number, the title the program
+  // in it gave its terminal (Issue #184) — an aid: neither the number
+  // nor a name is ever replaced by it.
+  const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
   return {
     label: (s && s.name) || "",
-    user: s && typeof s.user_name === "string" ? s.user_name.trim() : "",
+    user,
+    title: user ? "" : sessionTitle(s),
     state: s && s.alive ? "" : " (exited)",
   };
+}
+// The title the program in the session gave its terminal (OSC 0 / 2), as
+// the server lists it; "": none (or a server that lists none).
+function sessionTitle(s) {
+  return s && typeof s.title === "string" ? s.title.trim() : "";
+}
+// A tab's tooltip: what it is called, the profile it was opened with, the title.
+function sessionTabTip(s) {
+  const title = sessionTitle(s);
+  return sessionOptionLabel(s) + (s && typeof s.profile === "string" && s.profile ? " (" + s.profile + ")" : "") + (title ? " — " + title : "");
 }
 function sessionOptionLabel(s) {
   // The same as one string (the tab's tooltip, the close button's name).
@@ -3027,7 +3047,7 @@ function sessionMatches(s, query, extra) {
   const words = String(query == null ? "" : query).toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
   if (!s) return false;
-  const text = [s.name, s.user_name, s.cwd, s.profile, extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
+  const text = [s.name, s.user_name, s.cwd, s.profile, s.title, extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
   return words.every((w) => text.includes(w));
 }
 // The sessions of `list` that match, in the list's order. (`extraOf`: what
@@ -6218,6 +6238,7 @@ function renderTabs() {
     };
     part("tnum", parts.label);
     if (parts.user) { part("tsep", " · "); part("tuser", parts.user); }
+    else part("ttitle", parts.title); // (kept up to date where the marks are: the tab is not built again for it)
     if (parts.state) part("tstate", parts.state);
     const closeEl = document.createElement("button");
     closeEl.className = "tclose";
@@ -6268,7 +6289,11 @@ function paintTabMarks() {
     if (!s) continue;
     const mark = tabSays(s);
     // (A tab opened with a profile says which.)
-    put(el, mark, sessionOptionLabel(s) + (typeof s.profile === "string" && s.profile ? " (" + s.profile + ")" : "") + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
+    put(el, mark, sessionTabTip(s) + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
+    // The title the program gave (a tab without a name shows it): it changes often.
+    const titleEl = el.querySelector(".ttitle");
+    const title = sessionTabParts(s).title;
+    if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
   }
   // A folded group says it for its tabs: the bell if one of them rang.
   for (const el of tabsEl.querySelectorAll(".tgroup")) {
@@ -7390,7 +7415,7 @@ function renderTabPicker() {
     const meta = document.createElement("div");
     meta.className = "pmeta";
     const group = groupOf(s.id);
-    meta.textContent = [group ? "group " + (group.name || "(unnamed)") : "", typeof s.profile === "string" ? s.profile : "", s.cwd ? String(s.cwd) : ""].filter(Boolean).join(" · ");
+    meta.textContent = [sessionTitle(s), group ? "group " + (group.name || "(unnamed)") : "", typeof s.profile === "string" ? s.profile : "", s.cwd ? String(s.cwd) : ""].filter(Boolean).join(" · ");
     meta.title = meta.textContent;
     info.append(name, meta);
     row.append(info);

@@ -1,6 +1,6 @@
 # BT-006 設定と互換
 
-- 版: 13
+- 版: 14
 - 状態: 確定
 - 出典: 設計書 v0.2 §2（互換を維持するもの）、§3（設定の読み書き、機械名ラベル、
   診断出力）、§8（互換の義務のうち store の形式の版数と `min_update_from`）、§12-U4、
@@ -185,6 +185,9 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
      `GET /api/commands?session=<id>[&since=<n>]`。エージェント API のほかの経路と
      同じ扱い（`api_enabled`、認証、起動直後と更新の途中の 503）。`/api/sessions`・
      `/api/exec`・`/api/transcript` の形は変えない。
+  12. プログラムが付けたタイトル（版 14。Issue #184。規則は BT-003 FR-72）：
+     `GET /sessions` の各要素の `title`（文字列。無ければ `""`。`profile` の後ろ）。
+     これを持たないサーバーに対して、UI はタイトルを出さないだけである。
 - FR-23（版 2。Issue #82）: `GET /api/transcript` は、開いているタブに加えて、過去の
   セッションの id にも答える。応答の形（`session`、`name`、`seq`、`alive`、`text`）と
   `since` の意味は変えない。

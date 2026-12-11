@@ -2181,7 +2181,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null}}"#,
+                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":""}}"#,
                 info["created_at"], info["cwd"]
             )
         );
