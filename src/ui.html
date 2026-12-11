@@ -354,7 +354,7 @@
   #term .cur { background: var(--term-fg); color: var(--bg); }
   #termwrap.focused #term .cur { animation: curblink 1.1s steps(1) infinite; }
   @keyframes tblink { 0%, 60% { visibility: visible; } 61%, 100% { visibility: hidden; } }
-@media (prefers-reduced-motion: reduce) { #term span:not(.cur) { animation-name: none !important; } }
+@media (prefers-reduced-motion: reduce) { #term span:not(.cur), #term .blkseg { animation-name: none !important; } }
 @keyframes curblink { 0%, 55% { background: var(--term-fg); color: var(--bg); }
                         56%, 100% { background: transparent; color: inherit; } }
   /* The cursor's shape (DECSCUSR; BT-009 FR-27): an underline or a bar in
@@ -1328,6 +1328,9 @@ class TermCore {
     this.cx = Math.min(sv.x, this.cols - 1); this.cy = Math.min(sv.y, this.rows - 1);
     this.style = sv.style; this.g0 = sv.g0; this.g1 = sv.g1; this.gl = sv.gl;
     this.originMode = !!sv.origin;
+    // (In origin mode the cursor is inside the scroll region — the one
+    // there is now, which may be another than when it was saved.)
+    if (this.originMode) this.cy = Math.max(this.scrollTop, Math.min(this.scrollBottom, this.cy));
     this.wrapPending = false;
   }
 
@@ -1683,8 +1686,10 @@ class TermCore {
         this.wrapPending = false; break;
       }
       case "I": { // CHT: forward by that many stops
+        // (At the last column it moves nothing, and a wrap that is still
+        // to come stays to come: the next character goes to the next row.)
         for (let i = 0; i < p1 && this.cx < this.cols - 1; i++) this.cx = this.nextTabStop(this.cx);
-        this.wrapPending = false; break;
+        break;
       }
       case "g": { // TBC: clear the stop at the cursor (0), or all of them (3)
         if (prefix !== "") break;
@@ -3701,6 +3706,7 @@ function paintBlock(rowEl, block, x, cell) {
     d.style.backgroundColor = color;
     const ink = block.ink * (cell.s.dim ? 0.6 : 1);
     if (ink !== 1) d.style.opacity = String(ink);
+    if (cell.s.blink) d.style.animation = "tblink 1.2s steps(1) infinite"; // (the shape blinks as its text would)
     rowEl.appendChild(d);
   }
 }
