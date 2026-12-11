@@ -2808,6 +2808,29 @@ else {
   eq(h.termPalette("nothing").bg, dark.bg, "settings: an unknown theme is the dark one");
 }
 
+// --- the keys for the tabs (Issue #181; BT-009 FR-29) -----------------------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const { tabKeyAction, tabKeyTarget } = new Function(html.slice(hBegin, hEnd) + "\nreturn { tabKeyAction, tabKeyTarget };")();
+  const key = (key, code, mods) => tabKeyAction(Object.assign({ key, code, altKey: false, shiftKey: false, ctrlKey: false, metaKey: false }, mods));
+  const AS = { altKey: true, shiftKey: true };
+  eq([key("T", "KeyT", AS), key("t", "KeyT", AS), key("ArrowLeft", "ArrowLeft", AS), key("ArrowRight", "ArrowRight", AS)].join(","),
+     "new,new,prev,next", "tab keys: Alt+Shift+T, Alt+Shift+Left and Right");
+  // (Another layout's letter on the T key, and a T that is on another key.)
+  eq([key("\u0415", "KeyT", AS), key("T", "KeyY", AS)].join(","), "new,new", "tab keys: the T key, or the letter T");
+  eq([key("T", "KeyT", { altKey: true }), key("T", "KeyT", { shiftKey: true }), key("ArrowLeft", "ArrowLeft", { altKey: true }),
+      key("ArrowRight", "ArrowRight", { shiftKey: true }), key("ArrowLeft", "ArrowLeft", { ctrlKey: true, shiftKey: true }),
+      key("T", "KeyT", { altKey: true, shiftKey: true, ctrlKey: true }), key("ArrowLeft", "ArrowLeft", { altKey: true, shiftKey: true, metaKey: true }),
+      key("ArrowUp", "ArrowUp", AS), key("R", "KeyR", AS), key("Alt", "AltLeft", AS)].map(String).join(","),
+     "null,null,null,null,null,null,null,null,null,null", "tab keys: no other key or set of modifiers is one");
+  // Which tab is the one before / after, going round.
+  eq([tabKeyTarget(["a", "b", "c"], "b", 1), tabKeyTarget(["a", "b", "c"], "c", 1), tabKeyTarget(["a", "b", "c"], "a", -1), tabKeyTarget(["a", "b", "c"], "b", -1)].join(","),
+     "c,a,c,a", "tab keys: the next and the one before, round the ends");
+  eq([tabKeyTarget(["a"], "a", 1), tabKeyTarget([], "a", 1), tabKeyTarget(["a", "b"], "zz", 1), tabKeyTarget(["a", "b"], "zz", -1), tabKeyTarget(["a", "b"], null, 1)].map(String).join(","),
+     "null,null,a,b,a", "tab keys: nowhere to go with one tab or none; from a tab that is not in the row, the first or the last");
+}
+
 // --- the server's tables of widths are the page's (Issue #179) --------------
 {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
