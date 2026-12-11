@@ -300,6 +300,18 @@
                user-select: none; -webkit-user-select: none; }
   #findmarks .fmark { position: absolute; background: rgba(210, 153, 34, 0.38); box-shadow: inset 0 0 0 1px rgba(210, 153, 34, 0.6); }
   #findmarks .fmark.cur { background: rgba(255, 140, 0, 0.6); box-shadow: inset 0 0 0 1.5px #ffd08a; }
+  /* Links (BT-009 FR-23): the link under the pointer is underlined, and
+     where it goes is shown next to it. Laid over the rows, as the marks of
+     the search are: the rows themselves are not changed. */
+  #linkmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none;
+               user-select: none; -webkit-user-select: none; }
+  #linkmarks .lmark { position: absolute; box-sizing: border-box; border-bottom: 1px solid #58a6ff; }
+  #linktip { position: absolute; z-index: 6; max-width: min(90%, 60em); padding: 3px 8px; border-radius: 6px;
+             background: #1c2230; border: 1px solid #3a4560; color: #d8dee9; font: 12px/1.4 system-ui, sans-serif;
+             box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); pointer-events: none; user-select: none; -webkit-user-select: none; }
+  #linktip .lurl { font-family: ui-monospace, Consolas, monospace; color: #9ecbff; overflow-wrap: anywhere; }
+  #linktip .lhow { margin-left: 0.8em; color: #8b96a8; white-space: nowrap; }
+  #termwrap.linkgo, #termwrap.linkgo #term { cursor: pointer; }
   /* The small loading note has the same corner: it goes below the field. */
   #termwrap.finding #loading.compact { top: 46px; }
   /* "Show older history" (BT-009 FR-14): one row over the terminal's
@@ -432,6 +444,8 @@
   <div id="term"></div>
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
   <div id="findmarks" aria-hidden="true"></div>
+  <div id="linkmarks" aria-hidden="true"></div>
+  <div id="linktip" role="tooltip" hidden><span class="lurl"></span><span class="lhow"></span></div>
   <div id="olderband" hidden><button id="olderbtn" type="button"></button></div>
   <div id="findbar" role="search" hidden>
     <input id="findq" type="text" aria-label="Find in the history and on the screen" placeholder="Find" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
@@ -507,6 +521,7 @@ let tcSharedCells = new Map();    // the one style object -> Map(text + width ->
 let tcSharedOf = new WeakMap();   // any style object -> the one style object
 let tcSharedCount = 0;
 function tcSharedCell(c) {
+  if (c.l) return { t: c.t, w: c.w, s: c.s, l: c.l }; // (a cell of a link: its own; there are few)
   let style = tcSharedOf.get(c.s);
   if (!style) {
     const s = c.s;
@@ -535,6 +550,45 @@ function tcSharedCell(c) {
   return cell;
 }
 const TC_TERM_BG = "#0c0f14";
+// ---------------------------------------------------------------------------
+// Links (BT-009 FR-23). Only http and https are links.
+// tcFindUrls: the URLs in a line of text, as [{ start, end, url }] (text
+// units). A URL ends at a blank, a quote, an angle bracket, or a character
+// that is not ASCII (text in another script follows without a blank). What
+// a sentence puts behind it is not its own: . , ; : ! ? and a closing
+// bracket that has no opening one inside the URL.
+// ---------------------------------------------------------------------------
+const TC_URL_RE = /https?:\/\/[^\s\x00-\x20"'<>`\x7f-\uffff]+/gi;
+const TC_URL_PAIRS = { ")": "(", "]": "[", "}": "{" };
+function tcFindUrls(text) {
+  const out = [];
+  text = String(text == null ? "" : text);
+  TC_URL_RE.lastIndex = 0;
+  let m;
+  while ((m = TC_URL_RE.exec(text)) !== null) {
+    const start = m.index;
+    if (start > 0 && /[A-Za-z0-9+.\-]/.test(text[start - 1])) continue; // the end of another word
+    let url = m[0];
+    for (;;) {
+      const last = url[url.length - 1];
+      if (".,;:!?".includes(last)) { url = url.slice(0, -1); continue; }
+      const open = TC_URL_PAIRS[last];
+      if (open) {
+        let opens = 0, closes = 0;
+        for (const ch of url) { if (ch === open) opens++; else if (ch === last) closes++; }
+        if (closes > opens) { url = url.slice(0, -1); continue; }
+      }
+      break;
+    }
+    if (!tcIsLinkUrl(url)) continue;
+    out.push({ start, end: start + url.length, url });
+  }
+  return out;
+}
+function tcIsLinkUrl(url) { // http(s), with something that can be a host
+  return typeof url === "string" && /^https?:\/\/[A-Za-z0-9\[][^\s\x00-\x20\x7f]*$/i.test(url);
+}
+const TC_LINK_ROWS_MAX = 200; // rows read as one line at the most
 function tcHexColor(v) { // "#rrggbb" (any case) -> normalized, else null
   if (typeof v !== "string") return null;
   const m = /^#([0-9a-fA-F]{6})$/.exec(v.trim());
@@ -616,6 +670,8 @@ class TermCore {
     this.g0 = "B"; this.g1 = "B"; this.gl = 0;
     this.state = "ground"; this.escBuf = ""; this.csiPrefix = "";
     this.oscBuf = ""; this.oscKind = ""; // escape-string content / opener kind
+    this.oscOver = false;        // the string was longer than is kept
+    this.link = null;            // OSC 8: what the text written now links to
     this.lastCell = null;        // for combining chars / REP
     this.lastCellRow = null;     // row array holding lastCell
     this.lastChar = null;
@@ -735,6 +791,70 @@ class TermCore {
       return "\x1b[200~" + t + "\x1b[201~"; // newlines stay LF inside the markers
     }
     return t.replace(/\n/g, "\r"); // no bracketed paste: CR submits each line
+  }
+  // The link at a cell (BT-009 FR-23): `row` counts over the history and
+  // the screen, `x` is the cell. { url, parts: [{ row, x0, x1 }] } — the
+  // cells it covers, row by row (a link goes on over a wrap) — or null.
+  // What the program said (OSC 8) comes before what the text looks like.
+  linkAt(row, x) {
+    const sb = this.scrollback, n = sb.length, total = n + this.grid.length, cols = this.cols;
+    const rowAt = (i) => (i < n ? sb[i] : this.grid[i - n]);
+    if (!(row >= 0 && row < total && x >= 0 && x < cols)) return null;
+    const joins = (r) => typeof r.wrapped === "number" && r.wrapped > 0 && r.wrapped <= cols;
+    const widthOf = (i) => { const r = rowAt(i); return i + 1 < total && joins(r) ? r.wrapped - (r.wrapPad || 0) : cols; };
+    const here = rowAt(row)[x];
+    if (here && here.l) {
+      const url = here.l;
+      const is = (i, cx) => { const c = rowAt(i)[cx]; return !!c && c.l === url; };
+      let x0 = x, x1 = x + 1;
+      while (x0 > 0 && is(row, x0 - 1)) x0--;
+      while (x1 < cols && is(row, x1)) x1++;
+      const parts = [{ row, x0, x1 }];
+      // Back over the wraps, and on over them.
+      for (let i = row, a = x0; a === 0 && i > 0 && parts.length < TC_LINK_ROWS_MAX && joins(rowAt(i - 1)); ) {
+        const w = widthOf(i - 1);
+        if (w < 1 || !is(i - 1, w - 1)) break;
+        a = w - 1;
+        while (a > 0 && is(i - 1, a - 1)) a--;
+        parts.unshift({ row: i - 1, x0: a, x1: w });
+        i--;
+      }
+      for (let i = row, b = x1; i + 1 < total && parts.length < TC_LINK_ROWS_MAX && joins(rowAt(i)) && b >= widthOf(i) && is(i + 1, 0); ) {
+        b = 1;
+        while (b < cols && is(i + 1, b)) b++;
+        parts.push({ row: i + 1, x0: 0, x1: b });
+        i++;
+      }
+      return { url, parts };
+    }
+    // The line this row is of: its rows, its text, and the cell of each unit of the text.
+    let first = row;
+    while (first > 0 && row - first < TC_LINK_ROWS_MAX && joins(rowAt(first - 1))) first--;
+    let last = row;
+    while (last + 1 < total && last - first < TC_LINK_ROWS_MAX && joins(rowAt(last))) last++;
+    let s = "";
+    const at = []; // per text unit: row, cell, cells
+    for (let i = first; i <= last; i++) {
+      const r = rowAt(i), w = widthOf(i), m = Math.min(r.length, w);
+      for (let cx = 0; cx < m; cx++) {
+        const c = r[cx];
+        if (!c || c.w === 0) continue;
+        for (let k = 0; k < c.t.length; k++) at.push([i, cx, c.w]);
+        s += c.t;
+      }
+      // (The history keeps a row without the blanks at its end; at a wrap they are text.)
+      if (i < last) for (let cx = r.length; cx < w; cx++) { at.push([i, cx, 1]); s += " "; }
+    }
+    if (s.indexOf("://") < 0) return null;
+    for (const u of tcFindUrls(s)) {
+      const a = at[u.start], b = at[u.end - 1];
+      if (row < a[0] || row > b[0]) continue;
+      const parts = [];
+      for (let i = a[0]; i <= b[0]; i++) parts.push({ row: i, x0: i === a[0] ? a[1] : 0, x1: i === b[0] ? b[1] + b[2] : widthOf(i) });
+      const mine = parts[row - a[0]];
+      if (x >= mine.x0 && x < mine.x1) return { url: u.url, parts };
+    }
+    return null;
   }
   pasteAsks(text) {
     // How many lines a paste of `text` would hand to the program one by
@@ -939,7 +1059,7 @@ class TermCore {
     while (n > 0) {
       const c = row[n - 1];
       const s = c.s;
-      if (c === this.lastCell || c.w !== 1 || c.t !== " " || s.bg !== null || s.reverse || s.underline || s.strike) break;
+      if (c === this.lastCell || c.w !== 1 || c.t !== " " || c.l || s.bg !== null || s.reverse || s.underline || s.strike) break;
       n--;
     }
     row.length = n;
@@ -1122,8 +1242,9 @@ class TermCore {
     const charset = this.gl === 0 ? this.g0 : this.g1;
     if (charset === "0" && TC_DEC_GRAPHICS[ch]) text = TC_DEC_GRAPHICS[ch];
     const cell = { t: text, w: width, s: this.style };
+    if (this.link) cell.l = this.link;
     row[this.cx] = cell;
-    if (width === 2) row[this.cx + 1] = { t: "", w: 0, s: this.style };
+    if (width === 2) { row[this.cx + 1] = { t: "", w: 0, s: this.style }; if (this.link) row[this.cx + 1].l = this.link; }
     if (this.insertMode) this.fixRowPairs(this.cy); // the shift may have split a pair
     this.touchRowArr(row);
     this.lastCell = cell; this.lastCellRow = row; this.lastChar = ch;
@@ -1388,13 +1509,22 @@ class TermCore {
     // Ours: "keep the screen" (see keepRows). It counts for the leaving
     // of the alt screen that follows, and only inside the alt screen.
     if (payload === "7373;bt;keep-screen") { this.keepScreen = this.altActive; return; }
+    // OSC 8 ; params ; URI: the text from here on links to URI (an empty
+    // one: to nothing). Only http and https are links (BT-009 FR-23); a
+    // URI that was too long to keep is none.
+    if (payload.startsWith("8;")) {
+      const i = payload.indexOf(";", 2);
+      const url = i < 0 ? "" : payload.slice(i + 1);
+      this.link = !this.oscOver && tcIsLinkUrl(url) ? url : null;
+      return;
+    }
     if (!this.onResponse) return;
     if (payload === "10;?") this.onResponse(tcOscColorReply(10, this.termFg));
     else if (payload === "11;?") this.onResponse(tcOscColorReply(11, this.termBg));
   }
   endString() { // BEL or ST terminated an escape string (OSC / DCS / APC ...)
     if (this.oscKind === "osc") this.doOsc(this.oscBuf);
-    this.oscBuf = "";
+    this.oscBuf = ""; this.oscOver = false;
     this.state = "ground";
   }
   doDecAln() { // ESC # 8: fill screen with E
@@ -1430,7 +1560,7 @@ class TermCore {
         }
         case "esc": {
           if (ch === "[") { this.state = "csi"; this.escBuf = ""; this.csiPrefix = ""; }
-          else if (ch === "]") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "osc"; }
+          else if (ch === "]") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "osc"; this.oscOver = false; }
           else if (ch === "P" || ch === "X" || ch === "^" || ch === "_") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "str"; }
           else if (ch === "(") this.state = "charset0";
           else if (ch === ")") this.state = "charset1";
@@ -1447,7 +1577,8 @@ class TermCore {
           // string types (DCS/APC/...) are buffered too but never acted on.
           if (ch === "\x07") this.endString();
           else if (ch === "\x1b") this.state = "oscEsc";
-          else if (this.oscBuf.length < 1024) this.oscBuf += ch;
+          else if (this.oscBuf.length < 2048) this.oscBuf += ch;
+          else this.oscOver = true;
           break;
         }
         case "oscEsc": {
@@ -2590,6 +2721,12 @@ const findBar = document.getElementById("findbar");
 const findQ = document.getElementById("findq");
 const findCountEl = document.getElementById("findcount");
 const findMarksEl = document.getElementById("findmarks");
+const linkMarksEl = document.getElementById("linkmarks");
+const linkTipEl = document.getElementById("linktip");
+let linkPoint = null;   // where the pointer is over the terminal (client x, y), or null
+let linkMods = { go: false, shift: false }; // Ctrl/Cmd and Shift, as last seen
+let linkKey = "";       // what is shown now (nothing is rebuilt while it stays)
+let linkPressed = null; // the link the button went down on, with the keys that open it
 const finder = new TermFind();
 let findOpen = false;
 let findExact = false;  // letters match only in their own case
@@ -3314,6 +3451,7 @@ function render() {
     preeditEl.style.display = "none";
   }
   if (findOpen) paintFind();
+  if (linkPoint || linkKey) paintLink(); // (what is under the pointer may have changed)
   paintOlder();
   paintDownload();
   lastPaintAt = performance.now();
@@ -4769,6 +4907,96 @@ window.addEventListener("mouseup", (e) => {
 window.addEventListener("blur", dropMouse);
 // The right button is the program's too: no browser menu over it.
 termwrap.addEventListener("contextmenu", (e) => { if (mouseHeld !== null || mouseForApp(e)) e.preventDefault(); });
+
+// --- links (BT-009 FR-23) ---------------------------------------------------
+// The link under the pointer — a URL in the text, or what the program said
+// its text links to (OSC 8) — is underlined, and where it goes is shown
+// next to it: always the real destination, which a program's text may
+// differ from. Ctrl+click (Cmd+click on a Mac) opens it in a new tab; with
+// Shift as well while the program has the mouse, as for selecting text.
+// Only http and https go anywhere (TermCore.linkAt gives no other).
+const LINK_GO_KEY = /Mac|iPhone|iPad/.test(navigator.platform || "") ? "\u2318" : "Ctrl";
+function linkNeedsShift() { return viewOffset === 0 && mouseTracking(term.mouseModes) !== null; }
+function linkOpens(e) { return (e.ctrlKey || e.metaKey) && (e.shiftKey || !linkNeedsShift()); }
+function linkUnder(clientX, clientY) {
+  const rect = termEl.getBoundingClientRect();
+  const x = Math.floor((clientX - rect.left - termPadL) / charW), y = Math.floor((clientY - rect.top - termPadT) / lineH);
+  if (x < 0 || x >= term.cols || y < 0 || y >= term.rows) return null;
+  const link = term.linkAt(term.scrollback.length - viewOffset + y, x);
+  return link ? { url: link.url, parts: link.parts, y } : null;
+}
+function paintLink() {
+  const link = linkPoint ? linkUnder(linkPoint.x, linkPoint.y) : null;
+  const from = term.scrollback.length - viewOffset;
+  const needShift = link ? linkNeedsShift() : false;
+  const go = !!link && linkMods.go && (linkMods.shift || !needShift);
+  const key = link ? link.url + "\x01" + link.y + "\x01" + link.parts.map((p) => (p.row - from) + ":" + p.x0 + ":" + p.x1).join(",") +
+    "\x01" + needShift + "\x01" + Math.round(linkPoint.x) + "\x01" + charW + "\x01" + lineH : "";
+  termwrap.classList.toggle("linkgo", go);
+  if (key === linkKey) return;
+  linkKey = key;
+  linkMarksEl.textContent = "";
+  if (!link) { linkTipEl.hidden = true; return; }
+  for (const p of link.parts) {
+    const y = p.row - from;
+    if (y < 0 || y >= term.rows) continue;
+    const el = document.createElement("div");
+    el.className = "lmark";
+    el.style.cssText = "left:" + (termPadL + p.x0 * charW) + "px;top:" + (termPadT + y * lineH) + "px;width:" +
+      Math.max(0, Math.min(p.x1, term.cols) - p.x0) * charW + "px;height:" + lineH + "px;";
+    linkMarksEl.appendChild(el);
+  }
+  linkTipEl.firstChild.textContent = link.url;
+  linkTipEl.lastChild.textContent = LINK_GO_KEY + (needShift ? "+Shift" : "") + "+click to open";
+  linkTipEl.hidden = false;
+  // Below the row the pointer is on; above it when there is no room below.
+  const wrap = termwrap.getBoundingClientRect();
+  const w = linkTipEl.offsetWidth, h = linkTipEl.offsetHeight;
+  let top = termPadT + (link.y + 1) * lineH + 3;
+  if (top + h > wrap.height - 2) top = Math.max(0, termPadT + link.y * lineH - h - 3);
+  const left = Math.max(2, Math.min(linkPoint.x - wrap.left + 8, wrap.width - w - 4));
+  linkTipEl.style.left = left + "px";
+  linkTipEl.style.top = top + "px";
+}
+function linkSeen(e) {
+  linkMods = { go: e.ctrlKey || e.metaKey, shift: e.shiftKey };
+}
+function openLink(url) {
+  // Only what a browser takes as http or https is opened, in a tab of its
+  // own that knows nothing of this page.
+  let u;
+  try { u = new URL(url); } catch (_) { return false; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  window.open(u.href, "_blank", "noopener,noreferrer");
+  return true;
+}
+termwrap.addEventListener("mousemove", (e) => {
+  linkSeen(e);
+  const over = e.buttons === 0 && !sbtrack.contains(e.target) && !findBar.contains(e.target) && !olderBand.contains(e.target);
+  linkPoint = over ? { x: e.clientX, y: e.clientY } : null;
+  paintLink();
+});
+termwrap.addEventListener("mouseleave", () => { linkPoint = null; paintLink(); });
+for (const type of ["keydown", "keyup"]) {
+  window.addEventListener(type, (e) => { linkSeen(e); if (linkPoint) paintLink(); }, true);
+}
+window.addEventListener("blur", () => { linkMods = { go: false, shift: false }; linkPoint = null; paintLink(); });
+termwrap.addEventListener("mousedown", (e) => {
+  // (With the keys that open a link, a press on one starts no selection.)
+  linkPressed = e.button === 0 && linkOpens(e) && !sbtrack.contains(e.target) && !findBar.contains(e.target) ? linkUnder(e.clientX, e.clientY) : null;
+  if (linkPressed) { e.preventDefault(); linkPoint = null; paintLink(); }
+}, true);
+termwrap.addEventListener("click", (e) => {
+  const pressed = linkPressed;
+  linkPressed = null;
+  if (!pressed || e.button !== 0 || !linkOpens(e)) return;
+  // The button came up on the link it went down on.
+  const now = linkUnder(e.clientX, e.clientY);
+  if (!now || now.url !== pressed.url) return;
+  e.preventDefault();
+  openLink(now.url);
+  ime.focus({ preventScroll: true });
+});
 
 // --- wheel forwarding -------------------------------------------------------
 // A mouse-reporting app repaints its viewport as it consumes wheel

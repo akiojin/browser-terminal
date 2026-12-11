@@ -12,7 +12,7 @@ const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
 const end = html.indexOf("/* === TERM-CORE-END === */");
 if (begin < 0 || end < 0) { console.error("FAIL: TERM-CORE markers not found"); process.exit(1); }
 const src = html.slice(begin, end);
-const { TermCore, TermFind, tcKeySeq } = new Function(src + "\nreturn { TermCore, TermFind: typeof TermFind === \"undefined\" ? null : TermFind, tcKeySeq: typeof tcKeySeq === \"undefined\" ? null : tcKeySeq };")();
+const { TermCore, TermFind, tcKeySeq, tcFindUrls } = new Function(src + "\nreturn { TermCore, TermFind: typeof TermFind === \"undefined\" ? null : TermFind, tcKeySeq: typeof tcKeySeq === \"undefined\" ? null : tcKeySeq, tcFindUrls: typeof tcFindUrls === \"undefined\" ? null : tcFindUrls };")();
 
 let failures = 0;
 function eq(actual, expected, name) {
@@ -2405,6 +2405,133 @@ else {
     eq(t.pasteAsks("rm -rf x\n"), 0, "paste: not asked about with bracketed paste on (one line)");
     t.feed("\x1b[?2004l");
     eq(t.pasteAsks("echo a\necho b"), 2, "paste: asked about again once bracketed paste is off");
+  }
+}
+// --- Links (Issue #175; BT-009 FR-23) ---
+// tcFindUrls(text): the http(s) URLs in a line of text, [{ start, end, url }].
+if (!tcFindUrls) { failures++; console.log("FAIL: tcFindUrls is not in the terminal core"); }
+else {
+  const urls = (text) => tcFindUrls(text).map((u) => u.url);
+  const one = (text, url, name) => eq(JSON.stringify(urls(text)), JSON.stringify(url === null ? [] : [url]), "url: " + name);
+  one("see https://example.com/a/b?x=1&y=2#frag for more", "https://example.com/a/b?x=1&y=2#frag", "in a sentence");
+  one("http://localhost:17337/", "http://localhost:17337/", "the whole line, with a port");
+  one("HTTPS://Example.COM/Path", "HTTPS://Example.COM/Path", "the scheme in capitals");
+  eq(JSON.stringify(tcFindUrls("go to https://a.example/x now")), JSON.stringify([{ start: 6, end: 25, url: "https://a.example/x" }]), "url: where it is");
+  eq(JSON.stringify(urls("https://a.example/1 and http://b.example/2")), JSON.stringify(["https://a.example/1", "http://b.example/2"]), "url: two in a line");
+  // Where a URL ends: a blank, a quote, an angle bracket, a control character.
+  one("<https://example.com/x>", "https://example.com/x", "in angle brackets");
+  one("\"https://example.com/x\"", "https://example.com/x", "in double quotes");
+  one("'https://example.com/x'", "https://example.com/x", "in single quotes");
+  one("`https://example.com/x`", "https://example.com/x", "in backticks");
+  one("https://example.com/x\tnext", "https://example.com/x", "before a tab");
+  // What a sentence puts behind a URL is not the URL's.
+  one("Read https://example.com/x.", "https://example.com/x", "a full stop behind it");
+  one("https://example.com/x, then", "https://example.com/x", "a comma behind it");
+  one("https://example.com/x; https", "https://example.com/x", "a semicolon behind it");
+  one("Is it https://example.com/x?", "https://example.com/x", "a question mark behind it");
+  one("https://example.com/x!!", "https://example.com/x", "exclamation marks behind it");
+  one("https://example.com/x:", "https://example.com/x", "a colon behind it");
+  one("https://example.com/a.b.c/d.html", "https://example.com/a.b.c/d.html", "dots inside it");
+  one("https://example.com/?q=a,b;c", "https://example.com/?q=a,b;c", "commas and semicolons inside it");
+  // Brackets: its own when they pair inside it, the sentence's otherwise.
+  one("(see https://example.com/x)", "https://example.com/x", "in parentheses");
+  one("(https://example.com/x).", "https://example.com/x", "in parentheses, with a full stop");
+  one("https://en.wikipedia.org/wiki/Rust_(programming_language)", "https://en.wikipedia.org/wiki/Rust_(programming_language)", "parentheses of its own");
+  one("(https://en.wikipedia.org/wiki/Rust_(programming_language))", "https://en.wikipedia.org/wiki/Rust_(programming_language)", "its own, and the sentence's");
+  one("[link](https://example.com/x)", "https://example.com/x", "in a Markdown link");
+  one("[https://example.com/x]", "https://example.com/x", "in square brackets");
+  one("http://[::1]:8080/path", "http://[::1]:8080/path", "an IPv6 host");
+  one("{\"url\":\"https://example.com/x\"}", "https://example.com/x", "in JSON");
+  // Text in another script follows without a blank: it is not the URL's.
+  one("\u8a73\u7d30\u306f https://example.com/x\u3092\u53c2\u7167", "https://example.com/x", "Japanese text right behind it");
+  one("\u8a73\u7d30\u306fhttps://example.com/x\u3002", "https://example.com/x", "Japanese text right in front of it, a Japanese full stop behind");
+  one("\uff08https://example.com/x\uff09", "https://example.com/x", "in full-width parentheses");
+  // What is no link.
+  one("http://", null, "the scheme alone");
+  one("https:// example.com", null, "a blank after the scheme");
+  one("https://.", null, "nothing that is a host");
+  one("ftp://example.com/x file:///etc/passwd mailto:a@example.com javascript:alert(1)", null, "other schemes");
+  one("xhttp://example.com", null, "the scheme as the end of a word");
+  one("example.com/x and www.example.com", null, "no scheme");
+  one("", null, "nothing");
+}
+// TermCore.linkAt(row, x): the link at a cell — `row` counts over the
+// history and the screen — as { url, parts: [{ row, x0, x1 }] }, or null.
+{
+  const t = new TermCore(30, 6);
+  ok(typeof t.linkAt === "function", "link: linkAt is there");
+  if (typeof t.linkAt === "function") {
+    const at = (row, x) => JSON.stringify(t.linkAt(row, x));
+    t.feed("see https://example.com/x, ok\r\n");
+    const want = JSON.stringify({ url: "https://example.com/x", parts: [{ row: 0, x0: 4, x1: 25 }] });
+    eq(at(0, 4), want, "link: at its first cell");
+    eq(at(0, 24), want, "link: at its last cell");
+    eq(at(0, 3), "null", "link: the cell in front of it");
+    eq(at(0, 25), "null", "link: the comma behind it");
+    eq(at(1, 0), "null", "link: an empty row");
+    eq(at(99, 0), "null", "link: a row that is not there");
+    eq(at(0, 99), "null", "link: a cell that is not there");
+    // Wide characters in front of it: the cells, not the characters.
+    t.feed("\u65e5\u672c\u8a9e http://a.example/\u3092\r\n");
+    eq(at(1, 7), JSON.stringify({ url: "http://a.example/", parts: [{ row: 1, x0: 7, x1: 24 }] }), "link: behind wide characters");
+    eq(at(1, 24), "null", "link: the wide character behind it");
+    eq(at(1, 2), "null", "link: a wide character in front of it");
+    // A URL that was wrapped is one link, in two parts.
+    t.feed("\r\n0123456789 https://example.com/a/long/path/to/it end\r\n");
+    const wrapped = JSON.stringify({ url: "https://example.com/a/long/path/to/it", parts: [{ row: 3, x0: 11, x1: 30 }, { row: 4, x0: 0, x1: 18 }] });
+    eq(at(3, 20), wrapped, "link: wrapped, asked on its first row");
+    eq(at(4, 5), wrapped, "link: wrapped, asked on its second row");
+    eq(at(4, 18), "null", "link: wrapped, behind its end");
+    // …and not one link when the rows are two lines.
+    const u = new TermCore(20, 4);
+    u.feed("see https://example.\r\ncom/x\r\n");
+    eq(JSON.stringify(u.linkAt(0, 6)), JSON.stringify({ url: "https://example", parts: [{ row: 0, x0: 4, x1: 19 }] }), "link: two lines are not joined");
+    eq(JSON.stringify(u.linkAt(1, 1)), "null", "link: the second of two lines");
+    // The history counts as well.
+    const h = new TermCore(40, 2);
+    h.feed("go https://old.example/1\r\nb\r\nc\r\nd");
+    eq(h.scrollback.length, 2, "link: two rows went into the history");
+    eq(JSON.stringify(h.linkAt(0, 5)), JSON.stringify({ url: "https://old.example/1", parts: [{ row: 0, x0: 3, x1: 24 }] }), "link: in the history");
+  }
+}
+// OSC 8: a program says what its text links to.
+{
+  const t = new TermCore(40, 5);
+  if (typeof t.linkAt === "function") {
+    const at = (row, x) => JSON.stringify(t.linkAt(row, x));
+    t.feed("a \x1b]8;;https://example.com/docs\x1b\\the docs\x1b]8;;\x1b\\ b\r\n");
+    eq(t.lineText(0), "a the docs b", "osc8: the text is the text");
+    const want = JSON.stringify({ url: "https://example.com/docs", parts: [{ row: 0, x0: 2, x1: 10 }] });
+    eq(at(0, 2), want, "osc8: at its first cell");
+    eq(at(0, 9), want, "osc8: at its last cell");
+    eq(at(0, 1), "null", "osc8: in front of it");
+    eq(at(0, 10), "null", "osc8: behind it (the link was closed)");
+    // BEL ends the string as well; parameters (an id) are passed over.
+    t.feed("\x1b]8;id=7:x=y;http://b.example/\x07here\x1b]8;;\x07\r\n");
+    eq(at(1, 0), JSON.stringify({ url: "http://b.example/", parts: [{ row: 1, x0: 0, x1: 4 }] }), "osc8: BEL, and parameters");
+    // Two links side by side are two.
+    t.feed("\x1b]8;;http://one.example/\x1b\\AA\x1b]8;;http://two.example/\x1b\\BB\x1b]8;;\x1b\\\r\n");
+    eq(at(2, 1), JSON.stringify({ url: "http://one.example/", parts: [{ row: 2, x0: 0, x1: 2 }] }), "osc8: the first of two");
+    eq(at(2, 2), JSON.stringify({ url: "http://two.example/", parts: [{ row: 2, x0: 2, x1: 4 }] }), "osc8: the second of two");
+    // Only http and https are links; the text stays text.
+    t.feed("\x1b]8;;file:///etc/passwd\x1b\\F\x1b]8;;javascript:alert(1)\x1b\\J\x1b]8;;mailto:a@b.example\x1b\\M\x1b]8;;\x1b\\\r\n");
+    eq(t.lineText(3), "FJM", "osc8: text of links that are none");
+    eq(at(3, 0) + at(3, 1) + at(3, 2), "nullnullnull", "osc8: other schemes are no links");
+    // What the program says wins over what the text looks like.
+    const u = new TermCore(60, 3);
+    u.feed("\x1b]8;;https://real.example/\x1b\\https://shown.example/\x1b]8;;\x1b\\\r\n");
+    eq(JSON.stringify(u.linkAt(0, 3)), JSON.stringify({ url: "https://real.example/", parts: [{ row: 0, x0: 0, x1: 22 }] }), "osc8: the link is where the program says, not what the text says");
+    // A link that goes on over a wrap is one link.
+    const w = new TermCore(10, 3);
+    w.feed("\x1b]8;;http://w.example/\x1b\\0123456789abcd\x1b]8;;\x1b\\ z");
+    eq(JSON.stringify(w.linkAt(1, 1)), JSON.stringify({ url: "http://w.example/", parts: [{ row: 0, x0: 0, x1: 10 }, { row: 1, x0: 0, x1: 4 }] }), "osc8: over a wrap");
+    // A link left open ends with a reset of the terminal, and erased cells are no link.
+    const r = new TermCore(20, 3);
+    r.feed("\x1b]8;;http://r.example/\x1b\\ab\x1bcxy");
+    eq(JSON.stringify(r.linkAt(0, 0)), "null", "osc8: a reset ends an open link");
+    const e = new TermCore(20, 3);
+    e.feed("\x1b]8;;http://e.example/\x1b\\abcd\x1b]8;;\x1b\\\r\x1b[2K");
+    eq(JSON.stringify(e.linkAt(0, 1)), "null", "osc8: an erased cell is no link");
   }
 }
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
