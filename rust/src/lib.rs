@@ -34,6 +34,7 @@
 
 pub mod audit;
 pub mod autostart;
+pub mod bell;
 pub mod config;
 pub mod coordinator;
 pub mod disk;

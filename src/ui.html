@@ -106,6 +106,20 @@
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .tab .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
   .tab.exited .tdot { background: #6e7787; }
+  /* A tab nobody is looking at says what happened in it (BT-003 FR-68):
+     there was output; the bell rang. */
+  .tab[data-mark="output"] .tdot, .tgroup[data-mark="output"]::after { background: #58a6ff; box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.28); }
+  .tab[data-mark="bell"] .tdot, .tgroup[data-mark="bell"]::after { background: #e3b341; box-shadow: 0 0 0 3px rgba(227, 179, 65, 0.34); }
+  .tab[data-mark="bell"] .tdot { animation: tabbell 1.2s ease-in-out 3; }
+  @keyframes tabbell { 50% { box-shadow: 0 0 0 6px rgba(227, 179, 65, 0.12); } }
+  @media (prefers-reduced-motion: reduce) { .tab[data-mark="bell"] .tdot { animation: none; } }
+  .tgroup[data-mark]::after { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; margin-left: 2px; }
+  #tabnote { position: fixed; left: 50%; top: 46px; transform: translateX(-50%); z-index: 30; max-width: min(92vw, 46em);
+             display: flex; align-items: center; gap: 0.7em; padding: 6px 10px; border-radius: 8px;
+             background: #1c2230; border: 1px solid #3a4560; color: #d8dee9; font-size: 13px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+  #tabnote[hidden] { display: none; }
+  #tabnote button { flex: none; }
+  #tabnote #tabnoteclose { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
   .tab.exited .tname { opacity: 0.7; }
   /* A tab's text: the shell number the session was made with, then the
      name it was given (Issue #108). Seats are called by their number, so
@@ -424,6 +438,7 @@
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
   </div>
 </header>
+<div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
 <dialog id="pastdlg" aria-labelledby="pasttitle">
   <div class="dhead"><span id="pasttitle">Past sessions</span><span class="grow"></span><button id="pastclose" title="Close" aria-label="Close">×</button></div>
@@ -644,6 +659,7 @@ class TermCore {
     this.termBg = tcHexColor(opts.bg) || TC_TERM_BG; // reported for OSC 11;?
     this.cols = Math.max(2, cols | 0);
     this.rows = Math.max(1, rows | 0);
+    this.bells = 0;              // the bells that rang (BEL in the text), counted
     this.resetAll();
   }
 
@@ -1554,6 +1570,7 @@ class TermCore {
             const next = (Math.floor(this.cx / 8) + 1) * 8;
             this.cx = Math.min(next, this.cols - 1); this.wrapPending = false; break;
           }
+          if (ch === "\x07") { this.bells++; break; } // the bell (the BEL that ends a string is not here)
           if (cp < 0x20 || cp === 0x7f) break; // other C0 controls ignored
           this.printChar(ch, cp);
           break;
@@ -1587,6 +1604,7 @@ class TermCore {
           break;
         }
         case "csi": {
+          if (ch === "\x07") { this.bells++; break; } // a bell inside a control sequence rings, and the sequence goes on
           if (cp >= 0x40 && cp <= 0x7e) { this.doCsi(ch); this.state = "ground"; }
           else if (cp >= 0x30 && cp <= 0x3f) {
             if (this.escBuf === "" && this.csiPrefix === "" && (ch === "?" || ch === ">" || ch === "<" || ch === "="))
@@ -3803,7 +3821,9 @@ function flushOutput() {
       }
       const s = takeOut(n);
       outScan.consume(s.length);
+      const bells = term.bells;
       term.feed(s);
+      if (term.bells !== bells) bellRang();
       if (perfAgg) perfAgg.noteFeed(s.length, utf8ByteLength(s));
       fed += s.length;
       if (!outLen && !outChunks.length) break;
@@ -3881,12 +3901,31 @@ let currentLabel = "";
 let currentUserName = null;
 let currentCwd = "";
 let currentMachine = "";
+// The bell of the tab this page shows (BT-009 FR-24): while the page is
+// not looked at — hidden, or its window not the one in front — the
+// browser's tab says so, until the page is looked at again. In front of
+// the user a bell does nothing: no sound, no flash.
+var titleBell = false; // (var: the title is set before this line is reached)
+var TITLE_BELL = "\ud83d\udd14 ";
+function pageLookedAt() { return !document.hidden && document.hasFocus(); }
+function bellRang() {
+  if (titleBell || pageLookedAt()) return;
+  titleBell = true;
+  updateTitle();
+}
+function bellSeen() {
+  if (!titleBell || !pageLookedAt()) return;
+  titleBell = false;
+  updateTitle();
+}
+window.addEventListener("focus", bellSeen);
+document.addEventListener("visibilitychange", bellSeen);
 function updateTitle() {
   // The title follows the active tab; with no session it is the plain
   // product name.
-  document.title = sessionId
+  document.title = (titleBell ? TITLE_BELL : "") + (sessionId
     ? sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd })
-    : "browser-terminal";
+    : "browser-terminal");
 }
 function setMachine(machine) {
   currentMachine = typeof machine === "string" ? machine : "";
@@ -4515,6 +4554,9 @@ function connect() {
             term.loaded = true;
             term.setHistoryStart(helloHistory.from); term.histOldest = helloHistory.oldest;
             loadDone();
+            // The server says that no history follows: what comes next is
+            // the session's output as it happens (its bell is a bell).
+            if (msg.replay_bytes === 0) awaitingReplay = false;
           }
           const p = new URLSearchParams(location.search);
           p.set("session", sessionId); p.delete("token");
@@ -4545,6 +4587,13 @@ function connect() {
           // within seconds anyway).
           currentUserName = msg.user_name || null;
           updateTitle();
+          refreshSessions();
+        } else if (msg.type === "tab_marks") {
+          // A tab nobody is looking at got its mark, or lost it (BT-003 FR-68).
+          refreshSessions();
+        } else if (msg.type === "tab_ended") {
+          // A shell ended and its tab was closed for it (BT-003 FR-69).
+          tabNote("\u201c" + String(msg.name || "A tab") + "\u201d ended: its tab was closed." + (pastSupported ? " It is kept in Past sessions." : ""));
           refreshSessions();
         } else if (msg.type === "tabs_moved") {
           // A tab was moved (here or in another page): the tabs follow
@@ -5178,19 +5227,20 @@ function renderTabs() {
   // The tab being renamed holds the input: it is left alone until the
   // rename ends (which rebuilds), unless the page has moved to another
   // session meanwhile.
+  // (The marks are put on the tabs that are there: they follow all the same.)
   if (renaming) {
-    if (renameId === sessionId) return;
+    if (renameId === sessionId) { paintTabMarks(); return; }
     endRename(false);
     return;
   }
   // (So does the label of a group whose name is being typed.)
   if (groupRename) {
-    if (groupList.some((g) => g.id === groupRename.id)) return;
+    if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
   const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id)]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
-  if (signature === tabsSignature) return;
+  if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
   // The rebuild replaces the focused element: remember which tab (or
   // which tab's ×) had the focus and give it back.
@@ -5271,7 +5321,58 @@ function renderTabs() {
     if (target) target.focus({ preventScroll: true });
     else ime.focus({ preventScroll: true }); // no tab is left
   }
+  paintTabMarks();
 }
+// What a tab nobody is looking at has to say (BT-003 FR-68): "bell" — its
+// bell rang; "output" — it printed something; "" — nothing. The tab this
+// page shows has nothing to say: it is looked at.
+function tabSays(s) {
+  return !s || s.id === sessionId ? "" : s.bell ? "bell" : s.unseen ? "output" : "";
+}
+const TAB_MARK_SAID = { bell: "the bell rang", output: "new output" };
+function paintTabMarks() {
+  // Put on the tabs that are there: a mark that comes or goes builds no
+  // tab again (a press on one in that moment would be lost).
+  const put = (el, mark, title) => {
+    if ((el.dataset.mark || "") === mark && el.dataset.markTitle === title) return;
+    if (mark) el.dataset.mark = mark; else delete el.dataset.mark;
+    el.dataset.markTitle = title;
+    el.title = title;
+  };
+  const byId = new Map(sessionList.map((s) => [s.id, s]));
+  for (const el of tabsEl.querySelectorAll(".tab")) {
+    const s = byId.get(el.dataset.id);
+    if (!s) continue;
+    const mark = tabSays(s);
+    put(el, mark, sessionOptionLabel(s) + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
+  }
+  // A folded group says it for its tabs: the bell if one of them rang.
+  for (const el of tabsEl.querySelectorAll(".tgroup")) {
+    const group = groupById(el.dataset.group);
+    if (!group) continue;
+    if (el.dataset.plainTitle === undefined) el.dataset.plainTitle = el.title;
+    let mark = "";
+    if (group.collapsed) {
+      const marks = group.sessions.map((id) => tabSays(byId.get(id)));
+      mark = marks.includes("bell") ? "bell" : marks.includes("output") ? "output" : "";
+    }
+    put(el, mark, el.dataset.plainTitle + (mark ? " — " + TAB_MARK_SAID[mark] + " in it" : ""));
+  }
+}
+// A shell that ended on its own took its tab with it (BT-003 FR-32). The
+// pages that were not looking at it are told which one it was, for a
+// while (FR-69).
+const tabNoteEl = document.getElementById("tabnote");
+let tabNoteTimer = null;
+function tabNote(text) {
+  clearTimeout(tabNoteTimer);
+  document.getElementById("tabnotetext").textContent = text || "";
+  document.getElementById("tabnotepast").hidden = !pastSupported;
+  tabNoteEl.hidden = !text;
+  if (text) tabNoteTimer = setTimeout(() => tabNote(""), 12000);
+}
+document.getElementById("tabnoteclose").onclick = () => { tabNote(""); ime.focus({ preventScroll: true }); };
+document.getElementById("tabnotepast").onclick = () => { tabNote(""); pastBtn.click(); };
 function tabElement(id) {
   for (const el of tabsEl.querySelectorAll(".tab")) if (el.dataset.id === id) return el;
   return null;
