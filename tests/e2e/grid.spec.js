@@ -202,3 +202,26 @@ test("copying the logo still gives its characters", async ({ page }) => {
   const rowText = await page.evaluate(() => document.querySelectorAll("#term .trow")[1].textContent);
   expect(rowText.trimEnd()).toBe(LOGO[1]);
 });
+
+// Issue #179 (BT-009 FR-27): concealed text is there and not seen; blinking text blinks.
+test("concealed text is not seen but is still the row's text, and blinking text blinks", async ({ page }) => {
+  await openWithLines(page);
+  await page.evaluate(() => { term.feed("\x1b[2J\x1b[Hseen \x1b[8mhidden\x1b[28m after \x1b[5mblinks\x1b[0m end"); requestRender(); });
+  const span = (text) => page.locator("#term .trow span", { hasText: new RegExp("^" + text + "$") }).first();
+  await expect(span("hidden")).toHaveCount(1);
+  const painted = (text) => span(text).evaluate((el) => { const cs = getComputedStyle(el); return { color: cs.color, animation: cs.animationName }; });
+  expect((await painted("hidden")).color).toBe("rgba(0, 0, 0, 0)");
+  expect((await painted("blinks")).animation).toBe("tblink");
+  expect((await painted("hidden")).animation).toBe("none");
+  const row = await page.evaluate(() => document.querySelectorAll("#term .trow")[0].textContent);
+  expect(row.trimEnd()).toBe("seen hidden after blinks end");
+  expect(await page.evaluate(() => term.screenText().split("\n")[0])).toBe("seen hidden after blinks end");
+  // A block element is drawn as a shape of its own: the shape blinks too.
+  await page.evaluate(() => { term.feed("\r\n\x1b[5m\u2588\x1b[0m\u2588"); requestRender(); });
+  const shapes = () => page.evaluate(() => Array.from(document.querySelectorAll("#term .trow")[1].querySelectorAll(".blkseg")).map((el) => getComputedStyle(el).animationName));
+  await expect.poll(shapes).toEqual(["tblink", "none"]);
+  // With less motion asked for, nothing blinks.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect((await painted("blinks")).animation).toBe("none");
+  expect(await shapes()).toEqual(["none", "none"]);
+});
