@@ -2551,6 +2551,14 @@ else {
   eq(t.bells, 3, "bell: a reset of the terminal does not forget them");
   t.feed("\x1b[31m\x07");
   eq(t.bells, 4, "bell: after a control sequence");
+  // Inside a control sequence a BEL is acted on, and the sequence goes on.
+  t.feed("\x1b[\x0732mZ");
+  eq(t.bells, 5, "bell: inside a control sequence");
+  eq(t.cell(0, 0).t + "|" + t.cell(0, 0).s.fg, "Z|2", "bell: the control sequence around it is whole");
+  // ESC ( takes the next character as its own, whatever it is: no bell.
+  t.feed("\x1b(\x07");
+  eq(t.bells, 5, "bell: the character ESC ( takes is none");
+  t.feed("\x1b(B");
 }
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
