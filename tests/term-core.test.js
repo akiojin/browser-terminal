@@ -2767,5 +2767,32 @@ else {
   eq(v.cx + "|" + v.lineText(0), "3|\u{1F1EF}\u{1F1F5}x", "width: a flag is two cells, and its text is whole");
 }
 
+// --- the page's settings: theme and text size (Issue #180; BT-009 FR-28) -----
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { themeFrom, fontSizeFrom, fontSizeStep, termPalette, FONT_SIZES };")();
+  eq([h.themeFrom("light"), h.themeFrom("dark"), h.themeFrom(null), h.themeFrom("LIGHT"), h.themeFrom("blue"), h.themeFrom(undefined)].join(","),
+     "light,dark,dark,dark,dark,dark", "settings: the theme is light only when it says light");
+  eq(h.FONT_SIZES.join(","), "12,13,14,16,18,20", "settings: the sizes on offer");
+  eq([h.fontSizeFrom("16"), h.fontSizeFrom(18), h.fontSizeFrom(null), h.fontSizeFrom("15"), h.fontSizeFrom("big"), h.fontSizeFrom("999"), h.fontSizeFrom("")].join(","),
+     "16,18,14,14,14,14,14", "settings: a size that is not on offer is the usual one");
+  eq([h.fontSizeStep(14, 1), h.fontSizeStep(14, -1), h.fontSizeStep(20, 1), h.fontSizeStep(12, -1), h.fontSizeStep(16, -1)].join(","),
+     "16,13,20,12,14", "settings: a step up or down, and none past the ends");
+  const dark = h.termPalette("dark"), light = h.termPalette("light");
+  eq(dark.bg + " " + dark.fg, "#0c0f14 #d8dee9", "settings: the dark terminal is what it was");
+  eq(dark.colors.join(","), "#0c0c0c,#c50f1f,#13a10e,#c19c00,#0037da,#881798,#3a96dd,#cccccc,#767676,#e74856,#16c60c,#f9f1a5,#3b78ff,#b4009e,#61d6d6,#f2f2f2",
+     "settings: so are its 16 colours");
+  eq(light.bg + " " + light.fg, "#ffffff #1f2328", "settings: the light terminal's ground and text");
+  eq(light.colors.length, 16, "settings: the light terminal has 16 colours of its own");
+  // Every colour of the light palette can be read on the light ground (and the text most of all).
+  const lum = (hex) => { const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+  const contrast = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+  ok(contrast(light.fg, light.bg) >= 12, "settings: the light terminal's text stands out from its ground");
+  ok(light.colors.every((c) => contrast(c, light.bg) >= 2.5), "settings: each of its 16 colours can be read on it: " + light.colors.map((c) => contrast(c, light.bg).toFixed(1)).join(" "));
+  ok(dark.colors.slice(1).every((c) => contrast(c, dark.bg) >= 1.5), "settings: (the dark ones on the dark ground, as before)");
+  eq(h.termPalette("nothing").bg, dark.bg, "settings: an unknown theme is the dark one");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
