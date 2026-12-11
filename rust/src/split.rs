@@ -166,6 +166,10 @@ struct IndexSession {
     cwd: Option<String>,
     created_at: Option<String>,
     alive: bool,
+    /// The profile the tab was opened with (BT-003 FR-70); none: the
+    /// shell of `+`. A version that knows no profiles reads past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
     history: HistoryRef,
 }
 
@@ -201,6 +205,8 @@ struct IndexPast {
     created_at: Option<String>,
     last_active_at: Option<String>,
     closed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
     history: PastRef,
 }
 
@@ -825,6 +831,9 @@ pub struct SplitReading {
     pub tab_order: bool,
     /// The groups of tabs, as the index names them.
     pub groups: Vec<crate::tabs::Group>,
+    /// The profile each session — open or past — was opened with, by the
+    /// session's id; one that is not here had the shell of `+`.
+    pub profiles: HashMap<String, String>,
     /// History files that were named and could not be used.
     pub problems: Vec<String>,
 }
@@ -847,6 +856,7 @@ fn load_index(path: &Path) -> Result<Option<Index>, IndexFailure> {
 pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, IndexFailure> {
     let Some(index) = load_index(index)? else { return Ok(None) };
     let mut plan = RestorePlan::default();
+    let mut profiles = HashMap::new();
     let mut on_disk = Vec::new();
     let mut problems = Vec::new();
     let mut seen = HashSet::new();
@@ -879,6 +889,9 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             }
         };
         on_disk.push(disk);
+        if let Some(profile) = s.profile.filter(|p| !p.is_empty()) {
+            profiles.insert(s.id.clone(), profile);
+        }
         plan.sessions.push(StoredSession {
             id: s.id,
             name: s.name,
@@ -906,6 +919,9 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             alt_entry: p.history.alt_entry,
             held_end: p.history.held_end,
         };
+        if let Some(profile) = p.profile.filter(|p| !p.is_empty()) {
+            profiles.insert(p.id.clone(), profile);
+        }
         plan.past.push(StoredPast {
             id: p.id,
             name: p.name,
@@ -918,7 +934,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             on_disk: Some(on_disk),
         });
     }
-    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, groups: index.groups, problems }))
+    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, groups: index.groups, profiles, problems }))
 }
 
 /// One open tab in a save: who it is, and what of its history the save
@@ -931,6 +947,8 @@ pub struct OpenSave {
     pub cwd: String,
     pub created_at: String,
     pub alive: bool,
+    /// The profile the tab was opened with; none: the shell of `+`.
+    pub profile: Option<String>,
     /// The history that is to be kept is `start..from + bytes.len()` of
     /// the session's stream…
     pub start: u64,
@@ -1652,6 +1670,7 @@ impl Writer {
                 cwd: Some(open.cwd.clone()).filter(|s| !s.is_empty()),
                 created_at: Some(open.created_at.clone()).filter(|s| !s.is_empty()),
                 alive: open.alive,
+                profile: open.profile.clone().filter(|s| !s.is_empty()),
                 history,
             });
         }
@@ -1728,6 +1747,7 @@ impl Writer {
                 created_at: Some(p.created_at.clone()).filter(|s| !s.is_empty()),
                 last_active_at: p.last_active_at.clone().filter(|s| !s.is_empty()),
                 closed_at: Some(p.closed_at.clone()).filter(|s| !s.is_empty()),
+                profile: p.profile.clone().filter(|s| !s.is_empty()),
                 history,
             });
         }
@@ -1846,7 +1866,7 @@ mod tests {
     }
 
     fn open(id: &str, start: u64, from: u64, bytes: &[u8]) -> OpenSave {
-        OpenSave {
+        OpenSave { profile: None,
             id: id.into(),
             name: format!("shell-{id}"),
             user_name: None,
@@ -1864,7 +1884,7 @@ mod tests {
     }
 
     fn past(id: &str, bytes: &[u8]) -> Arc<PastRecord> {
-        Arc::new(PastRecord {
+        Arc::new(PastRecord { profile: None,
             id: id.into(),
             name: format!("shell-{id}"),
             user_name: Some("build".into()),

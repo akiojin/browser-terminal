@@ -31,6 +31,55 @@ pub struct Config {
     /// `tray_enabled = false` starts no tray icon (BT-005); anything else,
     /// and no key at all, starts one.
     pub tray_enabled: bool,
+    /// `[[profiles]]`: the shells a new tab can be opened with besides
+    /// the one of `shell` (BT-006 FR-28).
+    pub profiles: Vec<ProfileConfig>,
+}
+
+/// One `[[profiles]]` table: a shell with a name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileConfig {
+    pub name: String,
+    pub program: String,
+    /// `None`: not written — the program gets what this product gives
+    /// that shell. Written, they are passed as they are.
+    pub args: Option<Vec<String>>,
+    pub cwd: Option<String>,
+}
+
+/// The longest name a profile can have, in characters.
+pub const MAX_PROFILE_NAME: usize = 64;
+
+/// The profiles of a config: each `[[profiles]]` table that has a name and
+/// a program. One that is malformed is left out alone, and the first of a
+/// name is the one of that name.
+fn parse_profiles(value: Option<&toml::Value>) -> Vec<ProfileConfig> {
+    let Some(toml::Value::Array(tables)) = value else { return Vec::new() };
+    let mut profiles: Vec<ProfileConfig> = Vec::new();
+    for table in tables {
+        let toml::Value::Table(table) = table else { continue };
+        let text = |key: &str| match table.get(key) {
+            Some(toml::Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+            _ => None,
+        };
+        let (Some(name), Some(program)) = (text("name"), text("program")) else { continue };
+        if name.chars().count() > MAX_PROFILE_NAME || name.chars().any(char::is_control) || profiles.iter().any(|p| p.name == name) {
+            continue;
+        }
+        let args = match table.get("args") {
+            None => None,
+            Some(toml::Value::Array(items)) => {
+                let strings: Vec<String> = items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                if strings.len() != items.len() {
+                    continue;
+                }
+                Some(strings)
+            }
+            Some(_) => continue,
+        };
+        profiles.push(ProfileConfig { name, program, args, cwd: text("cwd") });
+    }
+    profiles
 }
 
 #[derive(Debug)]
@@ -108,6 +157,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         audit_log: string("audit_log").filter(|s| !s.is_empty()),
         update_channel: string("update_channel").filter(|s| !s.is_empty()),
         tray_enabled: raw.get("tray_enabled") != Some(&toml::Value::Boolean(false)),
+        profiles: parse_profiles(raw.get("profiles")),
     };
     if cfg.token.is_empty() {
         return Err("config has an empty token".to_string());
@@ -218,6 +268,7 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
                 audit_log: None,
                 update_channel: None,
                 tray_enabled: true,
+                profiles: Vec::new(),
             };
             let text = format!(
                 "port = {}\ntoken = \"{}\"\nbind = \"{}\"\napi_enabled = false\ntray_enabled = true\n\
@@ -275,7 +326,7 @@ impl std::fmt::Display for LoadError {
 }
 
 /// The name this machine goes by in the UI header: `machine_label` when set
-/// to something non-blank, else the OS hostname (BT-006 FR-14).
+/// to something non-blank, else the OS hostname (BT-006 FR-28).
 pub fn resolve_machine_label(cfg: &Config) -> String {
     match cfg.machine_label.as_deref().map(str::trim) {
         Some(label) if !label.is_empty() => label.to_string(),
@@ -382,6 +433,80 @@ mod tests {
         assert!(matches!(missing, LoadError::Unreadable(_)), "{missing:?}");
         assert!(missing.without_content().starts_with("it cannot be read: "), "{missing:?}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn profiles_are_read_and_one_that_is_malformed_is_left_out_alone() {
+        // BT-006 FR-28.
+        let cfg = parse_config(
+            r#"
+token = "t"
+shell = "pwsh"
+
+[[profiles]]
+name = "cmd"
+program = "cmd.exe"
+
+[[profiles]]
+name = " Ubuntu "
+program = "wsl.exe"
+args = ["-d", "Ubuntu"]
+cwd = "C:\\work"
+
+[[profiles]]
+name = "no program"
+
+[[profiles]]
+program = "no-name.exe"
+
+[[profiles]]
+name = ""
+program = "empty-name.exe"
+
+[[profiles]]
+name = "bad args"
+program = "x.exe"
+args = ["a", 1]
+
+[[profiles]]
+name = "args not a list"
+program = "x.exe"
+args = "-l"
+
+[[profiles]]
+name = "cmd"
+program = "second-of-the-name.exe"
+
+[[profiles]]
+name = "empty args"
+program = "python3"
+args = []
+cwd = 5
+"#,
+        )
+        .unwrap();
+        let p = |name: &str, program: &str, args: Option<&[&str]>, cwd: Option<&str>| ProfileConfig {
+            name: name.into(),
+            program: program.into(),
+            args: args.map(|a| a.iter().map(|s| s.to_string()).collect()),
+            cwd: cwd.map(str::to_string),
+        };
+        assert_eq!(
+            cfg.profiles,
+            [
+                p("cmd", "cmd.exe", None, None),
+                p("Ubuntu", "wsl.exe", Some(&["-d", "Ubuntu"]), Some("C:\\work")),
+                p("empty args", "python3", Some(&[]), None),
+            ]
+        );
+        assert_eq!(cfg.shell.as_deref(), Some("pwsh"), "the shell of + is as before");
+        // None, or something that is no list of tables: no profiles, and the config is read.
+        assert_eq!(parse_config("token = \"t\"\n").unwrap().profiles, []);
+        assert_eq!(parse_config("token = \"t\"\nprofiles = \"cmd\"\n").unwrap().profiles, []);
+        assert_eq!(parse_config("token = \"t\"\nprofiles = [1, \"x\"]\n").unwrap().profiles, []);
+        // A name is a line of at most 64 characters.
+        let long = format!("token = \"t\"\n[[profiles]]\nname = \"{}\"\nprogram = \"x\"\n[[profiles]]\nname = \"a\\nb\"\nprogram = \"x\"\n", "n".repeat(65));
+        assert_eq!(parse_config(&long).unwrap().profiles, []);
     }
 
     #[test]

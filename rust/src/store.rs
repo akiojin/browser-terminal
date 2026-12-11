@@ -66,6 +66,8 @@ pub struct PastRecord {
     /// restart — they keep the Node server's fields exactly).
     pub last_active_at: Option<String>,
     pub closed_at: String,
+    /// The profile its tab was opened with; none: the shell of `+`.
+    pub profile: Option<String>,
     /// The history — empty while it is `on_disk`.
     pub scrollback: Vec<u8>,
     /// The history is in a file of the split store, and is read when the
@@ -342,6 +344,8 @@ pub struct StoreReading {
     pub tab_order: bool,
     /// The groups of tabs the store names (none in format 1).
     pub groups: Vec<crate::tabs::Group>,
+    /// The profile each session was opened with, by its id (none in format 1).
+    pub profiles: std::collections::HashMap<String, String>,
     /// History files the index names that could not be used.
     pub problems: Vec<String>,
 }
@@ -393,6 +397,7 @@ pub fn read_store(path: &Path) -> StoreReading {
         split_set_aside: false,
         tab_order: read.tab_order,
         groups: read.groups,
+        profiles: read.profiles,
         problems: read.problems,
     };
     let index_failure = |failure: IndexFailure| match failure {
@@ -461,6 +466,7 @@ fn read_one(path: &Path) -> StoreReading {
         // (A store of format 1 does not say the order of the tabs.)
         tab_order: false,
         groups: Vec::new(),
+        profiles: Default::default(),
         problems: Vec::new(),
     };
     match load_detailed(path) {
@@ -647,7 +653,7 @@ mod tests {
     }
 
     fn past(id: &str, name: &str, scrollback: &[u8]) -> Arc<PastRecord> {
-        Arc::new(PastRecord {
+        Arc::new(PastRecord { profile: None,
             id: id.into(),
             name: name.into(),
             user_name: None,

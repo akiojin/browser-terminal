@@ -26,7 +26,7 @@ use crate::disk::DiskQueue;
 use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, TicketSession, Token};
 use crate::bell::BellTracker;
 use crate::osc7::Osc7Tracker;
-use crate::pty::{PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
+use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
@@ -59,6 +59,9 @@ pub const UPDATING_MSG: &str = r#"{"type":"updating"}"#;
 /// Sent to every attached page when a tab was moved (BT-003 FR-61): the
 /// page asks for the list again, and its tabs follow.
 pub const TABS_MOVED_MSG: &str = r#"{"type":"tabs_moved"}"#;
+/// How the refusal of a profile the config does not have begins: the
+/// asker made the mistake, not the server (`POST /api/sessions`: 400).
+pub const NO_SUCH_PROFILE: &str = "no such profile: ";
 /// Sent to every attached page when a tab nobody is looking at got its
 /// mark — output, a bell — or lost it by being shown (BT-003 FR-68): the
 /// page asks for the list again.
@@ -215,7 +218,7 @@ const MAX_ADOPTED_LABEL_NUMBER: u64 = 1 << 53;
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttachTarget {
     /// `?session=new` (or no session parameter): create, then attach.
-    New { name: Option<String> },
+    New { name: Option<String>, profile: Option<String> },
     Existing(String),
 }
 
@@ -272,6 +275,9 @@ pub struct SessionInfo {
     pub unseen: bool,
     /// …and the bell rang in it.
     pub bell: bool,
+    /// The profile the tab was opened with (BT-003 FR-70); `null`: the
+    /// shell of `+`.
+    pub profile: Option<String>,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -524,7 +530,9 @@ pub enum Command {
     /// off — nothing is restored, but the start is complete all the same.
     ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
     /// `POST /api/sessions`: create without attaching.
-    Create { name: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    Create { name: Option<String>, profile: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    /// `GET /profiles`: the names a tab can be opened with.
+    Profiles { reply: oneshot::Sender<Vec<String>> },
     /// `POST /api/exec`: type a command line into a session.
     Exec { session: String, command: String, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
@@ -566,6 +574,8 @@ pub struct CoreConfig {
     /// Where the sessions are saved; `None` when persistence is off.
     pub store: Option<StoreTarget>,
     pub audit: Option<AuditLog>,
+    /// The shells a tab can be opened with besides `shell` (BT-006 FR-28).
+    pub profiles: Vec<Profile>,
 }
 
 struct Session {
@@ -577,6 +587,9 @@ struct Session {
     pty: Option<PtyWorker>,
     cwd: String,
     osc7: Osc7Tracker,
+    /// The profile it was opened with (BT-003 FR-70): the shell it gets
+    /// again when it is restored. `None`: the shell of `+`.
+    profile: Option<String>,
     /// Where the output is, as far as telling a bell takes.
     bells: BellTracker,
     /// A page has shown this tab in this run. One that was never shown
@@ -689,6 +702,7 @@ impl Session {
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
             alive: self.alive || self.stopped_by_product,
+            profile: self.profile.clone(),
             start: start as u64,
             from: from as u64,
             bytes,
@@ -709,6 +723,7 @@ impl Session {
             cwd: self.cwd.clone(),
             unseen: self.unseen,
             bell: self.bell,
+            profile: self.profile.clone(),
         }
     }
 
@@ -807,6 +822,8 @@ struct Restored {
 
 #[derive(Default)]
 struct NewSession {
+    /// The profile to start it with; `None`: the shell of `+`.
+    profile: Option<String>,
     name: Option<String>,
     id: Option<String>,
     user_name: Option<String>,
@@ -859,6 +876,9 @@ pub struct Core {
     /// have no tab any more is dropped when they are next looked at
     /// ([`Core::tidy_groups`]).
     groups: Vec<Group>,
+    /// While a store is restored: the profile each of its sessions was
+    /// opened with, by the session's id.
+    restored_profiles: std::collections::HashMap<String, String>,
     session_counter: u64,
     next_client: u64,
     /// Proposes ids for new sessions (replaceable in tests).
@@ -904,6 +924,7 @@ impl Core {
             past_seq: HashMap::new(),
             past_sizes: HashMap::new(),
             groups: Vec::new(),
+            restored_profiles: Default::default(),
             session_counter: 0,
             next_client: 0,
             id_source: Box::new(random_session_id),
@@ -1047,7 +1068,8 @@ impl Core {
                 continue;
             }
             let (id, cwd) = (self.sessions[index].id.clone(), PathBuf::from(&self.sessions[index].cwd));
-            let worker = self.spawn_shell(&id, &cwd).or_else(|_| self.spawn_shell(&id, &self.cfg.home));
+            let profile = self.sessions[index].profile.clone();
+            let worker = self.spawn_shell(&id, &cwd, profile.as_deref()).or_else(|_| self.spawn_shell(&id, &self.cfg.home, profile.as_deref()));
             let cap = self.cfg.scrollback_cap;
             let session = &mut self.sessions[index];
             match worker {
@@ -1251,10 +1273,18 @@ impl Core {
         changed
     }
 
-    fn spawn_shell(&self, id: &str, cwd: &Path) -> std::io::Result<PtyWorker> {
+    /// The names of the profiles a tab can be opened with (`GET /profiles`).
+    fn profile_names(&self) -> Vec<String> {
+        self.cfg.profiles.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// Start a session's shell: the one of its profile, or — with none, or
+    /// with one the config does not have — the shell of `+`.
+    fn spawn_shell(&self, id: &str, cwd: &Path, profile: Option<&str>) -> std::io::Result<PtyWorker> {
+        let shell = profile.and_then(|name| self.cfg.profiles.iter().find(|p| p.name == name)).map_or(&self.cfg.shell, |p| &p.shell);
         let spec = SpawnSpec {
-            program: self.cfg.shell.program.clone(),
-            args: self.cfg.shell.args.clone(),
+            program: shell.program.clone(),
+            args: shell.args.clone(),
             cwd: cwd.to_path_buf(),
             // The session's id: a command line tool run inside this shell
             // can tell that it is in a session an update would end
@@ -1286,6 +1316,21 @@ impl Core {
         if !self.guard.accepts_work() {
             return Err(UPDATING_REFUSAL.to_string());
         }
+        // The profile (BT-003 FR-70). A new tab is opened with one the
+        // config has, or not at all; a tab that is restored and whose
+        // profile is no longer there is still a tab: it gets the shell of +.
+        let mut profile_gone = None;
+        let profile = match new.profile.clone() {
+            None => None,
+            Some(wanted) => match self.cfg.profiles.iter().find(|p| p.name == wanted).cloned() {
+                Some(profile) => Some(profile),
+                None if new.restored.is_none() => return Err(format!("{NO_SUCH_PROFILE}{wanted}")),
+                None => {
+                    profile_gone = Some(wanted);
+                    None
+                }
+            },
+        };
         // Accepted: the generation moves before the shell has started
         // (BT-004 FR-6).
         self.guard.creation_accepted();
@@ -1312,16 +1357,22 @@ impl Core {
             Some(id) => id,
             None => self.unused_id(),
         };
+        if let Some(gone) = profile_gone {
+            self.audit(&name, "server", &format!("profile {gone:?} is not in the config: the tab got the shell of + ({id})"));
+        }
         let home = self.cfg.home.clone();
-        let start_cwd = new.cwd.map(PathBuf::from).unwrap_or_else(|| home.clone());
+        // Where it was; else where its profile starts; else where every tab starts.
+        let start_cwd = new.cwd.map(PathBuf::from).or_else(|| profile.as_ref().and_then(|p| p.cwd.clone())).unwrap_or_else(|| home.clone());
+        let shell = profile.as_ref().map(|p| p.name.clone());
+        let shell = shell.as_deref();
 
         let mut pty = None;
         let mut cwd = start_cwd.clone();
         if new.restored.as_ref().is_none_or(|r| r.was_alive) {
             let spawned = if new.restored.is_some() {
-                stages::startup_timed("restore_shells", || self.spawn_shell(&id, &start_cwd))
+                stages::startup_timed("restore_shells", || self.spawn_shell(&id, &start_cwd, shell))
             } else {
-                self.spawn_shell(&id, &start_cwd)
+                self.spawn_shell(&id, &start_cwd, shell)
             };
             match spawned {
                 Ok(worker) => pty = Some(worker),
@@ -1333,7 +1384,7 @@ impl Core {
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
                     if start_cwd != home {
-                        if let Ok(worker) = self.spawn_shell(&id, &home) {
+                        if let Ok(worker) = self.spawn_shell(&id, &home, shell) {
                             pty = Some(worker);
                             cwd = home;
                         }
@@ -1351,6 +1402,7 @@ impl Core {
             pty,
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
+            profile: profile.as_ref().map(|p| p.name.clone()),
             bells: BellTracker::default(),
             shown: false,
             unseen: false,
@@ -1422,8 +1474,8 @@ impl Core {
     }
 
     /// `POST /api/sessions`: a session nobody is attached to.
-    fn create(&mut self, name: Option<String>) -> Result<SessionInfo, String> {
-        let index = self.create_session(NewSession { name, ..Default::default() })?;
+    fn create(&mut self, name: Option<String>, profile: Option<String>) -> Result<SessionInfo, String> {
+        let index = self.create_session(NewSession { name, profile, ..Default::default() })?;
         Ok(self.sessions[index].info())
     }
 
@@ -1529,7 +1581,7 @@ impl Core {
             return None;
         }
         let index = match target {
-            AttachTarget::New { name } => match self.create_session(NewSession { name, ..Default::default() }) {
+            AttachTarget::New { name, profile } => match self.create_session(NewSession { name, profile, ..Default::default() }) {
                 Ok(index) => index,
                 Err(message) => {
                     error("session_create_failed", &message);
@@ -1757,6 +1809,7 @@ impl Core {
         };
         self.past_sizes.insert(session.id.clone(), (end - scrollback.len() as u64, std::mem::take(&mut session.sizes)));
         self.past.push(Arc::new(PastRecord {
+            profile: session.profile.clone(),
             id: session.id.clone(),
             name: session.name.clone(),
             user_name: session.user_name.clone(),
@@ -1898,6 +1951,7 @@ impl Core {
             _ => (None, None),
         };
         let new = NewSession {
+            profile: record.profile.clone(),
             name: Some(record.name.clone()),
             id: None,
             user_name: record.user_name.clone(),
@@ -2136,7 +2190,9 @@ impl Core {
             let plan = std::mem::take(&mut reading.plan);
             let planned = plan.sessions.len();
             let on_disk = std::mem::take(&mut reading.on_disk);
+            self.restored_profiles = std::mem::take(&mut reading.profiles);
             restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk, reading.tab_order));
+            self.restored_profiles.clear();
             // The groups the store names, as far as their tabs came back.
             self.groups = std::mem::take(&mut reading.groups);
             self.tidy_groups();
@@ -2193,6 +2249,7 @@ impl Core {
                 self.session_counter = self.session_counter.max(n);
             }
             self.past.push(Arc::new(PastRecord {
+                profile: self.restored_profiles.remove(&id),
                 id,
                 name,
                 user_name,
@@ -2217,6 +2274,7 @@ impl Core {
             }
             let on_disk = on_disk.get(at).copied().filter(|on_disk| on_disk.saved);
             let new = NewSession {
+                profile: self.restored_profiles.remove(&id),
                 name: Some(name),
                 id: Some(id),
                 user_name,
@@ -2323,8 +2381,11 @@ impl Core {
             Command::ExecuteRestore { reading, reply } => {
                 let _ = reply.send(self.execute_startup_restore(reading));
             }
-            Command::Create { name, reply } => {
-                let _ = reply.send(self.create(name));
+            Command::Create { name, profile, reply } => {
+                let _ = reply.send(self.create(name, profile));
+            }
+            Command::Profiles { reply } => {
+                let _ = reply.send(self.profile_names());
             }
             Command::Exec { session, command, reply } => {
                 let _ = reply.send(self.exec(&session, &command));
@@ -2538,10 +2599,14 @@ impl Coordinator {
         done
     }
 
-    pub async fn create(&self, name: Option<String>) -> Result<SessionInfo, String> {
-        self.ask(|reply| Command::Create { name, reply })
+    pub async fn create(&self, name: Option<String>, profile: Option<String>) -> Result<SessionInfo, String> {
+        self.ask(|reply| Command::Create { name, profile, reply })
             .await
             .unwrap_or_else(|| Err("the server is shutting down".to_string()))
+    }
+
+    pub async fn profiles(&self) -> Vec<String> {
+        self.ask(|reply| Command::Profiles { reply }).await.unwrap_or_default()
     }
 
     pub async fn exec(&self, session: String, command: String) -> ExecOutcome {
@@ -2674,6 +2739,10 @@ mod tests {
             home: PathBuf::from("/home/test"),
             store,
             audit,
+            profiles: vec![
+                Profile { name: "alt".into(), shell: ShellCommand { program: "alt.exe".into(), args: vec!["-x".into(), "two words".into()] }, cwd: Some(PathBuf::from("/alt")) },
+                Profile { name: "plain".into(), shell: ShellCommand { program: "plain.exe".into(), args: vec![] }, cwd: None },
+            ],
         };
         Rig { core: Core::new(cfg, backend.clone(), tx), rx, backend }
     }
@@ -2761,7 +2830,7 @@ mod tests {
             Client { rx, attached }
         }
         fn attach_new(&mut self) -> Client {
-            self.attach(AttachTarget::New { name: None })
+            self.attach(AttachTarget::New { name: None, profile: None })
         }
         fn attach_to(&mut self, id: &str) -> Client {
             self.attach(AttachTarget::Existing(id.to_string()))
@@ -2921,6 +2990,91 @@ mod tests {
         assert_eq!(bytes, b"AB");
     }
 
+    /// What spawn `n` was started as: program, arguments, directory.
+    fn started(rig: &Rig, n: usize) -> (String, Vec<String>, String) {
+        let spec = rig.backend.spawns.lock().unwrap()[n].spec.clone();
+        (spec.program, spec.args, spec.cwd.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn a_tab_is_opened_with_a_profile_of_the_config_and_with_no_other() {
+        // BT-003 FR-70.
+        let mut rig = rig();
+        assert_eq!(rig.core.profile_names(), ["alt", "plain"]);
+        // The shell of + is as before.
+        let plus = rig.attach_new();
+        assert_eq!(started(&rig, 0), ("shell.exe".into(), vec!["-NoLogo".to_string()], "/home/test".into()));
+        // A profile: its program, its arguments, its directory.
+        let mut alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()) });
+        assert_eq!(started(&rig, 1), ("alt.exe".into(), vec!["-x".to_string(), "two words".to_string()], "/alt".into()));
+        alt.drain();
+        // One without a directory starts where every tab starts; by the API as well.
+        let plain = rig.core.create(Some("agent".into()), Some("plain".into())).unwrap();
+        assert_eq!(started(&rig, 2), ("plain.exe".into(), vec![], "/home/test".into()));
+        assert_eq!(plain.profile.as_deref(), Some("plain"));
+        let list = rig.list();
+        assert_eq!(list.iter().map(|s| s.profile.as_deref()).collect::<Vec<_>>(), [None, Some("alt"), Some("plain")]);
+        assert_eq!((list[1].name.as_str(), list[1].cwd.as_str()), ("shell-2", "/alt"), "its label is a label like the others");
+        // A name the config does not have: nothing is made, and the counter of labels does not move.
+        let mut none = rig.attach(AttachTarget::New { name: None, profile: Some("nope".into()) });
+        assert!(none.attached.is_none());
+        assert_eq!(
+            none.drain(),
+            [Outbound::Text(r#"{"type":"error","code":"session_create_failed","message":"no such profile: nope"}"#.into()), Outbound::Close]
+        );
+        assert_eq!(rig.core.create(None, Some("ALT".into())).unwrap_err(), "no such profile: ALT", "a name is the name as it is written");
+        assert_eq!(rig.list().len(), 3);
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 3);
+        let next = rig.attach_new();
+        assert_eq!(rig.list()[3].name, "shell-4");
+        drop((plus, next));
+    }
+
+    #[test]
+    fn the_profile_of_a_tab_is_saved_restored_and_kept_by_its_past_session() {
+        // BT-003 FR-70.
+        let p = Persisted::new();
+        let (alt, plain) = {
+            let mut rig = p.started();
+            let alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()) }).session();
+            let plain = rig.attach(AttachTarget::New { name: None, profile: Some("plain".into()) }).session();
+            rig.attach_new();
+            (alt, plain)
+        };
+        let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string({ p.disk.flush(); p.index() }).unwrap()).unwrap();
+        assert_eq!(index["sessions"].as_array().unwrap().iter().map(|s| s["profile"].clone()).collect::<Vec<_>>(), [serde_json::json!("alt"), serde_json::json!("plain"), serde_json::json!(null)]);
+        assert!(index["sessions"][2].get("profile").is_none(), "a tab of + is written as before");
+
+        // The next start: each tab gets the shell of its profile, where it was.
+        let mut rig = p.started();
+        assert_eq!(rig.list().iter().map(|s| s.profile.clone()).collect::<Vec<_>>(), [Some("alt".into()), Some("plain".into()), None]);
+        assert_eq!((started(&rig, 0).0, started(&rig, 0).2), ("alt.exe".into(), "/alt".into()));
+        assert_eq!(started(&rig, 1).0, "plain.exe");
+        assert_eq!(started(&rig, 2).0, "shell.exe");
+        // Closed, it is a past session that knows its profile; opened again, it has it.
+        assert!(rig.core.close(&alt));
+        let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string({ p.disk.flush(); p.index() }).unwrap()).unwrap();
+        assert_eq!(index["past_sessions"][0]["profile"], "alt");
+        drop(rig);
+        let mut rig = p.started();
+        let again = rig.core.reopen(&alt).unwrap();
+        assert_eq!(again.profile.as_deref(), Some("alt"));
+        let spawns = rig.backend.spawns.lock().unwrap().len();
+        assert_eq!(started(&rig, spawns - 1).0, "alt.exe");
+        drop(rig);
+
+        // A profile the config no longer has: the tab is there, with the shell of +, and the log says so.
+        let mut rig = p.rig();
+        rig.core.cfg.profiles.retain(|profile| profile.name != "plain");
+        rig.core.execute_startup_restore(Some(store::read_store(&p.store())));
+        let list = rig.list();
+        let at = list.iter().position(|s| s.id == plain).unwrap();
+        assert_eq!(list[at].profile, None);
+        assert_eq!(started(&rig, at).0, "shell.exe");
+        let lines = p.audit_lines();
+        assert!(lines.iter().any(|l| l.contains("profile \"plain\" is not in the config")), "{lines:?}");
+    }
+
     fn marks(rig: &mut Rig) -> Vec<(bool, bool)> {
         rig.list().iter().map(|s| (s.unseen, s.bell)).collect()
     }
@@ -3013,7 +3167,7 @@ mod tests {
         // prints as it starts is not news.
         let mut rig = rig();
         let mut a = rig.attach_new();
-        let info = rig.core.create(Some("agent".into())).unwrap();
+        let info = rig.core.create(Some("agent".into()), None).unwrap();
         a.drain();
         rig.output(1, b"PS> \x07");
         assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
@@ -4407,7 +4561,7 @@ mod tests {
     fn a_session_created_by_the_api_runs_commands_with_nobody_attached() {
         let p = Persisted::new();
         let mut rig = p.started();
-        let info = rig.core.create(Some("agent".into())).unwrap();
+        let info = rig.core.create(Some("agent".into()), None).unwrap();
         assert_eq!((info.name.as_str(), info.alive, info.cwd.as_str()), ("agent", true, "/home/test"));
         assert_eq!(p.saved().len(), 1, "saved like any new session");
 
@@ -4437,7 +4591,7 @@ mod tests {
         let mut rig = rig();
         assert_eq!(rig.core.exec("nope", "x"), ExecOutcome::NoSuchSession);
         // An open tab without a shell: the product ended it.
-        let info = rig.core.create(None).unwrap();
+        let info = rig.core.create(None, None).unwrap();
         rig.core.quiesce();
         rig.emit(0, PtyEvent::Exited);
         assert_eq!(rig.core.exec(&info.id, "x"), ExecOutcome::Exited);
@@ -4446,7 +4600,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(rig.ops(0, 1), [PtyOp::Kill], "nothing was typed");
         // A shell that exited on its own closed its tab: no such session.
-        let gone = rig.core.create(None).unwrap();
+        let gone = rig.core.create(None, None).unwrap();
         rig.emit(1, PtyEvent::Exited);
         assert_eq!(rig.core.exec(&gone.id, "x"), ExecOutcome::NoSuchSession);
     }
@@ -4455,7 +4609,7 @@ mod tests {
     fn a_past_session_still_answers_the_transcript() {
         let p = Persisted::new();
         let mut rig = p.started();
-        let info = rig.core.create(None).unwrap();
+        let info = rig.core.create(None, None).unwrap();
         rig.output(0, b"PS> ");
         let ExecOutcome::Sent { seq, .. } = rig.core.exec(&info.id, "exit") else { panic!("not sent") };
         assert_eq!(seq, 1);
@@ -4478,7 +4632,7 @@ mod tests {
 
         // A tab closed by its x is read the same way; one that never
         // printed has nothing, and says so with seq 0.
-        let silent = rig.core.create(None).unwrap();
+        let silent = rig.core.create(None, None).unwrap();
         assert!(rig.core.close(&silent.id));
         let view = rig.core.transcript(&silent.id, 0.0).unwrap();
         assert_eq!((view.seq, view.alive, view.text.as_str()), (0, false, ""));
@@ -4502,7 +4656,7 @@ mod tests {
     fn a_failed_spawn_is_reported_to_the_api_caller() {
         let mut rig = rig();
         *rig.backend.fail_all.lock().unwrap() = true;
-        assert_eq!(rig.core.create(None).unwrap_err(), "spawn shell failed: File not found");
+        assert_eq!(rig.core.create(None, None).unwrap_err(), "spawn shell failed: File not found");
         assert!(rig.list().is_empty());
     }
 
@@ -5022,7 +5176,7 @@ mod tests {
         assert_eq!(b.drain(), [Outbound::Text(UPDATING_MSG.into())]);
         rig.core.input(&a.session(), b"too late".to_vec());
         assert_eq!(rig.core.exec(&a.session(), "dir"), ExecOutcome::Updating);
-        assert_eq!(rig.core.create(None), Err(UPDATING_REFUSAL.to_string()));
+        assert_eq!(rig.core.create(None, None), Err(UPDATING_REFUSAL.to_string()));
         assert!(!rig.core.close(&a.session()) && !rig.core.destroy(&b.session()));
         let mut refused = rig.attach_new();
         assert!(refused.attached.is_none());
@@ -5088,7 +5242,7 @@ mod tests {
             assert!(!rig.core.updating_flag().load(Ordering::Acquire), "{what}");
             assert!(!a.drain().contains(&Outbound::Text(UPDATING_MSG.into())), "{what}");
             // Service as usual, and the fresh ticket goes through.
-            assert!(rig.core.create(None).is_ok(), "{what}");
+            assert!(rig.core.create(None, None).is_ok(), "{what}");
             let fresh = rig.core.ticket();
             let _answer = proceed(&mut rig, &fresh);
             assert!(rig.core.updating_flag().load(Ordering::Acquire), "{what}");
@@ -5137,7 +5291,7 @@ mod tests {
         rig.core.input(&a.session(), b"dir\r".to_vec());
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"dir\r".to_vec())]);
         assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true]);
-        assert!(rig.core.create(None).is_ok());
+        assert!(rig.core.create(None, None).is_ok());
         assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
         std::fs::remove_dir_all(blocked).unwrap();
     }
@@ -5341,7 +5495,7 @@ mod tests {
     fn sessions_are_independent() {
         let mut rig = rig();
         let mut a = rig.attach_new();
-        let mut b = rig.attach(AttachTarget::New { name: Some("custom".into()) });
+        let mut b = rig.attach(AttachTarget::New { name: Some("custom".into()), profile: None });
         a.drain();
         b.drain();
         assert_ne!(a.session(), b.session());
@@ -5682,13 +5836,13 @@ mod tests {
     fn a_huge_label_number_cannot_exhaust_the_counter() {
         let mut rig = rig();
         // u64::MAX as a client-supplied label: just a name.
-        rig.attach(AttachTarget::New { name: Some("shell-18446744073709551615".into()) });
-        rig.attach(AttachTarget::New { name: Some("shell-99999999999999999999999999".into()) });
+        rig.attach(AttachTarget::New { name: Some("shell-18446744073709551615".into()), profile: None });
+        rig.attach(AttachTarget::New { name: Some("shell-99999999999999999999999999".into()), profile: None });
         let c = rig.attach_new();
         let name = rig.list().into_iter().find(|s| s.id == c.session()).unwrap().name;
         assert_eq!(name, "shell-3");
         // A label inside the range is still adopted (restored shell-7 rule).
-        rig.attach(AttachTarget::New { name: Some("shell-40".into()) });
+        rig.attach(AttachTarget::New { name: Some("shell-40".into()), profile: None });
         let d = rig.attach_new();
         assert_eq!(rig.list().into_iter().find(|s| s.id == d.session()).unwrap().name, "shell-41");
     }
@@ -5698,8 +5852,8 @@ mod tests {
         let mut rig = rig();
         // 2^53 + 1 is beyond the adoption range (just a name); 2^53 is
         // adopted, which puts the counter right below the first label.
-        rig.attach(AttachTarget::New { name: Some("shell-9007199254740993".into()) });
-        rig.attach(AttachTarget::New { name: Some("shell-9007199254740992".into()) });
+        rig.attach(AttachTarget::New { name: Some("shell-9007199254740993".into()), profile: None });
+        rig.attach(AttachTarget::New { name: Some("shell-9007199254740992".into()), profile: None });
         let c = rig.attach_new();
         let d = rig.attach_new();
         let name = |rig: &mut Rig, id: String| rig.list().into_iter().find(|s| s.id == id).unwrap().name;
@@ -5844,7 +5998,7 @@ mod tests {
         let mut rig = p.started();
         let (tx, mut stalled) = client_channel_with_limit(8);
         let watch = tx.clone();
-        let attached = rig.core.attach(AttachTarget::New { name: None }, tx).unwrap();
+        let attached = rig.core.attach(AttachTarget::New { name: None, profile: None }, tx).unwrap();
         rig.output(0, &[b'x'; 64]);
         rig.output(0, &[b'y'; 64]);
         assert!(watch.on_disk() > 0);

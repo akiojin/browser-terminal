@@ -487,6 +487,15 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     // GET /sessions — list sessions (UI-facing)
+    // The profiles a tab can be opened with (BT-003 FR-70): their names,
+    // in the order of the config. What they start is not said.
+    if method == Method::GET && path == "/profiles" {
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        let names = state.coordinator.profiles().await;
+        return send_json(StatusCode::OK, &names.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>());
+    }
     if method == Method::GET && path == "/sessions" {
         if !authed {
             return empty(StatusCode::UNAUTHORIZED);
@@ -818,11 +827,15 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         // POST /api/sessions — create a session without attaching to it
         if path == "/api/sessions" {
             let name = Some(js_text(body.get("name"))).filter(|n| !n.is_empty());
+            // (A profile is named by a string; anything else names none.)
+            let profile = body.get("profile").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string);
             if state.coordinator.updating() {
                 return updating();
             }
-            return match state.coordinator.create(name).await {
+            return match state.coordinator.create(name, profile).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
+                // The asker named a profile the config does not have.
+                Err(message) if message.starts_with(crate::coordinator::NO_SUCH_PROFILE) => send_json(StatusCode::BAD_REQUEST, &json!({ "error": message })),
                 Err(message) => send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message })),
             };
         }
@@ -1109,8 +1122,9 @@ async fn ws_upgrade(
     }
     let session = query_param(uri.query(), "session");
     let name = query_param(uri.query(), "name").filter(|n| !n.is_empty());
+    let profile = query_param(uri.query(), "profile").filter(|p| !p.is_empty());
     let target = match session.as_deref() {
-        None | Some("") | Some("new") => AttachTarget::New { name },
+        None | Some("") | Some("new") => AttachTarget::New { name, profile },
         Some(id) => AttachTarget::Existing(id.to_string()),
     };
     let coordinator = state.coordinator.clone();
@@ -1521,7 +1535,7 @@ mod tests {
         const LIVE: usize = 8 << 20; // within the backlog limit: no overflow drop
         let backend = Arc::new(QuietBackend::default());
         let coordinator = Coordinator::start(
-            CoreConfig {
+            CoreConfig { profiles: Default::default(),
                 shell: ShellCommand { program: "shell".into(), args: Vec::new() },
                 scrollback_cap: 2 * REPLAY,
                 machine: "test".into(),
@@ -1544,6 +1558,7 @@ mod tests {
                 audit_log: None,
                 update_channel: None,
                 tray_enabled: true,
+                profiles: Vec::new(),
             },
             coordinator: coordinator.clone(),
             ui: UiSource::Embedded,
@@ -1563,7 +1578,7 @@ mod tests {
 
         // A session whose scrollback is REPLAY bytes, with nobody attached.
         let (tx, first) = crate::coordinator::client_channel();
-        let attached = coordinator.attach(AttachTarget::New { name: None }, tx).await.expect("session");
+        let attached = coordinator.attach(AttachTarget::New { name: None, profile: None }, tx).await.expect("session");
         coordinator.detach(attached.session.clone(), attached.client);
         drop(first);
         for _ in 0..REPLAY >> 20 {
@@ -1640,7 +1655,7 @@ mod tests {
     async fn test_server(api_enabled: bool, ready: bool) -> TestServer {
         let backend = Arc::new(QuietBackend::default());
         let coordinator = Coordinator::start(
-            CoreConfig {
+            CoreConfig { profiles: Default::default(),
                 shell: ShellCommand { program: "shell".into(), args: Vec::new() },
                 scrollback_cap: 4096,
                 machine: "test".into(),
@@ -1666,6 +1681,7 @@ mod tests {
                 audit_log: None,
                 update_channel: None,
                 tray_enabled: true,
+                profiles: Vec::new(),
             },
             coordinator,
             ui: UiSource::Embedded,
@@ -2016,7 +2032,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false}}"#,
+                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null}}"#,
                 info["created_at"], info["cwd"]
             )
         );
