@@ -4,6 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>browser-terminal</title>
+<script>
+// The page's settings (BT-009 FR-28), before anything is painted: a page
+// opened in the light theme never shows the dark one first.
+(function () {
+  try {
+    if (localStorage.getItem("bt.theme") === "light") document.documentElement.dataset.theme = "light";
+    var size = Number(localStorage.getItem("bt.fontSize"));
+    if ([12, 13, 14, 16, 18, 20].indexOf(size) >= 0) document.documentElement.style.setProperty("--term-font", size + "px");
+  } catch (e) { /* (no storage in this browser: the usual look) */ }
+})();
+</script>
 <style>
   :root {
     color-scheme: dark;
@@ -27,6 +38,60 @@
     --err-bg: #2d1418;
     --err-border: #5c232a;
     --err-text: #ffb8bd;
+    /* (What menus, notes and tips are made of; the small things.) */
+    --pop-bg: #1c2230;
+    --pop-border: #3a4560;
+    --pop-text: #d8dee9;
+    --pop-muted: #8b96a8;
+    --pop-link: #9ecbff;
+    --idle: #6e7787;
+    --danger-soft: #2b161a;
+    --danger-soft-border: #6e2b33;
+    --err-btn: #4a2126;
+    --err-btn-hover: #5c2a30;
+    --scroll-thumb: #39424f;
+    --veil: rgba(13, 17, 23, 0.88);
+    --backdrop: rgba(4, 6, 10, 0.6);
+    --shadow: rgba(0, 0, 0, 0.5);
+    --term-font: 14px;   /* the terminal's text size (the page's settings) */
+  }
+  /* The light theme (the page's settings; BT-009 FR-28). */
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #ffffff;
+    --panel: #f3f5f8;
+    --tab-sunk: #e2e6ec;
+    --tab-sunk-hover: #d6dbe3;
+    --border: #d0d7e0;
+    --btn-bg: #ffffff;
+    --btn-border: #c3cbd6;
+    --btn-hover: #eaeef3;
+    --text: #1b2330;
+    --term-fg: #1f2328;
+    --muted: #57606f;
+    --accent: #0969da;
+    --accent-hover: #0550ae;
+    --accent-ink: #ffffff;
+    --ok: #1a7f37;
+    --danger: #cf222e;
+    --warn: #9a6700;
+    --err-bg: #ffebe9;
+    --err-border: #f1aeb5;
+    --err-text: #82071e;
+    --pop-bg: #ffffff;
+    --pop-border: #c3cbd6;
+    --pop-text: #1b2330;
+    --pop-muted: #57606f;
+    --pop-link: #0969da;
+    --idle: #8c959f;
+    --danger-soft: #ffebe9;
+    --danger-soft-border: #f1aeb5;
+    --err-btn: #ffd7d5;
+    --err-btn-hover: #ffc1be;
+    --scroll-thumb: #b3bcc8;
+    --veil: rgba(255, 255, 255, 0.9);
+    --backdrop: rgba(27, 35, 48, 0.35);
+    --shadow: rgba(27, 35, 48, 0.2);
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto,
@@ -60,7 +125,7 @@
     #machine { display: none; }
     #past .opt { display: none; }
   }
-  header .dot { width: 9px; height: 9px; border-radius: 50%; background: #6e7787; display: inline-block;
+  header .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); display: inline-block;
                 flex: none; box-shadow: 0 0 0 3px rgba(138, 148, 163, 0.14); }
   header .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.16); }
   header .dot.off { background: var(--danger); box-shadow: 0 0 0 3px rgba(248, 81, 73, 0.16); }
@@ -85,12 +150,23 @@
   #newwith { flex: none; padding-left: 5px; padding-right: 5px; margin-left: -4px; }
   #newwith[hidden] { display: none; }
   #profmenu { position: fixed; z-index: 40; min-width: 170px; max-width: 320px; padding: 4px; border-radius: 8px;
-              background: #1c2230; border: 1px solid #3a4560; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55); display: flex; flex-direction: column; }
+              background: var(--pop-bg); border: 1px solid var(--pop-border); box-shadow: 0 8px 24px var(--shadow); display: flex; flex-direction: column; }
   #profmenu[hidden] { display: none; }
   #profmenu button { text-align: left; border: 0; background: transparent; color: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 5px;
                      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #profmenu button:hover, #profmenu button:focus-visible { background: var(--tab-sunk-hover); outline: none; }
-  #profmenu .pmdefault { color: #8b96a8; }
+  /* The page's settings (BT-009 FR-28): theme and text size. */
+  #setpanel { position: fixed; z-index: 40; min-width: 230px; padding: 10px 12px; border-radius: 8px; background: var(--pop-bg);
+              border: 1px solid var(--pop-border); color: var(--pop-text); box-shadow: 0 8px 24px var(--shadow); font-size: 13px;
+              display: flex; flex-direction: column; gap: 10px; }
+  #setpanel[hidden] { display: none; }
+  #setpanel .setrow { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  #setpanel .setopts { display: flex; align-items: center; gap: 4px; }
+  #setpanel button { padding: 3px 10px; font-size: 12.5px; }
+  #setpanel button[aria-checked="true"] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  #setpanel button:disabled { opacity: 0.45; cursor: default; }
+  #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
+  #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
   /* Session tabs: one per open session. The strip scrolls sideways when
      the tabs do not fit; the active tab is kept in view. */
@@ -102,7 +178,7 @@
          font-size: 12.5px; line-height: 1.3; padding: 6px 4px 7px 10px; cursor: pointer;
          background: var(--tab-sunk); color: var(--muted);
          border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0;
-         box-shadow: inset 0 -1px 0 var(--border), inset 0 2px 3px rgba(0, 0, 0, 0.45);
+         box-shadow: inset 0 -1px 0 var(--border), inset 0 2px 3px var(--shadow);
          user-select: none; -webkit-user-select: none;
          transition: background 0.12s ease, color 0.12s ease; }
   .tab:hover { background: var(--tab-sunk-hover); color: var(--text); }
@@ -115,7 +191,7 @@
                       border-radius: 4px; background: var(--bg); }
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .tab .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
-  .tab.exited .tdot { background: #6e7787; }
+  .tab.exited .tdot { background: var(--idle); }
   /* A tab nobody is looking at says what happened in it (BT-003 FR-68):
      there was output; the bell rang. */
   .tab[data-mark="output"] .tdot, .tgroup[data-mark="output"]::after { background: #58a6ff; box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.28); }
@@ -126,7 +202,7 @@
   .tgroup[data-mark]::after { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; margin-left: 2px; }
   #tabnote { position: fixed; left: 50%; top: 46px; transform: translateX(-50%); z-index: 30; max-width: min(92vw, 46em);
              display: flex; align-items: center; gap: 0.7em; padding: 6px 10px; border-radius: 8px;
-             background: #1c2230; border: 1px solid #3a4560; color: #d8dee9; font-size: 13px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+             background: var(--pop-bg); border: 1px solid var(--pop-border); color: var(--pop-text); font-size: 13px; box-shadow: 0 6px 20px var(--shadow); }
   #tabnote[hidden] { display: none; }
   #tabnote button { flex: none; }
   #tabnote #tabnoteclose { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
@@ -143,7 +219,7 @@
   .tab:not(.active) .tnum { color: var(--text); opacity: 0.85; }
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
                  padding: 1px 6px; font-size: 14px; line-height: 1; }
-  .tab .tclose:hover { background: #2b161a; color: var(--err-text); }
+  .tab .tclose:hover { background: var(--danger-soft); color: var(--err-text); }
   /* A tab whose close has been asked for and not answered yet (Issue #120). */
   .tab.closing .tname { opacity: 0.55; font-style: italic; }
   .tab.closing .tclose { color: var(--warn); animation: tabclosing 1s steps(1) infinite; }
@@ -178,12 +254,12 @@
   .tgroup.renaming { padding: 1px 3px; background: transparent; border-color: var(--gcolor); }
   .tgroup .tginput { width: 14ch; font-size: 11.5px; line-height: 1.3; padding: 0 4px; border-radius: 4px;
                      background: var(--bg); }
-  .tab.grouped { box-shadow: inset 0 -2px 0 var(--gcolor), inset 0 2px 3px rgba(0, 0, 0, 0.45); }
+  .tab.grouped { box-shadow: inset 0 -2px 0 var(--gcolor), inset 0 2px 3px var(--shadow); }
   .tab.grouped.active { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--gcolor); }
   /* The menu of a tab or of a group's label (right-click; Shift+F10). */
   #tabmenu { position: fixed; z-index: 40; min-width: 190px; max-width: 320px; padding: 4px;
              background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
-             box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); display: flex; flex-direction: column; gap: 1px; }
+             box-shadow: 0 8px 24px var(--shadow); display: flex; flex-direction: column; gap: 1px; }
   #tabmenu[hidden] { display: none; }
   #tabmenu button.tmitem { text-align: left; border: 0; background: transparent; color: inherit; font-size: 12.5px;
                            padding: 6px 10px; border-radius: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -199,17 +275,17 @@
   #pastdlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
              padding: 0; width: min(680px, 94vw); max-height: 80vh; font-size: 13px; }
   #pastdlg[open] { display: flex; flex-direction: column; }
-  #pastdlg::backdrop { background: rgba(4, 6, 10, 0.6); }
+  #pastdlg::backdrop { background: var(--backdrop); }
   /* The question before a paste of several lines (Issue #177). */
   #pastedlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
               padding: 0; width: min(560px, calc(100vw - 32px)); }
-  #pastedlg::backdrop { background: rgba(4, 6, 10, 0.6); }
+  #pastedlg::backdrop { background: var(--backdrop); }
   #pastedlg .dhead { padding: 12px 14px 0; font-weight: 600; }
   #pastedlg p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); }
   #pastedlg pre { margin: 10px 14px 0; padding: 8px 10px; max-height: 9.5em; overflow: auto; white-space: pre;
                   font-size: 12.5px; line-height: 1.4; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
   #pastedlg .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
-  #pastedlg .dbtns .primary { background: var(--accent); color: #0d1117; border-color: transparent; }
+  #pastedlg .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
   #pastedlg .dbtns .primary:hover { background: var(--accent-hover); }
   #pastdlg .dhead { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
                     border-bottom: 1px solid var(--border); font-weight: 600; }
@@ -249,10 +325,10 @@
   .prow .preopen { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
   .prow .preopen:hover { background: var(--accent-hover); }
   .prow .pdelete { color: var(--err-text); border-color: var(--err-border); }
-  .prow .pdelete:hover, .prow .pdelete.armed { background: #2b161a; border-color: #6e2b33; color: var(--err-text); }
+  .prow .pdelete:hover, .prow .pdelete.armed { background: var(--danger-soft); border-color: var(--danger-soft-border); color: var(--err-text); }
   .pempty { color: var(--muted); padding: 14px 2px; }
   #termwrap { position: relative; flex: 1; overflow: hidden; background: var(--bg); cursor: text; }
-  #term { position: absolute; inset: 0; padding: 0.5em 0.6em; font-size: 14px; line-height: 1.25;
+  #term { position: absolute; inset: 0; padding: 0.5em 0.6em; font-size: var(--term-font, 14px); line-height: 1.25;
           font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
           color: var(--term-fg);
           -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
@@ -288,12 +364,12 @@
   #termwrap.focused[data-cur$="steady"] #term .cur { animation: none; }
   @keyframes curblinkline { 56%, 100% { box-shadow: none; } }
   #termwrap:not(.focused) #term .cur { background: transparent; color: inherit;
-                        box-shadow: inset 0 0 0 1px #6e7787; animation: none; }
+                        box-shadow: inset 0 0 0 1px var(--idle); animation: none; }
   #ime { position: absolute; width: 4px; height: 1.25em; opacity: 0.01; border: 0; padding: 0;
          font-size: 16px; background: transparent; color: transparent; caret-color: transparent;
          resize: none; overflow: hidden; pointer-events: none; outline: none; z-index: 5; }
   #preedit { position: absolute; display: none; white-space: pre; pointer-events: none; z-index: 6;
-             font-size: 14px; line-height: 1.25; padding: 0;
+             font-size: var(--term-font, 14px); line-height: 1.25; padding: 0;
              -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
              font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
              color: var(--term-fg); background: var(--bg);
@@ -306,7 +382,7 @@
              cursor: default; touch-action: none; }
   #sbtrack[hidden] { display: none; }
   #sbthumb { position: absolute; right: 2px; width: 6px; border-radius: 3px;
-             background: #39424f; opacity: 0; transition: opacity 0.2s; }
+             background: var(--scroll-thumb); opacity: 0; transition: opacity 0.2s; }
   #termwrap.scrolled #sbthumb, #sbtrack:hover #sbthumb, #sbtrack.dragging #sbthumb { opacity: 0.9; }
   /* The search (BT-009 FR-12): a field over the terminal's top right
      corner — the terminal keeps its size, so the program is not resized —
@@ -314,7 +390,7 @@
      text: nothing of them is selected, copied or put into the image. */
   #findbar { position: absolute; top: 6px; right: 20px; z-index: 7; display: flex; align-items: center; gap: 4px;
              max-width: calc(100% - 28px); padding: 4px 6px; background: var(--panel); color: var(--muted);
-             border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+             border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 14px var(--shadow);
              font-size: 12.5px; cursor: default; }
   #findbar[hidden] { display: none; }
   /* "Search older" and the line that says how that search goes (FR-15). */
@@ -338,16 +414,16 @@
      the search are: the rows themselves are not changed. */
   #linkmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none;
                user-select: none; -webkit-user-select: none; }
-  #linkmarks .lmark { position: absolute; box-sizing: border-box; border-bottom: 1px solid #58a6ff; }
+  #linkmarks .lmark { position: absolute; box-sizing: border-box; border-bottom: 1px solid var(--accent); }
   /* The prompts (BT-009 FR-26): a thin bar at the left of each row a prompt starts on. */
   #promptmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none; }
   #promptmarks .pmark { position: absolute; left: 0; width: 3px; background: #3f6fb5; border-radius: 0 2px 2px 0; }
   #promptmarks .pmark.failed { background: #d0605a; }
   #linktip { position: absolute; z-index: 6; max-width: min(90%, 60em); padding: 3px 8px; border-radius: 6px;
-             background: #1c2230; border: 1px solid #3a4560; color: #d8dee9; font: 12px/1.4 system-ui, sans-serif;
-             box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); pointer-events: none; user-select: none; -webkit-user-select: none; }
-  #linktip .lurl { font-family: ui-monospace, Consolas, monospace; color: #9ecbff; overflow-wrap: anywhere; }
-  #linktip .lhow { margin-left: 0.8em; color: #8b96a8; white-space: nowrap; }
+             background: var(--pop-bg); border: 1px solid var(--pop-border); color: var(--pop-text); font: 12px/1.4 system-ui, sans-serif;
+             box-shadow: 0 4px 14px var(--shadow); pointer-events: none; user-select: none; -webkit-user-select: none; }
+  #linktip .lurl { font-family: ui-monospace, Consolas, monospace; color: var(--pop-link); overflow-wrap: anywhere; }
+  #linktip .lhow { margin-left: 0.8em; color: var(--pop-muted); white-space: nowrap; }
   #termwrap.linkgo, #termwrap.linkgo #term { cursor: pointer; }
   /* The small loading note has the same corner: it goes below the field. */
   #termwrap.finding #loading.compact { top: 46px; }
@@ -356,7 +432,7 @@
      more. Not a row of the terminal: nothing of it is selected, copied or
      put into the image. The search field and the loading note go below it. */
   #olderband { position: absolute; top: 0; left: 0; right: 12px; z-index: 5; display: flex; justify-content: center;
-               background: rgba(13, 17, 23, 0.88); border-bottom: 1px solid var(--border);
+               background: var(--veil); border-bottom: 1px solid var(--border);
                user-select: none; -webkit-user-select: none; cursor: default; }
   #olderband[hidden] { display: none; }
   #olderbtn { font: inherit; font-size: 12.5px; line-height: 1.35; padding: 1px 12px; margin: 1px 0; border-radius: 4px;
@@ -404,7 +480,7 @@
   #loading[data-state="failed"] .lhead { color: var(--err-text); }
   #loading.compact { inset: 8px 18px auto auto; background: transparent; font-size: 12px; }
   #loading.compact .lbox { min-width: 0; max-width: min(34em, calc(100vw - 48px)); padding: 6px 10px; display: flex; align-items: center;
-                           flex-wrap: wrap; gap: 4px 10px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45); }
+                           flex-wrap: wrap; gap: 4px 10px; box-shadow: 0 2px 10px var(--shadow); }
   #loading.compact #loadsteps, #loading.compact #loadbar { display: none; }
   #loading.compact #loadnote, #loading.compact #loadretry { margin-top: 0; min-height: 0; }
   @media (prefers-reduced-motion: reduce) { #loading .lspin { animation: none; border-color: var(--accent); } }
@@ -429,10 +505,10 @@
   #errtext { flex: 1; white-space: pre-wrap; word-break: break-word; }
   #errdismiss { background: transparent; border: 0; color: var(--err-text);
                 padding: 0 0.2em; font-size: 14px; line-height: 1; }
-  #errdismiss:hover { background: transparent; color: #fff; }
-  #errreconnect { margin-left: auto; flex: none; background: #4a2126; color: var(--err-text);
+  #errdismiss:hover { background: transparent; color: var(--text); }
+  #errreconnect { margin-left: auto; flex: none; background: var(--err-btn); color: var(--err-text);
                   border: 1px solid var(--err-border); }
-  #errreconnect:hover { background: #5c2a30; }
+  #errreconnect:hover { background: var(--err-btn-hover); }
   .grow { flex: 1; }
 </style>
 </head>
@@ -460,9 +536,23 @@
     <button id="downloadhistory" hidden>Download history</button>
     <button id="shot" title="Copy the visible screen to the clipboard as a PNG image, to paste elsewhere">Screenshot</button>
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
+    <button id="settings" aria-haspopup="dialog" aria-expanded="false" title="Theme and text size">Settings</button>
   </div>
 </header>
 <div id="profmenu" role="menu" aria-label="Profiles" hidden></div>
+<div id="setpanel" role="dialog" aria-label="Settings" hidden>
+  <div class="setrow"><span id="setthemelabel">Theme</span>
+    <span class="setopts" role="radiogroup" aria-labelledby="setthemelabel">
+      <button type="button" role="radio" data-theme-pick="dark">Dark</button>
+      <button type="button" role="radio" data-theme-pick="light">Light</button>
+    </span></div>
+  <div class="setrow"><span id="setsizelabel">Text size</span>
+    <span class="setopts" role="group" aria-labelledby="setsizelabel">
+      <button type="button" id="fontdown" aria-label="Smaller text">&minus;</button>
+      <output id="fontnow" aria-live="polite">14 px</output>
+      <button type="button" id="fontup" aria-label="Larger text">+</button>
+    </span></div>
+</div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
 <dialog id="pastdlg" aria-labelledby="pasttitle">
@@ -2804,6 +2894,35 @@ class PerfAgg {
     return out;
   }
 }
+// --- the page's settings: theme and text size (BT-009 FR-28) ----------------
+// The theme a stored value says: "light", or the dark one (the usual one).
+function themeFrom(v) { return v === "light" ? "light" : "dark"; }
+// The terminal's text sizes on offer, in px, and the one a stored value says.
+const FONT_SIZES = [12, 13, 14, 16, 18, 20];
+const FONT_SIZE_USUAL = 14;
+function fontSizeFrom(v) {
+  const n = v === null || v === undefined || v === "" ? NaN : Number(v);
+  return FONT_SIZES.indexOf(n) >= 0 ? n : FONT_SIZE_USUAL;
+}
+// The next size up (`dir` 1) or down (-1); the same one at the ends.
+function fontSizeStep(size, dir) {
+  const at = FONT_SIZES.indexOf(fontSizeFrom(size));
+  return FONT_SIZES[Math.max(0, Math.min(FONT_SIZES.length - 1, at + (dir < 0 ? -1 : 1)))];
+}
+// The terminal's colours in a theme: its ground, its text, and the 16
+// colours programs name by number. (The 240 others and the colours given
+// as red, green and blue are a program's own choice: the same in both.)
+// On a light ground the usual "white" and "yellow" cannot be read: the
+// light theme has 16 of its own, each dark enough for a white ground.
+const TERM_PALETTES = {
+  dark: { bg: "#0c0f14", fg: "#d8dee9",
+          colors: ["#0c0c0c", "#c50f1f", "#13a10e", "#c19c00", "#0037da", "#881798", "#3a96dd", "#cccccc",
+                   "#767676", "#e74856", "#16c60c", "#f9f1a5", "#3b78ff", "#b4009e", "#61d6d6", "#f2f2f2"] },
+  light: { bg: "#ffffff", fg: "#1f2328",
+           colors: ["#1f2328", "#cf222e", "#116329", "#7d4e00", "#0550ae", "#8250df", "#1b7c83", "#6e7781",
+                    "#57606a", "#a40e26", "#1a7f37", "#9a6700", "#0969da", "#a475f9", "#3192aa", "#8c959f"] },
+};
+function termPalette(theme) { return TERM_PALETTES[themeFrom(theme)]; }
 /* === UI-HELPERS-END === */
 
 // --- token handling -------------------------------------------------------
@@ -2917,14 +3036,18 @@ const sbtrack = document.getElementById("sbtrack");
 // The terminal colors TermCore reports for OSC 10/11 queries come from the
 // CSS theme itself, so the stylesheet stays the single source of truth.
 const rootStyle = getComputedStyle(document.documentElement);
+// The theme on show (the page's settings; the head of the page has put
+// the stored one on the document already) and the terminal's colours in it.
+var themeNow = themeFrom(document.documentElement.dataset.theme);
+var TERM_BG = termPalette(themeNow).bg; // the terminal's ground: never painted explicitly
+var TERM_FG = termPalette(themeNow).fg;
 // A screen is the terminal state of one session (a TermCore). `term` is
 // the one on show; the screens of the other open sessions are kept (see
 // "the screens of the open sessions" below), so going back to a tab shows
 // what was there at once.
 function newScreen(cols, rows) {
   const screen = new TermCore(cols, rows, {
-    fg: rootStyle.getPropertyValue("--term-fg").trim() || undefined,
-    bg: rootStyle.getPropertyValue("--bg").trim() || undefined,
+    fg: TERM_FG, bg: TERM_BG, // (what a program is told when it asks: OSC 10 / 11)
   });
   screen.onResponse = (s) => sendInput(s);
   return screen;
@@ -3378,6 +3501,70 @@ document.getElementById("findcase").onclick = (e) => {
 document.getElementById("findclose").onclick = () => closeFind();
 findOlderBtn.onclick = () => { seekOlder(); findQ.focus({ preventScroll: true }); };
 document.getElementById("find").onclick = () => openFind();
+// --- the page's settings: theme and text size (BT-009 FR-28) -----------------
+// Kept in this browser (localStorage), not on the server: another browser,
+// another screen, another choice. Where nothing can be stored they hold
+// for as long as the page is open.
+function settingStored(key) { try { return localStorage.getItem(key); } catch (_) { return null; } }
+function storeSetting(key, value) { try { localStorage.setItem(key, value); } catch (_) { /* (not kept) */ } }
+var fontSizeNow = fontSizeFrom(settingStored("bt.fontSize"));
+function repaintAllRows() {
+  for (const el of termEl.children) { el._rowRef = undefined; el._rowVer = -1; el._rowSig = undefined; }
+  requestRender();
+}
+function setTheme(theme) {
+  themeNow = themeFrom(theme);
+  if (themeNow === "light") document.documentElement.dataset.theme = "light";
+  else delete document.documentElement.dataset.theme;
+  storeSetting("bt.theme", themeNow);
+  const colors = termPalette(themeNow);
+  TERM_BG = colors.bg; TERM_FG = colors.fg;
+  // What a program is told when it asks for the colours (OSC 10 / 11),
+  // in every screen that is kept.
+  term.termFg = colors.fg; term.termBg = colors.bg;
+  for (const kept of screens.values()) { kept.term.termFg = colors.fg; kept.term.termBg = colors.bg; }
+  repaintAllRows();
+  paintSettings();
+}
+function setFontSize(size) {
+  fontSizeNow = fontSizeFrom(size);
+  document.documentElement.style.setProperty("--term-font", fontSizeNow + "px");
+  storeSetting("bt.fontSize", String(fontSizeNow));
+  // Another cell: the screen holds other columns and rows, and the shell is told.
+  const m = measure(); sendResize(m.cols, m.rows); requestRender();
+  paintSettings();
+}
+const settingsBtn = document.getElementById("settings");
+const setPanel = document.getElementById("setpanel");
+function paintSettings() {
+  for (const b of setPanel.querySelectorAll("[data-theme-pick]")) b.setAttribute("aria-checked", String(b.dataset.themePick === themeNow));
+  document.getElementById("fontnow").textContent = fontSizeNow + " px";
+  document.getElementById("fontdown").disabled = fontSizeStep(fontSizeNow, -1) === fontSizeNow;
+  document.getElementById("fontup").disabled = fontSizeStep(fontSizeNow, 1) === fontSizeNow;
+}
+function closeSettings(refocus) {
+  if (setPanel.hidden) return;
+  setPanel.hidden = true;
+  settingsBtn.setAttribute("aria-expanded", "false");
+  if (refocus) ime.focus({ preventScroll: true });
+}
+function openSettings() {
+  paintSettings();
+  setPanel.hidden = false;
+  settingsBtn.setAttribute("aria-expanded", "true");
+  const at = settingsBtn.getBoundingClientRect();
+  setPanel.style.top = (at.bottom + 4) + "px";
+  setPanel.style.left = Math.max(4, Math.min(at.right - setPanel.offsetWidth, window.innerWidth - setPanel.offsetWidth - 4)) + "px";
+  setPanel.querySelector('[aria-checked="true"]').focus({ preventScroll: true });
+}
+settingsBtn.onclick = () => { if (setPanel.hidden) openSettings(); else closeSettings(true); };
+for (const b of setPanel.querySelectorAll("[data-theme-pick]")) b.onclick = () => setTheme(b.dataset.themePick);
+document.getElementById("fontdown").onclick = () => setFontSize(fontSizeStep(fontSizeNow, -1));
+document.getElementById("fontup").onclick = () => setFontSize(fontSizeStep(fontSizeNow, 1));
+setPanel.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSettings(false); settingsBtn.focus({ preventScroll: true }); }
+});
+document.addEventListener("mousedown", (e) => { if (!setPanel.hidden && !setPanel.contains(e.target) && e.target !== settingsBtn) closeSettings(false); }, true);
 // The field lies over the terminal: what the mouse does on it is not the
 // terminal's (no focus for the terminal, no report to the program, no
 // scrolling of the view).
@@ -3400,13 +3587,13 @@ function colorCss(v, bold) {
   if (typeof v === "number") {
     let n = v;
     if (bold && n < 8) n += 8; // bold = bright for the standard palette
-    return TC_PALETTE256[n];
+    return n < 16 ? termPalette(themeNow).colors[n] : TC_PALETTE256[n]; // (the 16 named colours are the theme's)
   }
   return v;
 }
 function spanCss(s) {
   let fg = colorCss(s.fg, s.bold), bg = colorCss(s.bg, false);
-  if (s.reverse) { const t = fg; fg = bg; bg = t; if (fg === null) fg = "#0c0f14"; if (bg === null) bg = "#d8dee9"; }
+  if (s.reverse) { const t = fg; fg = bg; bg = t; if (fg === null) fg = TERM_BG; if (bg === null) bg = TERM_FG; }
   let css = "";
   if (fg) css += "color:" + fg + ";";
   // No background-color here: cell backgrounds are painted by the row's
@@ -3430,7 +3617,7 @@ function styleKeyOf(s) {
 function combinedRow(idx) { // idx over scrollback+grid
   return idx < term.scrollback.length ? term.scrollback[idx] : term.grid[idx - term.scrollback.length];
 }
-const TERM_BG = "#0c0f14"; // default background (matches --bg); never painted explicitly
+
 function paintRowBackground(rowEl, rowArr, cursorX) {
   // Paint the row's cell backgrounds as one absolutely-positioned div per
   // run of equal effective bg, behind the text spans. Run edges are snapped
@@ -6892,9 +7079,9 @@ downloadBtn.onclick = () => { downloadHistory(); ime.focus({ preventScroll: true
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss
   const s = cell.s;
   let fg = colorCss(s.fg, s.bold), bg = colorCss(s.bg, false);
-  if (s.reverse) { const t = fg; fg = bg; bg = t; if (fg === null) fg = "#0c0f14"; if (bg === null) bg = "#d8dee9"; }
-  if (s.conceal) fg = bg || "#0c0f14"; // (concealed: the colour of what is behind it)
-  return { fg: fg || "#d8dee9", bg: bg || "#0c0f14" };
+  if (s.reverse) { const t = fg; fg = bg; bg = t; if (fg === null) fg = TERM_BG; if (bg === null) bg = TERM_FG; }
+  if (s.conceal) fg = bg || TERM_BG; // (concealed: the colour of what is behind it)
+  return { fg: fg || TERM_FG, bg: bg || TERM_BG };
 }
 function screenToCanvas() { // redraw the visible window from the cell grid
   const cs = getComputedStyle(termEl);
@@ -6908,7 +7095,7 @@ function screenToCanvas() { // redraw the visible window from the cell grid
   cv.width = Math.ceil(wCss * scale); cv.height = Math.ceil(hCss * scale);
   const ctx = cv.getContext("2d");
   ctx.scale(scale, scale);
-  ctx.fillStyle = "#0c0f14";
+  ctx.fillStyle = TERM_BG;
   ctx.fillRect(0, 0, wCss, hCss);
   ctx.textBaseline = "middle";
   const base = term.scrollback.length - viewOffset;
@@ -6934,8 +7121,8 @@ function screenToCanvas() { // redraw the visible window from the cell grid
       const cell = rowArr[x];
       if (!cell || cell.w === 0) continue;
       let bg = cellPaint(cell).bg;
-      if (showCursor && y === term.cy && x === term.cx) bg = "#d8dee9";
-      const eff = bg === "#0c0f14" ? null : bg;
+      if (showCursor && y === term.cy && x === term.cx) bg = TERM_FG;
+      const eff = bg === TERM_BG ? null : bg;
       if (eff !== runBg) { flushBg(x); if (eff !== null) { runBg = eff; runStart = x; } }
     }
     flushBg(term.cols);
@@ -6945,7 +7132,7 @@ function screenToCanvas() { // redraw the visible window from the cell grid
       const cw = cell.w * charW, x0 = padL + x * charW;
       const paint = cellPaint(cell);
       let fg = paint.fg, bg = paint.bg;
-      if (showCursor && y === term.cy && x === term.cx) { fg = "#0c0f14"; bg = "#d8dee9"; }
+      if (showCursor && y === term.cy && x === term.cx) { fg = TERM_BG; bg = TERM_FG; }
       const block = cell.t.length === 1 ? blockParts(cell.t.charCodeAt(0)) : null;
       if (block) {
         ctx.globalAlpha = block.ink * (cell.s.dim ? 0.6 : 1);

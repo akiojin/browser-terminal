@@ -153,6 +153,8 @@ The agent API opens a session with a profile by its name: `POST /api/sessions` w
 Every key, and how keys written by earlier versions are treated, is in
 [specs/BT-006](specs/BT-006-config-and-compatibility.md).
 
+The look of the page is a setting of the browser, not of the server: the **Settings** button in the toolbar chooses a dark or a light theme and the terminal's text size, and the browser remembers them.
+
 ## Agent API (when `api_enabled = true`)
 
 All endpoints require the token.
