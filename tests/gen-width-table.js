@@ -3,6 +3,9 @@
 //   (https://www.unicode.org/Public/<version>/ucd/EastAsianWidth.txt; the marks come from
 //   this Node's own Unicode tables: use a Node whose process.versions.unicode is that version.)
 // It prints the tables; paste them over the ones in the page.
+// With --rust after the file's name it prints rust/src/width_table.rs instead: the same
+// tables for the server (its plain text of a history counts columns as the page does).
+// A unit test (tests/term-core.test.js) holds the two to each other.
 const fs = require("fs");
 const wide = [];
 for (const line of fs.readFileSync(process.argv[2], "utf8").split(/\r?\n/)) {
@@ -27,6 +30,17 @@ const merge = (rs) => { rs.sort((a, b) => a[0] - b[0]); const out = []; for (con
 const zeroSet = (cp) => { let lo = 0, hi = zero.length - 1; while (lo <= hi) { const mid = (lo + hi) >> 1; if (cp < zero[mid][0]) hi = mid - 1; else if (cp > zero[mid][1]) lo = mid + 1; else return true; } return false; };
 const fmt = (name, rs) => { const flat = rs.map((r) => "0x" + r[0].toString(16) + ",0x" + r[1].toString(16)); const lines = []; for (let i = 0; i < flat.length; i += 8) lines.push("  " + flat.slice(i, i + 8).join(",") + ","); return "const " + name + " = [\n" + lines.join("\n").replace(/,$/, "") + "\n];"; };
 const w = merge(wide), z = merge(zero);
+if (process.argv[3] === "--rust") {
+  const rust = (name, doc, rs) => {
+    const lines = [];
+    for (let i = 0; i < rs.length; i += 6) lines.push("    " + rs.slice(i, i + 6).map((r) => "(0x" + r[0].toString(16) + ", 0x" + r[1].toString(16) + ")").join(", ") + ",");
+    return "/// " + doc + "\npub const " + name + ": &[(u32, u32)] = &[\n" + lines.join("\n") + "\n];\n";
+  };
+  process.stdout.write("//! The tables of the columns a character takes: made by\n//! `tests/gen-width-table.js` from Unicode's data, the same as the page's\n//! (`TC_WIDTH_ZERO`, `TC_WIDTH_WIDE` in `src/ui.html`). Not written by hand:\n//! a unit test of the page holds the two to each other.\n\n" +
+    rust("ZERO", "The characters that take no column (they join the one before): first and last of each range, in order.", z) + "\n" +
+    rust("WIDE", "The characters that take two columns: first and last of each range, in order.", w));
+  process.exit(0);
+}
 console.log(fmt("TC_WIDTH_ZERO", z));
 console.log(fmt("TC_WIDTH_WIDE", w));
 console.error("zero ranges " + z.length + ", wide ranges " + w.length);

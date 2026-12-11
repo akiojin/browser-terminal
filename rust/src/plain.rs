@@ -51,50 +51,34 @@ enum State {
 }
 
 /// How many columns a character takes: none (it joins the one before),
-/// one or two. The page's rule (`tcCharWidth` in `src/ui.html`).
+/// one or two. The page's rule (`tcCharWidth` in `src/ui.html`), from the
+/// page's tables ([`crate::width_table`]: made from Unicode's data by the
+/// same program) — a place on a line is the same place here and there.
 fn width(c: char) -> usize {
     let cp = c as u32;
-    let none = [
-        (0x300, 0x36f),
-        (0x483, 0x489),
-        (0x591, 0x5bd),
-        (0x610, 0x61a),
-        (0x64b, 0x65f),
-        (0x670, 0x670),
-        (0x6d6, 0x6dc),
-        (0xe31, 0xe3a),
-        (0xe47, 0xe4e),
-        (0x1ab0, 0x1aff),
-        (0x1dc0, 0x1dff),
-        (0x200d, 0x200d),
-        (0x20d0, 0x20ff),
-        (0xfe00, 0xfe0f),
-        (0xfe20, 0xfe2f),
-        (0xe0100, 0xe01ef),
-    ];
-    let two = [
-        (0x1100, 0x115f),
-        (0x2e80, 0xa4cf),
-        (0xac00, 0xd7a3),
-        (0xf900, 0xfaff),
-        (0xfe30, 0xfe4f),
-        (0xff00, 0xff60),
-        (0xffe0, 0xffe6),
-        (0x1f300, 0x1f64f),
-        (0x1f900, 0x1f9ff),
-        (0x20000, 0x3fffd),
-    ];
+    let within = |table: &[(u32, u32)]| {
+        table
+            .binary_search_by(|&(first, last)| {
+                if cp < first {
+                    std::cmp::Ordering::Greater
+                } else if cp > last {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    };
     if cp < 0x300 {
         1
-    } else if none.iter().any(|&(a, b)| (a..=b).contains(&cp)) {
+    } else if within(crate::width_table::ZERO) {
         0
-    } else if two.iter().any(|&(a, b)| (a..=b).contains(&cp)) {
+    } else if within(crate::width_table::WIDE) {
         2
     } else {
         1
     }
 }
-
 /// One row of the screen.
 #[derive(Debug, Clone, Default)]
 struct Row {
@@ -705,6 +689,21 @@ mod tests {
         same_in_any_pieces(b"10%\r50%\r100%\r\nabc\x08\x08XY\r\nlong line here\r\x1b[Kshort\r\nabcdef\x1b[3G\x1b[K!\r\na\tb\r\n", "100%\naXY\nshort\nab!\na       b\n");
         // A cursor moved along the line; a return without a new line at the end.
         same_in_any_pieces(b"abc\x1b[2D-\x1b[5C+\r\nrest\r", "a-c    +\nrest");
+    }
+
+    /// The columns are counted as the page counts them (Issue #179): a
+    /// place on the line is the same place in both.
+    #[test]
+    fn a_character_takes_the_columns_the_page_gives_it() {
+        // An emoji is two columns wide: column 3 is the cell after it.
+        same_in_any_pieces("\u{1f680}x\x1b[3Gy\r\n".as_bytes(), "\u{1f680}y\n");
+        same_in_any_pieces("\u{2705}ok\x1b[3G!\r\n\u{1fae8}a\x1b[3Gb\r\n".as_bytes(), "\u{2705}!k\n\u{1fae8}b\n");
+        // Marks and joiners take none: they stay with the character before them.
+        same_in_any_pieces("e\u{301}x\x1b[2Gy\r\n\u{0915}\u{094d}z\x1b[2G!\r\na\u{200b}b\x1b[2Gc\r\n".as_bytes(), "e\u{301}y\n\u{0915}\u{094d}!\na\u{200b}c\n");
+        // What was one column before, and is: a letter with a diacritic, a box line, a symbol that is not an emoji.
+        same_in_any_pieces("\u{e9}\u{2500}\u{2190}x\x1b[4Gy\r\n".as_bytes(), "\u{e9}\u{2500}\u{2190}y\n");
+        assert_eq!([width('a'), width('\u{3042}'), width('\u{4e00}'), width('\u{ac00}'), width('\u{ff21}'), width('\u{1f680}'), width('\u{1f1ef}')], [1, 2, 2, 2, 2, 2, 1]);
+        assert_eq!([width('\u{301}'), width('\u{200d}'), width('\u{fe0f}'), width('\u{1160}'), width('\u{e0100}')], [0, 0, 0, 0, 0]);
     }
 
     #[test]
