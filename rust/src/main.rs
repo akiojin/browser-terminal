@@ -627,6 +627,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             home: config::home_dir(),
             store: cfg.persist_sessions.then(|| StoreTarget::new(store_file.clone(), disk.clone())),
             audit: Some(audit.clone()),
+            profiles: cfg.profiles.iter().map(|profile| pty::profile_of(profile, cfg!(windows))).collect(),
         },
         pty::native_backend(),
     );

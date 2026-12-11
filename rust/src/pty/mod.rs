@@ -300,6 +300,41 @@ pub fn shell_command(config_shell: Option<&str>) -> ShellCommand {
     }
 }
 
+/// A shell with a name, as a new tab can be opened with it (BT-006 FR-14).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub shell: ShellCommand,
+    /// Where it starts. `None`: where every new tab starts.
+    pub cwd: Option<PathBuf>,
+}
+
+/// The arguments of a profile that names none: what this product gives
+/// the shells it knows — and nothing to a program it does not know (a
+/// `-NoLogo` or a `-l` would be an error to it).
+pub fn profile_args(program: &str, windows: bool) -> Vec<String> {
+    let stem = shell_stem(program);
+    if windows {
+        match stem.as_str() {
+            "pwsh" | "powershell" | "cmd" => windows_shell_args(program),
+            _ => Vec::new(),
+        }
+    } else {
+        match stem.as_str() {
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" => posix_shell_args(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A profile of the config as it is started on Windows (`windows`) or on
+/// POSIX. Arguments that are written are passed as they are.
+pub fn profile_of(cfg: &crate::config::ProfileConfig, windows: bool) -> Profile {
+    let program = if windows { windows_program_path(&cfg.program) } else { cfg.program.clone() };
+    let args = cfg.args.clone().unwrap_or_else(|| profile_args(&program, windows));
+    Profile { name: cfg.name.clone(), shell: ShellCommand { program, args }, cwd: cfg.cwd.as_deref().map(PathBuf::from) }
+}
+
 /// Resolve the POSIX shell like `shellCommand` in `src/server.js`: the
 /// config value, else `$SHELL`, else zsh where it is installed, else bash.
 pub fn resolve_posix_shell(config_shell: Option<&str>, env_shell: Option<&str>, exists: impl Fn(&str) -> bool) -> String {
@@ -475,6 +510,41 @@ mod tests {
         assert_eq!(posix_shell_args(), ["-l", "-i"]);
     }
 
+    #[test]
+    fn a_profile_without_args_gets_what_its_shell_needs_and_one_with_args_gets_those() {
+        // BT-006 FR-14. Windows: PowerShell and cmd get their UTF-8 setting.
+        for program in ["pwsh", "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "powershell.exe", "CMD.EXE"] {
+            assert_eq!(profile_args(program, true), windows_shell_args(program), "{program}");
+        }
+        // …and a program this product does not know gets nothing (not `-NoLogo`).
+        for program in ["wsl.exe", "C:\\Windows\\System32\\wsl.exe", "bash.exe", "python.exe", "nu"] {
+            assert_eq!(profile_args(program, true), Vec::<String>::new(), "{program}");
+        }
+        // POSIX: a shell is a login shell that reads its start files; another program gets nothing.
+        for program in ["/bin/zsh", "bash", "/usr/bin/fish", "sh", "dash", "ksh"] {
+            assert_eq!(profile_args(program, false), ["-l", "-i"], "{program}");
+        }
+        for program in ["python3", "/usr/bin/tmux", "pwsh"] {
+            assert_eq!(profile_args(program, false), Vec::<String>::new(), "{program}");
+        }
+        // The profile as it is started.
+        let cfg = |args: Option<Vec<String>>, cwd: Option<&str>| crate::config::ProfileConfig {
+            name: "p".into(),
+            program: "C:/tools/x.exe".into(),
+            args,
+            cwd: cwd.map(str::to_string),
+        };
+        let given = profile_of(&cfg(Some(vec!["-d".into(), "Ubuntu".into()]), Some("/work")), true);
+        assert_eq!((given.name.as_str(), given.shell.program.as_str()), ("p", "C:\\tools\\x.exe"), "with backslashes, as the shell of + is");
+        assert_eq!(given.shell.args, ["-d", "Ubuntu"], "as written: nothing is added");
+        assert_eq!(given.cwd, Some(PathBuf::from("/work")));
+        let empty = profile_of(&cfg(Some(vec![]), None), true);
+        assert_eq!((empty.shell.args.len(), empty.cwd.clone()), (0, None), "an empty list is no arguments");
+        let posix = profile_of(&cfg(None, None), false);
+        assert_eq!((posix.shell.program.as_str(), posix.shell.args.len()), ("C:/tools/x.exe", 0));
+        let cmd = profile_of(&crate::config::ProfileConfig { name: "c".into(), program: "cmd.exe".into(), args: None, cwd: None }, true);
+        assert_eq!(cmd.shell.args, ["/K", CMD_UTF8_INIT]);
+    }
     #[test]
     fn the_utf8_setting_needs_no_quoting() {
         assert!(!POWERSHELL_UTF8_INIT.contains([' ', '"', '\t']));
