@@ -6662,11 +6662,18 @@ setInterval(() => { refreshSessions(); if (pastSupported !== false) refreshPast(
 document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ preventScroll: true }); };
 // --- the keys for the tabs (BT-009 FR-29) -----------------------------------
 // Wherever the focus is in the page — the terminal, the row of tabs, the
-// search field — but not while a dialog is open over it. They are taken
-// before the terminal sees them: the program does not get them.
+// search field — but not while a dialog or a menu is open over it, and not
+// while a tab or a group is being named (the keys are the field's: going
+// to another tab would drop the name typed so far). They are taken before
+// the terminal sees them: the program does not get them.
+function tabKeysYield() {
+  if (document.querySelector("dialog[open], #tabmenu:not([hidden]), #profmenu:not([hidden])")) return true;
+  const ae = document.activeElement;
+  return !!(ae && ae.tagName === "INPUT" && ae.closest("#tabs"));
+}
 window.addEventListener("keydown", (e) => {
   const action = tabKeyAction(e);
-  if (!action || e.isComposing || document.querySelector("dialog[open]")) return;
+  if (!action || e.isComposing || tabKeysYield()) return;
   e.preventDefault();
   e.stopPropagation();
   if (e.repeat && action === "new") return; // (a key held down opens one tab)
