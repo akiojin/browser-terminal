@@ -49,17 +49,30 @@ struct Scanner {
 }
 
 /// What of a terminal's state decides how the next character is drawn,
-/// as far as it is followed here: whether no SGR attribute is set, and
-/// whether G0 is the charset a terminal starts with.
+/// as far as it is followed here: whether no SGR attribute is set,
+/// whether G0 and G1 are the charset a terminal starts with, and whether
+/// G1 is the one called (SO; SI calls G0 back).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Drawn {
     sgr: bool,
     g0: bool,
+    g1: bool,
+    so: bool,
 }
 
 impl Drawn {
     /// As by a terminal that has just started.
-    const START: Drawn = Drawn { sgr: true, g0: true };
+    const START: Drawn = Drawn { sgr: true, g0: true, g1: true, so: false };
+
+    /// After a state was put back that was not seen saved: an attribute
+    /// may be set, and G0 may be another set — until the stream says so
+    /// (`CSI m` the attributes, `ESC ( B` the set). What is known of G1
+    /// and of the calling is kept: programs that end their output with
+    /// the usual two say nothing of those, and a scanner that asked for
+    /// them too would mark no line after such a place.
+    fn not_known(self) -> Drawn {
+        Drawn { sgr: false, g0: false, ..self }
+    }
 }
 
 impl Scanner {
@@ -91,7 +104,7 @@ impl Scanner {
     /// known: an attribute may be set, and G0 may be another set — until
     /// the stream says so (`CSI m` the attributes, `ESC ( B` the set).
     fn restore(&mut self, saved: Option<Drawn>) {
-        self.drawn = saved.unwrap_or(Drawn { sgr: false, g0: false });
+        self.drawn = saved.unwrap_or(self.drawn.not_known());
     }
 
     /// The private modes of the `h` / `l` that just ended, in order:
@@ -130,12 +143,16 @@ impl Scanner {
 
     fn feed(&mut self, b: u8, i: usize) {
         match self.state {
-            State::Ground => {
-                if b == 0x1b {
+            State::Ground => match b {
+                0x1b => {
                     self.state = State::Esc;
                     self.seq_start = i;
                 }
-            }
+                // SO, SI: G1 is called, G0 is called back.
+                0x0e => self.drawn.so = true,
+                0x0f => self.drawn.so = false,
+                _ => {}
+            },
             State::Esc => match b {
                 b'[' => {
                     self.state = State::Csi;
@@ -169,7 +186,9 @@ impl Scanner {
                 }
             },
             State::Charset => {
-                if !self.charset_g1 {
+                if self.charset_g1 {
+                    self.drawn.g1 = b == b'B';
+                } else {
                     self.drawn.g0 = b == b'B';
                 }
                 self.state = State::Ground;
@@ -597,7 +616,7 @@ impl Walk {
             self.seen.push_back(Seen { at: to, main: self.main, what: SeenWhat::AltOut });
         }
         if !put_back {
-            self.st.drawn = Drawn { sgr: false, g0: false };
+            self.st.drawn = self.st.drawn.not_known();
         }
     }
 
@@ -1108,6 +1127,24 @@ mod tests {
         assert_eq!(after(b"\x1b(0"), 0);
         assert!(after(b"\x1b(0lqqk\x1b(B") >= 3);
         assert!(after(b"\x1b[31m\x1b(0\x1bc") >= 3);
+        // The same for G1 and its calling (SO): a reader that began after
+        // them would draw the text of G1 as plain text, or — begun between
+        // the two — know nothing of what SO calls.
+        assert_eq!(after(b"\x1b)0"), 0);
+        assert_eq!(after(b"\x1b)0\x0e"), 0);
+        assert_eq!(after(b"\x0e"), 0);
+        assert_eq!(after(b"\x1b)0\x0eqqq\x0f"), 0, "G1 is still the other set");
+        assert!(after(b"\x1b)0\x0eqqq\x0f\x1b)B") >= 3);
+        assert!(after(b"\x0e\x0f") >= 3);
+        assert!(after(b"\x1b)0\x0e\x1bc") >= 3);
+        // Saved and put back with the rest.
+        assert_eq!(after(b"\x0e\x1b7\x0f\x1b8"), 0);
+        assert!(after(b"\x1b7\x0e\x1b)0\x1b8") >= 3);
+        assert_eq!(after(b"\x0e\x1b[?1049h\x0fdrawn\x1b[?1049l"), 0);
+        // (Put back without having been seen saved: what is known of G1
+        // and of the calling stays — the usual recovery still marks lines.)
+        assert!(after(b"\x1b8\x1b[m\x1b(B") >= 3);
+        assert_eq!(after(b"\x0e\x1b8\x1b[m\x1b(B"), 0);
     }
 
     fn b(s: &str) -> Vec<u8> {

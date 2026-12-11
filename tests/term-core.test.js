@@ -2635,6 +2635,12 @@ else {
   eq(t.cy, 3, "DECOM: restored with the cursor");
   t.feed("\x1bc\x1b[5;1H");
   eq(t.cy, 4, "DECOM: a reset turns it off");
+  // A cursor saved in one region and restored in another is kept inside the one there is.
+  const v = new TermCore(20, 10);
+  v.feed("\x1b[3;6r\x1b[?6h\x1b7\x1b[7;9r\x1b8X");
+  eq(v.cy + "|" + v.cell(0, 6).t + "|" + v.cell(0, 2).t, "6|X| ", "DECOM: a restored cursor is inside the region there is now");
+  v.feed("\x1b[1;2r\x1b8Y");
+  eq(v.cy + "|" + v.cell(0, 1).t, "1|Y", "DECOM: …at its last row when it was below it");
 }
 {
   // Tab stops: HTS sets one, TBC clears one or all; every 8 columns to begin with.
@@ -2650,6 +2656,14 @@ else {
   // Forward and back by several stops.
   t.feed("\r\x1b[2I");
   eq(t.cx, 11, "tabs: CHT goes forward by stops");
+  {
+    // At the end of a row, with the wrap still to come, CHT moves nothing: the next character wraps.
+    const w = new TermCore(4, 3);
+    w.feed("abcd\x1b[IX");
+    eq(w.lineText(0) + "|" + w.lineText(1), "abcd|X", "tabs: CHT at the last column leaves the wrap to come");
+    w.feed("\r\n\x1b[2Gz\x1b[Iy");
+    eq(w.lineText(2), " z y", "tabs: CHT that moves goes on from where it lands");
+  }
   t.feed("\x1b[Z");
   eq(t.cx, 3, "tabs: CBT goes back by stops");
   t.feed("\x1b[5Z");
