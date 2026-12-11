@@ -64,6 +64,9 @@ pub const TABS_MOVED_MSG: &str = r#"{"type":"tabs_moved"}"#;
 /// How the refusal of a profile the config does not have begins: the
 /// asker made the mistake, not the server (`POST /api/sessions`: 400).
 pub const NO_SUCH_PROFILE: &str = "no such profile: ";
+/// How the refusal of a new session begins when it was asked to start
+/// where a session is that is not there (BT-003 FR-73).
+pub const NO_SUCH_SESSION: &str = "no such session: ";
 /// Sent to every attached page when a tab nobody is looking at got its
 /// mark — output, a bell — or lost it by being shown (BT-003 FR-68): the
 /// page asks for the list again.
@@ -220,7 +223,9 @@ const MAX_ADOPTED_LABEL_NUMBER: u64 = 1 << 53;
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttachTarget {
     /// `?session=new` (or no session parameter): create, then attach.
-    New { name: Option<String>, profile: Option<String> },
+    /// (`cwd_of`: the id of a session; the new one starts in the directory
+    /// that one is in now. BT-003 FR-73.)
+    New { name: Option<String>, profile: Option<String>, cwd_of: Option<String> },
     Existing(String),
 }
 
@@ -544,7 +549,7 @@ pub enum Command {
     /// off — nothing is restored, but the start is complete all the same.
     ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
     /// `POST /api/sessions`: create without attaching.
-    Create { name: Option<String>, profile: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    Create { name: Option<String>, profile: Option<String>, cwd_of: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
     /// `GET /profiles`: the names a tab can be opened with.
     Profiles { reply: oneshot::Sender<Vec<String>> },
     /// `POST /api/exec`: type a command line into a session.
@@ -850,6 +855,8 @@ struct NewSession {
     id: Option<String>,
     user_name: Option<String>,
     cwd: Option<String>,
+    /// The id of the session whose directory it starts in (BT-003 FR-73).
+    cwd_of: Option<String>,
     created_at: Option<String>,
     restored: Option<Restored>,
 }
@@ -1357,6 +1364,15 @@ impl Core {
                 }
             },
         };
+        // Where another session is now (BT-003 FR-73): of a session that
+        // is there, or not at all.
+        let beside = match new.cwd_of.as_deref() {
+            None => None,
+            Some(other) => match self.sessions.iter().find(|s| s.id == other) {
+                Some(session) => Some(session.cwd.clone()),
+                None => return Err(format!("{NO_SUCH_SESSION}{other}")),
+            },
+        };
         // Accepted: the generation moves before the shell has started
         // (BT-004 FR-6).
         self.guard.creation_accepted();
@@ -1387,8 +1403,14 @@ impl Core {
             self.audit(&name, "server", &format!("profile {gone:?} is not in the config: the tab got the shell of + ({id})"));
         }
         let home = self.cfg.home.clone();
-        // Where it was; else where its profile starts; else where every tab starts.
-        let start_cwd = new.cwd.map(PathBuf::from).or_else(|| profile.as_ref().and_then(|p| p.cwd.clone())).unwrap_or_else(|| home.clone());
+        // Where it was; else where the session it was asked to start beside
+        // is; else where its profile starts; else where every tab starts.
+        let start_cwd = new
+            .cwd
+            .or(beside)
+            .map(PathBuf::from)
+            .or_else(|| profile.as_ref().and_then(|p| p.cwd.clone()))
+            .unwrap_or_else(|| home.clone());
         let shell = profile.as_ref().map(|p| p.name.clone());
         let shell = shell.as_deref();
 
@@ -1503,8 +1525,8 @@ impl Core {
     }
 
     /// `POST /api/sessions`: a session nobody is attached to.
-    fn create(&mut self, name: Option<String>, profile: Option<String>) -> Result<SessionInfo, String> {
-        let index = self.create_session(NewSession { name, profile, ..Default::default() })?;
+    fn create(&mut self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>) -> Result<SessionInfo, String> {
+        let index = self.create_session(NewSession { name, profile, cwd_of, ..Default::default() })?;
         Ok(self.sessions[index].info())
     }
 
@@ -1623,7 +1645,7 @@ impl Core {
             return None;
         }
         let index = match target {
-            AttachTarget::New { name, profile } => match self.create_session(NewSession { name, profile, ..Default::default() }) {
+            AttachTarget::New { name, profile, cwd_of } => match self.create_session(NewSession { name, profile, cwd_of, ..Default::default() }) {
                 Ok(index) => index,
                 Err(message) => {
                     error("session_create_failed", &message);
@@ -2003,6 +2025,7 @@ impl Core {
             id: None,
             user_name: record.user_name.clone(),
             cwd: text(&record.cwd),
+            cwd_of: None,
             created_at: text(&record.created_at),
             restored: Some(Restored {
                 scrollback: self.past_history(&record).into_owned(),
@@ -2326,6 +2349,7 @@ impl Core {
                 id: Some(id),
                 user_name,
                 cwd,
+                cwd_of: None,
                 created_at,
                 restored: Some(Restored { scrollback, on_disk, was_alive: alive, marker: restore_suffix, mark_empty: false, adopt: None }),
             };
@@ -2428,8 +2452,8 @@ impl Core {
             Command::ExecuteRestore { reading, reply } => {
                 let _ = reply.send(self.execute_startup_restore(reading));
             }
-            Command::Create { name, profile, reply } => {
-                let _ = reply.send(self.create(name, profile));
+            Command::Create { name, profile, cwd_of, reply } => {
+                let _ = reply.send(self.create(name, profile, cwd_of));
             }
             Command::Profiles { reply } => {
                 let _ = reply.send(self.profile_names());
@@ -2649,8 +2673,8 @@ impl Coordinator {
         done
     }
 
-    pub async fn create(&self, name: Option<String>, profile: Option<String>) -> Result<SessionInfo, String> {
-        self.ask(|reply| Command::Create { name, profile, reply })
+    pub async fn create(&self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>) -> Result<SessionInfo, String> {
+        self.ask(|reply| Command::Create { name, profile, cwd_of, reply })
             .await
             .unwrap_or_else(|| Err("the server is shutting down".to_string()))
     }
@@ -2884,7 +2908,7 @@ mod tests {
             Client { rx, attached }
         }
         fn attach_new(&mut self) -> Client {
-            self.attach(AttachTarget::New { name: None, profile: None })
+            self.attach(AttachTarget::New { name: None, profile: None, cwd_of: None })
         }
         fn attach_to(&mut self, id: &str) -> Client {
             self.attach(AttachTarget::Existing(id.to_string()))
@@ -3051,6 +3075,38 @@ mod tests {
     }
 
     #[test]
+    fn a_new_session_starts_where_another_one_is_when_that_is_asked_for() {
+        // Issue #187 (BT-003 FR-73).
+        let mut rig = rig();
+        let first = rig.attach_new().session();
+        rig.output(0, b"\x1b]7;file:///srv/app\x07");
+        assert_eq!(rig.list()[0].cwd, "/srv/app");
+        // Asked for by a page: the shell of + starts in the directory the other one is in now.
+        let beside = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: Some(first.clone()) });
+        assert_eq!(started(&rig, 1), ("shell.exe".into(), vec!["-NoLogo".to_string()], "/srv/app".into()));
+        assert_eq!(rig.list()[1].cwd, "/srv/app", "and it is listed there");
+        // By the API; with a profile, the directory asked for goes before the profile's own.
+        let made = rig.core.create(None, Some("alt".into()), Some(first.clone())).unwrap();
+        assert_eq!(started(&rig, 2), ("alt.exe".into(), vec!["-x".to_string(), "two words".to_string()], "/srv/app".into()));
+        assert_eq!(made.cwd, "/srv/app");
+        // Not asked for: as before.
+        rig.attach_new();
+        assert_eq!(started(&rig, 3).2, "/home/test");
+        // A session that is not there: nothing is made, and the counter of labels does not move.
+        let mut none = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: Some("nope".into()) });
+        assert!(none.attached.is_none());
+        assert_eq!(
+            none.drain(),
+            [Outbound::Text(r#"{"type":"error","code":"session_create_failed","message":"no such session: nope"}"#.into()), Outbound::Close]
+        );
+        assert_eq!(rig.core.create(None, None, Some(String::new())).unwrap_err(), "no such session: ");
+        assert_eq!(rig.list().len(), 4);
+        rig.attach_new();
+        assert_eq!(rig.list()[4].name, "shell-5");
+        drop(beside);
+    }
+
+    #[test]
     fn a_tab_is_opened_with_a_profile_of_the_config_and_with_no_other() {
         // BT-003 FR-70.
         let mut rig = rig();
@@ -3059,24 +3115,24 @@ mod tests {
         let plus = rig.attach_new();
         assert_eq!(started(&rig, 0), ("shell.exe".into(), vec!["-NoLogo".to_string()], "/home/test".into()));
         // A profile: its program, its arguments, its directory.
-        let mut alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()) });
+        let mut alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()), cwd_of: None });
         assert_eq!(started(&rig, 1), ("alt.exe".into(), vec!["-x".to_string(), "two words".to_string()], "/alt".into()));
         alt.drain();
         // One without a directory starts where every tab starts; by the API as well.
-        let plain = rig.core.create(Some("agent".into()), Some("plain".into())).unwrap();
+        let plain = rig.core.create(Some("agent".into()), Some("plain".into()), None).unwrap();
         assert_eq!(started(&rig, 2), ("plain.exe".into(), vec![], "/home/test".into()));
         assert_eq!(plain.profile.as_deref(), Some("plain"));
         let list = rig.list();
         assert_eq!(list.iter().map(|s| s.profile.as_deref()).collect::<Vec<_>>(), [None, Some("alt"), Some("plain")]);
         assert_eq!((list[1].name.as_str(), list[1].cwd.as_str()), ("shell-2", "/alt"), "its label is a label like the others");
         // A name the config does not have: nothing is made, and the counter of labels does not move.
-        let mut none = rig.attach(AttachTarget::New { name: None, profile: Some("nope".into()) });
+        let mut none = rig.attach(AttachTarget::New { name: None, profile: Some("nope".into()), cwd_of: None });
         assert!(none.attached.is_none());
         assert_eq!(
             none.drain(),
             [Outbound::Text(r#"{"type":"error","code":"session_create_failed","message":"no such profile: nope"}"#.into()), Outbound::Close]
         );
-        assert_eq!(rig.core.create(None, Some("ALT".into())).unwrap_err(), "no such profile: ALT", "a name is the name as it is written");
+        assert_eq!(rig.core.create(None, Some("ALT".into()), None).unwrap_err(), "no such profile: ALT", "a name is the name as it is written");
         assert_eq!(rig.list().len(), 3);
         assert_eq!(rig.backend.spawns.lock().unwrap().len(), 3);
         let next = rig.attach_new();
@@ -3090,8 +3146,8 @@ mod tests {
         let p = Persisted::new();
         let (alt, plain) = {
             let mut rig = p.started();
-            let alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()) }).session();
-            let plain = rig.attach(AttachTarget::New { name: None, profile: Some("plain".into()) }).session();
+            let alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()), cwd_of: None }).session();
+            let plain = rig.attach(AttachTarget::New { name: None, profile: Some("plain".into()), cwd_of: None }).session();
             rig.attach_new();
             (alt, plain)
         };
@@ -3221,7 +3277,7 @@ mod tests {
         // prints as it starts is not news.
         let mut rig = rig();
         let mut a = rig.attach_new();
-        let info = rig.core.create(Some("agent".into()), None).unwrap();
+        let info = rig.core.create(Some("agent".into()), None, None).unwrap();
         a.drain();
         rig.output(1, b"PS> \x07");
         assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
@@ -4616,7 +4672,7 @@ mod tests {
         // BT-003 FR-71.
         let p = Persisted::new();
         let mut rig = p.started();
-        let info = rig.core.create(Some("agent".into()), None).unwrap();
+        let info = rig.core.create(Some("agent".into()), None, None).unwrap();
         let view = rig.core.commands(&info.id, 0).unwrap();
         assert_eq!(view, CommandsView { session: info.id.clone(), name: "agent".into(), alive: true, integrated: false, commands: vec![] });
         rig.output(0, b"\x1b]133;A\x07$ \x1b]133;B\x07");
@@ -4650,7 +4706,7 @@ mod tests {
     fn a_session_created_by_the_api_runs_commands_with_nobody_attached() {
         let p = Persisted::new();
         let mut rig = p.started();
-        let info = rig.core.create(Some("agent".into()), None).unwrap();
+        let info = rig.core.create(Some("agent".into()), None, None).unwrap();
         assert_eq!((info.name.as_str(), info.alive, info.cwd.as_str()), ("agent", true, "/home/test"));
         assert_eq!(p.saved().len(), 1, "saved like any new session");
 
@@ -4680,7 +4736,7 @@ mod tests {
         let mut rig = rig();
         assert_eq!(rig.core.exec("nope", "x"), ExecOutcome::NoSuchSession);
         // An open tab without a shell: the product ended it.
-        let info = rig.core.create(None, None).unwrap();
+        let info = rig.core.create(None, None, None).unwrap();
         rig.core.quiesce();
         rig.emit(0, PtyEvent::Exited);
         assert_eq!(rig.core.exec(&info.id, "x"), ExecOutcome::Exited);
@@ -4689,7 +4745,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(rig.ops(0, 1), [PtyOp::Kill], "nothing was typed");
         // A shell that exited on its own closed its tab: no such session.
-        let gone = rig.core.create(None, None).unwrap();
+        let gone = rig.core.create(None, None, None).unwrap();
         rig.emit(1, PtyEvent::Exited);
         assert_eq!(rig.core.exec(&gone.id, "x"), ExecOutcome::NoSuchSession);
     }
@@ -4698,7 +4754,7 @@ mod tests {
     fn a_past_session_still_answers_the_transcript() {
         let p = Persisted::new();
         let mut rig = p.started();
-        let info = rig.core.create(None, None).unwrap();
+        let info = rig.core.create(None, None, None).unwrap();
         rig.output(0, b"PS> ");
         let ExecOutcome::Sent { seq, .. } = rig.core.exec(&info.id, "exit") else { panic!("not sent") };
         assert_eq!(seq, 1);
@@ -4721,7 +4777,7 @@ mod tests {
 
         // A tab closed by its x is read the same way; one that never
         // printed has nothing, and says so with seq 0.
-        let silent = rig.core.create(None, None).unwrap();
+        let silent = rig.core.create(None, None, None).unwrap();
         assert!(rig.core.close(&silent.id));
         let view = rig.core.transcript(&silent.id, 0.0).unwrap();
         assert_eq!((view.seq, view.alive, view.text.as_str()), (0, false, ""));
@@ -4745,7 +4801,7 @@ mod tests {
     fn a_failed_spawn_is_reported_to_the_api_caller() {
         let mut rig = rig();
         *rig.backend.fail_all.lock().unwrap() = true;
-        assert_eq!(rig.core.create(None, None).unwrap_err(), "spawn shell failed: File not found");
+        assert_eq!(rig.core.create(None, None, None).unwrap_err(), "spawn shell failed: File not found");
         assert!(rig.list().is_empty());
     }
 
@@ -5265,7 +5321,7 @@ mod tests {
         assert_eq!(b.drain(), [Outbound::Text(UPDATING_MSG.into())]);
         rig.core.input(&a.session(), b"too late".to_vec());
         assert_eq!(rig.core.exec(&a.session(), "dir"), ExecOutcome::Updating);
-        assert_eq!(rig.core.create(None, None), Err(UPDATING_REFUSAL.to_string()));
+        assert_eq!(rig.core.create(None, None, None), Err(UPDATING_REFUSAL.to_string()));
         assert!(!rig.core.close(&a.session()) && !rig.core.destroy(&b.session()));
         let mut refused = rig.attach_new();
         assert!(refused.attached.is_none());
@@ -5331,7 +5387,7 @@ mod tests {
             assert!(!rig.core.updating_flag().load(Ordering::Acquire), "{what}");
             assert!(!a.drain().contains(&Outbound::Text(UPDATING_MSG.into())), "{what}");
             // Service as usual, and the fresh ticket goes through.
-            assert!(rig.core.create(None, None).is_ok(), "{what}");
+            assert!(rig.core.create(None, None, None).is_ok(), "{what}");
             let fresh = rig.core.ticket();
             let _answer = proceed(&mut rig, &fresh);
             assert!(rig.core.updating_flag().load(Ordering::Acquire), "{what}");
@@ -5380,7 +5436,7 @@ mod tests {
         rig.core.input(&a.session(), b"dir\r".to_vec());
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"dir\r".to_vec())]);
         assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true]);
-        assert!(rig.core.create(None, None).is_ok());
+        assert!(rig.core.create(None, None, None).is_ok());
         assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
         std::fs::remove_dir_all(blocked).unwrap();
     }
@@ -5584,7 +5640,7 @@ mod tests {
     fn sessions_are_independent() {
         let mut rig = rig();
         let mut a = rig.attach_new();
-        let mut b = rig.attach(AttachTarget::New { name: Some("custom".into()), profile: None });
+        let mut b = rig.attach(AttachTarget::New { name: Some("custom".into()), profile: None, cwd_of: None });
         a.drain();
         b.drain();
         assert_ne!(a.session(), b.session());
@@ -5953,13 +6009,13 @@ mod tests {
     fn a_huge_label_number_cannot_exhaust_the_counter() {
         let mut rig = rig();
         // u64::MAX as a client-supplied label: just a name.
-        rig.attach(AttachTarget::New { name: Some("shell-18446744073709551615".into()), profile: None });
-        rig.attach(AttachTarget::New { name: Some("shell-99999999999999999999999999".into()), profile: None });
+        rig.attach(AttachTarget::New { name: Some("shell-18446744073709551615".into()), profile: None, cwd_of: None });
+        rig.attach(AttachTarget::New { name: Some("shell-99999999999999999999999999".into()), profile: None, cwd_of: None });
         let c = rig.attach_new();
         let name = rig.list().into_iter().find(|s| s.id == c.session()).unwrap().name;
         assert_eq!(name, "shell-3");
         // A label inside the range is still adopted (restored shell-7 rule).
-        rig.attach(AttachTarget::New { name: Some("shell-40".into()), profile: None });
+        rig.attach(AttachTarget::New { name: Some("shell-40".into()), profile: None, cwd_of: None });
         let d = rig.attach_new();
         assert_eq!(rig.list().into_iter().find(|s| s.id == d.session()).unwrap().name, "shell-41");
     }
@@ -5969,8 +6025,8 @@ mod tests {
         let mut rig = rig();
         // 2^53 + 1 is beyond the adoption range (just a name); 2^53 is
         // adopted, which puts the counter right below the first label.
-        rig.attach(AttachTarget::New { name: Some("shell-9007199254740993".into()), profile: None });
-        rig.attach(AttachTarget::New { name: Some("shell-9007199254740992".into()), profile: None });
+        rig.attach(AttachTarget::New { name: Some("shell-9007199254740993".into()), profile: None, cwd_of: None });
+        rig.attach(AttachTarget::New { name: Some("shell-9007199254740992".into()), profile: None, cwd_of: None });
         let c = rig.attach_new();
         let d = rig.attach_new();
         let name = |rig: &mut Rig, id: String| rig.list().into_iter().find(|s| s.id == id).unwrap().name;
@@ -6115,7 +6171,7 @@ mod tests {
         let mut rig = p.started();
         let (tx, mut stalled) = client_channel_with_limit(8);
         let watch = tx.clone();
-        let attached = rig.core.attach(AttachTarget::New { name: None, profile: None }, tx).unwrap();
+        let attached = rig.core.attach(AttachTarget::New { name: None, profile: None, cwd_of: None }, tx).unwrap();
         rig.output(0, &[b'x'; 64]);
         rig.output(0, &[b'y'; 64]);
         assert!(watch.on_disk() > 0);

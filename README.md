@@ -150,6 +150,8 @@ persist_sessions = true   # restore sessions after a server restart
 
 The agent API opens a session with a profile by its name: `POST /api/sessions` with `{"profile": "Ubuntu"}`. Only names from the config can be asked for.
 
+To open a tab where another one is, right-click the tab and choose *New tab in this directory*. The agent API does the same with `{"cwd_of": "<session id>"}` (it can go together with `profile`).
+
 Every key, and how keys written by earlier versions are treated, is in
 [specs/BT-006](specs/BT-006-config-and-compatibility.md).
 
