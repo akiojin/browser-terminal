@@ -7131,12 +7131,12 @@ function tabMenuFor(el, x, y) {
     if (g !== own) items.push({ key: "into:" + g.id, label: "Add to " + groupSaid(g), run: () => intoGroup(id, g) });
   }
   if (own) items.push({ key: "out", label: "Remove from " + groupSaid(own), run: () => outOfGroup(id) });
-  // A new tab where this one is (BT-009 FR-35): the shell of +, in this tab's directory.
-  items.unshift({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id); ime.focus({ preventScroll: true }); } });
   // Two panes (BT-009 FR-33): this tab beside the one that is shown.
   // (After the items for the groups: the menu begins as it did.)
   if (id === sideId) items.push({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
   else if (sidePaneCan(sessionList, sessionId, id)) items.push({ key: "side", label: "Show to the side", run: () => openSide(id) });
+  // A new tab where this one is (BT-009 FR-35): the shell of +, in this tab's directory.
+  items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id); ime.focus({ preventScroll: true }); } });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
   return true;
 }
