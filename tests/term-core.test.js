@@ -3118,5 +3118,26 @@ else {
   }
 }
 
+// --- files dropped on a tab are uploaded (Issue #189; BT-009 FR-37) ----------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { dragHasFiles, uploadPlan, uploadSaid, uploadProgress };")();
+  eq([h.dragHasFiles(["Files"]), h.dragHasFiles(["text/plain", "Files"]), h.dragHasFiles(["text/plain"]), h.dragHasFiles([]), h.dragHasFiles(null)].join(","), "true,true,false,false,false", "upload: a drag of files, and one of something else");
+  const check = { dir: "C:\\work", there: true, exists: ["old.txt"], invalid: ["a:b"], max: 100 };
+  const plan = h.uploadPlan([{ name: "new.txt", size: 5 }, { name: "old.txt", size: 5 }, { name: "a:b", size: 5 }, { name: "huge.bin", size: 101 }, { name: "fits.bin", size: 100 }, { name: "photos", size: 0 }], ["photos"], check);
+  eq(JSON.stringify(plan), JSON.stringify({ send: ["new.txt", "fits.bin"], ask: ["old.txt"], skip: [{ name: "a:b", why: "name" }, { name: "huge.bin", why: "too-big" }, { name: "photos", why: "folder" }] }),
+     "upload: what is sent, what is asked about, what is left out and why");
+  eq(JSON.stringify(h.uploadPlan([{ name: "old.txt", size: 500 }], [], check)), JSON.stringify({ send: [], ask: [], skip: [{ name: "old.txt", why: "too-big" }] }), "upload: one that is too big is not asked about");
+  eq(h.uploadSaid(3, [], "C:\\work"), "Uploaded 3 files to C:\\work.", "upload: said when all went");
+  eq(h.uploadSaid(1, [], "/srv/app"), "Uploaded 1 file to /srv/app.", "upload: one file");
+  eq(h.uploadSaid(1, [{ name: "photos", why: "folder" }, { name: "huge.bin", why: "too-big" }], "/w"), "Uploaded 1 file to /w. Not uploaded: photos (a folder), huge.bin (larger than 1 GiB).", "upload: what did not go, and why");
+  eq(h.uploadSaid(0, [{ name: "a", why: "exists" }, { name: "b", why: "name" }, { name: "c", why: "cancelled" }, { name: "d", why: "directory" }, { name: "e", why: "no-directory" }, { name: "f", why: "failed" }, { name: "g", why: "whatever" }], "/w"),
+     "Nothing was uploaded: a (already there), b (its name cannot be used here), c (cancelled), d (a folder of that name is there), e (the directory is gone), and 2 more.", "upload: nothing went; the reasons, five at the most");
+  eq(h.uploadSaid(0, [], "/w"), "Nothing was uploaded.", "upload: nothing to send");
+  eq(h.uploadProgress(2, 5, "a.bin", 0.337), "Uploading 2 of 5: a.bin (33%)", "upload: how far it is");
+  eq(h.uploadProgress(1, 1, "a.bin", 1), "Uploading a.bin (100%)", "upload: one file");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

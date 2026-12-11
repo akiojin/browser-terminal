@@ -715,6 +715,44 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         };
     }
 
+    // Files dropped on a tab (BT-003 FR-75): written into the directory
+    // the session is in.
+    //   POST /sessions/<id>/upload-check   {"names": [...]} -> where they
+    //     would go, which of them are there already, which are no names
+    //   POST /sessions/<id>/upload?name=<name>[&replace=1]   the file
+    if method == Method::POST {
+        let check = path_id(&path, "/sessions/", "/upload-check");
+        let upload = path_id(&path, "/sessions/", "/upload");
+        if let Some(id) = check.clone().or(upload.clone()) {
+            if !authed {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            if !state.ready() {
+                return not_ready();
+            }
+            let Some(session) = state.coordinator.list().await.into_iter().find(|s| s.id == id) else { return empty(StatusCode::NOT_FOUND) };
+            let dir = std::path::PathBuf::from(&session.cwd);
+            if check.is_some() {
+                let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+                let names: Vec<String> = match body.get("names").and_then(Value::as_array) {
+                    Some(names) if names.len() <= 1000 && names.iter().all(Value::is_string) => names.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                    _ => return empty(StatusCode::BAD_REQUEST),
+                };
+                let cwd = session.cwd.clone();
+                let Ok((exists, invalid, there)) = tokio::task::spawn_blocking(move || {
+                    let (exists, invalid) = crate::upload::check(&dir, &names);
+                    (exists, invalid, dir.is_dir())
+                })
+                .await
+                else {
+                    return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                };
+                return send_json(StatusCode::OK, &json!({ "dir": cwd, "there": there, "exists": exists, "invalid": invalid, "max": crate::upload::UPLOAD_MAX }));
+            }
+            return upload_file(&state, session, query, req).await;
+        }
+    }
+
     // GET /sessions/<id>/images/<n> — an image a program of the session
     // showed (BT-003 FR-74): the file as the program gave it, of one of
     // the kinds that are shown.
@@ -983,6 +1021,72 @@ fn attachment(name: &str) -> String {
 /// reads it. It is not a file to save, and `X-BT-History-Cut` says whether
 /// text in front of it was left out (`1`) or this is all there is (`0`).
 /// The history is read as for the whole text; what is kept is the end.
+/// `POST /sessions/<id>/upload`: the request's body is written, as it
+/// comes, to the file `name` in the directory the session is in (BT-003
+/// FR-75). It is not held in memory, and it is in its place only when all
+/// of it has come.
+async fn upload_file(state: &AppState, session: crate::coordinator::SessionInfo, query: Option<&str>, req: Request) -> Response {
+    use crate::upload::{Refusal, Upload, UPLOAD_MAX};
+    let refused = |refusal: &Refusal| {
+        let code = match refusal {
+            Refusal::Name => StatusCode::BAD_REQUEST,
+            Refusal::Exists | Refusal::IsDirectory | Refusal::NoDirectory => StatusCode::CONFLICT,
+            Refusal::TooBig => StatusCode::PAYLOAD_TOO_LARGE,
+            Refusal::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let message = if let Refusal::Io(message) = refusal { message.as_str() } else { "" };
+        send_json(code, &json!({ "error": refusal.word(), "message": message }))
+    };
+    let Some(name) = query_param(query, "name") else { return refused(&Refusal::Name) };
+    let replace = query_param(query, "replace").as_deref() == Some("1");
+    let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > UPLOAD_MAX) {
+        return refused(&Refusal::TooBig);
+    }
+    // The file is written on a thread of its own: `Some` is a piece of it,
+    // `None` its end. Without the end (the sender went away) it is dropped.
+    let (pieces, mut coming) = tokio::sync::mpsc::channel::<Option<Bytes>>(8);
+    let dir = std::path::PathBuf::from(&session.cwd);
+    let file_name = name.clone();
+    let writer = tokio::task::spawn_blocking(move || -> Result<u64, Refusal> {
+        let mut upload = Upload::begin(&dir, &file_name, replace, UPLOAD_MAX)?;
+        loop {
+            match coming.blocking_recv() {
+                Some(Some(piece)) => upload.write(&piece)?,
+                Some(None) => return upload.finish(),
+                None => return Err(Refusal::Io("the upload was cut off".into())),
+            }
+        }
+    });
+    let mut body = req.into_body();
+    loop {
+        match next_data(&mut body).await {
+            // (The writer has given up: what it says is the answer.)
+            Some(Ok(piece)) => {
+                if pieces.send(Some(piece)).await.is_err() {
+                    break;
+                }
+            }
+            Some(Err(_)) => break,
+            None => {
+                let _ = pieces.send(None).await;
+                break;
+            }
+        }
+    }
+    drop(pieces);
+    match writer.await {
+        Ok(Ok(bytes)) => {
+            if let Some(audit) = &state.audit {
+                audit.record(&session.name, "upload", &format!("{name} ({bytes} bytes) into {}", session.cwd));
+            }
+            send_json(StatusCode::OK, &json!({ "name": name, "dir": session.cwd, "bytes": bytes }))
+        }
+        Ok(Err(refusal)) => refused(&refusal),
+        Err(_) => refused(&Refusal::Io("the writer stopped".into())),
+    }
+}
+
 async fn history_text(state: &AppState, id: String, tail: Option<usize>) -> Response {
     use crate::split::{read_whole, OlderError, Whole};
     for attempt in 0..20 {
