@@ -533,6 +533,8 @@ pub enum Command {
     Whole { session: String, reply: oneshot::Sender<Option<WholeView>> },
     PtyOutput { id: String, data: Waiting },
     PtyExited { id: String },
+    /// A client's connection broke and its place is kept, or it is back.
+    Viewing { session: String, client: u64, viewing: bool },
     /// A request to apply an update: the ticket for the sessions as they
     /// are. Changes nothing (BT-004 FR-8).
     UpdateTicket { reply: oneshot::Sender<Ticket> },
@@ -588,6 +590,10 @@ struct Session {
     /// what the transcript was made of. A replay is cut from it anew.
     scrollback: History,
     clients: Vec<(u64, ClientTx)>,
+    /// The clients among them whose connection broke and whose place is
+    /// kept (what they are sent waits for them): they are not looking
+    /// (BT-003 FR-68).
+    away: Vec<u64>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
     /// Created from a stored record: every replay carries a marker.
@@ -1053,6 +1059,9 @@ impl Core {
                     let suffix = restore_suffix(&session.scrollback);
                     session.scrollback.append_marker(&suffix);
                     session.transcript.feed(&suffix, cap.saturating_mul(4));
+                    // (The marker ends whatever the old shell left open — an
+                    // escape string, say: the new shell's output is read anew.)
+                    session.bells = BellTracker::default();
                     session.restored_replay = true;
                     // The next attach is a restored session's first one:
                     // its replay is sealed before the new console draws.
@@ -1348,6 +1357,7 @@ impl Core {
             bell: false,
             scrollback: History::default(),
             clients: Vec::new(),
+            away: Vec::new(),
             restored_pending_seal: false,
             restored_replay: false,
             transcript: Transcript::default(),
@@ -1595,6 +1605,25 @@ impl Core {
         Some(attached)
     }
 
+    /// A client's connection broke and its place is kept (`viewing`
+    /// false), or it has come back to it (true). While it is away it is
+    /// not looking at its tab; back, it looks at it again: the tab's marks
+    /// go (BT-003 FR-68).
+    fn viewing(&mut self, id: &str, client: u64, viewing: bool) {
+        let Some(session) = self.session_mut(id) else { return };
+        if !session.clients.iter().any(|(c, _)| *c == client) {
+            return;
+        }
+        session.away.retain(|c| *c != client);
+        if !viewing {
+            session.away.push(client);
+            return;
+        }
+        if std::mem::take(&mut session.unseen) | std::mem::take(&mut session.bell) {
+            self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
+        }
+    }
+
     fn pty_output(&mut self, id: &str, data: Vec<u8>) {
         let cap = self.cfg.scrollback_cap;
         let Some(session) = self.session_mut(id) else { return };
@@ -1625,7 +1654,7 @@ impl Core {
         // Nobody is looking at a tab that was shown before: it is marked
         // (BT-003 FR-68). (The pages that are gone were dropped just now.)
         let mut news = false;
-        if session.shown && session.clients.is_empty() {
+        if session.shown && !session.clients.iter().any(|(id, _)| !session.away.contains(id)) {
             news = !session.unseen || (rang && !session.bell);
             session.unseen = true;
             session.bell |= rang;
@@ -2231,8 +2260,10 @@ impl Core {
             Command::Detach { session, client } => {
                 if let Some(s) = self.session_mut(&session) {
                     s.clients.retain(|(id, _)| *id != client);
+                    s.away.retain(|id| *id != client);
                 }
             }
+            Command::Viewing { session, client, viewing } => self.viewing(&session, client, viewing),
             Command::Input { session, data } => self.input(&session, data),
             Command::Resize { session, cols, rows } => {
                 if cols > 0 && rows > 0 {
@@ -2420,6 +2451,11 @@ impl Coordinator {
 
     pub fn detach(&self, session: String, client: u64) {
         self.send(Command::Detach { session, client });
+    }
+
+    /// See [`Command::Viewing`].
+    pub fn viewing(&self, session: String, client: u64, viewing: bool) {
+        self.send(Command::Viewing { session, client, viewing });
     }
 
     pub fn input(&self, session: String, data: Vec<u8>) {
@@ -2940,6 +2976,35 @@ mod tests {
         rig.output(0, b"\x07");
         assert_eq!(marks(&mut rig), [(true, true), (false, false)]);
         assert_eq!(b.drain(), [Outbound::Text(TAB_MARKS_MSG.to_string())]);
+    }
+
+    #[test]
+    fn a_page_whose_connection_broke_and_is_waited_for_is_not_looking() {
+        // BT-003 FR-68: the server keeps such a page's place (it may come
+        // back and go on), and what it is sent is kept for it — but nobody
+        // is looking at its tab meanwhile.
+        let mut rig = rig();
+        let (mut a, mut b) = (rig.attach_new(), rig.attach_new());
+        let attached = a.attached.clone().unwrap();
+        let told = Outbound::Text(TAB_MARKS_MSG.to_string());
+        rig.core.handle(Command::Viewing { session: attached.session.clone(), client: attached.client, viewing: false });
+        a.drain();
+        b.drain();
+        rig.output(0, b"x\x07");
+        assert_eq!(marks(&mut rig), [(true, true), (false, false)]);
+        assert_eq!(b.drain(), [told.clone()]);
+        assert_eq!(a.drain(), [told.clone(), Outbound::Binary(b"x\x07".to_vec())].into_iter().rev().collect::<Vec<_>>(), "what it missed is kept for it");
+        // It is back: the tab is looked at again, and every page is told.
+        rig.core.handle(Command::Viewing { session: attached.session.clone(), client: attached.client, viewing: true });
+        assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
+        assert_eq!(b.drain(), [told.clone()]);
+        rig.output(0, b"\x07");
+        assert_eq!(marks(&mut rig), [(false, false), (false, false)]);
+        // Away again, and then gone for good: still nobody.
+        rig.core.handle(Command::Viewing { session: attached.session.clone(), client: attached.client, viewing: false });
+        rig.core.handle(Command::Detach { session: attached.session, client: attached.client });
+        rig.output(0, b"y");
+        assert_eq!(marks(&mut rig), [(true, false), (false, false)]);
     }
 
     #[test]

@@ -1276,6 +1276,8 @@ async fn serve_socket(
         Some((parked, again)) => {
             resend.extend(again);
             let from = parked.unacked.acked();
+            // (It is looking at its tab again: BT-003 FR-68.)
+            coordinator.viewing(parked.session.clone(), parked.client, true);
             let attached = Attached { session: parked.session, name: parked.name, client: parked.client };
             (Some(attached), parked.outbound, parked.overflow, parked.closing, parked.unacked, from)
         }
@@ -1410,6 +1412,8 @@ async fn serve_socket(
             }
         }
         (End::Broken, Some(attached), Some(registration)) if deadline.is_none() => {
+            // Its place is kept, but it is not looking (BT-003 FR-68).
+            coordinator.viewing(attached.session.clone(), attached.client, false);
             if let Some(parked) = registration.park(leave_behind(attached), detach.clone()) {
                 detach(&parked); // the page has attached anew meanwhile
             }

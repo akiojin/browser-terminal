@@ -13,6 +13,8 @@ enum State {
     Ground,
     /// After ESC.
     Esc,
+    /// After `ESC (`, `ESC )` or `ESC #`: the next byte is theirs.
+    EscOne,
     /// In a control sequence (`ESC [` … final byte).
     Csi,
     /// In an escape string (OSC, DCS, SOS, PM, APC), up to BEL or `ESC \`.
@@ -40,6 +42,8 @@ impl BellTracker {
                 (State::Ground, _) => State::Ground,
                 (State::Esc, b'[') => State::Csi,
                 (State::Esc, b']' | b'P' | b'X' | b'^' | b'_') => State::Str,
+                (State::Esc, b'(' | b')' | b'#') => State::EscOne,
+                (State::EscOne, _) => State::Ground,
                 (State::Esc, 0x1b) => State::Esc,
                 (State::Esc, _) => State::Ground,
                 // (A control character inside a control sequence is acted on.)
@@ -106,5 +110,11 @@ mod tests {
         assert_eq!(rings(&[b"\x1b[", b"38;5;", b"196m", b"red\x07"]), [false, false, false, true]);
         // A letter after ESC that opens nothing: back in the text.
         assert_eq!(rings(&[b"\x1bM\x07", b"\x1b(B\x07"]), [true, true]);
+        // ESC ( , ESC ) and ESC # take one more character, whatever it is
+        // (the page's terminal reads it as theirs): a BEL there is none.
+        assert_eq!(rings(&[b"\x1b(\x07", b"\x07"]), [false, true]);
+        assert_eq!(rings(&[b"\x1b)", b"\x07\x07"]), [false, true]);
+        assert_eq!(rings(&[b"\x1b#\x07"]), [false]);
+        assert_eq!(rings(&[b"\x1b#8\x07"]), [true]);
     }
 }

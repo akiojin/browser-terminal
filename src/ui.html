@@ -1604,6 +1604,7 @@ class TermCore {
           break;
         }
         case "csi": {
+          if (ch === "\x07") { this.bells++; break; } // a bell inside a control sequence rings, and the sequence goes on
           if (cp >= 0x40 && cp <= 0x7e) { this.doCsi(ch); this.state = "ground"; }
           else if (cp >= 0x30 && cp <= 0x3f) {
             if (this.escBuf === "" && this.csiPrefix === "" && (ch === "?" || ch === ">" || ch === "<" || ch === "="))
@@ -4553,6 +4554,9 @@ function connect() {
             term.loaded = true;
             term.setHistoryStart(helloHistory.from); term.histOldest = helloHistory.oldest;
             loadDone();
+            // The server says that no history follows: what comes next is
+            // the session's output as it happens (its bell is a bell).
+            if (msg.replay_bytes === 0) awaitingReplay = false;
           }
           const p = new URLSearchParams(location.search);
           p.set("session", sessionId); p.delete("token");
@@ -5223,14 +5227,15 @@ function renderTabs() {
   // The tab being renamed holds the input: it is left alone until the
   // rename ends (which rebuilds), unless the page has moved to another
   // session meanwhile.
+  // (The marks are put on the tabs that are there: they follow all the same.)
   if (renaming) {
-    if (renameId === sessionId) return;
+    if (renameId === sessionId) { paintTabMarks(); return; }
     endRename(false);
     return;
   }
   // (So does the label of a group whose name is being typed.)
   if (groupRename) {
-    if (groupList.some((g) => g.id === groupRename.id)) return;
+    if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
   const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id)]),
