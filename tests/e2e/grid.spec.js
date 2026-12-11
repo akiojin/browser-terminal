@@ -225,3 +225,30 @@ test("concealed text is not seen but is still the row's text, and blinking text 
   expect((await painted("blinks")).animation).toBe("none");
   expect(await shapes()).toEqual(["none", "none"]);
 });
+
+// Issue #179 (BT-009 FR-27 item 9): what follows a wide character is in its column.
+test("the character after an emoji is in the column the grid gives it", async ({ page }) => {
+  await openWithLines(page);
+  const lines = ["abx", "\u3042x", "\u{1F680}x", "\u2705x", "\u{1FAE0}x", "\u231Ax", "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}x", "\u{1F1EF}\u{1F1F5}x", "\u{1F44D}\u{1F3FD}x"];
+  await page.evaluate((lines) => { term.feed("\x1b[2J\x1b[H" + lines.join("\r\n")); requestRender(); }, lines);
+  await page.waitForTimeout(300);
+  const measured = await page.evaluate(() => {
+    const out = [];
+    for (const row of document.querySelectorAll("#term .trow")) {
+      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+      let found = null;
+      for (let n = walker.nextNode(); n && found === null; n = walker.nextNode()) {
+        const at = n.nodeValue.indexOf("x");
+        if (at >= 0) { const r = document.createRange(); r.setStart(n, at); r.setEnd(n, at + 1); found = r.getBoundingClientRect().left - row.getBoundingClientRect().left; }
+      }
+      if (found !== null) out.push(found);
+    }
+    return { xs: out, charW };
+  });
+  await page.screenshot({ path: test.info().outputPath("emoji-columns.png") });
+  expect(measured.xs.length).toBe(lines.length);
+  // The columns: 2, 2, 2, 2, 2, 2, 6 (three emoji), 2 (a flag), 4 (an emoji and its tone).
+  const columns = [2, 2, 2, 2, 2, 2, 6, 2, 4];
+  const pad = measured.xs[0] - 2 * measured.charW;
+  measured.xs.forEach((x, i) => expect(Math.abs(x - pad - columns[i] * measured.charW), `row ${i}: x at column ${columns[i]}`).toBeLessThan(1));
+});
