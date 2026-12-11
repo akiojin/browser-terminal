@@ -404,6 +404,47 @@ const MAIN_CHECKS = [
       return `${lines.length} lines`;
     },
   },
+  {
+    id: 'P23', title: 'POST /sessions/:id/move moves a tab: the list is in the order of the tabs, every attached client is told, no session is touched (BT-003 FR-59 to FR-61)',
+    async run({ s }) {
+      const clients = [];
+      for (let n = 0; n < 3; n++) clients.push(await wsOpen(s, { session: 'new' }));
+      for (const c of clients) await c.waitFor((x) => x.hello());
+      const [a, b, c] = clients.map((x) => x.hello().id);
+      const order = async () => (await (await request(s, 'GET', '/sessions')).json()).map((x) => x.id);
+      assertEq(await order(), [a, b, c], 'a new tab is the last one');
+      const told = () => clients.map((x) => x.text().filter((t) => t === '{"type":"tabs_moved"}').length);
+
+      // The last tab to the front: the answer is the list as it is then.
+      let res = await request(s, 'POST', `/sessions/${c}/move`, { body: { before: a } });
+      assertEq(res.status, 200, 'status');
+      const list = await res.json();
+      for (const info of list) assertEq(Object.keys(info), SESSION_KEYS, 'the answer is the list: keys, in order');
+      assertEq(list.map((x) => x.id), [c, a, b], 'the answer');
+      assertEq(await order(), [c, a, b], '/sessions after the move');
+      await clients[0].waitFor(() => told().every((n) => n === 1), 5000);
+      assertEq(told(), [1, 1, 1], 'every attached client is told, whichever tab it shows');
+      // To the end: null. And a move to where the tab is changes nothing
+      // and tells nobody.
+      res = await request(s, 'POST', `/sessions/${c}/move`, { body: { before: null } });
+      assertEq([res.status, (await res.json()).map((x) => x.id)], [200, [a, b, c]], 'to the end');
+      await clients[0].waitFor(() => told().every((n) => n === 2), 5000);
+      res = await request(s, 'POST', `/sessions/${a}/move`, { body: { before: b } });
+      assertEq([res.status, (await res.json()).map((x) => x.id)], [200, [a, b, c]], 'a move to where it is');
+      // What is refused, and changes nothing.
+      assertEq((await request(s, 'POST', '/sessions/deadbeef/move', { body: { before: null } })).status, 404, 'unknown id');
+      assertEq((await request(s, 'POST', `/sessions/${a}/move`, { body: { before: 'deadbeef' } })).status, 409, 'unknown place');
+      assertEq((await request(s, 'POST', `/sessions/${a}/move`, { body: { before: 5 } })).status, 400, 'a place that is no id');
+      assertEq((await request(s, 'POST', `/sessions/${a}/move`, { body: '{not json' })).status, 400, 'bad JSON');
+      assertEq((await request(s, 'POST', `/sessions/${a}/move`, { auth: 'none', body: { before: null } })).status, 401, 'no token');
+      assertEq(await order(), [a, b, c], 'nothing was moved by any of it');
+      // No session was touched: each is alive, attached, and its shell answers.
+      await run(clients[2], "echo ('still'+'-C'+(7+7))", 'still-C14');
+      assert((await (await request(s, 'GET', '/sessions')).json()).every((x) => x.alive), 'a session ended');
+      assertEq(told(), [2, 2, 2], 'nothing more was said');
+      for (const id of [a, b, c]) await request(s, 'DELETE', `/sessions/${id}`);
+    },
+  },
 ];
 
 // --- checks on a server with api_enabled = true --------------------------------

@@ -534,6 +534,14 @@ impl World {
         list
     }
 
+    /// The ids of the open tabs, in the order `/sessions` lists them in:
+    /// the order of the tabs.
+    fn tab_order(&self) -> Vec<String> {
+        let reply = self.get("/sessions");
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        reply.json().unwrap().as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect()
+    }
+
     fn create_session(&self, name: &str) -> String {
         let reply = self.post("/api/sessions", json!({ "name": name }));
         assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
@@ -1185,6 +1193,42 @@ fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
     assert_eq!(world.shell_starts(), 4);
     assert_eq!(world.markers(), [1, 1]);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+}
+
+/// Issue #168 (BT-003 FR-62): the order the tabs were given is the order
+/// they have after an update — the version that takes over reads it from
+/// the store, like everything else of a tab. And moving a tab ends
+/// nothing: no shell is started for it.
+#[test]
+fn the_order_of_the_tabs_is_kept_across_an_update() {
+    let world = World::new();
+    let (mut host, before) = world.host_with_two_tabs(&[]);
+    let third = world.create_session("notes");
+    let (build, logs) = (world.tab_order()[0].clone(), world.tab_order()[1].clone());
+    assert_eq!(world.tab_order(), [build.clone(), logs.clone(), third.clone()], "a new tab is the last one");
+    assert_eq!(before.len(), 2);
+
+    // The last tab to the front, the first to the end.
+    let moved = world.post(&format!("/sessions/{third}/move"), json!({ "before": build }));
+    assert_eq!(moved.status, 200, "{}", String::from_utf8_lossy(&moved.body));
+    let moved = world.post(&format!("/sessions/{build}/move"), json!({ "before": null }));
+    assert_eq!(moved.status, 200, "{}", String::from_utf8_lossy(&moved.body));
+    let order = [third.clone(), logs.clone(), build.clone()];
+    assert_eq!(world.tab_order(), order);
+    assert_eq!(world.shell_starts(), 3, "moving a tab started a shell");
+
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let applied = world.cli(&["apply"], &[]);
+    assert_eq!(applied.status.code(), Some(0), "{}\n{}\n{}", String::from_utf8_lossy(&applied.stdout), String::from_utf8_lossy(&applied.stderr), host.output());
+    world.wait_serving("0.5.1");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    // The tabs of before, in the order they were left in.
+    assert_eq!(world.tab_order(), order, "{}", world.trial_log());
+    assert_eq!(world.shell_starts(), 6);
+    // And the new version moves them as well.
+    let moved = world.post(&format!("/sessions/{build}/move"), json!({ "before": third }));
+    assert_eq!(moved.status, 200, "{}", String::from_utf8_lossy(&moved.body));
+    assert_eq!(world.tab_order(), [build, third, logs]);
 }
 
 /// Issue #129, BT-004 FR-21 – FR-24: with something running in a session
