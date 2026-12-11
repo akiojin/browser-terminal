@@ -12,7 +12,7 @@ const begin = html.indexOf("/* === TERM-CORE-BEGIN === */");
 const end = html.indexOf("/* === TERM-CORE-END === */");
 if (begin < 0 || end < 0) { console.error("FAIL: TERM-CORE markers not found"); process.exit(1); }
 const src = html.slice(begin, end);
-const { TermCore, TermFind, tcKeySeq, tcFindUrls } = new Function(src + "\nreturn { TermCore, TermFind: typeof TermFind === \"undefined\" ? null : TermFind, tcKeySeq: typeof tcKeySeq === \"undefined\" ? null : tcKeySeq, tcFindUrls: typeof tcFindUrls === \"undefined\" ? null : tcFindUrls };")();
+const { TermCore, TermFind, tcKeySeq, tcFindUrls, tcKeypadSeq } = new Function(src + "\nreturn { tcKeypadSeq: typeof tcKeypadSeq === \"undefined\" ? null : tcKeypadSeq, TermCore, TermFind: typeof TermFind === \"undefined\" ? null : TermFind, tcKeySeq: typeof tcKeySeq === \"undefined\" ? null : tcKeySeq, tcFindUrls: typeof tcFindUrls === \"undefined\" ? null : tcFindUrls };")();
 
 let failures = 0;
 function eq(actual, expected, name) {
@@ -2688,6 +2688,52 @@ else {
   const u = new TermCore(4, 2);
   u.feed("\x1b[8ma\x1b[0mb\r\n\r\n\r\n");
   eq(!!u.scrollback[0][0].s.conceal + "," + !!u.scrollback[0][1].s.conceal, "true,false", "concealed survives the history's shared styles");
+}
+
+{
+  // The cursor's shape (DECSCUSR, CSI Ps SP q).
+  const t = new TermCore(20, 3);
+  const shape = () => t.cursorShape + (t.cursorBlink ? "+blink" : "");
+  eq(shape(), "block+blink", "DECSCUSR: a blinking block to begin with");
+  const seen = [];
+  for (const n of ["0", "1", "2", "3", "4", "5", "6", ""]) { t.feed("\x1b[" + n + " q"); seen.push(shape()); }
+  eq(seen.join(" "), "block+blink block+blink block underline+blink underline bar+blink bar block+blink", "DECSCUSR: 0-6, and none is 0");
+  t.feed("\x1b[4 q\x1b[9 q");
+  eq(shape(), "underline", "DECSCUSR: a number that is no shape changes nothing");
+  // Not it: the same letter without the space, and with a prefix.
+  t.feed("\x1b[6q\x1b[?6 q\x1b[>6 q");
+  eq(shape(), "underline", "DECSCUSR: only CSI Ps SP q is it");
+  t.feed("\x1b[6 qab");
+  eq(t.cell(0, 0).t + t.cell(1, 0).t, "ab", "DECSCUSR: nothing is drawn for it");
+  t.feed("\x1bc");
+  eq(shape(), "block+blink", "DECSCUSR: a reset gives the blinking block back");
+  // A sequence with another intermediate byte is not the plain one.
+  t.feed("x\x1b[2$J");
+  eq(t.cell(0, 0).t, "x", "a control sequence with an intermediate byte is not the one without it");
+}
+{
+  // Focus reporting (?1004) and the application keypad (ESC = / ESC >, ?66).
+  const t = new TermCore(20, 3);
+  eq(t.focusReport + "," + t.appKeypad, "false,false", "focus reporting and the application keypad are off to begin with");
+  t.feed("\x1b[?1004h\x1b=");
+  eq(t.focusReport + "," + t.appKeypad, "true,true", "?1004h and ESC = turn them on");
+  t.feed("\x1b[?1004l\x1b>");
+  eq(t.focusReport + "," + t.appKeypad, "false,false", "?1004l and ESC > turn them off");
+  t.feed("\x1b[?66h");
+  eq(t.appKeypad, true, "?66h is the application keypad too");
+  t.feed("\x1b[?66l");
+  eq(t.appKeypad, false, "?66l turns it off");
+  t.feed("\x1b[?1004h\x1b=\x1bc");
+  eq(t.focusReport + "," + t.appKeypad, "false,false", "a reset turns both off");
+  // What the keys of the keypad send in the application keypad mode.
+  const pad = (code, key) => { const s = tcKeypadSeq(code, key); return s === undefined ? "-" : s.replace("\x1b", "ESC "); };
+  eq(["0", "1", "5", "9"].map((d) => pad("Numpad" + d, d)).join(" "), "ESC Op ESC Oq ESC Ou ESC Oy", "keypad: the digits");
+  eq([["NumpadDecimal", "."], ["NumpadDecimal", ","], ["NumpadEnter", "Enter"], ["NumpadMultiply", "*"], ["NumpadAdd", "+"],
+      ["NumpadSubtract", "-"], ["NumpadDivide", "/"], ["NumpadComma", ","], ["NumpadEqual", "="]].map((k) => pad(k[0], k[1])).join(" "),
+     "ESC On ESC On ESC OM ESC Oj ESC Ok ESC Om ESC Oo ESC Ol ESC OX", "keypad: the other keys");
+  // With NumLock off the digit keys are the keys they say they are: not ours.
+  eq([["Numpad8", "ArrowUp"], ["Numpad0", "Insert"], ["NumpadDecimal", "Delete"], ["Digit5", "5"], ["Enter", "Enter"], ["KeyA", "a"]].map((k) => pad(k[0], k[1])).join(" "),
+     "- - - - - -", "keypad: the keys that are not the keypad's characters");
 }
 
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
