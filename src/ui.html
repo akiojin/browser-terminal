@@ -7040,8 +7040,9 @@ function tabMenuFor(el, x, y) {
   }
   if (own) items.push({ key: "out", label: "Remove from " + groupSaid(own), run: () => outOfGroup(id) });
   // Two panes (BT-009 FR-33): this tab beside the one that is shown.
-  if (id === sideId) items.unshift({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
-  else if (sidePaneCan(sessionList, sessionId, id)) items.unshift({ key: "side", label: "Show to the side", run: () => openSide(id) });
+  // (After the items for the groups: the menu begins as it did.)
+  if (id === sideId) items.push({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
+  else if (sidePaneCan(sessionList, sessionId, id)) items.push({ key: "side", label: "Show to the side", run: () => openSide(id) });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
   return true;
 }
