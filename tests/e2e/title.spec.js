@@ -39,9 +39,12 @@ async function start() {
 }
 async function stop() {
   if (!server) return;
-  const gone = new Promise((r) => server.once("exit", r));
-  server.kill();
-  await gone;
+  // (One that has ended already says "exit" no more: it is not waited for.)
+  if (server.exitCode === null && server.signalCode === null) {
+    const gone = new Promise((r) => server.once("exit", r));
+    server.kill();
+    await gone;
+  }
   server = null;
 }
 
@@ -113,10 +116,10 @@ test("a tab without a name shows the program's title after its number; the list 
   await expect(tab(page, titled.id).locator(".ttitle")).toHaveText("vim README.md", { timeout: 15000 });
   await expect(tab(page, titled.id).locator(".tnum")).toHaveText(label);
   await expect(tab(page, titled.id)).toHaveAttribute("title", `${label} (titled) — vim README.md`);
-  // The tab of the program that set none is as it was.
-  if (own) await expect(tab(page, plain.id).locator(".ttitle")).toHaveText(own, { timeout: 15000 });
-  else await expect(tab(page, plain.id).locator(".ttitle")).toBeHidden();
-  await expect(tab(page, plain.id)).toHaveAttribute("title", `${(await listed(plain.id)).name} (untitled)` + (own ? " — " + own : ""));
+  // The tab of the program that set none is as it was: the path a Windows console gives is not shown.
+  await page.waitForTimeout(5500); // (the page has read the list again)
+  await expect(tab(page, plain.id).locator(".ttitle")).toBeHidden();
+  await expect(tab(page, plain.id)).toHaveAttribute("title", `${(await listed(plain.id)).name} (untitled)`);
   // The browser's own title is the tab's number, as it was.
   expect(await page.title()).not.toContain("vim");
   await page.screenshot({ path: test.info().outputPath("title-on-tab.png") });
