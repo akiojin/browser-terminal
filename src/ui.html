@@ -1622,6 +1622,61 @@ class TermFind {
     return out;
   }
 }
+// --- What a key sends (Issue #173; BT-009 FR-21) ---
+// tcKeySeq(key, mods, appCursor): `key` is the KeyboardEvent's, `mods`
+// its { ctrl, alt, shift, meta }. A string is sent to the program; null:
+// the input event delivers the text (a printable key, a dead key, the
+// IME); undefined: the key is left to the browser.
+//
+// The keys that are not text — the arrows, Home / End, PageUp / PageDown,
+// Insert / Delete, F1 to F12 — say their modifiers the xterm way: a
+// parameter 1 + Shift (1) + Alt (2) + Ctrl (4), as `CSI 1 ; m X` (the
+// arrows, Home, End, F1 to F4) or `CSI n ; m ~` (the others). Without a
+// modifier they are what they always were, and only then does the
+// cursor-key mode (DECCKM) choose SS3. The command key is no modifier of
+// theirs.
+const TC_KEYS_LETTER = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", Home: "H", End: "F" };
+const TC_KEYS_FN_LETTER = { F1: "P", F2: "Q", F3: "R", F4: "S" };
+const TC_KEYS_TILDE = { Insert: 2, Delete: 3, PageUp: 5, PageDown: 6,
+  F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11: 23, F12: 24 };
+function tcKeySeq(key, mods, appCursor) {
+  const k = key;
+  const ctrl = !!(mods && mods.ctrl), alt = !!(mods && mods.alt), shift = !!(mods && mods.shift), meta = !!(mods && mods.meta);
+  const mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+  // Alt is the escape before the key (as before a letter, below).
+  if (k === "Enter") return alt ? "\x1b\r" : "\r";
+  if (k === "Backspace") return (alt ? "\x1b" : "") + (ctrl || meta ? "\x08" : "\x7f");
+  if (k === "Tab") return shift ? "\x1b[Z" : "\t";
+  if (k === "Escape") return "\x1b";
+  if (TC_KEYS_LETTER[k]) {
+    if (mod === 1) return (appCursor ? "\x1bO" : "\x1b[") + TC_KEYS_LETTER[k];
+    return "\x1b[1;" + mod + TC_KEYS_LETTER[k];
+  }
+  if (TC_KEYS_FN_LETTER[k]) return mod === 1 ? "\x1bO" + TC_KEYS_FN_LETTER[k] : "\x1b[1;" + mod + TC_KEYS_FN_LETTER[k];
+  if (TC_KEYS_TILDE[k]) {
+    // Shift+Insert pastes: the browser's own key for it, whose paste
+    // event brings the text (as Ctrl+V does).
+    if (k === "Insert" && mod === 2) return undefined;
+    return "\x1b[" + TC_KEYS_TILDE[k] + (mod === 1 ? "" : ";" + mod) + "~";
+  }
+  if (k === "Dead" || k === "Process" || k === "Unidentified") return null;
+  if (ctrl || meta) {
+    if (k.length === 1) {
+      const c = k.toUpperCase().charCodeAt(0);
+      if (c >= 64 && c <= 95) return String.fromCharCode(c - 64); // A-Z[\]^_ and @ -> NUL..US
+      if (k === " ") return "\x00";
+    }
+    return undefined; // let the browser handle other Ctrl combos (reload, etc.)
+  }
+  if (alt && k.length === 1) return "\x1b" + k;
+  // Plain printable characters are NOT sent here: the textarea's input event
+  // delivers them. Sending on keydown double-sends the first keystroke of an
+  // IME composition (e.g. typing 日本語 produced "n日本語"), because that
+  // keydown arrives before compositionstart while the IME still claims the
+  // same keystroke for the composition.
+  if (k.length === 1) return null;
+  return undefined;
+}
 /* === TERM-CORE-END === */
 
 /* === UI-HELPERS-BEGIN === */
@@ -4404,44 +4459,9 @@ function selectionText() {
   const sel = window.getSelection();
   return sel && !sel.isCollapsed ? sel.toString() : "";
 }
-const FKEYS = { F1: "\x1bOP", F2: "\x1bOQ", F3: "\x1bOR", F4: "\x1bOS",
-  F5: "\x1b[15~", F6: "\x1b[17~", F7: "\x1b[18~", F8: "\x1b[19~",
-  F9: "\x1b[20~", F10: "\x1b[21~", F11: "\x1b[23~", F12: "\x1b[24~" };
 function keyToSeq(e) {
-  const k = e.key;
-  const app = term.appCursor;
-  if (k === "Enter") return "\r";
-  if (k === "Backspace") return e.ctrlKey || e.metaKey ? "\x08" : "\x7f";
-  if (k === "Tab") return e.shiftKey ? "\x1b[Z" : "\t";
-  if (k === "Escape") return "\x1b";
-  if (k === "ArrowUp") return app ? "\x1bOA" : "\x1b[A";
-  if (k === "ArrowDown") return app ? "\x1bOB" : "\x1b[B";
-  if (k === "ArrowRight") return app ? "\x1bOC" : "\x1b[C";
-  if (k === "ArrowLeft") return app ? "\x1bOD" : "\x1b[D";
-  if (k === "Home") return app ? "\x1bOH" : "\x1b[H";
-  if (k === "End") return app ? "\x1bOF" : "\x1b[F";
-  if (k === "PageUp") return "\x1b[5~";
-  if (k === "PageDown") return "\x1b[6~";
-  if (k === "Insert") return "\x1b[2~";
-  if (k === "Delete") return "\x1b[3~";
-  if (FKEYS[k]) return FKEYS[k];
-  if (k === "Dead" || k === "Process" || k === "Unidentified") return null;
-  if (e.ctrlKey || e.metaKey) {
-    if (k.length === 1) {
-      const c = k.toUpperCase().charCodeAt(0);
-      if (c >= 64 && c <= 95) return String.fromCharCode(c - 64); // A-Z[\]^_ and @ -> NUL..US
-      if (k === " ") return "\x00";
-    }
-    return undefined; // let the browser handle other Ctrl combos (reload, etc.)
-  }
-  if (e.altKey && k.length === 1) return "\x1b" + k;
-  // Plain printable characters are NOT sent here: the textarea's input event
-  // delivers them. Sending on keydown double-sends the first keystroke of an
-  // IME composition (e.g. typing 日本語 produced "n日本語"), because that
-  // keydown arrives before compositionstart while the IME still claims the
-  // same keystroke for the composition.
-  if (k.length === 1) return null;
-  return undefined;
+  // What the key of the event sends ([tcKeySeq], in the terminal core).
+  return tcKeySeq(e.key, { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey }, term.appCursor);
 }
 function onTerminalKey(e) {
   if (composing || e.isComposing) return;
