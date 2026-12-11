@@ -2958,6 +2958,11 @@ else {
   const plain = { id: "a", name: "shell-3", user_name: null, alive: true, title: "vim README.md" };
   const named = { id: "b", name: "shell-4", user_name: "Build", alive: true, title: "make -j8", profile: "PowerShell" };
   eq([h.sessionTitle(plain), h.sessionTitle({ title: "  spaced  " }), h.sessionTitle({}), h.sessionTitle({ title: 5 }), h.sessionTitle(null)].join("|"), "vim README.md|spaced|||", "title: a session's title, or none");
+  // What a Windows console gives a program that set no title — the path of the shell's program — is no title.
+  eq(["C:\\Program Files\\PowerShell\\7\\pwsh.exe", "C:/Windows/system32/cmd.exe", "c:\\x\\node.EXE", "\\\\server\\share\\tools\\sh.exe", "  D:\\a.exe "].map((title) => h.sessionTitle({ title })).join("|"), "||||", "title: the path of a program is none");
+  eq(["vim C:\\a.exe", "C:\\Windows\\system32\\cmd.exe - ping", "node.exe", "C:\\dir\\file.txt", "/usr/bin/zsh", "C:\\a.exe\nx"].map((title) => h.sessionTitle({ title })).join("|"),
+     "vim C:\\a.exe|C:\\Windows\\system32\\cmd.exe - ping|node.exe|C:\\dir\\file.txt|/usr/bin/zsh|C:\\a.exe\nx", "title: what only has a path in it is a title");
+  eq(h.sessionTabTip({ name: "shell-2", alive: true, title: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }), "shell-2", "title: the tooltip has no such title either");
   eq(JSON.stringify(h.sessionTabParts(plain)), JSON.stringify({ label: "shell-3", user: "", title: "vim README.md", state: "" }), "title: a tab without a name shows it after its number");
   eq(JSON.stringify(h.sessionTabParts(named)), JSON.stringify({ label: "shell-4", user: "Build", title: "", state: "" }), "title: a tab with a name shows the name, not the title");
   eq(JSON.stringify(h.sessionTabParts({ name: "shell-5", alive: false })), JSON.stringify({ label: "shell-5", user: "", title: "", state: " (exited)" }), "title: a session without one (an older server's) is as it was");
