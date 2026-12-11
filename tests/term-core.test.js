@@ -2817,6 +2817,8 @@ else {
   const AS = { altKey: true, shiftKey: true };
   eq([key("T", "KeyT", AS), key("t", "KeyT", AS), key("ArrowLeft", "ArrowLeft", AS), key("ArrowRight", "ArrowRight", AS)].join(","),
      "new,new,prev,next", "tab keys: Alt+Shift+T, Alt+Shift+Left and Right");
+  eq([key("F", "KeyF", AS), key("f", "KeyF", AS), key("F", "KeyF", { ctrlKey: true, shiftKey: true }), key("F", "KeyF", { altKey: true })].map(String).join(","),
+     "find,find,null,null", "tab keys: Alt+Shift+F is the list of the tabs (Issue #182)");
   // (Another layout's letter on the T key, and a T that is on another key.)
   eq([key("\u0415", "KeyT", AS), key("T", "KeyY", AS)].join(","), "new,new", "tab keys: the T key, or the letter T");
   eq([key("T", "KeyT", { altKey: true }), key("T", "KeyT", { shiftKey: true }), key("ArrowLeft", "ArrowLeft", { altKey: true }),
@@ -2829,6 +2831,31 @@ else {
      "c,a,c,a", "tab keys: the next and the one before, round the ends");
   eq([tabKeyTarget(["a"], "a", 1), tabKeyTarget([], "a", 1), tabKeyTarget(["a", "b"], "zz", 1), tabKeyTarget(["a", "b"], "zz", -1), tabKeyTarget(["a", "b"], null, 1)].map(String).join(","),
      "null,null,a,b,a", "tab keys: nowhere to go with one tab or none; from a tab that is not in the row, the first or the last");
+}
+
+// --- the list of the tabs, filtered (Issue #182; BT-009 FR-30) --------------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const { sessionMatches, filterSessions, pickStep } = new Function(html.slice(hBegin, hEnd) + "\nreturn { sessionMatches, filterSessions, pickStep };")();
+  const list = [
+    { id: "a", name: "shell-1", user_name: "Build", cwd: "C:\\Work\\Alpha", profile: null },
+    { id: "b", name: "shell-2", user_name: null, cwd: "/home/me/beta", profile: "PowerShell" },
+    { id: "c", name: "shell-13", user_name: "deploy logs", cwd: "", profile: "" },
+    { id: "d", name: "shell-4" },
+  ];
+  const ids = (query, extra) => filterSessions(list, query, extra).map((s) => s.id).join("");
+  eq([ids(""), ids("   "), ids(undefined)].join(","), "abcd,abcd,abcd", "tab search: nothing asked, every tab");
+  eq([ids("shell-2"), ids("13"), ids("3"), ids("1")].join(","), "b,c,c,ac", "tab search: by the label and its number");
+  eq([ids("build"), ids("BUILD"), ids("logs")].join(","), "a,a,c", "tab search: by the name the user gave, whatever the case");
+  eq([ids("alpha"), ids("work\\al"), ids("/home"), ids("beta")].join(","), "a,a,b,b", "tab search: by the directory");
+  eq([ids("powershell"), ids("power 2"), ids("power 1")].join(","), "b,b,", "tab search: by the profile; every word must be there");
+  eq([ids("deploy shell"), ids("logs deploy"), ids("deploy zzz")].join(","), "c,c,", "tab search: the words in any order");
+  eq(ids("ops", (s) => (s.id === "d" ? "Ops team" : "")), "d", "tab search: by what the caller adds (the name of its group)");
+  ok(sessionMatches(null, "") && !sessionMatches(null, "x") && sessionMatches({}, ""), "tab search: a session that is not there matches only nothing asked");
+  // The row chosen, going down / up the rows (round the ends).
+  eq([pickStep(["a", "b", "c"], "a", 1), pickStep(["a", "b", "c"], "c", 1), pickStep(["a", "b", "c"], "a", -1), pickStep(["a", "b", "c"], "zz", 1), pickStep(["a", "b", "c"], "zz", -1), pickStep(["a"], "a", 1), pickStep([], "a", 1)].map(String).join(","),
+     "b,a,c,a,c,a,null", "tab search: the row below and above, round the ends");
 }
 
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
