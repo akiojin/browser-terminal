@@ -176,6 +176,17 @@
              padding: 0; width: min(680px, 94vw); max-height: 80vh; font-size: 13px; }
   #pastdlg[open] { display: flex; flex-direction: column; }
   #pastdlg::backdrop { background: rgba(4, 6, 10, 0.6); }
+  /* The question before a paste of several lines (Issue #177). */
+  #pastedlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+              padding: 0; width: min(560px, calc(100vw - 32px)); }
+  #pastedlg::backdrop { background: rgba(4, 6, 10, 0.6); }
+  #pastedlg .dhead { padding: 12px 14px 0; font-weight: 600; }
+  #pastedlg p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); }
+  #pastedlg pre { margin: 10px 14px 0; padding: 8px 10px; max-height: 9.5em; overflow: auto; white-space: pre;
+                  font-size: 12.5px; line-height: 1.4; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+  #pastedlg .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
+  #pastedlg .dbtns .primary { background: var(--accent); color: #0d1117; border-color: transparent; }
+  #pastedlg .dbtns .primary:hover { background: var(--accent-hover); }
   #pastdlg .dhead { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
                     border-bottom: 1px solid var(--border); font-weight: 600; }
   #pastdlg .dhead button { background: transparent; border: 0; color: var(--muted); padding: 0 0.3em;
@@ -407,6 +418,12 @@
   <p id="pastnote"></p>
   <p id="pasterr" role="alert" hidden></p>
   <div id="pastlist"></div>
+</dialog>
+<dialog id="pastedlg" aria-labelledby="pastetitle" aria-describedby="pastenote">
+  <div class="dhead"><span id="pastetitle"></span></div>
+  <p id="pastenote"></p>
+  <pre id="pastetext"></pre>
+  <div class="dbtns"><button id="pastecancel">Cancel</button><button id="pasteok" class="primary">Paste</button></div>
 </dialog>
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
 <div id="updbar" role="status"><span id="updtext"></span><button id="updcancel">Cancel update</button></div>
@@ -718,6 +735,18 @@ class TermCore {
       return "\x1b[200~" + t + "\x1b[201~"; // newlines stay LF inside the markers
     }
     return t.replace(/\n/g, "\r"); // no bracketed paste: CR submits each line
+  }
+  pasteAsks(text) {
+    // How many lines a paste of `text` would hand to the program one by
+    // one, each ending in an Enter — what is asked about before it is sent
+    // (Issue #177). 0: nothing to ask. A program that has turned bracketed
+    // paste on takes a paste as a paste, and nothing in it runs by itself;
+    // text without a newline runs nothing either. A newline at the very
+    // end is the Enter of the last line, not a line of its own.
+    if (this.bracketedPaste) return 0;
+    const t = String(text == null ? "" : text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (t.indexOf("\n") < 0) return 0;
+    return t.replace(/\n$/, "").split("\n").length;
   }
 
   resize(cols, rows) {
@@ -2995,7 +3024,7 @@ for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", 
 // no longer gets (it used to arrive as Ctrl+F does; Ctrl+F still does).
 document.addEventListener("keydown", (e) => {
   if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || (e.key !== "F" && e.key !== "f")) return;
-  if (e.isComposing || pastDlg.open) return;
+  if (e.isComposing || pastDlg.open || pasteDlg.open) return;
   e.preventDefault();
   e.stopPropagation();
   openFind();
@@ -4142,6 +4171,7 @@ function headerControlFocused() {
 // Counts the attaches (and the moves to "no session"): work that waited
 // on the server compares it to see whether the user has moved on.
 let attachGen = 0;
+let pasteHeld = null; // the paste that is asked about before it is sent: { text, session, gen }
 
 // --- delivery that goes on where it stopped (BT-006 FR-26) -------------------
 // A server that can do it (the Rust server) numbers the frames it sends:
@@ -4179,6 +4209,8 @@ function dropSocket() {
   // Let go of the current connection without any recovery: no retry, no
   // fallback to another session.
   attachGen++;
+  // A paste that is asked about was for the connection that is let go.
+  if (pasteHeld) pasteAnswered(false);
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws) {
     const old = ws;
@@ -4558,8 +4590,50 @@ function clipNote(text) {
 document.getElementById("clipnoteclose").onclick = () => { clipNote(""); ime.focus({ preventScroll: true }); };
 const PASTE_KEY = /Mac|iPhone|iPad/.test(navigator.platform || "") ? "\u2318V" : "Ctrl+V";
 const COPY_FAILED = "The browser did not let this page write to the clipboard: nothing was copied. Select the text and copy it with the browser's own Copy.";
+// --- A paste of several lines is asked about first (Issue #177; BT-009 FR-22) ---
+// A program that has not turned bracketed paste on gets a paste as typing:
+// every line of it ends in an Enter, and runs. Before such a paste is sent
+// the page says how many lines it is and shows them; nothing is sent until
+// the answer. A paste a program takes as a paste, and text without a
+// newline, are sent as before, without a question.
+const pasteDlg = document.getElementById("pastedlg");
+const PASTE_SHOWN_LINES = 8;   // of the paste, in the question
+const PASTE_SHOWN_COLS = 160;  // of each line
+function pasteAskFirst(text, lines) {
+  pasteHeld = { text, session: sessionId, gen: attachGen };
+  document.getElementById("pastetitle").textContent = lines === 1 ? "Paste 1 line and run it?" : "Paste " + lines + " lines?";
+  document.getElementById("pastenote").textContent = lines === 1
+    ? "The text ends with a line break: the line is run as soon as it is pasted."
+    : "Each line ends with a line break: the lines are run one after the other as they are pasted.";
+  const all = text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+  const shown = all.slice(0, PASTE_SHOWN_LINES).map((line) => (line.length > PASTE_SHOWN_COLS ? line.slice(0, PASTE_SHOWN_COLS) + "…" : line));
+  if (all.length > shown.length) shown.push("… (" + (all.length - shown.length) + " more)");
+  document.getElementById("pastetext").textContent = shown.join("\n");
+  if (!pasteDlg.open) pasteDlg.showModal();
+  document.getElementById("pasteok").focus();
+}
+function pasteAnswered(send) {
+  const held = pasteHeld;
+  pasteHeld = null;
+  if (pasteDlg.open) pasteDlg.close();
+  // For the session that was asked about, and no other.
+  if (send && held && held.session === sessionId && held.gen === attachGen) pasteSend(held.text);
+  ime.focus({ preventScroll: true });
+}
+document.getElementById("pasteok").onclick = () => pasteAnswered(true);
+document.getElementById("pastecancel").onclick = () => pasteAnswered(false);
+pasteDlg.addEventListener("close", () => { if (pasteHeld) pasteAnswered(false); }); // Esc
+pasteDlg.addEventListener("click", (ev) => { if (ev.target === pasteDlg) pasteAnswered(false); }); // the backdrop
 function pasteIntoTerminal(text) {
-  if (!text) return;
+  // Resolves nothing: true when the text was sent, false when it waits for
+  // an answer (or there was none to send).
+  if (!text) return false;
+  const lines = term.pasteAsks(text);
+  if (lines > 0) { pasteAskFirst(text, lines); return false; }
+  pasteSend(text);
+  return true;
+}
+function pasteSend(text) {
   sendInput(term.pastePayload(text));
   clipNote(""); // a paste got through
   if (viewOffset !== 0) { viewOffset = 0; requestRender(); }
@@ -4588,7 +4662,7 @@ async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
     ime.focus({ preventScroll: true });
     return;
   }
-  if (text) { pasteIntoTerminal(text); if (btn) flashLabel(btn, "Pasted"); }
+  if (text) { if (pasteIntoTerminal(text) && btn) flashLabel(btn, "Pasted"); }
   else { clipNote(""); if (btn) flashLabel(btn, "Clipboard is empty"); ime.focus({ preventScroll: true }); }
 }
 // A paste (the browser's own: Ctrl/Cmd+V, the menu) is taken in ONE place,
@@ -4596,6 +4670,7 @@ async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
 // into another field of the page (the tab's name), which is that field's.
 document.addEventListener("paste", (e) => {
   if (pastDlg.open) return; // the dialog is in front: not a paste into the shell
+  if (pasteDlg.open) { e.preventDefault(); return; } // a paste is being asked about: not a second one
   const target = e.target;
   const field = target && target !== ime && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ""));
   if (field) return;

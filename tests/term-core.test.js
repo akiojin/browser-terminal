@@ -2382,5 +2382,30 @@ else {
   eq(tcKeySeq("Insert", m("S"), false), undefined, "key: Shift+Insert is left to the browser (paste)");
   eq(tcKeySeq("Insert", none, false), "\x1b[2~", "key: Insert");
 }
+// --- A paste of several lines is asked about (Issue #177; BT-009 FR-22) ---
+// pasteAsks(text): how many lines the paste would hand to the program one
+// by one — each ending in an Enter — or 0 when there is nothing to ask.
+{
+  const t = new TermCore(20, 5);
+  ok(typeof t.pasteAsks === "function", "paste: pasteAsks is there");
+  if (typeof t.pasteAsks === "function") {
+    eq(t.pasteAsks("ls -la"), 0, "paste: one line without a newline is not asked about");
+    eq(t.pasteAsks(""), 0, "paste: nothing is not asked about");
+    eq(t.pasteAsks(null), 0, "paste: no text is not asked about");
+    eq(t.pasteAsks("echo a\necho b"), 2, "paste: two lines");
+    eq(t.pasteAsks("echo a\r\necho b\r\necho c"), 3, "paste: three lines, CRLF");
+    eq(t.pasteAsks("echo a\recho b"), 2, "paste: two lines, CR");
+    eq(t.pasteAsks("echo a\necho b\n"), 2, "paste: the newline at the end is no line of its own");
+    eq(t.pasteAsks("rm -rf x\n"), 1, "paste: one line that ends in a newline runs as it is pasted");
+    eq(t.pasteAsks("a\n\nb"), 3, "paste: an empty line in between is an Enter too");
+    eq(t.pasteAsks("\n"), 1, "paste: a newline alone is an Enter");
+    // The program takes pastes as pastes: nothing runs by itself.
+    t.feed("\x1b[?2004h");
+    eq(t.pasteAsks("echo a\necho b"), 0, "paste: not asked about with bracketed paste on");
+    eq(t.pasteAsks("rm -rf x\n"), 0, "paste: not asked about with bracketed paste on (one line)");
+    t.feed("\x1b[?2004l");
+    eq(t.pasteAsks("echo a\necho b"), 2, "paste: asked about again once bracketed paste is off");
+  }
+}
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
