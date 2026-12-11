@@ -25,6 +25,7 @@ use crate::audit::AuditLog;
 use crate::disk::DiskQueue;
 use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, TicketSession, Token};
 use crate::bell::BellTracker;
+use crate::commands::{CommandView, Commands};
 use crate::osc7::Osc7Tracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
@@ -497,6 +498,15 @@ impl Drop for Waiting {
     }
 }
 
+/// What `/api/commands` answers (field order is the wire order).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CommandsView {
+    pub session: String,
+    pub name: String,
+    pub alive: bool,
+    pub integrated: bool,
+    pub commands: Vec<CommandView>,
+}
 pub enum Command {
     Attach { target: AttachTarget, client: ClientTx, reply: oneshot::Sender<Option<Attached>> },
     Detach { session: String, client: u64 },
@@ -537,6 +547,7 @@ pub enum Command {
     Exec { session: String, command: String, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
+    Commands { session: String, since: u64, reply: oneshot::Sender<Option<CommandsView>> },
     Older { session: String, before: u64, reply: oneshot::Sender<Option<OlderView>> },
     Whole { session: String, reply: oneshot::Sender<Option<WholeView>> },
     PtyOutput { id: String, data: Waiting },
@@ -592,6 +603,8 @@ struct Session {
     profile: Option<String>,
     /// Where the output is, as far as telling a bell takes.
     bells: BellTracker,
+    /// The commands the shell's marks tell of (BT-003 FR-71).
+    commands: Commands,
     /// A page has shown this tab in this run. One that was never shown
     /// is not marked: what a shell prints as it starts is not news.
     shown: bool,
@@ -1084,6 +1097,7 @@ impl Core {
                     // (The marker ends whatever the old shell left open — an
                     // escape string, say: the new shell's output is read anew.)
                     session.bells = BellTracker::default();
+                    session.commands.shell_restarted();
                     session.restored_replay = true;
                     // The next attach is a restored session's first one:
                     // its replay is sealed before the new console draws.
@@ -1404,6 +1418,7 @@ impl Core {
             osc7: Osc7Tracker::default(),
             profile: profile.as_ref().map(|p| p.name.clone()),
             bells: BellTracker::default(),
+            commands: Commands::default(),
             shown: false,
             unseen: false,
             bell: false,
@@ -1545,6 +1560,19 @@ impl Core {
             memory.extend_from_slice(&session.scrollback[..upto - session.scrollback.base()]);
         }
         Some(OlderView { history: split::history_dir(&store.path), cap: self.cfg.scrollback_cap, memory_from: from as u64, memory })
+    }
+
+    /// The commands of an open tab numbered above `since` (BT-003 FR-71).
+    /// A past session has none to tell of.
+    fn commands(&self, id: &str, since: u64) -> Option<CommandsView> {
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        Some(CommandsView {
+            session: session.id.clone(),
+            name: session.name.clone(),
+            alive: session.alive,
+            integrated: session.commands.integrated(),
+            commands: session.commands.view(since),
+        })
     }
 
     fn transcript(&self, id: &str, since: f64) -> Option<TranscriptView> {
@@ -1701,6 +1729,7 @@ impl Core {
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
         session.touch();
+        session.commands.feed(&data);
         let rang = session.bells.feed(&data);
         session.broadcast(&Outbound::Binary(data));
         // Nobody is looking at a tab that was shown before: it is marked
@@ -2393,6 +2422,9 @@ impl Core {
             Command::Transcript { session, since, reply } => {
                 let _ = reply.send(self.transcript(&session, since));
             }
+            Command::Commands { session, since, reply } => {
+                let _ = reply.send(self.commands(&session, since));
+            }
             Command::Older { session, before, reply } => {
                 let _ = reply.send(self.older(&session, before));
             }
@@ -2611,6 +2643,10 @@ impl Coordinator {
 
     pub async fn exec(&self, session: String, command: String) -> ExecOutcome {
         self.ask(|reply| Command::Exec { session, command, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
+    }
+
+    pub async fn commands(&self, session: String, since: u64) -> Option<CommandsView> {
+        self.ask(|reply| Command::Commands { session, since, reply }).await.flatten()
     }
 
     pub async fn transcript(&self, session: String, since: f64) -> Option<TranscriptView> {
@@ -4556,6 +4592,41 @@ mod tests {
     }
 
     // --- agent API ----------------------------------------------------------
+
+    #[test]
+    fn the_commands_of_a_session_are_told_with_their_exit_codes() {
+        // BT-003 FR-71.
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let info = rig.core.create(Some("agent".into()), None).unwrap();
+        let view = rig.core.commands(&info.id, 0).unwrap();
+        assert_eq!(view, CommandsView { session: info.id.clone(), name: "agent".into(), alive: true, integrated: false, commands: vec![] });
+        rig.output(0, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        rig.core.exec(&info.id, "make");
+        rig.output(0, b"make\r\n\x1b]133;C\x07building\r\n");
+        let view = rig.core.commands(&info.id, 0).unwrap();
+        assert!(view.integrated);
+        assert_eq!(view.commands, [CommandView { n: 1, state: "running", exit: None, command: "make".into(), output: "building\r\n".into(), truncated: false }]);
+        rig.output(0, b"failed\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        let view = rig.core.commands(&info.id, 0).unwrap();
+        assert_eq!(view.commands.len(), 2);
+        assert_eq!((view.commands[0].state, view.commands[0].exit, view.commands[0].output.as_str()), ("done", Some(2), "building\r\nfailed\r\n"));
+        assert_eq!((view.commands[1].n, view.commands[1].state), (2, "typing"));
+        assert_eq!(rig.core.commands(&info.id, 1).unwrap().commands.len(), 1, "only the newer ones");
+        assert_eq!(
+            serde_json::to_string(&rig.core.commands(&info.id, 2).unwrap()).unwrap(),
+            format!(r#"{{"session":"{}","name":"agent","alive":true,"integrated":true,"commands":[]}}"#, info.id)
+        );
+        assert_eq!(
+            serde_json::to_string(&view.commands[0]).unwrap(),
+            r#"{"n":1,"state":"done","exit":2,"command":"make","output":"building\r\nfailed\r\n","truncated":false}"#
+        );
+        // A session that is not there, and one that is past: none.
+        assert_eq!(rig.core.commands("nope", 0), None);
+        rig.core.close(&info.id);
+        assert_eq!(rig.core.commands(&info.id, 0), None);
+        assert!(rig.core.transcript(&info.id, 0.0).is_some(), "(its transcript is still answered)");
+    }
 
     #[test]
     fn a_session_created_by_the_api_runs_commands_with_nobody_attached() {
