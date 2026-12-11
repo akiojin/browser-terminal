@@ -126,6 +126,15 @@
   .tab.closing .tclose:hover { background: transparent; color: var(--warn); }
   @keyframes tabclosing { 50% { opacity: 0.35; } }
   @media (prefers-reduced-motion: reduce) { .tab.closing .tclose { animation: none; } }
+  /* A tab being dragged to another place in the row (Issue #168): it stays
+     where it is, dimmed, and a mark shows where it would go. */
+  #tabs.dragging, #tabs.dragging .tab, #tabs.dragging .tab .tclose { cursor: grabbing; }
+  #tabs.dragging .tab:hover { background: var(--tab-sunk); color: var(--muted); }
+  #tabs.dragging .tab.active:hover { background: var(--panel); color: var(--text); }
+  .tab.moving { opacity: 0.45; }
+  #tabmark { position: fixed; z-index: 30; width: 3px; margin-left: -1.5px; border-radius: 2px;
+             background: var(--accent); pointer-events: none; }
+  #tabmark[hidden] { display: none; }
   #past[hidden] { display: none; }
   #past { flex: none; }
   /* Past sessions: closed tabs, kept until reopened or deleted. */
@@ -4278,6 +4287,10 @@ function connect() {
           currentUserName = msg.user_name || null;
           updateTitle();
           refreshSessions();
+        } else if (msg.type === "tabs_moved") {
+          // A tab was moved (here or in another page): the tabs follow
+          // now, not with the next poll of the list (BT-003 FR-61).
+          refreshSessions();
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
         } else if (msg.type === "history_lost") {
@@ -4829,7 +4842,8 @@ function renderTabs() {
     const active = s.id === sessionId;
     const tab = document.createElement("div");
     const closing = closingTabs.has(s.id);
-    tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited") + (closing ? " closing" : "");
+    tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited") + (closing ? " closing" : "")
+      + (tabDrag && tabDrag.active && tabDrag.id === s.id ? " moving" : "");
     if (closing) tab.setAttribute("aria-busy", "true");
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", active ? "true" : "false");
@@ -4867,7 +4881,9 @@ function renderTabs() {
     tabsEl.appendChild(tab);
     if (active) activeEl = tab;
   }
-  if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  // (Not under a drag: the row is where the drag has scrolled it to.)
+  if (activeEl && !(tabDrag && tabDrag.active)) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  tabsRebuiltUnderDrag();
   if (focused) {
     const again = focusedId ? tabElement(focusedId) : null;
     const target = again ? (focusedClose ? again.querySelector(".tclose") : again) : (activeEl || tabsEl.querySelector(".tab"));
@@ -4978,7 +4994,211 @@ async function closeTab(id) {
     renderTabs();
   }
 }
+// --- Moving a tab (Issue #168; BT-009 FR-19) -------------------------------
+// A tab is dragged along the row to another place. The order of the tabs
+// is the server's (BT-003 FR-59): the drop asks the server to move the tab
+// (POST /sessions/:id/move), and every page shows the order the server
+// then has. Moving a tab is about the row only: it chooses no tab, opens
+// no name, and touches no session.
+//
+// A press on a tab becomes a drag once the pointer has moved TAB_DRAG_PX
+// sideways; up to then, and when the button is let go before, it is the
+// click it always was. While a tab is dragged it stays in its place,
+// dimmed, and a mark stands where it would go: in front of the first tab
+// whose middle is right of the pointer, or behind the last one. Held near
+// an end of a row that does not fit, the row scrolls. Esc gives the drag
+// up; so does the tab going away under it (closed here or elsewhere).
+// The mouse and the pen drag; a finger scrolls the row, as before.
+const TAB_DRAG_PX = 6;
+const TAB_DRAG_EDGE_PX = 36;      // this near an end of the row, the row scrolls
+const TAB_DRAG_SCROLL_PX = 12;    // …by this much a frame, at most
+// The press on a tab that is or may become a drag:
+//   id       the session of the pressed tab
+//   pointer  the pointer that pressed
+//   x0, y0   where
+//   x        where the pointer is now
+//   active   it is a drag (the pointer moved far enough)
+//   over     the drag was given up while the button was still down: the
+//            rest of the press does nothing
+//   before   (active) the tab it would go in front of: an id, or null for
+//            the end
+let tabDrag = null;
+let tabClickVoid = false; // the click that ends a press which was a drag is not a click
+let tabMoveOff = false;   // the server moves no tabs (an older one): nothing is dragged
+let tabDragFrame = 0;
+const tabMark = document.createElement("div");
+tabMark.id = "tabmark";
+tabMark.hidden = true;
+document.body.appendChild(tabMark);
+
+function tabDragPlace() {
+  // Where the dragged tab would go, and the mark there.
+  if (!tabDrag || !tabDrag.active) return;
+  const tabs = Array.from(tabsEl.querySelectorAll(".tab"));
+  const row = tabsEl.getBoundingClientRect();
+  let before = null, at = null;
+  for (const el of tabs) {
+    const box = el.getBoundingClientRect();
+    if (tabDrag.x < box.left + box.width / 2) { before = el.dataset.id; at = box.left - 1; break; }
+  }
+  if (at === null) {
+    const last = tabs[tabs.length - 1];
+    at = last ? last.getBoundingClientRect().right + 1 : row.left;
+  }
+  tabDrag.before = before;
+  // (Within the part of the row that shows.)
+  tabMark.style.left = Math.max(row.left + 1, Math.min(row.right - 1, at)) + "px";
+  tabMark.style.top = (row.top + 3) + "px";
+  tabMark.style.height = Math.max(0, row.height - 3) + "px";
+  tabMark.hidden = false;
+}
+function tabDragScroll() {
+  // Held near an end of the row: the row scrolls, faster the nearer.
+  tabDragFrame = 0;
+  if (!tabDrag || !tabDrag.active) return;
+  const row = tabsEl.getBoundingClientRect();
+  const left = row.left + TAB_DRAG_EDGE_PX - tabDrag.x;
+  const right = tabDrag.x - (row.right - TAB_DRAG_EDGE_PX);
+  const by = left > 0 ? -Math.min(1, left / TAB_DRAG_EDGE_PX) : right > 0 ? Math.min(1, right / TAB_DRAG_EDGE_PX) : 0;
+  if (by) {
+    const was = tabsEl.scrollLeft;
+    tabsEl.scrollLeft = was + Math.ceil(Math.abs(by) * TAB_DRAG_SCROLL_PX) * Math.sign(by);
+    if (tabsEl.scrollLeft !== was) tabDragPlace();
+  }
+  tabDragFrame = requestAnimationFrame(tabDragScroll);
+}
+function tabDragEnd() {
+  // The drag is over, dropped or given up: nothing of it shows any more.
+  if (tabDragFrame) { cancelAnimationFrame(tabDragFrame); tabDragFrame = 0; }
+  tabMark.hidden = true;
+  tabsEl.classList.remove("dragging");
+  for (const el of tabsEl.querySelectorAll(".tab.moving")) el.classList.remove("moving");
+  if (tabDrag && tabDrag.active) {
+    try { tabsEl.releasePointerCapture(tabDrag.pointer); } catch (e) { /* not held */ }
+  }
+}
+function tabDragGiveUp() {
+  // Given up while the button is (or may be) still down: the rest of the
+  // press does nothing — letting go over a tab is not a click on it.
+  if (!tabDrag) return;
+  const was = tabDrag.active;
+  tabDragEnd();
+  tabDrag = was ? { pointer: tabDrag.pointer, over: true } : null;
+}
+function tabsRebuiltUnderDrag() {
+  // The row was built again (the list changed) while a tab is pressed.
+  if (!tabDrag || tabDrag.over) return;
+  if (!sessionList.some((s) => s.id === tabDrag.id) || closingTabs.has(tabDrag.id)) { tabDragGiveUp(); return; }
+  if (tabDrag.active) tabDragPlace();
+}
+tabsEl.addEventListener("pointerdown", (ev) => {
+  if (ev.button !== 0 || ev.pointerType === "touch" || tabDrag || tabMoveOff) return;
+  const tab = ev.target.closest(".tab");
+  if (!tab || renaming || ev.target.closest(".tclose") || closingTabs.has(tab.dataset.id)) return;
+  tabDrag = { id: tab.dataset.id, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, active: false, over: false, before: null };
+});
+window.addEventListener("pointermove", (ev) => {
+  if (!tabDrag || tabDrag.over || ev.pointerId !== tabDrag.pointer) return;
+  tabDrag.x = ev.clientX;
+  if (!tabDrag.active) {
+    if (Math.abs(ev.clientX - tabDrag.x0) < TAB_DRAG_PX) return;
+    if (renaming || !tabElement(tabDrag.id)) { tabDrag = null; return; }
+    tabDrag.active = true;
+    // From here on the moves come here wherever the pointer is.
+    try { tabsEl.setPointerCapture(tabDrag.pointer); } catch (e) { /* the pointer is gone */ }
+    tabsEl.classList.add("dragging");
+    tabElement(tabDrag.id).classList.add("moving");
+    tabDragFrame = requestAnimationFrame(tabDragScroll);
+  }
+  ev.preventDefault();
+  tabDragPlace();
+});
+window.addEventListener("pointerup", (ev) => {
+  if (!tabDrag || ev.pointerId !== tabDrag.pointer) return;
+  const drag = tabDrag;
+  tabDrag = null;
+  if (!drag.active && !drag.over) return; // a click: the click event does the rest
+  // The click that follows this (the button went down and up in the
+  // row) belongs to the drag.
+  tabClickVoid = true;
+  setTimeout(() => { tabClickVoid = false; }, 0);
+  if (drag.over) return;
+  // Dropped: the place is the one under the pointer now.
+  drag.x = ev.clientX;
+  tabDrag = drag;
+  tabDragPlace();
+  tabDragEnd();
+  tabDrag = null;
+  moveTab(drag.id, drag.before);
+});
+window.addEventListener("pointercancel", (ev) => {
+  if (!tabDrag || ev.pointerId !== tabDrag.pointer) return;
+  tabDragEnd();
+  tabDrag = null;
+});
+window.addEventListener("blur", () => { if (tabDrag) { tabDragEnd(); tabDrag = null; } });
+window.addEventListener("keydown", (ev) => {
+  // Esc gives a drag up, and is nobody else's key while one is under way.
+  if (ev.key !== "Escape" || !tabDrag || !tabDrag.active) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  tabDragGiveUp();
+}, true);
+tabsEl.addEventListener("scroll", () => { if (tabDrag && tabDrag.active) tabDragPlace(); });
+
+async function moveTab(id, before) {
+  // Move the tab of `id` to in front of the tab of `before` (null: to
+  // the end). Shown at once; the server's answer is the order that stays.
+  const from = sessionList.findIndex((s) => s.id === id);
+  if (from < 0 || before === id || tabMoveOff) return;
+  const rest = sessionList.filter((s) => s.id !== id);
+  const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
+  if (to < 0 || to === from) return; // the place is gone, or it is there already
+  rest.splice(to, 0, sessionList[from]);
+  const was = sessionList;
+  sessionList = rest;
+  // (An answer to a list request made before this is the order before it.)
+  const seq = ++sessionListSeq;
+  sessionListShown = seq;
+  renderTabs();
+  let why = "", notFound = false;
+  try {
+    const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + "/move" + authQuery(), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ before }),
+    });
+    if (res.ok) {
+      const list = await res.json();
+      if (seq >= sessionListShown && Array.isArray(list)) {
+        sessionList = list.filter((s) => s && s.id);
+        renderTabs();
+      }
+      return;
+    }
+    // 404, 409: the tabs are not the ones that were shown (one was closed
+    // meanwhile). Nothing to say: the row shows what there is.
+    notFound = res.status === 404;
+    if (res.status !== 404 && res.status !== 409) {
+      why =res.status === 503 ? "the server is starting or being updated (503)" : "the server answered " + res.status;
+    }
+  } catch (e) {
+    why = e && e.name === "AbortError" ? "the server did not answer" : "the server could not be reached";
+  }
+  if (why) applyErrorBar("Could not move the tab: " + why + ". The tabs are in the order they were.");
+  // Not moved: the order it was in — and then the one the server has (which
+  // cannot be asked for when the server cannot be reached).
+  if (sessionList === rest) {
+    sessionList = was;
+    sessionListShown = ++sessionListSeq;
+    renderTabs();
+  }
+  const answered = await refreshSessions();
+  // 404 for a tab the server still lists: a server that moves no tabs
+  // (one before BT-003 FR-60). Its tabs are not dragged from here on.
+  if (notFound && answered && sessionList.some((s) => s.id === id)) tabMoveOff = true;
+}
+
 tabsEl.addEventListener("click", (ev) => {
+  if (tabClickVoid) { tabClickVoid = false; return; }
   const tab = ev.target.closest(".tab");
   if (!tab) return;
   if (ev.target.closest(".tclose")) {
@@ -5003,6 +5223,14 @@ tabsEl.addEventListener("keydown", (ev) => {
   if (!ev.target.classList.contains("tab")) return;
   const tabs = Array.from(tabsEl.querySelectorAll(".tab"));
   const at = tabs.indexOf(ev.target);
+  if (ev.ctrlKey && ev.shiftKey && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+    // Ctrl+Shift+arrow moves the focused tab one place (Issue #168); the
+    // focus stays on it. At the end of the row there is nowhere to go.
+    ev.preventDefault();
+    if (ev.key === "ArrowLeft" && at > 0) moveTab(ev.target.dataset.id, tabs[at - 1].dataset.id);
+    else if (ev.key === "ArrowRight" && at < tabs.length - 1) moveTab(ev.target.dataset.id, at + 2 < tabs.length ? tabs[at + 2].dataset.id : null);
+    return;
+  }
   let to = -1;
   if (ev.key === "ArrowRight") to = (at + 1) % tabs.length;
   else if (ev.key === "ArrowLeft") to = (at - 1 + tabs.length) % tabs.length;
@@ -5023,15 +5251,16 @@ tabsEl.addEventListener("keydown", (ev) => {
   }
 });
 async function refreshSessions() {
+  // Resolves true when the tabs show the list this request was answered with.
   // Requests overlap (the poll, a close, a reopen) and their answers can
   // arrive out of order: an answer older than the one already shown is
   // dropped, or a tab closed in between would come back for a while.
   const seq = ++sessionListSeq;
   try {
     const res = await fetchWithin("/sessions" + authQuery());
-    if (!res.ok) return;
+    if (!res.ok) return false;
     const list = await res.json();
-    if (seq < sessionListShown) return;
+    if (seq < sessionListShown) return false;
     sessionListShown = seq;
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
     forgetScreens(new Set(sessionList.map((s) => s.id)));
@@ -5049,7 +5278,9 @@ async function refreshSessions() {
       updateTitle();
       updateControlStates();
     }
+    return true;
   } catch (e) {}
+  return false;
 }
 // Poll the session list so the tabs follow sessions created, exited or
 // closed elsewhere, and the cwd label follows `cd` in the shell even

@@ -209,6 +209,13 @@ struct Index {
     version: u32,
     /// `None`: there was no `sessions.json` to read.
     migrated_from: Option<V1Stamp>,
+    /// `sessions` is in the order of the tabs (BT-003 FR-62, Issue #168).
+    /// An index without it was written by a version that listed the
+    /// sessions by `created_at`, whatever their order here: it is read
+    /// in that order. Such a version skips this, and lists what this one
+    /// wrote by `created_at` again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tab_order: bool,
     sessions: Vec<IndexSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     past_sessions: Vec<IndexPast>,
@@ -810,6 +817,8 @@ pub struct SplitReading {
     /// One per session of the plan, in its order.
     pub on_disk: Vec<OnDisk>,
     pub migrated_from: Option<V1Stamp>,
+    /// The plan's sessions are in the order of the tabs (the index says so).
+    pub tab_order: bool,
     /// History files that were named and could not be used.
     pub problems: Vec<String>,
 }
@@ -903,7 +912,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             on_disk: Some(on_disk),
         });
     }
-    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, problems }))
+    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, problems }))
 }
 
 /// One open tab in a save: who it is, and what of its history the save
@@ -1716,7 +1725,7 @@ impl Writer {
         }
         sync_dir(&self.dir);
 
-        let index = Index { version: FORMAT, migrated_from: self.migrated_from.clone(), sessions, past_sessions };
+        let index = Index { version: FORMAT, migrated_from: self.migrated_from.clone(), tab_order: true, sessions, past_sessions };
         let mut text = serde_json::to_string_pretty(&index).expect("serialize the index");
         text.push('\n');
         saved.index_bytes = text.len() as u64;

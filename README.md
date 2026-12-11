@@ -17,6 +17,9 @@ directly. Humans can of course use it as a plain browser terminal too.
 - Sessions can be named: click the active tab (or press F2 on it) and type
   the name in the tab. A tab always shows the session's shell number
   (`shell-17`) first, and the name after it (`shell-17 · build box`).
+- Tabs can be put in any order: drag a tab along the row (or press
+  Ctrl+Shift+← / → on the focused tab). The order is kept by the server:
+  every page shows it, and it is still there after a restart or an update.
 - Sessions persist across server restarts: names, working directories and
   history are restored from `sessions.json` in the config directory, with a
   fresh shell per session.

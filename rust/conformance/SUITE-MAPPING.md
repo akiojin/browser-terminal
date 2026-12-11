@@ -285,6 +285,7 @@ Across harness files / against Rust unit tests:
 - Exit -> exit note + past session: P18, X01, A05, U12.
 - DELETE forgets a session: P19, X01.
 - Rename: P17, X01/X02 (status only).
+- Moving a tab (Issue #168; no Node counterpart): P23 (wire) vs `coordinator.rs moving_a_tab_*`, `server.rs a_tab_is_moved_with_post_sessions_id_move`; the index's `tab_order`: X01.
 - Audit line format (`AUDIT_LINE`): P22, A06, X06 (and X08/X09 exact lines); the same lines in `store.rs the_outcome_lines_are_the_node_servers`.
 - Resize reaches the shell: P10, U06. Japanese output: P11/P12 vs U03/U04 (wire vs rendered).
 - Reattach replay: P14 (wire) vs U07 (rendered).

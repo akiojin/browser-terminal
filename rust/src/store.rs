@@ -336,6 +336,10 @@ pub struct StoreReading {
     /// is unusable. It and its histories are set aside before the plan's
     /// sessions are written in their place.
     pub split_set_aside: bool,
+    /// The plan's sessions are in the order of the tabs (BT-003 FR-62).
+    /// Not so for a store written before tabs could be moved: its
+    /// sessions are listed as such a version listed them, by `created_at`.
+    pub tab_order: bool,
     /// History files the index names that could not be used.
     pub problems: Vec<String>,
 }
@@ -385,6 +389,7 @@ pub fn read_store(path: &Path) -> StoreReading {
         on_disk: read.on_disk,
         one: read.migrated_from,
         split_set_aside: false,
+        tab_order: read.tab_order,
         problems: read.problems,
     };
     let index_failure = |failure: IndexFailure| match failure {
@@ -450,6 +455,8 @@ fn read_one(path: &Path) -> StoreReading {
         on_disk: Vec::new(),
         one,
         split_set_aside: false,
+        // (A store of format 1 does not say the order of the tabs.)
+        tab_order: false,
         problems: Vec::new(),
     };
     match load_detailed(path) {

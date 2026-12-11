@@ -54,6 +54,10 @@ pub const SERVER_STOPPED_NOTE: &[u8] = b"\r\n\x1b[33m[session closed: server sto
 /// connection (BT-002 FR-32). A page that does not know it ignores it.
 pub const UPDATING_MSG: &str = r#"{"type":"updating"}"#;
 
+/// Sent to every attached page when a tab was moved (BT-003 FR-61): the
+/// page asks for the list again, and its tabs follow.
+pub const TABS_MOVED_MSG: &str = r#"{"type":"tabs_moved"}"#;
+
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
 
@@ -292,6 +296,17 @@ enum ClosedBy {
     Exit,
 }
 
+/// Why a tab was not moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveError {
+    /// The session to move has no tab (it was closed, or never was).
+    NoSuchTab,
+    /// The tab to move it in front of is not there (any more).
+    NoSuchPlace,
+    /// An update handover is under way: nothing is changed.
+    Updating,
+}
+
 /// Why a past session was not reopened.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReopenError {
@@ -452,6 +467,8 @@ pub enum Command {
     /// Remove a past session for good.
     DeletePast { id: String, reply: oneshot::Sender<bool> },
     Rename { id: String, name: Option<String>, reply: oneshot::Sender<Option<SessionInfo>> },
+    /// Move a tab to in front of another one (`None`: to the end).
+    MoveTab { id: String, before: Option<String>, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
     /// The executing half of the restore at start. `None`: persistence is
     /// off — nothing is restored, but the start is complete all the same.
     ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
@@ -1842,14 +1859,43 @@ impl Core {
         if self.refresh_cwds() {
             self.schedule_persist();
         }
-        let mut list: Vec<SessionInfo> = self.sessions.iter().map(Session::info).collect();
-        // Ordered by the created_at TEXT, as the Node server does
-        // (`a.created_at < b.created_at` in listSessions). That is not
-        // chronological across differing UTC offsets; it is kept on purpose
-        // so both servers list the same store in the same order. Changing
-        // it is a protocol change to make in both implementations at once.
-        list.sort_by(|a, b| a.created_at.cmp(&b.created_at)); // stable
-        list
+        // In the order of the tabs (BT-003 FR-59): the order the sessions
+        // are held in. A new tab is the last one; a tab is where it was
+        // moved to ([`Core::move_tab`]). (A store written before tabs
+        // could be moved is put in the order such a version listed it in —
+        // by `created_at` — when it is restored: FR-62.)
+        self.sessions.iter().map(Session::info).collect()
+    }
+
+    /// Move the tab of the session `id` to in front of the tab of
+    /// `before` — `None`: to the end (BT-003 FR-60). Only the order of
+    /// the tabs changes: no session, no shell and no history is touched.
+    /// Saved at once, and every attached page is told, so that the tabs of
+    /// another page follow. The answer is the list as it is then.
+    fn move_tab(&mut self, id: &str, before: Option<&str>) -> Result<Vec<SessionInfo>, MoveError> {
+        if !self.guard.accepts_work() {
+            // (The final save of a handover is what the next version
+            // reads — BT-004 FR-11: an order changed now would be lost.)
+            return Err(MoveError::Updating);
+        }
+        let from = self.sessions.iter().position(|s| s.id == id).ok_or(MoveError::NoSuchTab)?;
+        let before = match before {
+            Some(before) => Some(self.sessions.iter().position(|s| s.id == before).ok_or(MoveError::NoSuchPlace)?),
+            None => None,
+        };
+        // Where it is once it has been taken out of the row.
+        let to = match before {
+            Some(before) if before > from => before - 1,
+            Some(before) => before,
+            None => self.sessions.len() - 1,
+        };
+        if to != from {
+            let session = self.sessions.remove(from);
+            self.sessions.insert(to, session);
+            self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
+            self.persist_now();
+        }
+        Ok(self.list())
     }
 
     fn rename(&mut self, id: &str, name: Option<String>) -> Option<SessionInfo> {
@@ -1911,7 +1957,7 @@ impl Core {
             let plan = std::mem::take(&mut reading.plan);
             let planned = plan.sessions.len();
             let on_disk = std::mem::take(&mut reading.on_disk);
-            restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk));
+            restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk, reading.tab_order));
             report(self, store::restored_line(&reading, planned, restored));
             if let Some(line) = store::past_kept_line(self.past.len()) {
                 report(self, line);
@@ -1946,12 +1992,14 @@ impl Core {
     /// no shell and no marker. Returns how many sessions were recreated.
     #[cfg(test)]
     fn execute_restore(&mut self, plan: RestorePlan) -> usize {
-        self.execute_restore_from(plan, &[])
+        // (As a store that does not say the order of its tabs.)
+        self.execute_restore_from(plan, &[], false)
     }
 
     /// [`Core::execute_restore`]… `on_disk`: where the store holds each
     /// session of the plan (empty: nowhere that a save could add to).
-    fn execute_restore_from(&mut self, plan: RestorePlan, on_disk: &[OnDisk]) -> usize {
+    /// `tab_order`: the plan's sessions are in the order of the tabs.
+    fn execute_restore_from(&mut self, plan: RestorePlan, on_disk: &[OnDisk], tab_order: bool) -> usize {
         // The past sessions first: a label one of them holds must not be
         // generated for a new session (reopening gives it back), and its
         // id must not be issued again.
@@ -2010,6 +2058,14 @@ impl Core {
                 }
             }
         }
+        if !tab_order {
+            // A store written before tabs could be moved (BT-003 FR-62):
+            // such a version listed the sessions by the `created_at` TEXT,
+            // whatever their order in the store (not chronological across
+            // differing UTC offsets: it is what was shown). The tabs are
+            // where they were; from here on the order is the one held.
+            self.sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at)); // stable
+        }
         restored
     }
 
@@ -2061,6 +2117,9 @@ impl Core {
             }
             Command::Rename { id, name, reply } => {
                 let _ = reply.send(self.rename(&id, name));
+            }
+            Command::MoveTab { id, before, reply } => {
+                let _ = reply.send(self.move_tab(&id, before.as_deref()));
             }
             Command::ExecuteRestore { reading, reply } => {
                 let _ = reply.send(self.execute_startup_restore(reading));
@@ -2237,6 +2296,12 @@ impl Coordinator {
 
     pub async fn rename(&self, id: String, name: Option<String>) -> Option<SessionInfo> {
         self.ask(|reply| Command::Rename { id, name, reply }).await.flatten()
+    }
+
+    /// Move the tab of `id` to in front of the tab of `before` (`None`:
+    /// to the end). The answer is the list as it is then.
+    pub async fn move_tab(&self, id: String, before: Option<String>) -> Result<Vec<SessionInfo>, MoveError> {
+        self.ask(|reply| Command::MoveTab { id, before, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     /// Queue the restore at start and return at once; the receiver answers
@@ -2758,7 +2823,8 @@ mod tests {
             {"id":"bbbb2222","name":"shell-2","user_name":null,"cwd":null,"created_at":"2026-12-01T00:00:00.000+09:00","alive":true,"scrollback":"eQ=="}
         ]}"#;
         assert_eq!(rig.core.execute_restore(plan_restore(text).unwrap()), 2);
-        // Listed by creation time, not store order.
+        // Listed by creation time, not store order: a store of format 1
+        // does not say the order of the tabs (FR-62), and is read so.
         let list = rig.list();
         assert_eq!(list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["bbbb2222", "aaaa1111"]);
         assert_eq!(list[1].user_name.as_deref(), Some("build"));
@@ -4930,6 +4996,135 @@ mod tests {
         // The counter advanced for the named session too.
         let c = rig.attach_new();
         assert_eq!(rig.list().into_iter().find(|s| s.id == c.session()).unwrap().name, "shell-3");
+    }
+
+    // --- the order of the tabs (Issue #168, BT-003 FR-59..FR-62) ------------
+
+    fn ids(list: &[SessionInfo]) -> Vec<String> {
+        list.iter().map(|s| s.id.clone()).collect()
+    }
+
+    #[test]
+    fn moving_a_tab_changes_the_list_tells_every_page_and_touches_no_session() {
+        let mut rig = rig();
+        let mut a = rig.attach_new();
+        let mut b = rig.attach_new();
+        let mut c = rig.attach_new();
+        let (ia, ib, ic) = (a.session(), b.session(), c.session());
+        for client in [&mut a, &mut b, &mut c] {
+            client.drain();
+        }
+        assert_eq!(ids(&rig.list()), [ia.clone(), ib.clone(), ic.clone()], "a new tab is the last one");
+
+        // The last tab to the front: the answer is the list as it is now.
+        let moved = r#"{"type":"tabs_moved"}"#;
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ia)).unwrap()), [ic.clone(), ia.clone(), ib.clone()]);
+        assert_eq!(ids(&rig.list()), [ic.clone(), ia.clone(), ib.clone()]);
+        // Every page is told, whichever tab it shows.
+        for client in [&mut a, &mut b, &mut c] {
+            assert_eq!(client.drain(), [Outbound::Text(moved.into())]);
+        }
+        // Forward, to in front of a later tab; and to the end.
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ib)).unwrap()), [ia.clone(), ic.clone(), ib.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ia, None).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        for client in [&mut a, &mut b, &mut c] {
+            assert_eq!(client.drain().len(), 2);
+        }
+
+        // A move to where the tab is: nothing changes, nothing is said.
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ic)).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ic, Some(&ib)).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        assert_eq!(ids(&rig.core.move_tab(&ia, None).unwrap()), [ic.clone(), ib.clone(), ia.clone()]);
+        // A tab that is not there (closed meanwhile), as the one to move
+        // or as the place: refused, and nothing changes.
+        assert_eq!(rig.core.move_tab("nope", Some(&ia)).unwrap_err(), MoveError::NoSuchTab);
+        assert_eq!(rig.core.move_tab(&ia, Some("nope")).unwrap_err(), MoveError::NoSuchPlace);
+        assert_eq!(ids(&rig.list()), [ic.clone(), ib.clone(), ia.clone()]);
+        for client in [&mut a, &mut b, &mut c] {
+            assert_eq!(client.drain(), []);
+        }
+
+        // No session was touched: the three shells of the start, nothing
+        // sent to any of them, every page still attached to its own.
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 3);
+        for n in 0..3 {
+            assert_eq!(rig.ops(n, 0), []);
+        }
+        rig.output(0, b"for a");
+        assert_eq!(a.drain(), [Outbound::Binary(b"for a".to_vec())]);
+        assert!(rig.list().iter().all(|s| s.alive));
+        // A tab opened after a move is the last one.
+        let d = rig.attach_new();
+        assert_eq!(ids(&rig.list()), [ic, ib, ia, d.session()]);
+    }
+
+    #[test]
+    fn the_order_of_the_tabs_is_saved_at_once_and_a_restart_keeps_it() {
+        let p = Persisted::new();
+        let (ia, ib, ic);
+        {
+            let mut rig = p.started();
+            (ia, ib, ic) = (rig.attach_new().session(), rig.attach_new().session(), rig.attach_new().session());
+            rig.core.move_tab(&ic, Some(&ia)).unwrap();
+            // At once: no timer is waited for.
+            assert_eq!(p.saved().iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [ic.clone(), ia.clone(), ib.clone()]);
+        }
+        // The next start (a restart, or the version an update starts)
+        // reads the store: the tabs are in the order they were left in,
+        // though they were created in another.
+        let mut rig = p.started();
+        assert_eq!(ids(&rig.list()), [ic.clone(), ia.clone(), ib.clone()]);
+        rig.core.move_tab(&ib, Some(&ic)).unwrap();
+        p.disk.flush();
+        drop(rig);
+        assert_eq!(ids(&p.started().list()), [ib, ic, ia]);
+    }
+
+    #[test]
+    fn a_store_written_before_tabs_could_be_moved_is_listed_by_creation_time_as_it_was() {
+        // Such a version listed the sessions by `created_at`, whatever
+        // their order in the store: the tabs are where they were.
+        let p = Persisted::new();
+        let record = |id: &str, created_at: &str| store::Record { created_at: created_at.into(), ..stored_record(id, "shell-1", b"x\r\n") };
+        store::save_store(
+            &p.store(),
+            &[
+                record("cccc3333", "2026-12-03T00:00:00.000+09:00"),
+                record("aaaa1111", "2026-12-01T00:00:00.000+09:00"),
+                record("bbbb2222", "2026-12-02T00:00:00.000+09:00"),
+            ],
+        )
+        .unwrap();
+        {
+            let mut rig = p.started();
+            assert_eq!(ids(&rig.list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
+            // From here on the order is the one the tabs are given.
+            rig.core.move_tab("aaaa1111", None).unwrap();
+            p.disk.flush();
+        }
+        assert_eq!(ids(&p.started().list()), ["bbbb2222", "cccc3333", "aaaa1111"]);
+        p.disk.flush();
+        // The index says that its order is the order of the tabs. One that
+        // does not (such a version wrote it since) is listed as that
+        // version listed it.
+        let index = std::fs::read_to_string(p.index()).unwrap();
+        let said = "  \"tab_order\": true,\n";
+        assert!(index.contains(said), "{index}");
+        std::fs::write(p.index(), index.replace(said, "")).unwrap();
+        assert_eq!(ids(&p.started().list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
+    }
+
+    #[test]
+    fn a_tab_is_not_moved_while_an_update_is_handed_over() {
+        // The final save of a handover is what the next version reads
+        // (BT-004 FR-11): an order changed after it would be lost.
+        let mut rig = rig();
+        let a = rig.attach_new().session();
+        let b = rig.attach_new().session();
+        let (reply, _answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        assert_eq!(rig.core.move_tab(&b, Some(&a)).unwrap_err(), MoveError::Updating);
+        assert_eq!(ids(&rig.list()), [a, b]);
     }
 
     #[test]

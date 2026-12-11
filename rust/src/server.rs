@@ -3,7 +3,8 @@
 //! session state: they translate requests into coordinator commands.
 //!
 //! Routes: `GET /`, `GET /sessions`, `GET /version`, `DELETE /sessions/:id`,
-//! `PATCH /sessions/:id`, the `/ws` upgrade, the past-session routes
+//! `PATCH /sessions/:id`, `POST /sessions/:id/move` (BT-003 FR-60: the
+//! order of the tabs), the `/ws` upgrade, the past-session routes
 //! (BT-003 FR-30: `GET /past-sessions`, `POST /sessions/:id/close`,
 //! `POST /past-sessions/:id/reopen`, `DELETE /past-sessions/:id`, and
 //! FR-58: `GET /past-sessions/:id/preview` — an
@@ -22,7 +23,7 @@ use crate::resume::{valid_client_id, Parked, Registration, Resumable, Unacked};
 use std::collections::VecDeque;
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
-use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, Outbound, ReopenError};
+use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, MoveError, Outbound, ReopenError};
 use crate::perf::{perf_line, PerfLog, MAX_PERF_BODY_BYTES};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -494,6 +495,35 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             StatusCode::OK,
             &VersionInfo { name: "browser-terminal", version: state.version, pid: std::process::id() },
         );
+    }
+
+    // POST /sessions/:id/move — move a tab (BT-003 FR-60). The body is
+    // { before: string | null }: the id of the tab it comes in front of,
+    // or null (or nothing) for the end. Answers the list as it is then.
+    // 404: the session has no tab. 409: the tab named by `before` is not
+    // there — the tabs are not what the caller saw, and nothing is moved.
+    if method == Method::POST {
+        if let Some(id) = path_id(&path, "/sessions/", "/move") {
+            if !authed {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            if !state.ready() {
+                return not_ready();
+            }
+            let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+            let Some(body) = body.as_object() else { return empty(StatusCode::BAD_REQUEST) };
+            let before = match body.get("before") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return empty(StatusCode::BAD_REQUEST),
+            };
+            return match state.coordinator.move_tab(id, before).await {
+                Ok(list) => send_json(StatusCode::OK, &list),
+                Err(MoveError::NoSuchTab) => empty(StatusCode::NOT_FOUND),
+                Err(MoveError::NoSuchPlace) => send_json(StatusCode::CONFLICT, &json!({ "error": "the tab to move in front of is not there" })),
+                Err(MoveError::Updating) => updating(),
+            };
+        }
     }
 
     if let Some(id) = session_path_id(&path) {
@@ -2016,6 +2046,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tab_is_moved_with_post_sessions_id_move() {
+        // BT-003 FR-60.
+        let server = test_server(true, true).await;
+        assert_eq!(server.status("POST", "/sessions/abc/move", "", "{}").await, 401, "the token first");
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let info: Value = serde_json::from_str(&server.post("/api/sessions", "{}").await.1).unwrap();
+            ids.push(info["id"].as_str().unwrap().to_string());
+        }
+        let listed = |body: &str| -> Vec<String> {
+            let list: Value = serde_json::from_str(body).unwrap();
+            list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect()
+        };
+        let (a, b, c) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        assert_eq!(listed(&server.get("/sessions").await.1), [a.clone(), b.clone(), c.clone()]);
+
+        // In front of another tab: the answer is the list, as /sessions
+        // gives it from now on.
+        let (code, body) = server.post(&format!("/sessions/{c}/move"), &format!(r#"{{"before":"{a}"}}"#)).await;
+        assert_eq!((code, listed(&body)), (200, vec![c.clone(), a.clone(), b.clone()]));
+        assert_eq!(server.get("/sessions").await.1, body);
+        // To the end: null, or no body at all.
+        let (code, body) = server.post(&format!("/sessions/{c}/move"), r#"{"before":null}"#).await;
+        assert_eq!((code, listed(&body)), (200, vec![a.clone(), b.clone(), c.clone()]));
+        let (code, body) = server.post(&format!("/sessions/{a}/move"), "").await;
+        assert_eq!((code, listed(&body)), (200, vec![b.clone(), c.clone(), a.clone()]));
+
+        // A session without a tab; a place that is not there; a body
+        // that says neither. Nothing is moved.
+        assert_eq!(server.post("/sessions/nope/move", r#"{"before":null}"#).await.0, 404);
+        assert_eq!(server.post(&format!("/sessions/{a}/move"), r#"{"before":"nope"}"#).await.0, 409);
+        assert_eq!(server.post(&format!("/sessions/{a}/move"), r#"{"before":7}"#).await.0, 400);
+        assert_eq!(server.post(&format!("/sessions/{a}/move"), "[]").await.0, 400);
+        assert_eq!(server.post(&format!("/sessions/{a}/move"), "{").await.0, 400);
+        assert_eq!(listed(&server.get("/sessions").await.1), [b, c, a]);
+
+        // Not before the restore at start has been executed.
+        let starting = test_server(true, false).await;
+        assert_eq!(starting.post("/sessions/abc/move", "{}").await.0, 503);
+    }
+
+    #[tokio::test]
     async fn a_closed_tab_is_a_past_session_until_it_is_reopened_or_deleted() {
         let server = test_server(true, true).await;
         let auth = "Authorization: Bearer t\r
