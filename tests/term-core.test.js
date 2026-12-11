@@ -2736,5 +2736,36 @@ else {
      "- - - - - -", "keypad: the keys that are not the keypad's characters");
 }
 
+{
+  // The width of characters (BT-009 FR-27 item 9): what Unicode's East
+  // Asian Width says is wide or fullwidth takes two cells — emoji among
+  // them — and marks that combine take none.
+  const widths = (s) => { const t = new TermCore(40, 2); t.feed(s); return t.cx; };
+  const wide = { "watch": "\u231A", "check mark": "\u2705", "sparkles": "\u2728", "star": "\u2B50", "rocket": "\u{1F680}",
+                 "thumbs up": "\u{1F44D}", "melting face": "\u{1FAE0}", "yo-yo": "\u{1FA80}", "orange circle": "\u{1F7E0}",
+                 "mahjong": "\u{1F004}", "squared CL": "\u{1F191}", "skin tone": "\u{1F3FD}", "hiragana": "\u3042", "hangul": "\uD55C",
+                 "fullwidth A": "\uFF21", "CJK ext B": "\u{20000}" };
+  for (const name of Object.keys(wide)) eq(widths(wide[name]), 2, "width: " + name + " takes two cells");
+  const narrow = { "heart (text)": "\u2764", "sun (text)": "\u2600", "copyright": "\u00A9", "box drawing": "\u2500", "e acute": "\u00E9",
+                   "soft hyphen": "\u00AD", "thermometer (text)": "\u{1F321}", "regional indicator": "\u{1F1EF}", "halfwidth katakana": "\uFF76" };
+  for (const name of Object.keys(narrow)) eq(widths(narrow[name]), 1, "width: " + name + " takes one cell");
+  // Marks that combine, joiners and selectors take none: they belong to the cell before.
+  const t = new TermCore(40, 2);
+  t.feed("e\u0301a\u0E01\u0E31b\u2764\uFE0Fc\u1112\u1161\u11ABd\u200Be");
+  eq(t.cx, 10, "width: combining marks, a variation selector, Hangul vowels and finals, a zero width space take no cell");
+  eq(t.cell(0, 0).t + "|" + t.cell(2, 0).t + "|" + t.cell(4, 0).t + "|" + t.cell(6, 0).t, "e\u0301|\u0E01\u0E31|\u2764\uFE0F|\u1112\u1161\u11AB", "width: they are kept with the character before them");
+  // A sequence joined by ZWJ: each emoji in its own two cells, the joiner with the one before it
+  // (the count a program makes with wcwidth, so that what follows stays in its column).
+  const u = new TermCore(40, 2);
+  u.feed("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}x");
+  eq(u.cx, 7, "width: three joined emoji take six cells");
+  eq(u.cell(0, 0).t + "|" + u.cell(2, 0).t + "|" + u.cell(4, 0).t + "|" + u.cell(6, 0).t, "\u{1F468}\u200D|\u{1F469}\u200D|\u{1F467}|x", "width: the joiners stay with the emoji before them");
+  eq(u.lineText(0), "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}x", "width: the row's text is the sequence as it was written");
+  // A flag: two regional indicators, a cell each.
+  const v = new TermCore(40, 2);
+  v.feed("\u{1F1EF}\u{1F1F5}x");
+  eq(v.cx + "|" + v.lineText(0), "3|\u{1F1EF}\u{1F1F5}x", "width: a flag is two cells, and its text is whole");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
