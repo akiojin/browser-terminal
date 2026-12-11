@@ -90,7 +90,7 @@ const open = async (page) => {
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
   return info;
 };
-const colorOf = (page, text) => page.locator("#term .trow span", { hasText: new RegExp("^" + text + "$") }).first().evaluate((el) => getComputedStyle(el).color);
+const colorOf = (page, text) => page.locator("#term .trow span", { hasText: new RegExp("^" + text + " ?$") }).first().evaluate((el) => getComputedStyle(el).color);
 const looks = (page) => page.evaluate(() => ({
   theme: document.documentElement.dataset.theme || "",
   ground: getComputedStyle(document.getElementById("termwrap")).backgroundColor,
@@ -102,7 +102,7 @@ const looks = (page) => page.evaluate(() => ({
 }));
 
 test("the light theme changes the whole page and the terminal, and is kept by the browser", async ({ page }) => {
-  await open(page);
+  const info = await open(page);
   // As it always was: dark.
   const dark = await looks(page);
   expect([dark.theme, dark.ground, dark.text, dark.asked, dark.stored]).toEqual(["", "rgb(12, 15, 20)", "rgb(216, 222, 233)", "#0c0f14 #d8dee9", null]);
@@ -116,9 +116,9 @@ test("the light theme changes the whole page and the terminal, and is kept by th
   const light = await looks(page);
   expect([light.theme, light.ground, light.text, light.asked, light.stored]).toEqual(["light", "rgb(255, 255, 255)", "rgb(31, 35, 40)", "#ffffff #1f2328", "light"]);
   expect(light.header).not.toBe(dark.header);
-  expect(light.button).not.toBe(dark.button);
+  await expect.poll(async () => (await looks(page)).button, { message: "the buttons too (their colour moves over a moment)" }).not.toBe(dark.button);
   // The terminal's named colours are the light theme's; a colour a program chose by number 196 is its own.
-  expect(await colorOf(page, "red")).toBe("rgb(207, 34, 46)");
+  await expect.poll(() => colorOf(page, "red")).toBe("rgb(207, 34, 46)"); // (painted at the next frame)
   expect(await colorOf(page, "yellow")).toBe("rgb(125, 78, 0)");
   expect(await colorOf(page, "white")).toBe("rgb(140, 149, 159)");
   expect(await colorOf(page, "cube")).toBe("rgb(255, 0, 0)");
@@ -132,7 +132,7 @@ test("the light theme changes the whole page and the terminal, and is kept by th
   const pixel = await page.evaluate(() => { const cv = screenToCanvas(); const d = cv.getContext("2d").getImageData(cv.width - 3, cv.height - 3, 1, 1).data; return [d[0], d[1], d[2]]; });
   expect(pixel).toEqual([255, 255, 255]);
   // Opened again: light from the first paint on.
-  await page.reload();
+  await page.goto(`${base}/?token=${TOKEN}&session=${info.id}`); // (the page takes the token out of its address: opened anew, as a bookmark would)
   expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("light");
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
   expect((await looks(page)).ground).toBe("rgb(255, 255, 255)");
@@ -142,14 +142,14 @@ test("the light theme changes the whole page and the terminal, and is kept by th
   await page.locator('#setpanel [data-theme-pick="dark"]').click();
   const again = await looks(page);
   expect([again.theme, again.ground, again.asked, again.stored]).toEqual(["", "rgb(12, 15, 20)", "#0c0f14 #d8dee9", "dark"]);
-  expect(await colorOf(page, "red")).toBe("rgb(197, 15, 31)");
+  await expect.poll(() => colorOf(page, "red")).toBe("rgb(197, 15, 31)");
   // A click outside closes the panel.
   await page.locator("#termwrap").click({ position: { x: 300, y: 200 } });
   await expect(page.locator("#setpanel")).toBeHidden();
 });
 
 test("the text size changes the terminal's text only, the shell is told the new size, and the browser keeps it", async ({ page }) => {
-  await open(page);
+  const info = await open(page);
   const sizes = () => page.evaluate(() => ({ font: getComputedStyle(document.getElementById("term")).fontSize, cols: term.cols, rows: term.rows,
     button: getComputedStyle(document.getElementById("find")).fontSize, stored: localStorage.getItem("bt.fontSize") }));
   const usual = await sizes();
@@ -171,7 +171,7 @@ test("the text size changes the terminal's text only, the shell is told the new 
   await expect(page.locator("#fontnow")).toHaveText("20 px");
   await expect(page.locator("#fontup")).toBeDisabled();
   // Opened again: the size is the one chosen.
-  await page.reload();
+  await page.goto(`${base}/?token=${TOKEN}&session=${info.id}`); // (the page takes the token out of its address: opened anew, as a bookmark would)
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
   expect((await sizes()).font).toBe("20px");
   // Down to the smallest.
@@ -192,4 +192,41 @@ test("a value in the browser's storage that is no setting is the usual look", as
   await page.locator("#settings").click();
   await expect(page.locator('#setpanel [data-theme-pick="dark"]')).toHaveAttribute("aria-checked", "true");
   await expect(page.locator("#fontnow")).toHaveText("14 px");
+});
+
+test("in the light theme the dialogs, the menus and the search are light too", async ({ page }) => {
+  await page.addInitScript(() => { try { localStorage.setItem("bt.theme", "light"); } catch (e) { /* */ } });
+  await open(page);
+  // How light a colour is, 0 (black) to 1 (white); null: it has no colour of its own.
+  const lightness = (selector) => page.evaluate((selector) => {
+    const el = document.querySelector(selector);
+    const m = /rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)/.exec(getComputedStyle(el).backgroundColor);
+    return !m || m[4] === "0" ? null : (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255;
+  }, selector);
+  for (const selector of ["body", "header", "#termwrap", "#find", "#tabs .tab.active"]) expect(await lightness(selector), selector).toBeGreaterThan(0.8);
+  // The search.
+  await page.locator("#find").click();
+  await expect(page.locator("#findbar")).toBeVisible();
+  await page.locator("#findq").fill("READY");
+  expect(await lightness("#findbar")).toBeGreaterThan(0.8);
+  expect(await lightness("#findq")).toBeGreaterThan(0.8);
+  await page.screenshot({ path: test.info().outputPath("light-find.png") });
+  await page.keyboard.press("Escape");
+  // The menu of a tab, and the list of profiles.
+  await page.locator("#tabs .tab.active").click({ button: "right" });
+  await expect(page.locator("#tabmenu")).toBeVisible();
+  expect(await lightness("#tabmenu")).toBeGreaterThan(0.8);
+  await page.screenshot({ path: test.info().outputPath("light-tabmenu.png") });
+  await page.keyboard.press("Escape");
+  await page.locator("#newwith").click();
+  await expect(page.locator("#profmenu")).toBeVisible();
+  expect(await lightness("#profmenu")).toBeGreaterThan(0.8);
+  await page.keyboard.press("Escape");
+  // The past sessions: close the tab, open the dialog.
+  await page.locator("#tabs .tab.active .tclose").click();
+  await expect(page.locator("#past")).toBeVisible();
+  await page.locator("#past").click();
+  await expect(page.locator("#pastdlg")).toBeVisible();
+  expect(await lightness("#pastdlg")).toBeGreaterThan(0.8);
+  await page.screenshot({ path: test.info().outputPath("light-past.png") });
 });
