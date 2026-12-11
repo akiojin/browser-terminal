@@ -5155,6 +5155,7 @@ async function moveTab(id, before) {
   const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
   if (to < 0 || to === from) return; // the place is gone, or it is there already
   rest.splice(to, 0, sessionList[from]);
+  const was = sessionList;
   sessionList = rest;
   // (An answer to a list request made before this is the order before it.)
   const seq = ++sessionListSeq;
@@ -5183,7 +5184,13 @@ async function moveTab(id, before) {
     why = e && e.name === "AbortError" ? "the server did not answer" : "the server could not be reached";
   }
   if (why) applyErrorBar("Could not move the tab: " + why + ". The tabs are in the order they were.");
-  // Not moved: the order the server has.
+  // Not moved: the order it was in — and then the one the server has (which
+  // cannot be asked for when the server cannot be reached).
+  if (sessionList === rest) {
+    sessionList = was;
+    sessionListShown = ++sessionListSeq;
+    renderTabs();
+  }
   const answered = await refreshSessions();
   // 404 for a tab the server still lists: a server that moves no tabs
   // (one before BT-003 FR-60). Its tabs are not dragged from here on.
