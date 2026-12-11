@@ -216,7 +216,12 @@ test("concealed text is not seen but is still the row's text, and blinking text 
   const row = await page.evaluate(() => document.querySelectorAll("#term .trow")[0].textContent);
   expect(row.trimEnd()).toBe("seen hidden after blinks end");
   expect(await page.evaluate(() => term.screenText().split("\n")[0])).toBe("seen hidden after blinks end");
+  // A block element is drawn as a shape of its own: the shape blinks too.
+  await page.evaluate(() => { term.feed("\r\n\x1b[5m\u2588\x1b[0m\u2588"); requestRender(); });
+  const shapes = () => page.evaluate(() => Array.from(document.querySelectorAll("#term .trow")[1].querySelectorAll(".blkseg")).map((el) => getComputedStyle(el).animationName));
+  await expect.poll(shapes).toEqual(["tblink", "none"]);
   // With less motion asked for, nothing blinks.
   await page.emulateMedia({ reducedMotion: "reduce" });
   expect((await painted("blinks")).animation).toBe("none");
+  expect(await shapes()).toEqual(["none", "none"]);
 });
