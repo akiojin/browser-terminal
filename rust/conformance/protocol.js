@@ -16,7 +16,8 @@ const RESTORE_BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[
 const RESTORE_MARKER = RESTORE_BOUNDARY +
   '\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n';
 const HELLO_KEYS = ['type', 'id', 'name', 'user_name', 'machine', 'alive', 'restored', 'cwd', 'replay_bytes', 'replay_from', 'history_from', 'history_stopped'];
-const SESSION_KEYS = ['id', 'name', 'user_name', 'created_at', 'alive', 'cwd'];
+// (`unseen`, `bell`: what a tab nobody is looking at has to say — BT-003 FR-68.)
+const SESSION_KEYS = ['id', 'name', 'user_name', 'created_at', 'alive', 'cwd', 'unseen', 'bell'];
 // One audit log line: local RFC 3339 time, session label, origin, text.
 const AUDIT_LINE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\tsession=[^\t]+\tvia=(ws|api|server)\t[^\t\r\n]*$/;
 
