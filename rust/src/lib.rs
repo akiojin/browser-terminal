@@ -60,6 +60,7 @@ pub mod tabs;
 pub mod transcript;
 pub mod tray;
 pub mod update;
+pub mod width_table;
 
 /// The version `/version` reports: `Cargo.toml`'s, or the release
 /// candidate's whole version when the build was given one (`build.rs`).

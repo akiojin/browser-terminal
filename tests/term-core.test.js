@@ -2858,5 +2858,19 @@ else {
      "b,a,c,a,c,a,null", "tab search: the row below and above, round the ends");
 }
 
+// --- the server's tables of widths are the page's (Issue #179) --------------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const cBegin = html.indexOf("/* === TERM-CORE-BEGIN === */"), cEnd = html.indexOf("/* === TERM-CORE-END === */");
+  const { TC_WIDTH_ZERO, TC_WIDTH_WIDE } = new Function(html.slice(cBegin, cEnd) + "\nreturn { TC_WIDTH_ZERO, TC_WIDTH_WIDE };")();
+  const rust = fs.readFileSync(path.join(__dirname, "..", "rust", "src", "width_table.rs"), "utf8");
+  const table = (name) => {
+    const m = new RegExp("pub const " + name + ": &\\[\\(u32, u32\\)\\] = &\\[([^\\]]*)\\];").exec(rust);
+    return m ? (m[1].match(/0x[0-9a-f]+/g) || []).map((v) => parseInt(v, 16)) : null;
+  };
+  eq(JSON.stringify(table("ZERO")), JSON.stringify(Array.from(TC_WIDTH_ZERO)), "width tables: the server's table of the characters of no column is the page's");
+  eq(JSON.stringify(table("WIDE")), JSON.stringify(Array.from(TC_WIDTH_WIDE)), "width tables: the server's table of the wide characters is the page's");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
