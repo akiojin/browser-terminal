@@ -726,7 +726,15 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             if !state.ready() {
                 return not_ready();
             }
-            return history_text(&state, id).await;
+            // (`?tail=<bytes>`: the end of it only, for a page to read: Issue #183.)
+            let tail = match query_param(query, "tail") {
+                None => None,
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => Some(n.min(TAIL_BYTES_MAX)),
+                    _ => return empty(StatusCode::BAD_REQUEST),
+                },
+            };
+            return history_text(&state, id, tail).await;
         }
     }
 
@@ -935,14 +943,22 @@ fn attachment(name: &str) -> String {
 ///
 /// 404: no such session. 503: the store does not hold yet what memory
 /// has let go (a save is under way) — asked again, it will.
-async fn history_text(state: &AppState, id: String) -> Response {
+///
+/// With `tail` (`?tail=<bytes>`; Issue #183): the end of that text only —
+/// no more bytes than `tail`, from the start of a line (from the start of
+/// a character, when the last line alone is longer) — for a page that
+/// reads it. It is not a file to save, and `X-BT-History-Cut` says whether
+/// text in front of it was left out (`1`) or this is all there is (`0`).
+/// The history is read as for the whole text; what is kept is the end.
+async fn history_text(state: &AppState, id: String, tail: Option<usize>) -> Response {
     use crate::split::{read_whole, OlderError, Whole};
     for attempt in 0..20 {
         let Some(view) = state.coordinator.whole(id.clone()).await else { return empty(StatusCode::NOT_FOUND) };
         let name = history_file_name(&view.name);
         let (pieces, body) = tokio::sync::mpsc::channel::<Bytes>(4);
         // (Whether the answer began; if not, whether asking again helps.)
-        let (began, begun) = tokio::sync::oneshot::channel::<Result<(), bool>>();
+        // (Ok: whether text was left out in front — the end of a history only.)
+        let (began, begun) = tokio::sync::oneshot::channel::<Result<bool, bool>>();
         let session = id.clone();
         tokio::task::spawn_blocking(move || {
             let mut began = Some(began);
@@ -953,22 +969,43 @@ async fn history_text(state: &AppState, id: String) -> Response {
             sizes.sort_by_key(|&(at, _)| at);
             let mut plain = crate::plain::PlainHistory::new(sizes, view.size);
             let mut text = String::new();
+            let mut end = TextEnd::new(tail.unwrap_or(0));
             let read = read_whole(view.history.as_deref(), &session, (view.memory_from, &view.memory), |part| {
                 // (The first piece: the file and memory meet, and the
-                // answer is a 200.)
-                if let Some(began) = began.take() {
-                    let _ = began.send(Ok(()));
+                // answer is a 200. The end of a history is answered
+                // when all of it has been read.)
+                if tail.is_none() {
+                    if let Some(began) = began.take() {
+                        let _ = began.send(Ok(false));
+                    }
                 }
                 match part {
                     Whole::Bytes(at, bytes) => plain.feed(at, bytes, &mut text),
                     Whole::Gap(n) => plain.note(&format!("[browser-terminal: {n} bytes of output are not in the store here]"), &mut text),
                 }
+                if tail.is_some() {
+                    end.push(&mut text);
+                    // (Nobody waits for the answer any more — the page
+                    // closed its view: the history is read no further.)
+                    return !pieces.is_closed();
+                }
                 text.is_empty() || pieces.blocking_send(Bytes::from(std::mem::take(&mut text))).is_ok()
             });
             match read {
+                Ok(()) if tail.is_some() => {
+                    plain.finish(&mut text);
+                    end.push(&mut text);
+                    let (text, cut) = end.finish();
+                    if let Some(began) = began.take() {
+                        let _ = began.send(Ok(cut));
+                    }
+                    if !text.is_empty() {
+                        let _ = pieces.blocking_send(Bytes::from(text));
+                    }
+                }
                 Ok(()) => {
                     if let Some(began) = began.take() {
-                        let _ = began.send(Ok(())); // an empty history
+                        let _ = began.send(Ok(false)); // an empty history
                     }
                     plain.finish(&mut text);
                     if !text.is_empty() {
@@ -989,7 +1026,19 @@ async fn history_text(state: &AppState, id: String) -> Response {
             }
         });
         match begun.await {
-            Ok(Ok(())) => {
+            Ok(Ok(cut)) if tail.is_some() => {
+                return (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+                        (header::HeaderName::from_static("x-bt-history-cut"), if cut { "1" } else { "0" }.to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                    ],
+                    Body::new(PiecesBody(body)),
+                )
+                    .into_response();
+            }
+            Ok(Ok(_)) => {
                 return (
                     StatusCode::OK,
                     [
@@ -1007,6 +1056,65 @@ async fn history_text(state: &AppState, id: String) -> Response {
         }
     }
     (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response()
+}
+
+/// The most text `history.txt?tail=` gives.
+const TAIL_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+/// The end of a text that is made piece by piece: no more than `max`
+/// bytes of it are kept (and, while it is made, no more than twice that).
+struct TextEnd {
+    max: usize,
+    kept: String,
+    cut: bool,
+    /// Whether what is kept begins where a line begins (known where text
+    /// was let go: the byte in front of it was the end of a line).
+    at_line: bool,
+}
+
+impl TextEnd {
+    fn new(max: usize) -> Self {
+        TextEnd { max, kept: String::new(), cut: false, at_line: false }
+    }
+
+    /// The next piece (taken out of `text`).
+    fn push(&mut self, text: &mut String) {
+        self.kept.push_str(text);
+        text.clear();
+        if self.kept.len() > self.max.saturating_mul(2) {
+            self.trim();
+        }
+    }
+
+    /// Lets go of what is more than `max` bytes from the end (down to
+    /// the start of a character).
+    fn trim(&mut self) {
+        if self.kept.len() <= self.max {
+            return;
+        }
+        let mut from = self.kept.len() - self.max;
+        while !self.kept.is_char_boundary(from) {
+            from += 1;
+        }
+        // (`from` is 1 at the least: more than `max` is kept.)
+        self.at_line = self.kept.as_bytes()[from - 1] == b'\n';
+        self.kept.drain(..from);
+        self.cut = true;
+    }
+
+    /// The end, and whether text in front of it was left out. Cut text
+    /// begins where a line begins — unless what is kept is within one line.
+    fn finish(mut self) -> (String, bool) {
+        self.trim();
+        if self.cut && !self.at_line {
+            if let Some(at) = self.kept.find('\n') {
+                if at + 1 < self.kept.len() {
+                    self.kept.drain(..=at);
+                }
+            }
+        }
+        (self.kept, self.cut)
+    }
 }
 
 /// How much of a history one answer of `/sessions/<id>/history` holds
@@ -1472,6 +1580,44 @@ mod tests {
 
     /// The name a history is saved under is made of the tab's name: what
     /// a file name may not hold is left out, and it is never empty.
+    #[test]
+    fn the_end_of_a_text_is_kept_from_the_start_of_a_line() {
+        let end_of = |pieces: &[&str], max: usize| {
+            let mut end = TextEnd::new(max);
+            for piece in pieces {
+                let mut piece = piece.to_string();
+                end.push(&mut piece);
+                assert!(piece.is_empty());
+                assert!(end.kept.len() <= max * 2 + piece.len().max(8), "{} kept", end.kept.len());
+            }
+            end.finish()
+        };
+        // All of it fits: nothing is left out.
+        assert_eq!(end_of(&["one\n", "two\n"], 8), ("one\ntwo\n".to_string(), false));
+        assert_eq!(end_of(&[], 8), (String::new(), false));
+        // The cut falls inside a line: from the next line on.
+        assert_eq!(end_of(&["one\ntwo\nthree\n"], 8), ("three\n".to_string(), true));
+        assert_eq!(end_of(&["one\n", "two\n", "three\n", "four\n"], 8), ("four\n".to_string(), true));
+        // The cut falls where a line begins: that line is whole, and kept.
+        assert_eq!(end_of(&["one\ntwo\nthree\n"], 10), ("two\nthree\n".to_string(), true));
+        // …also when text was let go on the way (more than twice what is
+        // kept had come): the line the cut fell in front of is kept.
+        assert_eq!(end_of(&["junkjunk\none\ntwo\n"], 8), ("one\ntwo\n".to_string(), true));
+        assert_eq!(end_of(&["junkjunk\n", "one\ntwo\n"], 8), ("one\ntwo\n".to_string(), true));
+        assert_eq!(end_of(&["junkjunkjunk\n", "one\n", "two\n", "six\n"], 8), ("two\nsix\n".to_string(), true));
+        // (The cut falls inside the line "…jone": from the line after it.)
+        assert_eq!(end_of(&["junkjunkjunkjunkj", "one\ntwo\n"], 9), ("two\n".to_string(), true));
+        // One line longer than what is kept: its end, from a whole character.
+        assert_eq!(end_of(&["aaaaaaaaaaaaaaaaaaaa"], 8), ("aaaaaaaa".to_string(), true));
+        assert_eq!(end_of(&["ああああ"], 4), ("あ".to_string(), true));
+        assert_eq!(end_of(&["x\nあああああ\n"], 8), ("ああ\n".to_string(), true));
+        // Many pieces: only the end is held on the way.
+        let pieces: Vec<String> = (0..1000).map(|n| format!("line {n}\n")).collect();
+        let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let (text, cut) = end_of(&refs, 64);
+        assert!(cut && text.len() <= 64 && text.starts_with("line 99") && text.ends_with("line 999\n"), "{text:?}");
+    }
+
     #[test]
     fn a_history_is_saved_under_the_tabs_name() {
         assert_eq!(history_file_name("shell-1"), "shell-1-history.txt");

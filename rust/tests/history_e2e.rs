@@ -303,3 +303,41 @@ fn the_whole_history_is_downloaded_as_plain_text_under_the_tabs_name() {
     assert_eq!(get(port, "/sessions/nobody00/history.txt", Some(TOKEN)).unwrap().status, 404);
     assert_eq!(get(port, "/sessions/aaaa1111/history.txt", None).unwrap().status, 401);
 }
+
+/// The end of the history as text (`?tail=<bytes>`; Issue #183): no more
+/// than was asked for, from the start of a line, and the answer says
+/// whether there was more in front of it.
+#[test]
+fn the_end_of_the_history_is_given_as_text_from_the_start_of_a_line() {
+    let (_product, port, _all, _) = product_with_a_long_history("tail", "shell-1");
+    let text_of = |query: &str| {
+        let answer = get(port, &format!("/sessions/aaaa1111/history.txt?{query}token={TOKEN}"), None).expect("an answer");
+        assert_eq!(answer.status, 200, "{query}: {}", answer.head);
+        assert_eq!(answer.header("Content-Type").as_deref(), Some("text/plain; charset=utf-8"));
+        let cut = answer.header("X-BT-History-Cut");
+        let saved = answer.header("Content-Disposition");
+        (String::from_utf8(answer.body).expect("UTF-8"), cut, saved)
+    };
+    let (whole, cut, saved) = text_of("");
+    assert!(cut.is_none() && saved.is_some(), "the whole history is a file to save, as it was");
+    // The last 4096 bytes: less than that, by less than a line.
+    let (tail, cut, saved) = text_of("tail=4096&");
+    assert_eq!(cut.as_deref(), Some("1"));
+    assert!(saved.is_none(), "the end of a history is read by the page, not saved: {saved:?}");
+    assert!(tail.len() <= 4096 && tail.len() > 4096 - 80, "{} bytes", tail.len());
+    assert!(whole.ends_with(&tail), "{:?}", &tail[..80]);
+    assert_eq!(whole.as_bytes()[whole.len() - tail.len() - 1], b'\n', "it begins where a line begins");
+    assert!(tail.starts_with(|c: char| c.is_ascii_digit()), "{:?}", &tail[..40]);
+    // More than there is (the most that is given is 4 MiB): all of it, and it is not cut.
+    let (tail, cut, _) = text_of("tail=999999999&");
+    assert_eq!(cut.as_deref(), Some("0"));
+    assert_eq!(tail.len(), whole.len());
+    assert!(tail == whole);
+    // What is not a number of bytes.
+    for query in ["tail=abc&", "tail=&", "tail=-1&", "tail=0&"] {
+        let answer = get(port, &format!("/sessions/aaaa1111/history.txt?{query}token={TOKEN}"), None).expect("an answer");
+        assert_eq!(answer.status, 400, "{query}");
+    }
+    assert_eq!(get(port, "/sessions/nobody00/history.txt?tail=100", Some(TOKEN)).unwrap().status, 404);
+    assert_eq!(get(port, "/sessions/aaaa1111/history.txt?tail=100", None).unwrap().status, 401);
+}

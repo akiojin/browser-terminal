@@ -2858,6 +2858,121 @@ else {
      "b,a,c,a,c,a,null", "tab search: the row below and above, round the ends");
 }
 
+// --- Markdown, for the reading view (Issue #183; BT-009 FR-31) --------------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const { mdInline, mdBlocks, mdLinkOk } = new Function(html.slice(hBegin, hEnd) + "\nreturn { mdInline, mdBlocks, mdLinkOk };")();
+  // Review of PR #211: input that made the reading take a time that grew with the square of its length.
+  {
+    const timed = (f) => { const t0 = Date.now(); f(); return Date.now() - t0; };
+    const link = (s) => mdInline(s).filter((x) => x.t === "link").map((x) => x.href).join(" ");
+    eq(link("see https://a.test/x_(y)) and (https://b.test/q). https://c.test/(a)(b)!"), "https://a.test/x_(y) https://b.test/q https://c.test/(a)(b)", "md: the brackets of a URL (counted once)");
+    eq(link("https://a.test/" + ")".repeat(50)), "https://a.test/", "md: brackets after a URL are not of it");
+    const slow1 = timed(() => mdInline("https://a.test/" + ")".repeat(19000)));
+    eq(slow1 < 300, true, "md: a URL followed by many brackets is read in linear time (" + slow1 + " ms)");
+    const slow2 = timed(() => mdBlocks("```" + "a".repeat(120000) + "`"));
+    eq(slow2 < 300, true, "md: a long line that begins like a fence is read in linear time (" + slow2 + " ms)");
+    const kinds = (text) => mdBlocks(text).map((b) => b.t + (b.lang ? ":" + b.lang : "")).join(",");
+    eq(kinds("```js\nx\n```") + "|" + kinds("~~~ py extra words\nx\n~~~") + "|" + kinds("```\nx") + "|" + kinds("```a`b`\nx") + "|" + kinds("```  \nx\n```"),
+       "code:js|code:py|code|p|code", "md: what a fence is, as before");
+  }
+  // Review of PR #211: the end of a text that comes as pieces of bytes (a server that gives all of the history).
+  {
+    const { mdEndKeeper, mdAnchorIndex } = new Function(html.slice(hBegin, hEnd) + "\nreturn { mdEndKeeper, mdAnchorIndex };")();
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const endOf = (pieces, max) => { const k = mdEndKeeper(max); let most = 0; for (const p of pieces) { k.push(enc.encode(p)); most = Math.max(most, k.held()); } const e = k.finish(); return [dec.decode(e.bytes), e.cut, most]; };
+    eq(JSON.stringify(endOf(["one\n", "two\n"], 8).slice(0, 2)), JSON.stringify(["one\ntwo\n", false]), "md end: all of it fits");
+    eq(JSON.stringify(endOf([], 8).slice(0, 2)), JSON.stringify(["", false]), "md end: nothing");
+    eq(JSON.stringify(endOf(["one\ntwo\nthree\n"], 8).slice(0, 2)), JSON.stringify(["three\n", true]), "md end: the cut is inside a line");
+    eq(JSON.stringify(endOf(["one\ntwo\nthree\n"], 10).slice(0, 2)), JSON.stringify(["two\nthree\n", true]), "md end: the cut is where a line begins");
+    eq(JSON.stringify(endOf(["junkjunk\n", "one\n", "two\n"], 8).slice(0, 2)), JSON.stringify(["one\ntwo\n", true]), "md end: pieces were let go, the line is whole");
+    eq(JSON.stringify(endOf(["x\n\u3042\u3042\u3042\u3042\u3042\n"], 8).slice(0, 2)), JSON.stringify(["\u3042\u3042\n", true]), "md end: from a whole character");
+    // Bytes, not UTF-16 units: 3 000 lines of 99 Japanese characters are 894 000 bytes.
+    const jp = ("\u3042".repeat(99) + "\n").repeat(3000);
+    const cutJp = endOf([jp], 512 * 1024);
+    eq([cutJp[1], enc.encode(cutJp[0]).length <= 512 * 1024, cutJp[0].startsWith("\u3042".repeat(99) + "\n"), cutJp[0].length % 100].join(","), "true,true,true,0", "md end: counted in bytes, whole lines");
+    // No more is held than about twice what is kept, however much comes.
+    const many = Array.from({ length: 400 }, (_, i) => "line " + i + " " + "x".repeat(90) + "\n");
+    const held = endOf(many, 1000);
+    eq([held[1], held[2] <= 2200, held[0].endsWith("line 399 " + "x".repeat(90) + "\n"), held[0].startsWith("line ")].join(","), "true,true,true,true", "md end: what is held stays small (" + held[2] + ")");
+    // The block the view began in is found again after blocks in front were dropped.
+    eq([mdAnchorIndex(["a", "b", "c"], "b", 1), mdAnchorIndex(["b", "c", "d"], "b", 1), mdAnchorIndex(["x", "b", "y", "b", "z"], "b", 3), mdAnchorIndex(["x", "b", "y", "b", "z"], "b", 2), mdAnchorIndex(["b", "c"], "b", 0), mdAnchorIndex(["c", "d", "b"], "b", 0), mdAnchorIndex(["c"], "b", 1)].join(","),
+       "1,0,3,1,0,2,-1", "md: the block that was at the top is found again");
+  }
+  // What was understood, written short.
+  const inl = (nodes) => nodes.map((n) => n.t === "text" ? n.v : n.t === "code" ? "{" + n.v + "}"
+    : n.t === "strong" ? "<b>" + inl(n.c) + "</b>" : n.t === "em" ? "<i>" + inl(n.c) + "</i>" : n.t === "del" ? "<s>" + inl(n.c) + "</s>"
+    : n.t === "link" ? "<a " + n.href + ">" + inl(n.c) + "</a>" : "?" + n.t).join("");
+  const blk = (blocks) => blocks.map((b) => b.t === "h" ? "h" + b.n + ":" + inl(b.c)
+    : b.t === "p" ? (b.pre ? "pre:" : "p:") + b.lines.map((l) => (b.pre ? l : inl(l))).join("|")
+    : b.t === "code" ? "code(" + b.lang + "):" + b.text.replace(/\n/g, "\\n")
+    : b.t === "ul" ? "ul[" + b.items.map(blk).join(";") + "]"
+    : b.t === "ol" ? "ol" + b.start + "[" + b.items.map(blk).join(";") + "]"
+    : b.t === "quote" ? "quote[" + blk(b.c) + "]"
+    : b.t === "table" ? "table[" + b.head.map(inl).join("|") + ";" + b.align.join("") + ";" + b.rows.map((r) => r.map(inl).join("|")).join("/") + "]"
+    : b.t === "hr" ? "hr" : "?" + b.t).join(" ");
+  const I = (s) => inl(mdInline(s));
+  const B = (s) => blk(mdBlocks(s));
+
+  // In a line.
+  eq(I("plain text, 2 * 3 * 4 and a_b_c"), "plain text, 2 * 3 * 4 and a_b_c", "md inline: plain text; stars with spaces and underscores in words are themselves");
+  eq(I("a `code *x*` b ``with ` tick`` c"), "a {code *x*} b {with ` tick} c", "md inline: code, and nothing is looked for in it");
+  eq(I("**bold** and __bold__, *it* and _it_, ~~gone~~"), "<b>bold</b> and <b>bold</b>, <i>it</i> and <i>it</i>, <s>gone</s>", "md inline: strong, emphasis, struck");
+  eq(I("**bold with *it* in** it"), "<b>bold with <i>it</i> in</b> it", "md inline: one in another");
+  eq(I("**not closed and *nor this"), "**not closed and *nor this", "md inline: what is not closed is text");
+  eq(I("see [the docs](https://example.com/a?b=1) now"), "see <a https://example.com/a?b=1>the docs</a> now", "md inline: a link");
+  eq(I("[**bold** link](http://x.test)"), "<a http://x.test><b>bold</b> link</a>", "md inline: a link's text is read too");
+  eq(I("[bad](javascript:alert(1)) [file](file:///etc/passwd) [rel](../x)"), "[bad](javascript:alert(1)) [file](file:///etc/passwd) [rel](../x)", "md inline: only http and https are links");
+  eq(I("go to https://example.com/x_y(z), then http://a.test."), "go to <a https://example.com/x_y(z)>https://example.com/x_y(z)</a>, then <a http://a.test>http://a.test</a>.", "md inline: a bare address, without the stop after it");
+  eq(I("(https://example.com/a)"), "(<a https://example.com/a>https://example.com/a</a>)", "md inline: a bare address in brackets");
+  eq(I("\\*not it\\* and \\`not code\\` and a \\ alone"), "*not it* and `not code` and a \\ alone", "md inline: a backslash before a mark");
+  eq(I("<b>html</b> &amp; <script>x</script>"), "<b>html</b> &amp; <script>x</script>", "md inline: HTML is text");
+  ok(mdLinkOk("https://a.test/") && mdLinkOk("HTTP://A.TEST") && !mdLinkOk("javascript:x") && !mdLinkOk(" https://a.test") && !mdLinkOk("data:text/html,x") && !mdLinkOk("//a.test") && !mdLinkOk(""),
+     "md: which addresses may be links");
+
+  // Blocks.
+  eq(B("# One\n## Two ##\n###### Six\n####### seven\n#not"), "h1:One h2:Two h6:Six p:####### seven|#not", "md: headings");
+  eq(B("  ## Indented *heading*"), "h2:Indented <i>heading</i>", "md: a heading that is indented (an agent's output is)");
+  eq(B("one\ntwo\n\nthree"), "p:one|two p:three", "md: paragraphs keep their lines");
+  eq(B("  one\n  two"), "p:one|two", "md: prose loses its indent");
+  eq(B("total 8\ndrwxr-xr-x  2 me  staff   64 Jan  1 10:00 dir\n-rw-r--r--  1 me  staff  120 Jan  1 10:00 file"),
+     "pre:total 8|drwxr-xr-x  2 me  staff   64 Jan  1 10:00 dir|-rw-r--r--  1 me  staff  120 Jan  1 10:00 file", "md: lines set in columns stay as they are");
+  eq(B("```js\nconst a = 1;\n  # not a heading\n```\nafter"), "code(js):const a = 1;\\n  # not a heading p:after", "md: a fenced block");
+  eq(B("  ~~~\n  in\n    deeper\n  ~~~"), "code():in\\n  deeper", "md: a fence that is indented: its indent is taken off the lines");
+  eq(B("```\nnot closed\n\nstill code"), "code():not closed\\n\\nstill code", "md: a fence that is not closed runs to the end");
+  eq(B("````\n```\ninner\n```\n````"), "code():```\\ninner\\n```", "md: a longer fence holds a shorter one");
+  eq(B("- one\n- two\n  more of two\n- three"), "ul[p:one;p:two|more of two;p:three]", "md: a list");
+  eq(B("* a\n+ b\n\u2022 c"), "ul[p:a;p:b;p:c]", "md: the other bullets");
+  eq(B("1. one\n2. two\n\n7) seven"), "ol1[p:one;p:two] ol7[p:seven]", "md: numbered lists, and where they start");
+  eq(B("- one\n  - inner a\n  - inner b\n- two\n  1. first\n  2. second"), "ul[p:one ul[p:inner a;p:inner b];p:two ol1[p:first;p:second]]", "md: lists in lists");
+  eq(B("- item\n\n  its second paragraph\n\n- next\nnot in the list"), "ul[p:item p:its second paragraph;p:next] p:not in the list", "md: an item of two paragraphs, and the end of a list");
+  eq(B("- with code:\n  ```\n  x = 1\n  ```"), "ul[p:with code: code():x = 1]", "md: a fenced block in an item");
+  eq(B("- a\n1. b"), "ul[p:a] ol1[p:b]", "md: another kind of list is another list");
+  eq(B("-not a list\n2 * 3\n1.5 is a number"), "p:-not a list|2 * 3|1.5 is a number", "md: what only looks like an item");
+  eq(B("> quoted\n> **more**\n>\n> - item\nafter"), "quote[p:quoted|<b>more</b> ul[p:item]] p:after", "md: a quote, with blocks in it");
+  eq(B("---\n***\n_ _ _\n--\ntext\n---------------"), "hr hr hr p:--|text hr", "md: rules");
+  eq(B("| Name | Count |\n|:-----|------:|\n| `a` | 1 |\n| b | 2 |\nafter"), "table[Name|Count;lr;{a}|1/b|2] p:after", "md: a table, its alignment");
+  eq(B("a | b\n:-: | ---\n1 | 2\n3"), "table[a|b;c-;1|2] p:3", "md: a table without its outer bars; a line without a bar ends it");
+  eq(B("| a | b |\n|---|---|\n| only one |\n| x \\| y | z | extra |"), "table[a|b;--;only one|/x | y|z]", "md: rows are as wide as the head; a bar after a backslash is text");
+  eq(B("a | b\nno table"), "p:a | b|no table", "md: a bar alone makes no table");
+  // The tables an agent draws with lines (they are text in a terminal).
+  eq(B("\u250c\u2500\u2500\u2500\u252c\u2500\u2500\u2500\u2510\n\u2502 A \u2502 B \u2502\n\u251c\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2524\n\u2502 1 \u2502 2 \u2502\n\u251c\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2524\n\u2502 3 \u2502 long\u2502\n\u2502   \u2502 cell\u2502\n\u2514\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2518\nafter"),
+     "table[A|B;--;1|2/3|long cell] p:after", "md: a table drawn with lines; a cell over two lines is one cell");
+  eq(B("\u2502 just a bar"), "pre:\u2502 just a bar", "md: a line with a bar and no frame is no table");
+  eq(B("<div>html</div>\n<script>alert(1)</script>"), "p:<div>html</div>|<script>alert(1)</script>", "md: HTML is text");
+  eq(B(""), "", "md: nothing");
+  eq(B("\n\n  \n"), "", "md: blank lines only");
+  eq(B("text\r\n# crlf\r\n"), "p:text h1:crlf", "md: lines that end in CR LF");
+  // Long text is read in a time that grows with it (no pattern that goes back and back).
+  {
+    const big = ("word ".repeat(20) + "\n").repeat(5000) + "*".repeat(5000) + "\n" + "[".repeat(5000) + "\n" + "`".repeat(5001) + "\n" + "| ".repeat(5000);
+    const t0 = Date.now();
+    const blocks = mdBlocks(big);
+    ok(blocks.length >= 1 && Date.now() - t0 < 3000, "md: 500 KiB with hard lines is read in under 3 s (took " + (Date.now() - t0) + " ms)");
+  }
+}
+
 // --- the server's tables of widths are the page's (Issue #179) --------------
 {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");

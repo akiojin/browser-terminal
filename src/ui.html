@@ -358,6 +358,41 @@
   .prow .pdelete:hover, .prow .pdelete.armed { background: var(--danger-soft); border-color: var(--danger-soft-border); color: var(--err-text); }
   .pempty { color: var(--muted); padding: 14px 2px; }
   #termwrap { position: relative; flex: 1; overflow: hidden; background: var(--bg); cursor: text; }
+  /* The reading view (BT-009 FR-31): the tab's output as a document, over
+     the terminal (which stays as it is underneath). */
+  #mdview { --md-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; /* (the terminal's) */
+            position: absolute; inset: 0; z-index: 25; display: flex; flex-direction: column; background: var(--bg); color: var(--text); cursor: auto; }
+  #mdview[hidden] { display: none; }
+  #mdhead { flex: none; display: flex; align-items: center; gap: 8px; padding: 5px 12px; font-size: 12px; color: var(--muted);
+            border-bottom: 1px solid var(--border); background: var(--panel); }
+  #mdbody { flex: 1; overflow-y: auto; padding: 16px 24px 48px; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+            user-select: text; -webkit-user-select: text; overflow-wrap: anywhere; }
+  #mdbody:focus { outline: none; }
+  #mdbody > * { max-width: 920px; margin-left: auto; margin-right: auto; }
+  #mdbody h1, #mdbody h2, #mdbody h3, #mdbody h4, #mdbody h5, #mdbody h6 { margin-top: 1.3em; margin-bottom: 0.5em; line-height: 1.3; font-weight: 600; }
+  #mdbody h1 { font-size: 1.6em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+  #mdbody h2 { font-size: 1.35em; padding-bottom: 0.2em; border-bottom: 1px solid var(--border); }
+  #mdbody h3 { font-size: 1.15em; } #mdbody h4 { font-size: 1em; } #mdbody h5 { font-size: 0.92em; } #mdbody h6 { font-size: 0.88em; color: var(--muted); }
+  #mdbody p { margin-top: 0; margin-bottom: 0.8em; }
+  #mdbody .mdpre { margin-top: 0; margin-bottom: 0.8em; white-space: pre; overflow-x: auto; overflow-wrap: normal;
+                   font-family: var(--md-mono); font-size: var(--term-font, 14px); line-height: 1.4; }
+  #mdbody pre { margin-top: 0; margin-bottom: 0.9em; padding: 10px 12px; overflow-x: auto; overflow-wrap: normal; border-radius: 6px;
+                background: var(--panel); border: 1px solid var(--border); font-family: var(--md-mono); font-size: var(--term-font, 14px); line-height: 1.45; }
+  #mdbody code { font-family: var(--md-mono); font-size: 0.92em; }
+  #mdbody pre code { font-size: inherit; }
+  #mdbody :not(pre) > code { padding: 0.1em 0.35em; border-radius: 4px; background: var(--panel); border: 1px solid var(--border); }
+  #mdbody ul, #mdbody ol { margin-top: 0; margin-bottom: 0.8em; padding-left: 1.7em; }
+  #mdbody li > p, #mdbody li > ul, #mdbody li > ol, #mdbody li > .mdpre { margin-bottom: 0.25em; }
+  #mdbody blockquote { margin-top: 0; margin-bottom: 0.8em; padding: 0 0 0 12px; border-left: 3px solid var(--border); color: var(--muted); }
+  #mdbody blockquote > :last-child { margin-bottom: 0; }
+  #mdbody hr { height: 1px; border: 0; background: var(--border); margin-top: 1.2em; margin-bottom: 1.2em; }
+  #mdbody a { color: var(--accent); }
+  #mdbody .mdtable { margin-top: 0; margin-bottom: 0.9em; overflow-x: auto; }
+  #mdbody table { border-collapse: collapse; font-size: 0.95em; }
+  #mdbody th, #mdbody td { padding: 4px 10px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+  #mdbody th { background: var(--panel); font-weight: 600; }
+  #mdbody .mdnote { color: var(--muted); font-size: 12px; font-style: italic; margin-bottom: 1em; }
+  #readview[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
   #term { position: absolute; inset: 0; padding: 0.5em 0.6em; font-size: var(--term-font, 14px); line-height: 1.25;
           font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
           color: var(--term-fg);
@@ -567,7 +602,8 @@
     <button id="downloadhistory" hidden>Download history</button>
     <button id="shot" title="Copy the visible screen to the clipboard as a PNG image, to paste elsewhere">Screenshot</button>
     <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
-    <button id="settings" aria-haspopup="dialog" aria-expanded="false" title="Theme and text size">Settings</button>
+    <button id="readview" aria-pressed="false" title="Read this tab's output as a document: Markdown is drawn (headings, lists, tables, code). Press again, or Esc, for the terminal.">Read</button>
+<button id="settings" aria-haspopup="dialog" aria-expanded="false" title="Theme and text size">Settings</button>
   </div>
 </header>
 <div id="profmenu" role="menu" aria-label="Profiles" hidden></div>
@@ -615,6 +651,10 @@
 <div id="histbar" role="status"><span id="histtext"></span><button id="histclose" title="Close" aria-label="Close">×</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="term"></div>
+  <div id="mdview" hidden>
+    <div id="mdhead"><span id="mdstate" role="status"></span><span class="grow"></span><button id="mdback" type="button" title="Back to the terminal (Esc)">Terminal</button></div>
+    <div id="mdbody" tabindex="0" role="document" aria-label="The output of this tab, as a document"></div>
+  </div>
   <div id="sbtrack" hidden><div id="sbthumb"></div></div>
   <div id="findmarks" aria-hidden="true"></div>
   <div id="linkmarks" aria-hidden="true"></div>
@@ -3014,6 +3054,384 @@ function tabKeyTarget(ids, at, dir) {
   if (ids.length === 1) return null;
   return ids[(i + (dir < 0 ? ids.length - 1 : 1)) % ids.length];
 }
+// --- Markdown, for the reading view (BT-009 FR-31) --------------------------
+// The text of a terminal, read as Markdown: what an agent writes there.
+// Only what is on the lines is read — no HTML is understood, and nothing
+// here makes markup: the answer is a tree that the page turns into
+// elements, with the text put in as text.
+//
+// It differs from Markdown where a terminal's text does:
+// - the lines of a paragraph stay lines;
+// - text that is indented is not code (most output is indented), and a
+//   heading, a list, a table or a fence may be indented;
+// - lines that are set in columns (two spaces inside, a tab, a line
+//   drawn) stay as they are, to be shown in the terminal's own font;
+// - a table drawn with lines (as agents draw them) is a table.
+
+// May this address be a link? (http and https only.)
+function mdLinkOk(href) { return typeof href === "string" && /^https?:\/\/[^\s]+$/i.test(href); }
+const MD_INLINE_MAX = 20000; // a line longer than this is shown as it is
+// The marks in one line: [{t:"text",v} | {t:"code",v} | {t:"strong"|"em"|"del",c:[…]} | {t:"link",href,c:[…]}].
+function mdInline(src) {
+  const s = String(src);
+  const n = s.length;
+  if (n > MD_INLINE_MAX) return [{ t: "text", v: s }];
+  const out = [];
+  let text = "";
+  const flush = () => { if (text) { out.push({ t: "text", v: text }); text = ""; } };
+  const isWord = (ch) => ch !== undefined && /[0-9A-Za-zÀ-￿]/.test(ch);
+  const isSpace = (ch) => ch === " " || ch === "\t" || ch === " ";
+  // What was looked for to the end of the line and is not there (it is
+  // not looked for again: a line of marks is read once, not once a mark).
+  const none = {};
+  // Where `d` closes what was opened, from `from` on; -1: nowhere.
+  const closer = (d, from) => {
+    if (none[d]) return -1;
+    const one = d.length === 1 ? d : "";
+    for (let k = s.indexOf(d, from); k >= 0; k = s.indexOf(d, k + 1)) {
+      if (isSpace(s[k - 1])) continue;
+      if (one && (s[k + 1] === one || s[k - 1] === one)) continue; // (part of a double mark)
+      if (d[0] === "_" && isWord(s[k + d.length])) continue;       // (inside a word)
+      return k;
+    }
+    none[d] = true;
+    return -1;
+  };
+  let i = 0;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < n && /[\\`*_{}\[\]()#+\-.!~|>]/.test(s[i + 1])) { text += s[i + 1]; i += 2; continue; }
+    if (ch === "`") {
+      let run = 1;
+      while (s[i + run] === "`") run++;
+      const fence = s.slice(i, i + run);
+      let j = none["`" + run] ? -1 : s.indexOf(fence, i + run);
+      // (It closes with as many as opened it: no more.)
+      while (j >= 0 && s[j + run] === "`") { let k = j; while (s[k] === "`") k++; j = s.indexOf(fence, k); }
+      if (j >= 0) {
+        flush();
+        let v = s.slice(i + run, j);
+        if (v.length > 2 && v[0] === " " && v[v.length - 1] === " ") v = v.slice(1, -1);
+        out.push({ t: "code", v });
+        i = j + run;
+        continue;
+      }
+      none["`" + run] = true;
+      text += fence; i += run;
+      continue;
+    }
+    if (ch === "*" || ch === "_" || (ch === "~" && s[i + 1] === "~")) {
+      const d = ch === "~" ? "~~" : s[i + 1] === ch ? ch + ch : ch;
+      const after = s[i + d.length];
+      const opens = after !== undefined && !isSpace(after) && (ch !== "_" || !isWord(s[i - 1]));
+      const j = opens ? closer(d, i + d.length + 1) : -1;
+      if (j >= 0) {
+        flush();
+        out.push({ t: ch === "~" ? "del" : d.length === 2 ? "strong" : "em", c: mdInline(s.slice(i + d.length, j)) });
+        i = j + d.length;
+        continue;
+      }
+      text += d; i += d.length;
+      continue;
+    }
+    if (ch === "[" && !none["]("]) {
+      const close = s.indexOf("](", i + 1);
+      if (close < 0) none["]("] = true;
+      else {
+        // The address: to the bracket that closes it (brackets in it are counted).
+        let depth = 0, end = -1;
+        for (let k = close + 2; k < n; k++) {
+          const c = s[k];
+          if (c === "(") depth++;
+          else if (c === ")") { if (depth === 0) { end = k; break; } depth--; }
+          else if (isSpace(c)) break;
+        }
+        const label = s.slice(i + 1, close);
+        const href = end > 0 ? s.slice(close + 2, end) : "";
+        if (end > 0 && label && !label.includes("[") && mdLinkOk(href)) {
+          flush();
+          out.push({ t: "link", href, c: mdInline(label) });
+          i = end + 1;
+          continue;
+        }
+      }
+      text += ch; i++;
+      continue;
+    }
+    if ((ch === "h" || ch === "H") && !isWord(s[i - 1]) && /^https?:\/\//i.test(s.substr(i, 8))) {
+      let j = i;
+      while (j < n && !/[\s<>"'`]/.test(s[j])) j++;
+      // Not the stop after it, nor a bracket that was opened before it.
+      // (The brackets are counted once, and the end is found without
+      // making the text again for every character that is not of it.)
+      let open = 0, shut = 0;
+      for (let k = i; k < j; k++) { if (s[k] === "(") open++; else if (s[k] === ")") shut++; }
+      let end = j;
+      while (end > i) {
+        const last = s[end - 1];
+        if (/[.,;:!?*_~\]]/.test(last)) { end--; continue; }
+        if (last === ")" && shut > open) { shut--; end--; continue; }
+        break;
+      }
+      const href = s.slice(i, end);
+      if (mdLinkOk(href)) {
+        flush();
+        out.push({ t: "link", href, c: [{ t: "text", v: href }] });
+        i += href.length;
+        continue;
+      }
+    }
+    text += ch; i++;
+  }
+  flush();
+  return out;
+}
+function mdIndent(line) { let k = 0; while (k < line.length && (line[k] === " " || line[k] === "\t")) k++; return k; }
+// A line that opens a fenced block: three or more ` or ~, then the name
+// of a language, and no ` after them. [the line, the fence, the name], or
+// null. (Read by hand, in one pass: a pattern for it took a time that grew
+// with the square of a long line's length.)
+function mdFence(body) {
+  const ch = body[0];
+  if (ch !== "`" && ch !== "~") return null;
+  let k = 0;
+  while (body[k] === ch) k++;
+  if (k < 3 || body.indexOf("`", k) >= 0) return null;
+  let a = k;
+  while (body[a] === " " || body[a] === "\t") a++;
+  let b = a;
+  while (b < body.length && !/\s/.test(body[b])) b++;
+  return [body, body.slice(0, k), body.slice(a, b)];
+}
+// The end of a text that comes as pieces of bytes (UTF-8): no more than
+// `max` bytes of it, from the start of a line (of a character, when the
+// last line alone is longer) — and no more is held meanwhile than about
+// twice that. push(Uint8Array); finish() → { bytes, cut }.
+function mdEndKeeper(max) {
+  let chunks = [], total = 0, dropped = false, prev = -1; // prev: the byte in front of what is held
+  return {
+    push(chunk) {
+      if (chunk.length > max + 1) {
+        chunk = chunk.slice(chunk.length - max - 1);
+        chunks = []; total = 0; dropped = true; prev = -1;
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+      while (chunks.length > 1 && total - chunks[0].length >= max) {
+        const first = chunks.shift();
+        total -= first.length;
+        if (first.length) prev = first[first.length - 1];
+        dropped = true;
+      }
+    },
+    held() { return total; },
+    finish() {
+      const all = new Uint8Array(total);
+      let at = 0;
+      for (const c of chunks) { all.set(c, at); at += c.length; }
+      if (!dropped && total <= max) return { bytes: all, cut: false };
+      let from = Math.max(0, total - max);
+      const atLine = (from > 0 ? all[from - 1] : prev) === 10;
+      while (from < total && (all[from] & 0xc0) === 0x80) from++; // (to a whole character)
+      if (!atLine) {
+        const nl = all.indexOf(10, from);
+        if (nl >= 0 && nl + 1 < total) from = nl + 1;
+      }
+      return { bytes: all.subarray(from), cut: true };
+    },
+  };
+}
+// Where the block that was at the top of the reading view is, after the
+// text was read again: `keys` are the blocks now, `key` that block,
+// `was` its place before. Blocks in front may have been dropped (the
+// history's end moves on): the same block nearest in front of its old
+// place — or, with none there, the first one after it. -1: it is gone.
+function mdAnchorIndex(keys, key, was) {
+  let best = -1;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] !== key) continue;
+    if (i <= was) best = i;
+    else { if (best < 0) best = i; break; }
+  }
+  return best;
+}
+const MD_HEADING = /^(#{1,6})[ \t]+(\S.*)$/;
+const MD_RULE = /^([-*_])(?:[ \t]*\1){2,}$/;
+const MD_ITEM = /^([-*+•]|\d{1,9}[.)])[ \t]+(\S.*)$/;
+const MD_TABLE_SEP = /^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?$/;
+const MD_BOX_TOP = /^[┌╭┏╔][─━═┬┳╦╤┯]+[┐╮┓╗]$/;
+const MD_BOX_MID = /^[├┣╠╟┡╞][─━═┼╋╬╪┿╇╈╫]+[┤┫╣╢┩╡]$/;
+const MD_BOX_END = /^[└╰┗╚][─━═┴┻╩╧┷]+[┘╯┛╝]$/;
+const MD_BOX_ROW = /^[│┃║].*[│┃║]$/;
+const MD_DEPTH_MAX = 24; // blocks in blocks deeper than this are shown as text
+// The cells of a table's line ("| a | b |", "a | b"): a bar after a
+// backslash is a bar of the text.
+function mdCells(line) {
+  const cells = [];
+  let cell = "";
+  const s = line.trim();
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\" && s[i + 1] === "|") { cell += "|"; i++; }
+    else if (s[i] === "|") { cells.push(cell); cell = ""; }
+    else cell += s[i];
+  }
+  cells.push(cell);
+  if (s[0] === "|") cells.shift();
+  if (cells.length && s[s.length - 1] === "|" && s[s.length - 2] !== "\\") cells.pop();
+  return cells.map((c) => c.trim());
+}
+// A paragraph of these lines: prose (its marks are read; its indent is
+// dropped), or — set in columns — the lines as they are.
+function mdParagraph(lines) {
+  let min = Infinity;
+  for (const l of lines) min = Math.min(min, mdIndent(l));
+  const cut = lines.map((l) => l.slice(min));
+  const pre = cut.some((l) => /\S {2,}\S/.test(l) || l.includes("\t") || /[─-▟]/.test(l) || l[0] === " ");
+  return pre ? { t: "p", pre: true, lines: cut } : { t: "p", pre: false, lines: cut.map(mdInline) };
+}
+// The blocks of a text:
+//   {t:"h",n,c} {t:"p",pre,lines} {t:"code",lang,text} {t:"ul",items} {t:"ol",start,items}
+//   {t:"quote",c} {t:"table",head,align,rows} {t:"hr"}
+// (`c`, a cell, a line of prose: what mdInline gives. An item, a quote: blocks.)
+function mdBlocks(src) {
+  return mdBlockLines(String(src).replace(/\r\n?/g, "\n").split("\n").map((l) => l.trimEnd()), 0);
+}
+function mdBlockLines(lines, depth) {
+  const out = [];
+  let para = null;
+  const endPara = () => { if (para) { out.push(mdParagraph(para)); para = null; } };
+  if (depth > MD_DEPTH_MAX) {
+    const left = lines.filter((l) => l !== "");
+    return left.length ? [{ t: "p", pre: true, lines: left }] : [];
+  }
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line === "") { endPara(); i++; continue; }
+    const ind = mdIndent(line);
+    const body = line.slice(ind);
+    let m;
+    // A fenced block: to the fence that closes it, or to the end.
+    if ((m = mdFence(body))) {
+      endPara();
+      const fence = m[1], code = [];
+      i++;
+      while (i < lines.length) {
+        const l = lines[i], at = mdIndent(l), t = l.slice(at);
+        if (t.length >= fence.length && t[0] === fence[0] && /^(?:`+|~+)$/.test(t)) { i++; break; }
+        code.push(l.slice(Math.min(ind, at)));
+        i++;
+      }
+      out.push({ t: "code", lang: m[2] || "", text: code.join("\n") });
+      continue;
+    }
+    // A table drawn with lines: from its top to its bottom.
+    if (MD_BOX_TOP.test(body)) {
+      const groups = [[]];
+      let j = i + 1, closed = false;
+      for (; j < lines.length; j++) {
+        const t = lines[j].slice(mdIndent(lines[j]));
+        if (MD_BOX_ROW.test(t)) groups[groups.length - 1].push(t.slice(1, -1).split(/[│┃║]/).map((c) => c.trim()));
+        else if (MD_BOX_MID.test(t)) groups.push([]);
+        else { closed = MD_BOX_END.test(t); break; }
+      }
+      // (A row over several lines: its cells, joined.)
+      const rows = groups.filter((g) => g.length).map((g) => {
+        const width = Math.max(...g.map((r) => r.length));
+        const cells = [];
+        for (let c = 0; c < width; c++) cells.push(g.map((r) => r[c] || "").filter(Boolean).join(" "));
+        return cells;
+      });
+      if (closed && rows.length) {
+        endPara();
+        const width = rows[0].length;
+        const fit = (r) => { const cells = r.slice(0, width); while (cells.length < width) cells.push(""); return cells.map(mdInline); };
+        out.push({ t: "table", head: fit(rows[0]), align: rows[0].map(() => "-"), rows: rows.slice(1).map(fit) });
+        i = j + 1;
+        continue;
+      }
+    }
+    // A table: a line with a bar, and under it the line of dashes.
+    if (body.includes("|") && i + 1 < lines.length && lines[i + 1].includes("-")) {
+      const sep = lines[i + 1].trim();
+      const head = mdCells(body);
+      if (MD_TABLE_SEP.test(sep) && (sep.includes("|") || head.length === 1) && mdCells(sep).length === head.length) {
+        endPara();
+        const width = head.length;
+        const align = mdCells(sep).map((c) => (c[0] === ":" && c[c.length - 1] === ":" ? "c" : c[0] === ":" ? "l" : c[c.length - 1] === ":" ? "r" : "-"));
+        const rows = [];
+        i += 2;
+        while (i < lines.length && lines[i] !== "" && lines[i].includes("|")) {
+          const cells = mdCells(lines[i]).slice(0, width);
+          while (cells.length < width) cells.push("");
+          rows.push(cells.map(mdInline));
+          i++;
+        }
+        out.push({ t: "table", head: head.map(mdInline), align, rows });
+        continue;
+      }
+    }
+    if (body[0] === "#" && (m = MD_HEADING.exec(body))) {
+      endPara();
+      out.push({ t: "h", n: m[1].length, c: mdInline(m[2].replace(/[ \t]+#+$/, "")) });
+      i++;
+      continue;
+    }
+    if (MD_RULE.test(body)) { endPara(); out.push({ t: "hr" }); i++; continue; }
+    if (body[0] === ">") {
+      endPara();
+      const inner = [];
+      while (i < lines.length) {
+        const t = lines[i].slice(mdIndent(lines[i]));
+        if (t[0] !== ">") break;
+        inner.push(t.slice(t[1] === " " ? 2 : 1));
+        i++;
+      }
+      out.push({ t: "quote", c: mdBlockLines(inner, depth + 1) });
+      continue;
+    }
+    if ((m = MD_ITEM.exec(body))) {
+      endPara();
+      // The kind of the list: bullets, or numbers with this stop after them.
+      const kindOf = (mark) => (/\d/.test(mark[0]) ? mark[mark.length - 1] : "ul");
+      const kind = kindOf(m[1]);
+      const list = kind === "ul" ? { t: "ul", items: [] } : { t: "ol", start: parseInt(m[1], 10), items: [] };
+      for (;;) {
+        // (Blank lines between two items of the list.)
+        let j = i;
+        while (j < lines.length && lines[j] === "") j++;
+        if (j >= lines.length) break;
+        const at = mdIndent(lines[j]), t = lines[j].slice(at);
+        const mm = at === ind && !MD_RULE.test(t) ? MD_ITEM.exec(t) : null;
+        if (!mm || kindOf(mm[1]) !== kind) break;
+        // The item: its line, and the lines under it that are indented more.
+        const text = t.length - mm[2].length + ind; // (the column its text begins at)
+        const item = [mm[2]];
+        i = j + 1;
+        while (i < lines.length) {
+          if (lines[i] === "") {
+            let k = i;
+            while (k < lines.length && lines[k] === "") k++;
+            if (k >= lines.length || mdIndent(lines[k]) <= ind) break;
+            for (; i < k; i++) item.push("");
+            continue;
+          }
+          const li = mdIndent(lines[i]);
+          if (li <= ind) break;
+          item.push(lines[i].slice(Math.min(li, text)));
+          i++;
+        }
+        list.items.push(mdBlockLines(item, depth + 1));
+      }
+      out.push(list);
+      continue;
+    }
+    (para || (para = [])).push(line);
+    i++;
+  }
+  endPara();
+  return out;
+}
 /* === UI-HELPERS-END === */
 
 // --- token handling -------------------------------------------------------
@@ -3547,6 +3965,7 @@ function paintFind() {
   }
 }
 function openFind() {
+  if (mdOpen) closeReading(false); // (the search is over the terminal)
   if (!findOpen) {
     findOpen = true;
     findBar.hidden = false;
@@ -4320,6 +4739,7 @@ function flushOutput() {
       const s = takeOut(n);
       outScan.consume(s.length);
       const bells = term.bells;
+      mdDirty = true; // (the reading view asks for the text again)
       term.feed(s);
       if (term.bells !== bells) bellRang();
       if (perfAgg) perfAgg.noteFeed(s.length, utf8ByteLength(s));
@@ -7301,6 +7721,210 @@ async function downloadHistory() {
   a.remove();
 }
 downloadBtn.onclick = () => { downloadHistory(); ime.focus({ preventScroll: true }); };
+// --- the reading view (BT-009 FR-31) ----------------------------------------
+// The output of the tab as a document, over the terminal: the end of the
+// history as the server makes it into text (history.txt?tail=), read as
+// Markdown. The terminal stays attached underneath; while the view is
+// open nothing typed goes to the program. It follows the output: when
+// there has been some, the text is asked for again (no more often than
+// MD_REFRESH_MS), and the view stays at the end if it was there.
+const MD_TAIL_BYTES = 512 * 1024;
+const MD_REFRESH_MS = 2000;
+const MD_TICK_MS = 250;
+var mdOpen = false;      // (`var`: asked about by code that runs before this line)
+var mdDirty = false;     // output has arrived since the text was asked for
+const mdView = document.getElementById("mdview");
+const mdBody = document.getElementById("mdbody");
+const mdState = document.getElementById("mdstate");
+const readBtn = document.getElementById("readview");
+let mdFor = null;        // the session the view is of (undefined: none yet)
+let mdShown = null;      // what is drawn: the text and whether it was cut, as one string
+let mdBusy = null;       // the question in hand: an AbortController
+let mdAskedAt = 0;
+let mdTimer = null;
+// The tree of mdInline / mdBlocks as elements. Text goes in as text.
+function mdInlineInto(parent, nodes) {
+  for (const n of nodes) {
+    if (n.t === "text") { parent.appendChild(document.createTextNode(n.v)); continue; }
+    let el;
+    if (n.t === "code") { el = document.createElement("code"); el.textContent = n.v; }
+    else if (n.t === "link") {
+      el = document.createElement("a");
+      if (mdLinkOk(n.href)) { el.href = n.href; el.target = "_blank"; el.rel = "noopener noreferrer"; }
+      mdInlineInto(el, n.c);
+    } else { el = document.createElement(n.t === "strong" ? "strong" : n.t === "em" ? "em" : "del"); mdInlineInto(el, n.c); }
+    parent.appendChild(el);
+  }
+}
+function mdInto(parent, blocks) {
+  for (const b of blocks) {
+    let el;
+    if (b.t === "h") { el = document.createElement("h" + Math.min(6, Math.max(1, b.n | 0))); mdInlineInto(el, b.c); }
+    else if (b.t === "p" && b.pre) { el = document.createElement("div"); el.className = "mdpre"; el.textContent = b.lines.join("\n"); }
+    else if (b.t === "p") {
+      el = document.createElement("p");
+      b.lines.forEach((line, k) => { if (k) el.appendChild(document.createElement("br")); mdInlineInto(el, line); });
+    } else if (b.t === "code") {
+      el = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = b.text;
+      if (b.lang) el.dataset.lang = b.lang;
+      el.appendChild(code);
+    } else if (b.t === "ul" || b.t === "ol") {
+      el = document.createElement(b.t);
+      if (b.t === "ol" && b.start !== 1 && Number.isFinite(b.start)) el.start = b.start;
+      for (const item of b.items) { const li = document.createElement("li"); mdInto(li, item); el.appendChild(li); }
+    } else if (b.t === "quote") { el = document.createElement("blockquote"); mdInto(el, b.c); }
+    else if (b.t === "table") {
+      el = document.createElement("div");
+      el.className = "mdtable";
+      const table = document.createElement("table");
+      const side = (cell, k) => { const a = b.align[k]; if (a === "l" || a === "r" || a === "c") cell.style.textAlign = a === "l" ? "left" : a === "r" ? "right" : "center"; };
+      const row = (cells, tag) => {
+        const tr = document.createElement("tr");
+        cells.forEach((c, k) => { const cell = document.createElement(tag); side(cell, k); mdInlineInto(cell, c); tr.appendChild(cell); });
+        return tr;
+      };
+      const thead = document.createElement("thead");
+      thead.appendChild(row(b.head, "th"));
+      const tbody = document.createElement("tbody");
+      for (const r of b.rows) tbody.appendChild(row(r, "td"));
+      table.append(thead, tbody);
+      el.appendChild(table);
+    } else if (b.t === "hr") el = document.createElement("hr");
+    else continue;
+    parent.appendChild(el);
+  }
+}
+function mdNote(text) {
+  const el = document.createElement("div");
+  el.className = "mdnote";
+  el.textContent = text;
+  return el;
+}
+function mdPaint(text, cut) {
+  const shown = (cut ? "1" : "0") + text;
+  if (shown === mdShown) return;
+  // At the end (or nothing drawn yet): it stays at the end.
+  const atEnd = mdShown === null || mdBody.scrollHeight - mdBody.scrollTop - mdBody.clientHeight < 32;
+  const top = mdBody.scrollTop;
+  // Read in the middle: the block the view begins in, and how far into it.
+  // (When the history is longer than what is read, lines leave its front
+  // as output comes: the same offset would then show other text.)
+  const blockKey = (el) => el.tagName + "\n" + el.textContent;
+  let anchor = null;
+  if (!atEnd) {
+    const base = mdBody.getBoundingClientRect().top;
+    const kids = mdBody.children;
+    for (let i = 0; i < kids.length; i++) {
+      const r = kids[i].getBoundingClientRect();
+      if (r.bottom - base > 0.5) { anchor = { key: blockKey(kids[i]), index: i, into: base - r.top }; break; }
+    }
+  }
+  mdShown = shown;
+  const page = document.createDocumentFragment();
+  if (cut) page.appendChild(mdNote("Earlier output is not shown here: this is the end of the history (about " + Math.round(MD_TAIL_BYTES / 1024) + " KB). Download history has all of it."));
+  if (text.trim() === "") page.appendChild(mdNote("Nothing to read yet."));
+  else mdInto(page, mdBlocks(text));
+  mdBody.textContent = "";
+  mdBody.appendChild(page);
+  let to = atEnd ? mdBody.scrollHeight : top;
+  if (anchor) {
+    const kids = Array.from(mdBody.children);
+    const at = mdAnchorIndex(kids.map(blockKey), anchor.key, anchor.index);
+    if (at >= 0) to = mdBody.scrollTop + kids[at].getBoundingClientRect().top - mdBody.getBoundingClientRect().top + anchor.into;
+  }
+  mdBody.scrollTop = to;
+}
+async function mdLoad() {
+  if (!mdOpen || mdBusy) return;
+  const id = sessionId;
+  mdFor = id;
+  mdDirty = false;
+  mdAskedAt = Date.now();
+  if (!id) { mdShown = null; mdBody.textContent = ""; mdBody.appendChild(mdNote("No open session.")); mdState.textContent = "Reading view"; return; }
+  const ctl = mdBusy = new AbortController();
+  if (mdShown === null) mdState.textContent = "Reading view · loading…";
+  let status = 0, text = "", cut = false;
+  const wait = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS * 2);
+  try {
+    const res = await fetch("/sessions/" + encodeURIComponent(id) + "/history.txt" + authQuery() + "&tail=" + MD_TAIL_BYTES, { signal: ctl.signal, cache: "no-store" });
+    status = res.status;
+    if (res.ok) {
+      // A server that does not know `tail` gives all of the history: it
+      // is read as it comes, and only its end is held (in bytes, as the
+      // server counts them).
+      const keep = mdEndKeeper(MD_TAIL_BYTES);
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          keep.push(value);
+        }
+      } else keep.push(new Uint8Array(await res.arrayBuffer()));
+      const end = keep.finish();
+      text = new TextDecoder().decode(end.bytes);
+      cut = end.cut || res.headers.get("X-BT-History-Cut") === "1";
+    }
+  } catch (e) { status = 0; }
+  clearTimeout(wait);
+  if (mdBusy === ctl) mdBusy = null;
+  if (!mdOpen || id !== sessionId) return; // (the tick asks for the tab that is shown now)
+  if (status === 200) { mdPaint(text, cut); mdState.textContent = "Reading view · follows the output"; }
+  else {
+    mdDirty = true; // asked again at the next turn
+    mdState.textContent = "Reading view · " + (status === 404 ? "this tab has no history to read" : status === 503 ? "the server is not ready yet" : "the server did not answer") + (mdShown === null ? "" : " (showing what was read before)");
+  }
+}
+function mdTick() {
+  if (!mdOpen) return;
+  if (sessionId !== mdFor) {
+    // Another tab is shown: its text, from nothing.
+    if (mdBusy) { mdBusy.abort(); mdBusy = null; }
+    mdShown = null;
+    mdBody.textContent = "";
+    mdLoad();
+  } else if (mdDirty && !mdBusy && Date.now() - mdAskedAt >= MD_REFRESH_MS) mdLoad();
+}
+function openReading() {
+  if (mdOpen) return;
+  closeFind();
+  mdOpen = true;
+  mdFor = undefined;
+  mdShown = null;
+  mdBody.textContent = "";
+  mdView.hidden = false;
+  readBtn.setAttribute("aria-pressed", "true");
+  mdBody.focus({ preventScroll: true });
+  mdTick();
+  mdTimer = setInterval(mdTick, MD_TICK_MS);
+}
+function closeReading(refocus) {
+  if (!mdOpen) return;
+  mdOpen = false;
+  if (mdTimer) { clearInterval(mdTimer); mdTimer = null; }
+  if (mdBusy) { mdBusy.abort(); mdBusy = null; }
+  mdView.hidden = true;
+  mdBody.textContent = "";
+  mdShown = null;
+  readBtn.setAttribute("aria-pressed", "false");
+  if (refocus) ime.focus({ preventScroll: true });
+}
+readBtn.onclick = () => { if (mdOpen) closeReading(true); else openReading(); };
+document.getElementById("mdback").onclick = () => closeReading(true);
+mdView.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeReading(true); }
+});
+// The view lies over the terminal: what the mouse does on it is not the
+// terminal's (no selection of cells, no report to the program, no focus
+// taken to where typing goes).
+for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", "wheel", "touchstart", "touchmove", "touchend", "pointerdown", "pointerup", "copy", "paste"]) {
+  mdView.addEventListener(type, (e) => e.stopPropagation());
+}
+// While it is open, typing does not go to the program: whatever gives the
+// focus to where typing is taken, the view takes it back.
+ime.addEventListener("focus", () => { if (mdOpen) mdBody.focus({ preventScroll: true }); });
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss
   const s = cell.s;
   let fg = colorCss(s.fg, s.bold), bg = colorCss(s.bg, false);
