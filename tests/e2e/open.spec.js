@@ -61,8 +61,8 @@ const ids = async () => (await sessions()).map((s) => s.id).sort();
 const trayUrl = () => `${base}/?token=${TOKEN}`;
 const activeTab = (page) => page.locator("#tabs .tab.active");
 const settle = () => new Promise((r) => setTimeout(r, 1000));
-// The connection state: the dot's label ("connected — …", "no session — …").
-const status = (page) => page.locator("#dot");
+// The connection state: the live region ("connected — …", "no session — …").
+const status = (page) => page.locator("#connection");
 
 // The page as the tray opens it, in a tab of its own; resolves once the
 // page has said what it shows (a session, or that none is open).
@@ -71,7 +71,7 @@ async function openFromTray(context) {
   const asked = [];
   page.on("websocket", (ws) => asked.push(new URL(ws.url()).searchParams.get("session")));
   await page.goto(trayUrl());
-  await expect(status(page)).toHaveAttribute("aria-label", /^(connected|no session)/, { timeout: 20000 });
+  await expect(status(page)).toHaveText(/^(connected|no session)/, { timeout: 20000 });
   return { page, asked };
 }
 
@@ -83,7 +83,7 @@ test("with no session open, the page says so and starts none; + starts one", asy
   expect(await ids()).toEqual([]);
   for (let i = 0; i < 3; i++) {
     const { page, asked } = await openFromTray(context);
-    await expect(status(page)).toHaveAttribute("aria-label", /^no session/);
+    await expect(status(page)).toHaveText(/^no session/);
     await expect(page.locator("#term")).toContainText("No open session. Use + to start one");
     await expect(page.locator("#tabs .tab")).toHaveCount(0);
     await settle();
@@ -108,13 +108,13 @@ test("opened again and again, the page shows an open session and the sessions st
   await expect(first.locator("#tabs .tab")).toHaveCount(1);
   await first.locator("#new").click();
   await expect(first.locator("#tabs .tab")).toHaveCount(2);
-  await expect(status(first)).toHaveAttribute("aria-label", /^connected/);
+  await expect(status(first)).toHaveText(/^connected/);
   const before = await ids();
   expect(before.length).toBe(2);
 
   for (let i = 0; i < 4; i++) {
     const { page, asked } = await openFromTray(context);
-    await expect(status(page)).toHaveAttribute("aria-label", /^connected/);
+    await expect(status(page)).toHaveText(/^connected/);
     await expect(page.locator("#tabs .tab")).toHaveCount(2);
     await expect(activeTab(page)).toHaveCount(1);
     await settle();
@@ -128,7 +128,7 @@ test("opened again and again, the page shows an open session and the sessions st
   }
   // The page opened by its session's own address starts nothing either.
   await first.goto(`${trayUrl()}&session=${new URL(first.url()).searchParams.get("session")}`);
-  await expect(status(first)).toHaveAttribute("aria-label", /^connected/);
+  await expect(status(first)).toHaveText(/^connected/);
   await settle();
   expect(await ids()).toEqual(before);
 });
@@ -139,7 +139,7 @@ test("the session shown is the one this browser showed last", async ({ context }
   await expect(first.locator("#tabs .tab")).toHaveCount(1);
   await first.locator("#new").click();
   await expect(first.locator("#tabs .tab")).toHaveCount(2);
-  await expect(status(first)).toHaveAttribute("aria-label", /^connected/);
+  await expect(status(first)).toHaveText(/^connected/);
   const shown = (page) => new URL(page.url()).searchParams.get("session");
   const [older, newer] = (await sessions()).map((s) => s.id);
   await expect.poll(() => shown(first)).toBe(newer);
@@ -152,7 +152,7 @@ test("the session shown is the one this browser showed last", async ({ context }
   // …and after going to the older tab, that one.
   await first.locator("#tabs .tab").first().click();
   await expect.poll(() => shown(first)).toBe(older);
-  await expect(status(first)).toHaveAttribute("aria-label", /^connected/);
+  await expect(status(first)).toHaveText(/^connected/);
   opened = await openFromTray(context);
   await expect.poll(() => shown(opened.page)).toBe(older);
   await opened.page.close();
@@ -169,13 +169,13 @@ test("session=new in the address is an explicit request and starts one session, 
   const page = await context.newPage();
   await page.goto(`${trayUrl()}&session=new`);
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
-  await expect(status(page)).toHaveAttribute("aria-label", /^connected/);
+  await expect(status(page)).toHaveText(/^connected/);
   const before = await ids();
   expect(before.length).toBe(1);
   // The address no longer says "new": opened again, it shows the same session.
   expect(new URL(page.url()).searchParams.get("session")).toBe(before[0]);
   await page.goto(`${trayUrl()}&session=${before[0]}`);
-  await expect(status(page)).toHaveAttribute("aria-label", /^connected/);
+  await expect(status(page)).toHaveText(/^connected/);
   await settle();
   expect(await ids()).toEqual(before);
 });

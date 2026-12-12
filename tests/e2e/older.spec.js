@@ -436,6 +436,7 @@ test("the server says the place is not one it can begin at (409): the band offer
   expect((await state(page)).from).toBeNull();
   // Copy history says that there is older history, without a size.
   await page.evaluate(() => { window.__copied = []; Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t) => { window.__copied.push(t); } } }); });
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
   await expect(page.locator("#clipnote")).toContainText("older history, which is on the server and not loaded");
   // Pressed: the tab is attached again, and the places are the ones the

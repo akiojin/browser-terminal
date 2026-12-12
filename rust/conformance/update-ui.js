@@ -82,11 +82,11 @@ async function main() {
     await say(page, 'twoagain');
     const before = (await tabs(page)).map((t) => [t.id, t.text]);
 
-    // Everything the status dot says from here on.
+    // Everything the connection status announces from here on.
     await page.evaluate(() => {
       window.__said = [];
-      const dot = document.getElementById('dot');
-      new MutationObserver(() => window.__said.push(dot.title)).observe(dot, { attributes: true, attributeFilter: ['title'] });
+      const status = document.getElementById('connection');
+      new MutationObserver(() => window.__said.push(status.textContent)).observe(status, { childList: true });
     });
 
     // Apply, as the command line does: ask, then go on with the ticket.
@@ -105,9 +105,9 @@ async function main() {
       let version = null;
       try { version = (await api('GET', '/version')).json.version; } catch (_) { /* nobody answers right now */ }
       const back = await page.evaluate((id) =>
-        sessionId === id && ws && ws.readyState === 1 && !serverUpdating() && document.getElementById('dot').title.startsWith('connected'), second);
+        sessionId === id && ws && ws.readyState === 1 && !serverUpdating() && document.getElementById('connection').textContent.startsWith('connected'), second);
       if (version === serving && back) break;
-      check(Date.now() < deadline, `the page did not come back to ${second} on v${serving}; it says: ${JSON.stringify(await page.evaluate(() => [sessionId, document.getElementById('dot').title, window.__said]))}`);
+      check(Date.now() < deadline, `the page did not come back to ${second} on v${serving}; it says: ${JSON.stringify(await page.evaluate(() => [sessionId, document.getElementById('connection').textContent, window.__said]))}`);
       await sleep(200);
     }
 
