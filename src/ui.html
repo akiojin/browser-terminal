@@ -127,16 +127,10 @@
   #moremenu button::after { content: attr(data-key); color: var(--pop-muted); font-size: 12px; }
   #moremenu button:disabled::after { content: attr(data-reason); }
   @media (max-width: 350px) {
-    header #dot { display: none; }
     .tabrow { gap: 2px; padding: 0 3px; }
   }
-  header .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); display: inline-block;
-                flex: none; box-shadow: 0 0 0 3px rgba(138, 148, 163, 0.14); }
-  header .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.16); }
-  header .dot.off { background: var(--danger); box-shadow: 0 0 0 3px rgba(248, 81, 73, 0.16); }
-  #machine { font-size: 12px; font-weight: 600; color: var(--muted); max-width: 24ch;
-             overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
-  #machine:empty { display: none; }
+  /* Announce connection changes without taking up space in the tab row. */
+  #connection { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   button { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
            border: 1px solid var(--btn-border); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
            transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
@@ -604,10 +598,9 @@
 </style>
 </head>
 <body>
+<div id="connection" role="status">connecting…</div>
 <header>
   <div class="hrow tabrow">
-    <span id="dot" class="dot" role="img" aria-label="connecting" title="connecting"></span>
-    <span id="machine" title="This machine"></span>
     <div id="tabs" role="tablist" aria-label="Sessions"></div>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
     <button id="overflow" hidden title="All tabs" aria-label="All tabs" aria-haspopup="dialog">»</button>
@@ -2364,13 +2357,6 @@ function cwdBaseName(cwd) {
   const parts = c.split(/[\\/]/);
   return parts[parts.length - 1] || "";
 }
-function formatMachineLabel(machine) {
-  // Header text for the machine this server runs on (Issue #57): the
-  // configured machine_label, or the hostname the server resolved it
-  // to. Blank when the server reported none (older server), so the
-  // header simply omits it.
-  return typeof machine === "string" ? machine.trim() : "";
-}
 function sessionTabTitle(s) {
   // Browser tab title for a session (Issue #43). Every tab used to
   // read "browser-terminal — shell-N", indistinguishable in the tab
@@ -2381,8 +2367,7 @@ function sessionTabTitle(s) {
   // decision 2026-12-04, superseding Issue #57's prefix): leading
   // with the hostname made every tab truncate to the same string
   // and pushed the session name — the part a rename changes (Issue
-  // #63) — out of sight. The machine identity is shown in the
-  // header strip instead (see setMachine).
+  // #63) — out of sight.
   const label = (s && s.name) || "shell";
   const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
   if (user) return user + " · " + label;
@@ -4978,16 +4963,13 @@ function measure() {
 }
 
 // --- WebSocket --------------------------------------------------------------
-const dot = document.getElementById("dot");
-const machineEl = document.getElementById("machine");
+const connection = document.getElementById("connection");
 // The attached session's identity for the tab title (Issue #43):
 // label + user name + cwd, refreshed by the session hello, cwd
-// updates, renames and the session-list poll. The machine identity
-// (Issue #57) comes with the same hello and is shown in the header.
+// updates, renames and the session-list poll.
 let currentLabel = "";
 let currentUserName = null;
 let currentCwd = "";
-let currentMachine = "";
 // The bell of the tab this page shows (BT-009 FR-24): while the page is
 // not looked at — hidden, or its window not the one in front — the
 // browser's tab says so, until the page is looked at again. In front of
@@ -5013,11 +4995,6 @@ function updateTitle() {
   document.title = (titleBell ? TITLE_BELL : "") + (sessionId
     ? sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd })
     : "browser-terminal");
-}
-function setMachine(machine) {
-  currentMachine = typeof machine === "string" ? machine : "";
-  machineEl.textContent = formatMachineLabel(currentMachine);
-  machineEl.title = currentMachine ? "Machine: " + currentMachine : "";
 }
 function setCwd(cwd) {
   currentCwd = cwd || "";
@@ -5151,12 +5128,7 @@ function updateControlStates() {
   }
 }
 function setStatus(text, on) {
-  // The header shows the connection state as the dot's color only;
-  // the full text survives as the dot's tooltip / accessible label,
-  // and an exited shell is marked in its tab.
-  dot.className = "dot " + (on === true ? "on" : on === false ? "off" : "");
-  dot.title = text || "";
-  dot.setAttribute("aria-label", text || "");
+  connection.textContent = text || "";
   linkOn = on;
   const exited = on === true && /\(exited\)/.test(text || "");
   currentAlive = on === true && !exited;
@@ -5166,8 +5138,7 @@ function setStatus(text, on) {
 // `load` is the load in hand (null: none). It starts when a session is
 // asked for (the page opening, a tab chosen, a reconnect), moves through
 // connect → receive → draw as the hello, the replay and the reading of it
-// come, and ends when the screen is on show. The header's dot goes on
-// saying the state of the connection; this says where the screen is.
+// come, and ends when the screen is on show.
 const loadEl = document.getElementById("loading");
 const loadTitleEl = document.getElementById("loadtitle");
 const loadNoteEl = document.getElementById("loadnote");
@@ -5604,7 +5575,6 @@ function connect() {
           streamSession = numbered ? msg.id : null;
           currentLabel = msg.name || "";
           currentUserName = msg.user_name || null;
-          setMachine(msg.machine);
           setCwd(msg.cwd || "");
           updateTitle();
           if (!closeFailureText || lastErrorText !== closeFailureText) applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
@@ -7817,9 +7787,6 @@ function layoutHeader() {
   if (PANE) return;
   const width = clampActionWidth(desiredWidth);
   actionBar.style.width = width + "px";
-  const machineSpace = window.innerWidth - width - stripReserve;
-  machineEl.hidden = machineSpace < 60;
-  machineEl.style.maxWidth = "min(24ch, " + Math.max(0, machineSpace) + "px)";
   separator.setAttribute("aria-valuenow", String(Math.round(100 * (1 - width / window.innerWidth))));
   foldOrder.forEach((id, i) => {
     const folded = width < defaultWidth - i * iconWidth;

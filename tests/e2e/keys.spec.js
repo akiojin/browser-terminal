@@ -111,7 +111,7 @@ test("the history keys reach the program after tabs were chosen, opened, closed 
   // Another tab is opened, and the first one is chosen again.
   await page.locator("#new").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
   await first.click();
   await expect(first).toHaveClass(/active/);
   await expect.poll(() => allText(page)).toContain("READY");
@@ -191,8 +191,8 @@ test("the history keys reach the program after header buttons, a selection and a
 test("the history keys reach the program after the connection was made again", async ({ page }) => {
   await openWithReader(page);
   await page.evaluate(() => ws.close());
-  await expect(page.locator("#dot")).not.toHaveClass(/on/);
-  await expect(page.locator("#dot")).toHaveClass(/on/, { timeout: 20000 });
+  await expect(page.locator("#connection")).not.toHaveText(/^connected/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/, { timeout: 20000 });
   await expect.poll(() => allText(page)).toContain("READY");
   await page.waitForTimeout(1700);
   await historyKeysArrive(page, "after a reconnect");
@@ -226,7 +226,7 @@ test("the arrow keys and their kin reach the program with their modifiers", asyn
   // The page is the one it was: no key took the browser anywhere.
   expect(new URL(page.url()).origin).toBe(base);
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
   // Shift+PageUp is the view's, as before: nothing is sent.
   const before = (await got(page)).length;
   await page.keyboard.press("Shift+PageUp");

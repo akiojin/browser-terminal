@@ -117,7 +117,7 @@ test("going back to a tab shows its screen at once and never empties it", async 
   expect(seen.filter((f) => !f.first).length, "frames without the kept screen's text").toBe(0);
   expect(seen.filter((f) => f.second).length, "frames showing the other session").toBe(0);
   // The attach went through: the page is connected to the first session.
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
   await page.screenshot({ path: test.info().outputPath("after-switch.png") });
 });
 
@@ -175,7 +175,7 @@ test("a view scrolled up stays on its lines through a switch, new output and a s
   // Back: the same line at the top at once, and still after the replay.
   await page.locator("#tabs .tab").first().click();
   expect(await topLine()).toBe(top);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
   await page.waitForTimeout(800);
   expect(await topLine(), "after the replay").toBe(top);
 
@@ -379,7 +379,9 @@ test("there is no Rename button: the name is changed in the tab", async ({ page 
 
 test("the header folds actions in order and remembers a drag across reloads", async ({ page }) => {
   await open(page);
-  await expect(page.locator("#cwd, #chip")).toHaveCount(0);
+  await expect(page.locator("#dot, #machine, #cwd, #chip")).toHaveCount(0);
+  await expect(page.locator(".tabrow > :first-child")).toHaveId("tabs");
+  await expect(page.locator("#actions #past")).toHaveCount(0);
   const ids = ["split", "find", "alltabs", "paste", "settings"];
   const visible = () => page.locator("#actions button:visible").evaluateAll(bs => bs.map(b => b.id).sort());
   for (const id of [...ids, "more"]) {
@@ -427,9 +429,8 @@ test("overflow lists all sessions and keeps the chosen one in the strip", async 
   const first = page.locator("#tabs .tab").first();
   const id = await first.getAttribute("data-id");
   await expect(page.locator("#overflow")).toBeHidden();
-  // A long machine name and a configured profile must leave room for the active tab.
+  // The profile button must leave room for the active tab.
   await page.evaluate(() => {
-    setMachine("a-machine-with-a-very-long-name");
     document.getElementById("newwith").hidden = false;
   });
   await page.setViewportSize({ width: 561, height: 600 });

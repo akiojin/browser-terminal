@@ -739,7 +739,7 @@ const UI_CHECKS = [
       for (let i = 0; i < 2; i++) {
         const { other, asked } = await open();
         await other.waitForFunction(() => typeof sessionId !== 'undefined' && sessionId === null && ws === null &&
-          document.getElementById('dot').title.startsWith('no session'), null, { timeout: 15000 });
+          document.getElementById('connection').textContent.startsWith('no session'), null, { timeout: 15000 });
         assert(await waitRows(other, (r) => r.some((l) => l.startsWith('No open session.')), 5000), 'the screen says there is no open session');
         await sleep(2000);
         assertEq(asked, [], 'what the page asked the server for');

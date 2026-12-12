@@ -98,7 +98,7 @@ async function make(count) {
 async function open(page, id, count) {
   await page.goto(`${base}/?token=${TOKEN}&session=${id}`);
   await expect(page.locator("#tabs .tab")).toHaveCount(count);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
 }
 
 // Where to put the pointer to drop in front of the tab `id` (just right
@@ -157,7 +157,7 @@ test("a tab dragged along the row stays where it was dropped: in the page, on th
   // session it showed, over the connection it had.
   await expect(tab(page, a)).toHaveClass(/active/);
   await expect(page.locator("#renameinput")).toBeHidden();
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
   expect(sockets, "connections opened by the move").toBe(0);
   expect(await page.locator("#term").innerText()).toContain("same-shell-marker");
   expect((await sessions()).every((s) => s.alive)).toBe(true);
@@ -366,7 +366,7 @@ test("another page follows a move at once", async ({ page, context }) => {
   // (The list is asked for every 5 s; the other page does not wait for that.)
   await expect.poll(() => pageOrder(other), { timeout: 2500 }).toEqual([c, a, b]);
   await expect(tab(other, b)).toHaveClass(/active/);
-  await expect(other.locator("#dot")).toHaveClass(/on/);
+  await expect(other.locator("#connection")).toHaveText(/^connected/);
 });
 
 test("the keyboard moves the focused tab", async ({ page }) => {

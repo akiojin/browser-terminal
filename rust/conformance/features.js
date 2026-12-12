@@ -619,7 +619,7 @@ const BAD_SHELL_CHECKS = [
         // Opening the page asks for no session (Issue #111): with none
         // open it says so, and there is nothing to fail or to retry.
         await page.waitForFunction(() => typeof sessionId !== 'undefined' && sessionId === null && ws === null &&
-          document.getElementById('dot').title.startsWith('no session'), null, { timeout: 15000 });
+          document.getElementById('connection').textContent.startsWith('no session'), null, { timeout: 15000 });
         await sleep(6000);
         assertEq(sockets, 0, 'sockets opened by a page nobody asked a session of');
         const bar = () => page.evaluate(() => {
