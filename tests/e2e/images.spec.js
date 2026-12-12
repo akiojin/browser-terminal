@@ -1,4 +1,4 @@
-// Images (Issue #188; BT-003 FR-74, BT-009 FR-36): a program shows an
+// Images (Issue #188; BT-003 FR-80, BT-009 FR-45): a program shows an
 // image with iTerm2's inline image sequence; the server keeps the file
 // apart and the page draws it on the cells it takes.
 //
@@ -123,7 +123,7 @@ const images = (page) => page.evaluate(() => Array.from(document.querySelectorAl
   return { id: el.dataset.image, gone: el.classList.contains("gone"), drawn: !!img && img.complete && img.naturalWidth, natural: img ? img.naturalWidth + "x" + img.naturalHeight : "",
            x: Math.round(box.left - wrap.left), y: Math.round(box.top - wrap.top), w: Math.round(box.width), h: Math.round(box.height) };
 }));
-const cell = (page) => page.evaluate(() => { const r = document.querySelector("#term .trow").getBoundingClientRect(); return { h: r.height }; });
+const cell = (page) => page.evaluate(() => { const r = document.querySelector("#term .trow").getBoundingClientRect(); return { h: r.height, w: charW }; }); // (charW: the page's own width of a cell)
 
 test("an image a program shows is drawn on its cells, kept apart from the history, and there again after a reload", async ({ page }) => {
   const info = await (await api("POST", "/api/sessions", { profile: "shower" })).json();
@@ -184,9 +184,11 @@ test("a size asked for in cells is taken; what is not an image is not shown, and
   await expect.poll(() => allText(page), { timeout: 20000 }).toContain("WIDE");
   await expect.poll(async () => (await images(page)).length, { timeout: 20000 }).toBe(1);
   const [im] = await images(page);
-  const { h } = await cell(page);
+  const { h, w } = await cell(page);
   expect(im.h).toBe(Math.round(2 * h));
-  expect(Math.abs(im.w / im.h - 10 * (im.w / 10) / (2 * h))).toBeLessThan(0.01);
+  // (Ten cells wide, by the width of a cell — not by the image's own width.)
+  expect(w).toBeGreaterThan(0);
+  expect(Math.abs(im.w - 10 * w)).toBeLessThan(1);
   expect(await page.locator("#termimages .timg").first().getAttribute("class")).toContain("fill");
   // An SVG is not shown.
   await key(page, "s");

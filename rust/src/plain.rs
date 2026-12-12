@@ -87,20 +87,25 @@ struct Row {
     wrapped: bool,
     /// Characters without a width, each behind the cell it joins.
     joined: Vec<(usize, char)>,
+    /// The images that begin in the row, in words (BT-003 FR-80), each
+    /// in front of the cell it begins at. They take no cell: the text
+    /// that is there stays (a page draws an image under the text).
+    images: Vec<(usize, String)>,
 }
 
 impl Row {
     fn new(cols: usize) -> Row {
-        Row { cells: vec![UNSET; cols], wrapped: false, joined: Vec::new() }
+        Row { cells: vec![UNSET; cols], wrapped: false, joined: Vec::new(), images: Vec::new() }
     }
 
     fn blank(&self) -> bool {
-        self.cells.iter().all(|&c| c == UNSET)
+        self.images.is_empty() && self.cells.iter().all(|&c| c == UNSET)
     }
 
     fn clear(&mut self) {
         self.cells.fill(UNSET);
         self.joined.clear();
+        self.images.clear();
         self.wrapped = false;
     }
 
@@ -121,13 +126,19 @@ impl Row {
         self.joined.retain(|&(at, _)| at < from || at >= to);
     }
 
+
     /// The row's text: up to its last written cell — and, where the line
     /// ends in this row, without the blanks at its end (a console pads
     /// rows with them, and erases with them).
     fn text(&self, out: &mut String) {
         let ends = |c: char| c == UNSET || (c == ' ' && !self.wrapped);
         let len = self.cells.iter().rposition(|&c| !ends(c)).map_or(0, |last| last + 1);
+        // (Up to an image that begins behind the text: the blanks in front of it are kept.)
+        let len = self.images.iter().map(|&(at, _)| at.min(self.cells.len())).fold(len, usize::max);
         for (at, &c) in self.cells[..len].iter().enumerate() {
+            for (_, said) in self.images.iter().filter(|(cell, _)| *cell == at) {
+                out.push_str(said);
+            }
             match c {
                 SECOND => {}
                 UNSET => out.push(' '),
@@ -136,6 +147,9 @@ impl Row {
             if !self.joined.is_empty() {
                 out.extend(self.joined.iter().filter(|&&(cell, _)| cell == at).map(|&(_, c)| c));
             }
+        }
+        for (_, said) in self.images.iter().filter(|(cell, _)| *cell >= len) {
+            out.push_str(said);
         }
     }
 }
@@ -419,7 +433,7 @@ impl PlainText {
         self.screen[at].clear();
     }
 
-    /// An OSC ended. An image's reference (BT-003 FR-74) is said in
+    /// An OSC ended. An image's reference (BT-003 FR-80) is said in
     /// words, where the image is: `[image 640x480]`. Every other OSC is
     /// nothing in the text.
     fn osc(&mut self, out: &mut String) {
@@ -427,8 +441,13 @@ impl PlainText {
         if self.alt {
             return;
         }
-        for c in said.iter().flat_map(|s| s.chars()) {
-            self.put(c, out);
+        // (The words take no cell and move nothing: what the row holds,
+        // and what is written over the image later, stays.)
+        if let Some(said) = said {
+            let _ = out;
+            let at = if self.wrap_next { self.cols } else { self.col };
+            self.screen[self.row].images.push((at, said));
+            self.cleared = 0;
         }
     }
 
@@ -695,13 +714,19 @@ mod tests {
 
     #[test]
     fn an_image_is_said_in_words_where_it_is() {
-        // BT-003 FR-74: the reference the server leaves for an image.
+        // BT-003 FR-80: the reference the server leaves for an image.
         same_in_any_pieces(b"plot: \x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\r\nnext\r\n", "plot: [image 640x480]\nnext\n");
         same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b\\b\r\n", "a[image 2x3]b\n");
         // One that could not be shown, other OSCs, and what only looks like one: nothing.
         same_in_any_pieces(b"a\x1b]7373;bt;image;0;big\x07b\x1b]0;title\x07c\x1b]7373;bt;image;1;x;2\x07d\x1b]7373;bt;image;1;640\x07e\r\n", "abcde\n");
         // In the alternate screen nothing is text.
         same_in_any_pieces(b"m\x1b[?1049h\x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\x1b[?1049l\r\n", "m\n");
+        // (PR #220, review.) The words take no cell: text that is there stays, and so does text written after.
+        same_in_any_pieces(b"ABCDEF\r\x1b]7373;bt;image;3;1;1;auto;auto;1;1\x07\r\nnext\r\n", "[image 1x1]ABCDEF\nnext\n");
+        same_in_any_pieces(b"\x1b]7373;bt;image;3;1;1;auto;auto;1;1\x07\rABC\r\n", "[image 1x1]ABC\n");
+        same_in_any_pieces(b"AB  \x1b]7373;bt;image;3;9;9;auto;auto;1;0\x07\r\n", "AB  [image 9x9]\n");
+        // A part of the row erased: they stay (as the image does on a page).
+        same_in_any_pieces(b"AB\x1b]7373;bt;image;3;9;9;auto;auto;1;0\x07\x1b[1D\x1b[K\r\n", "A [image 9x9]\n");
     }
 
     /// Whatever the pieces: one byte at a time is the same text.

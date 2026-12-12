@@ -3081,7 +3081,7 @@ else {
   eq([h.osc52Said(1), h.osc52Said(1234), h.osc52Said(0)].join("|"), "A program copied 1 character to the clipboard.|A program copied 1,234 characters to the clipboard.|A program copied 0 characters to the clipboard.", "osc52: what is said when it was done");
 }
 
-// --- images: iTerm2's inline images, by the server's reference (Issue #188; BT-009 FR-36) ---
+// --- images: iTerm2's inline images, by the server's reference (Issue #188; BT-009 FR-45) ---
 {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
   const cBegin = html.indexOf("/* === TERM-CORE-BEGIN === */"), cEnd = html.indexOf("/* === TERM-CORE-END === */");
@@ -3122,6 +3122,24 @@ else {
     eq(shown(t, 22 ), "[[8,1,10,5]]", "image: it is where its row is now");
     t.feed("\r\n".repeat(30));
     eq(shown(t, 22), "[[8,1,10,5]]", "image: in the history it is still on its row");
+  }
+  {
+    // (PR #220, review.) While the alternate screen is shown, an image of the history
+    // that reaches down onto the screen is not drawn there; back on the main screen it is.
+    const t = mk();
+    t.feed("\x1b[23;1Hx" + ref(8, 100, 100));
+    const im = t.imagesAt(22)[0];
+    eq([t.scrollback.length, t.imageHidden(22, im)].join(","), "3,false", "image: on the main screen it is drawn");
+    t.feed("\r\n".repeat(21));
+    const sb = t.scrollback.length; // (the image's row is the last but one of the history: 4 of its 5 rows are on the screen)
+    eq([sb, shown(t, 22), t.imageHidden(22, im)].join(" "), "24 [[8,1,10,5]] false", "image: partly in the history, on the main screen it is drawn");
+    t.feed("\x1b[?1049h");
+    eq(t.imageHidden(22, im), true, "image: one of the history is not drawn over the alternate screen");
+    eq(t.imageHidden(10, { r: 5 }), false, "image: one that is all in the history still is");
+    t.feed(ref(9, 100, 100));
+    eq(t.imageHidden(sb, t.imagesAt(sb)[0]), false, "image: the alternate screen's own are drawn");
+    t.feed("\x1b[?1049l");
+    eq(t.imageHidden(22, im), false, "image: back on the main screen it is drawn again");
   }
   {
     // doNotMoveCursor: the cursor stays.
