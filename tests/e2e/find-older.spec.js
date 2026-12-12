@@ -243,6 +243,29 @@ test("a piece that cannot be loaded ends the search and is said", async ({ page 
   await expect(note(page)).toHaveText("Not found: the first output of this tab is reached.");
 });
 
+test("what is no pattern is not searched for further back: Search older goes, and comes back with a pattern", async ({ page }) => {
+  // (PR #233, review.) There is older history here that is not loaded: the button is there for a pattern, and only for one.
+  const hist = history(60000, 2000, wide({ 20000: "the-needle-in-the-old-history" }));
+  await serve(page, hist);
+  await open(page);
+  await hello(page, hist.end, 0);
+  await find(page, "needle-in-the-old");
+  await page.locator("#findre").click();
+  await page.locator("#findq").fill("needle-in-the-\\w+-history\\.+$");
+  await expect(page.locator("#findcount")).toHaveText("0");
+  await expect(olderBtn(page)).toBeVisible();
+  await page.locator("#findq").fill("(needle-in-the");
+  await expect(page.locator("#finderr")).toHaveText("Not a pattern: ( is not closed");
+  await expect(olderBtn(page)).toBeHidden();
+  await expect(page.locator("#findcount")).toHaveText("");
+  await page.locator("#findq").fill("(needle-in-the)-\\w+-history\\.+$");
+  await expect(page.locator("#finderr")).toBeHidden();
+  await expect(page.locator("#findq")).not.toHaveAttribute("aria-invalid", "true");
+  await expect(olderBtn(page)).toBeVisible();
+  await olderBtn(page).click();
+  await expect(page.locator("#findcount")).toHaveText("1 / 1", { timeout: 30000 });
+});
+
 test("no Search older: nothing typed, a server that does not say, nothing older", async ({ page }) => {
   const hist = history(100, 50, wide({}));
   await serve(page, hist);

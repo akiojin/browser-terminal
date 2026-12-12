@@ -2227,16 +2227,22 @@ function tcFindJoins(row, cols) { // does this row's line go on in the next row?
 // look ahead or behind — is not there, and says so.
 //
 // tcReCompile(source, exact) → a program; throws an Error that says what
-// is wrong. Not exact: the pattern's letters are folded to small ones and
-// its classes take a letter in either case — the text given to tcReExec
-// is folded by who searches (as for a search without a pattern).
-// tcReExec(program, text, from) → [start, end] of the first match that
+// is wrong. Not exact: the pattern's letters are folded to small ones, a
+// letter of the text is taken in either case, and so is one in a class.
+// The text is given as it is, not folded: what \w and \b call a word is
+// said of the character that is there.
+// tcReEach(program, text, fn) → fn(start, end) for the matches of a line,
+// one after the other.
+// tcReExec(program, text, from[, alive]) → [start, end] of the first match that
 // begins at or after from and is not empty (of those that begin there, the
 // one the pattern prefers: what is written first, a repeat as long — or,
 // lazy, as short — as it can be), or null. A match of nothing is none: a
 // search finds text.
-const TC_RE_SIZE_MAX = 20000;   // instructions of a program
+const TC_RE_SIZE_MAX = 20000;   // instructions of a program (and the ranges of its classes)
 const TC_RE_COUNT_MAX = 1000;   // the most a {n,m} may say
+const TC_RE_SOURCE_MAX = 4096;  // characters of a pattern
+const TC_RE_DEPTH_MAX = 100;    // groups within groups
+const TC_RE_ALIVE_MAX = 64 * 1024 * 1024; // places × instructions of what tcReAlive notes (bits)
 const TC_RE_CHAR = 0, TC_RE_ANY = 1, TC_RE_SET = 2, TC_RE_SPLIT = 3, TC_RE_JMP = 4, TC_RE_BOL = 5, TC_RE_EOL = 6, TC_RE_WB = 7, TC_RE_NWB = 8, TC_RE_MATCH = 9;
 function tcReWord(cp) { return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95; }
 function tcReSpace(cp) {
@@ -2247,18 +2253,31 @@ const TC_RE_NAMED = {
   d: (cp) => cp >= 48 && cp <= 57, w: tcReWord, s: tcReSpace,
   D: (cp) => cp >= 0 && !(cp >= 48 && cp <= 57), W: (cp) => cp >= 0 && !tcReWord(cp), S: (cp) => cp >= 0 && !tcReSpace(cp),
 };
+// The small letter of a character, where that is one character too (else itself).
+function tcReLow(cp) {
+  if (cp < 128) return cp >= 65 && cp <= 90 ? cp | 32 : cp;
+  const low = String.fromCodePoint(cp).toLowerCase();
+  return low.length === (cp > 0xffff ? 2 : 1) ? low.codePointAt(0) : cp;
+}
 function tcReSetHas(set, cp) {
+  // (The ranges are in order and apart — tcReCompile makes them so: looked up, not read through.)
+  const r = set.ranges;
   const has = (c) => {
-    for (let i = 0; i < set.ranges.length; i += 2) if (c >= set.ranges[i] && c <= set.ranges[i + 1]) return true;
-    for (const named of set.named) if (named(c)) return true;
+    let lo = 0, hi = (r.length >> 1) - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (c < r[2 * mid]) hi = mid - 1; else if (c > r[2 * mid + 1]) lo = mid + 1; else return true;
+    }
     return false;
   };
   let hit = has(cp);
+  // (A class by its letter — \w, \d, \s — is said of the character itself, in either case.)
+  if (!hit) for (const named of set.named) if (named(cp)) { hit = true; break; }
   if (!hit && set.fold) {
     if (cp < 128) { if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) hit = has(cp ^ 32); }
     else {
       const ch = String.fromCodePoint(cp), up = ch.toUpperCase(), low = ch.toLowerCase();
-      hit = (up !== ch && has(up.codePointAt(0))) || (low !== ch && has(low.codePointAt(0)));
+      hit = (up !== ch && up.length === ch.length && has(up.codePointAt(0))) || (low !== ch && low.length === ch.length && has(low.codePointAt(0)));
     }
   }
   return hit !== set.neg;
@@ -2267,6 +2286,7 @@ function tcReCompile(source, exact) {
   const src = String(source), fold = !exact;
   let at = 0;
   const fail = (what) => { throw new Error(what); };
+  if (src.length > TC_RE_SOURCE_MAX) fail("the pattern is too large (over " + TC_RE_SOURCE_MAX + " characters)");
   const peek = () => (at < src.length ? src[at] : "");
   const cpAt = () => { const cp = src.codePointAt(at); at += cp > 0xffff ? 2 : 1; return cp; };
   const folded = (cp) => {
@@ -2291,22 +2311,26 @@ function tcReCompile(source, exact) {
     const plain = { t: 9, n: 10, r: 13, f: 12, v: 11, 0: 0 };
     if (inClass && ch === "b") { at++; return { c: 8 }; }
     if (Object.prototype.hasOwnProperty.call(plain, ch)) { at++; return { c: plain[ch] }; }
-    if (ch === "x") { at++; const v = hex(2); if (v >= 0) return { c: v }; return { c: 120 }; }
+    // (A number that is none is not taken for the letter x or u: it is said.)
+    if (ch === "x") { at++; const v = hex(2); if (v < 0) fail("\\x needs two hex digits"); return { c: v }; }
     if (ch === "u") {
       at++;
       if (src[at] === "{") {
         const end = src.indexOf("}", at);
         const digits = end > at ? src.slice(at + 1, end) : "";
-        if (/^[0-9a-fA-F]{1,6}$/.test(digits) && parseInt(digits, 16) <= 0x10ffff) { at = end + 1; return { c: parseInt(digits, 16) }; }
-        return { c: 117 };
+        if (!/^[0-9a-fA-F]{1,6}$/.test(digits) || parseInt(digits, 16) > 0x10ffff) fail("\\u{…} needs the number of a character (1 to 6 hex digits, 10FFFF at the most)");
+        at = end + 1;
+        return { c: parseInt(digits, 16) };
       }
       const v = hex(4);
-      return { c: v >= 0 ? v : 117 };
+      if (v < 0) fail("\\u needs four hex digits, or {…}");
+      return { c: v };
     }
     return { c: cpAt() }; // (a sign, or a letter escaped for nothing: itself)
   };
   const klass = () => { // after the [
     const set = { neg: false, ranges: [], named: [], fold };
+    const pairs = [];
     if (peek() === "^") { set.neg = true; at++; }
     let first = true;
     for (;;) {
@@ -2321,21 +2345,40 @@ function tcReCompile(source, exact) {
         at++;
         let hi;
         if (src[at] === "\\") { at++; hi = escape(true); } else hi = { c: cpAt() };
-        if (hi.named) { at = back; set.ranges.push(lo.c, lo.c); continue; } // (a - before a class name is itself)
+        if (hi.named) { at = back; pairs.push([lo.c, lo.c]); continue; } // (a - before a class name is itself)
         if (hi.c < lo.c) fail("a range in [ ] is out of order");
-        set.ranges.push(lo.c, hi.c);
-      } else set.ranges.push(lo.c, lo.c);
+        pairs.push([lo.c, hi.c]);
+      } else pairs.push([lo.c, lo.c]);
+    }
+    // In order, and those that touch or lie over one another as one: a
+    // character named a thousand times is one range.
+    pairs.sort((a, b) => a[0] - b[0]);
+    for (const [lo, hi] of pairs) {
+      const n = set.ranges.length;
+      if (n && lo <= set.ranges[n - 1] + 1) { if (hi > set.ranges[n - 1]) set.ranges[n - 1] = hi; }
+      else set.ranges.push(lo, hi);
     }
     return { t: "set", set };
   };
   // A count in braces at the place, { min, max }, or null (the { is itself then).
+  // (Read to its }, however many digits: a number is counted no further than "too many".)
   const count = () => {
-    const m = /^\{(\d+)(,(\d*))?\}/.exec(src.slice(at, at + 24));
-    if (!m) return null;
-    const min = Number(m[1]), max = m[2] === undefined ? min : m[3] === "" ? Infinity : Number(m[3]);
+    if (src[at] !== "{") return null;
+    let i = at + 1;
+    const number = () => {
+      const from = i;
+      let v = 0;
+      while (i < src.length && src[i] >= "0" && src[i] <= "9") { if (v <= TC_RE_COUNT_MAX) v = v * 10 + (src.charCodeAt(i) - 48); i++; }
+      return i > from ? v : -1;
+    };
+    const min = number();
+    if (min < 0) return null;
+    let max = min;
+    if (src[i] === ",") { i++; const v = number(); max = v < 0 ? Infinity : v; }
+    if (src[i] !== "}") return null;
     if (min > TC_RE_COUNT_MAX || (max !== Infinity && max > TC_RE_COUNT_MAX)) fail("the pattern is too large (a count over " + TC_RE_COUNT_MAX + ")");
     if (max < min) fail("the numbers in { } are out of order");
-    at += m[0].length;
+    at = i + 1;
     return { min, max };
   };
   let depth = 0;
@@ -2348,10 +2391,13 @@ function tcReCompile(source, exact) {
         else if (src[at + 1] === "<" && src[at + 2] !== "=" && src[at + 2] !== "!") {
           const end = src.indexOf(">", at);
           if (end < 0) fail("( is not closed");
+          // (The name is not used — nothing is taken out of a match — but it is a name.)
+          if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(src.slice(at + 2, end))) fail("the name of a group ((?<name>…)) is letters, digits, _ and $, and begins with no digit");
           at = end + 1;
         } else fail("looking ahead or behind ((?=…), (?!…), (?<=…), (?<!…)) is not supported");
       }
       depth++;
+      if (depth > TC_RE_DEPTH_MAX) fail("the pattern is too large (groups more than " + TC_RE_DEPTH_MAX + " deep)");
       const inner = alt();
       if (peek() !== ")") fail("( is not closed");
       at++;
@@ -2363,7 +2409,11 @@ function tcReCompile(source, exact) {
     if (ch === "^") { at++; return { t: "bol" }; }
     if (ch === "$") { at++; return { t: "eol" }; }
     if (ch === "*" || ch === "+" || ch === "?") fail("nothing to repeat before " + ch);
-    if (ch === "{" && count()) fail("nothing to repeat before {");
+    if (ch === "{") {
+      let counts;
+      try { counts = !!count(); } catch (e) { counts = true; } // (a count that is too large is a count)
+      if (counts) fail("nothing to repeat before {");
+    }
     if (ch === "\\") {
       at++;
       const e = escape(false);
@@ -2401,6 +2451,28 @@ function tcReCompile(source, exact) {
   }
   const tree = alt();
   if (at < src.length) fail(src[at] === ")" && depth === 0 ? ") without a (" : "unexpected " + src[at]);
+  // What a part will take in the program, before any of it is written
+  // (counted no further than "too large"). A part that takes nothing — an
+  // empty group, a repeat of one — is not written at all, however often
+  // it is repeated: it matches nothing, and is no work.
+  const over = TC_RE_SIZE_MAX + 1;
+  const weigh = (node) => {
+    if (node.w !== undefined) return node.w;
+    let w = 1;
+    switch (node.t) {
+      case "set": w = 1 + (node.set.ranges.length >> 1); break;
+      case "group": w = weigh(node.node); break;
+      case "cat": w = 0; for (const part of node.parts) { w += weigh(part); if (w > over) break; } break;
+      case "alt": w = 2 * (node.ways.length - 1); for (const way of node.ways) { w += weigh(way); if (w > over) break; } break;
+      case "rep": {
+        const body = weigh(node.node);
+        w = body === 0 ? 0 : node.max === Infinity ? Math.max(node.min, 1) * body + 2 : node.max * body + (node.max - node.min);
+        break;
+      }
+    }
+    return (node.w = Math.min(w, over));
+  };
+  if (weigh(tree) + 1 > TC_RE_SIZE_MAX) fail("the pattern is too large");
   // The program.
   const op = [], arg = [], x = [], y = [], sets = [];
   const put = (o, a) => {
@@ -2434,6 +2506,7 @@ function tcReCompile(source, exact) {
         break;
       }
       case "rep": {
+        if (weigh(node.node) === 0) break; // (a repeat of nothing)
         // (Of its two ways a split takes x first: to go on with the repeat, or — lazy — to leave it.)
         const fork = (into, out) => { const s = put(TC_RE_SPLIT); if (node.lazy) { x[s] = out; y[s] = into; } else { x[s] = into; y[s] = out; } return s; };
         if (node.max === Infinity) {
@@ -2469,16 +2542,99 @@ function tcReCompile(source, exact) {
   emit(tree);
   put(TC_RE_MATCH);
   const n = op.length;
+  // From which instructions an instruction is come to without a character
+  // taken (for tcReAlive): revAt[pc] .. revAt[pc + 1] in rev.
+  const revAt = new Int32Array(n + 1);
+  const goes = (pc, fn) => {
+    if (op[pc] === TC_RE_JMP) fn(x[pc]);
+    else if (op[pc] === TC_RE_SPLIT) { fn(x[pc]); fn(y[pc]); }
+    else if (op[pc] === TC_RE_BOL || op[pc] === TC_RE_EOL || op[pc] === TC_RE_WB || op[pc] === TC_RE_NWB) fn(pc + 1);
+  };
+  for (let pc = 0; pc < n; pc++) goes(pc, (to) => { revAt[to + 1]++; });
+  for (let pc = 0; pc < n; pc++) revAt[pc + 1] += revAt[pc];
+  const rev = new Int32Array(revAt[n]), filled = new Int32Array(n);
+  for (let pc = 0; pc < n; pc++) goes(pc, (to) => { rev[revAt[to] + filled[to]++] = pc; });
   return {
-    op: Int8Array.from(op), arg: Int32Array.from(arg), x: Int32Array.from(x), y: Int32Array.from(y), sets,
-    // (What a search keeps between its steps: two lists of the ways still open, and which were seen at this place.)
+    op: Int8Array.from(op), arg: Int32Array.from(arg), x: Int32Array.from(x), y: Int32Array.from(y), sets, fold, revAt, rev,
+    // (What a search keeps between its steps: two lists of the ways still open, and which were seen at this place.
+    // `seen` holds numbers that only grow, for as long as the page is open: as numbers that do not wrap.)
     pcA: new Int32Array(n), stA: new Int32Array(n), pcB: new Int32Array(n), stB: new Int32Array(n),
-    seen: new Int32Array(n), gen: 0, stack: new Int32Array(n * 2 + 2),
+    seen: new Float64Array(n), gen: 0, stack: new Int32Array(n * 2 + 2),
+    work: 0,    // places read so far (how much work it was)
+    reached: 0, // where the last tcReExec stopped reading
   };
 }
-function tcReExec(prog, s, from) {
-  const { op, arg, x, y, sets, seen, stack } = prog;
-  const len = s.length;
+// Whether the instruction pc takes the character cp (CHAR, ANY, SET).
+function tcReTakes(prog, pc, cp) {
+  const o = prog.op[pc];
+  if (o === TC_RE_CHAR) return cp === prog.arg[pc] || (prog.fold && tcReLow(cp) === prog.arg[pc]);
+  return o === TC_RE_ANY ? true : tcReSetHas(prog.sets[prog.arg[pc]], cp);
+}
+// For every place of the text and every instruction: whether a match can
+// still be come to from there (bits, place × instructions + instruction),
+// read from the end of the text backwards — once. With it tcReExec lets
+// go of a way as soon as it leads nowhere, and stops reading where its
+// match ends. null: the text and the program are too large to note it.
+function tcReAlive(prog, s) {
+  const { op, revAt, rev, stack } = prog;
+  const n = op.length, len = s.length;
+  if ((len + 1) * n > TC_RE_ALIVE_MAX) return null;
+  const bits = new Uint8Array((((len + 1) * n) >> 3) + 1);
+  for (let p = len; p >= 0; p--) {
+    // (Not in the middle of a character of two units: no way stands there.)
+    if (p > 0 && p < len && (s.charCodeAt(p) & 0xfc00) === 0xdc00 && (s.charCodeAt(p - 1) & 0xfc00) === 0xd800) continue;
+    const cp = p < len ? s.codePointAt(p) : -1;
+    const base = p * n, after = (p + (cp > 0xffff ? 2 : 1)) * n;
+    let top = 0;
+    for (let pc = 0; pc < n; pc++) {
+      const o = op[pc];
+      let on = o === TC_RE_MATCH;
+      if (!on && o <= TC_RE_SET && cp >= 0) { const b = after + pc + 1; on = (bits[b >> 3] & (1 << (b & 7))) !== 0 && tcReTakes(prog, pc, cp); }
+      if (on) { bits[(base + pc) >> 3] |= 1 << ((base + pc) & 7); stack[top++] = pc; }
+    }
+    // ... and whatever comes to one of those without taking a character.
+    let before = -1, here = -1;
+    while (top > 0) {
+      const to = stack[--top];
+      for (let k = revAt[to]; k < revAt[to + 1]; k++) {
+        const pc = rev[k], b = base + pc;
+        if (bits[b >> 3] & (1 << (b & 7))) continue;
+        const o = op[pc];
+        let on = true;
+        if (o === TC_RE_BOL) on = p === 0;
+        else if (o === TC_RE_EOL) on = p === len;
+        else if (o === TC_RE_WB || o === TC_RE_NWB) {
+          if (before < 0) { before = p > 0 && tcReWord(s.charCodeAt(p - 1)) ? 1 : 0; here = p < len && tcReWord(s.charCodeAt(p)) ? 1 : 0; }
+          on = (before !== here) === (o === TC_RE_WB);
+        }
+        if (on) { bits[b >> 3] |= 1 << (b & 7); stack[top++] = pc; }
+      }
+    }
+  }
+  prog.work += len + 1;
+  return bits;
+}
+// The matches of the pattern in a line, one after the other: fn(start,
+// end). A way that is preferred to the match found is followed to its end
+// — which may be the end of the line, for nothing: when a line is read
+// that way more than a few times over, what can still match is noted once
+// (tcReAlive; `eager`: at once), and no match costs more than its length.
+function tcReEach(prog, text, fn, eager) {
+  let alive = eager ? tcReAlive(prog, text) : null, noted = !!eager, waste = 0, from = 0;
+  while (from <= text.length) {
+    const m = tcReExec(prog, text, from, alive);
+    if (!m) break;
+    fn(m[0], m[1]);
+    from = m[1]; // (never empty)
+    if (!noted) {
+      waste += prog.reached - m[1];
+      if (waste > 2 * text.length + 256) { noted = true; alive = tcReAlive(prog, text); }
+    }
+  }
+}
+function tcReExec(prog, s, from, alive) {
+  const { op, arg, x, y, sets, seen, stack, fold } = prog;
+  const len = s.length, size = op.length;
   let pcC = prog.pcA, stC = prog.stA, pcN = prog.pcB, stN = prog.stB, nC = 0, nN = 0;
   let gen = prog.gen;
   let matched = null;
@@ -2492,6 +2648,8 @@ function tcReExec(prog, s, from) {
       const pc = stack[--top];
       if (seen[pc] === gen) continue;
       seen[pc] = gen;
+      // (Known to lead to no match from here: let go.)
+      if (alive) { const b = pos * size + pc; if (!(alive[b >> 3] & (1 << (b & 7)))) continue; }
       switch (op[pc]) {
         case TC_RE_JMP: stack[top++] = x[pc]; break;
         case TC_RE_SPLIT: stack[top++] = y[pc]; stack[top++] = x[pc]; break; // (x is taken first)
@@ -2510,7 +2668,9 @@ function tcReExec(prog, s, from) {
   let pos = Math.max(0, from);
   if (pos > len) return null;
   gen++;
+  let work = 0;
   for (;;) {
+    work++;
     // A match may begin here — as long as none was found: one that begins further on is not the first.
     if (!matched) add(false, 0, pos, pos);
     const cp = pos < len ? s.codePointAt(pos) : -1;
@@ -2524,6 +2684,7 @@ function tcReExec(prog, s, from) {
     }
     gen++;
     nN = 0;
+    let low = -2; // the character in small letters, when it is asked for
     for (let i = 0; i < nC; i++) {
       const pc = pcC[i];
       const o = op[pc];
@@ -2533,7 +2694,12 @@ function tcReExec(prog, s, from) {
         break; // (the ways after it in the list are worse ones)
       }
       if (cp < 0) continue;
-      if (o === TC_RE_CHAR ? cp === arg[pc] : o === TC_RE_ANY ? true : tcReSetHas(sets[arg[pc]], cp)) add(true, pc + 1, stC[i], next);
+      let takes;
+      if (o === TC_RE_CHAR) {
+        takes = cp === arg[pc];
+        if (!takes && fold) { if (low === -2) low = tcReLow(cp); takes = low === arg[pc]; }
+      } else takes = o === TC_RE_ANY ? true : tcReSetHas(sets[arg[pc]], cp);
+      if (takes) add(true, pc + 1, stC[i], next);
     }
     let swap = pcC; pcC = pcN; pcN = swap;
     swap = stC; stC = stN; stN = swap;
@@ -2542,6 +2708,8 @@ function tcReExec(prog, s, from) {
     pos = next;
   }
   prog.gen = gen;
+  prog.work += work;
+  prog.reached = Math.min(pos, len);
   return matched;
 }
 class TermFind {
@@ -2626,9 +2794,10 @@ class TermFind {
     const needle = this.exact ? this.needle : this.needle.toLowerCase();
     if (!needle || (this.regex && !this.prog)) return;
     // Letters are folded on the whole line at once; where that changes
-    // the length of the text (a few letters do), cell by cell.
+    // the length of the text (a few letters do), cell by cell. (Not for a
+    // pattern: it reads the line as it is, and takes a letter in either case.)
     let text = this.lineText(rows, cols, false), fold = false;
-    if (!this.exact) {
+    if (!this.exact && !this.regex) {
       const lower = text.s.toLowerCase();
       if (lower.length === text.s.length) text = { s: lower, starts: text.starts };
       else { text = this.lineText(rows, cols, true); fold = true; }
@@ -2645,13 +2814,7 @@ class TermFind {
       let end = text.s.length;
       while (end > 0 && (text.s.charCodeAt(end - 1) === 32 || text.s.charCodeAt(end - 1) === 0xa0)) end--;
       const body = end < text.s.length ? text.s.slice(0, end) : text.s;
-      let from = 0;
-      while (from <= body.length) {
-        const m = tcReExec(this.prog, body, from);
-        if (!m) break;
-        if (m[1] > m[0]) { hit(m[0], m[1]); from = m[1]; }
-        else from = m[0] + (body.codePointAt(m[0]) > 0xffff ? 2 : 1);
-      }
+      tcReEach(this.prog, body, hit);
       return;
     }
     let at = text.s.indexOf(needle);
@@ -4730,7 +4893,11 @@ function paintFind() {
   const errEl = document.getElementById("finderr");
   if (errEl.textContent !== wrong) errEl.textContent = wrong;
   if (errEl.hidden !== (wrong === "")) errEl.hidden = wrong === "";
-  if ((findQ.getAttribute("aria-invalid") === "true") !== (wrong !== "")) { if (wrong) findQ.setAttribute("aria-invalid", "true"); else findQ.removeAttribute("aria-invalid"); }
+  // (The field says it is wrong, and where why is written — for as long as it is.)
+  if ((findQ.getAttribute("aria-invalid") === "true") !== (wrong !== "")) {
+    if (wrong) { findQ.setAttribute("aria-invalid", "true"); findQ.setAttribute("aria-errormessage", "finderr"); findQ.setAttribute("aria-describedby", "finderr"); }
+    else { findQ.removeAttribute("aria-invalid"); findQ.removeAttribute("aria-errormessage"); findQ.removeAttribute("aria-describedby"); }
+  }
   const none = finder.needle !== "" && finder.count === 0 && !wrong;
   const text = finder.needle === "" || wrong ? "" : none ? "0" : (i >= 0 ? String(i + 1) : "–") + " / " + finder.count;
   if (findCountEl.textContent !== text) findCountEl.textContent = text;

@@ -3289,7 +3289,7 @@ else {
 // pattern takes grows with the length of the line and no faster — whatever
 // the pattern is. (The browser's RegExp can take for ever, and cannot be stopped.)
 {
-  const re = new Function(src + "\nreturn { tcReCompile: typeof tcReCompile === 'undefined' ? null : tcReCompile, tcReExec: typeof tcReExec === 'undefined' ? null : tcReExec };")();
+  const re = new Function(src + "\nreturn { tcReCompile: typeof tcReCompile === 'undefined' ? null : tcReCompile, tcReExec: typeof tcReExec === 'undefined' ? null : tcReExec, tcReEach: typeof tcReEach === 'undefined' ? null : tcReEach };")();
   if (!re.tcReCompile || !re.tcReExec) { failures++; console.log("FAIL: the pattern matcher is not there"); } else {
     // Every match of the pattern in the text, as the search takes them: one after the other, none empty.
     const all = (pattern, text, exact) => {
@@ -3357,9 +3357,79 @@ else {
     // No pattern takes long: those that stop the browser's RegExp for minutes are read in a blink.
     const timed = (pattern, text) => { const prog = re.tcReCompile(pattern, false); const t0 = Date.now(); let n = 0, at = 0; for (;;) { const m = re.tcReExec(prog, text, at); if (!m) break; n++; at = m[1] > m[0] ? m[1] : m[0] + 1; if (at > text.length) break; } return [Date.now() - t0, n]; };
     const as = "a".repeat(5000);
-    for (const [pattern, text] of [["(a+)+$", as + "!"], ["(a*)*b", as], ["(a|aa)+$", as + "!"], ["(a|a)*c", as], ["a*a*a*a*a*b", as], ["(.*)*x", as], ["(a?){60}a{60}", "a".repeat(60)], ["(x+x+)+y", "x".repeat(5000)], ["^(([a-z])+.)+[A-Z]([a-z])+$", as + "!"]]) {
+    for (const [pattern, text] of [["(a+)+$", as + "!"], ["(a*)*b", as], ["(a|aa)+$", as + "!"], ["(a|a)*c", as], ["a*a*a*a*a*b", as], ["(.*)*x", as], ["(a?){60}a{60}", as], ["(x+x+)+y", "x".repeat(5000)], ["^(([a-z])+.)+[A-Z]([a-z])+$", as + "!"]]) {
       const [ms, n] = timed(pattern, text);
       ok(ms < 1500, "re: " + pattern + " on " + text.length + " characters takes no time to speak of (" + ms + " ms, " + n + " matches)");
+      ok(text.length >= 5000, "re: " + pattern + " is timed on a line of 5,000 characters (" + text.length + ")");
+    }
+    // --- PR #233, review ---
+    // A number that is none is no character: it says so.
+    ok(/hex/.test(why("\\xG0")) && /hex/.test(why("\\x4")) && /hex/.test(why("\\u12")) && /hex/.test(why("\\u{}")) && /hex/.test(why("\\u{110000}")) && /hex/.test(why("\\u{41")) && /hex/.test(why("[\\xZZ]")),
+       "re: \\x and \\u with what is no number: " + why("\\xG0") + " / " + why("\\u{110000}"));
+    eq(why("\\x41\\u0041\\u{1F600}\\u{10FFFF}"), "ok", "re: ... and with one, as before");
+    // A count is a count however long its numbers are.
+    ok(/too large/.test(why("a{10000000000000000000000}")) && /too large/.test(why("a{1,10000000000000000000000}")) && /too large/.test(why("a{00000000000000000000000001001}")),
+       "re: a count of many digits is too large: " + why("a{10000000000000000000000}"));
+    eq(why("a{0000000000000000000000000002}") + "/" + all("a{0000000000000000000000000002}", "aaa"), "ok/aa", "re: ... or the number it is");
+    ok(/nothing to repeat/.test(why("{10000000000000000000000}")) && /nothing to repeat/.test(why("a|{2}")) && /too large/.test(why("a{10000000000000000000000,1}")), "re: a long count with nothing before it: " + why("{10000000000000000000000}"));
+    // The name of a group is a name.
+    ok(/name/.test(why("(?<>a)")) && /name/.test(why("(?<1a>a)")) && /name/.test(why("(?<a b>a)")), "re: a group's name that is none: " + why("(?<>a)"));
+    eq(why("(?<n_1>a)") + "/" + all("(?<year>\\d+)-", "2026-12"), "ok/2026-", "re: ... and one that is");
+    // What is repeated and is nothing is not written out a thousand million times.
+    {
+      const t0 = Date.now();
+      eq(why("(?:(?:(?:){1000}){1000}){1000}") + "/" + all("(?:(?:(?:){1000}){1000}){1000}a", "ba") + "/" + all("(?:){1000}a", "ba") + "/" + all("(){3,}b|(?:)*c", "abc"), "ok/a/a/b|c", "re: a repeat of nothing is nothing");
+      ok(/too large/.test(why("((((a{10}){10}){10}){10}){10}")), "re: what would be too large is refused before it is written out: " + why("((((a{10}){10}){10}){10}){10}"));
+      ok(Date.now() - t0 < 1000, "re: ... in no time (" + (Date.now() - t0) + " ms)");
+    }
+    // The pattern itself has an end: its length, and how deep its groups go.
+    ok(/too large/.test(why("a".repeat(5000))) && why("a".repeat(4096)) === "ok", "re: a pattern of more than 4,096 characters: " + why("a".repeat(5000)));
+    ok(/too large/.test(why("(".repeat(300) + "a" + ")".repeat(300))) && why("(".repeat(100) + "a" + ")".repeat(100)) === "ok", "re: groups more than 100 deep: " + why("(".repeat(300) + "a" + ")".repeat(300)));
+    // A class holds its characters as ranges that are apart: one that names a character a thousand times is no larger.
+    {
+      const sets = (pattern) => re.tcReCompile(pattern, true).sets.map((s) => Array.from(s.ranges).map((c) => String.fromCodePoint(c)).join("")).join("/");
+      eq(sets("[" + "b".repeat(3000) + "]"), "bb", "re: a character named again and again is one range");
+      eq(sets("[c-ka-fzxy0]"), "00akxz", "re: ranges that touch or lie over one another are one");
+      eq(all("[c-ka-fzxy0]+", "0abk-lxyz!") + "/" + all("[^c-ka-fzxy0]+", "0abk-lxyz!"), "0abk|xyz/-l|!", "re: ... and take what they took");
+      const prog = re.tcReCompile("[" + "b".repeat(3000) + "]", false), line = "a".repeat(5000), t0 = Date.now();
+      for (let i = 0; i < 200; i++) re.tcReExec(prog, line, 0);
+      ok(Date.now() - t0 < 1500, "re: a long class is looked up, not read through (" + (Date.now() - t0) + " ms for 200 lines of 5,000)");
+    }
+    // The text is searched as it is (not in small letters): what a word is, is said of the character that is there.
+    eq(all("^\\w$", "\u212a") + "/" + all("^\\b.\\b$", "\u212a") + "/" + all("[\\w]", "\u212a") + "/" + all("\\W", "\u212a") + "/" + all("\\Bk", "\u212ak"), "///\u212a/\u212a", "re: the Kelvin sign is no word character, though it is a k in small letters (so there is no edge of a word in front of it: \\Bk takes it)");
+    eq(all("k+", "\u212akK") + "/" + all("[j-l]+", "\u212akK") + "/" + all("k+", "\u212akK", true), "\u212akK/\u212akK/k", "re: ... and as a letter it is a k, unless asked exactly");
+    eq(all("error: \\w+", "ERROR: Abc error: X") + "/" + all("\\bE\\w+", "ERROR Error e"), "ERROR: Abc|error: X/ERROR|Error", "re: letters in either case, in the text as it is");
+    // The matches of a line, one after the other: the line is not read again from each of them to its end.
+    if (!re.tcReEach) { failures++; console.log("FAIL: tcReEach is not there"); } else {
+      const each = (pattern, text, eager) => { const prog = re.tcReCompile(pattern, false), out = []; prog.work = 0; re.tcReEach(prog, text, (a, b) => out.push(a + "-" + b), eager); return { out: out.join(" "), work: prog.work }; };
+      const line = "a".repeat(5000);
+      for (const pattern of ["a.*z|a", "a(?:.*z)?", "(a.*z|a)", "a[^z]*z|a|b"]) {
+        const got = each(pattern, line, false);
+        eq(got.out.split(" ").length, 5000, "re: " + pattern + " — every a of the line is a match");
+        ok(got.work <= 30 * line.length, "re: " + pattern + " — the line is read a few times, not once for each match (" + got.work + " places for " + line.length + " characters)");
+      }
+      eq(each("a.*z|a", "aaz aa", false).out, "0-3 4-5 5-6", "re: ... and where the longer way is there, it is taken");
+      // What can still come to a match is known beforehand or learnt on the way: the matches are the same.
+      let seed = 12345;
+      const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+      const pieces = ["a", "b", "ab", ".", "a*", "b+", "a?", "(a|b)", "(ab)*", "[ab]", "[^a]", "a.*b", "^", "$", "\\b", "(a*)*", "b{2,3}", "a+?", "(?:)", "\\w", "\\Wa"];
+      let differ = "";
+      for (let n = 0; n < 4000 && !differ; n++) {
+        let pattern = "";
+        for (let k = 1 + rnd(4); k > 0; k--) pattern += pieces[rnd(pieces.length)] + (rnd(5) === 0 ? "|" : "");
+        let text = "";
+        for (let k = rnd(14); k > 0; k--) text += "ab  c\ud83d\ude00"[rnd(7)];
+        let lazy, eager;
+        try { lazy = each(pattern, text, false).out; eager = each(pattern, text, true).out; } catch (e) { continue; }
+        if (lazy !== eager) differ = pattern + " on " + JSON.stringify(text) + ": " + lazy + " / " + eager;
+      }
+      eq(differ, "", "re: the matches are the same whether or not it is known beforehand what can still match");
+      // (The number of the places read does not run out, however long the page is open.)
+      const prog = re.tcReCompile("(a*)*b|(?:a|)+c", false);
+      prog.gen = 2147483640;
+      const out = [];
+      re.tcReEach(prog, "aaab aac", (a, b) => out.push(a + "-" + b));
+      eq(out.join(" "), "0-4 5-8", "re: after a very long time of searching, as on the first day");
     }
   }
   // The search with a pattern: the same matches, cells and lines as with a text.
