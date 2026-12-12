@@ -3081,5 +3081,109 @@ else {
   eq([h.osc52Said(1), h.osc52Said(1234), h.osc52Said(0)].join("|"), "A program copied 1 character to the clipboard.|A program copied 1,234 characters to the clipboard.|A program copied 0 characters to the clipboard.", "osc52: what is said when it was done");
 }
 
+// --- images: iTerm2's inline images, by the server's reference (Issue #188; BT-009 FR-45) ---
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const cBegin = html.indexOf("/* === TERM-CORE-BEGIN === */"), cEnd = html.indexOf("/* === TERM-CORE-END === */");
+  const core = new Function(html.slice(cBegin, cEnd) + "\nreturn { TermCore, tcImageBox, TC_IMAGE_ROWS_MAX };")();
+  const box = (pw, ph, w, h, keep, room) => { const b = core.tcImageBox(pw, ph, w, h, keep, 80, 24, 10, 20, room === undefined ? 80 : room); return b.c + "x" + b.r; };
+  // The cell is 10 x 20 pixels; the screen 80 x 24.
+  eq(box(100, 100, "auto", "auto", true), "10x5", "image: its own size, in cells");
+  eq(box(101, 101, "auto", "auto", true), "11x6", "image: a cell that is begun is taken whole");
+  eq(box(1, 1, "auto", "auto", true), "1x1", "image: at the least one cell");
+  eq(box(1600, 400, "auto", "auto", true), "80x10", "image: wider than the screen, it is made smaller with its ratio");
+  eq(box(1600, 400, "auto", "auto", true, 20), "20x3", "image: no wider than the room right of the cursor");
+  eq(box(100, 100, "20", "auto", true), "20x10", "image: a width in cells; the height follows");
+  eq(box(100, 100, "auto", "3", true), "6x3", "image: a height in cells; the width follows");
+  eq(box(100, 100, "300px", "auto", true), "30x15", "image: a width in pixels");
+  eq(box(100, 100, "50%", "auto", true), "40x20", "image: a share of the screen's width");
+  eq(box(100, 100, "auto", "50%", true), "24x12", "image: a share of the screen's height");
+  eq(box(100, 100, "40", "5", true), "10x5", "image: both given, the ratio kept: it fits inside");
+  eq(box(100, 100, "40", "5", false), "40x5", "image: both given, the ratio not kept: it fills");
+  eq(box(100, 100000, "auto", "auto", true), "1x" + core.TC_IMAGE_ROWS_MAX, "image: no more rows than the most");
+  eq(box(100, 100, "0", "junk", true), "10x5", "image: a size that is none is its own");
+  // In the terminal.
+  const mk = () => { const t = new core.TermCore(80, 24); t.onCellSize = () => [10, 20]; return t; };
+  const ref = (id, pw, ph, rest) => "\x1b]7373;bt;image;" + id + ";" + pw + ";" + ph + ";" + (rest || "auto;auto;1;0") + "\x07";
+  const shown = (t, abs) => JSON.stringify((t.imagesAt(abs) || []).map((im) => [im.id, im.x, im.c, im.r]));
+  {
+    const t = mk();
+    t.feed("ab" + ref(7, 100, 100) + "c\r\nd");
+    eq(shown(t, 0), "[[7,2,10,5]]", "image: it is on the row and at the column the cursor was");
+    eq([t.cy, t.cx].join(","), "5,1", "image: the cursor went to its last row, right of it, and on from there");
+    eq(t.screenText().split("\n").slice(0, 6).join("|"), "ab||||            c|d", "image: its cells are blank; the text goes on right of it");
+    eq(shown(t, 1), "[]", "image: only its first row holds it");
+  }
+  {
+    // At the bottom the screen scrolls, and the image goes into the history with its row.
+    const t = mk();
+    t.feed("\x1b[23;1Hx" + ref(8, 100, 100));
+    eq([t.cy, t.scrollback.length].join(","), "23,3", "image: the rows it needs are scrolled in");
+    eq(shown(t, 22 ), "[[8,1,10,5]]", "image: it is where its row is now");
+    t.feed("\r\n".repeat(30));
+    eq(shown(t, 22), "[[8,1,10,5]]", "image: in the history it is still on its row");
+  }
+  {
+    // (PR #220, review.) While the alternate screen is shown, an image of the history
+    // that reaches down onto the screen is not drawn there; back on the main screen it is.
+    const t = mk();
+    t.feed("\x1b[23;1Hx" + ref(8, 100, 100));
+    const im = t.imagesAt(22)[0];
+    eq([t.scrollback.length, t.imageHidden(22, im)].join(","), "3,false", "image: on the main screen it is drawn");
+    t.feed("\r\n".repeat(21));
+    const sb = t.scrollback.length; // (the image's row is the last but one of the history: 4 of its 5 rows are on the screen)
+    eq([sb, shown(t, 22), t.imageHidden(22, im)].join(" "), "24 [[8,1,10,5]] false", "image: partly in the history, on the main screen it is drawn");
+    t.feed("\x1b[?1049h");
+    eq(t.imageHidden(22, im), true, "image: one of the history is not drawn over the alternate screen");
+    eq(t.imageHidden(10, { r: 5 }), false, "image: one that is all in the history still is");
+    t.feed(ref(9, 100, 100));
+    eq(t.imageHidden(sb, t.imagesAt(sb)[0]), false, "image: the alternate screen's own are drawn");
+    t.feed("\x1b[?1049l");
+    eq(t.imageHidden(22, im), false, "image: back on the main screen it is drawn again");
+  }
+  {
+    // doNotMoveCursor: the cursor stays.
+    const t = mk();
+    t.feed("ab" + ref(9, 100, 100, "auto;auto;1;1") + "c");
+    eq([t.cy, t.cx, shown(t, 0)].join(" "), "0 3 [[9,2,10,5]]", "image: told to stay, the cursor stays");
+  }
+  {
+    // What takes the row away takes the image: erasing the row or the screen; text over it does not.
+    const t = mk();
+    t.feed(ref(1, 100, 100) + "\x1b[1;1Htext over it");
+    eq(shown(t, 0), "[[1,0,10,5]]", "image: text written over it leaves it");
+    t.feed("\x1b[1;5H\x1b[K");
+    eq(shown(t, 0), "[[1,0,10,5]]", "image: a part of its row erased leaves it");
+    t.feed("\x1b[1;1H\x1b[K");
+    eq(shown(t, 0), "[]", "image: its row erased from its start to its end, it is gone");
+  }
+  {
+    const t = mk();
+    t.feed(ref(1, 100, 100) + "\x1b[1;1H\x1b[2K");
+    eq(shown(t, 0), "[]", "image: its row erased whole, it is gone");
+    t.feed(ref(2, 100, 100) + "\x1b[2J");
+    eq(shown(t, 0), "[]", "image: the screen erased, it is gone");
+    t.feed("\x1b[H" + ref(3, 100, 100) + "\x1b[?1049h");
+    eq(shown(t, 0), "[]", "image: the alternate screen has its own rows");
+    t.feed("\x1b[H" + ref(4, 50, 50) + "\x1b[?1049l");
+    eq(shown(t, 0), "[[3,0,10,5]]", "image: back on the main screen it is there, and the other screen's is not");
+    t.resize(100, 30);
+    eq(shown(t, 0), "[[3,0,10,5]]", "image: another size of the screen keeps it");
+  }
+  {
+    // What could not be shown is told to the page; a reference that is none does nothing.
+    const t = mk();
+    const refused = [];
+    t.onImageRefused = (why) => refused.push(why);
+    t.feed("a\x1b]7373;bt;image;0;big\x07b\x1b]7373;bt;image;0;type\x07" + ref("x", 1, 1) + ref(5, 0, 1) + ref(-1, 1, 1) + "\x1b]7373;bt;image;5\x07c");
+    eq(JSON.stringify(refused), JSON.stringify(["big", "type"]), "image: why one was not shown");
+    eq([shown(t, 0), t.cx, t.screenText().split("\n")[0]].join(" "), "[] 3 abc", "image: a reference that is none is nothing");
+    // (No more on one row than a row can take.)
+    const many = mk();
+    many.feed(ref(1, 10, 10, "auto;auto;1;1").repeat(40));
+    eq((many.imagesAt(0) || []).length, 16, "image: no more than 16 begin on one row");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

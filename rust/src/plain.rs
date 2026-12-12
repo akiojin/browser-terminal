@@ -87,20 +87,25 @@ struct Row {
     wrapped: bool,
     /// Characters without a width, each behind the cell it joins.
     joined: Vec<(usize, char)>,
+    /// The images that begin in the row, in words (BT-003 FR-80), each
+    /// in front of the cell it begins at. They take no cell: the text
+    /// that is there stays (a page draws an image under the text).
+    images: Vec<(usize, String)>,
 }
 
 impl Row {
     fn new(cols: usize) -> Row {
-        Row { cells: vec![UNSET; cols], wrapped: false, joined: Vec::new() }
+        Row { cells: vec![UNSET; cols], wrapped: false, joined: Vec::new(), images: Vec::new() }
     }
 
     fn blank(&self) -> bool {
-        self.cells.iter().all(|&c| c == UNSET)
+        self.images.is_empty() && self.cells.iter().all(|&c| c == UNSET)
     }
 
     fn clear(&mut self) {
         self.cells.fill(UNSET);
         self.joined.clear();
+        self.images.clear();
         self.wrapped = false;
     }
 
@@ -121,13 +126,19 @@ impl Row {
         self.joined.retain(|&(at, _)| at < from || at >= to);
     }
 
+
     /// The row's text: up to its last written cell — and, where the line
     /// ends in this row, without the blanks at its end (a console pads
     /// rows with them, and erases with them).
     fn text(&self, out: &mut String) {
         let ends = |c: char| c == UNSET || (c == ' ' && !self.wrapped);
         let len = self.cells.iter().rposition(|&c| !ends(c)).map_or(0, |last| last + 1);
+        // (Up to an image that begins behind the text: the blanks in front of it are kept.)
+        let len = self.images.iter().map(|&(at, _)| at.min(self.cells.len())).fold(len, usize::max);
         for (at, &c) in self.cells[..len].iter().enumerate() {
+            for (_, said) in self.images.iter().filter(|(cell, _)| *cell == at) {
+                out.push_str(said);
+            }
             match c {
                 SECOND => {}
                 UNSET => out.push(' '),
@@ -136,6 +147,9 @@ impl Row {
             if !self.joined.is_empty() {
                 out.extend(self.joined.iter().filter(|&&(cell, _)| cell == at).map(|&(_, c)| c));
             }
+        }
+        for (_, said) in self.images.iter().filter(|(cell, _)| *cell >= len) {
+            out.push_str(said);
         }
     }
 }
@@ -209,7 +223,8 @@ impl PlainText {
     /// The screen's lines, wrapped at `cols` instead of the width they
     /// have. The screen has as many rows afterwards as that takes (never
     /// fewer than it had): [`PlainText::resize`] lets the surplus go.
-    /// (Characters without a width are not carried over.)
+    /// (Characters without a width are not carried over. The images in
+    /// words are: each stays in front of the character it was in front of.)
     fn rewrap(&mut self, cols: usize) {
         let had = self.rows();
         // The lines: each the cells of the rows it wrapped over.
@@ -218,10 +233,13 @@ impl PlainText {
         let mut line: Vec<char> = Vec::new();
         // (Where the cursor is: its line, and the cell in it.)
         let mut cursor = (0, 0);
+        // (The images in words: the line, the cell in it, the words.)
+        let mut images: Vec<(usize, usize, String)> = Vec::new();
         for (at, row) in self.screen.iter().enumerate().take(last + 1) {
             if at == self.row {
                 cursor = (lines.len(), line.len() + self.col);
             }
+            images.extend(row.images.iter().map(|(cell, said)| (lines.len(), line.len() + cell, said.clone())));
             let len = if row.wrapped { row.cells.len() } else { row.cells.iter().rposition(|&c| c != UNSET).map_or(0, |last| last + 1) };
             line.extend_from_slice(&row.cells[..len]);
             if !row.wrapped || at == last {
@@ -244,9 +262,14 @@ impl PlainText {
                 if n == cursor.0 && i == cursor.1 {
                     place = (screen.len() - 1, col);
                 }
-                screen.back_mut().expect("a row").cells[col] = c;
+                let row = screen.back_mut().expect("a row");
+                row.images.extend(images.iter().filter(|(line, cell, _)| *line == n && *cell == i).map(|(_, _, said)| (col, said.clone())));
+                row.cells[col] = c;
                 col += 1;
             }
+            // (Behind the line's text — a line that is an image alone, too.)
+            let row = screen.back_mut().expect("a row");
+            row.images.extend(images.iter().filter(|(line, cell, _)| *line == n && *cell >= cells.len()).map(|(_, cell, said)| ((col + cell - cells.len()).min(cols), said.clone())));
             if n == cursor.0 && cursor.1 >= cells.len() {
                 place = (screen.len() - 1, (col + cursor.1 - cells.len()).min(cols - 1));
             }
@@ -419,6 +442,24 @@ impl PlainText {
         self.screen[at].clear();
     }
 
+    /// An OSC ended. An image's reference (BT-003 FR-80) is said in
+    /// words, where the image is: `[image 640x480]`. Every other OSC is
+    /// nothing in the text.
+    fn osc(&mut self, out: &mut String) {
+        let said = crate::image::said(&self.params);
+        if self.alt {
+            return;
+        }
+        // (The words take no cell and move nothing: what the row holds,
+        // and what is written over the image later, stays.)
+        if let Some(said) = said {
+            let _ = out;
+            let at = if self.wrap_next { self.cols } else { self.col };
+            self.screen[self.row].images.push((at, said));
+            self.cleared = 0;
+        }
+    }
+
     fn take(&mut self, c: char, out: &mut String) {
         match self.state {
             State::Ground => match c {
@@ -437,7 +478,10 @@ impl PlainText {
                         self.params.clear();
                         State::Csi
                     }
-                    ']' => State::Osc,
+                    ']' => {
+                        self.params.clear();
+                        State::Osc
+                    }
                     'P' | 'X' | '^' | '_' => State::Str,
                     '(' | ')' | '*' | '+' | '#' | '%' | ' ' => State::Charset,
                     '\x1b' => State::Esc,
@@ -480,8 +524,13 @@ impl PlainText {
                 _ => {} // a control character inside a sequence
             },
             State::Osc => match c {
-                '\x07' => self.state = State::Ground,
+                '\x07' => {
+                    self.state = State::Ground;
+                    self.osc(out);
+                }
                 '\x1b' => self.state = State::StrEsc(true),
+                // (Its start is kept: enough to know an image's reference.)
+                _ if self.params.len() < 64 => self.params.push(c),
                 _ => {}
             },
             State::Str => {
@@ -490,6 +539,9 @@ impl PlainText {
                 }
             }
             State::StrEsc(osc) => {
+                if osc && (c == '\\' || c == '\x07') {
+                    self.osc(out);
+                }
                 self.state = match c {
                     '\\' => State::Ground,
                     '\x1b' => State::StrEsc(osc),
@@ -667,6 +719,38 @@ mod tests {
         }
         plain.finish(&mut out);
         out
+    }
+
+    #[test]
+    fn an_image_is_said_in_words_where_it_is() {
+        // BT-003 FR-80: the reference the server leaves for an image.
+        same_in_any_pieces(b"plot: \x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\r\nnext\r\n", "plot: [image 640x480]\nnext\n");
+        same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b\\b\r\n", "a[image 2x3]b\n");
+        // One that could not be shown, other OSCs, and what only looks like one: nothing.
+        same_in_any_pieces(b"a\x1b]7373;bt;image;0;big\x07b\x1b]0;title\x07c\x1b]7373;bt;image;1;x;2\x07d\x1b]7373;bt;image;1;640\x07e\r\n", "abcde\n");
+        // In the alternate screen nothing is text.
+        same_in_any_pieces(b"m\x1b[?1049h\x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\x1b[?1049l\r\n", "m\n");
+        // (PR #220, review.) The words take no cell: text that is there stays, and so does text written after.
+        same_in_any_pieces(b"ABCDEF\r\x1b]7373;bt;image;3;1;1;auto;auto;1;1\x07\r\nnext\r\n", "[image 1x1]ABCDEF\nnext\n");
+        same_in_any_pieces(b"\x1b]7373;bt;image;3;1;1;auto;auto;1;1\x07\rABC\r\n", "[image 1x1]ABC\n");
+        same_in_any_pieces(b"AB  \x1b]7373;bt;image;3;9;9;auto;auto;1;0\x07\r\n", "AB  [image 9x9]\n");
+        // A part of the row erased: they stay (as the image does on a page).
+        same_in_any_pieces(b"AB\x1b]7373;bt;image;3;9;9;auto;auto;1;0\x07\x1b[1D\x1b[K\r\n", "A [image 9x9]\n");
+    }
+
+    #[test]
+    fn an_image_in_words_stays_where_it_is_when_the_width_changes() {
+        // (PR #220, review.) The lines are wrapped again at the new width: the words go with their place.
+        let image = "\x1b]7373;bt;image;3;9;9;auto;auto;1;1\x07";
+        for (cols, expected) in [(40, "ab[image 9x9]cdefghij\n[image 9x9]\nlast\n"), (4, "ab[image 9x9]cdefghij\n[image 9x9]\nlast\n"), (200, "ab[image 9x9]cdefghij\n[image 9x9]\nlast\n")] {
+            let mut plain = PlainText::new(10, 6);
+            let mut out = String::new();
+            plain.feed(format!("ab{image}cdefghij\r\n{image}\r\nlast").as_bytes(), &mut out);
+            plain.resize(cols, 6, &mut out);
+            plain.feed(b"\r\n", &mut out);
+            plain.finish(&mut out);
+            assert_eq!(out, expected, "at {cols} columns");
+        }
     }
 
     /// Whatever the pieces: one byte at a time is the same text.

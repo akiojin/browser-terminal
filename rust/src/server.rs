@@ -715,6 +715,33 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         };
     }
 
+    // GET /sessions/<id>/images/<n> — an image a program of the session
+    // showed (BT-003 FR-80): the file as the program gave it, of one of
+    // the kinds that are shown.
+    if method == Method::GET {
+        let asked = path.strip_prefix("/sessions/").and_then(|rest| rest.split_once("/images/"));
+        if let Some((session, image)) = asked.filter(|(session, image)| !session.is_empty() && !session.contains('/') && !image.contains('/')) {
+            if !authed {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            let Some(session) = crate::osc7::percent_decode(session) else { return empty(StatusCode::NOT_FOUND) };
+            let Ok(image) = image.parse::<u64>() else { return empty(StatusCode::NOT_FOUND) };
+            let Some(image) = state.coordinator.image(session, image).await else { return empty(StatusCode::NOT_FOUND) };
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, image.kind.mime()),
+                    // (It is what a program wrote: read as that kind of image and as nothing else.)
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    // (A number is one image for good: a page need not ask twice.)
+                    (header::CACHE_CONTROL, "private, max-age=3600"),
+                ],
+                Bytes::from(image.bytes.as_ref().clone()),
+            )
+                .into_response();
+        }
+    }
+
     // GET /sessions/<id>/history.txt — the session's whole history as
     // plain text, to be saved as a file (Issue #140): streamed from the
     // store, not held in memory, however long it is.

@@ -40,6 +40,7 @@ pub mod config;
 pub mod coordinator;
 pub mod disk;
 pub mod guard;
+pub mod image;
 pub mod install;
 pub mod installer;
 pub mod launcher_swap;

@@ -501,6 +501,13 @@
                user-select: none; -webkit-user-select: none; }
   #linkmarks .lmark { position: absolute; box-sizing: border-box; border-bottom: 1px solid var(--accent); }
   /* The prompts (BT-009 FR-26): a thin bar at the left of each row a prompt starts on. */
+  /* The images programs show (BT-009 FR-45): under the text, on the cells they take. */
+  #termimages { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  #termimages .timg { position: absolute; overflow: hidden; }
+  #termimages .timg img { display: block; width: 100%; height: 100%; object-fit: contain; object-position: left top; }
+  #termimages .timg.fill img { object-fit: fill; }
+  #termimages .timg.gone { box-sizing: border-box; border: 1px dashed var(--border); border-radius: 3px; color: var(--muted);
+                           font: 12px/1.3 system-ui, sans-serif; padding: 3px 6px; white-space: nowrap; text-overflow: ellipsis; }
   #promptmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none; }
   #promptmarks .pmark { position: absolute; left: 0; width: 3px; background: #3f6fb5; border-radius: 0 2px 2px 0; }
   #promptmarks .pmark.failed { background: #d0605a; }
@@ -690,6 +697,7 @@
 <div id="updbar" role="status"><span id="updtext"></span><button id="updcancel">Cancel update</button></div>
 <div id="histbar" role="status"><span id="histtext"></span><button id="histclose" title="Close" aria-label="Close">×</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
+  <div id="termimages" aria-hidden="true"></div>
   <div id="term"></div>
   <div id="mdview" hidden>
     <div id="mdhead"><span id="mdstate" role="status"></span><span class="grow"></span><button id="mdback" type="button" title="Back to the terminal (Esc)">Terminal</button></div>
@@ -936,6 +944,38 @@ const TC_WIDTH_WIDE = [
   0x1f93c,0x1f945,0x1f947,0x1f9ff,0x1fa70,0x1fa7c,0x1fa80,0x1fa89,0x1fa8f,0x1fac6,0x1face,0x1fadc,0x1fadf,0x1fae9,0x1faf0,0x1faf8,
   0x20000,0x2fffd,0x30000,0x3fffd
 ];
+// --- images (BT-009 FR-45) ---------------------------------------------------
+// The most rows one image takes, and the most images that begin on one row.
+const TC_IMAGE_ROWS_MAX = 200;
+const TC_IMAGE_ROW_MOST = 16;
+// The cells an image of `pw` x `ph` pixels takes on a screen of `cols` x
+// `rows` cells of `cellW` x `cellH` pixels, with `room` columns from the
+// cursor to the right edge. `w`, `h`: the size asked for — "auto" (its
+// own), a number of cells, "Npx", "N%" of the screen. `keep`: with both
+// given, the image keeps its ratio inside them (else it fills them). It is
+// never wider than the room, nor higher than TC_IMAGE_ROWS_MAX rows: it is
+// made smaller, with its ratio. { c, r }: columns and rows.
+function tcImageBox(pw, ph, w, h, keep, cols, rows, cellW, cellH, room) {
+  const px = (spec, cell, whole) => {
+    const m = /^(\d{1,5})(px|%)?$/.exec(spec || "");
+    if (!m || Number(m[1]) === 0) return 0;
+    const n = Number(m[1]);
+    return m[2] === "px" ? n : m[2] === "%" ? whole * n / 100 : n * cell;
+  };
+  const askW = px(w, cellW, cols * cellW), askH = px(h, cellH, rows * cellH);
+  let bw, bh;
+  if (askW && askH) {
+    if (keep) { const k = Math.min(askW / pw, askH / ph); bw = pw * k; bh = ph * k; }
+    else { bw = askW; bh = askH; }
+  } else if (askW) { bw = askW; bh = ph * askW / pw; }
+  else if (askH) { bh = askH; bw = pw * askH / ph; }
+  else { bw = pw; bh = ph; }
+  const maxW = Math.max(1, room) * cellW, maxH = TC_IMAGE_ROWS_MAX * cellH;
+  if (bw > maxW) { bh = bh * maxW / bw; bw = maxW; }
+  if (bh > maxH) { bw = bw * maxH / bh; bh = maxH; }
+  // (A cell that is begun is taken whole; a hair over a cell's edge is not a cell.)
+  return { c: Math.max(1, Math.ceil(bw / cellW - 1e-6)), r: Math.max(1, Math.ceil(bh / cellH - 1e-6)) };
+}
 // OSC 52 (BT-009 FR-34): the most base64 of one, and its text. More than
 // that is not handed over cut short: it is dropped.
 const TC_OSC52_MAX = 1024 * 1024;
@@ -973,6 +1013,8 @@ class TermCore {
     this.rowVer = new WeakMap(); // row array -> mutation version (render reuse key)
     this.onResponse = null;      // (string) => void, for DSR/DA/OSC replies
     this.onClipboard = null;     // (string) => void: a program set the clipboard (OSC 52)
+    this.onImageRefused = null;  // (why) => void: an image was not shown ("big", "type", "data")
+    this.onCellSize = null;      // () => [width, height]: a cell in pixels, as the page draws it (an image's cells are counted with it)
     this.termFg = tcHexColor(opts.fg) || TC_TERM_FG; // reported for OSC 10;?
     this.termBg = tcHexColor(opts.bg) || TC_TERM_BG; // reported for OSC 11;?
     this.cols = Math.max(2, cols | 0);
@@ -1224,6 +1266,7 @@ class TermCore {
       // (A row cut off by a narrower screen has lost its end: it no longer goes on.)
       if (row.wrapped && row.wrapped <= cols) { nr.wrapped = row.wrapped; nr.wrapPad = row.wrapPad; }
       if (row.prompt) nr.prompt = row.prompt;
+      if (row.images) nr.images = row.images;
       return nr;
     });
     // The history is left as it is: its rows are read up to the screen's
@@ -1283,6 +1326,13 @@ class TermCore {
   // the history; the screen's rows follow it. (While the alternate screen
   // is shown, the rows after the history are its rows: none is a prompt's.)
   rowAtAbs(i) { return i < this.scrollback.length ? this.scrollback[i] : this.grid[i - this.scrollback.length]; }
+  // The images that begin on line `i` (history and screen, counted from the
+  // oldest line): [{ id, x, c, r, fill }], or null. (BT-009 FR-45.)
+  imagesAt(i) { const row = i >= 0 ? this.rowAtAbs(i) : null; return (row && row.images) || null; }
+  // Is the image `im` of the row `i` not to be drawn? While the alternate
+  // screen is shown, one of the history that would reach down onto the
+  // screen: the rows it was on are not the ones that are shown there.
+  imageHidden(i, im) { return this.altActive && i < this.scrollback.length && i + im.r > this.scrollback.length; }
   // 0: no prompt starts on the row; 1: one does; 2: one whose command failed.
   promptOf(i) { const row = i >= 0 ? this.rowAtAbs(i) : null; return row && row.prompt ? row.prompt : 0; }
   // The nearest row before / after row `i` that a prompt starts on (-1: none).
@@ -1666,6 +1716,7 @@ class TermCore {
     for (let x = x0; x <= x1 && x < this.cols; x++) row[x] = { t: " ", w: 1, s: es };
     if (x1 >= this.cols - 1) row.wrapped = 0; // its end is erased: it no longer goes on in the next row
     if (x0 === 0 && x1 >= this.cols - 1 && row.prompt) row.prompt = 0; // erased whole: no prompt's row any more
+    if (x0 === 0 && x1 >= this.cols - 1 && row.images) row.images = null; // …and the images that began on it are gone
     this.touchRowArr(row);
   }
 
@@ -1957,6 +2008,13 @@ class TermCore {
       this.link = !this.oscOver && tcIsLinkUrl(url) ? url : null;
       return;
     }
+    // An image, as the server refers to it (BT-009 FR-45; BT-003 FR-80):
+    // 7373;bt;image;<id>;<pixels wide>;<pixels high>;<width>;<height>;<keep the ratio>;<stay>
+    // or, for one that is not shown, 7373;bt;image;0;<why>.
+    if (payload.startsWith("7373;bt;image;")) {
+      if (!this.oscOver) this.doImage(payload.slice(14).split(";"));
+      return;
+    }
     // OSC 52 ; Pc ; Pd: a program sets the clipboard to the text Pd holds
     // in base64 (BT-009 FR-34). Which clipboard Pc names does not matter
     // here. Pd "?" asks what the clipboard holds: that is never told. Empty
@@ -1973,6 +2031,25 @@ class TermCore {
     if (!this.onResponse) return;
     if (payload === "10;?") this.onResponse(tcOscColorReply(10, this.termFg));
     else if (payload === "11;?") this.onResponse(tcOscColorReply(11, this.termBg));
+  }
+  doImage(p) {
+    if (p[0] === "0") { if (this.onImageRefused) this.onImageRefused(p[1] || ""); return; }
+    if (p.length < 3 || !/^[1-9]\d{0,15}$/.test(p[0]) || !/^[1-9]\d{0,4}$/.test(p[1]) || !/^[1-9]\d{0,4}$/.test(p[2])) return;
+    // It takes cells from the cursor on: the row it begins on holds it,
+    // and it goes where that row goes (into the history, away).
+    const cell = this.onCellSize ? this.onCellSize() : [8, 17];
+    const box = tcImageBox(Number(p[1]), Number(p[2]), p[3], p[4], p[5] !== "0", this.cols, this.rows, cell[0], cell[1], this.cols - this.cx);
+    const row = this.grid[this.cy];
+    if (!row.images) row.images = [];
+    if (row.images.length >= TC_IMAGE_ROW_MOST) return;
+    row.images.push({ id: Number(p[0]), x: this.cx, c: box.c, r: box.r, fill: p[5] === "0" });
+    this.touchRowArr(row);
+    if (p[6] === "1") return; // (doNotMoveCursor: the program moves it)
+    // The cursor goes to the image's last row, right of it (as iTerm2
+    // does): the rows it needs are scrolled in at the bottom.
+    this.wrapPending = false;
+    for (let i = 1; i < box.r; i++) this.index();
+    this.cx = Math.min(this.cols - 1, this.cx + box.c);
   }
   endString() { // BEL or ST terminated an escape string (OSC / DCS / APC ...)
     if (this.oscKind === "osc") this.doOsc(this.oscBuf);
@@ -3676,6 +3753,8 @@ function newScreen(cols, rows) {
   });
   screen.onResponse = (s) => sendInput(s);
   screen.onClipboard = (text) => programCopies(screen, text);
+  screen.onCellSize = () => [charW, lineH];
+  screen.onImageRefused = (why) => imageRefused(screen, why);
   return screen;
 }
 let term = newScreen(80, 24);
@@ -4541,6 +4620,7 @@ function render() {
   if (findOpen) paintFind();
   if (linkPoint || linkKey) paintLink(); // (what is under the pointer may have changed)
   paintPrompts();
+  paintImages();
   // The cursor's shape (DECSCUSR): the style sheet draws it by this.
   const cursorIs = term.cursorShape + (term.cursorBlink ? "" : " steady");
   if (termwrap.dataset.cur !== cursorIs) termwrap.dataset.cur = cursorIs;
@@ -6081,6 +6161,56 @@ function paintPrompts() {
     el.style.cssText = "top:" + (termPadT + y * lineH + 2) + "px;height:" + Math.max(2, lineH - 4) + "px;";
     promptMarksEl.appendChild(el);
   }
+}
+// --- the images programs show (BT-009 FR-45) --------------------------------
+// An image is on the cells it takes, under the text: it begins on a row
+// of the terminal (TermCore.imagesAt) and is drawn where that row is. The
+// file is the server's (GET /sessions/<id>/images/<n>); one the server no
+// longer keeps is a frame of the same size that says so.
+var imageEls = null, imageKey = "";
+function paintImages() {
+  if (!imageEls) imageEls = new Map();
+  const from = term.scrollback.length - viewOffset;
+  const want = new Map();
+  let key = "";
+  for (let i = Math.max(0, from - TC_IMAGE_ROWS_MAX); i < from + term.rows; i++) {
+    const images = term.imagesAt(i);
+    if (!images) continue;
+    for (let n = 0; n < images.length; n++) {
+      const im = images[n];
+      if (i + im.r <= from) continue; // (all of it is above the view)
+      if (term.imageHidden(i, im)) continue; // (of the history, under the alternate screen)
+      const k = sessionId + "/" + im.id + "/" + i + "/" + n;
+      want.set(k, { im, y: i - from });
+      key += k + "@" + im.x + "," + im.c + "," + im.r + ";";
+    }
+  }
+  if (key) key += from + "/" + charW + "/" + lineH + "/" + termPadL + "/" + termPadT;
+  if (key === imageKey) return;
+  imageKey = key;
+  const layer = document.getElementById("termimages");
+  for (const [k, el] of imageEls) if (!want.has(k)) { el.remove(); imageEls.delete(k); }
+  for (const [k, { im, y }] of want) {
+    let el = imageEls.get(k);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = im.fill ? "timg fill" : "timg";
+      el.dataset.image = String(im.id);
+      const img = document.createElement("img");
+      img.alt = ""; img.draggable = false;
+      img.onerror = () => { el.classList.add("gone"); el.textContent = "image no longer kept"; };
+      img.src = "/sessions/" + encodeURIComponent(sessionId) + "/images/" + im.id + authQuery();
+      el.appendChild(img);
+      imageEls.set(k, el);
+      layer.appendChild(el);
+    }
+    el.style.cssText = "left:" + (termPadL + im.x * charW) + "px;top:" + (termPadT + y * lineH) + "px;width:" + (im.c * charW) + "px;height:" + (im.r * lineH) + "px;";
+  }
+}
+// An image the server did not keep (BT-003 FR-80): said, for the output of now on the screen on show.
+function imageRefused(screen, why) {
+  if (screen !== term || (replayJob && replayJob.fresh === screen)) return;
+  progNote("An image was not shown: " + (why === "big" ? "it is larger than 8 MiB." : why === "type" ? "it is not a PNG, JPEG, GIF or WebP image." : "its data could not be read."), 6000);
 }
 // Scroll to the prompt before (`dir` -1) or after (1) the top of the view.
 // False: the terminal has no prompt marks at all (the key is not ours).
