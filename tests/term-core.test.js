@@ -3135,6 +3135,25 @@ else {
      "upload: what is sent, what is asked about, what is left out and why");
   eq(JSON.stringify(h.uploadPlan([{ name: "old.txt", size: 500 }], [], check)), JSON.stringify({ send: [], ask: [], skip: [{ name: "old.txt", why: "too-big" }] }), "upload: one that is too big is not asked about");
   eq(h.uploadSaid(3, [], "C:\\work"), "Uploaded 3 files to C:\\work.", "upload: said when all went");
+  // Typing into several tabs at once (BT-009 FR-39).
+  {
+    const c = new Function(html.slice(hBegin, hEnd) + "\nreturn { castTargets, castSaid };")();
+    const list = [{ id: "a", name: "shell-1", alive: true }, { id: "b", name: "shell-2", user_name: "build", alive: true }, { id: "c", name: "shell-3", alive: false }, { id: "d", name: "shell-4", alive: true }];
+    const set = (...ids) => new Set(ids);
+    eq(c.castTargets(set("a", "b", "d"), list, "a").join(","), "b,d", "cast: the others of the set, in the order of the tabs");
+    eq(c.castTargets(set("a", "b", "c"), list, "a").join(","), "b", "cast: not one whose shell has ended");
+    eq(c.castTargets(set("b", "d"), list, "a").join(","), "", "cast: the shown tab is not of the set: it alone");
+    eq(c.castTargets(set("a", "gone"), list, "a").join(","), "", "cast: one that is not there is none");
+    eq(c.castTargets(set(), list, "a").join(",") + "|" + c.castTargets(set("a", "b"), list, null).join(","), "|", "cast: no set, no tab");
+    eq(JSON.stringify(c.castSaid(set("a", "b", "d"), list, "a")), JSON.stringify({ show: true, on: true, text: "Typing into 3 tabs: shell-1, shell-2 · build, shell-4" }), "cast: said while it is on");
+    eq(JSON.stringify(c.castSaid(set("b", "d"), list, "a")), JSON.stringify({ show: true, on: false, text: "Typing into this tab only (2 other tabs are typed into together)" }), "cast: said in a tab outside the set");
+    eq(JSON.stringify(c.castSaid(set("a"), list, "a")), JSON.stringify({ show: true, on: false, text: "Typing into this tab only (no other tab is marked yet)" }), "cast: one tab alone");
+    eq(JSON.stringify(c.castSaid(set("b"), list, "a")), JSON.stringify({ show: true, on: false, text: "Typing into this tab only (1 other tab is marked)" }), "cast: one other tab alone");
+    eq(JSON.stringify(c.castSaid(set("a", "c"), list, "a")), JSON.stringify({ show: true, on: false, text: "Typing into this tab only (no other tab is marked yet)" }), "cast: the other has ended");
+    eq(JSON.stringify(c.castSaid(set(), list, "a")), JSON.stringify({ show: false, on: false, text: "" }), "cast: nothing said without a set");
+    const many = Array.from({ length: 9 }, (_, i) => ({ id: "s" + i, name: "shell-" + (i + 1), alive: true }));
+    eq(c.castSaid(new Set(many.map((s) => s.id)), many, "s0").text, "Typing into 9 tabs: shell-1, shell-2, shell-3, shell-4, shell-5, shell-6 and 3 more", "cast: a long list is cut");
+  }
   // Before a tab in which a program runs is closed (BT-009 FR-38).
   const closeAsk = new Function(html.slice(hBegin, hEnd) + "\nreturn closeAsk;")();
   eq(JSON.stringify(closeAsk("shell-3 · build", true)), JSON.stringify({ title: "A program is running in shell-3 · build", note: "Closing the tab ends it. What it has printed is kept under Past sessions." }), "close: what is asked");

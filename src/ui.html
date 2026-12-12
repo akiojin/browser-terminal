@@ -627,6 +627,14 @@
   #histbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
              border-bottom: 1px solid var(--border); border-left: 3px solid #d9a441; font-size: 13px; }
   #histbar.show { display: flex; }
+  /* Typing into several tabs at once (BT-009 FR-39): always said while tabs are marked. */
+  #castbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
+             border-bottom: 1px solid var(--border); border-left: 3px solid var(--border); font-size: 13px; }
+  #castbar.show { display: flex; }
+  #castbar #casttext { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #castbar.on { border-left-color: #d9a441; background: color-mix(in srgb, #d9a441 24%, var(--panel)); font-weight: 600; }
+  #termwrap.casting { outline: 2px solid #d9a441; outline-offset: -2px; }
+  .tab.cast .tnum { text-decoration: underline; text-decoration-color: #d9a441; text-decoration-thickness: 2px; text-underline-offset: 3px; }
   #histtext { flex: 1; }
   #histclose { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
   #histclose[hidden] { display: none; }
@@ -730,6 +738,7 @@
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
 <div id="updbar" role="status"><span id="updtext"></span><button id="updcancel">Cancel update</button></div>
 <div id="histbar" role="status"><span id="histtext"></span><button id="histclose" title="Close" aria-label="Close">×</button></div>
+<div id="castbar" role="status"><span id="casttext"></span><button id="caststop" type="button">Stop</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="termimages" aria-hidden="true"></div>
   <div id="dropzone" hidden></div>
@@ -3245,6 +3254,30 @@ const UPLOAD_WHY = { folder: "a folder", name: "its name cannot be used here", "
 // What is asked before a tab in which a program runs is closed (BT-009
 // FR-38): `label` is how the tab is called, `kept` whether the server
 // keeps closed tabs as past sessions.
+// Typing into several tabs at once (BT-009 FR-39). `set`: the ids of the
+// tabs that are marked; `list`: the sessions, in the order of the tabs;
+// `shown`: the tab on show. What is typed goes to the others of the set
+// when — and only when — the tab on show is of the set itself.
+function castTargets(set, list, shown) {
+  if (!set || !shown || !set.has(shown)) return [];
+  return (list || []).filter((s) => s.id !== shown && s.alive && set.has(s.id)).map((s) => s.id);
+}
+// What the bar over the terminal says: { show, on, text }. `on`: what is
+// typed now goes to more than one tab.
+function castSaid(set, list, shown) {
+  const marked = (list || []).filter((s) => set && set.has(s.id) && s.alive);
+  if (!marked.length) return { show: false, on: false, text: "" };
+  const others = marked.filter((s) => s.id !== shown);
+  if (others.length < marked.length && others.length) {
+    const names = marked.map(sessionOptionLabel);
+    const most = 6;
+    return { show: true, on: true, text: "Typing into " + marked.length + " tabs: " + (names.length > most ? names.slice(0, most).join(", ") + " and " + (names.length - most) + " more" : names.join(", ")) };
+  }
+  const why = others.length < marked.length ? "no other tab is marked yet"
+    : others.length === 1 ? "1 other tab is marked"
+    : others.length + " other tabs are typed into together";
+  return { show: true, on: false, text: "Typing into this tab only (" + why + ")" };
+}
 function closeAsk(label, kept) {
   return {
     title: "A program is running in " + (label || "this tab"),
@@ -5681,6 +5714,7 @@ function connect() {
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
+          castSupported = msg.cast === true;
           newSessionWanted = false; newProfile = null; newCwdOf = null; // the one asked for is this one
           if (!PANE) try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
@@ -5807,10 +5841,19 @@ function connect() {
     }
   };
 }
-function sendInput(data) {
+// Typing into several tabs at once (BT-009 FR-39): the tabs that are
+// marked — this page's, kept nowhere — and whether the server takes input
+// that names other sessions (its hello says so).
+var castIds = new Set();
+var castSupported = false;
+// `typed`: what the user typed, pasted or pressed a button for — that,
+// and nothing the page says on its own (replies, reports), goes to the
+// other marked tabs too.
+function sendInput(data, typed) {
   if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "input", data }));
+    const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId) : [];
+    ws.send(JSON.stringify(also.length ? { type: "input", data, also } : { type: "input", data }));
     return true;
   }
   // Not sent, and said (Issue #120): there is a session, no connection to
@@ -5904,7 +5947,7 @@ function onTerminalKey(e) {
   const seq = keyToSeq(e);
   if (seq === null) return;           // IME/dead key: the input event will deliver text
   if (seq === undefined) return;      // unhandled combo: browser default
-  sendInput(seq);
+  sendInput(seq, true);
   if (viewOffset !== 0 && seq !== "") { viewOffset = 0; requestRender(); }
   e.preventDefault();
 }
@@ -5935,7 +5978,7 @@ ime.addEventListener("input", () => {
     // Clear only on a successful send: while disconnected, the text stays
     // in the field and goes out with the next input event after recovery
     // instead of vanishing without a trace.
-    if (sendInput(ime.value)) { ime.value = ""; if (viewOffset) { viewOffset = 0; requestRender(); } }
+    if (sendInput(ime.value, true)) { ime.value = ""; if (viewOffset) { viewOffset = 0; requestRender(); } }
   }
 });
 ime.addEventListener("compositionstart", (e) => { composing = true; preeditText = e.data || ""; requestRender(); });
@@ -5945,7 +5988,7 @@ ime.addEventListener("compositionend", (e) => {
   preeditText = "";
   requestRender();
   if (inputGuarded()) { ime.value = ""; return; } // stray switch text (Issue #78)
-  if (e.data && !sendInput(e.data)) {
+  if (e.data && !sendInput(e.data, true)) {
     ime.value = e.data; // undelivered: the next input event retries it
   } else {
     ime.value = "";
@@ -6014,7 +6057,7 @@ function pasteIntoTerminal(text) {
   return true;
 }
 function pasteSend(text) {
-  sendInput(term.pastePayload(text));
+  sendInput(term.pastePayload(text), true);
   clipNote(""); // a paste got through
   if (viewOffset !== 0) { viewOffset = 0; requestRender(); }
   ime.focus({ preventScroll: true });
@@ -6749,7 +6792,32 @@ function tabSays(s) {
   return !s || s.id === sessionId ? "" : s.bell ? "bell" : s.unseen ? "output" : "";
 }
 const TAB_MARK_SAID = { bell: "the bell rang", output: "new output" };
+// The bar that says where what is typed goes (BT-009 FR-39), and the
+// frame of the terminal while it goes to more than one tab.
+function paintCast() {
+  // A tab that is gone, or whose shell has ended, is of the set no more.
+  for (const id of Array.from(castIds)) {
+    const s = sessionList.find((x) => x.id === id);
+    if (!s || !s.alive) castIds.delete(id);
+  }
+  const bar = document.getElementById("castbar");
+  const v = castSupported ? castSaid(castIds, sessionList, sessionId) : { show: false, on: false, text: "" };
+  const was = bar.offsetHeight;
+  bar.classList.toggle("show", v.show);
+  bar.classList.toggle("on", v.on);
+  document.getElementById("casttext").textContent = v.text;
+  document.getElementById("termwrap").classList.toggle("casting", v.on);
+  // (The bar takes its height from the terminal, as the history bar does.)
+  if (bar.offsetHeight !== was) { const m = measure(); sendResize(m.cols, m.rows); requestRender(); }
+}
+// Marks the tabs `ids` (or takes their marks away).
+function castMark(ids, on) {
+  for (const id of ids) { if (on) castIds.add(id); else castIds.delete(id); }
+  paintTabMarks();
+}
+document.getElementById("caststop").onclick = () => { castIds.clear(); paintTabMarks(); ime.focus({ preventScroll: true }); };
 function paintTabMarks() {
+  paintCast();
   // Put on the tabs that are there: a mark that comes or goes builds no
   // tab again (a press on one in that moment would be lost).
   const put = (el, mark, title) => {
@@ -6764,8 +6832,10 @@ function paintTabMarks() {
     if (!s) continue;
     const mark = tabSays(s);
     // (A tab opened with a profile says which.)
-    put(el, mark, sessionTabTip(s) + (s.id === sideId ? " — shown in the side pane" : "") + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
+    const cast = castIds.has(s.id) && s.alive;
+    put(el, mark, sessionTabTip(s) + (s.id === sideId ? " — shown in the side pane" : "") + (cast ? " — typed into together with the other marked tabs" : "") + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
     el.classList.toggle("side", s.id === sideId); // (shown in the side pane)
+    el.classList.toggle("cast", cast);
     // The title the program gave (a tab without a name shows it): it changes often.
     const titleEl = el.querySelector(".ttitle");
     const title = sessionTabParts(s).title;
@@ -7467,6 +7537,13 @@ function endGroupRename(commit) {
   const name = input.value.trim();
   if (commit && name !== was) editGroup(id, { name });
 }
+// The group's item for typing into its tabs at once (BT-009 FR-39).
+function castGroupItem(group) {
+  const ids = group.sessions.filter((id) => sessionList.some((s) => s.id === id && s.alive));
+  if (!castSupported || !ids.length) return [];
+  const all = ids.every((id) => castIds.has(id));
+  return [{ key: "cast", label: all ? "Stop typing into the group" : "Type into all tabs of the group", run: () => { castMark(ids, !all); ime.focus({ preventScroll: true }); } }];
+}
 function tabMenuFor(el, x, y) {
   // The menu of the tab or the group's label `el`, at (x, y).
   if (groupsOff || renaming || groupRename) return false;
@@ -7477,6 +7554,8 @@ function tabMenuFor(el, x, y) {
       { key: "rename", label: "Name the group…", run: () => beginGroupRename(group.id) },
       { colors: group.color, run: (color) => editGroup(group.id, { color }) },
       { key: "fold", label: group.collapsed ? "Expand" : "Collapse", run: () => editGroup(group.id, { collapsed: !group.collapsed }) },
+      // (Before the last item: the menu begins and ends as it did.)
+      ...castGroupItem(group),
       { key: "ungroup", label: "Ungroup (the tabs stay open)", run: () => ungroup(group.id) },
     ], el);
     return true;
@@ -7493,6 +7572,11 @@ function tabMenuFor(el, x, y) {
   // (After the items for the groups: the menu begins as it did.)
   if (id === sideId) items.push({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
   else if (sidePaneCan(sessionList, sessionId, id)) items.push({ key: "side", label: "Show to the side", run: () => openSide(id) });
+  // Typing into several tabs at once (BT-009 FR-39): this tab is of the set, or not.
+  if (castSupported && sessionList.some((s) => s.id === id && s.alive)) {
+    const marked = castIds.has(id);
+    items.push({ key: "cast", label: marked ? "Stop typing into this tab" : "Type into this tab too", run: () => { castMark([id], !marked); ime.focus({ preventScroll: true }); } });
+  }
   // A new tab where this one is (BT-009 FR-35): the shell of +, in this tab's directory.
   items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id); ime.focus({ preventScroll: true }); } });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
@@ -8102,8 +8186,8 @@ renameInput.addEventListener("keydown", (e) => {
 renameInput.addEventListener("blur", () => { if (renaming) endRename(true); });
 
 // --- Controls -------------------------------------------------------------------
-document.getElementById("ctrlc").onclick = () => { sendInput("\x03"); ime.focus({ preventScroll: true }); };
-document.getElementById("ctrld").onclick = () => { sendInput("\x04"); ime.focus({ preventScroll: true }); };
+document.getElementById("ctrlc").onclick = () => { sendInput("\x03", true); ime.focus({ preventScroll: true }); };
+document.getElementById("ctrld").onclick = () => { sendInput("\x04", true); ime.focus({ preventScroll: true }); };
 document.getElementById("clear").onclick = () => { term.clearView(); viewOffset = 0; requestRender(); ime.focus({ preventScroll: true }); };
 document.getElementById("paste").onclick = () => { pasteFromClipboard(); };
 
