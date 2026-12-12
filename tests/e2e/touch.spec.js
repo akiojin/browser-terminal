@@ -213,10 +213,11 @@ async function openTabs(page, count) {
   }
   await page.goto(`${base}/?token=${TOKEN}&session=${ids[0]}`);
   await expect(page.locator("#tabs .tab")).toHaveCount(count);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/); // (the header has no dot any more: BT-009 FR-36)
   return ids;
 }
-const centre = async (page, id) => { const box = await tab(page, id).boundingBox(); return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; };
+// (The middle of the tab's name: in the one-row header — BT-009 FR-36 — the middle of a short tab is its "×", which lifts nothing.)
+const centre = async (page, id) => { const box = await tab(page, id).locator(".tname").boundingBox(); return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; };
 
 test("a long press lifts a tab; dragged from there it is dropped where the finger leaves it", async ({ page }) => {
   const ids = await openTabs(page, 4);

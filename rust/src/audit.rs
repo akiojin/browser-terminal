@@ -69,6 +69,9 @@ impl AuditLog {
 #[derive(Debug, Default)]
 pub struct LineAudit {
     buf: String,
+    /// Whether any of the unfinished line — or its end — went to other
+    /// sessions as well (BT-006 FR-11, item 17).
+    cast: bool,
 }
 
 /// The most of one unfinished line that is kept. Input without a line end
@@ -80,16 +83,27 @@ pub const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
 impl LineAudit {
     /// Take in typed text; returns the lines it completed.
     pub fn feed(&mut self, text: &str) -> Vec<String> {
+        self.feed_cast(text, false).into_iter().map(|(line, _)| line).collect()
+    }
+
+    /// As [`feed`](Self::feed), for text that went to other sessions too
+    /// (`cast`) or to this one alone: each line with whether any of it —
+    /// a character that was typed, or its end — went to others. A line is
+    /// typed in pieces, and what the pieces went to can change between
+    /// them: the last piece alone does not say it.
+    pub fn feed_cast(&mut self, text: &str, cast: bool) -> Vec<(String, bool)> {
         let mut lines = Vec::new();
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
                 if !self.buf.is_empty() {
-                    lines.push(std::mem::take(&mut self.buf));
+                    lines.push((std::mem::take(&mut self.buf), self.cast || cast));
                 }
+                self.cast = false;
             } else if ch == '\x7f' {
                 self.buf.pop();
             } else if !ch.is_control() && self.buf.len() + ch.len_utf8() <= MAX_AUDIT_LINE_BYTES {
                 self.buf.push(ch);
+                self.cast |= cast;
             }
         }
         lines
@@ -124,6 +138,28 @@ mod tests {
         assert_eq!(state.feed("a\r\nb\r"), ["a", "b"]);
         // DEL on an empty line is harmless.
         assert_eq!(state.feed("\x7f\x7fok\r"), ["ok"]);
+    }
+
+    #[test]
+    fn a_line_says_whether_any_of_it_went_to_other_sessions_too() {
+        // (PR #231, review.) What a line is recorded as does not hang on
+        // its last piece alone.
+        let mut state = LineAudit::default();
+        // Typed into several, then into this one only, then ended.
+        assert!(state.feed_cast("abc", true).is_empty());
+        assert_eq!(state.feed_cast("d\r", false), [("abcd".to_string(), true)]);
+        // The other way round: the end went to the others.
+        assert!(state.feed_cast("ls", false).is_empty());
+        assert_eq!(state.feed_cast("\r", true), [("ls".to_string(), true)]);
+        // The next line starts clean; two lines of one piece are told apart.
+        assert_eq!(state.feed_cast("pwd\r", false), [("pwd".to_string(), false)]);
+        assert_eq!(state.feed_cast("a\rb", true), [("a".to_string(), true)]);
+        assert_eq!(state.feed_cast("\r", false), [("b".to_string(), true)]);
+        // An empty line is no entry, and leaves nothing for the next one.
+        assert!(state.feed_cast("\r", true).is_empty());
+        assert_eq!(state.feed_cast("x\r", false), [("x".to_string(), false)]);
+        // (`feed`: the lines alone, as before.)
+        assert_eq!(state.feed("echo\r"), ["echo"]);
     }
 
     #[test]

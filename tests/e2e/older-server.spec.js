@@ -51,6 +51,24 @@ if (what === "wide") {
   for (let i = 1; i <= 3000; i++) out("\\x1b[" + (1 + i % 20) + ";1HPROGRAM-SCREEN-" + i + "-" + "#".repeat(60));
   out("\\x1b[?1049l");
   out("PROG-DONE\\r\\n");
+} else if (what === "redraw" || what === "delta") {
+  process.stdin.setRawMode(true);
+  out("\\x1b[?1049h\\x1b[?25l\\x1b[?1h\\x1b[2J\\x1b[1;1HANCHOR");
+  // Pace updates so ConPTY also emits more than the default replay cap.
+  let frame = 0;
+  const timer = setInterval(() => {
+    let rows = "";
+    for (let r = 2; r <= 19; ++r) rows += "\\x1b[" + r + ";1Hstale-" + String(frame % 10).repeat(65);
+    out(rows);
+    if (++frame < 400) return;
+    clearInterval(timer);
+    if (what === "redraw") out("\\x1b[0m\\x1b[H\\x1b[2J");
+    out("\\x1b[3;5HLAST-FRAME\\x1b[6;1HREADY-ATTACH");
+  }, 5);
+  process.stdin.on("data", d => {
+    if (d.toString().includes("q")) process.stdout.write("\\x1b[?1l\\x1b[?25h\\x1b[?1049lBACK-TO-MAIN\\r\\n", () => process.exit(0));
+    else out("\\x1b[8;2HAFTER-ATTACH");
+  });
 } else if (what === "tui") {
   // A full-screen program that stays up.
   out("\\x1b[?1049h\\x1b[2J\\x1b[3;5Hthe program's screen\\x1b[5;1HTUI-UP");
@@ -208,6 +226,36 @@ test("more than one piece: Search older goes through them to a line near the fir
   expect((await state(page)).from).toBe(0);
 });
 
+for (const kind of ["redraw", "delta"]) {
+  test("attach to a running full-screen program with " + kind + " updates", async ({ page }) => {
+    await open(page);
+    await run(page, kind, "READY-ATTACH");
+    const view = () => page.evaluate(() => ({
+      text: term.screenText(), alt: term.altActive,
+      cursor: term.cursorVisible, arrows: term.appCursor
+    }));
+    const before = await view();
+    expect(before.alt).toBe(true);
+    expect(before.text.includes("ANCHOR")).toBe(kind === "delta");
+    let replayBytes;
+    page.on("websocket", ws => ws.on("framereceived", ({ payload }) => {
+      if (typeof payload !== "string") return;
+      const msg = JSON.parse(payload);
+      if (msg.type === "session") replayBytes = msg.replay_bytes;
+    }));
+    await again(page, "READY-ATTACH");
+    if (kind === "redraw") expect(replayBytes).toBeLessThan(4096);
+    else expect(replayBytes).toBeGreaterThan(256 * 1024);
+    expect(await view()).toEqual(before);
+    await page.keyboard.type("x");
+    await expect.poll(() => allText(page)).toContain("AFTER-ATTACH");
+    await page.keyboard.type("q");
+    await expect.poll(() => allText(page)).toContain("BACK-TO-MAIN");
+    expect((await view()).alt).toBe(false);
+    expect(await allText(page)).not.toContain("READY-ATTACH");
+  });
+}
+
 test("a full-screen program that ended is not among the older lines, and the lines around it join", async ({ page }) => {
   test.setTimeout(240000);
   await open(page);
@@ -338,13 +386,16 @@ async function saved(download) {
 test("Download history saves the whole history as a text file: also what the page has not loaded", async ({ page }) => {
   test.setTimeout(240000);
   await open(page);
+  await page.locator("#more").click();
   await expect(dl(page)).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(dl(page)).toHaveText("Download history");
   await run(page, "wide 20000", "PRINTED-20000");
   await page.waitForTimeout(2500); // a save
   await again(page, "PRINTED-20000");
   const s0 = await state(page);
   expect(s0.from, "the page holds the last part only").toBeGreaterThan(256 * 1024);
+  await page.locator("#more").click();
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), dl(page).click()]);
   expect(download.suggestedFilename(), "the name the server gives: the tab's").toMatch(/^[\w.-]+-history\.txt$/);
   expect(download.url(), "the browser's own download, from the server").toContain(`/sessions/${await page.evaluate(() => sessionId)}/history.txt`);
@@ -374,6 +425,7 @@ test("the server cannot give the file: said in the page, and nothing is download
   // The answer takes its time: the button waits.
   let release;
   await page.route(/history\.txt/, async (route) => { await new Promise((r) => { release = r; }); await route.fulfill({ status: 503, body: "" }); });
+  await page.locator("#more").click();
   await dl(page).click();
   await expect(dl(page)).toHaveText("Preparing download…");
   await expect(dl(page)).toBeDisabled();
@@ -385,6 +437,7 @@ test("the server cannot give the file: said in the page, and nothing is download
   // The tab is gone on the server (404), the server is not ready (503).
   for (const [status, said] of [[404, "closed"], [503, "starting or being updated"]]) {
     await page.route(/history\.txt/, (route) => route.fulfill({ status, body: "" }));
+    await page.locator("#more").click();
     await dl(page).click();
     await expect(page.locator("#clipnote")).toContainText("History was not downloaded: ");
     await expect(page.locator("#clipnote")).toContainText(said);
@@ -394,6 +447,7 @@ test("the server cannot give the file: said in the page, and nothing is download
   }
   expect(downloads, "no file was made").toBe(0);
   // And then it works.
+  await page.locator("#more").click();
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), dl(page).click()]);
   expect(await saved(download)).toContain("PRINTED-200");
 });
@@ -411,6 +465,7 @@ test("a history of 100 MB is downloaded without the page holding it", async ({ p
   let most = 0;
   const watch = setInterval(async () => { try { most = Math.max(most, await heap()); } catch (e) { /* the page is busy */ } }, 100);
   const t0 = Date.now();
+  await page.locator("#more").click();
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 300000 }), dl(page).click()]);
   const ms = Date.now() - t0;
   const to = path.join(tmp, "saved-long.txt");

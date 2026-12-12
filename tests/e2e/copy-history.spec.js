@@ -101,22 +101,24 @@ test("Copy history copies the history and the screen, every line once and in ord
   await open(page);
   await run(page, "rows 300", "PRINTED-300");
   expect(await page.evaluate(() => term.scrollback.length), "most of it is above the screen").toBeGreaterThan(200);
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
-  await expect(page.locator("#copyhistory")).toHaveText(/^Copied \d+ lines$/);
+  await expect(page.locator("#prognote")).toHaveText(/^Copied \d+ lines$/);
   const [text] = await copied(page);
   const rows = [...text.matchAll(/^row-(\d+)-$/gm)].map((m) => Number(m[1]));
   expect(rows).toEqual(Array.from({ length: 300 }, (_, i) => i + 1));
   expect(text).toContain("PRINTED-300");
   expect(text.endsWith("\n"), "no empty lines after the last line with text").toBe(false);
   expect(text.split("\n").some((line) => /\s$/.test(line)), "no blanks after a line's last character").toBe(false);
-  expect(await page.locator("#copyhistory").innerText()).toBe(`Copied ${text.split("\n").length} lines`);
+  expect(await page.locator("#prognote").innerText()).toBe(`Copied ${text.split("\n").length} lines`);
   // Everything is in the copy: there is nothing to add.
   await expect(note(page)).toBeHidden();
-  // The label comes back, and the keys are the terminal's.
-  await expect(page.locator("#copyhistory")).toHaveText("Copy history");
+  // The confirmation clears, and the keys are the terminal's.
+  await expect(page.locator("#prognote")).toBeHidden();
   await expect(page.locator("#ime")).toBeFocused();
   // The view was not moved, and scrolled up it is the same copy.
   await page.keyboard.press("Shift+PageUp");
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(2);
   expect((await copied(page))[1]).toBe(text);
@@ -127,11 +129,13 @@ test("a line longer than the screen is copied as the one line it is", async ({ p
   await run(page, "long", "LONG-DONE");
   const cols = await page.evaluate(() => term.cols);
   expect(cols, "the line is longer than the screen is wide").toBeLessThan(400);
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(1);
   const [text] = await copied(page);
   expect(text.split("\n")).toContain("LONG<" + "abcdefghij".repeat(40) + ">");
   // Copy screen copies the rows as they are shown, as before.
+  await page.locator("#more").click();
   await page.locator("#copyscreen").click();
   await expect.poll(async () => (await copied(page)).length).toBe(2);
   expect((await copied(page))[1].split("\n")).not.toContain("LONG<" + "abcdefghij".repeat(40) + ">");
@@ -143,6 +147,7 @@ test("under a full-screen program, the history and the program's screen are copi
   await page.keyboard.type(`node "${say}" tui`);
   await page.keyboard.press("Enter");
   await expect(page.locator("#term")).toContainText("TUI-UP", { timeout: 30000 });
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(1);
   const [text] = await copied(page);
@@ -158,6 +163,7 @@ test("lines the page no longer holds are not in the copy, and the note says how 
   await run(page, "rows 52000", "PRINTED-52000");
   const dropped = await page.evaluate(() => term.sbDropped);
   expect(dropped, "the oldest lines went at the page's limit").toBeGreaterThan(1000);
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(1);
   const [text] = await copied(page);
@@ -181,6 +187,7 @@ test("history the server has and the page has not loaded is said, with its size"
   // The hello's replay_from and history_from (Issue #140 §2) are not sent
   // by the server yet (A4): the screen is told what a hello would say.
   await page.evaluate(() => { term.setHistoryStart(5 * 1048576); term.histOldest = 2 * 1048576; });
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(1);
   await expect(note(page)).toBeVisible();
@@ -189,6 +196,7 @@ test("history the server has and the page has not loaded is said, with its size"
   // A server that does not say (as today's) has nothing older, as far as the page knows.
   await page.locator("#clipnoteclose").click();
   await page.evaluate(() => { term.setHistoryStart(null); term.histOldest = null; });
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
   await expect.poll(async () => (await copied(page)).length).toBe(2);
   await expect(note(page)).toBeHidden();
@@ -197,7 +205,8 @@ test("history the server has and the page has not loaded is said, with its size"
 test("a screen with nothing on it: nothing to copy", async ({ page }) => {
   await open(page);
   await page.evaluate(() => { term.clearView(); });
+  await page.locator("#more").click();
   await page.locator("#copyhistory").click();
-  await expect(page.locator("#copyhistory")).toHaveText("Nothing to copy");
+  await expect(page.locator("#prognote")).toHaveText("Nothing to copy");
   expect(await copied(page)).toEqual([]);
 });
