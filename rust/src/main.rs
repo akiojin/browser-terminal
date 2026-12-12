@@ -517,12 +517,6 @@ enum Stop {
     Paused,
 }
 
-/// The first look for an update, after the server serves, and how often
-/// after that (provisional values). Only with the tray: its badge is
-/// what the answer is for.
-const CHECK_AFTER_START: std::time::Duration = std::time::Duration::from_secs(30);
-const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
-
 /// Serve, once: from reading the config to giving up the port. `resident`
 /// says what this process is in its install; a serving after the first
 /// (`resident.again` — the tray's "Start server") is an ordinary start
@@ -833,9 +827,13 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             while !ready.load(Ordering::Acquire) {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
+            // The first look for an update, after the server serves, and
+            // one every ten minutes after that (BT-005 FR-18). Only with
+            // the tray: its badge is what the answer is for.
+            use browser_terminal::tray::model::{Asked, CHECK_AFTER_START, CHECK_EVERY};
             tokio::time::sleep(CHECK_AFTER_START).await;
             loop {
-                tray.check(&serving_now, browser_terminal::tray::model::Asked::ByItself).await;
+                tray.check(&serving_now, Asked::ByItself).await;
                 tokio::time::sleep(CHECK_EVERY).await;
             }
         }

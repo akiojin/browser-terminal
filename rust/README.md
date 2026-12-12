@@ -1032,8 +1032,11 @@ menu's code. They differ in where the icon lives:
   offered or announced, and applies it at once. Where the way back to the
   previous version would end, the item points to the command line.
   With the icon up, the channel is asked 30 seconds after the server
-  serves and every six hours (provisional values) — only then, and never
-  by a candidate on trial.
+  serves and every ten minutes after that (Issue #238; fixed, no
+  setting) — only then, and never by a candidate on trial. A look is one
+  request for the list of releases; nothing is downloaded until an update
+  is applied. A look that gets no answer leaves the item as it was, and
+  none is made while an update is announced or applied.
 - **Stop server / Start server.** Stop ends the serving exactly as Ctrl+C
   does — the tabs are saved, the clients told, the shells ended, the port
   given back — and keeps the process, its place as the install's host,
