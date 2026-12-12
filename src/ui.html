@@ -171,6 +171,27 @@
               box-sizing: border-box; padding: 7px 12px; border-radius: 6px; font-size: 13px; line-height: 1.4;
               background: var(--pop-bg); color: var(--pop-text); border: 1px solid var(--pop-border); box-shadow: 0 6px 20px var(--shadow); }
   #prognote[hidden] { display: none; }
+  /* Files dragged over the terminal (BT-009 FR-37): where a drop sends them. */
+  #dropzone { position: absolute; inset: 6px; z-index: 12; display: flex; align-items: center; justify-content: center; text-align: center;
+              padding: 16px; border: 2px dashed var(--accent); border-radius: 10px; background: color-mix(in srgb, var(--bg) 82%, transparent);
+              color: var(--text); font-size: 15px; pointer-events: none; overflow-wrap: anywhere; }
+  #dropzone[hidden] { display: none; }
+  #dropbar { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 30; max-width: min(46em, calc(100vw - 24px));
+             display: flex; align-items: center; gap: 10px; box-sizing: border-box; padding: 6px 8px 6px 12px; border-radius: 6px; font-size: 13px;
+             background: var(--pop-bg); color: var(--pop-text); border: 1px solid var(--pop-border); box-shadow: 0 6px 20px var(--shadow); }
+  #dropbar[hidden] { display: none; }
+  #dropbar #droptext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #dropbar button { padding: 2px 9px; font-size: 12.5px; }
+  #dropdlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+             padding: 0; width: min(520px, calc(100vw - 32px)); }
+  #dropdlg::backdrop { background: var(--backdrop); }
+  #dropdlg .dhead { padding: 12px 14px 0; font-weight: 600; }
+  #dropdlg p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  #dropdlg ul { margin: 10px 14px 0; padding: 8px 10px 8px 26px; max-height: 9.5em; overflow: auto; font-size: 12.5px; line-height: 1.5;
+                background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
+  #dropdlg .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
+  #dropdlg .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  #dropdlg .dbtns .primary:hover { background: var(--accent-hover); }
   #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
   #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
@@ -672,6 +693,13 @@
 </div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
 <div id="prognote" role="status" aria-live="polite" hidden></div>
+<div id="dropbar" role="status" hidden><span id="droptext"></span><button id="dropcancel" type="button">Cancel</button></div>
+<dialog id="dropdlg" aria-labelledby="droptitle" aria-describedby="dropnote">
+  <div class="dhead"><span id="droptitle"></span></div>
+  <p id="dropnote"></p>
+  <ul id="droplist"></ul>
+  <div class="dbtns"><button id="dropno" type="button">Cancel</button><button id="dropskip" type="button">Skip those</button><button id="dropreplace" type="button" class="primary">Replace</button></div>
+</dialog>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
 <dialog id="tabsdlg" aria-labelledby="tabstitle">
   <div class="dhead"><span id="tabstitle">Tabs</span><span class="grow"></span><button id="tabsclose" title="Close" aria-label="Close">×</button></div>
@@ -698,6 +726,7 @@
 <div id="histbar" role="status"><span id="histtext"></span><button id="histclose" title="Close" aria-label="Close">×</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="termimages" aria-hidden="true"></div>
+  <div id="dropzone" hidden></div>
   <div id="term"></div>
   <div id="mdview" hidden>
     <div id="mdhead"><span id="mdstate" role="status"></span><span class="grow"></span><button id="mdback" type="button" title="Back to the terminal (Esc)">Terminal</button></div>
@@ -3177,6 +3206,38 @@ function tabKeyAction(e) {
   if (e.code === "KeyF" || e.key === "F" || e.key === "f") return "find"; // (the list of the tabs: FR-30)
   if (e.code === "KeyP" || e.key === "P" || e.key === "p") return "pane"; // (the other pane, while there are two: FR-33)
   return null;
+}
+// --- files dropped on a tab are uploaded (BT-009 FR-37) ---------------------
+// Whether what is dragged is files (`types`: the drag's DataTransfer.types).
+function dragHasFiles(types) { return !!types && Array.from(types).includes("Files"); }
+// What becomes of the files dropped: `files` [{ name, size }], `folders`
+// the names among them that are folders, `check` what the server said of
+// the names ({ exists, invalid, max }). { send: names, ask: names that are
+// there already, skip: [{ name, why }] }.
+function uploadPlan(files, folders, check) {
+  const plan = { send: [], ask: [], skip: [] };
+  for (const f of files) {
+    if (folders.includes(f.name)) plan.skip.push({ name: f.name, why: "folder" });
+    else if (check.invalid.includes(f.name)) plan.skip.push({ name: f.name, why: "name" });
+    else if (f.size > check.max) plan.skip.push({ name: f.name, why: "too-big" });
+    else if (check.exists.includes(f.name)) plan.ask.push(f.name);
+    else plan.send.push(f.name);
+  }
+  return plan;
+}
+const UPLOAD_WHY = { folder: "a folder", name: "its name cannot be used here", "too-big": "larger than 1 GiB", exists: "already there",
+                     cancelled: "cancelled", directory: "a folder of that name is there", "no-directory": "the directory is gone",
+                     moved: "the tab is in another directory now: drop it again" };
+// What is said when an upload is over: `sent` files went to `dir`,
+// `failed` [{ name, why }] did not.
+function uploadSaid(sent, failed, dir) {
+  const whys = failed.slice(0, 5).map((f) => f.name + " (" + (UPLOAD_WHY[f.why] || "it failed") + ")").join(", ") +
+               (failed.length > 5 ? ", and " + (failed.length - 5) + " more" : "");
+  if (!sent) return failed.length ? "Nothing was uploaded: " + whys + "." : "Nothing was uploaded.";
+  return "Uploaded " + sent + (sent === 1 ? " file" : " files") + " to " + dir + "." + (failed.length ? " Not uploaded: " + whys + "." : "");
+}
+function uploadProgress(n, of, name, share) {
+  return "Uploading " + (of > 1 ? n + " of " + of + ": " : "") + name + " (" + Math.floor(share * 100) + "%)";
 }
 // --- a program sets the clipboard: OSC 52 (BT-009 FR-34) --------------------
 // Allowed only when the user turned it on (`stored`: the setting as kept).
@@ -6160,6 +6221,152 @@ function paintPrompts() {
     el.className = p === 2 ? "pmark failed" : "pmark";
     el.style.cssText = "top:" + (termPadT + y * lineH + 2) + "px;height:" + Math.max(2, lineH - 4) + "px;";
     promptMarksEl.appendChild(el);
+  }
+}
+// --- files dropped on a tab are uploaded (BT-009 FR-37) ---------------------
+// Files dropped on the terminal go into the directory the tab's session
+// is in (the server's POST /sessions/<id>/upload; BT-003 FR-75), one after
+// the other. Nothing that is there is replaced without asking. A folder
+// is not sent. Nothing is typed into the terminal.
+var dropDepth = 0, uploadBusy = false, uploadXhr = null, uploadStopped = false;
+function dropZone(on) {
+  const zone = document.getElementById("dropzone");
+  if (on) zone.textContent = "Drop to upload to " + (currentCwd || "this tab's directory") /* (the header shows no cwd any more: BT-009 FR-36) */;
+  zone.hidden = !on;
+}
+// (Anywhere else in the page a dropped file does nothing: the browser
+// would open it in place of this page.)
+window.addEventListener("dragover", (e) => {
+  if (!dragHasFiles(e.dataTransfer && e.dataTransfer.types)) return;
+  e.preventDefault();
+  const here = !!sessionId && !uploadBusy && e.target instanceof Element && !!e.target.closest("#termwrap") && !document.querySelector("dialog[open]");
+  e.dataTransfer.dropEffect = here ? "copy" : "none";
+});
+window.addEventListener("drop", (e) => { if (dragHasFiles(e.dataTransfer && e.dataTransfer.types)) e.preventDefault(); });
+termwrap.addEventListener("dragenter", (e) => {
+  if (!dragHasFiles(e.dataTransfer && e.dataTransfer.types) || !sessionId || uploadBusy) return;
+  dropDepth++;
+  dropZone(true);
+});
+termwrap.addEventListener("dragleave", (e) => {
+  if (!dragHasFiles(e.dataTransfer && e.dataTransfer.types)) return;
+  dropDepth = Math.max(0, dropDepth - 1);
+  if (!dropDepth) dropZone(false);
+});
+termwrap.addEventListener("drop", (e) => {
+  if (!dragHasFiles(e.dataTransfer && e.dataTransfer.types)) return;
+  e.preventDefault();
+  dropDepth = 0;
+  dropZone(false);
+  if (!sessionId || document.querySelector("dialog[open]")) return;
+  // (What is a folder is known only now, while the drop is being handled.)
+  const folders = [];
+  for (const item of Array.from(e.dataTransfer.items || [])) {
+    const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
+    if (entry && entry.isDirectory) folders.push(entry.name);
+  }
+  uploadFiles(sessionId, Array.from(e.dataTransfer.files || []), folders);
+  ime.focus({ preventScroll: true });
+});
+// The names that are there already: replace them, leave them out, or send nothing.
+function askReplace(names, dir) {
+  const dlg = document.getElementById("dropdlg");
+  document.getElementById("droptitle").textContent = names.length === 1 ? "This file is there already" : "These " + names.length + " files are there already";
+  document.getElementById("dropnote").textContent = "In " + dir + ". Replace " + (names.length === 1 ? "it" : "them") + " with what you dropped?";
+  const list = document.getElementById("droplist");
+  list.textContent = "";
+  for (const name of names) { const li = document.createElement("li"); li.textContent = name; list.appendChild(li); }
+  return new Promise((resolve) => {
+    let answered = false;
+    const answer = (what) => { if (answered) return; answered = true; if (dlg.open) dlg.close(); resolve(what); };
+    document.getElementById("dropreplace").onclick = () => answer("replace");
+    document.getElementById("dropskip").onclick = () => answer("skip");
+    document.getElementById("dropno").onclick = () => answer("cancel");
+    dlg.onclose = () => answer("cancel"); // Esc
+    dlg.showModal();
+    document.getElementById("dropskip").focus();
+  });
+}
+// One file: "ok", or why not (the server's word, "cancelled", "failed").
+function sendFile(id, file, replace, dir, onProgress) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    uploadXhr = xhr;
+    // (`dir`: the directory the server was asked about — and the user, where a file is replaced.
+    // A session that is elsewhere by now gets nothing written: "moved".)
+    xhr.open("POST", "/sessions/" + encodeURIComponent(id) + "/upload" + authQuery() + "&name=" + encodeURIComponent(file.name) + (replace ? "&replace=1" : "")
+      + "&dir=" + encodeURIComponent(dir));
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      if (xhr.status === 200) { resolve("ok"); return; }
+      let why = "failed";
+      try { why = JSON.parse(xhr.responseText).error || why; } catch (_) { /* (not the server's JSON) */ }
+      resolve(why);
+    };
+    xhr.onerror = () => resolve("failed");
+    xhr.onabort = () => resolve("cancelled");
+    xhr.send(file);
+  });
+}
+var uploadAsking = null; // the question to the server that is under way (an AbortController)
+document.getElementById("dropcancel").onclick = () => { uploadStopped = true; if (uploadAsking) uploadAsking.abort(); if (uploadXhr) uploadXhr.abort(); };
+async function uploadFiles(id, files, folders) {
+  if (!files.length) return;
+  if (uploadBusy) { progNote("An upload is under way: drop the files again when it is over.", 6000); return; }
+  uploadBusy = true; uploadStopped = false;
+  const bar = document.getElementById("dropbar"), text = document.getElementById("droptext");
+  try {
+    // The question first: where the files go, and which are there. It can
+    // be given up (Cancel), and is given up when the server does not
+    // answer in time — the page takes drops again then.
+    text.textContent = "Asking the server where the files go…";
+    bar.hidden = false;
+    const asking = uploadAsking = new AbortController();
+    const late = setTimeout(() => asking.abort(), REQUEST_TIMEOUT_MS);
+    let check;
+    try {
+      const res = await fetch("/sessions/" + encodeURIComponent(id) + "/upload-check" + authQuery(),
+                              { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names: files.map((f) => f.name) }), signal: asking.signal });
+      if (!res.ok) throw new Error("check " + res.status);
+      check = await res.json();
+    } catch (e) {
+      if (uploadStopped) { progNote("Nothing was uploaded: cancelled.", 5000); return; }
+      throw e;
+    } finally {
+      clearTimeout(late);
+      uploadAsking = null;
+      bar.hidden = true;
+    }
+    if (!check.there) { progNote("Nothing was uploaded: the directory of this tab is not there (" + check.dir + ").", 9000); return; }
+    const plan = uploadPlan(files.map((f) => ({ name: f.name, size: f.size })), folders, check);
+    const failed = plan.skip.slice();
+    let replace = false;
+    if (plan.ask.length) {
+      const answer = await askReplace(plan.ask, check.dir);
+      if (answer === "cancel") return;
+      replace = answer === "replace";
+      if (!replace) for (const name of plan.ask) failed.push({ name, why: "exists" });
+    }
+    const todo = files.filter((f) => plan.send.includes(f.name) || (replace && plan.ask.includes(f.name)));
+    let sent = 0;
+    for (let i = 0; i < todo.length; i++) {
+      const file = todo[i];
+      if (uploadStopped) { failed.push({ name: file.name, why: failed.some((f) => f.why === "moved") ? "moved" : "cancelled" }); continue; }
+      const show = (share) => { text.textContent = uploadProgress(i + 1, todo.length, file.name, share); bar.hidden = false; };
+      show(0);
+      const result = await sendFile(id, file, replace && plan.ask.includes(file.name), check.dir, show);
+      if (result === "ok") sent++; else failed.push({ name: file.name, why: result });
+      // (The tab is in another directory now: the rest is not sent either — the answers were for the one that was shown.)
+      if (result === "moved") uploadStopped = true;
+    }
+    bar.hidden = true;
+    progNote(uploadSaid(sent, failed, check.dir), failed.length ? 12000 : 5000);
+  } catch (e) {
+    progNote("The upload failed: the server did not answer.", 9000);
+  } finally {
+    uploadBusy = false; uploadXhr = null; uploadAsking = null;
+    bar.hidden = true;
   }
 }
 // --- the images programs show (BT-009 FR-45) --------------------------------

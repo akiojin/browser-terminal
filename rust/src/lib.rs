@@ -62,6 +62,7 @@ pub mod transcript;
 pub mod title;
 pub mod tray;
 pub mod update;
+pub mod upload;
 pub mod width_table;
 
 /// The version `/version` reports: `Cargo.toml`'s, or the release
