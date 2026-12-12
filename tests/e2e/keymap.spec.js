@@ -240,5 +240,19 @@ test("keys that were exchanged are there after a reload; Find says its key; a ke
     ime.dispatchEvent(e);
     return e.defaultPrevented;
   })).toBe(false);
+  // The key that copies (Ctrl+Shift+C): the text is copied and is selected no more — the next Ctrl+C is the program's.
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  const copied = await page.evaluate(async () => {
+    ime.focus();
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById("term"));
+    const sel = window.getSelection();
+    sel.removeAllRanges(); sel.addRange(range);
+    const e = new KeyboardEvent("keydown", { key: "C", code: "KeyC", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+    ime.dispatchEvent(e);
+    for (let i = 0; i < 40 && selectionText(); i++) await new Promise((r) => setTimeout(r, 50));
+    return [e.defaultPrevented, selectionText(), (await navigator.clipboard.readText()).includes("READY")];
+  });
+  expect(copied).toEqual([true, "", true]);
   await page.evaluate(() => localStorage.removeItem("bt.keys"));
 });
