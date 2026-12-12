@@ -572,16 +572,19 @@ const CWD_CHECKS = [
       assertEq(late.hello().cwd, 'C:/日本語/a b', 'hello.cwd of a later attach');
       for (const x of [other, late]) x.close();
 
-      // The page: the header's directory label follows.
+      // Tabs shows the full directory, including changes while the panel is open.
       const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
       try {
         const page = await context.newPage();
         await page.goto(`${s.base}/?token=${s.token}&session=${id}`);
         await ui.attached(page, id);
-        const label = () => page.evaluate(() => document.getElementById('cwd').title);
-        assertEq(await label(), 'Current directory: C:/日本語/a b', 'the label after attaching');
+        await page.click('#alltabs');
+        const directory = page.locator(`#tabslist .tpick[data-id="${id}"] .pmeta`);
+        await directory.filter({ hasText: 'C:/日本語/a b' }).waitFor({ timeout: 10000 });
+        assertEq(await page.locator('header #cwd').count(), 0, 'no directory in the header');
         await run(c, osc7('file://localhost/C:/Windows/System32', 'osc-h'), 'osc-h');
-        await page.waitForFunction(() => document.getElementById('cwd').title === 'Current directory: C:/Windows/System32', null, { timeout: 10000 });
+        await directory.filter({ hasText: 'C:/Windows/System32' }).waitFor({ timeout: 10000 });
+        await page.waitForFunction(() => document.title.includes('System32'), null, { timeout: 10000 });
       } finally {
         await context.close();
       }
