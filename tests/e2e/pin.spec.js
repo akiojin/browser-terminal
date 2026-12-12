@@ -109,7 +109,7 @@ async function group(ids, name) {
 async function open(page, id, count) {
   await page.goto(`${base}/?token=${TOKEN}&session=${id}`);
   await expect(page.locator("#tabs .tab")).toHaveCount(count);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/); // (the header has no dot any more: BT-009 FR-36)
 }
 
 // Press on the middle of `from` (a locator) and move to `to`, without letting go.

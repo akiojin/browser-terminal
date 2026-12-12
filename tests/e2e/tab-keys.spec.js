@@ -39,9 +39,12 @@ async function start() {
 }
 async function stop() {
   if (!server) return;
-  const gone = new Promise((r) => server.once("exit", r));
-  server.kill();
-  await gone;
+  // (One that has ended already says "exit" no more: it is not waited for.)
+  if (server.exitCode === null && server.signalCode === null) {
+    const gone = new Promise((r) => server.once("exit", r));
+    server.kill();
+    await gone;
+  }
   server = null;
 }
 
@@ -123,14 +126,15 @@ test("Alt+Shift+Right and Left go round the tabs, and the program does not get t
   await page.waitForTimeout(1000); // (just after a switch the page holds keys back for a moment: Issue #78)
   await page.keyboard.press("Alt+ArrowLeft");
   await page.keyboard.press("Shift+ArrowRight");
-  await expect.poll(() => transcript(ids[1]), { timeout: 30000 }).toContain("GOT 1b5b313b3243");
+  // (Two keys can reach the program in one read, and so in one line: the bytes are read in a row.)
+  const got = async (id) => (await transcript(id)).split("\n").filter((l) => l.startsWith("GOT ")).map((l) => l.slice(4).trim()).join("");
+  await expect.poll(() => got(ids[1]), { timeout: 30000 }).toContain("1b5b313b3344" + "1b5b313b3243");
   // None of the three programs was sent an Alt+Shift+arrow (CSI 1;4C / 1;4D).
   for (const id of ids) {
     const text = await transcript(id);
     expect(text, id).not.toContain("1b5b313b3443");
     expect(text, id).not.toContain("1b5b313b3444");
   }
-  expect(await transcript(ids[1])).toContain("GOT 1b5b313b3344");
 });
 
 test("Alt+Shift+T opens a tab, as + does, and the keys are said where they can be found", async ({ page }) => {
@@ -165,11 +169,42 @@ test("the keys work from the search field and from the row of tabs, and not unde
   await page.locator(`#tabs .tab[data-id="${ids[1]}"]`).focus();
   await page.keyboard.press("Alt+Shift+ArrowRight");
   await expect.poll(() => active(page)).toBe(ids[2]);
+  // While a tab is being named the keys are the field's: no tab is gone to, and the name typed so far stays.
+  await page.locator(`#tabs .tab[data-id="${ids[2]}"]`).dblclick();
+  await expect(page.locator("#renameinput")).toBeVisible();
+  await page.keyboard.type("half a na");
+  await page.keyboard.press("Alt+Shift+ArrowRight");
+  await page.waitForTimeout(400);
+  expect(await active(page)).toBe(ids[2]);
+  await expect(page.locator("#renameinput")).toBeVisible();
+  await expect(page.locator("#renameinput")).toHaveValue("half a na");
+  await page.keyboard.press("Escape");
+  // With a tab's menu open they do nothing either.
+  await page.locator(`#tabs .tab[data-id="${ids[0]}"]`).click({ button: "right" });
+  await expect(page.locator("#tabmenu")).toBeVisible();
+  await page.keyboard.press("Alt+Shift+ArrowLeft");
+  await page.keyboard.press("Alt+Shift+T");
+  await page.waitForTimeout(400);
+  expect(await active(page)).toBe(ids[2]);
+  await expect(page.locator("#tabs .tab")).toHaveCount(3);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#tabmenu")).toBeHidden();
+  // More takes the keys until it closes.
+  await page.locator("#more").click();
+  await page.keyboard.press("Alt+Shift+ArrowLeft");
+  await page.keyboard.press("Alt+Shift+T");
+  await page.keyboard.press("Control+Shift+F");
+  await expect(page.locator("#moremenu")).toBeVisible();
+  await expect(page.locator("#tabs .tab")).toHaveCount(3);
+  expect(await active(page)).toBe(ids[2]);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#ime")).toBeFocused();
   // Under the dialog of the past sessions nothing moves, and no tab is opened.
   await page.locator(`#tabs .tab[data-id="${ids[0]}"] .tclose`).click();
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
+  await page.locator("#more").click();
   await page.locator("#past").click();
-  await expect(page.locator("#pastdlg")).toBeVisible();
+  await expect(page.locator("#tabsdlg")).toBeVisible();
   await page.keyboard.press("Alt+Shift+ArrowLeft");
   await page.keyboard.press("Alt+Shift+T");
   await page.waitForTimeout(400);

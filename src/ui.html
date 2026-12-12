@@ -103,41 +103,34 @@
   header { display: flex; flex-direction: column;
            background: var(--panel); border-bottom: 1px solid var(--border);
            font-size: 13px; color: var(--muted); }
-  .hrow { display: flex; gap: 8px; align-items: center; min-height: 30px; padding: 8px 12px; }
-  /* The tab row is a well (the page's darkest tone) with a line along its
-     bottom; the tabs stand on that line. The active tab has the colour of
-     the panel under the row and covers the line, so tab and panel are one
-     surface; the others are darker than the well and keep the line. */
-  .hrow.tabrow { background: var(--bg); padding: 6px 12px 0; align-items: flex-end;
-                 box-shadow: inset 0 -1px 0 var(--border); }
-  .hrow.tabrow > * { margin-bottom: 6px; }
-  .hrow.tabrow > #tabs { margin-bottom: 0; }
-  .chip { font-size: 11px; padding: 1px 7px; border-radius: 999px;
-          border: 1px solid var(--warn, #d29922); color: var(--warn, #d29922); white-space: nowrap; }
-  .chip[hidden] { display: none; }
-  .keys { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
-          -webkit-mask-image: linear-gradient(to right, #000 92%, transparent);
-          mask-image: linear-gradient(to right, #000 92%, transparent); }
-  .keys::-webkit-scrollbar { display: none; }
-  .keys button { flex: none; }
-  button:disabled { opacity: 0.38; cursor: default; }
+  .tabrow { display: flex; align-items: center; gap: 6px; padding: 0 8px; height: 42px;
+            background: var(--bg); box-shadow: inset 0 -1px var(--border); }
+  button:disabled { opacity: 0.48; cursor: default; }
   button:disabled:hover { background: var(--btn-bg); }
-  @media (max-width: 560px) {
-    #cwd { display: none; }
-    #machine { display: none; }
-    #past .opt { display: none; }
+  #actions, #create { display: flex; flex: none; align-items: center; justify-content: flex-end; }
+  #actions button, #overflow { flex: none; background: transparent; border: none; width: 34px; height: 32px; padding: 0; }
+  #actions button:hover:not(:disabled), #overflow:hover, #more[aria-expanded=true] { background: var(--btn-hover); }
+  #actions svg, .pdelete svg { display: block; margin: auto; pointer-events: none; }
+  #overflow { flex: none; font-size: 20px; width: 24px; }
+  #headersep { flex: none; width: 10px; height: 26px; touch-action: none; cursor: col-resize;
+               background: linear-gradient(var(--btn-border), var(--btn-border)) center / 2px 100% no-repeat; }
+  #headersep:is(:focus-visible,:hover,:active) { background-image: linear-gradient(var(--accent), var(--accent)); }
+  #moremenu { position: fixed; right: 6px; top: 42px; z-index: 40; overflow: auto; max-height: calc(100vh - 60px);
+              width: min(260px, 90vw); padding: 6px; background: var(--pop-bg); border: 1px solid var(--pop-border);
+              border-radius: 9px; box-shadow: 0 8px 24px var(--shadow); }
+  #moremenu h3, #tabsdlg h3 { font-size: 12px; color: var(--muted); margin: 6px 10px; }
+  #moremenu h3:first-child:has(+ button[hidden] + button[hidden]) { display: none; }
+  #moremenu h3:not(:first-child) { padding-top: 8px; border-top: 1px solid var(--pop-border); }
+  #moremenu button:not([hidden]) { display: flex; justify-content: space-between; align-items: center; width: 100%;
+               border: 0; background: transparent; color: var(--pop-text); padding: 6px 10px; }
+  #moremenu button:hover:not(:disabled), #moremenu button[aria-pressed=true] { background: var(--btn-hover); }
+  #moremenu button::after { content: attr(data-key); color: var(--pop-muted); font-size: 12px; }
+  #moremenu button:disabled::after { content: attr(data-reason); }
+  @media (max-width: 350px) {
+    .tabrow { gap: 2px; padding: 0 3px; }
   }
-  header .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); display: inline-block;
-                flex: none; box-shadow: 0 0 0 3px rgba(138, 148, 163, 0.14); }
-  header .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.16); }
-  header .dot.off { background: var(--danger); box-shadow: 0 0 0 3px rgba(248, 81, 73, 0.16); }
-  #cwd { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
-         font-size: 12px; color: var(--muted); max-width: 38ch; overflow: hidden;
-         text-overflow: ellipsis; white-space: nowrap; }
-  #cwd:empty { display: none; }
-  #machine { font-size: 12px; font-weight: 600; color: var(--muted); max-width: 24ch;
-             overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
-  #machine:empty { display: none; }
+  /* Announce connection changes without taking up space in the tab row. */
+  #connection { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   button { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
            border: 1px solid var(--btn-border); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
            transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
@@ -149,7 +142,8 @@
   #renameinput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   #new { flex: none; background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
   /* Profiles (BT-009 FR-25): beside +, the list of the shells a tab can be opened with. */
-  #newwith { flex: none; padding-left: 5px; padding-right: 5px; margin-left: -4px; }
+  #create:has(#newwith:not([hidden])) #new { border-radius: 6px 0 0 6px; }
+  #newwith { padding-inline: 6px; border-radius: 0 6px 6px 0; }
   #newwith[hidden] { display: none; }
   #profmenu { position: fixed; z-index: 40; min-width: 170px; max-width: 320px; padding: 4px; border-radius: 8px;
               background: var(--pop-bg); border: 1px solid var(--pop-border); box-shadow: 0 8px 24px var(--shadow); display: flex; flex-direction: column; }
@@ -218,7 +212,7 @@
           overflow-x: auto; scrollbar-width: none; padding: 3px 3px 0; margin: -3px -3px 0; }
   #tabs::-webkit-scrollbar { display: none; }
   #tabs[hidden] { display: none; }
-  .tab { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 36ch;
+  .tab { flex: 0 1 auto; min-width: 116px; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; max-width: min(36ch, 100%);
          font-size: 12.5px; line-height: 1.3; padding: 6px 4px 7px 10px; cursor: pointer;
          background: var(--tab-sunk); color: var(--muted);
          border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0;
@@ -231,7 +225,7 @@
   /* While the name is typed, the input stands where the name was; the
      shell number stays. */
   .tab.renaming .tsep, .tab.renaming .tuser, .tab.renaming .tstate { display: none; }
-  .tab #renameinput { width: 18ch; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
+  .tab #renameinput { min-width: 0; width: 18ch; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
                       border-radius: 4px; background: var(--bg); }
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .tab .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
@@ -255,7 +249,8 @@
      name it was given (Issue #108). Seats are called by their number, so
      the number is never what gets cut off: it does not shrink, and a
      name too long for the tab ends in an ellipsis behind it. */
-  .tab .tname { display: inline-flex; align-items: baseline; min-width: 0; white-space: nowrap; }
+  .tab.renaming, .tab.exited { min-width: 166px; }
+  .tab .tname { overflow: hidden; display: inline-flex; align-items: baseline; min-width: 0; white-space: nowrap; }
   .tab .tnum { flex: none; font-variant-numeric: tabular-nums; }
   .tab .tsep { flex: none; white-space: pre; opacity: 0.6; }
   .tab .tuser { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -264,7 +259,7 @@
   .tab .ttitle:empty { display: none; }
   .tab .ttitle::before { content: " \00b7  "; white-space: pre; opacity: 0.6; }
   .tab.renaming .ttitle { display: none; }
-  .tab .tstate { flex: none; white-space: pre; }
+  .tab .tstate { color: var(--warn); flex: none; white-space: pre; }
   .tab:not(.active) .tnum { color: var(--text); opacity: 0.85; }
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
                  padding: 1px 6px; font-size: 14px; line-height: 1; }
@@ -334,13 +329,6 @@
                               background: var(--gcolor); }
   #tabmenu .tmcolors button[aria-checked="true"] { border-color: var(--text); }
   #tabmenu .tmcolors button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-  #past[hidden] { display: none; }
-  #past { flex: none; }
-  /* Past sessions: closed tabs, kept until reopened or deleted. */
-  #pastdlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
-             padding: 0; width: min(680px, 94vw); max-height: 80vh; font-size: 13px; }
-  #pastdlg[open] { display: flex; flex-direction: column; }
-  #pastdlg::backdrop { background: var(--backdrop); }
   /* The question before a paste of several lines (Issue #177). */
   #pastedlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
               padding: 0; width: min(560px, calc(100vw - 32px)); }
@@ -352,11 +340,6 @@
   #pastedlg .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
   #pastedlg .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
   #pastedlg .dbtns .primary:hover { background: var(--accent-hover); }
-  #pastdlg .dhead { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
-                    border-bottom: 1px solid var(--border); font-weight: 600; }
-  #pastdlg .dhead button { background: transparent; border: 0; color: var(--muted); padding: 0 0.3em;
-                           font-size: 15px; line-height: 1; }
-  #pastdlg .dhead button:hover { color: var(--text); }
   #pastnote { margin: 0; padding: 8px 12px; color: var(--muted); font-size: 12px; }
   /* The list of the open tabs (BT-009 FR-30): made as the past sessions'. */
   #tabsdlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
@@ -373,7 +356,8 @@
   .dfilter:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   .dfilter[hidden] { display: none; }
   #tabsdlg .dfilter { margin-top: 10px; }
-  #tabslist { overflow-y: auto; padding: 0 12px 12px; display: flex; flex-direction: column; gap: 4px; }
+  #sessionlists { overflow-y: auto; }
+  #tabslist { padding: 0 12px 12px; display: flex; flex-direction: column; gap: 4px; }
   .tpick { display: flex; align-items: center; gap: 8px; padding: 6px 10px; cursor: pointer;
            background: var(--btn-bg); border: 1px solid var(--btn-border); border-radius: 6px; }
   .tpick:hover { border-color: var(--muted); }
@@ -412,8 +396,8 @@
   .prow .ppreview div { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
   .prow .ppreview.none { font-family: inherit; font-style: italic; }
   .prow button { flex: none; }
-  .prow .preopen { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
-  .prow .preopen:hover { background: var(--accent-hover); }
+  .prow .preopen { flex: 1; padding: 0; border: none; background: transparent; text-align: left; }
+  .prow:hover { background: var(--btn-hover); cursor: pointer; }
   .prow .pdelete { color: var(--err-text); border-color: var(--err-border); }
   .prow .pdelete:hover, .prow .pdelete.armed { background: var(--danger-soft); border-color: var(--danger-soft-border); color: var(--err-text); }
   .pempty { color: var(--muted); padding: 14px 2px; }
@@ -575,7 +559,7 @@
                user-select: none; -webkit-user-select: none; }
   #linkmarks .lmark { position: absolute; box-sizing: border-box; border-bottom: 1px solid var(--accent); }
   /* The prompts (BT-009 FR-26): a thin bar at the left of each row a prompt starts on. */
-  /* The images programs show (BT-009 FR-36): under the text, on the cells they take. */
+  /* The images programs show (BT-009 FR-45): under the text, on the cells they take. */
   #termimages { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
   #termimages .timg { position: absolute; overflow: hidden; }
   #termimages .timg img { display: block; width: 100%; height: 100%; object-fit: contain; object-position: left top; }
@@ -690,33 +674,46 @@
 </style>
 </head>
 <body>
+<div id="connection" role="status">connecting…</div>
 <header>
   <div class="hrow tabrow">
-    <span id="dot" class="dot" role="img" aria-label="connecting" title="connecting"></span>
-    <span id="chip" class="chip" hidden>exited</span>
-    <span id="machine" title="This machine"></span>
     <div id="tabs" role="tablist" aria-label="Sessions"></div>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
-    <button id="new" title="New session (Alt+Shift+T)" aria-label="New session" aria-keyshortcuts="Alt+Shift+T">+</button>
-<button id="newwith" hidden aria-haspopup="menu" aria-expanded="false" title="New session with a profile" aria-label="New session with a profile">&#9662;</button>
+    <button id="overflow" hidden title="All tabs" aria-label="All tabs" aria-haspopup="dialog">»</button>
+    <div id="create">
+      <button id="new" title="New session (Alt+Shift+T)" aria-label="New session" aria-keyshortcuts="Alt+Shift+T">+</button>
+      <button id="newwith" hidden aria-haspopup="menu" aria-expanded="false" title="New session with a profile" aria-label="New session with a profile">&#9662;</button>
+    </div>
     <span class="grow"></span>
-    <span id="cwd" title="Current directory of the attached session"></span>
-    <button id="alltabs" title="Find a tab: the open tabs, filtered by name, number or directory (Alt+Shift+F)" aria-keyshortcuts="Alt+Shift+F" aria-haspopup="dialog">Tabs</button>
-    <button id="past" hidden title="Sessions whose tab was closed: reopen or delete them">Past<span class="opt"> sessions</span></button>
+    <div id="headersep" role="separator" aria-orientation="vertical" aria-label="Tab area width" tabindex="0" title="Drag to resize, double-click to reset"></div>
+    <div id="actions">
+      <button id="alltabs" title="Tabs (Alt+Shift+F)" aria-label="Tabs" aria-keyshortcuts="Alt+Shift+F" aria-haspopup="dialog"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h17M3 10h7M3 15h5M19 17l3 3M20 14a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg></button>
+      <button id="paste" title="Paste" aria-label="Paste"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6M9 16h4"/></svg></button>
+      <button id="find" title="Find (Ctrl+Shift+F)" aria-label="Find" aria-keyshortcuts="Control+Shift+F"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6"/></svg></button>
+      <button id="split" title="Split" aria-label="Split" aria-pressed="false"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM12 4v16"/></svg></button>
+      <button id="more" title="More" aria-label="More" aria-controls="moremenu" aria-expanded="false"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.1M12 12h.1M19 12h.1"/></svg></button>
+      <button id="settings" title="Settings" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4l.6 2.5 2 .9 2.3-1.1 2 3.4-1.9 1.8v4.9l1.9 1.9-2 3.4-2.3-1.1-2 .9L14 22h-4l-.6-2.5-2-.9-2.3 1.1-2-3.4L5 14.4V9.5L3.1 7.7l2-3.4 2.3 1.1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0"/></svg></button>
+    </div>
   </div>
-  <div class="hrow keys">
-    <button id="ctrlc" title="Send Ctrl-C">Ctrl-C</button>
-    <button id="ctrld" title="Send Ctrl-D (EOF)">Ctrl-D</button>
+  <div id="moremenu" hidden role="group" aria-label="More actions">
+    <h3>Session</h3>
+    <button data-action="alltabs" data-key="Alt+Shift+F" hidden>Tabs</button>
+    <button id="past" hidden>Past sessions</button>
+    <h3>Send</h3>
+    <button id="ctrlc" data-key="Ctrl+C" title="Send Ctrl-C">Ctrl-C</button>
+    <button id="ctrld" data-key="Ctrl+D" title="Send Ctrl-D (EOF)">Ctrl-D</button>
     <button id="clear">Clear</button>
-    <button id="paste" title="Paste clipboard text into the terminal">Paste</button>
+    <h3>Clipboard</h3>
+    <button data-action="paste" data-key="Ctrl+Shift+V">Paste</button>
     <button id="copyscreen" title="Copy the visible screen text to the clipboard">Copy screen</button>
     <button id="copyhistory" title="Copy the whole history of this tab and its screen to the clipboard, as text">Copy history</button>
     <button id="downloadhistory" hidden>Download history</button>
-    <button id="shot" title="Copy the visible screen to the clipboard as a PNG image, to paste elsewhere">Screenshot</button>
-    <button id="find" title="Find text in the history and on the screen (Ctrl+Shift+F)">Find</button>
-    <button id="split" aria-pressed="false" title="Show another tab beside this one: two panes, side by side. Press again to close the side pane (its tab stays open).">Split</button>
-<button id="readview" aria-pressed="false" title="Read this tab's output as a document: Markdown is drawn (headings, lists, tables, code). Press again, or Esc, for the terminal.">Read</button>
-<button id="settings" aria-haspopup="dialog" aria-expanded="false" title="Theme and text size">Settings</button>
+    <h3>View</h3>
+    <button id="readview" aria-pressed="false">Read</button>
+    <button id="shot">Screenshot</button>
+    <button data-action="find" data-key="Ctrl+Shift+F" hidden>Find</button>
+    <button data-action="split" hidden>Split</button>
+    <button data-action="settings" hidden>Settings</button>
   </div>
 </header>
 <div id="profmenu" role="menu" aria-label="Profiles" hidden></div>
@@ -762,17 +759,19 @@
   <div class="dbtns"><button id="closeno" type="button">Cancel</button><button id="closeyes" type="button" class="primary">Close the tab</button></div>
 </dialog>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
-<dialog id="pastdlg" aria-labelledby="pasttitle">
-  <div class="dhead"><span id="pasttitle">Past sessions</span><span class="grow"></span><button id="pastclose" title="Close" aria-label="Close">×</button></div>
-  <p id="pastnote"></p>
-  <p id="pasterr" role="alert" hidden></p>
-  <input id="pastq" class="dfilter" type="text" aria-label="Filter the past sessions by name, number or directory" placeholder="Filter by name, number or directory" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-  <div id="pastlist"></div>
-</dialog>
 <dialog id="tabsdlg" aria-labelledby="tabstitle">
   <div class="dhead"><span id="tabstitle">Tabs</span><span class="grow"></span><button id="tabsclose" title="Close" aria-label="Close">×</button></div>
   <input id="tabsq" class="dfilter" type="text" role="combobox" aria-controls="tabslist" aria-expanded="true" aria-autocomplete="list" aria-label="Filter the tabs by name, number or directory" placeholder="Filter by name, number or directory" title="Up / Down: choose a tab. Enter: go to it." autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-  <div id="tabslist" role="listbox" aria-label="Open tabs"></div>
+  <div id="sessionlists">
+    <h3>Open</h3>
+    <div id="tabslist" role="listbox" aria-label="Open tabs"></div>
+    <section id="pastsection" hidden>
+      <h3>Past sessions</h3>
+      <p id="pastnote"></p>
+      <p id="pasterr" role="alert" hidden></p>
+      <div id="pastlist"></div>
+    </section>
+  </div>
 </dialog>
 <dialog id="pastedlg" aria-labelledby="pastetitle" aria-describedby="pastenote">
   <div class="dhead"><span id="pastetitle"></span></div>
@@ -1037,7 +1036,7 @@ const TC_WIDTH_WIDE = [
   0x1f93c,0x1f945,0x1f947,0x1f9ff,0x1fa70,0x1fa7c,0x1fa80,0x1fa89,0x1fa8f,0x1fac6,0x1face,0x1fadc,0x1fadf,0x1fae9,0x1faf0,0x1faf8,
   0x20000,0x2fffd,0x30000,0x3fffd
 ];
-// --- images (BT-009 FR-36) ---------------------------------------------------
+// --- images (BT-009 FR-45) ---------------------------------------------------
 // The most rows one image takes, and the most images that begin on one row.
 const TC_IMAGE_ROWS_MAX = 200;
 const TC_IMAGE_ROW_MOST = 16;
@@ -1420,8 +1419,12 @@ class TermCore {
   // is shown, the rows after the history are its rows: none is a prompt's.)
   rowAtAbs(i) { return i < this.scrollback.length ? this.scrollback[i] : this.grid[i - this.scrollback.length]; }
   // The images that begin on line `i` (history and screen, counted from the
-  // oldest line): [{ id, x, c, r, fill }], or null. (BT-009 FR-36.)
+  // oldest line): [{ id, x, c, r, fill }], or null. (BT-009 FR-45.)
   imagesAt(i) { const row = i >= 0 ? this.rowAtAbs(i) : null; return (row && row.images) || null; }
+  // Is the image `im` of the row `i` not to be drawn? While the alternate
+  // screen is shown, one of the history that would reach down onto the
+  // screen: the rows it was on are not the ones that are shown there.
+  imageHidden(i, im) { return this.altActive && i < this.scrollback.length && i + im.r > this.scrollback.length; }
   // 0: no prompt starts on the row; 1: one does; 2: one whose command failed.
   promptOf(i) { const row = i >= 0 ? this.rowAtAbs(i) : null; return row && row.prompt ? row.prompt : 0; }
   // The nearest row before / after row `i` that a prompt starts on (-1: none).
@@ -2097,7 +2100,7 @@ class TermCore {
       this.link = !this.oscOver && tcIsLinkUrl(url) ? url : null;
       return;
     }
-    // An image, as the server refers to it (BT-009 FR-36; BT-003 FR-74):
+    // An image, as the server refers to it (BT-009 FR-45; BT-003 FR-80):
     // 7373;bt;image;<id>;<pixels wide>;<pixels high>;<width>;<height>;<keep the ratio>;<stay>
     // or, for one that is not shown, 7373;bt;image;0;<why>.
     if (payload.startsWith("7373;bt;image;")) {
@@ -2257,16 +2260,22 @@ function tcFindJoins(row, cols) { // does this row's line go on in the next row?
 // look ahead or behind — is not there, and says so.
 //
 // tcReCompile(source, exact) → a program; throws an Error that says what
-// is wrong. Not exact: the pattern's letters are folded to small ones and
-// its classes take a letter in either case — the text given to tcReExec
-// is folded by who searches (as for a search without a pattern).
-// tcReExec(program, text, from) → [start, end] of the first match that
+// is wrong. Not exact: the pattern's letters are folded to small ones, a
+// letter of the text is taken in either case, and so is one in a class.
+// The text is given as it is, not folded: what \w and \b call a word is
+// said of the character that is there.
+// tcReEach(program, text, fn) → fn(start, end) for the matches of a line,
+// one after the other.
+// tcReExec(program, text, from[, alive]) → [start, end] of the first match that
 // begins at or after from and is not empty (of those that begin there, the
 // one the pattern prefers: what is written first, a repeat as long — or,
 // lazy, as short — as it can be), or null. A match of nothing is none: a
 // search finds text.
-const TC_RE_SIZE_MAX = 20000;   // instructions of a program
+const TC_RE_SIZE_MAX = 20000;   // instructions of a program (and the ranges of its classes)
 const TC_RE_COUNT_MAX = 1000;   // the most a {n,m} may say
+const TC_RE_SOURCE_MAX = 4096;  // characters of a pattern
+const TC_RE_DEPTH_MAX = 100;    // groups within groups
+const TC_RE_ALIVE_MAX = 64 * 1024 * 1024; // places × instructions of what tcReAlive notes (bits)
 const TC_RE_CHAR = 0, TC_RE_ANY = 1, TC_RE_SET = 2, TC_RE_SPLIT = 3, TC_RE_JMP = 4, TC_RE_BOL = 5, TC_RE_EOL = 6, TC_RE_WB = 7, TC_RE_NWB = 8, TC_RE_MATCH = 9;
 function tcReWord(cp) { return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95; }
 function tcReSpace(cp) {
@@ -2277,18 +2286,31 @@ const TC_RE_NAMED = {
   d: (cp) => cp >= 48 && cp <= 57, w: tcReWord, s: tcReSpace,
   D: (cp) => cp >= 0 && !(cp >= 48 && cp <= 57), W: (cp) => cp >= 0 && !tcReWord(cp), S: (cp) => cp >= 0 && !tcReSpace(cp),
 };
+// The small letter of a character, where that is one character too (else itself).
+function tcReLow(cp) {
+  if (cp < 128) return cp >= 65 && cp <= 90 ? cp | 32 : cp;
+  const low = String.fromCodePoint(cp).toLowerCase();
+  return low.length === (cp > 0xffff ? 2 : 1) ? low.codePointAt(0) : cp;
+}
 function tcReSetHas(set, cp) {
+  // (The ranges are in order and apart — tcReCompile makes them so: looked up, not read through.)
+  const r = set.ranges;
   const has = (c) => {
-    for (let i = 0; i < set.ranges.length; i += 2) if (c >= set.ranges[i] && c <= set.ranges[i + 1]) return true;
-    for (const named of set.named) if (named(c)) return true;
+    let lo = 0, hi = (r.length >> 1) - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (c < r[2 * mid]) hi = mid - 1; else if (c > r[2 * mid + 1]) lo = mid + 1; else return true;
+    }
     return false;
   };
   let hit = has(cp);
+  // (A class by its letter — \w, \d, \s — is said of the character itself, in either case.)
+  if (!hit) for (const named of set.named) if (named(cp)) { hit = true; break; }
   if (!hit && set.fold) {
     if (cp < 128) { if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) hit = has(cp ^ 32); }
     else {
       const ch = String.fromCodePoint(cp), up = ch.toUpperCase(), low = ch.toLowerCase();
-      hit = (up !== ch && has(up.codePointAt(0))) || (low !== ch && has(low.codePointAt(0)));
+      hit = (up !== ch && up.length === ch.length && has(up.codePointAt(0))) || (low !== ch && low.length === ch.length && has(low.codePointAt(0)));
     }
   }
   return hit !== set.neg;
@@ -2297,6 +2319,7 @@ function tcReCompile(source, exact) {
   const src = String(source), fold = !exact;
   let at = 0;
   const fail = (what) => { throw new Error(what); };
+  if (src.length > TC_RE_SOURCE_MAX) fail("the pattern is too large (over " + TC_RE_SOURCE_MAX + " characters)");
   const peek = () => (at < src.length ? src[at] : "");
   const cpAt = () => { const cp = src.codePointAt(at); at += cp > 0xffff ? 2 : 1; return cp; };
   const folded = (cp) => {
@@ -2321,22 +2344,26 @@ function tcReCompile(source, exact) {
     const plain = { t: 9, n: 10, r: 13, f: 12, v: 11, 0: 0 };
     if (inClass && ch === "b") { at++; return { c: 8 }; }
     if (Object.prototype.hasOwnProperty.call(plain, ch)) { at++; return { c: plain[ch] }; }
-    if (ch === "x") { at++; const v = hex(2); if (v >= 0) return { c: v }; return { c: 120 }; }
+    // (A number that is none is not taken for the letter x or u: it is said.)
+    if (ch === "x") { at++; const v = hex(2); if (v < 0) fail("\\x needs two hex digits"); return { c: v }; }
     if (ch === "u") {
       at++;
       if (src[at] === "{") {
         const end = src.indexOf("}", at);
         const digits = end > at ? src.slice(at + 1, end) : "";
-        if (/^[0-9a-fA-F]{1,6}$/.test(digits) && parseInt(digits, 16) <= 0x10ffff) { at = end + 1; return { c: parseInt(digits, 16) }; }
-        return { c: 117 };
+        if (!/^[0-9a-fA-F]{1,6}$/.test(digits) || parseInt(digits, 16) > 0x10ffff) fail("\\u{…} needs the number of a character (1 to 6 hex digits, 10FFFF at the most)");
+        at = end + 1;
+        return { c: parseInt(digits, 16) };
       }
       const v = hex(4);
-      return { c: v >= 0 ? v : 117 };
+      if (v < 0) fail("\\u needs four hex digits, or {…}");
+      return { c: v };
     }
     return { c: cpAt() }; // (a sign, or a letter escaped for nothing: itself)
   };
   const klass = () => { // after the [
     const set = { neg: false, ranges: [], named: [], fold };
+    const pairs = [];
     if (peek() === "^") { set.neg = true; at++; }
     let first = true;
     for (;;) {
@@ -2351,21 +2378,40 @@ function tcReCompile(source, exact) {
         at++;
         let hi;
         if (src[at] === "\\") { at++; hi = escape(true); } else hi = { c: cpAt() };
-        if (hi.named) { at = back; set.ranges.push(lo.c, lo.c); continue; } // (a - before a class name is itself)
+        if (hi.named) { at = back; pairs.push([lo.c, lo.c]); continue; } // (a - before a class name is itself)
         if (hi.c < lo.c) fail("a range in [ ] is out of order");
-        set.ranges.push(lo.c, hi.c);
-      } else set.ranges.push(lo.c, lo.c);
+        pairs.push([lo.c, hi.c]);
+      } else pairs.push([lo.c, lo.c]);
+    }
+    // In order, and those that touch or lie over one another as one: a
+    // character named a thousand times is one range.
+    pairs.sort((a, b) => a[0] - b[0]);
+    for (const [lo, hi] of pairs) {
+      const n = set.ranges.length;
+      if (n && lo <= set.ranges[n - 1] + 1) { if (hi > set.ranges[n - 1]) set.ranges[n - 1] = hi; }
+      else set.ranges.push(lo, hi);
     }
     return { t: "set", set };
   };
   // A count in braces at the place, { min, max }, or null (the { is itself then).
+  // (Read to its }, however many digits: a number is counted no further than "too many".)
   const count = () => {
-    const m = /^\{(\d+)(,(\d*))?\}/.exec(src.slice(at, at + 24));
-    if (!m) return null;
-    const min = Number(m[1]), max = m[2] === undefined ? min : m[3] === "" ? Infinity : Number(m[3]);
+    if (src[at] !== "{") return null;
+    let i = at + 1;
+    const number = () => {
+      const from = i;
+      let v = 0;
+      while (i < src.length && src[i] >= "0" && src[i] <= "9") { if (v <= TC_RE_COUNT_MAX) v = v * 10 + (src.charCodeAt(i) - 48); i++; }
+      return i > from ? v : -1;
+    };
+    const min = number();
+    if (min < 0) return null;
+    let max = min;
+    if (src[i] === ",") { i++; const v = number(); max = v < 0 ? Infinity : v; }
+    if (src[i] !== "}") return null;
     if (min > TC_RE_COUNT_MAX || (max !== Infinity && max > TC_RE_COUNT_MAX)) fail("the pattern is too large (a count over " + TC_RE_COUNT_MAX + ")");
     if (max < min) fail("the numbers in { } are out of order");
-    at += m[0].length;
+    at = i + 1;
     return { min, max };
   };
   let depth = 0;
@@ -2378,10 +2424,13 @@ function tcReCompile(source, exact) {
         else if (src[at + 1] === "<" && src[at + 2] !== "=" && src[at + 2] !== "!") {
           const end = src.indexOf(">", at);
           if (end < 0) fail("( is not closed");
+          // (The name is not used — nothing is taken out of a match — but it is a name.)
+          if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(src.slice(at + 2, end))) fail("the name of a group ((?<name>…)) is letters, digits, _ and $, and begins with no digit");
           at = end + 1;
         } else fail("looking ahead or behind ((?=…), (?!…), (?<=…), (?<!…)) is not supported");
       }
       depth++;
+      if (depth > TC_RE_DEPTH_MAX) fail("the pattern is too large (groups more than " + TC_RE_DEPTH_MAX + " deep)");
       const inner = alt();
       if (peek() !== ")") fail("( is not closed");
       at++;
@@ -2393,7 +2442,11 @@ function tcReCompile(source, exact) {
     if (ch === "^") { at++; return { t: "bol" }; }
     if (ch === "$") { at++; return { t: "eol" }; }
     if (ch === "*" || ch === "+" || ch === "?") fail("nothing to repeat before " + ch);
-    if (ch === "{" && count()) fail("nothing to repeat before {");
+    if (ch === "{") {
+      let counts;
+      try { counts = !!count(); } catch (e) { counts = true; } // (a count that is too large is a count)
+      if (counts) fail("nothing to repeat before {");
+    }
     if (ch === "\\") {
       at++;
       const e = escape(false);
@@ -2431,6 +2484,28 @@ function tcReCompile(source, exact) {
   }
   const tree = alt();
   if (at < src.length) fail(src[at] === ")" && depth === 0 ? ") without a (" : "unexpected " + src[at]);
+  // What a part will take in the program, before any of it is written
+  // (counted no further than "too large"). A part that takes nothing — an
+  // empty group, a repeat of one — is not written at all, however often
+  // it is repeated: it matches nothing, and is no work.
+  const over = TC_RE_SIZE_MAX + 1;
+  const weigh = (node) => {
+    if (node.w !== undefined) return node.w;
+    let w = 1;
+    switch (node.t) {
+      case "set": w = 1 + (node.set.ranges.length >> 1); break;
+      case "group": w = weigh(node.node); break;
+      case "cat": w = 0; for (const part of node.parts) { w += weigh(part); if (w > over) break; } break;
+      case "alt": w = 2 * (node.ways.length - 1); for (const way of node.ways) { w += weigh(way); if (w > over) break; } break;
+      case "rep": {
+        const body = weigh(node.node);
+        w = body === 0 ? 0 : node.max === Infinity ? Math.max(node.min, 1) * body + 2 : node.max * body + (node.max - node.min);
+        break;
+      }
+    }
+    return (node.w = Math.min(w, over));
+  };
+  if (weigh(tree) + 1 > TC_RE_SIZE_MAX) fail("the pattern is too large");
   // The program.
   const op = [], arg = [], x = [], y = [], sets = [];
   const put = (o, a) => {
@@ -2464,6 +2539,7 @@ function tcReCompile(source, exact) {
         break;
       }
       case "rep": {
+        if (weigh(node.node) === 0) break; // (a repeat of nothing)
         // (Of its two ways a split takes x first: to go on with the repeat, or — lazy — to leave it.)
         const fork = (into, out) => { const s = put(TC_RE_SPLIT); if (node.lazy) { x[s] = out; y[s] = into; } else { x[s] = into; y[s] = out; } return s; };
         if (node.max === Infinity) {
@@ -2499,16 +2575,99 @@ function tcReCompile(source, exact) {
   emit(tree);
   put(TC_RE_MATCH);
   const n = op.length;
+  // From which instructions an instruction is come to without a character
+  // taken (for tcReAlive): revAt[pc] .. revAt[pc + 1] in rev.
+  const revAt = new Int32Array(n + 1);
+  const goes = (pc, fn) => {
+    if (op[pc] === TC_RE_JMP) fn(x[pc]);
+    else if (op[pc] === TC_RE_SPLIT) { fn(x[pc]); fn(y[pc]); }
+    else if (op[pc] === TC_RE_BOL || op[pc] === TC_RE_EOL || op[pc] === TC_RE_WB || op[pc] === TC_RE_NWB) fn(pc + 1);
+  };
+  for (let pc = 0; pc < n; pc++) goes(pc, (to) => { revAt[to + 1]++; });
+  for (let pc = 0; pc < n; pc++) revAt[pc + 1] += revAt[pc];
+  const rev = new Int32Array(revAt[n]), filled = new Int32Array(n);
+  for (let pc = 0; pc < n; pc++) goes(pc, (to) => { rev[revAt[to] + filled[to]++] = pc; });
   return {
-    op: Int8Array.from(op), arg: Int32Array.from(arg), x: Int32Array.from(x), y: Int32Array.from(y), sets,
-    // (What a search keeps between its steps: two lists of the ways still open, and which were seen at this place.)
+    op: Int8Array.from(op), arg: Int32Array.from(arg), x: Int32Array.from(x), y: Int32Array.from(y), sets, fold, revAt, rev,
+    // (What a search keeps between its steps: two lists of the ways still open, and which were seen at this place.
+    // `seen` holds numbers that only grow, for as long as the page is open: as numbers that do not wrap.)
     pcA: new Int32Array(n), stA: new Int32Array(n), pcB: new Int32Array(n), stB: new Int32Array(n),
-    seen: new Int32Array(n), gen: 0, stack: new Int32Array(n * 2 + 2),
+    seen: new Float64Array(n), gen: 0, stack: new Int32Array(n * 2 + 2),
+    work: 0,    // places read so far (how much work it was)
+    reached: 0, // where the last tcReExec stopped reading
   };
 }
-function tcReExec(prog, s, from) {
-  const { op, arg, x, y, sets, seen, stack } = prog;
-  const len = s.length;
+// Whether the instruction pc takes the character cp (CHAR, ANY, SET).
+function tcReTakes(prog, pc, cp) {
+  const o = prog.op[pc];
+  if (o === TC_RE_CHAR) return cp === prog.arg[pc] || (prog.fold && tcReLow(cp) === prog.arg[pc]);
+  return o === TC_RE_ANY ? true : tcReSetHas(prog.sets[prog.arg[pc]], cp);
+}
+// For every place of the text and every instruction: whether a match can
+// still be come to from there (bits, place × instructions + instruction),
+// read from the end of the text backwards — once. With it tcReExec lets
+// go of a way as soon as it leads nowhere, and stops reading where its
+// match ends. null: the text and the program are too large to note it.
+function tcReAlive(prog, s) {
+  const { op, revAt, rev, stack } = prog;
+  const n = op.length, len = s.length;
+  if ((len + 1) * n > TC_RE_ALIVE_MAX) return null;
+  const bits = new Uint8Array((((len + 1) * n) >> 3) + 1);
+  for (let p = len; p >= 0; p--) {
+    // (Not in the middle of a character of two units: no way stands there.)
+    if (p > 0 && p < len && (s.charCodeAt(p) & 0xfc00) === 0xdc00 && (s.charCodeAt(p - 1) & 0xfc00) === 0xd800) continue;
+    const cp = p < len ? s.codePointAt(p) : -1;
+    const base = p * n, after = (p + (cp > 0xffff ? 2 : 1)) * n;
+    let top = 0;
+    for (let pc = 0; pc < n; pc++) {
+      const o = op[pc];
+      let on = o === TC_RE_MATCH;
+      if (!on && o <= TC_RE_SET && cp >= 0) { const b = after + pc + 1; on = (bits[b >> 3] & (1 << (b & 7))) !== 0 && tcReTakes(prog, pc, cp); }
+      if (on) { bits[(base + pc) >> 3] |= 1 << ((base + pc) & 7); stack[top++] = pc; }
+    }
+    // ... and whatever comes to one of those without taking a character.
+    let before = -1, here = -1;
+    while (top > 0) {
+      const to = stack[--top];
+      for (let k = revAt[to]; k < revAt[to + 1]; k++) {
+        const pc = rev[k], b = base + pc;
+        if (bits[b >> 3] & (1 << (b & 7))) continue;
+        const o = op[pc];
+        let on = true;
+        if (o === TC_RE_BOL) on = p === 0;
+        else if (o === TC_RE_EOL) on = p === len;
+        else if (o === TC_RE_WB || o === TC_RE_NWB) {
+          if (before < 0) { before = p > 0 && tcReWord(s.charCodeAt(p - 1)) ? 1 : 0; here = p < len && tcReWord(s.charCodeAt(p)) ? 1 : 0; }
+          on = (before !== here) === (o === TC_RE_WB);
+        }
+        if (on) { bits[b >> 3] |= 1 << (b & 7); stack[top++] = pc; }
+      }
+    }
+  }
+  prog.work += len + 1;
+  return bits;
+}
+// The matches of the pattern in a line, one after the other: fn(start,
+// end). A way that is preferred to the match found is followed to its end
+// — which may be the end of the line, for nothing: when a line is read
+// that way more than a few times over, what can still match is noted once
+// (tcReAlive; `eager`: at once), and no match costs more than its length.
+function tcReEach(prog, text, fn, eager) {
+  let alive = eager ? tcReAlive(prog, text) : null, noted = !!eager, waste = 0, from = 0;
+  while (from <= text.length) {
+    const m = tcReExec(prog, text, from, alive);
+    if (!m) break;
+    fn(m[0], m[1]);
+    from = m[1]; // (never empty)
+    if (!noted) {
+      waste += prog.reached - m[1];
+      if (waste > 2 * text.length + 256) { noted = true; alive = tcReAlive(prog, text); }
+    }
+  }
+}
+function tcReExec(prog, s, from, alive) {
+  const { op, arg, x, y, sets, seen, stack, fold } = prog;
+  const len = s.length, size = op.length;
   let pcC = prog.pcA, stC = prog.stA, pcN = prog.pcB, stN = prog.stB, nC = 0, nN = 0;
   let gen = prog.gen;
   let matched = null;
@@ -2522,6 +2681,8 @@ function tcReExec(prog, s, from) {
       const pc = stack[--top];
       if (seen[pc] === gen) continue;
       seen[pc] = gen;
+      // (Known to lead to no match from here: let go.)
+      if (alive) { const b = pos * size + pc; if (!(alive[b >> 3] & (1 << (b & 7)))) continue; }
       switch (op[pc]) {
         case TC_RE_JMP: stack[top++] = x[pc]; break;
         case TC_RE_SPLIT: stack[top++] = y[pc]; stack[top++] = x[pc]; break; // (x is taken first)
@@ -2540,7 +2701,9 @@ function tcReExec(prog, s, from) {
   let pos = Math.max(0, from);
   if (pos > len) return null;
   gen++;
+  let work = 0;
   for (;;) {
+    work++;
     // A match may begin here — as long as none was found: one that begins further on is not the first.
     if (!matched) add(false, 0, pos, pos);
     const cp = pos < len ? s.codePointAt(pos) : -1;
@@ -2554,6 +2717,7 @@ function tcReExec(prog, s, from) {
     }
     gen++;
     nN = 0;
+    let low = -2; // the character in small letters, when it is asked for
     for (let i = 0; i < nC; i++) {
       const pc = pcC[i];
       const o = op[pc];
@@ -2563,7 +2727,12 @@ function tcReExec(prog, s, from) {
         break; // (the ways after it in the list are worse ones)
       }
       if (cp < 0) continue;
-      if (o === TC_RE_CHAR ? cp === arg[pc] : o === TC_RE_ANY ? true : tcReSetHas(sets[arg[pc]], cp)) add(true, pc + 1, stC[i], next);
+      let takes;
+      if (o === TC_RE_CHAR) {
+        takes = cp === arg[pc];
+        if (!takes && fold) { if (low === -2) low = tcReLow(cp); takes = low === arg[pc]; }
+      } else takes = o === TC_RE_ANY ? true : tcReSetHas(sets[arg[pc]], cp);
+      if (takes) add(true, pc + 1, stC[i], next);
     }
     let swap = pcC; pcC = pcN; pcN = swap;
     swap = stC; stC = stN; stN = swap;
@@ -2572,6 +2741,8 @@ function tcReExec(prog, s, from) {
     pos = next;
   }
   prog.gen = gen;
+  prog.work += work;
+  prog.reached = Math.min(pos, len);
   return matched;
 }
 class TermFind {
@@ -2656,9 +2827,10 @@ class TermFind {
     const needle = this.exact ? this.needle : this.needle.toLowerCase();
     if (!needle || (this.regex && !this.prog)) return;
     // Letters are folded on the whole line at once; where that changes
-    // the length of the text (a few letters do), cell by cell.
+    // the length of the text (a few letters do), cell by cell. (Not for a
+    // pattern: it reads the line as it is, and takes a letter in either case.)
     let text = this.lineText(rows, cols, false), fold = false;
-    if (!this.exact) {
+    if (!this.exact && !this.regex) {
       const lower = text.s.toLowerCase();
       if (lower.length === text.s.length) text = { s: lower, starts: text.starts };
       else { text = this.lineText(rows, cols, true); fold = true; }
@@ -2675,13 +2847,7 @@ class TermFind {
       let end = text.s.length;
       while (end > 0 && (text.s.charCodeAt(end - 1) === 32 || text.s.charCodeAt(end - 1) === 0xa0)) end--;
       const body = end < text.s.length ? text.s.slice(0, end) : text.s;
-      let from = 0;
-      while (from <= body.length) {
-        const m = tcReExec(this.prog, body, from);
-        if (!m) break;
-        if (m[1] > m[0]) { hit(m[0], m[1]); from = m[1]; }
-        else from = m[0] + (body.codePointAt(m[0]) > 0xffff ? 2 : 1);
-      }
+      tcReEach(this.prog, body, hit);
       return;
     }
     let at = text.s.indexOf(needle);
@@ -2864,12 +3030,6 @@ function screenshotNotCopiedNote(o) {
       : "This browser gives a page no way to put a picture on the clipboard";
   return `${why}: the screenshot was not copied. It was saved as a file (${(o && o.name) || "a PNG"}) instead.`;
 }
-function formatCwdLabel(cwd) {
-  // Header label for the attached session's current directory. Blank
-  // when the server has not reported one (older server, exited session).
-  const c = String(cwd == null ? "" : cwd).trim();
-  return c ? "cwd: " + c : "";
-}
 function formatSessionError(message) {
   // Display text for a session creation/attach failure reported by the
   // server. A blank message still says what happened, just without detail.
@@ -2884,13 +3044,6 @@ function cwdBaseName(cwd) {
   const parts = c.split(/[\\/]/);
   return parts[parts.length - 1] || "";
 }
-function formatMachineLabel(machine) {
-  // Header text for the machine this server runs on (Issue #57): the
-  // configured machine_label, or the hostname the server resolved it
-  // to. Blank when the server reported none (older server), so the
-  // header simply omits it.
-  return typeof machine === "string" ? machine.trim() : "";
-}
 function sessionTabTitle(s) {
   // Browser tab title for a session (Issue #43). Every tab used to
   // read "browser-terminal — shell-N", indistinguishable in the tab
@@ -2901,8 +3054,7 @@ function sessionTabTitle(s) {
   // decision 2026-12-04, superseding Issue #57's prefix): leading
   // with the hostname made every tab truncate to the same string
   // and pushed the session name — the part a rename changes (Issue
-  // #63) — out of sight. The machine identity is shown in the
-  // header strip instead (see setMachine).
+  // #63) — out of sight.
   const label = (s && s.name) || "shell";
   const user = s && typeof s.user_name === "string" ? s.user_name.trim() : "";
   if (user) return user + " · " + label;
@@ -2914,7 +3066,7 @@ function sessionTabParts(s) {
   // What a session's tab says, in the order it says it (Issue #108):
   // the label the session was made with (shell-N — the number seats are
   // called by; a rename never changes it), the name the user gave it,
-  // if any, and the state when the shell has exited (as the header chip).
+  // if any, and the state when the shell has exited (in the tab).
   // A tab without a name says, after its number, the title the program
   // in it gave its terminal (Issue #184) — an aid: neither the number
   // nor a name is ever replaced by it.
@@ -2933,7 +3085,10 @@ function sessionTabParts(s) {
 // nothing the tab does not say, and it is on every tab: it is no title.
 function sessionTitle(s) {
   const title = s && typeof s.title === "string" ? s.title.trim() : "";
-  return /^(?:[A-Za-z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)[\\/][^<>|"*?\r\n]*\.exe$/i.test(title) ? "" : title;
+  // (One path: after the drive there is no other ":" in it. In front of
+  // it, a console that runs with the administrator's rights puts a word
+  // and ": " — "Administrator: ", in the language of the system.)
+  return /^(?:[^\\/:]{1,40}: +)?(?:[A-Za-z]:|[\\/]{2}[^\\/:]+[\\/][^\\/:]+)[\\/][^<>|"*?:\r\n]*\.exe$/i.test(title) ? "" : title;
 }
 // A tab's tooltip: what it is called, the profile it was opened with, the title.
 function sessionTabTip(s) {
@@ -3766,7 +3921,8 @@ function uploadPlan(files, folders, check) {
   return plan;
 }
 const UPLOAD_WHY = { folder: "a folder", name: "its name cannot be used here", "too-big": "larger than 1 GiB", exists: "already there",
-                     cancelled: "cancelled", directory: "a folder of that name is there", "no-directory": "the directory is gone" };
+                     cancelled: "cancelled", directory: "a folder of that name is there", "no-directory": "the directory is gone",
+                     moved: "the tab is in another directory now: drop it again" };
 // What is said when an upload is over: `sent` files went to `dir`,
 // `failed` [{ name, why }] did not.
 // What is asked before a tab in which a program runs is closed (BT-009
@@ -3953,6 +4109,21 @@ function selOnFrom(stored) { return stored === "on"; }
 // tabs that are marked; `list`: the sessions, in the order of the tabs;
 // `shown`: the tab on show. What is typed goes to the others of the set
 // when — and only when — the tab on show is of the set itself.
+// The most tabs of one set: the server passes input to the tab itself
+// and to 32 others (BT-006 FR-11, item 17).
+const CAST_SET_MAX = 33;
+// The set after the tabs `ids` are marked (`on`) or their marks taken
+// away: { set, refused }. Marks that would make it more than the most
+// are refused — all of them, and the set is as it was.
+function castMarked(set, ids, on) {
+  const next = new Set(set);
+  for (const id of ids) { if (on) next.add(id); else next.delete(id); }
+  if (on && next.size > CAST_SET_MAX && next.size > set.size) return { set: new Set(set), refused: true };
+  return { set: next, refused: false };
+}
+// Whether the tab of `s` shows the mark: not on a server that passes no
+// input on (`supported`), not when its shell has ended.
+function castShown(set, s, supported) { return !!(supported && s && s.alive && set && set.has(s.id)); }
 function castTargets(set, list, shown) {
   if (!set || !shown || !set.has(shown)) return [];
   return (list || []).filter((s) => s.id !== shown && s.alive && set.has(s.id)).map((s) => s.id);
@@ -4044,13 +4215,13 @@ function tabPinClamp(list, moving, before) {
 // --- the list of the tabs, filtered (BT-009 FR-30) --------------------------
 // Does the session have every word of `query`? The words are looked for,
 // whatever their case, in its label (shell-N: the number), the name the
-// user gave it, its directory, its profile and `extra` (what the caller
-// adds: the name of its group).
+// user gave it, its directory, its profile, its title (the one that is
+// shown: sessionTitle) and `extra` (what the caller adds: the name of its group).
 function sessionMatches(s, query, extra) {
   const words = String(query == null ? "" : query).toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
   if (!s) return false;
-  const text = [s.name, s.user_name, s.cwd, s.profile, s.title, extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
+  const text = [s.name, s.user_name, s.cwd, s.profile, sessionTitle(s), extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
   return words.every((w) => text.includes(w));
 }
 // The sessions of `list` that match, in the list's order. (`extraOf`: what
@@ -4185,17 +4356,18 @@ function mdInline(src) {
       let j = i;
       while (j < n && !/[\s<>"'`]/.test(s[j])) j++;
       // Not the stop after it, nor a bracket that was opened before it.
-      let href = s.slice(i, j);
-      for (;;) {
-        const last = href[href.length - 1];
-        if (/[.,;:!?*_~\]]/.test(last)) { href = href.slice(0, -1); continue; }
-        if (last === ")") {
-          let open = 0, shut = 0;
-          for (const c of href) { if (c === "(") open++; else if (c === ")") shut++; }
-          if (shut > open) { href = href.slice(0, -1); continue; }
-        }
+      // (The brackets are counted once, and the end is found without
+      // making the text again for every character that is not of it.)
+      let open = 0, shut = 0;
+      for (let k = i; k < j; k++) { if (s[k] === "(") open++; else if (s[k] === ")") shut++; }
+      let end = j;
+      while (end > i) {
+        const last = s[end - 1];
+        if (/[.,;:!?*_~\]]/.test(last)) { end--; continue; }
+        if (last === ")" && shut > open) { shut--; end--; continue; }
         break;
       }
+      const href = s.slice(i, end);
       if (mdLinkOk(href)) {
         flush();
         out.push({ t: "link", href, c: [{ t: "text", v: href }] });
@@ -4209,7 +4381,74 @@ function mdInline(src) {
   return out;
 }
 function mdIndent(line) { let k = 0; while (k < line.length && (line[k] === " " || line[k] === "\t")) k++; return k; }
-const MD_FENCE = /^(`{3,}|~{3,})[ \t]*([^\s`]*)[^`]*$/;
+// A line that opens a fenced block: three or more ` or ~, then the name
+// of a language, and no ` after them. [the line, the fence, the name], or
+// null. (Read by hand, in one pass: a pattern for it took a time that grew
+// with the square of a long line's length.)
+function mdFence(body) {
+  const ch = body[0];
+  if (ch !== "`" && ch !== "~") return null;
+  let k = 0;
+  while (body[k] === ch) k++;
+  if (k < 3 || body.indexOf("`", k) >= 0) return null;
+  let a = k;
+  while (body[a] === " " || body[a] === "\t") a++;
+  let b = a;
+  while (b < body.length && !/\s/.test(body[b])) b++;
+  return [body, body.slice(0, k), body.slice(a, b)];
+}
+// The end of a text that comes as pieces of bytes (UTF-8): no more than
+// `max` bytes of it, from the start of a line (of a character, when the
+// last line alone is longer) — and no more is held meanwhile than about
+// twice that. push(Uint8Array); finish() → { bytes, cut }.
+function mdEndKeeper(max) {
+  let chunks = [], total = 0, dropped = false, prev = -1; // prev: the byte in front of what is held
+  return {
+    push(chunk) {
+      if (chunk.length > max + 1) {
+        chunk = chunk.slice(chunk.length - max - 1);
+        chunks = []; total = 0; dropped = true; prev = -1;
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+      while (chunks.length > 1 && total - chunks[0].length >= max) {
+        const first = chunks.shift();
+        total -= first.length;
+        if (first.length) prev = first[first.length - 1];
+        dropped = true;
+      }
+    },
+    held() { return total; },
+    finish() {
+      const all = new Uint8Array(total);
+      let at = 0;
+      for (const c of chunks) { all.set(c, at); at += c.length; }
+      if (!dropped && total <= max) return { bytes: all, cut: false };
+      let from = Math.max(0, total - max);
+      const atLine = (from > 0 ? all[from - 1] : prev) === 10;
+      while (from < total && (all[from] & 0xc0) === 0x80) from++; // (to a whole character)
+      if (!atLine) {
+        const nl = all.indexOf(10, from);
+        if (nl >= 0 && nl + 1 < total) from = nl + 1;
+      }
+      return { bytes: all.subarray(from), cut: true };
+    },
+  };
+}
+// Where the block that was at the top of the reading view is, after the
+// text was read again: `keys` are the blocks now, `key` that block,
+// `was` its place before. Blocks in front may have been dropped (the
+// history's end moves on): the same block nearest in front of its old
+// place — or, with none there, the first one after it. -1: it is gone.
+function mdAnchorIndex(keys, key, was) {
+  let best = -1;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] !== key) continue;
+    if (i <= was) best = i;
+    else { if (best < 0) best = i; break; }
+  }
+  return best;
+}
 const MD_HEADING = /^(#{1,6})[ \t]+(\S.*)$/;
 const MD_RULE = /^([-*_])(?:[ \t]*\1){2,}$/;
 const MD_ITEM = /^([-*+•]|\d{1,9}[.)])[ \t]+(\S.*)$/;
@@ -4267,7 +4506,7 @@ function mdBlockLines(lines, depth) {
     const body = line.slice(ind);
     let m;
     // A fenced block: to the fence that closes it, or to the end.
-    if ((body[0] === "`" || body[0] === "~") && (m = MD_FENCE.exec(body))) {
+    if ((m = mdFence(body))) {
       endPara();
       const fence = m[1], code = [];
       i++;
@@ -4917,7 +5156,11 @@ function paintFind() {
   const errEl = document.getElementById("finderr");
   if (errEl.textContent !== wrong) errEl.textContent = wrong;
   if (errEl.hidden !== (wrong === "")) errEl.hidden = wrong === "";
-  if ((findQ.getAttribute("aria-invalid") === "true") !== (wrong !== "")) { if (wrong) findQ.setAttribute("aria-invalid", "true"); else findQ.removeAttribute("aria-invalid"); }
+  // (The field says it is wrong, and where why is written — for as long as it is.)
+  if ((findQ.getAttribute("aria-invalid") === "true") !== (wrong !== "")) {
+    if (wrong) { findQ.setAttribute("aria-invalid", "true"); findQ.setAttribute("aria-errormessage", "finderr"); findQ.setAttribute("aria-describedby", "finderr"); }
+    else { findQ.removeAttribute("aria-invalid"); findQ.removeAttribute("aria-errormessage"); findQ.removeAttribute("aria-describedby"); }
+  }
   const none = finder.needle !== "" && finder.count === 0 && !wrong;
   const text = finder.needle === "" || wrong ? "" : none ? "0" : (i >= 0 ? String(i + 1) : "–") + " / " + finder.count;
   if (findCountEl.textContent !== text) findCountEl.textContent = text;
@@ -5237,7 +5480,7 @@ function openSettings() {
   paintSettings();
   setPanel.hidden = false;
   settingsBtn.setAttribute("aria-expanded", "true");
-  const at = settingsBtn.getBoundingClientRect();
+  const at = (settingsBtn.hidden ? document.getElementById("more") : settingsBtn).getBoundingClientRect();
   setPanel.style.top = (at.bottom + 4) + "px";
   setPanel.style.left = Math.max(4, Math.min(at.right - setPanel.offsetWidth, window.innerWidth - setPanel.offsetWidth - 4)) + "px";
   setPanel.querySelector('[aria-checked="true"]').focus({ preventScroll: true });
@@ -5256,7 +5499,7 @@ document.getElementById("sayout").onclick = () => {
   paintSettings();
 };
 setPanel.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSettings(false); settingsBtn.focus({ preventScroll: true }); }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSettings(true); }
 });
 // The keys (BT-009 FR-43): a press on an action's key asks for the new one.
 document.getElementById("keylist").addEventListener("click", (e) => {
@@ -5301,7 +5544,7 @@ for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", 
 // no longer gets (it used to arrive as Ctrl+F does; Ctrl+F still does).
 document.addEventListener("keydown", (e) => {
   if (pageKeyAction(e) !== "search") return;
-  if (e.isComposing || pastDlg.open || pasteDlg.open || tabsDlg.open) return;
+  if (e.isComposing || tabKeysYield()) return;
   e.preventDefault();
   e.stopPropagation();
   openFind();
@@ -6034,18 +6277,13 @@ function measure() {
 }
 
 // --- WebSocket --------------------------------------------------------------
-const dot = document.getElementById("dot");
-const chipEl = document.getElementById("chip");
-const cwdEl = document.getElementById("cwd");
-const machineEl = document.getElementById("machine");
+const connection = document.getElementById("connection");
 // The attached session's identity for the tab title (Issue #43):
 // label + user name + cwd, refreshed by the session hello, cwd
-// updates, renames and the session-list poll. The machine identity
-// (Issue #57) comes with the same hello and is shown in the header.
+// updates, renames and the session-list poll.
 let currentLabel = "";
 let currentUserName = null;
 let currentCwd = "";
-let currentMachine = "";
 // The bell of the tab this page shows (BT-009 FR-24): while the page is
 // not looked at — hidden, or its window not the one in front — the
 // browser's tab says so, until the page is looked at again. In front of
@@ -6072,15 +6310,8 @@ function updateTitle() {
     ? sessionTabTitle({ name: currentLabel, user_name: currentUserName, cwd: currentCwd })
     : "browser-terminal");
 }
-function setMachine(machine) {
-  currentMachine = typeof machine === "string" ? machine : "";
-  machineEl.textContent = formatMachineLabel(currentMachine);
-  machineEl.title = currentMachine ? "Machine: " + currentMachine : "";
-}
 function setCwd(cwd) {
   currentCwd = cwd || "";
-  cwdEl.textContent = formatCwdLabel(cwd);
-  cwdEl.title = cwd ? "Current directory: " + cwd : "";
   updateTitle();
 }
 const errbar = document.getElementById("errbar");
@@ -6203,29 +6434,25 @@ function updateControlStates() {
   // Input-sending controls are meaningless on a dead or disconnected
   // session; disable them instead of letting clicks go nowhere.
   const canInput = linkOn === true && currentAlive;
-  for (const id of ["ctrlc", "ctrld", "paste"]) {
-    document.getElementById(id).disabled = !canInput;
+  const reason = linkOn === true ? "session ended" : "not connected";
+  for (const button of document.querySelectorAll('#ctrlc, #ctrld, #paste, [data-action="paste"]')) {
+    button.disabled = !canInput;
+    button.dataset.reason = canInput ? "" : reason;
+    if (button.id === "paste") button.title = canInput ? "Paste (Ctrl+Shift+V)" : "Paste — " + reason;
   }
 }
 function setStatus(text, on) {
-  // The header shows the connection state as the dot's color only;
-  // the full text survives as the dot's tooltip / accessible label,
-  // and an exited shell gets its chip next to the tabs.
-  dot.className = "dot " + (on === true ? "on" : on === false ? "off" : "");
-  dot.title = text || "";
-  dot.setAttribute("aria-label", text || "");
+  connection.textContent = text || "";
   linkOn = on;
   const exited = on === true && /\(exited\)/.test(text || "");
   currentAlive = on === true && !exited;
-  chipEl.hidden = !exited;
   updateControlStates();
 }
 // --- the loading display: its state and its paint (Issue #119) --------------
 // `load` is the load in hand (null: none). It starts when a session is
 // asked for (the page opening, a tab chosen, a reconnect), moves through
 // connect → receive → draw as the hello, the replay and the reading of it
-// come, and ends when the screen is on show. The header's dot goes on
-// saying the state of the connection; this says where the screen is.
+// come, and ends when the screen is on show.
 const loadEl = document.getElementById("loading");
 const loadTitleEl = document.getElementById("loadtitle");
 const loadNoteEl = document.getElementById("loadnote");
@@ -6664,7 +6891,6 @@ function connect() {
           streamSession = numbered ? msg.id : null;
           currentLabel = msg.name || "";
           currentUserName = msg.user_name || null;
-          setMachine(msg.machine);
           setCwd(msg.cwd || "");
           updateTitle();
           if (!closeFailureText || lastErrorText !== closeFailureText) applyErrorBar(errorBarAfterEvent(lastErrorText, msg));
@@ -6993,6 +7219,7 @@ ime.addEventListener("keydown", onTerminalKey);
 document.addEventListener("keydown", (e) => {
   const at = document.activeElement;
   if (at && at !== document.body && at !== document.documentElement) return;
+  if (tabKeysYield() || !setPanel.hidden) return;
   if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
   // Copying (and the other browser shortcuts on a selection) keep the
   // selection: giving the field the focus would drop it.
@@ -7094,7 +7321,6 @@ function pasteSend(text) {
   ime.focus({ preventScroll: true });
 }
 async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
-  const btn = document.getElementById("paste");
   // The focus goes to the terminal first: whatever happens next, the
   // paste key works at once.
   ime.focus({ preventScroll: true });
@@ -7104,7 +7330,7 @@ async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
     clipNote(window.isSecureContext === false
       ? `A browser lets a page read the clipboard only on https or localhost, and this address is neither. Press ${PASTE_KEY} to paste: that works here.`
       : `This browser gives a page no way to read the clipboard. Press ${PASTE_KEY} to paste: that works here.`);
-    if (btn) flashLabel(btn, "Paste failed");
+    actionNote("Paste failed");
     return;
   }
   let text = "";
@@ -7112,18 +7338,18 @@ async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
     text = await navigator.clipboard.readText();
   } catch (err) {
     clipNote(`The browser did not let this page read the clipboard (${(err && err.name) || "error"}). Press ${PASTE_KEY} to paste, or allow clipboard access for this site.`);
-    if (btn) flashLabel(btn, "Paste failed");
+    actionNote("Paste failed");
     ime.focus({ preventScroll: true });
     return;
   }
-  if (text) { if (pasteIntoTerminal(text) && btn) flashLabel(btn, "Pasted"); }
-  else { clipNote(""); if (btn) flashLabel(btn, "Clipboard is empty"); ime.focus({ preventScroll: true }); }
+  if (text) { if (pasteIntoTerminal(text)) actionNote("Pasted"); }
+  else { clipNote(""); actionNote("Clipboard is empty"); ime.focus({ preventScroll: true }); }
 }
 // A paste (the browser's own: Ctrl/Cmd+V, the menu) is taken in ONE place,
 // whatever has the focus, and goes to the shell once. Not taken: a paste
 // into another field of the page (the tab's name), which is that field's.
 document.addEventListener("paste", (e) => {
-  if (pastDlg.open || tabsDlg.open) return; // the dialog is in front: not a paste into the shell (its field takes it)
+  if (tabsDlg.open || !moreMenu.hidden || !profMenu.hidden || !tabMenu.hidden || !setPanel.hidden) return;
   if (pasteDlg.open) { e.preventDefault(); return; } // a paste is being asked about: not a second one
   const target = e.target;
   const field = target && target !== ime && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ""));
@@ -7312,7 +7538,7 @@ function paintPrompts() {
 var dropDepth = 0, uploadBusy = false, uploadXhr = null, uploadStopped = false;
 function dropZone(on) {
   const zone = document.getElementById("dropzone");
-  if (on) zone.textContent = "Drop to upload to " + (cwdEl.textContent.replace(/^cwd:\s*/, "") || "this tab's directory");
+  if (on) zone.textContent = "Drop to upload to " + (currentCwd || "this tab's directory") /* (the header shows no cwd any more: BT-009 FR-36) */;
   zone.hidden = !on;
 }
 // (Anywhere else in the page a dropped file does nothing: the browser
@@ -7369,11 +7595,14 @@ function askReplace(names, dir) {
   });
 }
 // One file: "ok", or why not (the server's word, "cancelled", "failed").
-function sendFile(id, file, replace, onProgress) {
+function sendFile(id, file, replace, dir, onProgress) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     uploadXhr = xhr;
-    xhr.open("POST", "/sessions/" + encodeURIComponent(id) + "/upload" + authQuery() + "&name=" + encodeURIComponent(file.name) + (replace ? "&replace=1" : ""));
+    // (`dir`: the directory the server was asked about — and the user, where a file is replaced.
+    // A session that is elsewhere by now gets nothing written: "moved".)
+    xhr.open("POST", "/sessions/" + encodeURIComponent(id) + "/upload" + authQuery() + "&name=" + encodeURIComponent(file.name) + (replace ? "&replace=1" : "")
+      + "&dir=" + encodeURIComponent(dir));
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total) onProgress(e.loaded / e.total); };
     xhr.onload = () => {
@@ -7387,17 +7616,35 @@ function sendFile(id, file, replace, onProgress) {
     xhr.send(file);
   });
 }
-document.getElementById("dropcancel").onclick = () => { uploadStopped = true; if (uploadXhr) uploadXhr.abort(); };
+var uploadAsking = null; // the question to the server that is under way (an AbortController)
+document.getElementById("dropcancel").onclick = () => { uploadStopped = true; if (uploadAsking) uploadAsking.abort(); if (uploadXhr) uploadXhr.abort(); };
 async function uploadFiles(id, files, folders) {
   if (!files.length) return;
   if (uploadBusy) { progNote("An upload is under way: drop the files again when it is over.", 6000); return; }
   uploadBusy = true; uploadStopped = false;
   const bar = document.getElementById("dropbar"), text = document.getElementById("droptext");
   try {
-    const res = await fetch("/sessions/" + encodeURIComponent(id) + "/upload-check" + authQuery(),
-                            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names: files.map((f) => f.name) }) });
-    if (!res.ok) throw new Error("check " + res.status);
-    const check = await res.json();
+    // The question first: where the files go, and which are there. It can
+    // be given up (Cancel), and is given up when the server does not
+    // answer in time — the page takes drops again then.
+    text.textContent = "Asking the server where the files go…";
+    bar.hidden = false;
+    const asking = uploadAsking = new AbortController();
+    const late = setTimeout(() => asking.abort(), REQUEST_TIMEOUT_MS);
+    let check;
+    try {
+      const res = await fetch("/sessions/" + encodeURIComponent(id) + "/upload-check" + authQuery(),
+                              { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names: files.map((f) => f.name) }), signal: asking.signal });
+      if (!res.ok) throw new Error("check " + res.status);
+      check = await res.json();
+    } catch (e) {
+      if (uploadStopped) { progNote("Nothing was uploaded: cancelled.", 5000); return; }
+      throw e;
+    } finally {
+      clearTimeout(late);
+      uploadAsking = null;
+      bar.hidden = true;
+    }
     if (!check.there) { progNote("Nothing was uploaded: the directory of this tab is not there (" + check.dir + ").", 9000); return; }
     const plan = uploadPlan(files.map((f) => ({ name: f.name, size: f.size })), folders, check);
     const failed = plan.skip.slice();
@@ -7412,22 +7659,24 @@ async function uploadFiles(id, files, folders) {
     let sent = 0;
     for (let i = 0; i < todo.length; i++) {
       const file = todo[i];
-      if (uploadStopped) { failed.push({ name: file.name, why: "cancelled" }); continue; }
+      if (uploadStopped) { failed.push({ name: file.name, why: failed.some((f) => f.why === "moved") ? "moved" : "cancelled" }); continue; }
       const show = (share) => { text.textContent = uploadProgress(i + 1, todo.length, file.name, share); bar.hidden = false; };
       show(0);
-      const result = await sendFile(id, file, replace && plan.ask.includes(file.name), show);
+      const result = await sendFile(id, file, replace && plan.ask.includes(file.name), check.dir, show);
       if (result === "ok") sent++; else failed.push({ name: file.name, why: result });
+      // (The tab is in another directory now: the rest is not sent either — the answers were for the one that was shown.)
+      if (result === "moved") uploadStopped = true;
     }
     bar.hidden = true;
     progNote(uploadSaid(sent, failed, check.dir), failed.length ? 12000 : 5000);
   } catch (e) {
     progNote("The upload failed: the server did not answer.", 9000);
   } finally {
-    uploadBusy = false; uploadXhr = null;
+    uploadBusy = false; uploadXhr = null; uploadAsking = null;
     bar.hidden = true;
   }
 }
-// --- the images programs show (BT-009 FR-36) --------------------------------
+// --- the images programs show (BT-009 FR-45) --------------------------------
 // An image is on the cells it takes, under the text: it begins on a row
 // of the terminal (TermCore.imagesAt) and is drawn where that row is. The
 // file is the server's (GET /sessions/<id>/images/<n>); one the server no
@@ -7444,6 +7693,7 @@ function paintImages() {
     for (let n = 0; n < images.length; n++) {
       const im = images[n];
       if (i + im.r <= from) continue; // (all of it is above the view)
+      if (term.imageHidden(i, im)) continue; // (of the history, under the alternate screen)
       const k = sessionId + "/" + im.id + "/" + i + "/" + n;
       want.set(k, { im, y: i - from });
       key += k + "@" + im.x + "," + im.c + "," + im.r + ";";
@@ -7471,7 +7721,7 @@ function paintImages() {
     el.style.cssText = "left:" + (termPadL + im.x * charW) + "px;top:" + (termPadT + y * lineH) + "px;width:" + (im.c * charW) + "px;height:" + (im.r * lineH) + "px;";
   }
 }
-// An image the server did not keep (BT-003 FR-74): said, for the output of now on the screen on show.
+// An image the server did not keep (BT-003 FR-80): said, for the output of now on the screen on show.
 function imageRefused(screen, why) {
   if (screen !== term || (replayJob && replayJob.fresh === screen)) return;
   progNote("An image was not shown: " + (why === "big" ? "it is larger than 8 MiB." : why === "type" ? "it is not a PNG, JPEG, GIF or WebP image." : "its data could not be read."), 6000);
@@ -7696,8 +7946,10 @@ function touchGlideFrom(v, e) {
   touchGlideStop();
   if (!v) return;
   let at = performance.now();
+  const of = term; // (the screen it began in: another tab, shown meanwhile, is not scrolled)
   const frame = (now) => {
     touchGlideFrame = 0;
+    if (term !== of) return;
     const g = touchGlide(v, Math.max(0, Math.min(64, now - at)));
     at = now;
     v = g.v;
@@ -7714,10 +7966,11 @@ termwrap.addEventListener("pointerdown", (e) => {
   // (A second finger: the two are the browser's.)
   if (touchDown.size > 1) { touchScroll = null; return; }
   if (e.target !== termwrap && !e.target.closest("#term")) return; // (the search bar, the scroll bar, a band: their own)
-  touchScroll = { id: e.pointerId, x0: e.clientX, y0: e.clientY, y: e.clientY, on: false, samples: [{ t: e.timeStamp, y: e.clientY }] };
+  touchScroll = { id: e.pointerId, x0: e.clientX, y0: e.clientY, y: e.clientY, on: false, samples: [{ t: e.timeStamp, y: e.clientY }], of: term };
 });
 termwrap.addEventListener("pointermove", (e) => {
   if (!touchScroll || e.pointerId !== touchScroll.id) return;
+  if (touchScroll.of !== term) { touchScroll = null; return; } // (another tab is shown now: the finger began in the other)
   if (!touchScroll.on) {
     if (!touchScrolls(e.clientX - touchScroll.x0, e.clientY - touchScroll.y0)) return;
     // (A selection that the browser began under the finger is being drawn out: not a scroll.)
@@ -7738,10 +7991,21 @@ function touchEnd(e, glide) {
   if (!touchScroll || e.pointerId !== touchScroll.id) return;
   const was = touchScroll;
   touchScroll = null;
-  if (was.on && glide && term.mouseModes.size === 0) touchGlideFrom(touchSpeed(was.samples, e.timeStamp), e);
+  if (was.on && glide && was.of === term && term.mouseModes.size === 0) touchGlideFrom(touchSpeed(was.samples, e.timeStamp), e);
 }
 termwrap.addEventListener("pointerup", (e) => { if (e.pointerType === "touch") touchEnd(e, true); });
 termwrap.addEventListener("pointercancel", (e) => { if (e.pointerType === "touch") touchEnd(e, false); });
+// A finger that leaves where the terminal is not told (the row it went
+// down on was drawn again, and it left outside the terminal) is gone all
+// the same: kept as down, the next finger would be taken for a second.
+// (In the terminal, the handlers above have done it — and the glide.)
+const touchGone = (e) => {
+  if (e.pointerType !== "touch") return;
+  touchDown.delete(e.pointerId);
+  if (touchScroll && e.pointerId === touchScroll.id) touchScroll = null;
+};
+window.addEventListener("pointerup", touchGone);
+window.addEventListener("pointercancel", touchGone);
 // (Typing, or another tab: the glide is over.)
 window.addEventListener("keydown", touchGlideStop, true);
 
@@ -7760,19 +8024,16 @@ const renameInput = document.getElementById("renameinput");
 let renaming = false;  // the rename input is open (in the tab of `renameId`)
 let renameId = null;   // the session the open rename input is for
 let renameWas = "";    // its name when the input was opened
+const pastSection = document.getElementById("pastsection");
 const pastBtn = document.getElementById("past");
-const pastDlg = document.getElementById("pastdlg");
 const pastListEl = document.getElementById("pastlist");
 const pastNoteEl = document.getElementById("pastnote");
-const pastQEl = document.getElementById("pastq");
 // The list of the open tabs (BT-009 FR-30). (`var`: the tabs are drawn
 // before this line has run.)
 var tabsDlg = document.getElementById("tabsdlg");
 var tabsQEl = document.getElementById("tabsq");
 var tabsListEl = document.getElementById("tabslist");
 var tabsPicked = null;       // the id of the row that is chosen
-var tabsSwitched = false;    // the dialog closed by going to a tab
-var tabsOpener = null;       // what had the focus when it was opened
 var tabsFor = "go";          // what a chosen tab is for: "go" to it, or show it to the "side"
 var sideId = null;           // the session in the side pane (BT-009 FR-33); null: one pane
 const pastErrEl = document.getElementById("pasterr");
@@ -7783,7 +8044,6 @@ let groupRename = null;    // the group whose name is being typed: { id, input, 
 let pastSupported = null;  // the server keeps past sessions: null until known
 let pastList = [];         // the last list /past-sessions answered
 let pastRetentionDays = 0;  // how long the server keeps a past session
-let pastReopened = false;   // the dialog is closing because a session was reopened
 let sessionListSeq = 0;     // numbers the list requests, in the order they were made
 let sessionListShown = 0;   // the request whose answer the tabs show
 let tabsSignature = "";
@@ -7819,7 +8079,8 @@ async function fetchWithin(url, options, ms) {
 }
 
 function renderTabs() {
-  if (tabsDlg && tabsDlg.open) renderTabPicker(); // (the list of the tabs shows the same sessions)
+  if (tabsDlg && tabsDlg.open) renderTabPicker(false); // (the list of the tabs shows the same sessions)
+  if (actionBar) paintSplitControl();
   if (typeof sideKeep === "function") sideKeep();  // (the side pane shows one of them)
   // Rebuilt only when something shown has changed: the list is polled,
   // and replacing a tab under the pointer would swallow a click.
@@ -7850,17 +8111,16 @@ function renderTabs() {
   const focusedChip = focused && focused.closest(".tgroup");
   const focusedGroup = focusedChip ? focusedChip.dataset.group : null;
   tabsEl.textContent = "";
-  let activeEl = null;
   // One tab stop for the whole strip (the arrow keys move between tabs):
   // the active tab, or the first one while no session is attached.
   const stopId = sessionList.some((s) => s.id === sessionId) ? sessionId : (sessionList[0] && sessionList[0].id);
   let shownGroup = null; // the group whose label was put out last
   for (const s of sessionList) {
-    // A group: its label, then its tabs — or, folded, its label alone.
+    // A group: its label, then its tabs — when folded, keep the current tab visible.
     const group = groupOf(s.id);
     if (group && group !== shownGroup) tabsEl.appendChild(groupChip(group));
     shownGroup = group;
-    if (group && group.collapsed) continue;
+    if (group && group.collapsed && s.id !== sessionId) continue;
     const label = sessionOptionLabel(s);
     const active = s.id === sessionId;
     const tab = document.createElement("div");
@@ -7924,16 +8184,15 @@ function renderTabs() {
       tab.insertBefore(pinEl, nameEl);
     }
     tabsEl.appendChild(tab);
-    if (active) activeEl = tab;
   }
-  // (Not under a drag: the row is where the drag has scrolled it to.)
-  if (activeEl && !(tabDrag && tabDrag.active)) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (actionBar) layoutHeader();
+
   // (The one tab stop, when the tab that would be it is folded away.)
   if (!tabsEl.querySelector('[tabindex="0"]') && tabsEl.firstElementChild) tabsEl.firstElementChild.tabIndex = 0;
   tabsRebuiltUnderDrag();
   if (focused) {
     const again = focusedId ? tabElement(focusedId) : focusedGroup ? chipElement(focusedGroup) : null;
-    const target = again ? (focusedClose ? again.querySelector(".tclose") : again) : (activeEl || tabsEl.querySelector(".tab, .tgroup"));
+    const target = again ? (focusedClose ? again.querySelector(".tclose") : again) : (tabsEl.querySelector(".active") || tabsEl.querySelector(".tab, .tgroup"));
     if (target) target.focus({ preventScroll: true });
     else ime.focus({ preventScroll: true }); // no tab is left
   }
@@ -7966,7 +8225,9 @@ function paintCast() {
 }
 // Marks the tabs `ids` (or takes their marks away).
 function castMark(ids, on) {
-  for (const id of ids) { if (on) castIds.add(id); else castIds.delete(id); }
+  const marked = castMarked(castIds, ids, on);
+  if (marked.refused) { progNote("No more than " + CAST_SET_MAX + " tabs can be typed into together: nothing was marked.", 7000); return; }
+  castIds = marked.set;
   paintTabMarks();
 }
 document.getElementById("caststop").onclick = () => { castIds.clear(); paintTabMarks(); ime.focus({ preventScroll: true }); };
@@ -7986,7 +8247,7 @@ function paintTabMarks() {
     if (!s) continue;
     const mark = tabSays(s);
     // (A tab opened with a profile says which.)
-    const cast = castIds.has(s.id) && s.alive;
+    const cast = castShown(castIds, s, castSupported);
     put(el, mark, sessionTabTip(s) + (s.id === sideId ? " — shown in the side pane" : "") + (cast ? " — typed into together with the other marked tabs" : "") + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
     el.classList.toggle("side", s.id === sideId); // (shown in the side pane)
     el.classList.toggle("cast", cast);
@@ -8869,10 +9130,11 @@ tabsEl.addEventListener("click", (ev) => {
     return;
   }
   if (ev.target === renameInput) return;
-  // The active tab: a click on it is for its name, changed in place.
-  if (tab.dataset.id === sessionId) { beginRename(); return; }
-  switchToSession(tab.dataset.id);
+  if (tab.dataset.id !== sessionId) switchToSession(tab.dataset.id);
   ime.focus({ preventScroll: true });
+});
+tabsEl.addEventListener("dblclick", (ev) => {
+  if (ev.target.closest(".tab.active") && !ev.target.closest("button, input")) beginRename();
 });
 tabsEl.addEventListener("keydown", (ev) => {
   // The tab strip by keyboard: the arrow keys (and Home / End) move the
@@ -8954,7 +9216,6 @@ async function refreshSessions() {
     if (cur) {
       if (cur.alive) setCwd(cur.cwd || "");
       currentAlive = !!cur.alive;
-      chipEl.hidden = !!cur.alive || linkOn !== true;
       // Keep the tab title in step with renames made elsewhere and
       // with cwd drift the poll observes.
       currentLabel = cur.name || currentLabel;
@@ -8975,11 +9236,18 @@ setInterval(() => { refreshSessions(); if (pastSupported !== false) refreshPast(
 document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ preventScroll: true }); };
 // --- the keys for the tabs (BT-009 FR-29) -----------------------------------
 // Wherever the focus is in the page — the terminal, the row of tabs, the
-// search field — but not while a dialog is open over it. They are taken
-// before the terminal sees them: the program does not get them.
+// search field — but not while a dialog or a menu is open over it, and not
+// while a tab or a group is being named (the keys are the field's: going
+// to another tab would drop the name typed so far). They are taken before
+// the terminal sees them: the program does not get them.
+function tabKeysYield() {
+  if (document.querySelector("dialog[open], #tabmenu:not([hidden]), #profmenu:not([hidden]), #moremenu:not([hidden])")) return true;
+  const ae = document.activeElement;
+  return !!(ae && ae.tagName === "INPUT" && ae.closest("#tabs"));
+}
 window.addEventListener("keydown", (e) => {
   const action = keyAsk ? null : tabKeyAction(e, pageKeys);
-  if (!action || e.isComposing || document.querySelector("dialog[open]")) return;
+  if (!action || e.isComposing || tabKeysYield()) return;
   if (action === "pane" && !PANE && !sideId) return; // (there is no other pane: the key is the program's)
   e.preventDefault();
   e.stopPropagation();
@@ -9058,7 +9326,7 @@ newWithBtn.onclick = async () => {
 };
 profMenu.addEventListener("keydown", (e) => {
   const items = Array.from(profMenu.children), at = items.indexOf(document.activeElement);
-  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeProfMenu(false); newWithBtn.focus({ preventScroll: true }); }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeProfMenu(true); }
   else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault(); e.stopPropagation();
     items[(at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus({ preventScroll: true });
@@ -9089,9 +9357,10 @@ async function refreshPast() {
     } // anything else (the server is still starting, …): not known yet
   } catch (e) { /* unreachable: not known yet */ }
   pastBtn.hidden = pastSupported !== true;
+  pastSection.hidden = pastBtn.hidden || tabsFor === "side";
   pastBtn.dataset.count = String(pastList.length);
   renderTabs();
-  if (pastDlg.open) { renderPast(); loadPastPreviews(); }
+  if (tabsDlg.open && !pastSection.hidden) { renderPast(); loadPastPreviews(); }
   return answered;
 }
 function fillPastPreview(el, lines) {
@@ -9115,7 +9384,7 @@ async function loadPastPreviews() {
   if (pastPreviewBusy) return;
   pastPreviewBusy = true;
   try {
-    while (pastDlg.open && !pastPreviewOff) {
+    while (tabsDlg.open && !pastSection.hidden && !pastPreviewOff) {
       const id = nextPastPreview(pastList, pastPreviews, pastPreviewFailed);
       if (!id) break;
       let lines = null, missing = false;
@@ -9141,13 +9410,12 @@ async function loadPastPreviews() {
   }
 }
 function renderPast() {
-  const shown = filterSessions(pastList, pastQEl.value);
-  pastQEl.hidden = pastList.length === 0;
-  const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList, pastQEl.value]);
+  const shown = filterSessions(pastList, tabsQEl.value);
+  const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList, tabsQEl.value]);
   if (signature === pastSignature) return;
   pastSignature = signature;
-  pastNoteEl.textContent = "A session whose tab was closed, or whose shell exited, is kept here. Reopen brings the history back in a new tab with a fresh shell; Delete removes it for good." +
-    (pastRetentionDays ? " A past session is kept for " + pastRetentionDays + " days after it was closed." : "");
+  pastNoteEl.textContent = "Select a session to reopen its history in a new shell. Deleting it removes its history permanently." +
+    (pastRetentionDays ? " A session is kept for " + pastRetentionDays + " days after it was closed." : "");
   // The rebuild replaces the focused button (Delete turning into its
   // confirmation, most of all): remember it and give the focus back.
   const focused = pastListEl.contains(document.activeElement) ? document.activeElement : null;
@@ -9160,7 +9428,7 @@ function renderPast() {
     empty.className = "pempty";
     empty.textContent = "No past sessions.";
     pastListEl.appendChild(empty);
-    if (focused) document.getElementById("pastclose").focus({ preventScroll: true });
+    if (focused) document.getElementById("tabsclose").focus({ preventScroll: true });
     return;
   }
   if (shown.length === 0) {
@@ -9168,15 +9436,15 @@ function renderPast() {
     empty.className = "pempty";
     empty.textContent = "No past session matches.";
     pastListEl.appendChild(empty);
-    if (focused) pastQEl.focus({ preventScroll: true });
+    if (focused) tabsQEl.focus({ preventScroll: true });
     return;
   }
   for (const s of shown) {
     const row = document.createElement("div");
     row.className = "prow";
     row.dataset.id = s.id;
-    const info = document.createElement("div");
-    info.className = "pinfo";
+    const info = document.createElement("button");
+    info.className = "pinfo preopen";
     const name = document.createElement("div");
     name.className = "pname";
     name.textContent = pastSessionLabel(s);
@@ -9189,21 +9457,22 @@ function renderPast() {
     preview.title = "The last lines of this session";
     fillPastPreview(preview, pastPreviews.get(s.id));
     info.append(name, meta, preview);
-    const reopen = document.createElement("button");
-    reopen.className = "preopen";
-    reopen.textContent = "Reopen";
-    reopen.title = "Open this session's history in a new tab with a fresh shell";
+    info.title = "Reopen with a fresh shell";
     const del = document.createElement("button");
     const armed = armedDeleteId === s.id;
     del.className = "pdelete" + (armed ? " armed" : "");
-    del.textContent = armed ? "Delete for good?" : "Delete";
+    if (armed) del.textContent = "Delete for good?";
+    else {
+      del.setAttribute("aria-label", "Delete " + pastSessionLabel(s));
+      del.innerHTML = '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></svg>';
+    }
     del.title = "Remove this session and its history permanently";
-    row.append(info, reopen, del);
+    row.append(info, del);
     pastListEl.appendChild(row);
     if (focusedId === s.id) row.querySelector(focusedKind).focus({ preventScroll: true });
   }
   // The focused row is gone (deleted, reopened elsewhere, expired).
-  if (focused && !pastListEl.contains(document.activeElement)) document.getElementById("pastclose").focus({ preventScroll: true });
+  if (focused && !pastListEl.contains(document.activeElement)) document.getElementById("tabsclose").focus({ preventScroll: true });
 }
 function disarmDelete() {
   if (armedDeleteTimer) { clearTimeout(armedDeleteTimer); armedDeleteTimer = null; }
@@ -9226,8 +9495,7 @@ async function reopenPast(id) {
       return;
     }
     const info = await res.json();
-    pastReopened = true; // the focus goes to the terminal, not back to the button
-    pastDlg.close();
+    tabsDlg.close();
     switchToSession(info.id);
     refreshSessions();
     refreshPast();
@@ -9259,10 +9527,9 @@ async function deletePast(id) {
 pastListEl.addEventListener("click", (ev) => {
   const row = ev.target.closest(".prow");
   if (!row) return;
-  if (ev.target.closest(".preopen")) reopenPast(row.dataset.id);
-  else if (ev.target.closest(".pdelete")) deletePast(row.dataset.id);
+  if (ev.target.closest(".pdelete")) deletePast(row.dataset.id);
+  else reopenPast(row.dataset.id);
 });
-pastQEl.addEventListener("input", () => { renderPast(); loadPastPreviews(); });
 // --- the list of the open tabs (BT-009 FR-30) -------------------------------
 // The tabs of the row, in its order — those of a folded group too — with a
 // field that filters them. Up / Down choose a row, Enter goes to its tab.
@@ -9270,7 +9537,7 @@ function tabPickerRows() {
   return filterSessions(sessionList, tabsQEl.value, (s) => { const g = groupOf(s.id); return g && g.name ? g.name : ""; })
     .filter((s) => tabsFor !== "side" || s.id !== sessionId); // (beside the tab that is shown: another one)
 }
-function renderTabPicker() {
+function renderTabPicker(reveal = true) {
   const rows = tabPickerRows();
   if (!rows.some((s) => s.id === tabsPicked)) tabsPicked = rows.some((s) => s.id === sessionId) ? sessionId : (rows.length ? rows[0].id : null);
   tabsListEl.textContent = "";
@@ -9308,25 +9575,32 @@ function renderTabPicker() {
       row.append(now);
     }
     tabsListEl.appendChild(row);
-    if (s.id === tabsPicked) { tabsQEl.setAttribute("aria-activedescendant", row.id); row.scrollIntoView({ block: "nearest" }); }
+    if (s.id === tabsPicked) tabsQEl.setAttribute("aria-activedescendant", row.id);
   }
+  if (reveal) tabsListEl.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
 }
 // (`purpose` "side": the tab chosen is shown in the side pane — FR-33.)
 function openTabPicker(purpose) {
   if (tabsDlg.open) return;
   tabsFor = purpose === "side" ? "side" : "go";
   document.getElementById("tabstitle").textContent = tabsFor === "side" ? "Show to the side" : "Tabs";
-  tabsOpener = document.activeElement;
   tabsQEl.value = "";
   tabsPicked = null;
-  tabsSwitched = false;
-  renderTabPicker();
+  showPastError("");
+  disarmDelete();
+  pastSignature = "";
+  pastPreviewFailed.clear();
+  pastSection.hidden = pastBtn.hidden || tabsFor === "side";
+  if (!pastSection.hidden) renderPast();
   tabsDlg.showModal();
+  document.getElementById("sessionlists").scrollTop = 0;
+  renderTabPicker();
+  if (purpose === "past") pastSection.scrollIntoView({ block: "start" });
+  if (tabsFor !== "side") { loadPastPreviews(); refreshPast(); }
   tabsQEl.focus({ preventScroll: true });
 }
 function pickTab(id) {
   if (!id) return;
-  tabsSwitched = true;
   tabsDlg.close();
   if (tabsFor === "side") openSide(id);
   else switchToSession(id);
@@ -9334,7 +9608,11 @@ function pickTab(id) {
 document.getElementById("alltabs").onclick = () => openTabPicker();
 document.getElementById("tabsclose").onclick = () => tabsDlg.close();
 tabsDlg.addEventListener("click", (ev) => { if (ev.target === tabsDlg) tabsDlg.close(); }); // the backdrop
-tabsQEl.addEventListener("input", () => { tabsPicked = null; renderTabPicker(); });
+tabsQEl.addEventListener("input", () => {
+  tabsPicked = null;
+  renderTabPicker();
+  if (!pastSection.hidden) renderPast();
+});
 tabsQEl.addEventListener("keydown", (ev) => {
   if (ev.isComposing) return;
   if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
@@ -9351,35 +9629,13 @@ tabsListEl.addEventListener("click", (ev) => {
   if (row) pickTab(row.dataset.id);
 });
 tabsDlg.addEventListener("close", () => {
-  // To the terminal after going to a tab; else back to where it was opened from.
-  const back = !tabsSwitched && tabsOpener && tabsOpener !== document.body && document.contains(tabsOpener) && tabsOpener.offsetParent !== null ? tabsOpener : ime;
-  back.focus({ preventScroll: true });
-  tabsOpener = null;
-});
-pastBtn.onclick = async () => {
-  pastQEl.value = "";
-  showPastError("");
   disarmDelete();
-  pastSignature = "";
-  pastPreviewFailed.clear();
-  renderPast();
-  pastDlg.showModal();
-  loadPastPreviews();
-  await refreshPast();
-};
-document.getElementById("pastclose").onclick = () => pastDlg.close();
-pastDlg.addEventListener("click", (ev) => { if (ev.target === pastDlg) pastDlg.close(); }); // the backdrop
-pastDlg.addEventListener("close", () => {
-  disarmDelete();
-  // Back to where the dialog was opened from — unless a session was
-  // reopened: then the terminal is where the user goes on.
-  if (pastReopened || pastBtn.hidden) ime.focus({ preventScroll: true });
-  else pastBtn.focus({ preventScroll: true });
-  pastReopened = false;
+  ime.focus({ preventScroll: true });
 });
+pastBtn.onclick = () => openTabPicker("past");
 
 // --- Session rename (Issue #43) ------------------------------------------------
-// A click on the active tab (or F2 on it) puts an input in the tab, in
+// A double-click on the active tab (or F2 on it) puts an input in the tab, in
 // place of the name; Enter (or blur) commits through PATCH
 // /sessions/:id, Esc cancels. The server sanitizes, so the UI just sends
 // the raw text. There is no Rename button (Issue #108): the tab is the
@@ -9442,6 +9698,107 @@ renameInput.addEventListener("keydown", (e) => {
 });
 renameInput.addEventListener("blur", () => { if (renaming) endRename(true); });
 
+// The strip and actions share a single row. Remember the desired action
+// width independently of any temporary limit imposed by a small window.
+// var: renderTabs can run before the header controls are initialised.
+var actionBar = document.getElementById("actions");
+const separator = document.getElementById("headersep");
+const overflowBtn = document.getElementById("overflow");
+const moreBtn = document.getElementById("more");
+const moreMenu = document.getElementById("moremenu");
+const widthKey = "bt.headerActions";
+const iconWidth = 34;
+const foldOrder = ["split", "find", "alltabs", "paste", "settings"];
+const defaultWidth = (foldOrder.length + 1) * iconWidth;
+let desiredWidth = Number(settingStored(widthKey)) || defaultWidth;
+// Reserve room for the active tab, overflow and creation controls.
+const stripReserve = 320;
+function clampActionWidth(width) {
+  return Math.max(iconWidth, Math.min(width, window.innerWidth - stripReserve));
+}
+function layoutHeader() {
+  if (PANE) return;
+  const width = clampActionWidth(desiredWidth);
+  actionBar.style.width = width + "px";
+  separator.setAttribute("aria-valuenow", String(Math.round(100 * (1 - width / window.innerWidth))));
+  foldOrder.forEach((id, i) => {
+    const folded = width < defaultWidth - i * iconWidth;
+    document.getElementById(id).hidden = folded;
+    if (id !== "paste") moreMenu.querySelector('[data-action="' + id + '"]').hidden = !folded;
+  });
+  // Measure without the chevron so a newly fitting strip can release it.
+  overflowBtn.hidden = true;
+  overflowBtn.hidden = tabsEl.scrollWidth <= tabsEl.clientWidth;
+  const active = tabsEl.querySelector(".active");
+  if (active && !tabDrag && !tabsEl.contains(document.activeElement)) active.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function resizeHeader(width) {
+  desiredWidth = clampActionWidth(width);
+  layoutHeader();
+  storeSetting(widthKey, String(desiredWidth));
+}
+let actionRight;
+separator.onpointerdown = e => {
+  if (e.button !== 0) return;
+  actionRight = actionBar.clientWidth + e.clientX;
+  separator.setPointerCapture(e.pointerId);
+  e.preventDefault();
+};
+separator.onpointermove = e => {
+  if (separator.hasPointerCapture(e.pointerId)) resizeHeader(actionRight - e.clientX);
+};
+separator.onlostpointercapture = () => ime.focus({ preventScroll: true });
+separator.ondblclick = () => {
+  desiredWidth = defaultWidth;
+  storeSetting(widthKey, String(desiredWidth));
+  layoutHeader();
+};
+separator.onkeydown = e => {
+  if (e.key === "Escape") ime.focus({ preventScroll: true });
+  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+  e.preventDefault();
+  resizeHeader(actionBar.clientWidth + (e.key === "ArrowLeft" ? iconWidth : -iconWidth));
+};
+overflowBtn.onclick = () => openTabPicker();
+function toggleMore(open) {
+  moreBtn.setAttribute("aria-expanded", String(open));
+  moreMenu.hidden = !open;
+  if (open) {
+    moreMenu.querySelector('[data-action="split"]').setAttribute("aria-pressed", String(!!sideId));
+    moreMenu.scrollTop = 0;
+    moreMenu.querySelector("button:not([hidden]):enabled").focus({ preventScroll: true });
+  }
+}
+moreBtn.onclick = () => {
+  toggleMore(moreMenu.hidden);
+  if (moreMenu.hidden) ime.focus({ preventScroll: true });
+};
+moreMenu.addEventListener("click", e => {
+  const button = e.target.closest("button:enabled");
+  if (!button) return;
+  toggleMore(false);
+  ime.focus({ preventScroll: true });
+  if (button.dataset.action) document.getElementById(button.dataset.action).click();
+}, true);
+moreMenu.onkeydown = e => {
+  if (e.key === "Escape" || e.key === "Tab") {
+    e.preventDefault();
+    toggleMore(false);
+    ime.focus({ preventScroll: true });
+  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const items = [...moreMenu.querySelectorAll("button:not([hidden]):enabled")];
+    items[(items.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
+  }
+  e.stopPropagation();
+};
+document.addEventListener("pointerdown", e => {
+  if (!moreMenu.hidden && !moreMenu.contains(e.target) && !moreBtn.contains(e.target)) toggleMore(false);
+}, true);
+new ResizeObserver(layoutHeader).observe(tabsEl);
+window.addEventListener("resize", layoutHeader);
+layoutHeader();
+
 // --- Controls -------------------------------------------------------------------
 document.getElementById("ctrlc").onclick = () => { sendInput("\x03", true); ime.focus({ preventScroll: true }); };
 document.getElementById("ctrld").onclick = () => { sendInput("\x04", true); ime.focus({ preventScroll: true }); };
@@ -9449,10 +9806,9 @@ document.getElementById("clear").onclick = () => { term.clearView(); viewOffset 
 document.getElementById("paste").onclick = () => { pasteFromClipboard(); };
 
 // --- Screen capture: copy visible text / save visible screen as PNG --------
-function flashLabel(btn, text) {
-  const orig = btn.textContent;
-  btn.textContent = text;
-  setTimeout(() => { btn.textContent = orig; }, 1200);
+// Menu actions finish after the menu closes. Keep the result visible.
+function actionNote(text) {
+  progNote(text, 1600);
 }
 // Put text on the clipboard. True only when it is known to be there:
 // writeText resolved, or — where there is no clipboard API, or it refused
@@ -9484,12 +9840,11 @@ async function copyPlainText(text) {
   ta.remove();
   return ran && handed;
 }
-document.getElementById("copyscreen").onclick = async (ev) => {
-  const btn = ev.currentTarget;
+document.getElementById("copyscreen").onclick = async () => {
   const text = copyText(term.visibleText(viewOffset));
   const ok = text ? await copyPlainText(text) : false;
   clipNote(ok || !text ? "" : COPY_FAILED);
-  flashLabel(btn, ok ? "Copied" : text ? "Copy failed" : "Nothing to copy");
+  actionNote(ok ? "Copied" : text ? "Copy failed" : "Nothing to copy");
   ime.focus({ preventScroll: true });
 };
 // "Copy history" (BT-009 FR-13): everything the page holds of this tab —
@@ -9498,14 +9853,13 @@ document.getElementById("copyscreen").onclick = async (ev) => {
 // and history the server has that the page has not loaded (the hello's
 // replay_from and history_from; a server that does not say has none, as
 // far as the page knows).
-document.getElementById("copyhistory").onclick = async (ev) => {
-  const btn = ev.currentTarget;
+document.getElementById("copyhistory").onclick = async () => {
   const text = copyText(term.historyText());
   const ok = text ? await copyPlainText(text) : false;
   const unloaded = Number.isFinite(term.histFrom) && Number.isFinite(term.histOldest) ? Math.max(0, term.histFrom - term.histOldest) : null;
   const olderThere = unloaded === null && Number.isFinite(term.histOldest); // the server has history; where the first line held begins is not known
   clipNote(!text ? "" : ok ? historyCopyNote({ dropped: term.histFrom === null ? term.sbDropped : 0, unloaded, older: olderThere, download: helloHistory.oldest !== null }) : COPY_FAILED);
-  flashLabel(btn, ok ? "Copied " + text.split("\n").length.toLocaleString("en-US") + " lines" : text ? "Copy failed" : "Nothing to copy");
+  actionNote(ok ? "Copied " + text.split("\n").length.toLocaleString("en-US") + " lines" : text ? "Copy failed" : "Nothing to copy");
   ime.focus({ preventScroll: true });
 };
 // "Download history" (BT-009 FR-16): the whole history of this tab as
@@ -9527,6 +9881,7 @@ function paintDownload() {
   downloadPainted = sig;
   downloadBtn.hidden = !v.show;
   downloadBtn.disabled = !v.press;
+  downloadBtn.dataset.reason = downloadBusy ? "" : "updating";
   downloadBtn.textContent = v.label;
   downloadBtn.title = v.title;
 }
@@ -9644,6 +9999,19 @@ function mdPaint(text, cut) {
   // At the end (or nothing drawn yet): it stays at the end.
   const atEnd = mdShown === null || mdBody.scrollHeight - mdBody.scrollTop - mdBody.clientHeight < 32;
   const top = mdBody.scrollTop;
+  // Read in the middle: the block the view begins in, and how far into it.
+  // (When the history is longer than what is read, lines leave its front
+  // as output comes: the same offset would then show other text.)
+  const blockKey = (el) => el.tagName + "\n" + el.textContent;
+  let anchor = null;
+  if (!atEnd) {
+    const base = mdBody.getBoundingClientRect().top;
+    const kids = mdBody.children;
+    for (let i = 0; i < kids.length; i++) {
+      const r = kids[i].getBoundingClientRect();
+      if (r.bottom - base > 0.5) { anchor = { key: blockKey(kids[i]), index: i, into: base - r.top }; break; }
+    }
+  }
   mdShown = shown;
   const page = document.createDocumentFragment();
   if (cut) page.appendChild(mdNote("Earlier output is not shown here: this is the end of the history (about " + Math.round(MD_TAIL_BYTES / 1024) + " KB). Download history has all of it."));
@@ -9651,7 +10019,13 @@ function mdPaint(text, cut) {
   else mdInto(page, mdBlocks(text));
   mdBody.textContent = "";
   mdBody.appendChild(page);
-  mdBody.scrollTop = atEnd ? mdBody.scrollHeight : top;
+  let to = atEnd ? mdBody.scrollHeight : top;
+  if (anchor) {
+    const kids = Array.from(mdBody.children);
+    const at = mdAnchorIndex(kids.map(blockKey), anchor.key, anchor.index);
+    if (at >= 0) to = mdBody.scrollTop + kids[at].getBoundingClientRect().top - mdBody.getBoundingClientRect().top + anchor.into;
+  }
+  mdBody.scrollTop = to;
 }
 async function mdLoad() {
   if (!mdOpen || mdBusy) return;
@@ -9668,10 +10042,21 @@ async function mdLoad() {
     const res = await fetch("/sessions/" + encodeURIComponent(id) + "/history.txt" + authQuery() + "&tail=" + MD_TAIL_BYTES, { signal: ctl.signal, cache: "no-store" });
     status = res.status;
     if (res.ok) {
-      text = await res.text();
-      cut = res.headers.get("X-BT-History-Cut") === "1";
-      // (A server that does not know `tail` gives all of it: the end is taken here.)
-      if (text.length > MD_TAIL_BYTES) { text = text.slice(-MD_TAIL_BYTES); text = text.slice(text.indexOf("\n") + 1); cut = true; }
+      // A server that does not know `tail` gives all of the history: it
+      // is read as it comes, and only its end is held (in bytes, as the
+      // server counts them).
+      const keep = mdEndKeeper(MD_TAIL_BYTES);
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          keep.push(value);
+        }
+      } else keep.push(new Uint8Array(await res.arrayBuffer()));
+      const end = keep.finish();
+      text = new TextDecoder().decode(end.bytes);
+      cut = end.cut || res.headers.get("X-BT-History-Cut") === "1";
     }
   } catch (e) { status = 0; }
   clearTimeout(wait);
@@ -9837,9 +10222,17 @@ function sideKeep() {
     if (sidePaneCan(sessionList, sessionId, id)) openSide(id);
   }
 }
+function paintSplitControl() {
+  const available = sessionId && sessionList.some(s => s.id !== sessionId);
+  for (const button of document.querySelectorAll('#split, [data-action="split"]')) {
+    button.disabled = !available;
+    button.dataset.reason = available ? "" : "open a second tab";
+    button.title = available ? "Split" : "Split — open a second tab";
+  }
+}
+paintSplitControl();
 splitBtn.onclick = () => {
   if (sideId) { closeSide(true); return; }
-  if (!sessionList.some((s) => s.id !== sessionId) || !sessionId) { tabNote("Split shows another tab beside this one: open a second tab first."); return; }
   openTabPicker("side");
 };
 sideClose.onclick = () => closeSide(true);
@@ -9995,8 +10388,7 @@ function downloadPng(blob, name) {
 // picture cannot be put there (no clipboard for the page; a refusal), the
 // clipboard is left as it was, the picture is saved as a file, and a note
 // that stays says so.
-document.getElementById("shot").onclick = async (ev) => {
-  const btn = ev.currentTarget;
+document.getElementById("shot").onclick = async () => {
   const png = new Promise((resolve, reject) => {
     screenToCanvas().toBlob((blob) => { if (blob) resolve(blob); else reject(new Error("no picture")); }, "image/png");
   });
@@ -10009,18 +10401,18 @@ document.getElementById("shot").onclick = async (ev) => {
       // no longer count it as the user's doing.
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
       clipNote("");
-      flashLabel(btn, "Copied");
+      actionNote("Copied");
       ime.focus({ preventScroll: true });
       return;
     } catch (err) { error = (err && err.name) || "error"; }
   }
   let blob = null;
   try { blob = await png; } catch (e) { /* no picture */ }
-  if (!blob) { flashLabel(btn, "Failed"); ime.focus({ preventScroll: true }); return; }
+  if (!blob) { actionNote("Failed"); ime.focus({ preventScroll: true }); return; }
   const name = screenshotFileName(new Date());
   downloadPng(blob, name);
   clipNote(screenshotNotCopiedNote({ secure: window.isSecureContext, error, name }));
-  flashLabel(btn, "Saved");
+  actionNote("Saved");
   ime.focus({ preventScroll: true });
 };
 function retryNow() {

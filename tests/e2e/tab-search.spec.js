@@ -38,9 +38,12 @@ async function start() {
 }
 async function stop() {
   if (!server) return;
-  const gone = new Promise((r) => server.once("exit", r));
-  server.kill();
-  await gone;
+  // (One that has ended already says "exit" no more: it is not waited for.)
+  if (server.exitCode === null && server.signalCode === null) {
+    const gone = new Promise((r) => server.once("exit", r));
+    server.kill();
+    await gone;
+  }
   server = null;
 }
 
@@ -182,27 +185,29 @@ test("the past sessions have the same filter", async ({ page }) => {
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
   await page.locator(`#tabs .tab[data-id="${ids[2]}"] .tclose`).click();
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
+  await page.locator("#more").click();
   await page.locator("#past").click();
-  await expect(page.locator("#pastdlg")).toBeVisible();
+  await expect(page.locator("#tabsdlg")).toBeVisible();
   const rows = page.locator("#pastlist .prow");
   await expect(rows).toHaveCount(2);
-  await page.locator("#pastq").fill(await labelOf(ids[2]));
+  await page.locator("#tabsq").fill(await labelOf(ids[2]));
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toHaveAttribute("data-id", ids[2]);
   await page.screenshot({ path: test.info().outputPath("past-filtered.png") });
-  await page.locator("#pastq").fill("no such thing");
+  await page.locator("#tabsq").fill("no such thing");
   await expect(rows).toHaveCount(0);
   await expect(page.locator("#pastlist")).toContainText("No past session matches.");
-  await page.locator("#pastq").fill("");
+  await page.locator("#tabsq").fill("");
   await expect(rows).toHaveCount(2);
   // Reopening from a filtered list works as it did.
-  await page.locator("#pastq").fill((await labelOf(ids[1])).toUpperCase());
+  await page.locator("#tabsq").fill((await labelOf(ids[1])).toUpperCase());
   await expect(rows).toHaveCount(1);
-  await rows.first().locator(".preopen").click();
-  await expect(page.locator("#pastdlg")).toBeHidden();
+  await rows.first().locator(".pname").click();
+  await expect(page.locator("#tabsdlg")).toBeHidden();
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
   // Opened again, the field is empty.
+  await page.locator("#more").click();
   await page.locator("#past").click();
-  await expect(page.locator("#pastq")).toHaveValue("");
+  await expect(page.locator("#tabsq")).toHaveValue("");
   await expect(rows).toHaveCount(1);
 });

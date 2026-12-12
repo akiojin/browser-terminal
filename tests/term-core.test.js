@@ -2863,6 +2863,43 @@ else {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   const { mdInline, mdBlocks, mdLinkOk } = new Function(html.slice(hBegin, hEnd) + "\nreturn { mdInline, mdBlocks, mdLinkOk };")();
+  // Review of PR #211: input that made the reading take a time that grew with the square of its length.
+  {
+    const timed = (f) => { const t0 = Date.now(); f(); return Date.now() - t0; };
+    const link = (s) => mdInline(s).filter((x) => x.t === "link").map((x) => x.href).join(" ");
+    eq(link("see https://a.test/x_(y)) and (https://b.test/q). https://c.test/(a)(b)!"), "https://a.test/x_(y) https://b.test/q https://c.test/(a)(b)", "md: the brackets of a URL (counted once)");
+    eq(link("https://a.test/" + ")".repeat(50)), "https://a.test/", "md: brackets after a URL are not of it");
+    const slow1 = timed(() => mdInline("https://a.test/" + ")".repeat(19000)));
+    eq(slow1 < 300, true, "md: a URL followed by many brackets is read in linear time (" + slow1 + " ms)");
+    const slow2 = timed(() => mdBlocks("```" + "a".repeat(120000) + "`"));
+    eq(slow2 < 300, true, "md: a long line that begins like a fence is read in linear time (" + slow2 + " ms)");
+    const kinds = (text) => mdBlocks(text).map((b) => b.t + (b.lang ? ":" + b.lang : "")).join(",");
+    eq(kinds("```js\nx\n```") + "|" + kinds("~~~ py extra words\nx\n~~~") + "|" + kinds("```\nx") + "|" + kinds("```a`b`\nx") + "|" + kinds("```  \nx\n```"),
+       "code:js|code:py|code|p|code", "md: what a fence is, as before");
+  }
+  // Review of PR #211: the end of a text that comes as pieces of bytes (a server that gives all of the history).
+  {
+    const { mdEndKeeper, mdAnchorIndex } = new Function(html.slice(hBegin, hEnd) + "\nreturn { mdEndKeeper, mdAnchorIndex };")();
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const endOf = (pieces, max) => { const k = mdEndKeeper(max); let most = 0; for (const p of pieces) { k.push(enc.encode(p)); most = Math.max(most, k.held()); } const e = k.finish(); return [dec.decode(e.bytes), e.cut, most]; };
+    eq(JSON.stringify(endOf(["one\n", "two\n"], 8).slice(0, 2)), JSON.stringify(["one\ntwo\n", false]), "md end: all of it fits");
+    eq(JSON.stringify(endOf([], 8).slice(0, 2)), JSON.stringify(["", false]), "md end: nothing");
+    eq(JSON.stringify(endOf(["one\ntwo\nthree\n"], 8).slice(0, 2)), JSON.stringify(["three\n", true]), "md end: the cut is inside a line");
+    eq(JSON.stringify(endOf(["one\ntwo\nthree\n"], 10).slice(0, 2)), JSON.stringify(["two\nthree\n", true]), "md end: the cut is where a line begins");
+    eq(JSON.stringify(endOf(["junkjunk\n", "one\n", "two\n"], 8).slice(0, 2)), JSON.stringify(["one\ntwo\n", true]), "md end: pieces were let go, the line is whole");
+    eq(JSON.stringify(endOf(["x\n\u3042\u3042\u3042\u3042\u3042\n"], 8).slice(0, 2)), JSON.stringify(["\u3042\u3042\n", true]), "md end: from a whole character");
+    // Bytes, not UTF-16 units: 3 000 lines of 99 Japanese characters are 894 000 bytes.
+    const jp = ("\u3042".repeat(99) + "\n").repeat(3000);
+    const cutJp = endOf([jp], 512 * 1024);
+    eq([cutJp[1], enc.encode(cutJp[0]).length <= 512 * 1024, cutJp[0].startsWith("\u3042".repeat(99) + "\n"), cutJp[0].length % 100].join(","), "true,true,true,0", "md end: counted in bytes, whole lines");
+    // No more is held than about twice what is kept, however much comes.
+    const many = Array.from({ length: 400 }, (_, i) => "line " + i + " " + "x".repeat(90) + "\n");
+    const held = endOf(many, 1000);
+    eq([held[1], held[2] <= 2200, held[0].endsWith("line 399 " + "x".repeat(90) + "\n"), held[0].startsWith("line ")].join(","), "true,true,true,true", "md end: what is held stays small (" + held[2] + ")");
+    // The block the view began in is found again after blocks in front were dropped.
+    eq([mdAnchorIndex(["a", "b", "c"], "b", 1), mdAnchorIndex(["b", "c", "d"], "b", 1), mdAnchorIndex(["x", "b", "y", "b", "z"], "b", 3), mdAnchorIndex(["x", "b", "y", "b", "z"], "b", 2), mdAnchorIndex(["b", "c"], "b", 0), mdAnchorIndex(["c", "d", "b"], "b", 0), mdAnchorIndex(["c"], "b", 1)].join(","),
+       "1,0,3,1,0,2,-1", "md: the block that was at the top is found again");
+  }
   // What was understood, written short.
   const inl = (nodes) => nodes.map((n) => n.t === "text" ? n.v : n.t === "code" ? "{" + n.v + "}"
     : n.t === "strong" ? "<b>" + inl(n.c) + "</b>" : n.t === "em" ? "<i>" + inl(n.c) + "</i>" : n.t === "del" ? "<s>" + inl(n.c) + "</s>"
@@ -2963,6 +3000,13 @@ else {
   eq(["vim C:\\a.exe", "C:\\Windows\\system32\\cmd.exe - ping", "node.exe", "C:\\dir\\file.txt", "/usr/bin/zsh", "C:\\a.exe\nx"].map((title) => h.sessionTitle({ title })).join("|"),
      "vim C:\\a.exe|C:\\Windows\\system32\\cmd.exe - ping|node.exe|C:\\dir\\file.txt|/usr/bin/zsh|C:\\a.exe\nx", "title: what only has a path in it is a title");
   eq(h.sessionTabTip({ name: "shell-2", alive: true, title: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }), "shell-2", "title: the tooltip has no such title either");
+  // A console that runs with the administrator's rights says so in front of the path (in the language of the system).
+  eq(["Administrator: C:\\Program Files\\PowerShell\\7\\pwsh.exe", "\u7ba1\u7406\u8005: C:\\Windows\\system32\\cmd.exe", "Administrator:  C:\\x\\sh.exe"].map((title) => h.sessionTitle({ title })).join("|"), "||", "title: ... nor is the path with the administrator's mark in front of it");
+  eq(["Administrator: C:\\Windows\\cmd.exe - ping", "Administrator: build", "a/b: C:\\x.exe", "one: two: C:\\x.exe"].map((title) => h.sessionTitle({ title })).join("|"), "Administrator: C:\\Windows\\cmd.exe - ping|Administrator: build|a/b: C:\\x.exe|one: two: C:\\x.exe", "title: ... while other titles with a mark in front are titles");
+  // A title with more than one path in it is a title (cmd.exe's, while it runs a program).
+  eq(["C:\\Windows\\cmd.exe - C:\\tools\\ping.exe", "\\\\srv\\share\\a.exe C:\\b.exe", "C:\\a.exe:D:\\b.exe"].map((title) => h.sessionTitle({ title })).join("|"), "C:\\Windows\\cmd.exe - C:\\tools\\ping.exe|\\\\srv\\share\\a.exe C:\\b.exe|C:\\a.exe:D:\\b.exe", "title: more than one path is a title");
+  // The search looks in the title that is shown: not in a program's path.
+  eq([h.sessionMatches({ name: "shell-1", title: "C:\\OnlyProgram\\pwsh.exe" }, "onlyprogram"), h.sessionMatches({ name: "shell-1", title: "vim OnlyProgram.md" }, "onlyprogram")].join("|"), "false|true", "title: the search does not find a title that is not shown");
   eq(JSON.stringify(h.sessionTabParts(plain)), JSON.stringify({ label: "shell-3", user: "", title: "vim README.md", state: "" }), "title: a tab without a name shows it after its number");
   eq(JSON.stringify(h.sessionTabParts(named)), JSON.stringify({ label: "shell-4", user: "Build", title: "", state: "" }), "title: a tab with a name shows the name, not the title");
   eq(JSON.stringify(h.sessionTabParts({ name: "shell-5", alive: false })), JSON.stringify({ label: "shell-5", user: "", title: "", state: " (exited)" }), "title: a session without one (an older server's) is as it was");
@@ -3037,7 +3081,7 @@ else {
   eq([h.osc52Said(1), h.osc52Said(1234), h.osc52Said(0)].join("|"), "A program copied 1 character to the clipboard.|A program copied 1,234 characters to the clipboard.|A program copied 0 characters to the clipboard.", "osc52: what is said when it was done");
 }
 
-// --- images: iTerm2's inline images, by the server's reference (Issue #188; BT-009 FR-36) ---
+// --- images: iTerm2's inline images, by the server's reference (Issue #188; BT-009 FR-45) ---
 {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
   const cBegin = html.indexOf("/* === TERM-CORE-BEGIN === */"), cEnd = html.indexOf("/* === TERM-CORE-END === */");
@@ -3078,6 +3122,24 @@ else {
     eq(shown(t, 22 ), "[[8,1,10,5]]", "image: it is where its row is now");
     t.feed("\r\n".repeat(30));
     eq(shown(t, 22), "[[8,1,10,5]]", "image: in the history it is still on its row");
+  }
+  {
+    // (PR #220, review.) While the alternate screen is shown, an image of the history
+    // that reaches down onto the screen is not drawn there; back on the main screen it is.
+    const t = mk();
+    t.feed("\x1b[23;1Hx" + ref(8, 100, 100));
+    const im = t.imagesAt(22)[0];
+    eq([t.scrollback.length, t.imageHidden(22, im)].join(","), "3,false", "image: on the main screen it is drawn");
+    t.feed("\r\n".repeat(21));
+    const sb = t.scrollback.length; // (the image's row is the last but one of the history: 4 of its 5 rows are on the screen)
+    eq([sb, shown(t, 22), t.imageHidden(22, im)].join(" "), "24 [[8,1,10,5]] false", "image: partly in the history, on the main screen it is drawn");
+    t.feed("\x1b[?1049h");
+    eq(t.imageHidden(22, im), true, "image: one of the history is not drawn over the alternate screen");
+    eq(t.imageHidden(10, { r: 5 }), false, "image: one that is all in the history still is");
+    t.feed(ref(9, 100, 100));
+    eq(t.imageHidden(sb, t.imagesAt(sb)[0]), false, "image: the alternate screen's own are drawn");
+    t.feed("\x1b[?1049l");
+    eq(t.imageHidden(22, im), false, "image: back on the main screen it is drawn again");
   }
   {
     // doNotMoveCursor: the cursor stays.
@@ -3171,7 +3233,26 @@ else {
   }
   // Typing into several tabs at once (BT-009 FR-39).
   {
-    const c = new Function(html.slice(hBegin, hEnd) + "\nreturn { castTargets, castSaid };")();
+    const c = new Function(html.slice(hBegin, hEnd) + "\nreturn { castTargets, castSaid, castMarked, castShown, CAST_SET_MAX };")();
+    {
+      // (PR #231, review.) No more tabs are marked than the server passes input to
+      // (itself and 32 others): a mark past that is refused, and the set stays as it was.
+      eq(c.CAST_SET_MAX, 33, "cast: the most tabs of a set");
+      const many = Array.from({ length: 33 }, (_, i) => "t" + i);
+      const full = c.castMarked(new Set(), many, true);
+      eq([full.set.size, full.refused].join(), "33,false", "cast: 33 tabs can be marked");
+      const over = c.castMarked(full.set, ["x"], true);
+      eq([over.set.size, over.set.has("x"), over.refused].join(), "33,false,true", "cast: the 34th is refused, the set is as it was");
+      eq(c.castMarked(full.set, ["t0", "t1"], true).refused, false, "cast: marking what is marked is no more tabs");
+      const group = c.castMarked(new Set(many.slice(0, 30)), ["a", "b", "c", "d"], true);
+      eq([group.set.size, group.refused].join(), "30,true", "cast: a group that would not all fit is not marked in part");
+      const less = c.castMarked(full.set, ["t0"], false);
+      eq([less.set.size, less.set.has("t0"), less.refused].join(), "32,false,false", "cast: a mark is taken away at any time");
+      // A server that passes no input on shows no tab as typed into together.
+      const s = { id: "a", alive: true };
+      eq([c.castShown(new Set(["a"]), s, true), c.castShown(new Set(["a"]), s, false), c.castShown(new Set(["b"]), s, true), c.castShown(new Set(["a"]), { id: "a", alive: false }, true)].join(),
+         "true,false,false,false", "cast: a tab shows the mark only where the server takes such input, it is marked, and its shell lives");
+    }
     const list = [{ id: "a", name: "shell-1", alive: true }, { id: "b", name: "shell-2", user_name: "build", alive: true }, { id: "c", name: "shell-3", alive: false }, { id: "d", name: "shell-4", alive: true }];
     const set = (...ids) => new Set(ids);
     eq(c.castTargets(set("a", "b", "d"), list, "a").join(","), "b,d", "cast: the others of the set, in the order of the tabs");
@@ -3197,6 +3278,8 @@ else {
   eq(h.uploadSaid(0, [{ name: "a", why: "exists" }, { name: "b", why: "name" }, { name: "c", why: "cancelled" }, { name: "d", why: "directory" }, { name: "e", why: "no-directory" }, { name: "f", why: "failed" }, { name: "g", why: "whatever" }], "/w"),
      "Nothing was uploaded: a (already there), b (its name cannot be used here), c (cancelled), d (a folder of that name is there), e (the directory is gone), and 2 more.", "upload: nothing went; the reasons, five at the most");
   eq(h.uploadSaid(0, [], "/w"), "Nothing was uploaded.", "upload: nothing to send");
+  // (PR #228, review.) The tab went to another directory between the question and the upload.
+  eq(h.uploadSaid(1, [{ name: "b.txt", why: "moved" }], "/w"), "Uploaded 1 file to /w. Not uploaded: b.txt (the tab is in another directory now: drop it again).", "upload: the directory changed meanwhile");
   eq(h.uploadProgress(2, 5, "a.bin", 0.337), "Uploading 2 of 5: a.bin (33%)", "upload: how far it is");
   eq(h.uploadProgress(1, 1, "a.bin", 1), "Uploading a.bin (100%)", "upload: one file");
 }
@@ -3206,7 +3289,7 @@ else {
 // pattern takes grows with the length of the line and no faster — whatever
 // the pattern is. (The browser's RegExp can take for ever, and cannot be stopped.)
 {
-  const re = new Function(src + "\nreturn { tcReCompile: typeof tcReCompile === 'undefined' ? null : tcReCompile, tcReExec: typeof tcReExec === 'undefined' ? null : tcReExec };")();
+  const re = new Function(src + "\nreturn { tcReCompile: typeof tcReCompile === 'undefined' ? null : tcReCompile, tcReExec: typeof tcReExec === 'undefined' ? null : tcReExec, tcReEach: typeof tcReEach === 'undefined' ? null : tcReEach };")();
   if (!re.tcReCompile || !re.tcReExec) { failures++; console.log("FAIL: the pattern matcher is not there"); } else {
     // Every match of the pattern in the text, as the search takes them: one after the other, none empty.
     const all = (pattern, text, exact) => {
@@ -3274,9 +3357,79 @@ else {
     // No pattern takes long: those that stop the browser's RegExp for minutes are read in a blink.
     const timed = (pattern, text) => { const prog = re.tcReCompile(pattern, false); const t0 = Date.now(); let n = 0, at = 0; for (;;) { const m = re.tcReExec(prog, text, at); if (!m) break; n++; at = m[1] > m[0] ? m[1] : m[0] + 1; if (at > text.length) break; } return [Date.now() - t0, n]; };
     const as = "a".repeat(5000);
-    for (const [pattern, text] of [["(a+)+$", as + "!"], ["(a*)*b", as], ["(a|aa)+$", as + "!"], ["(a|a)*c", as], ["a*a*a*a*a*b", as], ["(.*)*x", as], ["(a?){60}a{60}", "a".repeat(60)], ["(x+x+)+y", "x".repeat(5000)], ["^(([a-z])+.)+[A-Z]([a-z])+$", as + "!"]]) {
+    for (const [pattern, text] of [["(a+)+$", as + "!"], ["(a*)*b", as], ["(a|aa)+$", as + "!"], ["(a|a)*c", as], ["a*a*a*a*a*b", as], ["(.*)*x", as], ["(a?){60}a{60}", as], ["(x+x+)+y", "x".repeat(5000)], ["^(([a-z])+.)+[A-Z]([a-z])+$", as + "!"]]) {
       const [ms, n] = timed(pattern, text);
       ok(ms < 1500, "re: " + pattern + " on " + text.length + " characters takes no time to speak of (" + ms + " ms, " + n + " matches)");
+      ok(text.length >= 5000, "re: " + pattern + " is timed on a line of 5,000 characters (" + text.length + ")");
+    }
+    // --- PR #233, review ---
+    // A number that is none is no character: it says so.
+    ok(/hex/.test(why("\\xG0")) && /hex/.test(why("\\x4")) && /hex/.test(why("\\u12")) && /hex/.test(why("\\u{}")) && /hex/.test(why("\\u{110000}")) && /hex/.test(why("\\u{41")) && /hex/.test(why("[\\xZZ]")),
+       "re: \\x and \\u with what is no number: " + why("\\xG0") + " / " + why("\\u{110000}"));
+    eq(why("\\x41\\u0041\\u{1F600}\\u{10FFFF}"), "ok", "re: ... and with one, as before");
+    // A count is a count however long its numbers are.
+    ok(/too large/.test(why("a{10000000000000000000000}")) && /too large/.test(why("a{1,10000000000000000000000}")) && /too large/.test(why("a{00000000000000000000000001001}")),
+       "re: a count of many digits is too large: " + why("a{10000000000000000000000}"));
+    eq(why("a{0000000000000000000000000002}") + "/" + all("a{0000000000000000000000000002}", "aaa"), "ok/aa", "re: ... or the number it is");
+    ok(/nothing to repeat/.test(why("{10000000000000000000000}")) && /nothing to repeat/.test(why("a|{2}")) && /too large/.test(why("a{10000000000000000000000,1}")), "re: a long count with nothing before it: " + why("{10000000000000000000000}"));
+    // The name of a group is a name.
+    ok(/name/.test(why("(?<>a)")) && /name/.test(why("(?<1a>a)")) && /name/.test(why("(?<a b>a)")), "re: a group's name that is none: " + why("(?<>a)"));
+    eq(why("(?<n_1>a)") + "/" + all("(?<year>\\d+)-", "2026-12"), "ok/2026-", "re: ... and one that is");
+    // What is repeated and is nothing is not written out a thousand million times.
+    {
+      const t0 = Date.now();
+      eq(why("(?:(?:(?:){1000}){1000}){1000}") + "/" + all("(?:(?:(?:){1000}){1000}){1000}a", "ba") + "/" + all("(?:){1000}a", "ba") + "/" + all("(){3,}b|(?:)*c", "abc"), "ok/a/a/b|c", "re: a repeat of nothing is nothing");
+      ok(/too large/.test(why("((((a{10}){10}){10}){10}){10}")), "re: what would be too large is refused before it is written out: " + why("((((a{10}){10}){10}){10}){10}"));
+      ok(Date.now() - t0 < 1000, "re: ... in no time (" + (Date.now() - t0) + " ms)");
+    }
+    // The pattern itself has an end: its length, and how deep its groups go.
+    ok(/too large/.test(why("a".repeat(5000))) && why("a".repeat(4096)) === "ok", "re: a pattern of more than 4,096 characters: " + why("a".repeat(5000)));
+    ok(/too large/.test(why("(".repeat(300) + "a" + ")".repeat(300))) && why("(".repeat(100) + "a" + ")".repeat(100)) === "ok", "re: groups more than 100 deep: " + why("(".repeat(300) + "a" + ")".repeat(300)));
+    // A class holds its characters as ranges that are apart: one that names a character a thousand times is no larger.
+    {
+      const sets = (pattern) => re.tcReCompile(pattern, true).sets.map((s) => Array.from(s.ranges).map((c) => String.fromCodePoint(c)).join("")).join("/");
+      eq(sets("[" + "b".repeat(3000) + "]"), "bb", "re: a character named again and again is one range");
+      eq(sets("[c-ka-fzxy0]"), "00akxz", "re: ranges that touch or lie over one another are one");
+      eq(all("[c-ka-fzxy0]+", "0abk-lxyz!") + "/" + all("[^c-ka-fzxy0]+", "0abk-lxyz!"), "0abk|xyz/-l|!", "re: ... and take what they took");
+      const prog = re.tcReCompile("[" + "b".repeat(3000) + "]", false), line = "a".repeat(5000), t0 = Date.now();
+      for (let i = 0; i < 200; i++) re.tcReExec(prog, line, 0);
+      ok(Date.now() - t0 < 1500, "re: a long class is looked up, not read through (" + (Date.now() - t0) + " ms for 200 lines of 5,000)");
+    }
+    // The text is searched as it is (not in small letters): what a word is, is said of the character that is there.
+    eq(all("^\\w$", "\u212a") + "/" + all("^\\b.\\b$", "\u212a") + "/" + all("[\\w]", "\u212a") + "/" + all("\\W", "\u212a") + "/" + all("\\Bk", "\u212ak"), "///\u212a/\u212a", "re: the Kelvin sign is no word character, though it is a k in small letters (so there is no edge of a word in front of it: \\Bk takes it)");
+    eq(all("k+", "\u212akK") + "/" + all("[j-l]+", "\u212akK") + "/" + all("k+", "\u212akK", true), "\u212akK/\u212akK/k", "re: ... and as a letter it is a k, unless asked exactly");
+    eq(all("error: \\w+", "ERROR: Abc error: X") + "/" + all("\\bE\\w+", "ERROR Error e"), "ERROR: Abc|error: X/ERROR|Error", "re: letters in either case, in the text as it is");
+    // The matches of a line, one after the other: the line is not read again from each of them to its end.
+    if (!re.tcReEach) { failures++; console.log("FAIL: tcReEach is not there"); } else {
+      const each = (pattern, text, eager) => { const prog = re.tcReCompile(pattern, false), out = []; prog.work = 0; re.tcReEach(prog, text, (a, b) => out.push(a + "-" + b), eager); return { out: out.join(" "), work: prog.work }; };
+      const line = "a".repeat(5000);
+      for (const pattern of ["a.*z|a", "a(?:.*z)?", "(a.*z|a)", "a[^z]*z|a|b"]) {
+        const got = each(pattern, line, false);
+        eq(got.out.split(" ").length, 5000, "re: " + pattern + " — every a of the line is a match");
+        ok(got.work <= 30 * line.length, "re: " + pattern + " — the line is read a few times, not once for each match (" + got.work + " places for " + line.length + " characters)");
+      }
+      eq(each("a.*z|a", "aaz aa", false).out, "0-3 4-5 5-6", "re: ... and where the longer way is there, it is taken");
+      // What can still come to a match is known beforehand or learnt on the way: the matches are the same.
+      let seed = 12345;
+      const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+      const pieces = ["a", "b", "ab", ".", "a*", "b+", "a?", "(a|b)", "(ab)*", "[ab]", "[^a]", "a.*b", "^", "$", "\\b", "(a*)*", "b{2,3}", "a+?", "(?:)", "\\w", "\\Wa"];
+      let differ = "";
+      for (let n = 0; n < 4000 && !differ; n++) {
+        let pattern = "";
+        for (let k = 1 + rnd(4); k > 0; k--) pattern += pieces[rnd(pieces.length)] + (rnd(5) === 0 ? "|" : "");
+        let text = "";
+        for (let k = rnd(14); k > 0; k--) text += "ab  c\ud83d\ude00"[rnd(7)];
+        let lazy, eager;
+        try { lazy = each(pattern, text, false).out; eager = each(pattern, text, true).out; } catch (e) { continue; }
+        if (lazy !== eager) differ = pattern + " on " + JSON.stringify(text) + ": " + lazy + " / " + eager;
+      }
+      eq(differ, "", "re: the matches are the same whether or not it is known beforehand what can still match");
+      // (The number of the places read does not run out, however long the page is open.)
+      const prog = re.tcReCompile("(a*)*b|(?:a|)+c", false);
+      prog.gen = 2147483640;
+      const out = [];
+      re.tcReEach(prog, "aaab aac", (a, b) => out.push(a + "-" + b));
+      eq(out.join(" "), "0-4 5-8", "re: after a very long time of searching, as on the first day");
     }
   }
   // The search with a pattern: the same matches, cells and lines as with a text.
