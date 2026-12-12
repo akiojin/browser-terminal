@@ -177,6 +177,16 @@ pub fn after_check(state: Option<&str>, version: Option<&str>, asked: Asked, bef
     }
 }
 
+/// The channel was changed: what the other channel offered is not this
+/// one's. The look that follows says what this one offers; if it gets no
+/// answer, nothing is offered ([`after_check`] keeps what was before).
+pub fn channel_changed(update: &Update) -> Update {
+    match update {
+        Update::Available(_) | Update::Held { .. } => Update::UpToDate,
+        other => other.clone(),
+    }
+}
+
 /// The menu is being opened. "Up to date" has been said once it has been
 /// seen: the icon shows a state it is sent while its menu is open only
 /// when the menu has closed, so the menu that opens now still says it,
@@ -520,6 +530,17 @@ mod tests {
         // goes on saying what it waits for.
         assert_eq!(after_check(Some("available"), Some("0.5.2"), Asked::ByItself, &offered), offered);
         assert_eq!(after_check(Some("available"), Some("0.5.2"), Asked::ByItself, &held), held);
+
+        // Another channel: its offer is not kept, with or without an
+        // answer. What is under way stays.
+        for before in [&offered, &held] {
+            let before = channel_changed(before);
+            assert_eq!(before, Update::UpToDate);
+            assert_eq!(after_check(Some("error"), None, Asked::ByItself, &before), Update::UpToDate);
+        }
+        for update in [Update::Unavailable, Update::Latest, Update::Announced { version: "0.5.2".into(), seconds: 30 }, Update::Applying("0.5.2".into())] {
+            assert_eq!(channel_changed(&update), update);
+        }
 
         // The channel is not asked over an update that is announced or
         // applied, nor twice at once.

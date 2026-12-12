@@ -40,6 +40,9 @@ pub struct Service {
     state: Mutex<State>,
     icon: Mutex<Option<Icon>>,
     picks: mpsc::UnboundedSender<ItemId>,
+    /// The number of the last look for an update that began: the answer
+    /// of an earlier one is not shown.
+    checks: std::sync::atomic::AtomicU64,
     /// Said by the icon when its menu is about to open ([`Service::menu_opened`]
     /// is called for each, off the icon's thread).
     opened: std::sync::mpsc::Sender<()>,
@@ -70,7 +73,7 @@ impl Service {
         }
         let shown = std::env::var_os("BT_DEBUG_TRAY_SHOWN").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
         let service =
-            Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks, opened, shown });
+            Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks, checks: Default::default(), opened, shown });
         // The icon says "the menu opens" on its own thread, in the middle
         // of the click; what follows from it is done here, on a thread
         // that may wait for the icon. It ends with the service.
@@ -215,15 +218,31 @@ impl Service {
     /// an update announced from the command line — is not written over.
     pub async fn check(&self, serving: &Serving, asked: Asked) {
         let Some(host) = &serving.update else { return };
-        let before = self.state().update;
-        if !model::can_check(&before) {
-            return;
-        }
-        self.change(|state| state.update = Update::Checking);
+        let Some((look, before)) = self.begin_check() else { return };
         let (_, answer) = resident::check(host, &serving.cfg).await;
-        let update = model::after_check(answer["state"].as_str(), answer["version"].as_str(), asked, &before);
+        self.end_check(look, model::after_check(answer["state"].as_str(), answer["version"].as_str(), asked, &before));
+    }
+
+    /// A look begins, if one can: the item says "Checking". Its number,
+    /// and what the item was.
+    fn begin_check(&self) -> Option<(u64, Update)> {
+        let mut begun = None;
         self.change(|state| {
-            if state.update == Update::Checking {
+            if model::can_check(&state.update) {
+                let look = self.checks.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                begun = Some((look, std::mem::replace(&mut state.update, Update::Checking)));
+            }
+        });
+        begun
+    }
+
+    /// A look has its answer. It is shown if the item still says
+    /// "Checking" for this look: not over an update that was announced
+    /// meanwhile, and not for a look that a later one — which began after
+    /// the announcement was taken back — has replaced.
+    fn end_check(&self, look: u64, update: Update) {
+        self.change(|state| {
+            if state.update == Update::Checking && self.checks.load(std::sync::atomic::Ordering::Acquire) == look {
                 state.update = update;
             }
         });
@@ -303,6 +322,7 @@ impl Service {
                         }
                         // What is offered depends on the channel.
                         self.read_settings();
+                        self.change(|state| state.update = model::channel_changed(&state.update));
                         self.check(serving, Asked::ByItself).await;
                     }
                 }
@@ -474,6 +494,54 @@ mod tests {
         assert!(service.handle(ItemId::Open, None).await.is_err());
         service.handle(ItemId::Update, None).await.unwrap();
         assert_eq!(service.state().update, Update::Unavailable);
+    }
+
+    /// Issue #238: the answer of a look is shown by the look the item
+    /// says "Checking" for.
+    #[test]
+    fn the_answer_of_a_look_is_shown_only_while_the_item_waits_for_that_look() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        service.serving(true);
+        let offered = |version: &str| Update::Available(version.to_string());
+        let notice = resident::Notice { version: "0.5.2".into(), seconds: 30 };
+
+        // The ordinary look.
+        let (look, before) = service.begin_check().unwrap();
+        assert_eq!((before, service.state().update), (Update::UpToDate, Update::Checking));
+        // Not twice at once.
+        assert!(service.begin_check().is_none());
+        service.end_check(look, offered("0.5.2"));
+        assert_eq!(service.state().update, offered("0.5.2"));
+
+        // Announced while the channel was asked: the announcement stays,
+        // and no look begins over it.
+        let (look, before) = service.begin_check().unwrap();
+        assert_eq!(before, offered("0.5.2"));
+        service.announced(Some(&notice));
+        service.end_check(look, offered("0.5.2"));
+        assert_eq!(service.state().update, Update::Announced { version: "0.5.2".into(), seconds: 30 });
+        assert!(service.begin_check().is_none());
+        service.announced(None);
+
+        // Announced and taken back while look A waits; then look B
+        // begins. A's answer is not B's: the last look decides.
+        let (a, _) = service.begin_check().unwrap();
+        service.announced(Some(&notice));
+        service.announced(None);
+        let (b, _) = service.begin_check().unwrap();
+        service.end_check(a, offered("0.5.2-rc.1"));
+        assert_eq!(service.state().update, Update::Checking);
+        service.end_check(b, Update::UpToDate);
+        assert_eq!(service.state().update, Update::UpToDate);
+        // … also when B is answered first.
+        let (a, _) = service.begin_check().unwrap();
+        service.announced(Some(&notice));
+        service.announced(None);
+        let (b, _) = service.begin_check().unwrap();
+        service.end_check(b, Update::UpToDate);
+        service.end_check(a, offered("0.5.2-rc.1"));
+        assert_eq!(service.state().update, Update::UpToDate);
     }
 
     /// Issue #129: what the update host announces is what the item says,
