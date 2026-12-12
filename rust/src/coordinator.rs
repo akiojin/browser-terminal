@@ -615,7 +615,7 @@ struct Session {
     /// of the output; empty: none. Not saved: a new shell has none.
     title: String,
     titles: TitleTracker,
-    /// The images its programs showed, lifted out of its output (BT-003 FR-74).
+    /// The images its programs showed, lifted out of its output (BT-003 FR-80).
     images: Images,
     /// The profile it was opened with (BT-003 FR-70): the shell it gets
     /// again when it is restored. `None`: the shell of `+`.
@@ -1377,8 +1377,17 @@ impl Core {
         // is there, or not at all.
         let beside = match new.cwd_of.as_deref() {
             None => None,
-            Some(other) => match self.sessions.iter().find(|s| s.id == other) {
-                Some(session) => Some(session.cwd.clone()),
+            Some(other) => match self.sessions.iter().position(|s| s.id == other) {
+                Some(index) => {
+                    // Asked of the operating system now: a shell that says
+                    // no OSC 7 may have moved since anybody asked for the
+                    // list. (What the system cannot say, and a shell that
+                    // has ended: the directory known last.)
+                    if self.refresh_cwd(index) {
+                        self.schedule_persist();
+                    }
+                    Some(self.sessions[index].cwd.clone())
+                }
                 None => return Err(format!("{NO_SUCH_SESSION}{other}")),
             },
         };
@@ -1461,9 +1470,9 @@ impl Core {
             osc7: Osc7Tracker::default(),
             title: String::new(),
             titles: TitleTracker::default(),
-            // (Numbered from the time of now, in milliseconds: past every
-            // number an earlier run of the server gave out.)
-            images: Images::numbered_after(chrono::Utc::now().timestamp_millis().max(0) as u64),
+            // (Numbered apart from every number an earlier run of the
+            // server gave out: the history that is restored still names those.)
+            images: Images::numbered_apart(),
             profile: profile.as_ref().map(|p| p.name.clone()),
             bells: BellTracker::default(),
             commands: Commands::default(),
@@ -1763,7 +1772,7 @@ impl Core {
             // that.
             return;
         }
-        // The images are lifted out first (BT-003 FR-74): the history, the
+        // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.
         let data = session.images.lift(&data);
         if data.is_empty() {
@@ -2719,7 +2728,7 @@ impl Coordinator {
             .unwrap_or_else(|| Err("the server is shutting down".to_string()))
     }
 
-    /// Image `image` of the session (BT-003 FR-74); `None`: it is not kept.
+    /// Image `image` of the session (BT-003 FR-80); `None`: it is not kept.
     pub async fn image(&self, session: String, image: u64) -> Option<Image> {
         self.ask(|reply| Command::Image { session, image, reply }).await.flatten()
     }
@@ -3121,7 +3130,7 @@ mod tests {
 
     #[test]
     fn an_image_in_the_output_is_kept_apart_and_the_history_gets_its_reference() {
-        // BT-003 FR-74.
+        // BT-003 FR-80.
         let mut rig = rig();
         let mut page = rig.attach_new();
         let id = page.session();
@@ -3148,6 +3157,23 @@ mod tests {
         let kept = find(&rig.core, &id, number).unwrap();
         assert_eq!((kept.kind.mime(), kept.width, kept.height, kept.bytes.as_slice() == file.as_slice()), ("image/png", 640, 480, true));
         assert!(find(&rig.core, &id, number + 1).is_none() && find(&rig.core, &id, 1).is_none() && find(&rig.core, "nope", number).is_none());
+    }
+
+    #[test]
+    fn a_new_session_starts_where_the_other_one_is_now_though_nobody_asked_for_the_list() {
+        // (PR #217, review.) A shell that says no OSC 7 has changed its
+        // directory, and no list was asked for since: the directory is the
+        // one the operating system reports now, not the one known before.
+        let mut rig = rig();
+        let mut first = rig.attach_new();
+        let id = first.session();
+        first.drain();
+        rig.os_cwd("/srv/app");
+        rig.core.create(None, None, Some(id.clone())).unwrap();
+        assert_eq!(started(&rig, 1).2, "/srv/app");
+        // The page of the other one is told where it is, as it is with the list.
+        assert_eq!(first.drain(), [Outbound::Text(r#"{"type":"cwd","cwd":"/srv/app"}"#.into())]);
+        assert_eq!(rig.list()[0].cwd, "/srv/app");
     }
 
     #[test]
@@ -6474,6 +6500,27 @@ mod tests {
         let from = Instant::now();
         rig.hand_over(0, &piece);
         assert!(from.elapsed() < OUTPUT_WAITING_PAUSE);
+    }
+
+    #[test]
+    fn a_live_conpty_redraw_shortens_only_the_reattach_message() {
+        let mut rig = rig_with_cap(64);
+        let c = rig.attach_new();
+        let id = c.session();
+        rig.output(0, b"shell$ app\r\n\x1b[?1049h");
+        rig.output(0, &[b'x'; 1024]);
+        let redraw = b"\x1b[H\x1b[?25h\x1b[2J\x1b[?25l\x1b[36m000099\x1b[m";
+        rig.output(0, redraw);
+        let mut again = rig.attach_to(&id);
+        let msgs = again.drain();
+        let hello = text_json(&msgs[0]);
+        let expected = [b"\x1b[?1049h".as_slice(), redraw].concat();
+        assert_eq!(hello["replay_from"], b"shell$ app\r\n".len());
+        assert_eq!(hello["replay_bytes"], expected.len());
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1], Outbound::Binary(expected));
+        rig.output(0, b"next\x1b[?1049l");
+        assert_eq!(again.drain(), [Outbound::Binary(b"next\x1b[?1049l".to_vec())]);
     }
 
     #[test]

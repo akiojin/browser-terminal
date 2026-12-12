@@ -770,7 +770,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     // GET /sessions/<id>/images/<n> — an image a program of the session
-    // showed (BT-003 FR-74): the file as the program gave it, of one of
+    // showed (BT-003 FR-80): the file as the program gave it, of one of
     // the kinds that are shown.
     if method == Method::GET {
         let asked = path.strip_prefix("/sessions/").and_then(|rest| rest.split_once("/images/"));
@@ -1140,7 +1140,9 @@ async fn history_text(state: &AppState, id: String, tail: Option<usize>) -> Resp
                 }
                 if tail.is_some() {
                     end.push(&mut text);
-                    return true;
+                    // (Nobody waits for the answer any more — the page
+                    // closed its view: the history is read no further.)
+                    return !pieces.is_closed();
                 }
                 text.is_empty() || pieces.blocking_send(Bytes::from(std::mem::take(&mut text))).is_ok()
             });
@@ -1220,11 +1222,14 @@ struct TextEnd {
     max: usize,
     kept: String,
     cut: bool,
+    /// Whether what is kept begins where a line begins (known where text
+    /// was let go: the byte in front of it was the end of a line).
+    at_line: bool,
 }
 
 impl TextEnd {
     fn new(max: usize) -> Self {
-        TextEnd { max, kept: String::new(), cut: false }
+        TextEnd { max, kept: String::new(), cut: false, at_line: false }
     }
 
     /// The next piece (taken out of `text`).
@@ -1246,6 +1251,8 @@ impl TextEnd {
         while !self.kept.is_char_boundary(from) {
             from += 1;
         }
+        // (`from` is 1 at the least: more than `max` is kept.)
+        self.at_line = self.kept.as_bytes()[from - 1] == b'\n';
         self.kept.drain(..from);
         self.cut = true;
     }
@@ -1253,9 +1260,8 @@ impl TextEnd {
     /// The end, and whether text in front of it was left out. Cut text
     /// begins where a line begins — unless what is kept is within one line.
     fn finish(mut self) -> (String, bool) {
-        let whole_line = self.kept.len() > self.max && self.kept.as_bytes()[self.kept.len() - self.max - 1] == b'\n';
         self.trim();
-        if self.cut && !whole_line {
+        if self.cut && !self.at_line {
             if let Some(at) = self.kept.find('\n') {
                 if at + 1 < self.kept.len() {
                     self.kept.drain(..=at);
@@ -1750,6 +1756,13 @@ mod tests {
         assert_eq!(end_of(&["one\n", "two\n", "three\n", "four\n"], 8), ("four\n".to_string(), true));
         // The cut falls where a line begins: that line is whole, and kept.
         assert_eq!(end_of(&["one\ntwo\nthree\n"], 10), ("two\nthree\n".to_string(), true));
+        // …also when text was let go on the way (more than twice what is
+        // kept had come): the line the cut fell in front of is kept.
+        assert_eq!(end_of(&["junkjunk\none\ntwo\n"], 8), ("one\ntwo\n".to_string(), true));
+        assert_eq!(end_of(&["junkjunk\n", "one\ntwo\n"], 8), ("one\ntwo\n".to_string(), true));
+        assert_eq!(end_of(&["junkjunkjunk\n", "one\n", "two\n", "six\n"], 8), ("two\nsix\n".to_string(), true));
+        // (The cut falls inside the line "…jone": from the line after it.)
+        assert_eq!(end_of(&["junkjunkjunkjunkj", "one\ntwo\n"], 9), ("two\n".to_string(), true));
         // One line longer than what is kept: its end, from a whole character.
         assert_eq!(end_of(&["aaaaaaaaaaaaaaaaaaaa"], 8), ("aaaaaaaa".to_string(), true));
         assert_eq!(end_of(&["ああああ"], 4), ("あ".to_string(), true));

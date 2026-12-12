@@ -111,7 +111,8 @@ async function opened(page) {
   const info = await (await api("POST", "/api/sessions", { profile: "mover" })).json();
   await page.goto(`${base}/?token=${TOKEN}&session=${info.id}`);
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
-  await expect(page.locator("#cwd")).toContainText("work here");
+  // (The header shows no cwd any more — BT-009 FR-36: the page's own word for it.)
+  await expect.poll(() => page.evaluate(() => currentCwd), { timeout: 10000 }).toContain("work here");
   return info;
 }
 test.beforeEach(() => {

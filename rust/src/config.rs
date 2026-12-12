@@ -325,7 +325,7 @@ impl std::fmt::Display for LoadError {
     }
 }
 
-/// The name this machine goes by in the UI header: `machine_label` when set
+/// The name sent in the session hello: `machine_label` when set
 /// to something non-blank, else the OS hostname (BT-006 FR-28).
 pub fn resolve_machine_label(cfg: &Config) -> String {
     match cfg.machine_label.as_deref().map(str::trim) {
