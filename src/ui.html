@@ -2343,8 +2343,10 @@ function sessionTabParts(s) {
 // nothing the tab does not say, and it is on every tab: it is no title.
 function sessionTitle(s) {
   const title = s && typeof s.title === "string" ? s.title.trim() : "";
-  // (One path: after the drive there is no other ":" in it.)
-  return /^(?:[A-Za-z]:|[\\/]{2}[^\\/:]+[\\/][^\\/:]+)[\\/][^<>|"*?:\r\n]*\.exe$/i.test(title) ? "" : title;
+  // (One path: after the drive there is no other ":" in it. In front of
+  // it, a console that runs with the administrator's rights puts a word
+  // and ": " — "Administrator: ", in the language of the system.)
+  return /^(?:[^\\/:]{1,40}: +)?(?:[A-Za-z]:|[\\/]{2}[^\\/:]+[\\/][^\\/:]+)[\\/][^<>|"*?:\r\n]*\.exe$/i.test(title) ? "" : title;
 }
 // A tab's tooltip: what it is called, the profile it was opened with, the title.
 function sessionTabTip(s) {
