@@ -1,7 +1,7 @@
 // How long the first read takes, stage by stage (Issue #124).
 //
 //   node tests/bench/first-read.js startup [--sizes 1,10,100] [--runs 3]
-//   node tests/bench/first-read.js replay  [--plain-sizes 0.25,1,10] [--alt-sizes 0.25,1,10,30] [--runs 3]
+//   node tests/bench/first-read.js replay  [--plain-sizes 0.25,1,10] [--alt-sizes 0.25,1,10,30] [--redraw] [--runs 3]
 //   node tests/bench/first-read.js all     [--out result.json]
 //   node tests/bench/first-read.js acceptance [--print-sizes 30,100] [--restore-alt 30] [--runs 3]
 //
@@ -68,6 +68,7 @@ function args() {
     else if (a[i] === "--print-sizes") out.printSizes = v().split(",").filter(Boolean).map(Number);
     else if (a[i] === "--restore-alt") out.restoreAlt = Number(v());
     else if (a[i] === "--out") out.out = v();
+    else if (a[i] === "--redraw") out.redraw = true;
     else if (a[i] === "--server") out.server = v();
     else if (a[i] === "--work") out.work = v();
     else if (a[i] === "--keep") out.keep = true;
@@ -335,6 +336,7 @@ function chunk() {
   if (kind === "alt") {
     for (let f = 0; f < 20; f++) {
       n++;
+      if (process.argv[3] === "redraw" && n % 50 === 0) out += "\\x1b[0m\\x1b[H\\x1b[2J";
       for (let row = 1; row <= 30; row++) out += "\\x1b[" + row + ";1H\\x1b[2K\\x1b[36m" + String(n).padStart(6, "0") + "\\x1b[0m working on step " + next().toString(36) + " " + "-".repeat((next() >> 6) % 40);
     }
   } else {
@@ -478,7 +480,7 @@ async function measureReplay(program, work, browser, scenario, runs, printLimitM
   const server = await startServer(program, dir, { port: await freePort(), token, persist: false, scrollbackBytes: scenario.scrollbackBytes });
   const out = { scenario: scenario.name, kind: scenario.kind, wanted_bytes: scenario.bytes, scrollback_bytes: scenario.scrollbackBytes || PERSIST_CAP, runs: [] };
   try {
-    const filled = await fillSession(server, token, printer, scenario.kind, scenario.bytes, printLimitMs);
+    const filled = await fillSession(server, token, printer, scenario.redraw ? "alt redraw" : scenario.kind, scenario.bytes, printLimitMs);
     const { id: _id, ...printing } = filled;
     Object.assign(out, printing);
     // (A product that is still behind on the printing is not asked for a
@@ -835,6 +837,10 @@ async function main() {
         const plain = opt.plainSizes || opt.sizes || [0.25, 1, 10];
         const alt = opt.altSizes || opt.sizes || [0.25, 1, 10, 30];
         for (const scenario of replayScenarios(plain, alt)) {
+          if (opt.redraw && scenario.kind === "alt") {
+            scenario.redraw = true;
+            scenario.name += ", clear every 50 frames";
+          }
           process.stderr.write(`replay: ${scenario.name}\n`);
           result.replay.push(await measureReplay(program, work, browser, scenario, opt.runs, opt.printMinutes * 60000));
           save();
