@@ -51,6 +51,24 @@ if (what === "wide") {
   for (let i = 1; i <= 3000; i++) out("\\x1b[" + (1 + i % 20) + ";1HPROGRAM-SCREEN-" + i + "-" + "#".repeat(60));
   out("\\x1b[?1049l");
   out("PROG-DONE\\r\\n");
+} else if (what === "redraw" || what === "delta") {
+  process.stdin.setRawMode(true);
+  out("\\x1b[?1049h\\x1b[?25l\\x1b[?1h\\x1b[2J\\x1b[1;1HANCHOR");
+  // Pace updates so ConPTY also emits more than the default replay cap.
+  let frame = 0;
+  const timer = setInterval(() => {
+    let rows = "";
+    for (let r = 2; r <= 19; ++r) rows += "\\x1b[" + r + ";1Hstale-" + String(frame % 10).repeat(65);
+    out(rows);
+    if (++frame < 400) return;
+    clearInterval(timer);
+    if (what === "redraw") out("\\x1b[0m\\x1b[H\\x1b[2J");
+    out("\\x1b[3;5HLAST-FRAME\\x1b[6;1HREADY-ATTACH");
+  }, 5);
+  process.stdin.on("data", d => {
+    if (d.toString().includes("q")) process.stdout.write("\\x1b[?1l\\x1b[?25h\\x1b[?1049lBACK-TO-MAIN\\r\\n", () => process.exit(0));
+    else out("\\x1b[8;2HAFTER-ATTACH");
+  });
 } else if (what === "tui") {
   // A full-screen program that stays up.
   out("\\x1b[?1049h\\x1b[2J\\x1b[3;5Hthe program's screen\\x1b[5;1HTUI-UP");
@@ -207,6 +225,36 @@ test("more than one piece: Search older goes through them to a line near the fir
   expect(held.numbers).toEqual(upTo(40000));
   expect((await state(page)).from).toBe(0);
 });
+
+for (const kind of ["redraw", "delta"]) {
+  test("attach to a running full-screen program with " + kind + " updates", async ({ page }) => {
+    await open(page);
+    await run(page, kind, "READY-ATTACH");
+    const view = () => page.evaluate(() => ({
+      text: term.screenText(), alt: term.altActive,
+      cursor: term.cursorVisible, arrows: term.appCursor
+    }));
+    const before = await view();
+    expect(before.alt).toBe(true);
+    expect(before.text.includes("ANCHOR")).toBe(kind === "delta");
+    let replayBytes;
+    page.on("websocket", ws => ws.on("framereceived", ({ payload }) => {
+      if (typeof payload !== "string") return;
+      const msg = JSON.parse(payload);
+      if (msg.type === "session") replayBytes = msg.replay_bytes;
+    }));
+    await again(page, "READY-ATTACH");
+    if (kind === "redraw") expect(replayBytes).toBeLessThan(4096);
+    else expect(replayBytes).toBeGreaterThan(256 * 1024);
+    expect(await view()).toEqual(before);
+    await page.keyboard.type("x");
+    await expect.poll(() => allText(page)).toContain("AFTER-ATTACH");
+    await page.keyboard.type("q");
+    await expect.poll(() => allText(page)).toContain("BACK-TO-MAIN");
+    expect((await view()).alt).toBe(false);
+    expect(await allText(page)).not.toContain("READY-ATTACH");
+  });
+}
 
 test("a full-screen program that ended is not among the older lines, and the lines around it join", async ({ page }) => {
   test.setTimeout(240000);
