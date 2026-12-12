@@ -7539,8 +7539,10 @@ function touchGlideFrom(v, e) {
   touchGlideStop();
   if (!v) return;
   let at = performance.now();
+  const of = term; // (the screen it began in: another tab, shown meanwhile, is not scrolled)
   const frame = (now) => {
     touchGlideFrame = 0;
+    if (term !== of) return;
     const g = touchGlide(v, Math.max(0, Math.min(64, now - at)));
     at = now;
     v = g.v;
@@ -7557,10 +7559,11 @@ termwrap.addEventListener("pointerdown", (e) => {
   // (A second finger: the two are the browser's.)
   if (touchDown.size > 1) { touchScroll = null; return; }
   if (e.target !== termwrap && !e.target.closest("#term")) return; // (the search bar, the scroll bar, a band: their own)
-  touchScroll = { id: e.pointerId, x0: e.clientX, y0: e.clientY, y: e.clientY, on: false, samples: [{ t: e.timeStamp, y: e.clientY }] };
+  touchScroll = { id: e.pointerId, x0: e.clientX, y0: e.clientY, y: e.clientY, on: false, samples: [{ t: e.timeStamp, y: e.clientY }], of: term };
 });
 termwrap.addEventListener("pointermove", (e) => {
   if (!touchScroll || e.pointerId !== touchScroll.id) return;
+  if (touchScroll.of !== term) { touchScroll = null; return; } // (another tab is shown now: the finger began in the other)
   if (!touchScroll.on) {
     if (!touchScrolls(e.clientX - touchScroll.x0, e.clientY - touchScroll.y0)) return;
     // (A selection that the browser began under the finger is being drawn out: not a scroll.)
@@ -7581,10 +7584,21 @@ function touchEnd(e, glide) {
   if (!touchScroll || e.pointerId !== touchScroll.id) return;
   const was = touchScroll;
   touchScroll = null;
-  if (was.on && glide && term.mouseModes.size === 0) touchGlideFrom(touchSpeed(was.samples, e.timeStamp), e);
+  if (was.on && glide && was.of === term && term.mouseModes.size === 0) touchGlideFrom(touchSpeed(was.samples, e.timeStamp), e);
 }
 termwrap.addEventListener("pointerup", (e) => { if (e.pointerType === "touch") touchEnd(e, true); });
 termwrap.addEventListener("pointercancel", (e) => { if (e.pointerType === "touch") touchEnd(e, false); });
+// A finger that leaves where the terminal is not told (the row it went
+// down on was drawn again, and it left outside the terminal) is gone all
+// the same: kept as down, the next finger would be taken for a second.
+// (In the terminal, the handlers above have done it — and the glide.)
+const touchGone = (e) => {
+  if (e.pointerType !== "touch") return;
+  touchDown.delete(e.pointerId);
+  if (touchScroll && e.pointerId === touchScroll.id) touchScroll = null;
+};
+window.addEventListener("pointerup", touchGone);
+window.addEventListener("pointercancel", touchGone);
 // (Typing, or another tab: the glide is over.)
 window.addEventListener("keydown", touchGlideStop, true);
 
