@@ -206,19 +206,27 @@ impl Service {
         self.change(|state| state.update = Update::UpToDate);
     }
 
-    /// Ask the channel, unless that — or an apply — is under way, and
-    /// show the answer: the badge and the first item. `asked`: whether
-    /// the user asked — only then is "nothing newer" said as "Up to date"
-    /// (`model::after_check`).
+    /// Ask the channel, unless that — or an announced update, or an
+    /// apply — is under way (`model::can_check`), and show the answer:
+    /// the badge and the first item. `asked`: whether the user asked —
+    /// only then is "nothing newer" said as "Up to date"
+    /// (`model::after_check`). The product asks every ten minutes
+    /// (Issue #238): what the item became while the channel was asked —
+    /// an update announced from the command line — is not written over.
     pub async fn check(&self, serving: &Serving, asked: Asked) {
         let Some(host) = &serving.update else { return };
-        if matches!(self.state().update, Update::Checking | Update::Applying(_)) {
+        let before = self.state().update;
+        if !model::can_check(&before) {
             return;
         }
         self.change(|state| state.update = Update::Checking);
         let (_, answer) = resident::check(host, &serving.cfg).await;
-        let update = model::after_check(answer["state"].as_str(), answer["version"].as_str(), asked);
-        self.change(|state| state.update = update);
+        let update = model::after_check(answer["state"].as_str(), answer["version"].as_str(), asked, &before);
+        self.change(|state| {
+            if state.update == Update::Checking {
+                state.update = update;
+            }
+        });
     }
 
     /// Apply the offered update, the way the command line does (BT-004

@@ -127,9 +127,26 @@ pub struct State {
 pub enum Asked {
     /// The user, with the item.
     ByUser,
-    /// The product: its look after the start and every few hours, and the
-    /// look that follows a change of the channel.
+    /// The product: its look after the start and every ten minutes
+    /// ([`CHECK_EVERY`]), and the look that follows a change of the
+    /// channel.
     ByItself,
+}
+
+/// The product's own look for an update: the first one, this long after
+/// the server serves, and how long after each look the next one is
+/// (BT-005 FR-18; Issue #238). Fixed values: a look is one request for
+/// the list of releases — and two small files where something newer is
+/// listed —, which the release service takes from one address far more
+/// often than this.
+pub const CHECK_AFTER_START: std::time::Duration = std::time::Duration::from_secs(30);
+pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Whether the channel is asked now, with the item as it is. Not while it
+/// is being asked, and not while an update is announced or applied: the
+/// item says that, and goes on saying it.
+pub fn can_check(update: &Update) -> bool {
+    !matches!(update, Update::Checking | Update::Announced { .. } | Update::Applying(_))
 }
 
 /// What is known after the channel was asked. `state` and `version` are
@@ -139,12 +156,24 @@ pub enum Asked {
 ///
 /// Nothing newer is *said* ("Up to date") only to the user who asked. An
 /// answer that is no answer is not "up to date": the item is what it was
-/// before the question.
-pub fn after_check(state: Option<&str>, version: Option<&str>, asked: Asked) -> Update {
+/// before the question — `before`. That includes an update that was on
+/// offer: a look every ten minutes that does not get through once (no
+/// network, the service's limit) does not take the offer away. An offer
+/// that waits for a consent (`Held`) stays that while the same version
+/// is offered.
+pub fn after_check(state: Option<&str>, version: Option<&str>, asked: Asked, before: &Update) -> Update {
     match (state, version) {
-        (Some("available"), Some(version)) => Update::Available(version.to_string()),
+        (Some("available"), Some(version)) => match before {
+            Update::Held { version: held, .. } if held == version => before.clone(),
+            _ => Update::Available(version.to_string()),
+        },
         (Some("up_to_date"), _) if asked == Asked::ByUser => Update::Latest,
-        _ => Update::UpToDate,
+        // The channel answered: nothing newer, or nothing it offers is taken.
+        (Some("up_to_date"), _) | (Some("refused"), _) => Update::UpToDate,
+        _ => match before {
+            Update::Available(_) | Update::Held { .. } => before.clone(),
+            _ => Update::UpToDate,
+        },
     }
 }
 
@@ -446,23 +475,59 @@ mod tests {
     /// Issue #125: what the item becomes when the channel has answered.
     #[test]
     fn the_answer_of_the_channel_decides_what_the_item_says_next() {
+        let before = Update::UpToDate;
         // Something newer: offered, whoever asked.
         for asked in [Asked::ByUser, Asked::ByItself] {
-            assert_eq!(after_check(Some("available"), Some("0.5.2"), asked), Update::Available("0.5.2".into()));
+            assert_eq!(after_check(Some("available"), Some("0.5.2"), asked, &before), Update::Available("0.5.2".into()));
         }
         // Nothing newer: said to the user who asked …
-        assert_eq!(after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByUser), Update::Latest);
-        assert_eq!(after_check(Some("up_to_date"), None, Asked::ByUser), Update::Latest);
+        assert_eq!(after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByUser, &before), Update::Latest);
+        assert_eq!(after_check(Some("up_to_date"), None, Asked::ByUser, &before), Update::Latest);
         // … and not announced when the product looked by itself.
-        assert_eq!(after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByItself), Update::UpToDate);
+        assert_eq!(after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByItself, &before), Update::UpToDate);
         // The channel could not be asked, or what it offers is refused:
         // that is not "up to date". The item is as before the question.
         for asked in [Asked::ByUser, Asked::ByItself] {
-            assert_eq!(after_check(Some("error"), None, asked), Update::UpToDate);
-            assert_eq!(after_check(Some("refused"), Some("0.5.2"), asked), Update::UpToDate);
-            assert_eq!(after_check(None, None, asked), Update::UpToDate);
+            assert_eq!(after_check(Some("error"), None, asked, &before), Update::UpToDate);
+            assert_eq!(after_check(Some("refused"), Some("0.5.2"), asked, &before), Update::UpToDate);
+            assert_eq!(after_check(None, None, asked, &before), Update::UpToDate);
             // "available" without a version is no offer.
-            assert_eq!(after_check(Some("available"), None, asked), Update::UpToDate);
+            assert_eq!(after_check(Some("available"), None, asked, &before), Update::UpToDate);
+        }
+    }
+
+    /// Issue #238: the product looks every ten minutes, and a look that
+    /// does not get through leaves what was on offer.
+    #[test]
+    fn the_product_looks_every_ten_minutes_and_a_look_without_an_answer_keeps_the_offer() {
+        assert_eq!(CHECK_AFTER_START, std::time::Duration::from_secs(30));
+        assert_eq!(CHECK_EVERY, std::time::Duration::from_secs(600));
+
+        let offered = Update::Available("0.5.2".into());
+        let held = Update::Held { version: "0.5.2".into(), why: "needs: bt update apply --accept-store-format".into() };
+        for before in [&offered, &held] {
+            // No answer: as before the question.
+            assert_eq!(&after_check(Some("error"), None, Asked::ByItself, before), before);
+            assert_eq!(&after_check(None, None, Asked::ByItself, before), before);
+            assert_eq!(&after_check(Some("available"), None, Asked::ByItself, before), before);
+            // An answer that takes the offer away does.
+            assert_eq!(after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByItself, before), Update::UpToDate);
+            assert_eq!(after_check(Some("refused"), Some("0.5.2"), Asked::ByItself, before), Update::UpToDate);
+            // A newer one replaces it.
+            assert_eq!(after_check(Some("available"), Some("0.5.3"), Asked::ByItself, before), Update::Available("0.5.3".into()));
+        }
+        // The same version again: the offer that waits for a consent
+        // goes on saying what it waits for.
+        assert_eq!(after_check(Some("available"), Some("0.5.2"), Asked::ByItself, &offered), offered);
+        assert_eq!(after_check(Some("available"), Some("0.5.2"), Asked::ByItself, &held), held);
+
+        // The channel is not asked over an update that is announced or
+        // applied, nor twice at once.
+        for update in [Update::Unavailable, Update::UpToDate, Update::Latest, offered.clone(), held.clone()] {
+            assert!(can_check(&update), "{update:?}");
+        }
+        for update in [Update::Checking, Update::Announced { version: "0.5.2".into(), seconds: 30 }, Update::Applying("0.5.2".into())] {
+            assert!(!can_check(&update), "{update:?}");
         }
     }
 
@@ -486,7 +551,7 @@ mod tests {
         let mut state = state();
         let said = |state: &State| items(state).remove(0).title;
         state.update = Update::Checking;
-        state.update = after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByUser);
+        state.update = after_check(Some("up_to_date"), Some("0.5.1"), Asked::ByUser, &Update::UpToDate);
         assert_eq!(said(&state), "Up to date (v0.5.1)");
         state.update = menu_opened(&state.update);
         assert_eq!(said(&state), "Check for updates (v0.5.1)");
