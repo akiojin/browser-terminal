@@ -308,6 +308,19 @@
                      background: var(--bg); }
   .tab.grouped { box-shadow: inset 0 -2px 0 var(--gcolor), inset 0 2px 3px var(--shadow); }
   .tab.grouped.active { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--gcolor); }
+  /* A tab with a colour of its own (BT-009 FR-44): the line, and a wash of it. */
+  .tab.tinted { box-shadow: inset 0 -2px 0 var(--gcolor), inset 0 2px 3px var(--shadow);
+                background-image: linear-gradient(color-mix(in srgb, var(--gcolor) 22%, transparent), color-mix(in srgb, var(--gcolor) 22%, transparent)); }
+  .tab.tinted.active { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--gcolor); }
+  /* A pinned tab: the pin in front of its number, and no × (it is closed from its menu). */
+  .tab .tpin { flex: none; width: 9px; height: 11px; margin-right: 1px; opacity: 0.8; background: currentColor;
+               clip-path: polygon(20% 0, 80% 0, 80% 12%, 68% 12%, 68% 48%, 100% 62%, 100% 72%, 58% 72%, 50% 100%, 42% 72%, 0 72%, 0 62%, 32% 48%, 32% 12%, 20% 12%); }
+  .tab.pinned .tclose { display: none; }
+  .tab.pinned.closing .tclose { display: inline; }
+  #tabmenu .tmcolors button.none { background: transparent; border-color: var(--border); position: relative; }
+  #tabmenu .tmcolors button.none::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1.5px; background: var(--warn);
+                                         transform: rotate(45deg); }
+  #tabmenu .tmcolors button.none[aria-checked="true"] { border-color: var(--text); }
   /* The menu of a tab or of a group's label (right-click; Shift+F10). */
   #tabmenu { position: fixed; z-index: 40; min-width: 190px; max-width: 320px; padding: 4px;
              background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
@@ -2925,7 +2938,8 @@ function sessionTitle(s) {
 // A tab's tooltip: what it is called, the profile it was opened with, the title.
 function sessionTabTip(s) {
   const title = sessionTitle(s);
-  return sessionOptionLabel(s) + (s && typeof s.profile === "string" && s.profile ? " (" + s.profile + ")" : "") + (title ? " — " + title : "");
+  return sessionOptionLabel(s) + (s && typeof s.profile === "string" && s.profile ? " (" + s.profile + ")" : "") + (title ? " — " + title : "")
+    + (s && s.pinned === true ? " — pinned" : "");
 }
 function sessionOptionLabel(s) {
   // The same as one string (the tab's tooltip, the close button's name).
@@ -3999,6 +4013,33 @@ function splitRatioStep(ratio, dir) {
 // An open one, and not the same one.
 function sidePaneCan(list, shown, id) {
   return !!id && !!shown && id !== shown && list.some((s) => s && s.id === id);
+}
+// --- Pinned tabs, and a tab's own colour (BT-009 FR-44; BT-003 FR-77, FR-78) ---
+// The colours a tab — or a group — can have, as the server names them.
+var TAB_COLOR_NAMES = ["blue", "green", "yellow", "orange", "red", "pink", "purple", "grey"];
+// Does the server tell of pins and colours? Its list says so.
+function tabMarksKnown(list) {
+  return Array.isArray(list) && list.length > 0 && !!list[0] && typeof list[0].pinned === "boolean";
+}
+// The colour the tab of `s` shows: its own before the one of its `group`; null: none.
+function tabColorName(s, group) {
+  if (s && TAB_COLOR_NAMES.indexOf(s.color) >= 0) return s.color;
+  if (group && TAB_COLOR_NAMES.indexOf(group.color) >= 0) return group.color;
+  return null;
+}
+// Where a move ends, with the pinned tabs first (as the server holds the
+// row): the tabs `moving` (one tab, or the tabs of a group) are to go in
+// front of `before` (null: to the end) → the tab they go in front of.
+// A pinned tab goes no further than behind the last pinned one; what is
+// not pinned comes no further forward than that.
+function tabPinClamp(list, moving, before) {
+  const rest = list.filter((s) => moving.indexOf(s.id) < 0);
+  const target = before === null ? null : rest.find((s) => s.id === before);
+  if (before !== null && !target) return before; // (not a tab of the row: as it was said)
+  const free = rest.find((s) => s.pinned !== true);
+  const mover = list.find((s) => s.id === moving[0]);
+  if (moving.length === 1 && mover && mover.pinned === true) return target && target.pinned === true ? before : (free ? free.id : null);
+  return target && target.pinned === true ? (free ? free.id : null) : before;
 }
 // --- the list of the tabs, filtered (BT-009 FR-30) --------------------------
 // Does the session have every word of `query`? The words are looked for,
@@ -7796,7 +7837,7 @@ function renderTabs() {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id)]),
+  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -7831,6 +7872,15 @@ function renderTabs() {
       tab.dataset.group = group.id;
       tab.style.setProperty("--gcolor", groupColor(group));
     }
+    // Its own colour, before its group's; the pin (BT-009 FR-44).
+    const pinned = s.pinned === true;
+    const own = tabColorName(s, null);
+    if (own) {
+      tab.classList.add("tinted");
+      tab.dataset.color = own;
+      tab.style.setProperty("--gcolor", GROUP_COLORS[own]);
+    }
+    if (pinned) tab.classList.add("pinned");
     if (closing) tab.setAttribute("aria-busy", "true");
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", active ? "true" : "false");
@@ -7866,6 +7916,13 @@ function renderTabs() {
       : "Close this tab: ends the session";
     if (closing) { closeEl.textContent = "…"; closeEl.setAttribute("aria-label", "Closing " + label); }
     tab.append(dotEl, nameEl, closeEl);
+    if (pinned) {
+      const pinEl = document.createElement("span");
+      pinEl.className = "tpin";
+      pinEl.setAttribute("role", "img");
+      pinEl.setAttribute("aria-label", "pinned");
+      tab.insertBefore(pinEl, nameEl);
+    }
     tabsEl.appendChild(tab);
     if (active) activeEl = tab;
   }
@@ -8451,7 +8508,7 @@ function showRow(sessions, groups) {
   renderTabs();
 }
 
-async function moveTab(id, before, into) {
+async function moveTab(id, before, into, unpin) {
   // Move the tab of `id` to in front of the tab of `before` (null: to
   // the end), into the group `into` (null: into none).
   into = into || null;
@@ -8459,10 +8516,18 @@ async function moveTab(id, before, into) {
   if (from < 0 || tabMoveOff) return;
   // (In front of itself: where it is.)
   if (before === id) before = from + 1 < sessionList.length ? sessionList[from + 1].id : null;
+  // The pinned tabs stay first (BT-003 FR-77). A pinned tab is put into a
+  // group only from its menu (`unpin`): it is pinned no more then.
+  let moved = sessionList[from];
+  if (moved.pinned === true && into && unpin) moved = Object.assign({}, moved, { pinned: false });
+  else {
+    if (moved.pinned === true) into = null;
+    before = tabPinClamp(sessionList, [id], before);
+  }
   const rest = sessionList.filter((s) => s.id !== id);
   const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
   if (to < 0 || (into && !groupById(into))) return; // the place is gone
-  rest.splice(to, 0, sessionList[from]);
+  rest.splice(to, 0, moved);
   const place = new Map(rest.map((s, n) => [s.id, n]));
   const groups = groupList
     .map((g) => {
@@ -8492,6 +8557,7 @@ async function moveGroup(id, before) {
   // Move the group `id`, all of it, to in front of the tab of `before`.
   const group = groupById(id);
   if (!group || tabMoveOff || (before !== null && group.sessions.includes(before))) return;
+  before = tabPinClamp(sessionList, group.sessions, before); // (behind the pinned tabs)
   const rest = sessionList.filter((s) => !group.sessions.includes(s.id));
   const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
   if (to < 0) return;
@@ -8583,6 +8649,19 @@ function openTabMenu(x, y, label, items, back) {
         b.onclick = () => { closeTabMenu(true); item.run(name); };
         rowEl.appendChild(b);
       }
+      // (A tab can have no colour of its own; a group always has one.)
+      if (item.none) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "none";
+        b.setAttribute("role", "menuitemradio");
+        b.setAttribute("aria-checked", item.colors === "none" ? "true" : "false");
+        b.setAttribute("aria-label", "no colour");
+        b.title = "No colour";
+        b.dataset.color = "none";
+        b.onclick = () => { closeTabMenu(true); item.run(null); };
+        rowEl.appendChild(b);
+      }
       tabMenu.appendChild(rowEl);
       continue;
     }
@@ -8631,7 +8710,13 @@ function intoGroup(id, group) {
   // Behind the group's last tab.
   const last = sessionList.findIndex((s) => s.id === group.sessions[group.sessions.length - 1]);
   const after = sessionList.slice(last + 1).find((s) => s.id !== id);
-  return moveTab(id, after ? after.id : null, group.id);
+  return moveTab(id, after ? after.id : null, group.id, true);
+}
+async function markTab(id, change) {
+  // Pin the tab or unpin it, give it a colour of its own or none (BT-009
+  // FR-44): asked of the server, and the row is the one it then has.
+  await rowRequest("PATCH", "/sessions/" + encodeURIComponent(id), change, change.pinned === undefined ? "colour the tab" : change.pinned ? "pin the tab" : "unpin the tab");
+  await refreshSessions();
 }
 function outOfGroup(id) {
   // Behind its group, in none.
@@ -8739,6 +8824,16 @@ function tabMenuFor(el, x, y) {
   }
   // A new tab where this one is (BT-009 FR-35): the shell of +, in this tab's directory.
   items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id); ime.focus({ preventScroll: true }); } });
+  // Pinned first in the row, and a colour of its own (BT-009 FR-44) — with a server that holds them.
+  // (After the items there were: the menu begins as it did.)
+  const info = sessionList.find((s) => s.id === id);
+  const marks = !!info && tabMarksKnown(sessionList);
+  if (marks) {
+    items.push({ key: "pin", label: info.pinned ? "Unpin tab" : "Pin tab", run: () => markTab(id, { pinned: !info.pinned }) });
+    items.push({ colors: tabColorName(info, null) || "none", none: true, run: (color) => markTab(id, { color }) });
+  }
+  // (A pinned tab has no ×: it is closed from here, or with Delete.)
+  if (marks && info.pinned) items.push({ key: "close", label: "Close tab", run: () => closeTab(id) });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
   return true;
 }

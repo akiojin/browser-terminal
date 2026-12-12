@@ -79,15 +79,27 @@ pub fn clean_name(name: &str) -> String {
 pub struct Layout {
     pub order: Vec<String>,
     pub groups: Vec<Group>,
+    /// The tabs that are pinned (BT-003 FR-77), in the order of the row:
+    /// they stand first, and in no group.
+    pub pins: Vec<String>,
 }
 
 impl Layout {
     /// The row of `order` with `groups` as far as they fit it (a store can
     /// hold anything): tidy.
     pub fn new(order: Vec<String>, groups: Vec<Group>) -> Layout {
-        let mut layout = Layout { order, groups };
+        Layout::with_pins(order, groups, Vec::new())
+    }
+
+    /// … with the tabs `pins` pinned.
+    pub fn with_pins(order: Vec<String>, groups: Vec<Group>, pins: Vec<String>) -> Layout {
+        let mut layout = Layout { order, groups, pins };
         layout.tidy();
         layout
+    }
+
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pins.iter().any(|s| s == id)
     }
 
     /// The group the tab `id` is in.
@@ -103,12 +115,19 @@ impl Layout {
     /// tab is in the first group that names it, a group without tabs is
     /// gone, a group stands in one piece (where its first tab is), and
     /// the groups are listed in the order of the row. Names and colours
-    /// are what they may be.
+    /// are what they may be. The pinned tabs are tabs of the row, in no
+    /// group, and stand first (in the order they have among themselves).
     pub fn tidy(&mut self) {
         let mut ids: Vec<String> = Vec::new();
         let order = &self.order;
+        let mut pins: Vec<String> = Vec::new();
+        for id in order {
+            if self.pins.contains(id) && !pins.contains(id) {
+                pins.push(id.clone());
+            }
+        }
         for group in &mut self.groups {
-            group.sessions.retain(|s| order.iter().any(|o| o == s));
+            group.sessions.retain(|s| order.iter().any(|o| o == s) && !pins.contains(s));
             let mut own: Vec<String> = Vec::new();
             for s in &group.sessions {
                 if !own.contains(s) {
@@ -145,13 +164,37 @@ impl Layout {
                 None => row.push(id.clone()),
             }
         }
-        self.order = row;
+        // The pinned first. (They are in no group: the groups stay in one piece.)
+        let (first, rest): (Vec<String>, Vec<String>) = row.into_iter().partition(|id| pins.contains(id));
+        self.pins = first.clone();
+        self.order = first.into_iter().chain(rest).collect();
         for group in &mut self.groups {
             let members = std::mem::take(&mut group.sessions);
             group.sessions = self.order.iter().filter(|s| members.contains(s)).cloned().collect();
         }
         let order = &self.order;
         self.groups.sort_by_key(|g| order.iter().position(|s| *s == g.sessions[0]));
+    }
+
+    /// Pin the tab `id`, or unpin it (BT-003 FR-77). Pinned, it leaves its
+    /// group and stands behind the tabs pinned before it; unpinned, it is
+    /// the first of the tabs that are not pinned.
+    pub fn pin(&mut self, id: &str, on: bool) -> Result<(), Refused> {
+        if !self.has_tab(id) {
+            return Err(Refused::NoSuchTab);
+        }
+        if self.is_pinned(id) == on {
+            return Ok(());
+        }
+        self.order.retain(|s| s != id);
+        self.pins.retain(|s| s != id);
+        let at = self.pins.len().min(self.order.len());
+        self.order.insert(at, id.to_string());
+        if on {
+            self.pins.push(id.to_string());
+        }
+        self.tidy();
+        Ok(())
     }
 
     /// The tabs of the row without `gone` (closed): its group, if that
@@ -197,6 +240,10 @@ impl Layout {
             other => other.map(str::to_string),
         };
         let mut next = self.clone();
+        // (Put into a group, a pinned tab is pinned no more: what was done last holds.)
+        if matches!(into, Into::Group(_)) {
+            next.pins.retain(|s| s != id);
+        }
         next.order.retain(|s| s != id);
         for group in &mut next.groups {
             group.sessions.retain(|s| s != id);
@@ -255,6 +302,8 @@ impl Layout {
             None => self.next_color(),
         };
         let mut next = self.clone();
+        // (Made a group, pinned tabs are pinned no more: what was done last holds.)
+        next.pins.retain(|s| !sessions.contains(s));
         let chosen: Vec<String> = next.order.iter().filter(|s| sessions.contains(s)).cloned().collect();
         let first = next.order.iter().position(|s| *s == chosen[0]).unwrap();
         let mut at = next.order[..first].iter().filter(|s| !chosen.contains(s)).count();
@@ -581,4 +630,67 @@ mod tests {
         assert_eq!(l.move_group("nope", None).unwrap_err(), Refused::NoSuchGroup);
         assert_eq!(l, was);
     }
+
+    // --- Pinned tabs (BT-003 FR-77; Issue #197) ---
+
+    #[test]
+    fn pinned_tabs_stand_first_and_in_no_group() {
+        let mut r = row();
+        r.pin("d", true).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("d a [x: b c] [y: e f] g".to_string(), ids(&["d"])));
+        // A tab of a group that is pinned leaves the group …
+        r.pin("c", true).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("d c a [x: b] [y: e f] g".to_string(), ids(&["d", "c"])));
+        // … and the group goes with its last tab.
+        r.pin("b", true).unwrap();
+        assert_eq!(shown(&r), "d c b a [y: e f] g");
+        assert_eq!(r.groups.len(), 1);
+        // Unpinned: the first of the tabs that are not pinned.
+        r.pin("c", false).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("d b c a [y: e f] g".to_string(), ids(&["d", "b"])));
+        // What is so already stays so; a tab that is not there is said.
+        let was = r.clone();
+        r.pin("d", true).unwrap();
+        r.pin("a", false).unwrap();
+        assert_eq!(r, was);
+        assert_eq!(r.pin("zz", true), Err(Refused::NoSuchTab));
+        // A closed tab is pinned no more.
+        r.without("d");
+        assert_eq!((shown(&r), r.pins.clone()), ("b c a [y: e f] g".to_string(), ids(&["b"])));
+    }
+
+    #[test]
+    fn moves_keep_the_pinned_tabs_first() {
+        let mut r = row();
+        r.pin("a", true).unwrap();
+        r.pin("d", true).unwrap();
+        assert_eq!(shown(&r), "a d [x: b c] [y: e f] g");
+        // A pinned tab goes no further than the last of the pinned.
+        r.move_tab("a", None, Into::AsPlaced).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("d a [x: b c] [y: e f] g".to_string(), ids(&["d", "a"])));
+        // A tab that is not pinned comes no further forward than behind them.
+        r.move_tab("g", Some("d"), Into::AsPlaced).unwrap();
+        assert_eq!(shown(&r), "d a g [x: b c] [y: e f]");
+        // Dropped into a group by a page that says no group: it stays pinned, and out of the group.
+        r.move_tab("d", Some("c"), Into::AsPlaced).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("a d g [x: b c] [y: e f]".to_string(), ids(&["a", "d"])));
+        // Put into a group: it is pinned no more.
+        r.move_tab("d", Some("c"), Into::Group("x".into())).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("a g [x: b d c] [y: e f]".to_string(), ids(&["a"])));
+        // A group comes no further forward either.
+        r.move_group("y", Some("a")).unwrap();
+        assert_eq!(shown(&r), "a [y: e f] g [x: b d c]");
+        // Tabs made a group are pinned no more.
+        r.group("n".into(), "N", None, &ids(&["a", "g"])).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("[n: a g] [y: e f] [x: b d c]".to_string(), ids(&[])));
+    }
+
+    #[test]
+    fn a_row_from_a_store_is_made_well_formed_with_its_pins() {
+        let r = Layout::with_pins(ids(&["a", "b", "c", "d"]), vec![group("x", "blue", &["a", "b"])], ids(&["d", "b", "zz", "b"]));
+        assert_eq!((shown(&r), r.pins.clone()), ("b d [x: a] c".to_string(), ids(&["b", "d"])));
+        // Without pins: as it was.
+        assert_eq!(Layout::new(ids(&["a", "b"]), vec![]).pins, ids(&[]));
+    }
+
 }

@@ -259,7 +259,7 @@ mod tests {
         let one = br#"{"version":1,"sessions":[],"past_sessions":[]}"#;
         fs::write(config.join("sessions.json"), one).unwrap();
         let stamp = V1Stamp::of(one, &fs::metadata(config.join("sessions.json")).unwrap());
-        let open = |id: &str, from: u64, bytes: &[u8]| OpenSave { profile: None,
+        let open = |id: &str, from: u64, bytes: &[u8]| OpenSave { profile: None, pinned: false, color: None,
             id: id.into(),
             name: format!("tab {id}"),
             user_name: None,
@@ -406,7 +406,7 @@ mod tests {
         let total = mb * 1024 * 1024;
         let line = b"PS> a line of output that is about as long as lines are, and no longer\r\n";
         let filled = |len: usize| line.iter().copied().cycle().take(len).collect::<Vec<u8>>();
-        let open = |i: usize, len: usize| OpenSave { profile: None,
+        let open = |i: usize, len: usize| OpenSave { profile: None, pinned: false, color: None,
             id: format!("open{i:04}"),
             name: format!("tab {i}"),
             user_name: None,

@@ -346,6 +346,9 @@ pub struct StoreReading {
     pub groups: Vec<crate::tabs::Group>,
     /// The profile each session was opened with, by its id (none in format 1).
     pub profiles: std::collections::HashMap<String, String>,
+    /// The open sessions whose tab is pinned or has a colour of its own
+    /// (BT-003 FR-79), by the session's id: (pinned, colour).
+    pub tab_marks: std::collections::HashMap<String, (bool, Option<String>)>,
     /// History files the index names that could not be used.
     pub problems: Vec<String>,
 }
@@ -398,6 +401,7 @@ pub fn read_store(path: &Path) -> StoreReading {
         tab_order: read.tab_order,
         groups: read.groups,
         profiles: read.profiles,
+        tab_marks: read.tab_marks,
         problems: read.problems,
     };
     let index_failure = |failure: IndexFailure| match failure {
@@ -467,6 +471,7 @@ fn read_one(path: &Path) -> StoreReading {
         tab_order: false,
         groups: Vec::new(),
         profiles: Default::default(),
+        tab_marks: Default::default(),
         problems: Vec::new(),
     };
     match load_detailed(path) {

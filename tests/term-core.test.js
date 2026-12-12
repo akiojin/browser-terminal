@@ -3455,5 +3455,34 @@ else {
   }
 }
 
+// --- Pinned tabs, and a tab's own colour (BT-009 FR-44; Issue #197) ---
+{
+  const html = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  let p = null;
+  try { p = new Function(html.slice(hBegin, hEnd) + "\nreturn { tabMarksKnown, tabColorName, tabPinClamp, sessionTabTip, TAB_COLOR_NAMES };")(); } catch (e) { failures++; console.log("FAIL: the helpers for pinned tabs are not there: " + e.message); }
+  if (p) {
+    const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(want)) { failures++; console.log("FAIL: " + what + ": " + JSON.stringify(got) + " is not " + JSON.stringify(want)); } };
+    // A server that tells of pins says so in its list.
+    eq([p.tabMarksKnown([{ id: "a", pinned: false, color: null }]), p.tabMarksKnown([{ id: "a" }]), p.tabMarksKnown([]), p.tabMarksKnown(null)], [true, false, false, false], "which server knows pins");
+    // The colour a tab shows: its own before its group's.
+    eq(p.TAB_COLOR_NAMES, ["blue", "green", "yellow", "orange", "red", "pink", "purple", "grey"], "the colours");
+    eq([p.tabColorName({ color: "red" }, { color: "blue" }), p.tabColorName({ color: null }, { color: "blue" }), p.tabColorName({ color: "mauve" }, { color: "green" }),
+      p.tabColorName({ color: "pink" }, null), p.tabColorName({}, null), p.tabColorName(null, null)], ["red", "blue", "green", "pink", null, null], "the colour of a tab");
+    // Where a move ends: the pinned stay first.
+    const list = [{ id: "a", pinned: true }, { id: "b", pinned: true }, { id: "c", pinned: false }, { id: "d", pinned: false }, { id: "e", pinned: false }];
+    eq([p.tabPinClamp(list, ["a"], null), p.tabPinClamp(list, ["a"], "e"), p.tabPinClamp(list, ["a"], "c"), p.tabPinClamp(list, ["b"], "a")], ["c", "c", "c", "a"], "a pinned tab stays among the pinned");
+    eq([p.tabPinClamp(list, ["e"], "a"), p.tabPinClamp(list, ["e"], "b"), p.tabPinClamp(list, ["c"], "a"), p.tabPinClamp(list, ["e"], "d"), p.tabPinClamp(list, ["c"], null)], ["c", "c", "d", "d", null], "a tab that is not pinned stays behind them");
+    eq([p.tabPinClamp(list, ["c", "d"], "a"), p.tabPinClamp(list, ["c", "d", "e"], "b"), p.tabPinClamp(list, ["d", "e"], "c")], ["e", null, "c"], "so does a group");
+    const all = [{ id: "a", pinned: true }, { id: "b", pinned: true }];
+    eq([p.tabPinClamp(all, ["a"], null), p.tabPinClamp(all, ["b"], "a")], [null, "a"], "with every tab pinned");
+    const none = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    eq([p.tabPinClamp(none, ["c"], "a"), p.tabPinClamp(none, ["a"], null), p.tabPinClamp(none, ["a"], "zz")], ["a", null, "zz"], "without pins: as it was said");
+    // The tooltip says a tab is pinned.
+    const tip = p.sessionTabTip({ id: "a", name: "shell-1", user_name: null, alive: true, pinned: true });
+    eq([/ — pinned$/.test(tip), / — pinned/.test(p.sessionTabTip({ id: "a", name: "shell-1", user_name: null, alive: true, pinned: false }))], [true, false], "the tooltip of a pinned tab");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

@@ -308,7 +308,7 @@ mod tests {
         // …and with the place the store keeps of it (the tab's last save).
         let mut closed = (*record(&stream)).clone();
         closed.closed = Some(crate::split::Closed {
-            last: crate::split::OpenSave { profile: None,
+            last: crate::split::OpenSave { profile: None, pinned: false, color: None,
                 id: "aaaa1111".into(),
                 name: "shell-1".into(),
                 user_name: None,
