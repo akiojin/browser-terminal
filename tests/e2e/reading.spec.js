@@ -251,3 +251,42 @@ test("of a long history the end is read, and the view says so; the light theme d
   expect(ground).toBe("rgb(255, 255, 255)");
   await page.screenshot({ path: test.info().outputPath("reading-light-long.png") });
 });
+
+test("read in the middle, the same text stays at the top when lines leave the front of what is read", async ({ page }) => {
+  // (Review of PR #211. The page is given two texts, as two readings of a
+  // history that is longer than what is read: the second has lost its
+  // first paragraphs and has more at its end.)
+  const info = await (await api("POST", "/api/sessions", { profile: "doc" })).json();
+  await page.goto(`${base}/?token=${TOKEN}&session=${info.id}`);
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
+  await page.locator("#readview").click();
+  await expect(page.locator("#mdview")).toBeVisible();
+  await expect(body(page).locator("h1").first()).toBeVisible({ timeout: 15000 });
+  const seen = await page.evaluate(() => {
+    const para = (i) => "Paragraph " + i + (i % 3 ? "" : "\nwith a second line") + (i % 7 ? "" : "\nand a third");
+    const text = (from, to) => Array.from({ length: to - from }, (_, k) => para(from + k)).join("\n\n") + "\n";
+    const top = () => {
+      const base = mdBody.getBoundingClientRect().top;
+      const el = Array.from(mdBody.children).find((c) => c.getBoundingClientRect().bottom - base > 0.5);
+      return [(/^Paragraph \d+/.exec(el.textContent) || [el.textContent])[0], Math.round(base - el.getBoundingClientRect().top)];
+    };
+    mdPaint(text(0, 200), true);
+    // Into the middle of paragraph 84 (three lines: a few pixels into it).
+    const at = Array.from(mdBody.children).find((c) => /^Paragraph 84(\D|$)/.test(c.textContent));
+    mdBody.scrollTop += at.getBoundingClientRect().top - mdBody.getBoundingClientRect().top + 9;
+    const before = top();
+    mdPaint(text(37, 230), true);
+    const after = top();
+    // At the end, it stays at the end.
+    mdBody.scrollTop = mdBody.scrollHeight;
+    mdPaint(text(60, 260), true);
+    const end = mdBody.scrollHeight - mdBody.scrollTop - mdBody.clientHeight;
+    return { before, after, end };
+  });
+  // (Scroll positions are whole pixels: a pixel either way.)
+  expect(seen.before[0]).toBe("Paragraph 84");
+  expect(Math.abs(seen.before[1] - 9)).toBeLessThanOrEqual(1);
+  expect(seen.after[0]).toBe("Paragraph 84");
+  expect(Math.abs(seen.after[1] - seen.before[1])).toBeLessThanOrEqual(1);
+  expect(seen.end).toBeLessThan(2);
+});

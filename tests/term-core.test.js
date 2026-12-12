@@ -2863,6 +2863,43 @@ else {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   const { mdInline, mdBlocks, mdLinkOk } = new Function(html.slice(hBegin, hEnd) + "\nreturn { mdInline, mdBlocks, mdLinkOk };")();
+  // Review of PR #211: input that made the reading take a time that grew with the square of its length.
+  {
+    const timed = (f) => { const t0 = Date.now(); f(); return Date.now() - t0; };
+    const link = (s) => mdInline(s).filter((x) => x.t === "link").map((x) => x.href).join(" ");
+    eq(link("see https://a.test/x_(y)) and (https://b.test/q). https://c.test/(a)(b)!"), "https://a.test/x_(y) https://b.test/q https://c.test/(a)(b)", "md: the brackets of a URL (counted once)");
+    eq(link("https://a.test/" + ")".repeat(50)), "https://a.test/", "md: brackets after a URL are not of it");
+    const slow1 = timed(() => mdInline("https://a.test/" + ")".repeat(19000)));
+    eq(slow1 < 300, true, "md: a URL followed by many brackets is read in linear time (" + slow1 + " ms)");
+    const slow2 = timed(() => mdBlocks("```" + "a".repeat(120000) + "`"));
+    eq(slow2 < 300, true, "md: a long line that begins like a fence is read in linear time (" + slow2 + " ms)");
+    const kinds = (text) => mdBlocks(text).map((b) => b.t + (b.lang ? ":" + b.lang : "")).join(",");
+    eq(kinds("```js\nx\n```") + "|" + kinds("~~~ py extra words\nx\n~~~") + "|" + kinds("```\nx") + "|" + kinds("```a`b`\nx") + "|" + kinds("```  \nx\n```"),
+       "code:js|code:py|code|p|code", "md: what a fence is, as before");
+  }
+  // Review of PR #211: the end of a text that comes as pieces of bytes (a server that gives all of the history).
+  {
+    const { mdEndKeeper, mdAnchorIndex } = new Function(html.slice(hBegin, hEnd) + "\nreturn { mdEndKeeper, mdAnchorIndex };")();
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const endOf = (pieces, max) => { const k = mdEndKeeper(max); let most = 0; for (const p of pieces) { k.push(enc.encode(p)); most = Math.max(most, k.held()); } const e = k.finish(); return [dec.decode(e.bytes), e.cut, most]; };
+    eq(JSON.stringify(endOf(["one\n", "two\n"], 8).slice(0, 2)), JSON.stringify(["one\ntwo\n", false]), "md end: all of it fits");
+    eq(JSON.stringify(endOf([], 8).slice(0, 2)), JSON.stringify(["", false]), "md end: nothing");
+    eq(JSON.stringify(endOf(["one\ntwo\nthree\n"], 8).slice(0, 2)), JSON.stringify(["three\n", true]), "md end: the cut is inside a line");
+    eq(JSON.stringify(endOf(["one\ntwo\nthree\n"], 10).slice(0, 2)), JSON.stringify(["two\nthree\n", true]), "md end: the cut is where a line begins");
+    eq(JSON.stringify(endOf(["junkjunk\n", "one\n", "two\n"], 8).slice(0, 2)), JSON.stringify(["one\ntwo\n", true]), "md end: pieces were let go, the line is whole");
+    eq(JSON.stringify(endOf(["x\n\u3042\u3042\u3042\u3042\u3042\n"], 8).slice(0, 2)), JSON.stringify(["\u3042\u3042\n", true]), "md end: from a whole character");
+    // Bytes, not UTF-16 units: 3 000 lines of 99 Japanese characters are 894 000 bytes.
+    const jp = ("\u3042".repeat(99) + "\n").repeat(3000);
+    const cutJp = endOf([jp], 512 * 1024);
+    eq([cutJp[1], enc.encode(cutJp[0]).length <= 512 * 1024, cutJp[0].startsWith("\u3042".repeat(99) + "\n"), cutJp[0].length % 100].join(","), "true,true,true,0", "md end: counted in bytes, whole lines");
+    // No more is held than about twice what is kept, however much comes.
+    const many = Array.from({ length: 400 }, (_, i) => "line " + i + " " + "x".repeat(90) + "\n");
+    const held = endOf(many, 1000);
+    eq([held[1], held[2] <= 2200, held[0].endsWith("line 399 " + "x".repeat(90) + "\n"), held[0].startsWith("line ")].join(","), "true,true,true,true", "md end: what is held stays small (" + held[2] + ")");
+    // The block the view began in is found again after blocks in front were dropped.
+    eq([mdAnchorIndex(["a", "b", "c"], "b", 1), mdAnchorIndex(["b", "c", "d"], "b", 1), mdAnchorIndex(["x", "b", "y", "b", "z"], "b", 3), mdAnchorIndex(["x", "b", "y", "b", "z"], "b", 2), mdAnchorIndex(["b", "c"], "b", 0), mdAnchorIndex(["c", "d", "b"], "b", 0), mdAnchorIndex(["c"], "b", 1)].join(","),
+       "1,0,3,1,0,2,-1", "md: the block that was at the top is found again");
+  }
   // What was understood, written short.
   const inl = (nodes) => nodes.map((n) => n.t === "text" ? n.v : n.t === "code" ? "{" + n.v + "}"
     : n.t === "strong" ? "<b>" + inl(n.c) + "</b>" : n.t === "em" ? "<i>" + inl(n.c) + "</i>" : n.t === "del" ? "<s>" + inl(n.c) + "</s>"
