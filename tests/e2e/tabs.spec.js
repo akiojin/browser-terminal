@@ -427,6 +427,13 @@ test("overflow lists all sessions and keeps the chosen one in the strip", async 
   const first = page.locator("#tabs .tab").first();
   const id = await first.getAttribute("data-id");
   await expect(page.locator("#overflow")).toBeHidden();
+  // A long machine name and a configured profile must leave room for the active tab.
+  await page.evaluate(() => {
+    setMachine("a-machine-with-a-very-long-name");
+    document.getElementById("newwith").hidden = false;
+  });
+  await page.setViewportSize({ width: 561, height: 600 });
+  await expect(page.locator(".tab.active")).toBeInViewport({ ratio: 0.99 });
   await page.setViewportSize({ width: 320, height: 600 });
   await expect(page.locator("#overflow")).toBeVisible();
   await expect(page.locator(".tab.active")).toBeInViewport({ ratio: 0.99 });
