@@ -249,6 +249,49 @@ test("letters match whatever their case, and exactly when asked", async ({ page 
   await expect.poll(() => count(page)).toMatch(/ \/ 10$/);
 });
 
+test("a pattern is searched for when asked, and what is no pattern says why (Issue #193)", async ({ page }) => {
+  await open(page);
+  await run(page, "rows 100", "PRINTED-100");
+  await page.keyboard.press("Control+Shift+F");
+  await page.keyboard.type("row-[1-3]0 needle$");
+  // As a text, the signs are themselves: nothing.
+  await expect.poll(() => count(page)).toBe("0");
+  await expect(page.locator("#findre")).toHaveAttribute("aria-pressed", "false");
+  await page.locator("#findre").click();
+  await expect(page.locator("#findre")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#findq")).toBeFocused();
+  await expect.poll(() => count(page)).toMatch(/ \/ 3$/);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => underMarks(page)).toContain("row-30 needle");
+  // Letters, whatever their case — and exactly when asked.
+  await page.locator("#findq").fill("ROW-\\d0 NEEDLE");
+  await expect.poll(() => count(page)).toMatch(/ \/ 9$/);
+  await page.locator("#findcase").click();
+  await expect.poll(() => count(page)).toBe("0");
+  await page.locator("#findcase").click();
+  // What is no pattern: why, no count, no marks, and no search further back.
+  await page.locator("#findq").fill("(row");
+  await expect(page.locator("#finderr")).toBeVisible();
+  await expect(page.locator("#finderr")).toHaveText("Not a pattern: ( is not closed");
+  await expect(page.locator("#findq")).toHaveAttribute("aria-invalid", "true");
+  expect(await count(page)).toBe("");
+  expect(await underMarks(page)).toBe("");
+  await expect(page.locator("#findolder")).toBeHidden();
+  await page.locator("#findq").fill("(row)-\\1");
+  await expect(page.locator("#finderr")).toContainText("not supported");
+  // Made right, it is searched for.
+  await page.locator("#findq").fill("(row)-7\\b");
+  await expect(page.locator("#finderr")).toBeHidden();
+  await expect(page.locator("#findq")).not.toHaveAttribute("aria-invalid", "true");
+  await expect.poll(() => count(page)).toMatch(/ \/ 1$/);
+  // Off again: a text, and a text is never wrong.
+  await page.locator("#findq").fill("(row");
+  await expect(page.locator("#finderr")).toBeVisible();
+  await page.locator("#findre").click();
+  await expect(page.locator("#finderr")).toBeHidden();
+  await expect.poll(() => count(page)).toBe("0");
+});
+
 test("wide characters, colored text and a wrapped line are found and marked where they are", async ({ page }) => {
   await open(page);
   await run(page, "kinds", "KINDS-DONE");
@@ -418,6 +461,21 @@ test("a full history of 50,000 lines is searched within 0.2 s", async ({ page })
   });
   console.log("search of a full history:", JSON.stringify(times));
   for (const t of times) expect(t.ms, `${t.text}: ${t.matches} matches in ${t.lines} lines`).toBeLessThan(200);
+  // A pattern (Issue #193): within 1 s — and one that would stop the browser's own matcher, too.
+  const patterns = await page.evaluate(() => {
+    const out = [];
+    for (const text of ["row-\\d+ needle$", "(row|line)-[0-9]*5\\b", "(\\w+)+!$", "(.*)*x"]) {
+      const f = new TermFind();
+      f.set(text, false, true);
+      const t0 = performance.now();
+      f.update(term);
+      out.push({ text, ms: performance.now() - t0, matches: f.count, error: f.error });
+    }
+    return out;
+  });
+  console.log("patterns over a full history:", JSON.stringify(patterns));
+  for (const p of patterns) { expect(p.error).toBe(""); expect(p.ms, p.text).toBeLessThan(1000); }
+  expect(patterns[0].matches).toBeGreaterThan(4000);
   // And as a person does it: type, and the count is there.
   const t0 = Date.now();
   await page.keyboard.type("needle");

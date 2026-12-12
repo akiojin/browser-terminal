@@ -530,7 +530,12 @@
   #findbar.none #findq { border-color: var(--err-border); }
   #findbar.none #findcount { color: var(--err-text); }
   #findbar button { flex: none; padding: 2px 7px; min-width: 2.1em; }
-  #findcase[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+  #findcase[aria-pressed="true"], #findre[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+  #findre { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  /* What is typed is no pattern (BT-009 FR-12): why, under the field. */
+  #finderr { flex: 0 0 100%; font-size: 12px; white-space: normal; overflow-wrap: anywhere; color: #e5534b; }
+  #finderr[hidden] { display: none; }
+  #findq[aria-invalid="true"] { outline: 1px solid #e5534b; outline-offset: -1px; }
   #findmarks { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none;
                user-select: none; -webkit-user-select: none; }
   #findmarks .fmark { position: absolute; background: rgba(210, 153, 34, 0.38); box-shadow: inset 0 0 0 1px rgba(210, 153, 34, 0.6); }
@@ -767,10 +772,12 @@
            title="Enter: the match before (older). Shift+Enter: the match after (newer). Esc: close.">
     <span id="findcount" role="status" aria-live="polite"></span>
     <button id="findcase" title="Match the case of letters" aria-label="Match the case of letters" aria-pressed="false">Aa</button>
+    <button id="findre" title="Search for a pattern (a regular expression)" aria-label="Search for a pattern (a regular expression)" aria-pressed="false">.*</button>
     <button id="findprev" title="The match before, older (Enter)" aria-label="The match before">&#8593;</button>
     <button id="findnext" title="The match after, newer (Shift+Enter)" aria-label="The match after">&#8595;</button>
     <button id="findolder" title="Search older history too: it is loaded piece by piece until the text is found" hidden>Search older</button>
     <button id="findclose" title="Close the search (Esc)" aria-label="Close the search">×</button>
+    <div id="finderr" role="alert" hidden></div>
     <div id="findnote" role="status" aria-live="polite" hidden></div>
   </div>
   <textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
@@ -2206,10 +2213,341 @@ const TC_FIND_JOIN_MAX = 200; // rows read as one line at the most (a longer lin
 function tcFindJoins(row, cols) { // does this row's line go on in the next row?
   return typeof row.wrapped === "number" && row.wrapped > 0 && row.wrapped <= cols;
 }
+// --- Patterns (Issue #193; BT-009 FR-12) -----------------------------------
+// The search's own matcher for patterns ("regular expressions"). It reads
+// the text once, keeping every way the pattern can still match side by
+// side, and never goes back: the time it takes grows with the length of
+// the text times the size of the pattern, whatever the pattern is. (The
+// browser's RegExp tries one way after the other; some patterns keep it
+// busy for minutes on a line of a few thousand characters, and nothing
+// can stop it.) What needs going back — a reference to a group (\1), a
+// look ahead or behind — is not there, and says so.
+//
+// tcReCompile(source, exact) → a program; throws an Error that says what
+// is wrong. Not exact: the pattern's letters are folded to small ones and
+// its classes take a letter in either case — the text given to tcReExec
+// is folded by who searches (as for a search without a pattern).
+// tcReExec(program, text, from) → [start, end] of the first match that
+// begins at or after from and is not empty (of those that begin there, the
+// one the pattern prefers: what is written first, a repeat as long — or,
+// lazy, as short — as it can be), or null. A match of nothing is none: a
+// search finds text.
+const TC_RE_SIZE_MAX = 20000;   // instructions of a program
+const TC_RE_COUNT_MAX = 1000;   // the most a {n,m} may say
+const TC_RE_CHAR = 0, TC_RE_ANY = 1, TC_RE_SET = 2, TC_RE_SPLIT = 3, TC_RE_JMP = 4, TC_RE_BOL = 5, TC_RE_EOL = 6, TC_RE_WB = 7, TC_RE_NWB = 8, TC_RE_MATCH = 9;
+function tcReWord(cp) { return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95; }
+function tcReSpace(cp) {
+  return cp === 32 || (cp >= 9 && cp <= 13) || cp === 0xa0 || cp === 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp === 0x2028 || cp === 0x2029
+    || cp === 0x202f || cp === 0x205f || cp === 0x3000 || cp === 0xfeff;
+}
+const TC_RE_NAMED = {
+  d: (cp) => cp >= 48 && cp <= 57, w: tcReWord, s: tcReSpace,
+  D: (cp) => cp >= 0 && !(cp >= 48 && cp <= 57), W: (cp) => cp >= 0 && !tcReWord(cp), S: (cp) => cp >= 0 && !tcReSpace(cp),
+};
+function tcReSetHas(set, cp) {
+  const has = (c) => {
+    for (let i = 0; i < set.ranges.length; i += 2) if (c >= set.ranges[i] && c <= set.ranges[i + 1]) return true;
+    for (const named of set.named) if (named(c)) return true;
+    return false;
+  };
+  let hit = has(cp);
+  if (!hit && set.fold) {
+    if (cp < 128) { if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) hit = has(cp ^ 32); }
+    else {
+      const ch = String.fromCodePoint(cp), up = ch.toUpperCase(), low = ch.toLowerCase();
+      hit = (up !== ch && has(up.codePointAt(0))) || (low !== ch && has(low.codePointAt(0)));
+    }
+  }
+  return hit !== set.neg;
+}
+function tcReCompile(source, exact) {
+  const src = String(source), fold = !exact;
+  let at = 0;
+  const fail = (what) => { throw new Error(what); };
+  const peek = () => (at < src.length ? src[at] : "");
+  const cpAt = () => { const cp = src.codePointAt(at); at += cp > 0xffff ? 2 : 1; return cp; };
+  const folded = (cp) => {
+    if (!fold) return cp;
+    const low = String.fromCodePoint(cp).toLowerCase();
+    return low.length === (cp > 0xffff ? 2 : 1) ? low.codePointAt(0) : cp;
+  };
+  const hex = (n) => {
+    const digits = src.substr(at, n);
+    if (digits.length !== n || !/^[0-9a-fA-F]+$/.test(digits)) return -1;
+    at += n;
+    return parseInt(digits, 16);
+  };
+  // After a \: { c: a character } or { named: a class by its letter } or { edge: "b" | "B" }.
+  const escape = (inClass) => {
+    if (at >= src.length) fail("\\ at the end of the pattern");
+    const ch = src[at];
+    if (TC_RE_NAMED[ch]) { at++; return { named: TC_RE_NAMED[ch] }; }
+    if (!inClass && (ch === "b" || ch === "B")) { at++; return { edge: ch }; }
+    if (!inClass && ch >= "1" && ch <= "9") fail("a reference to a group (\\" + ch + ") is not supported");
+    if (!inClass && ch === "k" && src[at + 1] === "<") fail("a reference to a group (\\k<…>) is not supported");
+    const plain = { t: 9, n: 10, r: 13, f: 12, v: 11, 0: 0 };
+    if (inClass && ch === "b") { at++; return { c: 8 }; }
+    if (Object.prototype.hasOwnProperty.call(plain, ch)) { at++; return { c: plain[ch] }; }
+    if (ch === "x") { at++; const v = hex(2); if (v >= 0) return { c: v }; return { c: 120 }; }
+    if (ch === "u") {
+      at++;
+      if (src[at] === "{") {
+        const end = src.indexOf("}", at);
+        const digits = end > at ? src.slice(at + 1, end) : "";
+        if (/^[0-9a-fA-F]{1,6}$/.test(digits) && parseInt(digits, 16) <= 0x10ffff) { at = end + 1; return { c: parseInt(digits, 16) }; }
+        return { c: 117 };
+      }
+      const v = hex(4);
+      return { c: v >= 0 ? v : 117 };
+    }
+    return { c: cpAt() }; // (a sign, or a letter escaped for nothing: itself)
+  };
+  const klass = () => { // after the [
+    const set = { neg: false, ranges: [], named: [], fold };
+    if (peek() === "^") { set.neg = true; at++; }
+    let first = true;
+    for (;;) {
+      if (at >= src.length) fail("[ is not closed");
+      if (src[at] === "]" && !first) { at++; break; }
+      first = false;
+      let lo;
+      if (src[at] === "\\") { at++; lo = escape(true); } else lo = { c: cpAt() };
+      if (lo.named) { set.named.push(lo.named); continue; }
+      if (src[at] === "-" && at + 1 < src.length && src[at + 1] !== "]") {
+        const back = at;
+        at++;
+        let hi;
+        if (src[at] === "\\") { at++; hi = escape(true); } else hi = { c: cpAt() };
+        if (hi.named) { at = back; set.ranges.push(lo.c, lo.c); continue; } // (a - before a class name is itself)
+        if (hi.c < lo.c) fail("a range in [ ] is out of order");
+        set.ranges.push(lo.c, hi.c);
+      } else set.ranges.push(lo.c, lo.c);
+    }
+    return { t: "set", set };
+  };
+  // A count in braces at the place, { min, max }, or null (the { is itself then).
+  const count = () => {
+    const m = /^\{(\d+)(,(\d*))?\}/.exec(src.slice(at, at + 24));
+    if (!m) return null;
+    const min = Number(m[1]), max = m[2] === undefined ? min : m[3] === "" ? Infinity : Number(m[3]);
+    if (min > TC_RE_COUNT_MAX || (max !== Infinity && max > TC_RE_COUNT_MAX)) fail("the pattern is too large (a count over " + TC_RE_COUNT_MAX + ")");
+    if (max < min) fail("the numbers in { } are out of order");
+    at += m[0].length;
+    return { min, max };
+  };
+  let depth = 0;
+  const atom = () => {
+    const ch = src[at];
+    if (ch === "(") {
+      at++;
+      if (peek() === "?") {
+        if (src[at + 1] === ":") at += 2;
+        else if (src[at + 1] === "<" && src[at + 2] !== "=" && src[at + 2] !== "!") {
+          const end = src.indexOf(">", at);
+          if (end < 0) fail("( is not closed");
+          at = end + 1;
+        } else fail("looking ahead or behind ((?=…), (?!…), (?<=…), (?<!…)) is not supported");
+      }
+      depth++;
+      const inner = alt();
+      if (peek() !== ")") fail("( is not closed");
+      at++;
+      depth--;
+      return { t: "group", node: inner }; // (a group may be repeated, whatever is in it)
+    }
+    if (ch === "[") { at++; return klass(); }
+    if (ch === ".") { at++; return { t: "any" }; }
+    if (ch === "^") { at++; return { t: "bol" }; }
+    if (ch === "$") { at++; return { t: "eol" }; }
+    if (ch === "*" || ch === "+" || ch === "?") fail("nothing to repeat before " + ch);
+    if (ch === "{" && count()) fail("nothing to repeat before {");
+    if (ch === "\\") {
+      at++;
+      const e = escape(false);
+      if (e.named) return { t: "set", set: { neg: false, ranges: [], named: [e.named], fold: false } };
+      if (e.edge) return { t: e.edge === "b" ? "wb" : "nwb" };
+      return { t: "char", c: folded(e.c) };
+    }
+    return { t: "char", c: folded(cpAt()) };
+  };
+  const repeat = () => {
+    let node = atom();
+    let times = null;
+    const ch = peek();
+    if (ch === "*") { at++; times = { min: 0, max: Infinity }; }
+    else if (ch === "+") { at++; times = { min: 1, max: Infinity }; }
+    else if (ch === "?") { at++; times = { min: 0, max: 1 }; }
+    else if (ch === "{") times = count();
+    if (!times) return node;
+    if (node.t === "bol" || node.t === "eol" || node.t === "wb" || node.t === "nwb") fail("nothing to repeat (a place in the line is repeated)");
+    let lazy = false;
+    if (peek() === "?") { at++; lazy = true; }
+    const next = peek();
+    if (next === "*" || next === "+" || next === "?" || (next === "{" && count())) fail("nothing to repeat (a repeat of a repeat: put the first in ( ))");
+    return { t: "rep", node, min: times.min, max: times.max, lazy };
+  };
+  const cat = () => {
+    const parts = [];
+    while (at < src.length && src[at] !== "|" && src[at] !== ")") parts.push(repeat());
+    return parts.length === 1 ? parts[0] : { t: "cat", parts };
+  };
+  function alt() {
+    const ways = [cat()];
+    while (peek() === "|") { at++; ways.push(cat()); }
+    return ways.length === 1 ? ways[0] : { t: "alt", ways };
+  }
+  const tree = alt();
+  if (at < src.length) fail(src[at] === ")" && depth === 0 ? ") without a (" : "unexpected " + src[at]);
+  // The program.
+  const op = [], arg = [], x = [], y = [], sets = [];
+  const put = (o, a) => {
+    if (op.length >= TC_RE_SIZE_MAX) fail("the pattern is too large");
+    op.push(o); arg.push(a === undefined ? 0 : a); x.push(0); y.push(0);
+    return op.length - 1;
+  };
+  const emit = (node) => {
+    switch (node.t) {
+      case "char": put(TC_RE_CHAR, node.c); break;
+      case "any": put(TC_RE_ANY); break;
+      case "set": sets.push(node.set); put(TC_RE_SET, sets.length - 1); break;
+      case "bol": put(TC_RE_BOL); break;
+      case "eol": put(TC_RE_EOL); break;
+      case "wb": put(TC_RE_WB); break;
+      case "nwb": put(TC_RE_NWB); break;
+      case "group": emit(node.node); break;
+      case "cat": for (const part of node.parts) emit(part); break;
+      case "alt": {
+        const ends = [];
+        for (let i = 0; i < node.ways.length; i++) {
+          if (i < node.ways.length - 1) {
+            const split = put(TC_RE_SPLIT);
+            x[split] = op.length;
+            emit(node.ways[i]);
+            ends.push(put(TC_RE_JMP));
+            y[split] = op.length;
+          } else emit(node.ways[i]);
+        }
+        for (const j of ends) x[j] = op.length;
+        break;
+      }
+      case "rep": {
+        // (Of its two ways a split takes x first: to go on with the repeat, or — lazy — to leave it.)
+        const fork = (into, out) => { const s = put(TC_RE_SPLIT); if (node.lazy) { x[s] = out; y[s] = into; } else { x[s] = into; y[s] = out; } return s; };
+        if (node.max === Infinity) {
+          for (let i = 0; i < node.min - 1; i++) emit(node.node);
+          if (node.min === 0) {
+            const s = fork(0, 0), body = op.length;
+            emit(node.node);
+            const j = put(TC_RE_JMP);
+            x[j] = s;
+            if (node.lazy) { y[s] = body; x[s] = op.length; } else { x[s] = body; y[s] = op.length; }
+          } else {
+            const body = op.length;
+            emit(node.node);
+            const s = fork(0, 0);
+            if (node.lazy) { y[s] = body; x[s] = op.length; } else { x[s] = body; y[s] = op.length; }
+          }
+        } else {
+          for (let i = 0; i < node.min; i++) emit(node.node);
+          const splits = [];
+          for (let i = node.min; i < node.max; i++) {
+            const s = fork(0, 0);
+            splits.push(s);
+            const body = op.length;
+            if (node.lazy) y[s] = body; else x[s] = body;
+            emit(node.node);
+          }
+          for (const s of splits) { if (node.lazy) x[s] = op.length; else y[s] = op.length; }
+        }
+        break;
+      }
+    }
+  };
+  emit(tree);
+  put(TC_RE_MATCH);
+  const n = op.length;
+  return {
+    op: Int8Array.from(op), arg: Int32Array.from(arg), x: Int32Array.from(x), y: Int32Array.from(y), sets,
+    // (What a search keeps between its steps: two lists of the ways still open, and which were seen at this place.)
+    pcA: new Int32Array(n), stA: new Int32Array(n), pcB: new Int32Array(n), stB: new Int32Array(n),
+    seen: new Int32Array(n), gen: 0, stack: new Int32Array(n * 2 + 2),
+  };
+}
+function tcReExec(prog, s, from) {
+  const { op, arg, x, y, sets, seen, stack } = prog;
+  const len = s.length;
+  let pcC = prog.pcA, stC = prog.stA, pcN = prog.pcB, stN = prog.stB, nC = 0, nN = 0;
+  let gen = prog.gen;
+  let matched = null;
+  // Adds the way that stands at instruction pc (begun at start) to the list
+  // for the place pos — following what takes no character, in the order
+  // of preference, each instruction once.
+  const add = (toNext, pc0, start, pos) => {
+    let top = 0;
+    stack[top++] = pc0;
+    while (top > 0) {
+      const pc = stack[--top];
+      if (seen[pc] === gen) continue;
+      seen[pc] = gen;
+      switch (op[pc]) {
+        case TC_RE_JMP: stack[top++] = x[pc]; break;
+        case TC_RE_SPLIT: stack[top++] = y[pc]; stack[top++] = x[pc]; break; // (x is taken first)
+        case TC_RE_BOL: if (pos === 0) stack[top++] = pc + 1; break;
+        case TC_RE_EOL: if (pos === len) stack[top++] = pc + 1; break;
+        case TC_RE_WB: case TC_RE_NWB: {
+          const before = pos > 0 && tcReWord(s.charCodeAt(pos - 1)), after = pos < len && tcReWord(s.charCodeAt(pos));
+          if ((before !== after) === (op[pc] === TC_RE_WB)) stack[top++] = pc + 1;
+          break;
+        }
+        default:
+          if (toNext) { pcN[nN] = pc; stN[nN++] = start; } else { pcC[nC] = pc; stC[nC++] = start; }
+      }
+    }
+  };
+  let pos = Math.max(0, from);
+  if (pos > len) return null;
+  gen++;
+  for (;;) {
+    // A match may begin here — as long as none was found: one that begins further on is not the first.
+    if (!matched) add(false, 0, pos, pos);
+    const cp = pos < len ? s.codePointAt(pos) : -1;
+    const next = pos + (cp > 0xffff ? 2 : 1);
+    if (nC === 0) {
+      // No way is open here: over, if a match was found or the text has ended; else on to the next place.
+      if (matched || cp < 0) break;
+      pos = next;
+      gen++;
+      continue;
+    }
+    gen++;
+    nN = 0;
+    for (let i = 0; i < nC; i++) {
+      const pc = pcC[i];
+      const o = op[pc];
+      if (o === TC_RE_MATCH) {
+        if (stC[i] === pos) continue; // (an empty match is none: the other ways go on)
+        matched = [stC[i], pos];
+        break; // (the ways after it in the list are worse ones)
+      }
+      if (cp < 0) continue;
+      if (o === TC_RE_CHAR ? cp === arg[pc] : o === TC_RE_ANY ? true : tcReSetHas(sets[arg[pc]], cp)) add(true, pc + 1, stC[i], next);
+    }
+    let swap = pcC; pcC = pcN; pcN = swap;
+    swap = stC; stC = stN; stN = swap;
+    nC = nN;
+    if (cp < 0) break;
+    pos = next;
+  }
+  prog.gen = gen;
+  return matched;
+}
 class TermFind {
   constructor() {
     this.needle = "";
     this.exact = false;  // letters match only in their own case
+    this.regex = false;  // the needle is a pattern (tcReCompile)
+    this.prog = null;    // ... made into a program; null: it is none
+    this.error = "";     // ... and why not
     this.scanned = 0;    // rows read so far (how much work it was)
     this.forget();
   }
@@ -2220,11 +2558,16 @@ class TermFind {
     this.done = 0;      // lines before this one are read and will not change
     this.settled = 0;   // ... and these many matches are theirs
   }
-  set(needle, exact) {
+  set(needle, exact, regex) {
     needle = String(needle == null ? "" : needle);
     exact = !!exact;
-    if (needle === this.needle && exact === this.exact) return false;
-    this.needle = needle; this.exact = exact;
+    regex = !!regex;
+    if (needle === this.needle && exact === this.exact && regex === this.regex) return false;
+    this.needle = needle; this.exact = exact; this.regex = regex;
+    this.prog = null; this.error = "";
+    if (regex && needle) {
+      try { this.prog = tcReCompile(needle, exact); } catch (e) { this.error = String((e && e.message) || e); }
+    }
     this.forget();
     return true;
   }
@@ -2278,7 +2621,7 @@ class TermFind {
   // The matches in one line: fn(rowIndex, cell, startUnit, endUnit, text).
   eachMatch(rows, cols, fn) {
     const needle = this.exact ? this.needle : this.needle.toLowerCase();
-    if (!needle) return;
+    if (!needle || (this.regex && !this.prog)) return;
     // Letters are folded on the whole line at once; where that changes
     // the length of the text (a few letters do), cell by cell.
     let text = this.lineText(rows, cols, false), fold = false;
@@ -2287,11 +2630,30 @@ class TermFind {
       if (lower.length === text.s.length) text = { s: lower, starts: text.starts };
       else { text = this.lineText(rows, cols, true); fold = true; }
     }
-    let at = text.s.indexOf(needle);
-    while (at >= 0) {
+    const hit = (at, end) => {
       let r = text.starts.length - 1;
       while (r > 0 && text.starts[r] > at) r--;
-      fn(r, this.cellAt(rows[r], at - text.starts[r], fold, false), at, at + needle.length, text, fold);
+      fn(r, this.cellAt(rows[r], at - text.starts[r], fold, false), at, end, text, fold);
+    };
+    if (this.regex) {
+      // A pattern: its matches one after the other; one that is empty is
+      // none. The line ends at its last character that is no blank (the
+      // blanks a row is filled up with are not text: $ is in front of them).
+      let end = text.s.length;
+      while (end > 0 && (text.s.charCodeAt(end - 1) === 32 || text.s.charCodeAt(end - 1) === 0xa0)) end--;
+      const body = end < text.s.length ? text.s.slice(0, end) : text.s;
+      let from = 0;
+      while (from <= body.length) {
+        const m = tcReExec(this.prog, body, from);
+        if (!m) break;
+        if (m[1] > m[0]) { hit(m[0], m[1]); from = m[1]; }
+        else from = m[0] + (body.codePointAt(m[0]) > 0xffff ? 2 : 1);
+      }
+      return;
+    }
+    let at = text.s.indexOf(needle);
+    while (at >= 0) {
+      hit(at, at + needle.length);
       at = text.s.indexOf(needle, at + needle.length);
     }
   }
@@ -2741,6 +3103,8 @@ function olderBandView(s) {
 // from / lines / limit / updating as for the band, seeking (older history
 // is being searched), outcome (how the last such search ended: "start" —
 // the first output was reached, "limit", "failed", "stopped", or "").
+// What is said under the search field when what is typed is no pattern.
+function findErrorSaid(why) { return "Not a pattern: " + why; }
 function findOlderView(s) {
   if (!s.needle) return { show: false, press: false, label: "", note: "" };
   if (s.seeking) {
@@ -3928,6 +4292,7 @@ let linkPressed = null; // the link the button went down on, with the keys that 
 const finder = new TermFind();
 let findOpen = false;
 let findExact = false;  // letters match only in their own case
+let findRegex = false;  // what is typed is a pattern (BT-009 FR-12)
 let findCur = null;     // the current match: { line, x } (TermFind's line numbers)
 let findTerm = null;    // the screen findCur is a place on
 const FIND_MARKS_MAX = 4000; // marks painted at the most (a text that is everywhere on a large screen)
@@ -4251,7 +4616,7 @@ function seekStep() {
 }
 function paintFindOlder() {
   const v = findOlderView({
-    needle: finder.needle, oldest: term.histOldest, from: term.histFrom, lines: term.scrollback.length, limit: HISTORY_SEEN_LIMIT,
+    needle: finder.error ? "" : finder.needle, oldest: term.histOldest, from: term.histFrom, lines: term.scrollback.length, limit: HISTORY_SEEN_LIMIT,
     seeking: !!findSeek, outcome: findOutcome, updating: serverUpdating(),
   });
   if (findOlderBtn.hidden !== !v.show) findOlderBtn.hidden = !v.show;
@@ -4262,7 +4627,7 @@ function paintFindOlder() {
 function findInput() {
   if (findSeek) endSeek("stopped"); // another text: the search for the old one is over
   findOutcome = "";
-  finder.set(findQ.value, findExact);
+  finder.set(findQ.value, findExact, findRegex);
   settleView();
   findSync(true);
   findReveal();
@@ -4284,8 +4649,14 @@ function paintFind() {
   // is searched as it comes (only the new lines are read), the count is
   // brought up to date, and the marks are put over the rows in view.
   const i = findSync(false);
-  const none = finder.needle !== "" && finder.count === 0;
-  const text = finder.needle === "" ? "" : none ? "0" : (i >= 0 ? String(i + 1) : "–") + " / " + finder.count;
+  // What is typed is no pattern: why is said, and no count (nothing was searched).
+  const wrong = finder.error ? findErrorSaid(finder.error) : "";
+  const errEl = document.getElementById("finderr");
+  if (errEl.textContent !== wrong) errEl.textContent = wrong;
+  if (errEl.hidden !== (wrong === "")) errEl.hidden = wrong === "";
+  if ((findQ.getAttribute("aria-invalid") === "true") !== (wrong !== "")) { if (wrong) findQ.setAttribute("aria-invalid", "true"); else findQ.removeAttribute("aria-invalid"); }
+  const none = finder.needle !== "" && finder.count === 0 && !wrong;
+  const text = finder.needle === "" || wrong ? "" : none ? "0" : (i >= 0 ? String(i + 1) : "–") + " / " + finder.count;
   if (findCountEl.textContent !== text) findCountEl.textContent = text;
   paintFindOlder();
   findBar.classList.toggle("none", none);
@@ -4309,7 +4680,7 @@ function openFind() {
     findBar.hidden = false;
     termwrap.classList.add("finding");
     findCur = null; // the text from last time is searched from where the view is now
-    finder.set(findQ.value, findExact);
+    finder.set(findQ.value, findExact, findRegex);
     settleView();
     findSync(true);
     findReveal();
@@ -4343,6 +4714,12 @@ document.getElementById("findnext").onclick = () => { findStep(1); findQ.focus({
 document.getElementById("findcase").onclick = (e) => {
   findExact = !findExact;
   e.currentTarget.setAttribute("aria-pressed", String(findExact));
+  findInput();
+  findQ.focus({ preventScroll: true });
+};
+document.getElementById("findre").onclick = (e) => {
+  findRegex = !findRegex;
+  e.currentTarget.setAttribute("aria-pressed", String(findRegex));
   findInput();
   findQ.focus({ preventScroll: true });
 };

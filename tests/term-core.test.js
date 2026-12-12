@@ -3201,5 +3201,127 @@ else {
   eq(h.uploadProgress(1, 1, "a.bin", 1), "Uploading a.bin (100%)", "upload: one file");
 }
 
+// --- Patterns in the search (Issue #193; BT-009 FR-12, 版 38) ---
+// The search's own matcher: it never goes back over the text, so the time a
+// pattern takes grows with the length of the line and no faster — whatever
+// the pattern is. (The browser's RegExp can take for ever, and cannot be stopped.)
+{
+  const re = new Function(src + "\nreturn { tcReCompile: typeof tcReCompile === 'undefined' ? null : tcReCompile, tcReExec: typeof tcReExec === 'undefined' ? null : tcReExec };")();
+  if (!re.tcReCompile || !re.tcReExec) { failures++; console.log("FAIL: the pattern matcher is not there"); } else {
+    // Every match of the pattern in the text, as the search takes them: one after the other, none empty.
+    const all = (pattern, text, exact) => {
+      const prog = re.tcReCompile(pattern, !!exact), out = [];
+      let at = 0;
+      while (at <= text.length) {
+        const m = re.tcReExec(prog, text, at);
+        if (!m) break;
+        if (m[1] === m[0]) { at = m[0] + 1; continue; }
+        out.push(text.slice(m[0], m[1]));
+        at = m[1];
+      }
+      return out.join("|");
+    };
+    const why = (pattern) => { try { re.tcReCompile(pattern, false); return "ok"; } catch (e) { return e.message; } };
+    eq(all("abc", "xabcabcx"), "abc|abc", "re: letters");
+    eq(all("a.c", "abc a-c ac a\u3042c"), "abc|a-c|a\u3042c", "re: . is any one character");
+    eq(all(".", "a\ud83d\ude00b"), "a|\ud83d\ude00|b", "re: a character outside the first plane is one character");
+    eq(all("[abc]+", "xxabcaxxb"), "abca|b", "re: a class");
+    eq(all("[a-c0-9_]+", "ab_19-zc"), "ab_19|c", "re: ranges in a class");
+    eq(all("[^a-c ]+", "abxyz c!"), "xyz|!", "re: a class of what is not");
+    eq(all("[\\]\\-a]+", "a]-b"), "a]-", "re: escapes in a class");
+    eq(all("[]a]+|[^]a]", "]a b"), "]a| |b", "re: ] first in a class is itself");
+    eq(all("\\d+", "ab 123 4"), "123|4", "re: \\d");
+    eq(all("\\w+", "foo_1 bar-baz"), "foo_1|bar|baz", "re: \\w");
+    eq(all("\\s+", "a  b\tc"), "  |\t", "re: \\s");
+    eq(all("\\D+|\\S\\W", "12ab3"), "ab", "re: the classes of what is not");
+    eq(all("[\\d.]+", "v1.25.3-rc"), "1.25.3", "re: a class name in a class");
+    eq(all("^ab", "abab") + "/" + all("ab$", "abab") + "/" + all("^ab$", "ab") + "/" + all("^$", ""), "ab/ab/ab/", "re: the start and the end of the line");
+    eq(all("\\bcat\\b", "cat concat cat's"), "cat|cat", "re: the edge of a word");
+    eq(all("\\Bcat", "cat concat"), "cat", "re: not the edge of a word");
+    eq(all("cat|dog|bird", "a dog, a bird"), "dog|bird", "re: either");
+    eq(all("a(b|c)d", "abd acd aed"), "abd|acd", "re: a group");
+    eq(all("(?:ab)+", "ababab ab"), "ababab|ab", "re: a group that is repeated");
+    eq(all("(?<name>x)y", "xy"), "xy", "re: a named group");
+    eq(all("ab*", "a ab abbb"), "a|ab|abbb", "re: *");
+    eq(all("ab+", "a ab abbb"), "ab|abbb", "re: +");
+    eq(all("colou?r", "color colour"), "color|colour", "re: ?");
+    eq(all("a{3}", "aaaaaaa"), "aaa|aaa", "re: {n}");
+    eq(all("a{2,}", "a aa aaaa"), "aa|aaaa", "re: {n,}");
+    eq(all("a{1,2}", "aaaaa"), "aa|aa|a", "re: {n,m}");
+    eq(all("x{0}y", "xy"), "y", "re: {0}");
+    eq(all("a{,2}", "a{,2}") + "/" + all("a{x", "a{x"), "a{,2}/a{x", "re: a { that begins no count is itself");
+    eq(all("<.+>", "<a> <b>") + "/" + all("<.+?>", "<a> <b>"), "<a> <b>/<a>|<b>", "re: as much as it can, or as little");
+    eq(all("a*?b", "aab") + "/" + all("a??b", "ab") + "/" + all("a{1,3}?", "aaa"), "aab/ab/a|a|a", "re: the other repeats, as little as they can");
+    eq(all("a|ab", "ab") + "/" + all("ab|a", "ab"), "a/ab", "re: of two that match, the one written first");
+    eq(all("\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\\\\\/", "x.*+?()[]{}|^$\\/x"), ".*+?()[]{}|^$\\/", "re: every sign, escaped, is itself");
+    eq(all("\\x41\\u3042\\u{1F600}\\t", "A\u3042\ud83d\ude00\t", true), "A\u3042\ud83d\ude00\t", "re: characters by their numbers");
+    eq(all("a*", "baab"), "aa", "re: an empty match is none");
+    eq(all("", "abc"), "", "re: an empty pattern matches nothing");
+    // Letters: whatever their case, unless told otherwise. (The search folds the line; the pattern is folded here.)
+    eq(all("Error: [A-Z]+", "error: abc"), "error: abc", "re: letters match whatever their case (the text is in small letters)");
+    eq(all("Error", "error Error", true), "Error", "re: ... and exactly, when asked");
+    eq(all("[a-z]+", "abC", true), "ab", "re: a class, exactly");
+    // What is not a pattern says why.
+    ok(/not closed/.test(why("(ab")) && /not closed/.test(why("[ab")), "re: ( and [ that are not closed: " + why("(ab") + " / " + why("[ab"));
+    ok(/\)/.test(why("ab)")), "re: ) without (: " + why("ab)"));
+    ok(/nothing to repeat/.test(why("*a")) && /nothing to repeat/.test(why("a|+")) && /nothing to repeat/.test(why("(?:)*") === "ok" ? "nothing to repeat" : why("(?:)*")), "re: a repeat of nothing: " + why("*a"));
+    ok(/nothing to repeat/.test(why("a**")) && /nothing to repeat/.test(why("^*")), "re: a repeat of a repeat, of a place: " + why("a**") + " / " + why("^*"));
+    ok(/end/.test(why("ab\\")), "re: \\ at the end: " + why("ab\\"));
+    ok(/not supported/.test(why("(a)\\1")) && /not supported/.test(why("a(?=b)")) && /not supported/.test(why("(?<=a)b")) && /not supported/.test(why("a(?!b)")), "re: what needs going back is not supported: " + why("(a)\\1") + " / " + why("a(?=b)"));
+    ok(/order/.test(why("a{3,2}")) && /order/.test(why("[z-a]")), "re: counts and ranges out of order: " + why("a{3,2}") + " / " + why("[z-a]"));
+    ok(/too large/.test(why("(a{1000}){1000}")) && /too large/.test(why("a{100000}")), "re: a pattern that would be too large: " + why("(a{1000}){1000}"));
+    eq(why("a{1000}") + why("(ab|cd){20,40}x") + why("\\p"), "okokok", "re: what is large enough, and a letter escaped for nothing");
+    // No pattern takes long: those that stop the browser's RegExp for minutes are read in a blink.
+    const timed = (pattern, text) => { const prog = re.tcReCompile(pattern, false); const t0 = Date.now(); let n = 0, at = 0; for (;;) { const m = re.tcReExec(prog, text, at); if (!m) break; n++; at = m[1] > m[0] ? m[1] : m[0] + 1; if (at > text.length) break; } return [Date.now() - t0, n]; };
+    const as = "a".repeat(5000);
+    for (const [pattern, text] of [["(a+)+$", as + "!"], ["(a*)*b", as], ["(a|aa)+$", as + "!"], ["(a|a)*c", as], ["a*a*a*a*a*b", as], ["(.*)*x", as], ["(a?){60}a{60}", "a".repeat(60)], ["(x+x+)+y", "x".repeat(5000)], ["^(([a-z])+.)+[A-Z]([a-z])+$", as + "!"]]) {
+      const [ms, n] = timed(pattern, text);
+      ok(ms < 1500, "re: " + pattern + " on " + text.length + " characters takes no time to speak of (" + ms + " ms, " + n + " matches)");
+    }
+  }
+  // The search with a pattern: the same matches, cells and lines as with a text.
+  if (TermFind) {
+    const found = (t, needle, exact) => { const f = new TermFind(); f.set(needle, !!exact, true); f.update(t); return f; };
+    const list = (f) => { const out = []; for (let i = 0; i < f.count; i++) { const m = f.at(i); out.push(m.line + ":" + m.x); } return out.join(" "); };
+    const marks = (f, t, from, n) => f.marks(t, from, n, null).map((m) => m.line + ":" + m.x0 + "-" + m.x1).join(" ");
+    const t = new TermCore(40, 6);
+    t.feed("error: E42 at line 7\r\nwarn:  W7\r\n\u65e5\u672c\u8a9e 12 ab\r\nERROR: e9\r\n");
+    const f = found(t, "[ew]\\d+");
+    eq(list(f), "0:7 1:7 3:7", "find re: every match, by line and cell (letters whatever their case)");
+    eq(marks(f, t, 0, 6), "0:7-10 1:7-9 3:7-9", "find re: the cells of each match");
+    eq(list(found(t, "[ew]\\d+", true)), "3:7", "find re: exactly, when asked");
+    eq(marks(found(t, "\\d+ a"), t, 0, 6), "0:8-12 2:7-11", "find re: cells after wide characters");
+    eq(marks(found(t, "\u672c."), t, 0, 6), "2:2-6", "find re: wide characters are one character each");
+    eq(list(found(t, "^\\w+:")), "0:0 1:0 3:0", "find re: the start of a line");
+    eq(list(found(t, "\\d$")), "0:19 1:8 3:8", "find re: the end of a line (not the blanks after it)");
+    eq(found(t, "x*").count + found(t, "").count, 0, "find re: an empty match is none");
+    const bad = found(t, "(ab");
+    eq([bad.count, /not closed/.test(bad.error || ""), found(t, "ab").error || "", (() => { const g = new TermFind(); g.set("(ab", false, false); g.update(t); return g.error || ""; })()].join("|"), "0|true||", "find re: what is no pattern finds nothing and says why; a text is never a pattern");
+    // The same text as a text and as a pattern are two searches.
+    const g = new TermFind(); g.set("e.", false, false); g.update(t);
+    eq(g.count, 0, "find re: off, the signs are themselves");
+    eq(g.set("e.", false, true), true, "find re: turning it on is another search");
+    g.update(t);
+    eq(g.count > 0, true, "find re: ... with other matches");
+    // A line that was wrapped is one line.
+    const w = new TermCore(10, 4);
+    w.feed("abcdefghijKLMNOP\r\nxyz\r\n");
+    eq(list(found(w, "h.jk.m")), "0:7", "find re: a match across a wrap");
+    eq(marks(found(w, "h.jk.m"), w, 0, 4), "0:7-10 1:0-3", "find re: ... is marked on both rows");
+    eq(found(w, "p$").count + found(w, "^k").count * 10, 1, "find re: the line's end is its last row's; a row that goes on begins no line");
+    // 50 000 lines.
+    const big = new TermCore(80, 24, { scrollbackLimit: 60000 });
+    let chunk = "";
+    for (let i = 0; i < 50000; i++) chunk += "line " + i + " some text that is searched: value=" + (i * 7 % 1000) + " status " + (i % 17 === 0 ? "ERROR" : "ok") + "\r\n";
+    big.feed(chunk);
+    const t0 = Date.now();
+    const many = found(big, "value=\\d+ status (error|warn)");
+    const took = Date.now() - t0;
+    eq(many.count, Math.ceil(50000 / 17), "find re: 50 000 lines, every match");
+    ok(took < 3000, "find re: 50 000 lines are searched in " + took + " ms");
+    console.log("  (a pattern over 50 000 lines: " + took + " ms)");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
