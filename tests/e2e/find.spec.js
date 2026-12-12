@@ -274,11 +274,16 @@ test("a pattern is searched for when asked, and what is no pattern says why (Iss
   await expect(page.locator("#finderr")).toBeVisible();
   await expect(page.locator("#finderr")).toHaveText("Not a pattern: ( is not closed");
   await expect(page.locator("#findq")).toHaveAttribute("aria-invalid", "true");
+  // (The field points at where why is written, for as long as it is wrong.)
+  await expect(page.locator("#findq")).toHaveAttribute("aria-errormessage", "finderr");
+  await expect(page.locator("#findq")).toHaveAttribute("aria-describedby", "finderr");
   expect(await count(page)).toBe("");
-  expect(await underMarks(page)).toBe("");
-  await expect(page.locator("#findolder")).toBeHidden();
+  await expect(page.locator("#findmarks .fmark")).toHaveCount(0); // (not one mark, wherever it would be)
+  // ("Search older" goes too: tests/e2e/find-older.spec.js, where there is older history to search.)
   await page.locator("#findq").fill("(row)-\\1");
   await expect(page.locator("#finderr")).toContainText("not supported");
+  await page.locator("#findq").fill("row-\\xG0");
+  await expect(page.locator("#finderr")).toHaveText("Not a pattern: \\x needs two hex digits");
   // Made right, it is searched for.
   await page.locator("#findq").fill("(row)-7\\b");
   await expect(page.locator("#finderr")).toBeHidden();
