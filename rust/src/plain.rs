@@ -223,7 +223,8 @@ impl PlainText {
     /// The screen's lines, wrapped at `cols` instead of the width they
     /// have. The screen has as many rows afterwards as that takes (never
     /// fewer than it had): [`PlainText::resize`] lets the surplus go.
-    /// (Characters without a width are not carried over.)
+    /// (Characters without a width are not carried over. The images in
+    /// words are: each stays in front of the character it was in front of.)
     fn rewrap(&mut self, cols: usize) {
         let had = self.rows();
         // The lines: each the cells of the rows it wrapped over.
@@ -232,10 +233,13 @@ impl PlainText {
         let mut line: Vec<char> = Vec::new();
         // (Where the cursor is: its line, and the cell in it.)
         let mut cursor = (0, 0);
+        // (The images in words: the line, the cell in it, the words.)
+        let mut images: Vec<(usize, usize, String)> = Vec::new();
         for (at, row) in self.screen.iter().enumerate().take(last + 1) {
             if at == self.row {
                 cursor = (lines.len(), line.len() + self.col);
             }
+            images.extend(row.images.iter().map(|(cell, said)| (lines.len(), line.len() + cell, said.clone())));
             let len = if row.wrapped { row.cells.len() } else { row.cells.iter().rposition(|&c| c != UNSET).map_or(0, |last| last + 1) };
             line.extend_from_slice(&row.cells[..len]);
             if !row.wrapped || at == last {
@@ -258,9 +262,14 @@ impl PlainText {
                 if n == cursor.0 && i == cursor.1 {
                     place = (screen.len() - 1, col);
                 }
-                screen.back_mut().expect("a row").cells[col] = c;
+                let row = screen.back_mut().expect("a row");
+                row.images.extend(images.iter().filter(|(line, cell, _)| *line == n && *cell == i).map(|(_, _, said)| (col, said.clone())));
+                row.cells[col] = c;
                 col += 1;
             }
+            // (Behind the line's text — a line that is an image alone, too.)
+            let row = screen.back_mut().expect("a row");
+            row.images.extend(images.iter().filter(|(line, cell, _)| *line == n && *cell >= cells.len()).map(|(_, cell, said)| ((col + cell - cells.len()).min(cols), said.clone())));
             if n == cursor.0 && cursor.1 >= cells.len() {
                 place = (screen.len() - 1, (col + cursor.1 - cells.len()).min(cols - 1));
             }
@@ -727,6 +736,21 @@ mod tests {
         same_in_any_pieces(b"AB  \x1b]7373;bt;image;3;9;9;auto;auto;1;0\x07\r\n", "AB  [image 9x9]\n");
         // A part of the row erased: they stay (as the image does on a page).
         same_in_any_pieces(b"AB\x1b]7373;bt;image;3;9;9;auto;auto;1;0\x07\x1b[1D\x1b[K\r\n", "A [image 9x9]\n");
+    }
+
+    #[test]
+    fn an_image_in_words_stays_where_it_is_when_the_width_changes() {
+        // (PR #220, review.) The lines are wrapped again at the new width: the words go with their place.
+        let image = "\x1b]7373;bt;image;3;9;9;auto;auto;1;1\x07";
+        for (cols, expected) in [(40, "ab[image 9x9]cdefghij\n[image 9x9]\nlast\n"), (4, "ab[image 9x9]cdefghij\n[image 9x9]\nlast\n"), (200, "ab[image 9x9]cdefghij\n[image 9x9]\nlast\n")] {
+            let mut plain = PlainText::new(10, 6);
+            let mut out = String::new();
+            plain.feed(format!("ab{image}cdefghij\r\n{image}\r\nlast").as_bytes(), &mut out);
+            plain.resize(cols, 6, &mut out);
+            plain.feed(b"\r\n", &mut out);
+            plain.finish(&mut out);
+            assert_eq!(out, expected, "at {cols} columns");
+        }
     }
 
     /// Whatever the pieces: one byte at a time is the same text.
