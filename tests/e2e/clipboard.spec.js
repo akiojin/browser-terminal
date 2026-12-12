@@ -167,7 +167,7 @@ test.describe("a paste of several lines", () => {
     // The Paste button of the header: asked as well; Cancel sends nothing.
     await page.locator("#paste").click();
     await expect(dlg(page)).toBeVisible();
-    await expect(page.locator("#paste")).not.toHaveText("Pasted");
+    await expect(page.locator("#prognote")).not.toHaveText("Pasted");
     // (A second paste while one is asked about is not a second question, and is not sent.)
     await page.keyboard.press(PRESS_PASTE);
     await page.locator("#pastecancel").click();
@@ -238,8 +238,9 @@ test.describe("on a secure origin (navigator.clipboard is there)", () => {
     await clipboard.write("before-the-copy");
     await openWithReader(page);
     await page.bringToFront();
+    await page.locator("#more").click();
     await page.locator("#copyscreen").click();
-    await expect(page.locator("#copyscreen")).toHaveText("Copied");
+    await expect(page.locator("#prognote")).toHaveText("Copied");
     const text = await clipboard.read();
     expect(text).toContain("READY");
     expect(text).not.toContain("before-the-copy");
@@ -306,8 +307,9 @@ test.describe("on a secure origin (navigator.clipboard is there)", () => {
     const clipboard = await clipboardOf(context);
     await openWithReader(page);
     await page.bringToFront();
+    await page.locator("#more").click();
     await page.locator("#copyscreen").click();
-    await expect(page.locator("#copyscreen")).toHaveText("Copied");
+    await expect(page.locator("#prognote")).toHaveText("Copied");
     const copied = await clipboard.read();
     const from = (await got(page)).length;
     await page.bringToFront();
@@ -326,7 +328,7 @@ test.describe("on a secure origin (navigator.clipboard is there)", () => {
     const from = (await got(page)).length;
     await clipboard.write("a-name");
     await page.bringToFront();
-    await page.locator("#tabs .tab").first().click();
+    await page.locator("#tabs .tab").first().dblclick();
     await expect(page.locator("#renameinput")).toBeFocused();
     await page.keyboard.press(PRESS_ALL);
     await page.keyboard.press(PRESS_PASTE);
@@ -352,8 +354,9 @@ test.describe("on a secure origin (navigator.clipboard is there)", () => {
       navigator.clipboard.writeText = () => Promise.reject(new DOMException("refused", "NotAllowedError"));
       document.execCommand = () => true;
     });
+    await page.locator("#more").click();
     await page.locator("#copyscreen").click();
-    await expect(page.locator("#copyscreen")).toHaveText("Copy failed");
+    await expect(page.locator("#prognote")).toHaveText("Copy failed");
     await expect(page.locator("#clipnote")).toContainText("nothing was copied");
     expect(await clipboard.read()).toBe("before-the-copy");
 
@@ -430,8 +433,9 @@ test.describe("on a plain-http origin that is not this machine's own name (no na
     await clipboard.write("before-the-copy");
     await openWithReader(page, plainBase);
     await page.bringToFront();
+    await page.locator("#more").click();
     await page.locator("#copyscreen").click();
-    await expect(page.locator("#copyscreen")).toHaveText("Copied");
+    await expect(page.locator("#prognote")).toHaveText("Copied");
     expect(await clipboard.read()).toMatch(/READY$/);
   });
 

@@ -735,7 +735,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     // the session is in.
     //   POST /sessions/<id>/upload-check   {"names": [...]} -> where they
     //     would go, which of them are there already, which are no names
-    //   POST /sessions/<id>/upload?name=<name>[&replace=1]   the file
+    //   POST /sessions/<id>/upload?name=<name>[&replace=1][&dir=<the
+    //     directory the question was answered for>]   the file
     if method == Method::POST {
         let check = path_id(&path, "/sessions/", "/upload-check");
         let upload = path_id(&path, "/sessions/", "/upload");
@@ -770,7 +771,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     // GET /sessions/<id>/images/<n> — an image a program of the session
-    // showed (BT-003 FR-74): the file as the program gave it, of one of
+    // showed (BT-003 FR-80): the file as the program gave it, of one of
     // the kinds that are shown.
     if method == Method::GET {
         let asked = path.strip_prefix("/sessions/").and_then(|rest| rest.split_once("/images/"));
@@ -1057,6 +1058,12 @@ async fn upload_file(state: &AppState, session: crate::coordinator::SessionInfo,
     };
     let Some(name) = query_param(query, "name") else { return refused(&Refusal::Name) };
     let replace = query_param(query, "replace").as_deref() == Some("1");
+    // The directory the page asked about (and showed, with "replace?"):
+    // the session is somewhere else now — nothing is written there. The
+    // page asks again.
+    if query_param(query, "dir").is_some_and(|dir| dir != session.cwd) {
+        return send_json(StatusCode::CONFLICT, &json!({ "error": "moved", "message": "", "dir": session.cwd }));
+    }
     let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > UPLOAD_MAX) {
         return refused(&Refusal::TooBig);
@@ -1077,23 +1084,39 @@ async fn upload_file(state: &AppState, session: crate::coordinator::SessionInfo,
         }
     });
     let mut body = req.into_body();
+    let mut writer = writer;
+    // (The writer is watched while the body comes: one that has given up
+    // — the file is there, it is too big, it cannot be written — is
+    // answered at once, not when the sender sends more or ends.)
+    let mut over = None;
     loop {
-        match next_data(&mut body).await {
-            // (The writer has given up: what it says is the answer.)
-            Some(Ok(piece)) => {
-                if pieces.send(Some(piece)).await.is_err() {
-                    break;
-                }
-            }
-            Some(Err(_)) => break,
-            None => {
-                let _ = pieces.send(None).await;
+        tokio::select! {
+            biased;
+            done = &mut writer => {
+                over = Some(done);
                 break;
             }
+            next = next_data(&mut body) => match next {
+                // (The writer has given up: what it says is the answer.)
+                Some(Ok(piece)) => {
+                    if pieces.send(Some(piece)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Err(_)) => break,
+                None => {
+                    let _ = pieces.send(None).await;
+                    break;
+                }
+            },
         }
     }
     drop(pieces);
-    match writer.await {
+    let done = match over {
+        Some(done) => done,
+        None => writer.await,
+    };
+    match done {
         Ok(Ok(bytes)) => {
             if let Some(audit) = &state.audit {
                 audit.record(&session.name, "upload", &format!("{name} ({bytes} bytes) into {}", session.cwd));
@@ -1140,7 +1163,9 @@ async fn history_text(state: &AppState, id: String, tail: Option<usize>) -> Resp
                 }
                 if tail.is_some() {
                     end.push(&mut text);
-                    return true;
+                    // (Nobody waits for the answer any more — the page
+                    // closed its view: the history is read no further.)
+                    return !pieces.is_closed();
                 }
                 text.is_empty() || pieces.blocking_send(Bytes::from(std::mem::take(&mut text))).is_ok()
             });
@@ -1220,11 +1245,14 @@ struct TextEnd {
     max: usize,
     kept: String,
     cut: bool,
+    /// Whether what is kept begins where a line begins (known where text
+    /// was let go: the byte in front of it was the end of a line).
+    at_line: bool,
 }
 
 impl TextEnd {
     fn new(max: usize) -> Self {
-        TextEnd { max, kept: String::new(), cut: false }
+        TextEnd { max, kept: String::new(), cut: false, at_line: false }
     }
 
     /// The next piece (taken out of `text`).
@@ -1246,6 +1274,8 @@ impl TextEnd {
         while !self.kept.is_char_boundary(from) {
             from += 1;
         }
+        // (`from` is 1 at the least: more than `max` is kept.)
+        self.at_line = self.kept.as_bytes()[from - 1] == b'\n';
         self.kept.drain(..from);
         self.cut = true;
     }
@@ -1253,9 +1283,8 @@ impl TextEnd {
     /// The end, and whether text in front of it was left out. Cut text
     /// begins where a line begins — unless what is kept is within one line.
     fn finish(mut self) -> (String, bool) {
-        let whole_line = self.kept.len() > self.max && self.kept.as_bytes()[self.kept.len() - self.max - 1] == b'\n';
         self.trim();
-        if self.cut && !whole_line {
+        if self.cut && !self.at_line {
             if let Some(at) = self.kept.find('\n') {
                 if at + 1 < self.kept.len() {
                     self.kept.drain(..=at);
@@ -1678,8 +1707,9 @@ async fn serve_socket(
                         ClientFrame::Input(data) => {
                             if let Some(audit) = &audit {
                                 // `data` is the frame's text (or its "data" string): valid UTF-8.
-                                for line in typed.feed(&String::from_utf8_lossy(&data)) {
-                                    audit.record(&attached.name, "ws", &line);
+                                // (A line of which a part went to other sessions too says so.)
+                                for (line, cast) in typed.feed_cast(&String::from_utf8_lossy(&data), false) {
+                                    audit.record(&attached.name, if cast { "ws-cast" } else { "ws" }, &line);
                                 }
                             }
                             coordinator.input(attached.session.clone(), data)
@@ -1688,7 +1718,7 @@ async fn serve_socket(
                         // not there, or whose shell has ended, takes none).
                         ClientFrame::InputAlso { data, also } => {
                             if let Some(audit) = &audit {
-                                for line in typed.feed(&String::from_utf8_lossy(&data)) {
+                                for (line, _) in typed.feed_cast(&String::from_utf8_lossy(&data), true) {
                                     audit.record(&attached.name, "ws-cast", &line);
                                 }
                             }
@@ -1783,6 +1813,13 @@ mod tests {
         assert_eq!(end_of(&["one\n", "two\n", "three\n", "four\n"], 8), ("four\n".to_string(), true));
         // The cut falls where a line begins: that line is whole, and kept.
         assert_eq!(end_of(&["one\ntwo\nthree\n"], 10), ("two\nthree\n".to_string(), true));
+        // …also when text was let go on the way (more than twice what is
+        // kept had come): the line the cut fell in front of is kept.
+        assert_eq!(end_of(&["junkjunk\none\ntwo\n"], 8), ("one\ntwo\n".to_string(), true));
+        assert_eq!(end_of(&["junkjunk\n", "one\ntwo\n"], 8), ("one\ntwo\n".to_string(), true));
+        assert_eq!(end_of(&["junkjunkjunk\n", "one\n", "two\n", "six\n"], 8), ("two\nsix\n".to_string(), true));
+        // (The cut falls inside the line "…jone": from the line after it.)
+        assert_eq!(end_of(&["junkjunkjunkjunkj", "one\ntwo\n"], 9), ("two\n".to_string(), true));
         // One line longer than what is kept: its end, from a whole character.
         assert_eq!(end_of(&["aaaaaaaaaaaaaaaaaaaa"], 8), ("aaaaaaaa".to_string(), true));
         assert_eq!(end_of(&["ああああ"], 4), ("あ".to_string(), true));
@@ -2563,6 +2600,65 @@ mod tests {
         // Not before the restore at start has been executed.
         let starting = test_server(true, false).await;
         assert_eq!(starting.post("/sessions/abc/move", "{}").await.0, 503);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_that_is_refused_is_answered_while_its_body_is_still_coming() {
+        // (PR #228, review.) The file is there and is not to be replaced:
+        // the answer does not wait for a sender that keeps the connection
+        // and sends no more.
+        let server = test_server(true, true).await;
+        let info: Value = serde_json::from_str(&server.post("/api/sessions", "{}").await.1).unwrap();
+        let (id, dir) = (info["id"].as_str().unwrap().to_string(), std::path::PathBuf::from(info["cwd"].as_str().unwrap()));
+        let name = format!("bt-upload-early-{}.txt", std::process::id());
+        std::fs::write(dir.join(&name), "old").unwrap();
+        let addr = server.addr;
+        let path = format!("/sessions/{id}/upload?name={name}");
+        let answer = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // A hundred bytes are said, ten are sent — and no more.
+            write!(stream, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer t\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n0123456789").unwrap();
+            let mut buf = [0u8; 1024];
+            match stream.read(&mut buf) {
+                Ok(n) => String::from_utf8_lossy(&buf[..n]).to_string(),
+                Err(e) => format!("no answer: {e}"),
+            }
+        })
+        .await
+        .unwrap();
+        let kept = std::fs::read_to_string(dir.join(&name)).unwrap();
+        let _ = std::fs::remove_file(dir.join(&name));
+        assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+        assert!(answer.contains(r#""error":"exists""#), "{answer}");
+        assert_eq!(kept, "old");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_says_the_directory_it_is_for_and_is_refused_when_the_session_is_elsewhere() {
+        // (PR #228, review.) What the user agreed to replace is a file of
+        // the directory that was shown: BT-003 FR-75.
+        let server = test_server(true, true).await;
+        let auth = "Authorization: Bearer t\r\n";
+        let info: Value = serde_json::from_str(&server.post("/api/sessions", "{}").await.1).unwrap();
+        let (id, cwd) = (info["id"].as_str().unwrap().to_string(), info["cwd"].as_str().unwrap().to_string());
+        let dir = std::path::PathBuf::from(&cwd);
+        let name = format!("bt-upload-dir-{}.txt", std::process::id());
+        std::fs::write(dir.join(&name), "old").unwrap();
+        let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+        // Another directory than the session is in: nothing is written.
+        let (code, body) = server.request("POST", &format!("/sessions/{id}/upload?name={name}&replace=1&dir={}", enc("/somewhere/else")), auth, "new").await;
+        let kept = std::fs::read_to_string(dir.join(&name)).unwrap();
+        // The one it is in: written. Without `dir`: as before.
+        let (code_same, _) = server.request("POST", &format!("/sessions/{id}/upload?name={name}&replace=1&dir={}", enc(&cwd)), auth, "new").await;
+        let written = std::fs::read_to_string(dir.join(&name)).unwrap();
+        let (code_none, _) = server.request("POST", &format!("/sessions/{id}/upload?name={name}&replace=1"), auth, "newer").await;
+        let last = std::fs::read_to_string(dir.join(&name)).unwrap();
+        let _ = std::fs::remove_file(dir.join(&name));
+        assert_eq!((code, kept.as_str()), (409, "old"), "{body}");
+        let said: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((said["error"].as_str(), said["dir"].as_str()), (Some("moved"), Some(cwd.as_str())));
+        assert_eq!((code_same, written.as_str(), code_none, last.as_str()), (200, "new", 200, "newer"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

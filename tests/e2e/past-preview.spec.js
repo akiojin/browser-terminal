@@ -114,7 +114,7 @@ function watchPreviews(page) {
 // The page without a session, and the dialog opened from it.
 async function openDialog(page) {
   await page.goto(`${base}/?token=${TOKEN}`);
-  await expect(page.locator("#past")).toBeVisible();
+  await page.locator("#more").click();
   await page.locator("#past").click();
   await expect(page.locator("#pastlist .prow")).toHaveCount(COUNT);
 }
@@ -151,7 +151,8 @@ test("each past session shows its last lines under its name, and none is opened 
 
   // Closed and opened again, and a poll of the list later: the previews
   // are there at once, and none is asked for again.
-  await page.locator("#pastclose").click();
+  await page.locator("#tabsclose").click();
+  await page.locator("#more").click();
   await page.locator("#past").click();
   expect(await lines(page, PAST.plain.id)).toHaveLength(6);
   await page.waitForTimeout(6000); // (the list is asked for every five seconds)
@@ -175,7 +176,7 @@ test("what a session wrote is shown as text, never as markup", async ({ page }) 
   }));
   expect(made.elements).toEqual(["DIV:0", "DIV:0", "DIV:0", "DIV:0", "DIV:0"]);
   expect(made.html).toContain("&lt;img src=x onerror=\"window.__pwned=1\"&gt;");
-  expect(await page.locator("#pastdlg img, #pastdlg script, #pastdlg b").count()).toBe(0);
+  expect(await page.locator("#tabsdlg img, #tabsdlg script, #tabsdlg b").count()).toBe(0);
   await page.waitForTimeout(300);
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
   // The server sends it as JSON text, not as a page.
@@ -220,7 +221,8 @@ test("a preview that got no answer leaves its entry as it was, and is asked for 
   expect(seen.asked.filter((id) => id === PAST.plain.id)).toHaveLength(1);
   expect(seen.asked).toHaveLength(COUNT);
 
-  await page.locator("#pastclose").click();
+  await page.locator("#tabsclose").click();
+  await page.locator("#more").click();
   await page.locator("#past").click();
   await expect.poll(() => lines(page, PAST.plain.id)).toHaveLength(6);
   // Only the one that failed was asked for again.
@@ -240,7 +242,8 @@ test("against a server without previews the list is as it was before, and the pa
   await expect(page.locator("#pastlist .prow .preopen")).toHaveCount(COUNT);
   await expect(page.locator("#pasterr")).toBeHidden();
   // Opened again: still none asked for.
-  await page.locator("#pastclose").click();
+  await page.locator("#tabsclose").click();
+  await page.locator("#more").click();
   await page.locator("#past").click();
   await page.waitForTimeout(1000);
   expect(seen.asked).toHaveLength(1);
@@ -259,6 +262,7 @@ test("a tab that is closed has its preview at once: what its shell last showed",
   await page.locator("#tabs .tab .tclose").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(0);
 
+  await page.locator("#more").click();
   await page.locator("#past").click();
   await expect(page.locator("#pastlist .prow")).toHaveCount(COUNT + 1);
   // The newest is at the top; its preview has the command and its output.

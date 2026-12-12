@@ -148,6 +148,7 @@ test("what is typed in a marked tab goes to all the marked tabs, and the page sa
   // Keys, text and the toolbar's Ctrl-C go to both; the third tab gets nothing.
   await type(page, "xy");
   await page.keyboard.press("Enter");
+  await page.locator("#more").click(); // (the button is in the "⋯" menu: BT-009 FR-36)
   await page.locator("#ctrlc").click();
   await expect.poll(() => got(a.id)).toBe("7078790d03");
   await expect.poll(() => got(b.id)).toBe("78790d03");
