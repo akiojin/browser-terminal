@@ -152,7 +152,9 @@ test("Alt+Shift+T opens a tab, as + does, and the keys are said where they can b
   // The panel of the settings lists the keys.
   await page.locator("#settings").click();
   await expect(page.locator("#setkeys")).toContainText("New tab");
-  await expect(page.locator("#setkeys")).toContainText("Previous / next tab");
+  await expect(page.locator("#setkeys")).toContainText("Previous tab");
+  await expect(page.locator("#setkeys")).toContainText("Next tab");
+  await expect(page.locator('#keylist .keyset[data-action="new"]')).toHaveText("Alt+Shift+T");
   await page.screenshot({ path: test.info().outputPath("keys-in-settings.png") });
 });
 

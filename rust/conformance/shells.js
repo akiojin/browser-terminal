@@ -16,7 +16,7 @@ const path = require('path');
 const fs = require('fs');
 const {
   JP_TEXT, sleep, startServer, stopServer, request, wsOpen, stripAnsi, pollFor, readStore,
-  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, CheckError,
+  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, streamLines, CheckError,
 } = require('./lib');
 const ui = require('./ui');
 const { selected } = require('./features');
@@ -45,7 +45,7 @@ function psExec(c) {
   return async (command, tag, after) => {
     await c.idle(800);
     const from = c.frames.length;
-    const lines = () => plainFrom(c, from).split(/\r?\n/).map((l) => l.trim());
+    const lines = () => streamLines(plainFrom(c, from));
     c.input(`${markerCommand(command, tag, after)}\r`);
     const got = await c.waitFor(() => readMarked(lines(), tag));
     assert(got, `the command did not complete: ${command}`);

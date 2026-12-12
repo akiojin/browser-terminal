@@ -162,9 +162,20 @@
   #setpanel button[aria-checked="true"] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
   #setpanel button:disabled { opacity: 0.45; cursor: default; }
   #setpanel .setkeys { border-top: 1px solid var(--pop-border); padding-top: 8px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
-  #setpanel .setkeystitle { color: var(--pop-muted); }
-  #setpanel .setkeys > div:not(.setkeystitle) { display: flex; align-items: center; gap: 3px; }
-  #setpanel .setkeys span { margin-left: auto; padding-left: 14px; color: var(--pop-muted); }
+  #setpanel .setkeystitle { color: var(--pop-muted); display: flex; align-items: center; justify-content: space-between; }
+  #setpanel .setkeysnote { color: var(--pop-muted); max-width: 30em; white-space: normal; line-height: 1.35; }
+  #setpanel #keylist { display: flex; flex-direction: column; gap: 3px; }
+  #setpanel .keyrow { display: flex; align-items: center; gap: 6px; }
+  #setpanel .keyrow .keyname { margin-right: auto; padding-right: 14px; }
+  #setpanel .keyrow .keyset { min-width: 9.5em; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  #setpanel .keyrow .keyset.asking { outline: 2px solid var(--accent); outline-offset: -2px; }
+  #setpanel .keyrow .keyback { font-size: 12px; }
+  #setpanel .keyrow .keyback[disabled] { visibility: hidden; }
+  #setpanel #keysreset { font-size: 12px; }
+  #setpanel #keyerr { color: #e5534b; max-width: 30em; white-space: normal; overflow-wrap: anywhere; }
+  #setpanel #keyerr[hidden] { display: none; }
+  /* (The panel grew: it scrolls in a low window.) */
+  #setpanel { max-height: calc(100vh - 60px); overflow-y: auto; }
   #setpanel kbd { font: inherit; padding: 0 5px; border: 1px solid var(--pop-border); border-radius: 4px; background: var(--btn-bg); }
   /* What a program did with the clipboard (BT-009 FR-34): said for a moment, over the terminal's bottom edge. */
   #prognote { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 29; max-width: min(46em, calc(100vw - 24px));
@@ -713,12 +724,11 @@
     <button type="button" id="selcopy" role="switch" aria-checked="false" aria-labelledby="selcopylabel">Off</button></div>
   <div class="setrow"><span id="selhtmllabel" title="A copy of a selection carries its colours too (as HTML, beside the plain text): for pasting into a document or a mail.">Copy with colours</span>
     <button type="button" id="selhtml" role="switch" aria-checked="false" aria-labelledby="selhtmllabel">Off</button></div>
-  <div class="setkeys" id="setkeys">
-    <div class="setkeystitle">Keys</div>
-    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd><span>New tab</span></div>
-    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>&larr;</kbd> / <kbd>&rarr;</kbd><span>Previous / next tab</span></div>
-    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd><span>Find a tab</span></div>
-    <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd><span>The other pane (when split)</span></div>
+  <div class="setkeys" id="setkeys" role="group" aria-labelledby="setkeystitle">
+    <div class="setkeystitle"><span id="setkeystitle">Keys</span><button type="button" id="keysreset" title="Give every action its own key again">Reset all</button></div>
+    <div class="setkeysnote">Press a key's button, then the new keys. Esc: leave it. Backspace: no key. A key of the page does not reach the program.</div>
+    <div id="keylist"></div>
+    <div id="keyerr" role="alert" hidden></div>
   </div>
 </div>
 <div id="tabnote" role="status" hidden><span id="tabnotetext"></span><button id="tabnotepast" type="button">Past sessions</button><button id="tabnoteclose" title="Close" aria-label="Close">×</button></div>
@@ -3754,18 +3764,148 @@ const TERM_PALETTES = {
                     "#57606a", "#a40e26", "#1a7f37", "#9a6700", "#0969da", "#a475f9", "#3192aa", "#8c959f"] },
 };
 function termPalette(theme) { return TERM_PALETTES[themeFrom(theme)]; }
-// --- the keys for the tabs (BT-009 FR-29) -----------------------------------
-// Alt+Shift+T: a new tab. Alt+Shift+Left / Right: the tab before / after.
-// (Keys a browser leaves to the page. They no longer reach the program.)
-// `e` is a keydown event; the answer is "new", "prev", "next" or null.
-function tabKeyAction(e) {
-  if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return null;
-  if (e.code === "KeyT" || e.key === "T" || e.key === "t") return "new";
-  if (e.key === "ArrowLeft") return "prev";
-  if (e.key === "ArrowRight") return "next";
-  if (e.code === "KeyF" || e.key === "F" || e.key === "f") return "find"; // (the list of the tabs: FR-30)
-  if (e.code === "KeyP" || e.key === "P" || e.key === "p") return "pane"; // (the other pane, while there are two: FR-33)
+// --- the keys of the page, and changing them (BT-009 FR-43; Issue #196) ------
+// What the page does at a key of its own, and the keys it does it at
+// unless they were changed (a key the page takes does not reach the
+// program). A key is written "Ctrl+Alt+Shift+Meta+Name", the modifiers in
+// that order; Name: a letter, a digit, "Space", or the key's name
+// ("ArrowLeft", "PageUp", "F5").
+var KEY_ACTIONS = [
+  { id: "new", label: "New tab", keys: ["Alt+Shift+T"] },                         // (FR-29)
+  { id: "prev", label: "Previous tab", keys: ["Alt+Shift+ArrowLeft"] },
+  { id: "next", label: "Next tab", keys: ["Alt+Shift+ArrowRight"] },
+  { id: "find", label: "Find a tab", keys: ["Alt+Shift+F"] },                     // (FR-30)
+  { id: "pane", label: "The other pane (when split)", keys: ["Alt+Shift+P"] },    // (FR-33)
+  { id: "search", label: "Search the output", keys: ["Ctrl+Shift+F", "Shift+Meta+F"] }, // (FR-12)
+  { id: "pageup", label: "Scroll up a page", keys: ["Shift+PageUp"] },
+  { id: "pagedown", label: "Scroll down a page", keys: ["Shift+PageDown"] },
+  { id: "promptup", label: "Previous prompt", keys: ["Ctrl+Shift+ArrowUp"] },     // (FR-26)
+  { id: "promptdown", label: "Next prompt", keys: ["Ctrl+Shift+ArrowDown"] },
+  { id: "copy", label: "Copy the selection", keys: ["Ctrl+Shift+C", "Shift+Meta+C"] },
+  { id: "paste", label: "Paste", keys: ["Ctrl+Shift+V", "Shift+Meta+V"] },
+];
+// A keydown event as keys, as they are written: by the place of the key (a
+// letter, a digit, the space bar — the same on every layout) and by what
+// it types there. None for a modifier alone, a dead key, a key of the
+// input method.
+function keyCombos(e) {
+  const key = e && e.key;
+  if (typeof key !== "string" || !key || ["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock", "NumLock", "ScrollLock", "Dead", "Process", "Unidentified", "OS", "Fn"].includes(key)) return [];
+  const mods = (e.ctrlKey ? "Ctrl+" : "") + (e.altKey ? "Alt+" : "") + (e.shiftKey ? "Shift+" : "") + (e.metaKey ? "Meta+" : "");
+  const code = typeof e.code === "string" ? e.code : "";
+  const placed = /^Key[A-Z]$/.test(code) ? code.slice(3) : /^Digit[0-9]$/.test(code) ? code.slice(5) : code === "Space" ? "Space" : "";
+  const typed = key === " " ? "Space" : key.length === 1 || (key.length === 2 && key.codePointAt(0) > 0xffff) ? key.toUpperCase() : key;
+  const out = [];
+  if (placed) out.push(mods + placed);
+  if (!out.includes(mods + typed)) out.push(mods + typed);
+  return out;
+}
+// A key as its parts: { ctrl, alt, shift, meta, name } (name "": there is none).
+function keyParts(combo) {
+  let rest = String(combo == null ? "" : combo);
+  const p = { ctrl: false, alt: false, shift: false, meta: false, name: "" };
+  for (const [word, flag] of [["Ctrl+", "ctrl"], ["Alt+", "alt"], ["Shift+", "shift"], ["Meta+", "meta"]]) {
+    if (rest.startsWith(word)) { p[flag] = true; rest = rest.slice(word.length); }
+  }
+  p.name = ["Ctrl", "Alt", "Shift", "Meta"].includes(rest) ? "" : rest;
+  return p;
+}
+// Why the key may not be one of the page's ("": it may). What types a
+// character, and what a program needs as it is, stay the program's; Ctrl+C
+// and Ctrl+V stay what they are.
+function keyComboWhyNot(combo) {
+  const p = keyParts(combo);
+  if (!p.name) return "press a key with the modifiers";
+  if ((p.ctrl || p.meta) && !p.alt && !p.shift && !(p.ctrl && p.meta) && (p.name === "C" || p.name === "V")) return "Ctrl+C and Ctrl+V stay copy and paste (and the program's)";
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(p.name)) return "";
+  if (p.ctrl || p.alt || p.meta) return "";
+  if (p.name.length <= 2 || p.name === "Space") return "that is typing: a key that types a character needs Ctrl, Alt or Cmd with it";
+  if (p.shift && ["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(p.name)) return "";
+  return "the program needs this key as it is: add Ctrl, Alt or Cmd";
+}
+// The keys as they are: `keys` holds what was changed ({ action: key }, ""
+// for an action without a key); every other action has its own.
+function keysOf(keys, id) {
+  if (keys && Object.prototype.hasOwnProperty.call(keys, id)) return keys[id] ? [keys[id]] : [];
+  const action = KEY_ACTIONS.find((a) => a.id === id);
+  return action ? action.keys : [];
+}
+// What the page does at this keydown (the id of the action), or null.
+function keyActionOf(e, keys) {
+  const combos = keyCombos(e);
+  if (!combos.length) return null;
+  for (const action of KEY_ACTIONS) {
+    for (const key of keysOf(keys, action.id)) if (combos.includes(key)) return action.id;
+  }
   return null;
+}
+// Gives the action `id` the key `combo` ("": none; null: its own again).
+// → { ok, keys (new ones; the old ones if not ok), why }. A key that may
+// not be one, and a key another action has, are refused.
+function keySet(keys, id, combo) {
+  const action = KEY_ACTIONS.find((a) => a.id === id);
+  if (!action) return { ok: false, keys, why: "no such action" };
+  const wanted = combo === null || combo === undefined ? action.keys : combo === "" ? [] : [String(combo)];
+  if (combo) {
+    const why = keyComboWhyNot(combo);
+    if (why) return { ok: false, keys, why };
+  }
+  for (const other of KEY_ACTIONS) {
+    if (other.id === id) continue;
+    const theirs = keysOf(keys, other.id);
+    const hit = wanted.find((key) => theirs.includes(key));
+    if (hit) return { ok: false, keys, why: keyShown(hit) + " is the key of \u201c" + other.label + "\u201d: change that one first" };
+  }
+  const next = Object.assign({}, keys || {});
+  if (combo === null || combo === undefined) delete next[id]; else next[id] = String(combo);
+  return { ok: true, keys: next, why: "" };
+}
+// What is stored of the keys (the changed ones), and reading it back: what
+// is not an action, not a key that may be one, or a key twice, is left out.
+function keysStored(keys) { return Object.assign({}, keys || {}); }
+function keysFrom(stored) {
+  let obj = null;
+  try { obj = typeof stored === "string" && stored ? JSON.parse(stored) : null; } catch (e) { obj = null; }
+  const keys = {};
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return keys;
+  // All of it first — what is an action, and a key that may be one — and
+  // then, as a whole, whether a key is there twice: two actions that took
+  // each other's keys keep them (read one by one, each would meet the key
+  // the other still had). Of two that want one key, the first has it; one
+  // that wants a key another action has of its own does not get it.
+  for (const id of Object.keys(obj)) {
+    if (typeof obj[id] !== "string" || !KEY_ACTIONS.some((a) => a.id === id)) continue;
+    if (obj[id] !== "" && keyComboWhyNot(obj[id])) continue;
+    keys[id] = obj[id];
+  }
+  for (;;) {
+    let drop = null;
+    const has = new Map(); // key → the action that has it
+    for (const action of KEY_ACTIONS) {
+      if (Object.prototype.hasOwnProperty.call(keys, action.id)) continue; // (its own keys: they stay)
+      for (const key of action.keys) has.set(key, action.id);
+    }
+    for (const id of Object.keys(keys)) {
+      if (keys[id] === "") continue;
+      if (has.has(keys[id])) { drop = id; break; }
+      has.set(keys[id], id);
+    }
+    if (drop === null) return keys;
+    delete keys[drop];
+  }
+}
+// A key as it is shown.
+function keyShown(combo) {
+  if (!combo) return "None";
+  const p = keyParts(combo);
+  const name = { ArrowLeft: "\u2190", ArrowRight: "\u2192", ArrowUp: "\u2191", ArrowDown: "\u2193" }[p.name] || p.name;
+  return (p.ctrl ? "Ctrl+" : "") + (p.alt ? "Alt+" : "") + (p.shift ? "Shift+" : "") + (p.meta ? "Cmd+" : "") + name;
+}
+// The keys for the tabs (FR-29, FR-30, FR-33): "new", "prev", "next",
+// "find", "pane", or null. (`keys`: what was changed of the keys.)
+function tabKeyAction(e, keys) {
+  const action = keyActionOf(e, keys);
+  return ["new", "prev", "next", "find", "pane"].includes(action) ? action : null;
 }
 // --- files dropped on a tab are uploaded (BT-009 FR-37) ---------------------
 // Whether what is dragged is files (`types`: the drag's DataTransfer.types).
@@ -5077,6 +5217,70 @@ document.getElementById("find").onclick = () => openFind();
 function settingStored(key) { try { return localStorage.getItem(key); } catch (_) { return null; } }
 function storeSetting(key, value) { try { localStorage.setItem(key, value); } catch (_) { /* (not kept) */ } }
 var fontSizeNow = fontSizeFrom(settingStored("bt.fontSize"));
+// The keys of the page (BT-009 FR-43): what was changed of them, kept by this browser.
+var pageKeys = keysFrom(settingStored("bt.keys"));
+var keyAsk = null; // the action whose key is being asked for in the settings (its id)
+function pageKeyAction(e) { return keyAsk ? null : keyActionOf(e, pageKeys); }
+function setPageKeys(keys) {
+  pageKeys = keys;
+  storeSetting("bt.keys", JSON.stringify(keysStored(keys)));
+  paintKeyHints();
+}
+// The buttons that name their key say the one that is set.
+function paintKeyHints() {
+  for (const [id, action, said, aria] of [
+    ["new", "new", "New session", true],
+    ["alltabs", "find", "Find a tab: the open tabs, filtered by name, number or directory", true],
+    ["find", "search", "Find text in the history and on the screen", true],
+  ]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const keys = keysOf(pageKeys, action);
+    el.title = said + (keys.length ? " (" + keyShown(keys[0]) + ")" : "");
+    if (!aria) continue;
+    if (keys.length) el.setAttribute("aria-keyshortcuts", keys[0].replace(/^Ctrl\+/, "Control+"));
+    else el.removeAttribute("aria-keyshortcuts");
+  }
+}
+function paintKeys(why) {
+  const list = document.getElementById("keylist");
+  const focused = document.activeElement && list.contains(document.activeElement) ? [document.activeElement.dataset.action, document.activeElement.className.split(" ")[0]] : null;
+  list.textContent = "";
+  for (const action of KEY_ACTIONS) {
+    const row = document.createElement("div");
+    row.className = "keyrow";
+    const name = document.createElement("span");
+    name.className = "keyname";
+    name.id = "keyname-" + action.id;
+    name.textContent = action.label;
+    const set = document.createElement("button");
+    set.type = "button";
+    set.className = "keyset" + (keyAsk === action.id ? " asking" : "");
+    set.dataset.action = action.id;
+    const keys = keysOf(pageKeys, action.id);
+    set.textContent = keyAsk === action.id ? "Press keys\u2026" : keys.length ? keys.map(keyShown).join(" / ") : "None";
+    set.setAttribute("aria-label", action.label + ": " + (keys.length ? keys.map(keyShown).join(" or ") : "no key") + ". Change");
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "keyback";
+    back.dataset.action = action.id;
+    back.textContent = "Reset";
+    back.setAttribute("aria-label", "Reset the key of " + action.label);
+    back.disabled = !Object.prototype.hasOwnProperty.call(pageKeys, action.id);
+    row.append(name, set, back);
+    list.appendChild(row);
+  }
+  if (focused) {
+    const el = list.querySelector("." + focused[1] + '[data-action="' + focused[0] + '"]');
+    if (el && !el.disabled) el.focus({ preventScroll: true });
+    else { const alt = list.querySelector('.keyset[data-action="' + focused[0] + '"]'); if (alt) alt.focus({ preventScroll: true }); }
+  }
+  const err = document.getElementById("keyerr");
+  err.textContent = why || "";
+  err.hidden = !why;
+  document.getElementById("keysreset").disabled = Object.keys(pageKeys).length === 0;
+}
+function keyAskEnd() { if (keyAsk) { keyAsk = null; paintKeys(""); } }
 function repaintAllRows() {
   for (const el of termEl.children) { el._rowRef = undefined; el._rowVer = -1; el._rowSig = undefined; }
   requestRender();
@@ -5118,6 +5322,7 @@ function paintSettings() {
     el.setAttribute("aria-checked", String(on));
     el.textContent = on ? "On" : "Off";
   }
+  paintKeys(document.getElementById("keyerr").textContent);
 }
 // Selections (BT-009 FR-40): two settings of this browser, both off at first.
 var copyOnSelect = selOnFrom(settingStored("bt.copyOnSelect"));
@@ -5243,6 +5448,8 @@ async function programCopies(screen, text) {
 }
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
+  keyAsk = null;
+  document.getElementById("keyerr").textContent = "";
   setPanel.hidden = true;
   settingsBtn.setAttribute("aria-expanded", "false");
   if (refocus) ime.focus({ preventScroll: true });
@@ -5272,6 +5479,37 @@ document.getElementById("sayout").onclick = () => {
 setPanel.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSettings(true); }
 });
+// The keys (BT-009 FR-43): a press on an action's key asks for the new one.
+document.getElementById("keylist").addEventListener("click", (e) => {
+  const set = e.target.closest(".keyset"), back = e.target.closest(".keyback");
+  if (set) { keyAsk = keyAsk === set.dataset.action ? null : set.dataset.action; paintKeys(""); return; }
+  if (!back) return;
+  keyAsk = null;
+  const r = keySet(pageKeys, back.dataset.action, null);
+  if (r.ok) setPageKeys(r.keys);
+  paintKeys(r.ok ? "" : "Not reset: " + r.why + ".");
+});
+document.getElementById("keysreset").onclick = () => { keyAsk = null; setPageKeys({}); paintKeys(""); };
+// While a key is asked for, the next key pressed is the answer — before
+// anything else on the page sees it (it does nothing else, and is not sent).
+window.addEventListener("keydown", (e) => {
+  if (!keyAsk) return;
+  if (setPanel.hidden) { keyAsk = null; return; }
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (e.isComposing) return;
+  const bare = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+  if (bare && e.key === "Escape") { keyAskEnd(); return; }
+  const combos = keyCombos(e);
+  if (!combos.length) return; // (a modifier went down: the key is still to come)
+  const id = keyAsk;
+  const r = keySet(pageKeys, id, bare && (e.key === "Backspace" || e.key === "Delete") ? "" : combos[0]);
+  if (!r.ok) { paintKeys(keyShown(combos[0]) + ": " + r.why + "."); return; } // (still asking)
+  keyAsk = null;
+  setPageKeys(r.keys);
+  paintKeys("");
+}, true);
+window.addEventListener("blur", keyAskEnd);
 document.addEventListener("mousedown", (e) => { if (!setPanel.hidden && !setPanel.contains(e.target) && e.target !== settingsBtn) closeSettings(false); }, true);
 // The field lies over the terminal: what the mouse does on it is not the
 // terminal's (no focus for the terminal, no report to the program, no
@@ -5283,7 +5521,7 @@ for (const type of ["mousedown", "mouseup", "click", "dblclick", "contextmenu", 
 // opens the field, or goes back into it. It is the one key the program
 // no longer gets (it used to arrive as Ctrl+F does; Ctrl+F still does).
 document.addEventListener("keydown", (e) => {
-  if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || (e.key !== "F" && e.key !== "f")) return;
+  if (pageKeyAction(e) !== "search") return;
   if (e.isComposing || tabKeysYield()) return;
   e.preventDefault();
   e.stopPropagation();
@@ -6890,7 +7128,7 @@ function selectedNow() {
 // (Copy on select; Ctrl+Shift+C): the text, and with it the HTML when
 // there is one and the browser takes both.
 async function copySelected(sel) {
-  if (!sel.text) return;
+  if (!sel.text) return false;
   let ok = false;
   if (sel.html && navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem === "function") {
     try {
@@ -6900,6 +7138,7 @@ async function copySelected(sel) {
   }
   if (!ok) ok = await copyPlainText(sel.text);
   clipNote(ok ? "" : COPY_FAILED);
+  return ok;
 }
 function keyToSeq(e) {
   // What the key of the event sends ([tcKeySeq], in the terminal core).
@@ -6912,23 +7151,27 @@ function keyToSeq(e) {
 }
 function onTerminalKey(e) {
   if (composing || e.isComposing) return;
-  // Ctrl-C copies when there is a selection, like xterm.js.
-  if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "C")) {
-    copySelected(selectedNow()).then(boxClear);
+  // The keys of the page (BT-009 FR-43): as they are set.
+  const action = pageKeyAction(e);
+  // Ctrl-C copies when there is a selection, like xterm.js — the plain
+  // Ctrl+C (Cmd+C), and not a key that the page was given.
+  if (!action && (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C") && selectionText()) return;
+  if (action === "copy") {
+    // (Copied, it is selected no more — as after the browser's own copy:
+    // the next Ctrl+C is the program's again. One that did not get to the
+    // clipboard stays selected, to be copied another way.)
+    copySelected(selectedNow()).then((ok) => { if (!ok) return; const s = window.getSelection(); if (s) s.removeAllRanges(); boxClear(); });
     e.preventDefault(); return;
   }
+  if (action === "paste") { e.preventDefault(); pasteFromClipboard(); return; }
   // Esc takes a box that is selected away (and is not sent).
   if (e.key === "Escape" && boxSel) { boxClear(); e.preventDefault(); return; }
   // Paste shortcuts: Cmd/Ctrl+V must reach the browser so the paste event
   // fires (the paste handler below forwards the clipboard text). Converting
   // it to ^V here and preventDefault()-ing would swallow the paste entirely.
-  if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === "v" || e.key === "V")) {
-    if (e.shiftKey) { e.preventDefault(); pasteFromClipboard(); }
-    return;
-  }
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === "v" || e.key === "V")) return;
   // View scrolling (not sent to the PTY).
-  if (e.shiftKey && e.key === "PageUp") {
+  if (action === "pageup") {
     // At the first line held: the same as pressing "Show older history"
     // once the band is on show; before that, it asks for the band.
     settleView();
@@ -6936,10 +7179,10 @@ function onTerminalKey(e) {
     else viewOffset = Math.min(term.scrollback.length, viewOffset + term.rows);
     requestRender(); e.preventDefault(); return;
   }
-  if (e.shiftKey && e.key === "PageDown") { olderAsked = false; viewOffset = Math.max(0, viewOffset - term.rows); requestRender(); e.preventDefault(); return; }
+  if (action === "pagedown") { olderAsked = false; viewOffset = Math.max(0, viewOffset - term.rows); requestRender(); e.preventDefault(); return; }
   // To the prompt before / after (BT-009 FR-26) — when the shell marks its prompts.
-  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-    if (promptJump(e.key === "ArrowUp" ? -1 : 1)) { e.preventDefault(); return; }
+  if (action === "promptup" || action === "promptdown") {
+    if (promptJump(action === "promptup" ? -1 : 1)) { e.preventDefault(); return; }
   }
   const seq = keyToSeq(e);
   if (seq === null) return;           // IME/dead key: the input event will deliver text
@@ -6963,8 +7206,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
   // Copying (and the other browser shortcuts on a selection) keep the
   // selection: giving the field the focus would drop it.
-  if ((e.ctrlKey || e.metaKey) && selectionText() && keyToSeq(e) === undefined) return;
-  if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
+  // (Not a key the page was given: that one is the page's, on a selection too.)
+  if (!pageKeyAction(e)) {
+    if ((e.ctrlKey || e.metaKey) && selectionText() && keyToSeq(e) === undefined) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C") && selectionText()) return;
+  }
   ime.focus({ preventScroll: true });
   if (document.activeElement === ime) onTerminalKey(e);
 });
@@ -8932,7 +9178,7 @@ function tabKeysYield() {
   return !!(ae && ae.tagName === "INPUT" && ae.closest("#tabs"));
 }
 window.addEventListener("keydown", (e) => {
-  const action = tabKeyAction(e);
+  const action = keyAsk ? null : tabKeyAction(e, pageKeys);
   if (!action || e.isComposing || tabKeysYield()) return;
   if (action === "pane" && !PANE && !sideId) return; // (there is no other pane: the key is the program's)
   e.preventDefault();
@@ -9978,8 +10224,10 @@ window.addEventListener("storage", (e) => {
   if (e.key === "bt.theme" && themeFrom(e.newValue) !== themeNow) setTheme(themeFrom(e.newValue));
   else if (e.key === "bt.fontSize" && fontSizeFrom(e.newValue) !== fontSizeNow) setFontSize(fontSizeFrom(e.newValue));
   else if (e.key === "bt.osc52" && osc52From(e.newValue) !== osc52Allowed) { osc52Allowed = osc52From(e.newValue); paintSettings(); }
+  else if (e.key === "bt.keys") { pageKeys = keysFrom(e.newValue); keyAsk = null; paintKeyHints(); if (!setPanel.hidden) paintKeys(""); }
 });
 sideKeep();
+paintKeyHints();
 function cellPaint(cell) { // effective {fg, bg} for canvas, mirroring spanCss
   const s = cell.s;
   let fg = colorCss(s.fg, s.bold), bg = colorCss(s.bg, false);

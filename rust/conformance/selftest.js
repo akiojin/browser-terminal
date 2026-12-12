@@ -7,7 +7,7 @@
 //   node selftest.js
 'use strict';
 
-const { checkIssue73, markerCommand, readMarked, readStore, sh, JP_TEXT } = require('./lib');
+const { checkIssue73, markerCommand, readMarked, streamLines, readStore, sh, JP_TEXT } = require('./lib');
 const { checkIssue73Cmd, readCmdMarked } = require('./shells');
 
 const GARBLED = '譌･譛ｬ隱・繝・せ繝・';
@@ -170,6 +170,13 @@ async function runSelftest(log = () => {}) {
   const echoOnly = readMarked([ECHO('E73', 'x'), 'E73<', 'E73:0'], 'E73');
   if (echoOnly.printed !== undefined) failures.push(`echo taken for output: ${JSON.stringify(echoOnly)}`);
   if (readMarked([ECHO('E73', 'x'), 'E73<', 'out'], 'E73') !== null) failures.push('a missing end marker was accepted');
+  // The typed command filled its row to the last column: the console goes
+  // to the next row by itself and writes the marker after a bare carriage
+  // return — no line feed between them. (As CI's Windows sent it, PR #236.)
+  const wrapped = streamLines("> echo ('E'+'73<'); cmd /d /c type jp.txt; echo ('E'+'73:'+$LASTEXITCODE)                          \rE73<\r\n" + JP_TEXT + '\r\nE73:0\r\nPS C:\\tmp>');
+  const afterWrap = readMarked(wrapped, 'E73');
+  if (!afterWrap || afterWrap.printed !== JP_TEXT || afterWrap.exit !== 0) failures.push(`a marker written after a bare carriage return was not read: ${JSON.stringify(afterWrap)}`);
+  if (streamLines('a\r\nb  \nc\r\r\n').join('|') !== 'a|b|c|') failures.push(`lines of a stream: ${streamLines('a\r\nb  \nc\r\r\n').join('|')}`);
   // The saved history of an open tab is what the index says a start reads
   // (start..end), not whatever its file holds by now: the file is appended
   // to before the index is rewritten (BT-003 FR-44), so a store read
