@@ -143,18 +143,13 @@ async function openTerminal(page, origin) {
   await page.bringToFront();
 }
 
-// The button is pressed; what it then says (its label changes for a
-// second), or "" if it said nothing within 3 s.
+// The result stays visible after the menu closes.
 async function pressScreenshot(page) {
-  const btn = page.locator("#shot");
-  await btn.click();
-  const deadline = Date.now() + 3000;
-  while (Date.now() < deadline) {
-    const label = (await btn.textContent()).trim();
-    if (label !== "Screenshot") return label;
-    await page.waitForTimeout(50);
-  }
-  return "";
+  await page.locator("#more").click();
+  await page.locator("#shot").click();
+  const status = page.locator("#prognote");
+  await expect(status).toBeVisible();
+  return status.innerText();
 }
 
 // The other page, its input focused by a click, and the paste key pressed.
@@ -254,7 +249,7 @@ test("where the browser refuses the write: nothing is put on the clipboard, the 
   expect((await download).suggestedFilename()).toMatch(/^browser-terminal-.*\.png$/);
   await expect(page.locator("#clipnotetext")).toContainText("not copied");
   await expect(page.locator("#clipnotetext")).toContainText("saved as a file");
-  await page.waitForTimeout(1500); // the note stays after the button's label is back
+  await page.waitForTimeout(1800); // the note stays after the confirmation clears
   await expect(page.locator("#clipnote")).toBeVisible();
   await expect(page.locator("#clipnotetext")).toContainText("NotAllowedError");
   // The clipboard still holds what it held.

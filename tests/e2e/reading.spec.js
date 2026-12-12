@@ -146,6 +146,7 @@ const body = (page) => page.locator("#mdbody");
 test("Read shows the output as a document: headings, lists, a table, code, links; HTML stays text; Esc goes back", async ({ page }) => {
   const info = await open(page, "doc");
   await expect(page.locator("#mdview")).toBeHidden();
+  await page.locator("#more").click();
   await page.locator("#readview").click();
   await expect(page.locator("#mdview")).toBeVisible();
   await expect(page.locator("#readview")).toHaveAttribute("aria-pressed", "true");
@@ -203,11 +204,14 @@ test("Read shows the output as a document: headings, lists, a table, code, links
   await page.keyboard.type("q");
   await expect.poll(() => transcript(info.id), { timeout: 30000 }).toContain("GOT 71");
   // The button of the view, and the toolbar's pressed again.
+  await page.locator("#more").click();
   await page.locator("#readview").click();
   await expect(page.locator("#mdview")).toBeVisible();
   await page.locator("#mdback").click();
   await expect(page.locator("#mdview")).toBeHidden();
+  await page.locator("#more").click();
   await page.locator("#readview").click();
+  await page.locator("#more").click();
   await page.locator("#readview").click();
   await expect(page.locator("#mdview")).toBeHidden();
   await expect(page.locator("#ime")).toBeFocused();
@@ -215,6 +219,7 @@ test("Read shows the output as a document: headings, lists, a table, code, links
 
 test("the view follows the output, and shows the tab that is shown", async ({ page }) => {
   const later = await open(page, "later");
+  await page.locator("#more").click();
   await page.locator("#readview").click();
   await expect(body(page).locator("h1")).toHaveText("Report of the build");
   // What the program writes afterwards comes without anything being done.
@@ -240,6 +245,7 @@ test("the view follows the output, and shows the tab that is shown", async ({ pa
 test("of a long history the end is read, and the view says so; the light theme draws it light", async ({ page }) => {
   await page.addInitScript(() => { try { localStorage.setItem("bt.theme", "light"); } catch (e) { /* */ } });
   await open(page, "long", "LONG DONE");
+  await page.locator("#more").click();
   await page.locator("#readview").click();
   await expect(body(page).locator("h1")).toHaveText(["The end"], { timeout: 30000 });
   await expect(body(page).locator(".mdnote")).toContainText("Earlier output is not shown here");
@@ -259,6 +265,7 @@ test("read in the middle, the same text stays at the top when lines leave the fr
   const info = await (await api("POST", "/api/sessions", { profile: "doc" })).json();
   await page.goto(`${base}/?token=${TOKEN}&session=${info.id}`);
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
+  await page.locator("#more").click();
   await page.locator("#readview").click();
   await expect(page.locator("#mdview")).toBeVisible();
   await expect(body(page).locator("h1").first()).toBeVisible({ timeout: 15000 });

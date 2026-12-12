@@ -3081,7 +3081,7 @@ else {
   eq([h.osc52Said(1), h.osc52Said(1234), h.osc52Said(0)].join("|"), "A program copied 1 character to the clipboard.|A program copied 1,234 characters to the clipboard.|A program copied 0 characters to the clipboard.", "osc52: what is said when it was done");
 }
 
-// --- images: iTerm2's inline images, by the server's reference (Issue #188; BT-009 FR-36) ---
+// --- images: iTerm2's inline images, by the server's reference (Issue #188; BT-009 FR-45) ---
 {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
   const cBegin = html.indexOf("/* === TERM-CORE-BEGIN === */"), cEnd = html.indexOf("/* === TERM-CORE-END === */");

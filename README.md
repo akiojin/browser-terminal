@@ -133,9 +133,7 @@ api_enabled = false       # enable the agent API
                           #  "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 scrollback_bytes = 262144 # history kept per session
 persist_sessions = true   # restore sessions after a server restart
-# machine_label = "7th"   # name shown first in tab titles and in the
-                          # header, so tabs from several machines stay
-                          # tellable apart (default: the OS hostname)
+# machine_label = "7th"   # machine name in the server hello (default: OS hostname)
 # audit_log = "audit.log" # path (relative to the config directory)
 
 # Profiles: more shells to open a tab with, by name. With any, a small

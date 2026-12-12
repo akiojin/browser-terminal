@@ -113,7 +113,7 @@ async function group(ids, name) {
 async function open(page, id, count) {
   await page.goto(`${base}/?token=${TOKEN}&session=${id}`);
   await expect(page.locator("#tabs .tab")).toHaveCount(count);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
 }
 
 // Press on the middle of `from` (a locator) and move to `to`, without letting go.
@@ -243,7 +243,8 @@ test("grouping touches no session: the shells are the ones they were and the pag
   const g = await group([a, c], "work");
   await expect(chip(page, g)).toBeVisible();
   await chip(page, g).click();
-  await expect(tab(page, a)).toHaveCount(0);
+  await expect(tab(page, a)).toHaveClass(/active/);
+  await expect(tab(page, c)).toHaveCount(0);
   await expect(chip(page, g), "the label says that the session on show is inside").toHaveClass(/holds-active/);
   await chip(page, g).click();
   await drag(page, chip(page, g), { x: (await along(tab(page, b), 1)).x + 30, y: (await along(tab(page, b), 1)).y });
@@ -254,7 +255,7 @@ test("grouping touches no session: the shells are the ones they were and the pag
 
   expect((await sessions()).map((s) => [s.id, s.created_at, s.alive]).sort()).toEqual(was.sort());
   expect(sockets, "no new connection was made").toBe(0);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/);
   expect((await page.locator("#term").innerText()).split("same-shell-marker").length - 1, "the screen is the one it was").toBeGreaterThanOrEqual(2);
   await expect(tab(page, a)).toHaveClass(/active/);
 });
