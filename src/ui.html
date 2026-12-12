@@ -458,6 +458,10 @@
   #term ::selection { background: rgba(76, 154, 255, 0.32); }
   /* A row is one cell high: --row-h is the natural line height rounded to
      whole device pixels (measure()), so that rows meet without seams. */
+  /* A box that is selected (BT-009 FR-40): over the text, takes no pointer. */
+  #boxsel { position: absolute; z-index: 3; pointer-events: none; background: color-mix(in srgb, var(--accent) 34%, transparent);
+            outline: 1px solid var(--accent); outline-offset: -1px; }
+  #boxsel[hidden] { display: none; }
   #term .trow { position: relative; white-space: pre; height: var(--row-h, 1.25em); line-height: var(--row-h, 1.25); overflow: hidden; }
   /* A character whose glyph need not be one cell wide (anything but plain
      ASCII: it may come from another font) gets a box of exactly its
@@ -694,6 +698,10 @@
     </span></div>
   <div class="setrow"><span id="osc52label" title="OSC 52: a program in the terminal (vim or tmux over ssh, say) puts text on this computer's clipboard. A program can never read the clipboard.">Programs may copy</span>
     <button type="button" id="osc52" role="switch" aria-checked="false" aria-labelledby="osc52label">Off</button></div>
+  <div class="setrow"><span id="selcopylabel" title="What you select on the terminal with the mouse is copied when the button is let go.">Copy on select</span>
+    <button type="button" id="selcopy" role="switch" aria-checked="false" aria-labelledby="selcopylabel">Off</button></div>
+  <div class="setrow"><span id="selhtmllabel" title="A copy of a selection carries its colours too (as HTML, beside the plain text): for pasting into a document or a mail.">Copy with colours</span>
+    <button type="button" id="selhtml" role="switch" aria-checked="false" aria-labelledby="selhtmllabel">Off</button></div>
   <div class="setkeys" id="setkeys">
     <div class="setkeystitle">Keys</div>
     <div><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd><span>New tab</span></div>
@@ -741,6 +749,7 @@
 <div id="castbar" role="status"><span id="casttext"></span><button id="caststop" type="button">Stop</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
   <div id="termimages" aria-hidden="true"></div>
+  <div id="boxsel" aria-hidden="true" hidden></div>
   <div id="dropzone" hidden></div>
   <div id="term"></div>
   <div id="mdview" hidden>
@@ -3254,6 +3263,92 @@ const UPLOAD_WHY = { folder: "a folder", name: "its name cannot be used here", "
 // What is asked before a tab in which a program runs is closed (BT-009
 // FR-38): `label` is how the tab is called, `kept` whether the server
 // keeps closed tabs as past sessions.
+// --- What is selected, as text and as HTML (Issue #192; BT-009 FR-40) -------
+// A row's cells from column `from` up to (not with) `to`: those that begin
+// there — the second half of a wide character is no cell of its own. A
+// column nothing was written to is a space.
+function selRowCells(row, from, to) {
+  const out = [];
+  for (let x = Math.max(0, from); x < to; x++) {
+    const cell = row && row[x];
+    if (cell && cell.w === 0) continue;
+    out.push(cell || { t: " ", w: 1, s: null });
+  }
+  return out;
+}
+// The column at `offset` characters into the row's text as it is painted
+// (the cells' texts, one after the other).
+function selOffsetCol(row, offset) {
+  let at = 0;
+  for (let x = 0; x < row.length; x++) {
+    const cell = row[x];
+    if (!cell || cell.w === 0) continue;
+    if (at >= offset) return x;
+    at += cell.t.length;
+  }
+  return row.length;
+}
+// The box between two cells ({ row, col }), whichever was first: rows r1…r2,
+// columns c1 up to (not with) c2.
+function selBox(a, b) {
+  return { r1: Math.min(a.row, b.row), r2: Math.max(a.row, b.row), c1: Math.min(a.col, b.col), c2: Math.max(a.col, b.col) + 1 };
+}
+// The lines of a box, and of a selection that flows (from `start` to — not
+// with — `end`, over rows `cols` wide), as cells. `rowOf(r)`: row r.
+function selBoxLines(rowOf, box) {
+  const lines = [];
+  for (let r = box.r1; r <= box.r2; r++) lines.push(selRowCells(rowOf(r), box.c1, box.c2));
+  return lines;
+}
+function selStreamLines(rowOf, cols, start, end) {
+  const lines = [];
+  for (let r = start.row; r <= end.row; r++) lines.push(selRowCells(rowOf(r), r === start.row ? start.col : 0, r === end.row ? end.col : cols));
+  return lines;
+}
+// Lines of cells as text: without the spaces a line ends in, and without
+// empty lines at the end (as copyText makes a selection's text).
+function selText(lines) {
+  return lines.map((cells) => cells.map((c) => c.t).join("").replace(/[ \t\u00a0]+$/, "")).join("\n").replace(/\n+$/, "");
+}
+function selEsc(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+// Lines of cells as HTML: one <pre>, a <span style> for every run of one
+// look, the text as text. `look`: { fg, bg, font, color(v, bold) } — the
+// terminal's own colours and font, and what a cell's colour is as CSS.
+function selHtml(lines, look) {
+  const cssOf = (s) => {
+    if (!s) return "";
+    let fg = look.color(s.fg, s.bold), bg = look.color(s.bg, false);
+    if (s.reverse) { const t = fg; fg = bg; bg = t; if (fg === null) fg = look.bg; if (bg === null) bg = look.fg; }
+    let css = "";
+    if (fg && !s.conceal) css += "color:" + fg + ";";
+    if (bg) css += "background-color:" + bg + ";";
+    if (s.bold) css += "font-weight:bold;";
+    if (s.dim) css += "opacity:0.6;";
+    if (s.italic) css += "font-style:italic;";
+    const deco = ((s.underline ? "underline " : "") + (s.strike ? "line-through" : "")).trim();
+    if (deco) css += "text-decoration:" + deco + ";";
+    return css;
+  };
+  const rows = lines.map((cells) => {
+    let n = cells.length;
+    while (n > 0 && /^[ \t\u00a0]*$/.test(cells[n - 1].t)) n--; // (as the text: not the spaces it ends in)
+    let out = "", css = null, text = "";
+    const flush = () => { if (text) out += css ? '<span style="' + selEsc(css) + '">' + selEsc(text) + "</span>" : selEsc(text); text = ""; };
+    for (let i = 0; i < n; i++) {
+      const c = cssOf(cells[i].s);
+      if (c !== css) { flush(); css = c; }
+      text += cells[i].t;
+    }
+    flush();
+    return out;
+  });
+  while (rows.length && rows[rows.length - 1] === "") rows.pop();
+  return '<pre style="font-family:' + selEsc(look.font) + ";white-space:pre;background-color:" + selEsc(look.bg) + ";color:" + selEsc(look.fg) + ';padding:0.5em 0.6em;margin:0;">' + rows.join("\n") + "</pre>";
+}
+// The two switches of the settings (Copy on select, Copy with colours): off unless stored "on".
+function selOnFrom(stored) { return stored === "on"; }
 // Typing into several tabs at once (BT-009 FR-39). `set`: the ids of the
 // tabs that are marked; `list`: the sessions, in the order of the tabs;
 // `shown`: the tab on show. What is typed goes to the others of the set
@@ -4297,7 +4392,15 @@ function paintSettings() {
   const sw = document.getElementById("osc52");
   sw.setAttribute("aria-checked", String(osc52Allowed));
   sw.textContent = osc52Allowed ? "On" : "Off";
+  for (const [id, on] of [["selcopy", copyOnSelect], ["selhtml", copyWithColours]]) {
+    const el = document.getElementById(id);
+    el.setAttribute("aria-checked", String(on));
+    el.textContent = on ? "On" : "Off";
+  }
 }
+// Selections (BT-009 FR-40): two settings of this browser, both off at first.
+var copyOnSelect = selOnFrom(settingStored("bt.copyOnSelect"));
+var copyWithColours = selOnFrom(settingStored("bt.copyHtml"));
 // --- a program sets the clipboard: OSC 52 (BT-009 FR-34) --------------------
 // Off until the user turns it on (a setting of this browser). Only the
 // output that arrives now counts — not what a replay of the history
@@ -4354,6 +4457,8 @@ for (const b of setPanel.querySelectorAll("[data-theme-pick]")) b.onclick = () =
 document.getElementById("fontdown").onclick = () => setFontSize(fontSizeStep(fontSizeNow, -1));
 document.getElementById("fontup").onclick = () => setFontSize(fontSizeStep(fontSizeNow, 1));
 document.getElementById("osc52").onclick = () => setOsc52(!osc52Allowed);
+document.getElementById("selcopy").onclick = () => { copyOnSelect = !copyOnSelect; storeSetting("bt.copyOnSelect", copyOnSelect ? "on" : "off"); paintSettings(); };
+document.getElementById("selhtml").onclick = () => { copyWithColours = !copyWithColours; storeSetting("bt.copyHtml", copyWithColours ? "on" : "off"); paintSettings(); };
 setPanel.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSettings(false); settingsBtn.focus({ preventScroll: true }); }
 });
@@ -4558,9 +4663,17 @@ function render() {
   rafHandle = null;
   // Keep the viewed window stable while new lines land in scrollback.
   if (viewOffset > 0 && term.sbAdded > 0) viewOffset = Math.min(term.scrollback.length, viewOffset + term.sbAdded);
+  const boxAdded = term.sbAdded; // (for a box that is selected, below)
   term.sbAdded = 0;
   if (viewOffset > term.scrollback.length) viewOffset = term.scrollback.length;
   syncHistoryLimit(); // (lines go here when the view has come back to the newest ones)
+  // A box that is selected stays on its lines: when lines left the front
+  // of the history (it is as long as it may be), the rows are counted anew.
+  if (boxSel) {
+    const gone = boxAdded - (term.scrollback.length - prevSbLen);
+    if (gone > 0) { boxSel.a.row -= gone; boxSel.b.row -= gone; if (Math.max(boxSel.a.row, boxSel.b.row) < 0) boxSel = null; }
+    else if (gone < 0) boxSel = null; // (the history was cleared)
+  }
   prevSbLen = term.scrollback.length;
   const base = term.scrollback.length - viewOffset; // grid row 0 sits at combined index scrollback.length
   while (termEl.childElementCount > term.rows) termEl.removeChild(termEl.lastChild);
@@ -4673,6 +4786,7 @@ function render() {
   if (termwrap.dataset.cur !== cursorIs) termwrap.dataset.cur = cursorIs;
   paintOlder();
   paintDownload();
+  boxPaint(); // (a box that is selected goes with its lines)
   lastPaintAt = performance.now();
   if (perfAgg) perfAgg.noteRender(lastPaintAt - perfT0, pending.length, perfRebuiltRows);
 }
@@ -5850,6 +5964,7 @@ var castSupported = false;
 // and nothing the page says on its own (replies, reports), goes to the
 // other marked tabs too.
 function sendInput(data, typed) {
+  if (typed && boxSel) boxClear(); // (as a selection goes when something is typed)
   if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
     const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId) : [];
@@ -5902,8 +6017,93 @@ window.addEventListener("blur", () => sayFocus(false));
 ime.addEventListener("blur", () => { termwrap.classList.remove("focused"); if (preeditText) { preeditText = ""; requestRender(); } });
 
 function selectionText() {
+  if (boxSel) return selText(boxLines()); // (a box that is selected: BT-009 FR-40)
   const sel = window.getSelection();
   return sel && !sel.isCollapsed ? sel.toString() : "";
+}
+// --- A box is selected: Alt + drag (Issue #192; BT-009 FR-40) ----------------
+// The browser's selection flows with the text: a box of the screen is the
+// page's own — two cells (rows counted over the history and the screen),
+// drawn as a rectangle over the text, copied as the text of those columns.
+var boxSel = null;    // { a: { row, col }, b: { row, col }, cols }
+var boxDrag = false;  // the button is still down
+const boxEl = document.getElementById("boxsel");
+function boxLines() { return selBoxLines(combinedRow, selBox(boxSel.a, boxSel.b)); }
+function boxCell(e) {
+  const cell = pointerCell(e);
+  return { row: term.scrollback.length - viewOffset + cell.row - 1, col: cell.col - 1 };
+}
+function boxPaint() {
+  if (boxSel && boxSel.cols !== term.cols) boxSel = null; // (the columns are others now)
+  if (!boxSel) { boxEl.hidden = true; return; }
+  const box = selBox(boxSel.a, boxSel.b);
+  const base = term.scrollback.length - viewOffset;
+  const top = Math.max(0, box.r1 - base), bottom = Math.min(term.rows - 1, box.r2 - base);
+  if (bottom < top) { boxEl.hidden = true; return; } // (not on the screen now)
+  const cs = getComputedStyle(termEl);
+  boxEl.style.left = ((parseFloat(cs.paddingLeft) || 0) + box.c1 * charW) + "px";
+  boxEl.style.top = ((parseFloat(cs.paddingTop) || 0) + top * lineH) + "px";
+  boxEl.style.width = ((box.c2 - box.c1) * charW) + "px";
+  boxEl.style.height = ((bottom - top + 1) * lineH) + "px";
+  boxEl.hidden = false;
+}
+function boxClear() {
+  if (!boxSel && !boxDrag) return;
+  boxSel = null; boxDrag = false;
+  boxPaint();
+}
+// What is selected on the terminal — a box, or the browser's selection —
+// as { text, html }; html only when "Copy with colours" is on.
+function selLook() {
+  return { fg: TERM_FG, bg: TERM_BG, font: getComputedStyle(termEl).fontFamily || "monospace", color: colorCss };
+}
+function nativeSelLines() {
+  // The browser's selection as cells: where it begins and ends, as a row of
+  // the screen and a column (the row's text up to there, counted in cells).
+  const s = window.getSelection();
+  if (!s || s.isCollapsed || !s.rangeCount) return null;
+  const range = s.getRangeAt(0);
+  const place = (node, offset) => {
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (node === termEl) return { row: Math.min(offset, term.rows), col: 0 };
+    const rowEl = el && el.closest(".trow");
+    if (!rowEl || rowEl.parentElement !== termEl) return null;
+    const y = Array.prototype.indexOf.call(termEl.children, rowEl);
+    const upTo = document.createRange();
+    upTo.selectNodeContents(rowEl);
+    upTo.setEnd(node, offset);
+    const row = combinedRow(term.scrollback.length - viewOffset + y);
+    return row ? { row: y, col: selOffsetCol(row, upTo.toString().length) } : null;
+  };
+  const start = place(range.startContainer, range.startOffset), end = place(range.endContainer, range.endOffset);
+  if (!start || !end) return null;
+  const base = term.scrollback.length - viewOffset;
+  return selStreamLines((y) => combinedRow(base + y), term.cols, start, end);
+}
+function selectedNow() {
+  if (boxSel) {
+    const lines = boxLines();
+    return { text: selText(lines), html: copyWithColours ? selHtml(lines, selLook()) : "" };
+  }
+  const s = window.getSelection();
+  if (!s || s.isCollapsed || !s.anchorNode || !termEl.contains(s.anchorNode)) return { text: "", html: "" };
+  const lines = copyWithColours ? nativeSelLines() : null;
+  return { text: copyText(s.toString()), html: lines ? selHtml(lines, selLook()) : "" };
+}
+// Puts a selection on the clipboard without a copy command of the user's
+// (Copy on select; Ctrl+Shift+C): the text, and with it the HTML when
+// there is one and the browser takes both.
+async function copySelected(sel) {
+  if (!sel.text) return;
+  let ok = false;
+  if (sel.html && navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem === "function") {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": new Blob([sel.text], { type: "text/plain" }), "text/html": new Blob([sel.html], { type: "text/html" }) })]);
+      ok = true;
+    } catch (e) { /* the text alone is tried */ }
+  }
+  if (!ok) ok = await copyPlainText(sel.text);
+  clipNote(ok ? "" : COPY_FAILED);
 }
 function keyToSeq(e) {
   // What the key of the event sends ([tcKeySeq], in the terminal core).
@@ -5919,10 +6119,11 @@ function onTerminalKey(e) {
   // Ctrl-C copies when there is a selection, like xterm.js.
   if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "C")) {
-    const t = copyText(selectionText());
-    if (t) copyPlainText(t).then((ok) => { if (ok) clipNote(""); else clipNote(COPY_FAILED); });
+    copySelected(selectedNow()).then(boxClear);
     e.preventDefault(); return;
   }
+  // Esc takes a box that is selected away (and is not sent).
+  if (e.key === "Escape" && boxSel) { boxClear(); e.preventDefault(); return; }
   // Paste shortcuts: Cmd/Ctrl+V must reach the browser so the paste event
   // fires (the paste handler below forwards the clipboard text). Converting
   // it to ^V here and preventDefault()-ing would swallow the paste entirely.
@@ -6104,15 +6305,17 @@ document.addEventListener("paste", (e) => {
 document.addEventListener("copy", (e) => {
   // A selection on the terminal is copied as its text without the grid's
   // padding (see copyText). A selection elsewhere is the browser's.
-  const s = window.getSelection();
-  const inTerm = s && !s.isCollapsed && s.anchorNode && termEl.contains(s.anchorNode);
-  if (inTerm && e.clipboardData) {
-    e.clipboardData.setData("text/plain", copyText(s.toString()));
+  // A box that is selected is copied as the text of its columns; with
+  // "Copy with colours" the HTML goes with the text (BT-009 FR-40).
+  const sel = selectedNow();
+  if (sel.text && e.clipboardData) {
+    e.clipboardData.setData("text/plain", sel.text);
+    if (sel.html) e.clipboardData.setData("text/html", sel.html);
     e.preventDefault();
     clipNote(""); // a copy got through: a note about one that did not is out of date
   }
   // After a copy, clear the selection so the next Ctrl-C is SIGINT again.
-  setTimeout(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); }, 0);
+  setTimeout(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); boxClear(); }, 0);
 });
 // --- mouse reports (Issue #112) ---------------------------------------------
 // A program that asked for mouse reports (?1000 / ?1002 / ?1003) is told
@@ -6147,7 +6350,22 @@ function reportMouse(kind, button, e) {
   if (seq) sendInput(seq);
 }
 function dropMouse() { mouseHeld = null; mouseLastCell = ""; }
+var selDown = false; // a press on the terminal that may select: its release may copy (Copy on select)
 termwrap.addEventListener("mousedown", (e) => {
+  // Alt + drag selects a box (BT-009 FR-40) — with Shift too while the
+  // program has the mouse, as for every selection then.
+  if (e.button === 0 && e.altKey && !sbtrack.contains(e.target) && (e.shiftKey || !mouseForApp(e))) {
+    e.preventDefault(); // (no selection of the browser's begins)
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) sel.removeAllRanges();
+    ime.focus({ preventScroll: true });
+    const at = boxCell(e);
+    boxSel = { a: at, b: at, cols: term.cols, moved: false };
+    boxDrag = true;
+    boxPaint();
+    return;
+  }
+  if (e.button === 0) { boxClear(); selDown = !sbtrack.contains(e.target) && (e.shiftKey || !mouseForApp(e)); }
   // Shift + drag selects text while the program has the mouse. A browser
   // takes a Shift press as "extend the selection to here", and with no
   // selection to extend nothing would be selected: the selection is
@@ -6182,6 +6400,26 @@ window.addEventListener("mousemove", (e) => {
   } else if (e.buttons === 0 && termwrap.contains(e.target) && !sbtrack.contains(e.target) && !findBar.contains(e.target) && mouseForApp(e)) {
     reportMouse("move", null, e);
   }
+});
+window.addEventListener("mousemove", (e) => {
+  if (!boxDrag || !boxSel) return;
+  const at = boxCell(e);
+  if (at.row === boxSel.b.row && at.col === boxSel.b.col) return;
+  boxSel.b = at;
+  boxSel.moved = true;
+  boxPaint();
+});
+window.addEventListener("mouseup", (e) => {
+  if (e.button !== 0) return;
+  if (boxDrag) {
+    boxDrag = false;
+    if (boxSel && !boxSel.moved) boxClear(); // (a click: nothing is selected)
+    else if (copyOnSelect && boxSel) copySelected(selectedNow());
+    return;
+  }
+  // Copy on select: what the drag (or the double click) left selected.
+  if (selDown && copyOnSelect) setTimeout(() => copySelected(selectedNow()), 0);
+  selDown = false;
 });
 window.addEventListener("mouseup", (e) => {
   if (mouseHeld === null || e.button !== mouseHeld) return;

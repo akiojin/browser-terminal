@@ -3135,6 +3135,40 @@ else {
      "upload: what is sent, what is asked about, what is left out and why");
   eq(JSON.stringify(h.uploadPlan([{ name: "old.txt", size: 500 }], [], check)), JSON.stringify({ send: [], ask: [], skip: [{ name: "old.txt", why: "too-big" }] }), "upload: one that is too big is not asked about");
   eq(h.uploadSaid(3, [], "C:\\work"), "Uploaded 3 files to C:\\work.", "upload: said when all went");
+  // What is selected, as text and as HTML (BT-009 FR-40).
+  {
+    const s = new Function(html.slice(hBegin, hEnd) + "\nreturn { selRowCells, selText, selHtml, selOffsetCol, selBox, selBoxLines, selStreamLines, selOnFrom };")();
+    const plain = { fg: null, bg: null };
+    const cell = (t, st, w) => ({ t, w: w || 1, s: Object.assign({}, plain, st || {}) });
+    const row = (text, st) => Array.from(text).map((ch) => cell(ch, st));
+    // A row with a wide character: "a\u3042b" is a, \u3042 (2 cells), b.
+    const wide = [cell("a"), cell("\u3042", null, 2), { t: "", w: 0, s: plain }, cell("b"), cell(" "), cell(" ")];
+    const said = (cells) => cells.map((c) => c.t).join("");
+    eq(said(s.selRowCells(wide, 0, 6)) + "|" + said(s.selRowCells(wide, 1, 3)) + "|" + said(s.selRowCells(wide, 2, 4)) + "|" + said(s.selRowCells(wide, 3, 9)) + "|" + said(s.selRowCells(undefined, 0, 2)),
+       "a\u3042b  |\u3042|b|b     |  ", "sel: the cells of a row between two columns (a wide character where it begins)");
+    eq([s.selOffsetCol(wide, 0), s.selOffsetCol(wide, 1), s.selOffsetCol(wide, 2), s.selOffsetCol(wide, 3), s.selOffsetCol(wide, 99)].join(","), "0,1,3,4,6", "sel: the column at a place in the row's text");
+    eq(JSON.stringify(s.selBox({ row: 7, col: 9 }, { row: 3, col: 2 })), JSON.stringify({ r1: 3, r2: 7, c1: 2, c2: 10 }), "sel: a box, whichever corner it began at");
+    eq(JSON.stringify(s.selBox({ row: 3, col: 2 }, { row: 3, col: 2 })), JSON.stringify({ r1: 3, r2: 3, c1: 2, c2: 3 }), "sel: a box of one cell");
+    const rows = [row("alpha  one "), row("beta   two "), row("gamma  tri "), row("           ")];
+    const rowOf = (r) => rows[r];
+    eq(s.selText(s.selBoxLines(rowOf, { r1: 0, r2: 2, c1: 7, c2: 11 })), "one\ntwo\ntri", "sel: a box of text, without the spaces lines end in");
+    eq(s.selText(s.selBoxLines(rowOf, { r1: 0, r2: 3, c1: 0, c2: 4 })), "alph\nbeta\ngamm", "sel: empty lines at the end are left out");
+    eq(s.selText(s.selBoxLines(rowOf, { r1: 1, r2: 3, c1: 5, c2: 7 })), "", "sel: a box of spaces has no text");
+    eq(s.selText(s.selStreamLines(rowOf, 11, { row: 0, col: 7 }, { row: 2, col: 5 })), "one\nbeta   two\ngamma", "sel: from a place to a place, as text flows");
+    eq(s.selText(s.selStreamLines(rowOf, 11, { row: 1, col: 0 }, { row: 1, col: 4 })), "beta", "sel: within one row");
+    // HTML: a <pre> with a span for every run of one look; markup is text; the 16 colours are the theme's.
+    const look = { fg: "#d8dee9", bg: "#0c0f14", font: 'ui-monospace, "Cascadia Mono", monospace', color: (v, bold) => (v === null || v === undefined ? null : typeof v === "number" ? "P" + (bold && v < 8 ? v + 8 : v) : v) };
+    const coloured = [cell("o", { fg: 2 }), cell("k", { fg: 2 }), cell(" "), cell("<", { fg: "#ff0000", bold: true }), cell("b", { fg: "#ff0000", bold: true }), cell(">", { fg: "#ff0000", bold: true }), cell("&", { bg: 4, italic: true, underline: true, strike: true }), cell("r", { fg: 1, bg: 7, reverse: true }), cell("d", { dim: true }), cell("h", { conceal: true, fg: 3 }), cell(" ", { bg: 1 }), cell(" ")];
+    const pre = '<pre style="font-family:ui-monospace, &quot;Cascadia Mono&quot;, monospace;white-space:pre;background-color:#0c0f14;color:#d8dee9;padding:0.5em 0.6em;margin:0;">';
+    eq(s.selHtml([coloured], look), pre
+      + '<span style="color:P2;">ok</span> <span style="color:#ff0000;font-weight:bold;">&lt;b&gt;</span>'
+      + '<span style="background-color:P4;font-style:italic;text-decoration:underline line-through;">&amp;</span>'
+      + '<span style="color:P7;background-color:P1;">r</span><span style="opacity:0.6;">d</span>h</pre>', "sel: HTML of one line");
+    eq(s.selHtml([row("a b"), row("   "), row("c  "), row("  ")], look), pre + "a b\n\nc</pre>", "sel: HTML of lines (spaces at the ends and empty lines at the end are left out)");
+    eq(s.selHtml([[cell("x", { reverse: true })]], look), pre + '<span style="color:#0c0f14;background-color:#d8dee9;">x</span></pre>', "sel: reverse of the plain look");
+    eq(s.selHtml([], look), pre + "</pre>", "sel: HTML of nothing");
+    eq([s.selOnFrom("on"), s.selOnFrom("off"), s.selOnFrom(null), s.selOnFrom("yes")].join(","), "true,false,false,false", "sel: the switches are off unless stored on");
+  }
   // Typing into several tabs at once (BT-009 FR-39).
   {
     const c = new Function(html.slice(hBegin, hEnd) + "\nreturn { castTargets, castSaid };")();
