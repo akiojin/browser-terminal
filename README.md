@@ -157,6 +157,8 @@ The look of the page is a setting of the browser, not of the server: the **Setti
 
 A tab shows the title the program in it gives its terminal (OSC 0 / 2: what `ssh`, `vim` or a shell's prompt set) — after its number while the tab has no name of its own, and in its tooltip always. The number and a name you give are never replaced by it.
 
+Hold **Alt** and drag to select a box (while a program has the mouse — vim, tmux — hold **Shift** too, as for any selection). In **Settings**, *Copy on select* copies what you select as soon as you let the mouse button go, and *Copy with colours* makes a copy carry its colours as HTML beside the plain text, for pasting into a document or a mail. Both are off at first.
+
 To type into several tabs at once, right-click each tab and choose *Type into this tab too* (or right-click a group's label: *Type into all tabs of the group*). While one of the marked tabs is shown, what you type, paste or send with **Ctrl-C** / **Ctrl-D** goes to all of them; a bar above the terminal says which (*Typing into 3 tabs: …*) and **Stop** ends it. In a tab that is not marked, you type into that tab alone. The marks are this page's and are gone when it is opened again. Keys are encoded for the program in the tab that is shown.
 
 Closing a tab in which a program is still running asks first (*A program is running in …*); a tab whose shell is waiting at its prompt closes at once, as before. Either way, what the tab printed is kept under **Past sessions**.
