@@ -240,6 +240,84 @@ impl Scanner {
     }
 }
 
+/// An open alt screen may be redrawn many times. Keep stream offsets
+/// only, so an attach need neither scan the span nor copy discarded frames.
+#[derive(Default)]
+struct Redraw {
+    /// Keep everything through the last persistent state change.
+    prefix: Option<usize>,
+    /// Absolute cursor position or ED 2 awaiting its counterpart.
+    pending: Option<(usize, bool)>,
+    /// Last DECTCEM in the disposable part (ConPTY toggles it often).
+    visibility: Option<usize>,
+    /// A completed redraw. Later output, even a partial CSI, follows it.
+    skip: Option<SkippedFrames>,
+}
+
+struct SkippedFrames {
+    from: usize,
+    to: usize,
+    visibility: Option<usize>,
+}
+
+impl Redraw {
+    fn feed(&mut self, st: &mut Scanner, b: u8, i: usize) {
+        let before = st.state;
+        let entry = st.alt_entry_start;
+        st.feed(b, i);
+        if st.alt_entry_start != entry {
+            *self = Self { prefix: Some(i + 1), ..Self::default() };
+            return;
+        }
+        if !st.alt || st.state != State::Ground {
+            return;
+        }
+        if before == State::Ground && !matches!(b, 0x0e | 0x0f) {
+            self.pending = None;
+            return;
+        }
+        let start = st.seq_start;
+        let params = st.csi_params.as_slice();
+        // Exact length excludes intermediate bytes (e.g. DECSCUSR),
+        // embedded controls and parameters truncated by the scanner.
+        if before == State::Csi && i - start == 2 + params.len() + usize::from(st.csi_prefix.is_some()) {
+            match (st.csi_prefix, b, params) {
+                (Some(b'?'), b'h' | b'l', b"25") => {
+                    self.visibility = Some(start);
+                    return;
+                }
+                (None, b'J', b"2") | (None, b'H' | b'f', _) if st.plain() => {
+                    let clear = b == b'J';
+                    if let Some((to, previous)) = self.pending.take() {
+                        if previous != clear {
+                            if let Some(from) = self.prefix.filter(|&from| from < to) {
+                                self.skip = Some(SkippedFrames { from, to, visibility: self.visibility.filter(|&v| v < to) });
+                            }
+                            return;
+                        }
+                    }
+                    self.pending = Some((start, clear));
+                    return;
+                }
+                // Drawing, motion and erasure have no effect after CUP
+                // and ED 2. SGR must be back at default by that point.
+                (None, b'A'..=b'I' | b'K'..=b'P' | b'S' | b'T' | b'X' | b'd' | b'f' | b'm', _) => {
+                    self.pending = None;
+                    if self.prefix.is_some() || !st.plain() {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Modes, margins, saved cursor, OSC, charsets and unknown
+        // controls must survive. Start skipping only in plain state.
+        self.prefix = st.plain().then_some(i + 1);
+        self.pending = None;
+        self.visibility = None;
+    }
+}
+
 fn starts_char(b: u8) -> bool {
     b & 0xc0 != 0x80
 }
@@ -390,6 +468,7 @@ pub struct History {
     /// The parser after the history's last byte; its offsets count in
     /// the stream (see `base`).
     end: Scanner,
+    redraw: Redraw,
     /// Below this length the cut does not move (a closed span's entry,
     /// [`Kept::held_until`]); 0: not known.
     held_to: usize,
@@ -748,7 +827,7 @@ impl KeptTail {
 
 impl Default for History {
     fn default() -> Self {
-        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), held_to: 0, held_end: 0, looked: 0, kept: None, unsaved: None, saved: 0, lost: 0, marks: Vec::new(), marked: 0 }
+        History { buf: Vec::new(), start: 0, base: 0, end: Scanner::new(), redraw: Redraw::default(), held_to: 0, held_end: 0, looked: 0, kept: None, unsaved: None, saved: 0, lost: 0, marks: Vec::new(), marked: 0 }
     }
 }
 
@@ -847,12 +926,12 @@ impl History {
         let at = self.base + self.len();
         if self.unsaved.is_none() {
             for (i, &b) in data.iter().enumerate() {
-                self.end.feed(b, at + i);
+                self.redraw.feed(&mut self.end, b, at + i);
             }
         } else {
             for (i, &b) in data.iter().enumerate() {
                 let was_alt = self.end.alt;
-                self.end.feed(b, at + i);
+                self.redraw.feed(&mut self.end, b, at + i);
                 if self.end.alt != was_alt {
                     let mark = match self.end.alt_entry_start {
                         Some(entry) if self.end.alt => Mark { at: entry as u64, kind: MarkKind::AltIn },
@@ -895,6 +974,7 @@ impl History {
         }
         self.marked = after;
         self.end = Scanner::new();
+        self.redraw = Redraw::default();
         self.kept = None;
     }
 
@@ -928,7 +1008,8 @@ impl History {
 
     /// What a page is sent of the history ([`trim_scrollback`], BT-003
     /// FR-41). Inside an open span entered at or before the target that
-    /// is the span from its entry — known without reading the history.
+    /// is the span from its entry, omitting frames superseded by a
+    /// complete redraw (Issue #140 A7) — known without rereading it.
     ///
     /// A screen that a marker kept ([`KEEP_SCREEN`]) and that the cut
     /// would leave out is sent as well, as far as a page needs it to draw
@@ -944,6 +1025,15 @@ impl History {
             if let Some(entry) = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base) {
                 let entry = entry - self.base;
                 if entry <= self.len() - cap {
+                    if let Some(skip) = &self.redraw.skip {
+                        let mut out = self[entry..skip.from - self.base].to_vec();
+                        if let Some(v) = skip.visibility {
+                            let at = v - self.base;
+                            out.extend_from_slice(&self[at..at + b"\x1b[?25h".len()]);
+                        }
+                        out.extend_from_slice(&self[skip.to - self.base..]);
+                        return (self.base + entry, out);
+                    }
                     return (self.base + entry, self[entry..].to_vec());
                 }
             }
@@ -1269,6 +1359,42 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn open_redraw_keeps_the_entry_modes_and_latest_frame_without_cutting_storage() {
+        let prefix = b"\x1b[?1049h\x1b[?2004h";
+        let frames = b"old\x1b[H\x1b[2Jmiddle\x1b[?25l\x1b[31mred\x1b[m";
+        let last = b"\x1b[2J\x1b[1;1Hnew\x1b[3";
+        let stream = [prefix.as_slice(), frames, last].concat();
+        for saving in [false, true] {
+            let mut h = History::default();
+            h.keep_unsaved(saving);
+            h.push(b"before\r\n", 16);
+            for b in &stream {
+                h.push(&[*b], 16);
+            }
+            let expected = [prefix.as_slice(), b"\x1b[?25l", last].concat();
+            assert_eq!(h.replay_from(16), (8, expected));
+            assert_eq!(&*h, &stream);
+            assert_eq!(h.replay(stream.len()), stream);
+            h.push(b"2mgreen\x1b[?1049l\x1b[?47hsecond screen", 16);
+            assert_eq!(h.replay(16), b"\x1b[?47hsecond screen");
+        }
+    }
+
+    #[test]
+    fn open_redraw_requires_a_real_full_clear_and_independent_cursor_and_style() {
+        for tail in [
+            "\x1b[2J", "\x1b[H\x1b[J", "\x1b[H\x1b[2K", "\x1b[H\x1b[2 J",
+            "\x1b[H\x1b[2", "\x1b[Htext\x1b[2J", "\x1b[41m\x1b[H\x1b[2J",
+            "\x1b]0;\x1b[H\x1b[2J\x07", "\x1bP\x1b[H\x1b[2J\x1b\\",
+        ] {
+            let mut h = History::default();
+            let bytes = format!("\x1b[?1047hold画面{tail}");
+            h.push(bytes.as_bytes(), 8);
+            assert_eq!(h.replay(8), bytes.as_bytes(), "{tail:?}");
+        }
     }
 
     /// Issue #124: the product read a full-screen program's whole history
