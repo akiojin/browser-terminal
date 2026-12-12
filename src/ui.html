@@ -182,16 +182,16 @@
   #dropbar[hidden] { display: none; }
   #dropbar #droptext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #dropbar button { padding: 2px 9px; font-size: 12.5px; }
-  #dropdlg { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+  :is(#dropdlg, #closedlg) { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
              padding: 0; width: min(520px, calc(100vw - 32px)); }
-  #dropdlg::backdrop { background: var(--backdrop); }
-  #dropdlg .dhead { padding: 12px 14px 0; font-weight: 600; }
-  #dropdlg p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  #dropdlg ul { margin: 10px 14px 0; padding: 8px 10px 8px 26px; max-height: 9.5em; overflow: auto; font-size: 12.5px; line-height: 1.5;
+  :is(#dropdlg, #closedlg)::backdrop { background: var(--backdrop); }
+  :is(#dropdlg, #closedlg) .dhead { padding: 12px 14px 0; font-weight: 600; }
+  :is(#dropdlg, #closedlg) p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  :is(#dropdlg, #closedlg) ul { margin: 10px 14px 0; padding: 8px 10px 8px 26px; max-height: 9.5em; overflow: auto; font-size: 12.5px; line-height: 1.5;
                 background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
-  #dropdlg .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
-  #dropdlg .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  #dropdlg .dbtns .primary:hover { background: var(--accent-hover); }
+  :is(#dropdlg, #closedlg) .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
+  :is(#dropdlg, #closedlg) .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  :is(#dropdlg, #closedlg) .dbtns .primary:hover { background: var(--accent-hover); }
   #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
   #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
@@ -699,6 +699,11 @@
   <p id="dropnote"></p>
   <ul id="droplist"></ul>
   <div class="dbtns"><button id="dropno" type="button">Cancel</button><button id="dropskip" type="button">Skip those</button><button id="dropreplace" type="button" class="primary">Replace</button></div>
+</dialog>
+<dialog id="closedlg" aria-labelledby="closetitle" aria-describedby="closenote">
+  <div class="dhead"><span id="closetitle"></span></div>
+  <p id="closenote"></p>
+  <div class="dbtns"><button id="closeno" type="button">Cancel</button><button id="closeyes" type="button" class="primary">Close the tab</button></div>
 </dialog>
 <div id="clipnote" role="alert" hidden><span id="clipnotetext"></span><button id="clipnoteclose" title="Close" aria-label="Close">×</button></div>
 <dialog id="tabsdlg" aria-labelledby="tabstitle">
@@ -3230,6 +3235,15 @@ const UPLOAD_WHY = { folder: "a folder", name: "its name cannot be used here", "
                      moved: "the tab is in another directory now: drop it again" };
 // What is said when an upload is over: `sent` files went to `dir`,
 // `failed` [{ name, why }] did not.
+// What is asked before a tab in which a program runs is closed (BT-009
+// FR-38): `label` is how the tab is called, `kept` whether the server
+// keeps closed tabs as past sessions.
+function closeAsk(label, kept) {
+  return {
+    title: "A program is running in " + (label || "this tab"),
+    note: "Closing the tab ends it." + (kept ? " What it has printed is kept under Past sessions." : ""),
+  };
+}
 function uploadSaid(sent, failed, dir) {
   const whys = failed.slice(0, 5).map((f) => f.name + " (" + (UPLOAD_WHY[f.why] || "it failed") + ")").join(", ") +
                (failed.length > 5 ? ", and " + (failed.length - 5) + " more" : "");
@@ -6934,7 +6948,35 @@ function leaveClosedTab(sock) {
   refreshSessions();
   refreshPast();
 }
+// Closing a tab (BT-009 FR-38): the server is asked to close it unless a
+// program runs in it; when one does, the tab is as it was and the user is
+// asked. Only then is it closed whatever runs in it.
+function askClose(label) {
+  const dlg = document.getElementById("closedlg");
+  const ask = closeAsk(label, !!pastSupported);
+  document.getElementById("closetitle").textContent = ask.title;
+  document.getElementById("closenote").textContent = ask.note;
+  return new Promise((resolve) => {
+    let answered = false;
+    const answer = (yes) => { if (answered) return; answered = true; if (dlg.open) dlg.close(); resolve(yes); };
+    document.getElementById("closeyes").onclick = () => answer(true);
+    document.getElementById("closeno").onclick = () => answer(false);
+    dlg.onclose = () => answer(false); // Esc
+    dlg.showModal();
+    document.getElementById("closeno").focus(); // (Enter does not end the program)
+  });
+}
 async function closeTab(id) {
+  if ((await closeTabNow(id, false)) !== "running") return;
+  const info = sessionList.find((s) => s.id === id);
+  if (!info) return; // (gone meanwhile)
+  const back = document.activeElement;
+  if (await askClose(sessionOptionLabel(info))) await closeTabNow(id, true);
+  else if (back && back.isConnected && back !== document.body) back.focus({ preventScroll: true });
+  else ime.focus({ preventScroll: true });
+}
+// "running": nothing was closed, a program runs in the tab (only when not `sure`).
+async function closeTabNow(id, sure) {
   // (A second × while the first is waited for: the tab says "closing".)
   if (!id || closingTabs.has(id)) return;
   const info = sessionList.find((s) => s.id === id);
@@ -6963,10 +7005,14 @@ async function closeTab(id) {
     if (wasActive && !pastSupported) dropSocket();
     let closed = false;
     let why = "";
+    let running = false;
     try {
+      // (A server that does not know "unless" closes the tab, as it always did.)
+      const unless = sure ? "" : "&unless=running";
       const res = pastSupported
-        ? await fetchWithin("/sessions/" + encodeURIComponent(id) + "/close" + authQuery(), { method: "POST" }, CLOSE_TIMEOUT_MS)
-        : await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" }, CLOSE_TIMEOUT_MS);
+        ? await fetchWithin("/sessions/" + encodeURIComponent(id) + "/close" + authQuery() + unless, { method: "POST" }, CLOSE_TIMEOUT_MS)
+        : await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery() + unless, { method: "DELETE" }, CLOSE_TIMEOUT_MS);
+      running = !sure && res.status === 409;
       closed = res.ok || res.status === 404; // 404: already gone
       if (!closed) {
         why = res.status === 503 ? "the server is starting or being updated (503)" : "the server answered " + res.status;
@@ -6979,6 +7025,10 @@ async function closeTab(id) {
     // The request took time. If the user picked another tab meanwhile,
     // that choice stands: neither outcome may replace it.
     const stillHere = wasActive && sessionId === id;
+    if (running) {
+      if (stillHere && !ws) connect(); // nothing was closed: back to it
+      return "running";
+    }
     if (!closed) {
       // Said where it is seen, and it stays: the session's next hello (a
       // reconnect) does not take it down.

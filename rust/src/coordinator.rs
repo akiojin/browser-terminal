@@ -526,6 +526,8 @@ pub enum Command {
     Kill { id: String, reply: oneshot::Sender<bool> },
     /// Close a tab: end the shell and keep the session as a past session.
     Close { id: String, reply: oneshot::Sender<bool> },
+    /// Whether a program runs in the session; `None`: no such session.
+    Running { id: String, reply: oneshot::Sender<Option<bool>> },
     ListPast { reply: oneshot::Sender<PastList> },
     /// What the preview of a past session is made of.
     PastPreview { id: String, reply: oneshot::Sender<Option<crate::preview::Source>> },
@@ -1867,6 +1869,14 @@ impl Core {
         true
     }
 
+    /// Whether a program runs in the session (BT-003 FR-76): its shell is
+    /// alive and has a child process, as `has_child` tells of a process
+    /// (the judgement of BT-004 FR-21). `None`: no such session.
+    fn running_in(&self, id: &str, has_child: &dyn Fn(u32) -> bool) -> Option<bool> {
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        Some(session.alive && session.pty.as_ref().is_some_and(|pty| has_child(pty.pid())))
+    }
+
     /// Close a tab (BT-003 FR-23): end the shell if it is alive, close the
     /// attached clients, and keep the session — name, cwd, timestamps and
     /// the scrollback tail — as a past session. Saved at once.
@@ -2441,6 +2451,10 @@ impl Core {
             Command::Close { id, reply } => {
                 let _ = reply.send(self.close(&id));
             }
+            Command::Running { id, reply } => {
+                let parents = crate::update::process::Parents::now();
+                let _ = reply.send(self.running_in(&id, &|pid| parents.has(pid)));
+            }
             Command::ListPast { reply } => {
                 let _ = reply.send(self.list_past());
             }
@@ -2640,6 +2654,12 @@ impl Coordinator {
 
     pub async fn close(&self, id: String) -> bool {
         self.ask(|reply| Command::Close { id, reply }).await.unwrap_or(false)
+    }
+
+    /// Whether a program runs in the session (its shell has a child
+    /// process); `None`: no such session.
+    pub async fn running(&self, id: String) -> Option<bool> {
+        self.ask(|reply| Command::Running { id, reply }).await.flatten()
     }
 
     pub async fn list_past(&self) -> PastList {
@@ -4980,6 +5000,19 @@ mod tests {
     }
 
     // --- open tabs and past sessions (BT-003 FR-21..FR-29) --------------------
+
+    #[test]
+    fn a_session_whose_shell_has_a_child_process_has_a_program_running() {
+        let mut rig = rig();
+        let id = rig.attach_new().session();
+        // (The shell of the rig is process 4242.)
+        assert_eq!(rig.core.running_in(&id, &|pid| pid == 4242), Some(true));
+        assert_eq!(rig.core.running_in(&id, &|_| false), Some(false), "a shell at its prompt");
+        assert_eq!(rig.core.running_in("no-such", &|_| true), None);
+        // A shell that has ended: its tab is a past session, there is nothing to ask of.
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(rig.core.running_in(&id, &|_| true), None);
+    }
 
     #[test]
     fn closing_a_tab_ends_the_shell_and_keeps_the_session_as_a_past_session() {
