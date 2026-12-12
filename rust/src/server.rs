@@ -171,6 +171,19 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 /// The first `token` query parameter, like `URLSearchParams.get`.
+/// `?unless=running` on a request that ends a session's shell (BT-003
+/// FR-76): whether the request is to be refused, because a program runs
+/// in the session. Without the parameter nothing is asked and nothing is
+/// refused.
+async fn unless_running(state: &AppState, query: Option<&str>, id: &str) -> bool {
+    query_param(query, "unless").as_deref() == Some("running") && state.coordinator.running(id.to_string()).await == Some(true)
+}
+
+/// 409: the session was left as it is, a program runs in it.
+fn running() -> Response {
+    send_json(StatusCode::CONFLICT, &json!({ "running": true }))
+}
+
 fn query_param(query: Option<&str>, name: &str) -> Option<String> {
     form_urlencoded::parse(query?.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
 }
@@ -634,6 +647,9 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             if state.coordinator.updating() {
                 return updating();
             }
+            if unless_running(&state, query, &id).await {
+                return running();
+            }
             if !state.coordinator.kill(id).await {
                 return empty(StatusCode::NOT_FOUND);
             }
@@ -859,6 +875,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             PastRoute::Preview(id) => past_preview(&state, id).await,
             // Close a tab: the shell ends, the session becomes a past session.
             PastRoute::Close(_) if state.coordinator.updating() => updating(),
+            // Asked to leave a tab in which a program runs alone: said, not done.
+            PastRoute::Close(id) if unless_running(&state, query, &id).await => running(),
             PastRoute::Close(id) => done(state.coordinator.close(id).await),
             // Reopen: the kept history as a new tab with a fresh shell.
             PastRoute::Reopen(id) => match state.coordinator.reopen(id).await {
@@ -2577,6 +2595,7 @@ mod tests {
         // Nothing closed yet; unknown ids are 404.
         assert_eq!(server.get("/past-sessions").await, (200, format!(r#"{{"retention_days":90,"sessions":[]}}"#)));
         assert_eq!(server.post("/sessions/nope/close", "").await.0, 404);
+        assert_eq!(server.post("/sessions/nope/close?unless=running", "").await.0, 404);
         assert_eq!(server.post("/past-sessions/nope/reopen", "").await.0, 404);
         assert_eq!(server.status("DELETE", "/past-sessions/nope", auth, "").await, 404);
 

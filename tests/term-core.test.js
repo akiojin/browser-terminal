@@ -3135,6 +3135,10 @@ else {
      "upload: what is sent, what is asked about, what is left out and why");
   eq(JSON.stringify(h.uploadPlan([{ name: "old.txt", size: 500 }], [], check)), JSON.stringify({ send: [], ask: [], skip: [{ name: "old.txt", why: "too-big" }] }), "upload: one that is too big is not asked about");
   eq(h.uploadSaid(3, [], "C:\\work"), "Uploaded 3 files to C:\\work.", "upload: said when all went");
+  // Before a tab in which a program runs is closed (BT-009 FR-38).
+  const closeAsk = new Function(html.slice(hBegin, hEnd) + "\nreturn closeAsk;")();
+  eq(JSON.stringify(closeAsk("shell-3 · build", true)), JSON.stringify({ title: "A program is running in shell-3 · build", note: "Closing the tab ends it. What it has printed is kept under Past sessions." }), "close: what is asked");
+  eq(JSON.stringify(closeAsk("", false)), JSON.stringify({ title: "A program is running in this tab", note: "Closing the tab ends it." }), "close: a server that keeps nothing");
   eq(h.uploadSaid(1, [], "/srv/app"), "Uploaded 1 file to /srv/app.", "upload: one file");
   eq(h.uploadSaid(1, [{ name: "photos", why: "folder" }, { name: "huge.bin", why: "too-big" }], "/w"), "Uploaded 1 file to /w. Not uploaded: photos (a folder), huge.bin (larger than 1 GiB).", "upload: what did not go, and why");
   eq(h.uploadSaid(0, [{ name: "a", why: "exists" }, { name: "b", why: "name" }, { name: "c", why: "cancelled" }, { name: "d", why: "directory" }, { name: "e", why: "no-directory" }, { name: "f", why: "failed" }, { name: "g", why: "whatever" }], "/w"),
