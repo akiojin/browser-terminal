@@ -3394,5 +3394,66 @@ else {
   }
 }
 
+// --- The keys of the page, and changing them (Issue #196; BT-009 FR-43) ---
+{
+  const html = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  let k = null;
+  try { k = new Function(html.slice(hBegin, hEnd) + "\nreturn { KEY_ACTIONS, keyCombos, keyComboWhyNot, keyActionOf, keysFrom, keysStored, keySet, keyShown, keysOf, tabKeyAction };")(); } catch (e) { failures++; console.log("FAIL: the helpers for the keys are not there: " + e.message); }
+  if (k) {
+    const ev = (key, code, mods) => Object.assign({ key, code, altKey: false, shiftKey: false, ctrlKey: false, metaKey: false }, mods);
+    const A = { altKey: true, shiftKey: true }, C = { ctrlKey: true, shiftKey: true };
+    // A key event as combinations: by the key's place (a letter, a digit) and by what it types.
+    eq(k.keyCombos(ev("T", "KeyT", A)).join("|"), "Alt+Shift+T", "keys: a letter with modifiers");
+    eq(k.keyCombos(ev("\u00fe", "KeyT", A)).join("|"), "Alt+Shift+T|Alt+Shift+\u00de", "keys: on another layout, the place of the key and what it types");
+    eq(k.keyCombos(ev("ArrowLeft", "ArrowLeft", A)).join("|") + "/" + k.keyCombos(ev("PageUp", "PageUp", { shiftKey: true })).join("|"), "Alt+Shift+ArrowLeft/Shift+PageUp", "keys: named keys");
+    eq(k.keyCombos(ev("f", "KeyF", { ctrlKey: true, shiftKey: true, metaKey: false })).join("|") + "/" + k.keyCombos(ev("F", "KeyF", { metaKey: true, shiftKey: true })).join("|"), "Ctrl+Shift+F/Shift+Meta+F", "keys: the modifiers in one order");
+    eq(k.keyCombos(ev(" ", "Space", { ctrlKey: true })).join("|") + "/" + k.keyCombos(ev("5", "Digit5", { altKey: true })).join("|") + "/" + k.keyCombos(ev("F5", "F5", {})).join("|"), "Ctrl+Space/Alt+5/F5", "keys: the space bar, a digit, a function key");
+    eq(k.keyCombos(ev("Shift", "ShiftLeft", { shiftKey: true })).length + k.keyCombos(ev("Control", "ControlLeft", { ctrlKey: true })).length + k.keyCombos(ev("Dead", "KeyA", {})).length + k.keyCombos(ev("Process", "KeyA", {})).length, 0, "keys: a modifier alone, a dead key, a key of the input method: none");
+    // The keys as they come: what each does.
+    const d = k.keysFrom(null);
+    const act = (e, keys) => k.keyActionOf(e, keys || d);
+    eq([act(ev("T", "KeyT", A)), act(ev("ArrowLeft", "ArrowLeft", A)), act(ev("ArrowRight", "ArrowRight", A)), act(ev("f", "KeyF", A)), act(ev("P", "KeyP", A))].join(","), "new,prev,next,find,pane", "keys: the keys for the tabs");
+    eq([act(ev("F", "KeyF", C)), act(ev("f", "KeyF", { metaKey: true, shiftKey: true })), act(ev("PageUp", "PageUp", { shiftKey: true })), act(ev("PageDown", "PageDown", { shiftKey: true })), act(ev("ArrowUp", "ArrowUp", C)), act(ev("ArrowDown", "ArrowDown", C)), act(ev("C", "KeyC", C)), act(ev("V", "KeyV", C)), act(ev("v", "KeyV", { metaKey: true, shiftKey: true }))].join(","),
+      "search,search,pageup,pagedown,promptup,promptdown,copy,paste,paste", "keys: the search, the view, the prompts, copy and paste");
+    eq([act(ev("t", "KeyT", { altKey: true })), act(ev("T", "KeyT", { altKey: true, shiftKey: true, ctrlKey: true })), act(ev("f", "KeyF", { ctrlKey: true })), act(ev("PageUp", "PageUp", {})), act(ev("a", "KeyA", {}))].join(","), ",,,,", "keys: other keys do nothing of the page's");
+    eq(k.KEY_ACTIONS.map((a) => a.id).join(","), "new,prev,next,find,pane,search,pageup,pagedown,promptup,promptdown,copy,paste", "keys: the actions, in the order they are listed");
+    // tabKeyAction is what it was (the keys for the tabs alone), and follows a change.
+    eq([k.tabKeyAction(ev("T", "KeyT", A)), k.tabKeyAction(ev("F", "KeyF", C)), k.tabKeyAction(ev("PageUp", "PageUp", { shiftKey: true }))].join(","), "new,,", "keys: tabKeyAction answers for the tabs' keys only");
+    // What may be a key of the page.
+    const why = (combo) => k.keyComboWhyNot(combo);
+    eq([why("Ctrl+Alt+N"), why("Alt+Shift+T"), why("F5"), why("Shift+F5"), why("Shift+PageUp"), why("Ctrl+Space"), why("Meta+K"), why("Alt+ArrowUp"), why("Ctrl+Shift+C")].join("|"), "||||||||", "keys: with Ctrl, Alt or Meta, a function key, Shift and a key that moves: may be one");
+    ok(/typing/.test(why("A")) && /typing/.test(why("Shift+A")) && /typing/.test(why("5")) && /typing/.test(why("Space")) && /typing/.test(why("Shift+;")), "keys: what types a character may not: " + why("A"));
+    ok(/program/.test(why("Enter")) && /program/.test(why("Tab")) && /program/.test(why("ArrowUp")) && /program/.test(why("PageUp")) && /program/.test(why("Shift+Enter")) && /program/.test(why("Shift+Tab")), "keys: a key the program needs as it is may not: " + why("Enter"));
+    ok(/copy|paste/i.test(why("Ctrl+C")) && /copy|paste/i.test(why("Ctrl+V")) && /copy|paste/i.test(why("Meta+C")) && /copy|paste/i.test(why("Meta+V")), "keys: Ctrl+C and Ctrl+V are kept: " + why("Ctrl+C"));
+    ok(why("") !== "" && why("Ctrl+") !== "" && why("Ctrl+Shift") !== "", "keys: no key is none");
+    // Changing one.
+    let r = k.keySet(d, "new", "Ctrl+Alt+N");
+    eq([r.ok, act(ev("n", "KeyN", { ctrlKey: true, altKey: true }), r.keys), act(ev("T", "KeyT", A), r.keys), JSON.stringify(k.keysStored(r.keys))].join("|"), 'true|new||{"new":"Ctrl+Alt+N"}', "keys: a changed key does it, the old one no more; only what was changed is stored");
+    eq(k.keysOf(d, "search").join(",") + "/" + k.keysOf(r.keys, "new").join(","), "Ctrl+Shift+F,Shift+Meta+F/Ctrl+Alt+N", "keys: the keys of an action");
+    const taken = k.keySet(r.keys, "find", "Ctrl+Alt+N");
+    ok(!taken.ok && /New tab/.test(taken.why) && taken.keys === r.keys, "keys: a key another action has is refused, and says which: " + taken.why);
+    const same = k.keySet(r.keys, "new", "Ctrl+Alt+N");
+    ok(same.ok, "keys: its own key again is no clash");
+    const also = k.keySet(d, "find", "Shift+Meta+F");
+    ok(!also.ok && /Search/.test(also.why), "keys: ... nor is one of several keys of another free: " + also.why);
+    const bad = k.keySet(d, "new", "A");
+    ok(!bad.ok && /typing/.test(bad.why), "keys: what may not be one is refused: " + bad.why);
+    const none = k.keySet(d, "new", "");
+    eq([none.ok, act(ev("T", "KeyT", A), none.keys), JSON.stringify(k.keysStored(none.keys)), k.keysOf(none.keys, "new").length].join("|"), 'true||{"new":""}|0', "keys: an action may have no key");
+    const free = k.keySet(none.keys, "find", "Alt+Shift+T");
+    ok(free.ok && act(ev("T", "KeyT", A), free.keys) === "find", "keys: the key that was given up is free");
+    const back = k.keySet(r.keys, "new", null);
+    eq([back.ok, JSON.stringify(k.keysStored(back.keys)), act(ev("T", "KeyT", A), back.keys)].join("|"), "true|{}|new", "keys: back to what it was");
+    const clash = k.keySet(free.keys, "new", null);
+    ok(!clash.ok && /Find a tab/.test(clash.why), "keys: ... unless another action has that key meanwhile: " + clash.why);
+    // What is stored is read with care.
+    eq(JSON.stringify(k.keysStored(k.keysFrom('{"new":"Ctrl+Alt+N","find":"","nonsense":"Ctrl+Q","prev":"A","next":5,"pane":"Ctrl+Alt+N"}'))), '{"new":"Ctrl+Alt+N","find":""}', "keys: what is stored: known actions, keys that may be ones, no key twice");
+    eq(JSON.stringify(k.keysStored(k.keysFrom("not json"))) + JSON.stringify(k.keysStored(k.keysFrom("[1]"))) + JSON.stringify(k.keysStored(k.keysFrom(""))), "{}{}{}", "keys: what is no such thing is nothing");
+    // As it is shown.
+    eq([k.keyShown("Alt+Shift+ArrowLeft"), k.keyShown("Shift+PageUp"), k.keyShown("Ctrl+Shift+F"), k.keyShown("Shift+Meta+F"), k.keyShown("Ctrl+Space"), k.keyShown("")].join("|"), "Alt+Shift+\u2190|Shift+PageUp|Ctrl+Shift+F|Shift+Cmd+F|Ctrl+Space|None", "keys: as they are shown");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
