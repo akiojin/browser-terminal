@@ -1330,6 +1330,10 @@ class TermCore {
   // The images that begin on line `i` (history and screen, counted from the
   // oldest line): [{ id, x, c, r, fill }], or null. (BT-009 FR-36.)
   imagesAt(i) { const row = i >= 0 ? this.rowAtAbs(i) : null; return (row && row.images) || null; }
+  // Is the image `im` of the row `i` not to be drawn? While the alternate
+  // screen is shown, one of the history that would reach down onto the
+  // screen: the rows it was on are not the ones that are shown there.
+  imageHidden(i, im) { return this.altActive && i < this.scrollback.length && i + im.r > this.scrollback.length; }
   // 0: no prompt starts on the row; 1: one does; 2: one whose command failed.
   promptOf(i) { const row = i >= 0 ? this.rowAtAbs(i) : null; return row && row.prompt ? row.prompt : 0; }
   // The nearest row before / after row `i` that a prompt starts on (-1: none).
@@ -6207,6 +6211,7 @@ function paintImages() {
     for (let n = 0; n < images.length; n++) {
       const im = images[n];
       if (i + im.r <= from) continue; // (all of it is above the view)
+      if (term.imageHidden(i, im)) continue; // (of the history, under the alternate screen)
       const k = sessionId + "/" + im.id + "/" + i + "/" + n;
       want.set(k, { im, y: i - from });
       key += k + "@" + im.x + "," + im.c + "," + im.r + ";";

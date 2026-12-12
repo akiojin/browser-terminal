@@ -29,6 +29,10 @@ pub const SESSION_IMAGES_MAX: usize = 32 * 1024 * 1024;
 const SIDE_MAX: u32 = 16384;
 const ARGS_MAX: usize = 1024;
 const PREFIX: &[u8] = b"\x1b]1337;File=";
+/// The most bytes of a control string that is followed to its end: one
+/// that goes on longer is taken to be over (a string that never ends
+/// must not keep every later image from being shown).
+const STRING_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -67,6 +71,12 @@ enum State {
     Data,
     /// `ESC` inside the sequence: `\` ends it.
     Esc,
+    /// Inside another control string — DCS, SOS, PM, APC, or an OSC that
+    /// is no image (`true`: an OSC, which BEL ends too): it goes through
+    /// as it is, to its end, and nothing inside it is an image.
+    Str(bool),
+    /// `ESC` inside that string: `\` ends it.
+    StrEsc(bool),
 }
 
 /// One session's images, and the reader that lifts them out of its output.
@@ -78,6 +88,8 @@ pub struct Images {
     data: Vec<u8>,
     /// More data than an image can be: it is no longer kept.
     over: bool,
+    /// The bytes of the control string that is being followed.
+    string_len: usize,
     last_id: u64,
     kept: VecDeque<Image>,
     kept_bytes: usize,
@@ -92,6 +104,17 @@ impl Images {
         Images { last_id: after, ..Default::default() }
     }
 
+    /// A session's images, numbered from a number drawn for it: apart
+    /// from the numbers of every other run of the server, whatever the
+    /// clock says and however many images a run showed. (Between 2^41
+    /// and 2^52: a page reads the number without losing any of it.)
+    pub fn numbered_apart() -> Self {
+        const FROM: u64 = 1 << 41;
+        const TO: u64 = 1 << 52;
+        let drawn = uuid::Uuid::new_v4().as_u128() as u64;
+        Images::numbered_after(FROM + drawn % (TO - FROM - (1 << 32)))
+    }
+
     /// The output with every image sequence that ended in it replaced by
     /// its reference. A sequence that has begun is held back until it
     /// ends (or turns out to be none).
@@ -103,6 +126,16 @@ impl Images {
             if self.state == State::Ground && self.matched == 0 {
                 let next = bytes[at..].iter().position(|&b| b == 0x1b).map_or(bytes.len(), |i| at + i);
                 out.extend_from_slice(&bytes[at..next]);
+                at = next;
+                if at == bytes.len() {
+                    break;
+                }
+            }
+            // (Inside another string, up to what may end it: as it is.)
+            if let State::Str(_) = self.state {
+                let next = bytes[at..].iter().position(|&b| matches!(b, 0x1b | 0x07 | 0x18 | 0x1a)).map_or(bytes.len(), |i| at + i);
+                out.extend_from_slice(&bytes[at..next]);
+                self.string_len += next - at;
                 at = next;
                 if at == bytes.len() {
                     break;
@@ -127,12 +160,32 @@ impl Images {
                 }
                 // Not the opening after all: what was held back is output.
                 out.extend_from_slice(&PREFIX[..self.matched]);
-                self.matched = 0;
-                if byte == PREFIX[0] {
+                let held = std::mem::take(&mut self.matched);
+                if held >= 2 {
+                    // (`ESC ]` and then something else: another OSC.)
+                    (self.state, self.string_len) = (State::Str(true), held);
+                    self.take(byte, out);
+                } else if held == 1 && matches!(byte, b'P' | b'X' | b'^' | b'_') {
+                    (self.state, self.string_len) = (State::Str(false), 2);
+                    out.push(byte);
+                } else if byte == PREFIX[0] {
                     self.matched = 1;
                 } else {
                     out.push(byte);
                 }
+            }
+            State::Str(osc) | State::StrEsc(osc) => {
+                out.push(byte);
+                self.string_len += 1;
+                let escaped = matches!(self.state, State::StrEsc(_));
+                self.state = match byte {
+                    b'\\' if escaped => State::Ground,
+                    0x18 | 0x1a => State::Ground,
+                    0x07 if osc => State::Ground,
+                    0x1b => State::StrEsc(osc),
+                    _ if self.string_len > STRING_MAX => State::Ground,
+                    _ => State::Str(osc),
+                };
             }
             State::Args => match byte {
                 b':' => self.state = State::Data,
@@ -217,7 +270,7 @@ impl Images {
 
     /// The shell was started again: a sequence the old one left open is none.
     pub fn restart(&mut self) {
-        (self.state, self.matched, self.over) = (State::Ground, 0, false);
+        (self.state, self.matched, self.over, self.string_len) = (State::Ground, 0, false, 0);
         self.args.clear();
         self.data = Vec::new();
     }
@@ -333,6 +386,56 @@ mod tests {
         let mut later = Images::numbered_after(1_700_000_000_000);
         assert_eq!(lifted(&mut later, &sequence("inline=1", &png(1, 1, 0), "\x07"), 4096), "\x1b]7373;bt;image;1700000000001;1;1;auto;auto;1;0\x07");
         assert!(later.get(1_700_000_000_001).is_some());
+    }
+
+    #[test]
+    fn what_is_inside_another_control_string_is_no_image() {
+        // (PR #220, review.) A string — DCS, SOS, PM, APC, another OSC —
+        // goes on to its end: what looks like an image inside it is the
+        // string's, and goes through as it is.
+        let image = String::from_utf8(sequence("inline=1", &png(640, 480, 0), "\x07")).unwrap();
+        for stream in [
+            format!("\x1bPq{image}visible\x1b\\after"),
+            format!("\x1bX{image}\x1b\\"),
+            format!("\x1b^{image}\x1b\\"),
+            format!("\x1b_{image}\x1b\\"),
+            format!("\x1b]0;title{image}"),
+            format!("\x1b]8;;http://x{image}"),
+        ] {
+            for step in [1, 3, 4096] {
+                let mut images = Images::default();
+                assert_eq!(lifted(&mut images, stream.as_bytes(), step), stream, "{:?} in pieces of {step}", &stream[..12]);
+                assert!(images.get(1).is_none(), "an image was kept");
+            }
+        }
+        // Behind its end — ST, BEL for an OSC, CAN, SUB — an image is one again.
+        for before in ["\x1bPq#0\x1b\\", "\x1b]0;title\x07", "\x1b]0;title\x1b\\", "\x1bPq#0\x18", "\x1b_x\x1a", "\x1bPq\x1b\x1b\\"] {
+            for step in [1, 3, 4096] {
+                let mut images = Images::default();
+                let out = lifted(&mut images, format!("{before}{image}").as_bytes(), step);
+                assert_eq!(out, format!("{before}\x1b]7373;bt;image;1;640;480;auto;auto;1;0\x07"), "{before:?} in pieces of {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_one_run_are_apart_from_those_of_any_other() {
+        // (PR #220, review.) Not from the clock — it can be set back, and
+        // more images than milliseconds can be shown: from a number drawn
+        // for the session each time the server makes it.
+        let (mut a, mut b) = (Images::numbered_apart(), Images::numbered_apart());
+        let stream = sequence("inline=1", &png(640, 480, 0), "\x07");
+        let number = |images: &mut Images| -> u64 {
+            let out = lifted(images, &stream, 4096);
+            out.strip_prefix("\x1b]7373;bt;image;").and_then(|rest| rest.split(';').next()).unwrap().parse().unwrap()
+        };
+        let (first, other) = (number(&mut a), number(&mut b));
+        assert_eq!(number(&mut a), first + 1);
+        // (What a page reads as a number without losing any of it: below 2^53.)
+        for n in [first, other] {
+            assert!((1u64 << 41..1u64 << 52).contains(&n), "{n}");
+        }
+        assert!(first.abs_diff(other) > 1_000_000, "two sessions were numbered next to each other: {first}, {other}");
     }
 
     #[test]

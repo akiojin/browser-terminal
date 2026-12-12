@@ -1468,9 +1468,9 @@ impl Core {
             osc7: Osc7Tracker::default(),
             title: String::new(),
             titles: TitleTracker::default(),
-            // (Numbered from the time of now, in milliseconds: past every
-            // number an earlier run of the server gave out.)
-            images: Images::numbered_after(chrono::Utc::now().timestamp_millis().max(0) as u64),
+            // (Numbered apart from every number an earlier run of the
+            // server gave out: the history that is restored still names those.)
+            images: Images::numbered_apart(),
             profile: profile.as_ref().map(|p| p.name.clone()),
             bells: BellTracker::default(),
             commands: Commands::default(),
