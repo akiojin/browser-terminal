@@ -161,9 +161,8 @@ impl Upload {
         match fs::hard_link(&self.temp, &self.target) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(Refusal::Exists),
-            // (A file system without such names: looked, then moved.)
-            Err(_) if self.target.symlink_metadata().is_ok() => Err(Refusal::Exists),
-            Err(_) => fs::rename(&self.temp, &self.target).map_err(failed),
+            // (A file system without such names.)
+            Err(_) => place_without_links(&self.temp, &self.target),
         }
     }
 
@@ -175,6 +174,26 @@ impl Upload {
             self.temp = PathBuf::new();
         }
     }
+}
+
+/// `temp` is put at `target` where no second name can be made for a
+/// file (a file system without hard links), and still never over a file
+/// that is there: the name is taken first — made new, which only one can
+/// do — and the file is then moved onto the name it took. (Looking
+/// whether the name is free and moving afterwards are two steps: a file
+/// that came between them would be replaced.)
+fn place_without_links(temp: &Path, target: &Path) -> Result<(), Refusal> {
+    match fs::OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(taken) => drop(taken),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Refusal::Exists),
+        // (A directory of that name, on Windows: "access denied".)
+        Err(_) if target.symlink_metadata().is_ok() => return Err(Refusal::Exists),
+        Err(e) => return Err(Refusal::Io(e.to_string())),
+    }
+    fs::rename(temp, target).map_err(|e| {
+        let _ = fs::remove_file(target); // (the empty file that took the name)
+        Refusal::Io(e.to_string())
+    })
 }
 
 impl Drop for Upload {
@@ -288,4 +307,28 @@ mod tests {
         let names: Vec<String> = ["a.txt", "b.txt", "sub", "x/y", ""].iter().map(|s| s.to_string()).collect();
         assert_eq!(check(&dir, &names), (vec!["a.txt".to_string(), "sub".to_string()], vec!["x/y".to_string(), String::new()]));
     }
+
+    #[test]
+    fn where_a_second_name_cannot_be_made_a_file_that_is_there_is_still_not_replaced() {
+        // (PR #228, review.) The way a file is put in its place on a file
+        // system without hard links: the name is taken first — only if it
+        // is free — and the file is moved onto the name it took.
+        let dir = dir("nolinks");
+        let (temp, target) = (dir.join("coming.tmp"), dir.join("a.txt"));
+        fs::write(&temp, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+        assert_eq!(place_without_links(&temp, &target), Err(Refusal::Exists));
+        assert_eq!((fs::read_to_string(&target).unwrap(), fs::read_to_string(&temp).unwrap()), ("old".to_string(), "new".to_string()));
+        // Free: it is there, whole, and the temporary file is gone.
+        fs::remove_file(&target).unwrap();
+        assert_eq!(place_without_links(&temp, &target), Ok(()));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(listed(&dir), ["a.txt"]);
+        // A directory of that name is no free name either.
+        fs::write(&temp, "new").unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        assert_eq!(place_without_links(&temp, &dir.join("sub")), Err(Refusal::Exists));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

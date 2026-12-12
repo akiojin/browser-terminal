@@ -57,9 +57,13 @@ test.beforeAll(async () => {
 if (process.stdin.setRawMode) process.stdin.setRawMode(true);
 process.chdir(process.argv[2]);
 // (Where it is now is told as a shell tells it: OSC 7.)
-const at = process.cwd().replace(/\\\\/g, "/");
-process.stdout.write("\\x1b]7;file://" + (at.startsWith("/") ? "" : "/") + encodeURI(at) + "\\x07READY " + process.cwd() + "\\r\\n");
-process.stdin.on("data", (d) => process.stdout.write("GOT " + Buffer.from(d).toString("hex") + "\\r\\n"));
+const told = () => { const at = process.cwd().replace(/\\\\/g, "/"); return "\\x1b]7;file://" + (at.startsWith("/") ? "" : "/") + encodeURI(at) + "\\x07"; };
+process.stdout.write(told() + "READY " + process.cwd() + "\\r\\n");
+process.stdin.on("data", (d) => {
+  // ("d": it goes into the directory "sub", as a shell does on cd.)
+  if (String(d) === "d") { try { process.chdir("sub"); process.stdout.write(told()); } catch (e) { /* (there is none) */ } }
+  process.stdout.write("GOT " + Buffer.from(d).toString("hex") + "\\r\\n");
+});
 `);
   const port = await freePort();
   cfg = path.join(tmp, "config.toml");
@@ -210,4 +214,39 @@ test("a name that is a path is not written, and the routes are for those who may
   expect(inDir()).toEqual(["dir", "fine.txt"]);
   // (No temporary file is left behind by any of it.)
   expect(fs.readdirSync(there).filter((n) => n.startsWith(".bt-upload"))).toEqual([]);
+});
+
+test("a question the server does not answer can be given up; the next drop works", async ({ page }) => {
+  // (PR #228, review.)
+  await opened(page);
+  let hang = true;
+  await page.route("**/upload-check*", async (route) => { if (hang) return; await route.continue(); }); // (never answered while `hang`)
+  await drop(page, [{ name: "a.txt", text: "a" }]);
+  await expect(page.locator("#dropbar")).toBeVisible();
+  await expect(page.locator("#droptext")).toHaveText("Asking the server where the files go…");
+  await page.locator("#dropcancel").click();
+  await expect(page.locator("#prognote")).toHaveText("Nothing was uploaded: cancelled.");
+  await expect(page.locator("#dropbar")).toBeHidden();
+  expect(inDir()).toEqual([]);
+  // Not stuck: the next drop is taken.
+  hang = false;
+  await drop(page, [{ name: "a.txt", text: "a" }]);
+  await expect(page.locator("#prognote")).toHaveText(/^Uploaded 1 file to .*work here\.$/, { timeout: 20000 });
+  expect(inDir()).toEqual(["a.txt"]);
+});
+
+test("a tab that went to another directory after the question gets nothing written there", async ({ page }) => {
+  // (PR #228, review.) The answer to "replace?" is for the directory that was shown.
+  const info = await opened(page);
+  fs.mkdirSync(path.join(there, "sub"));
+  fs.writeFileSync(path.join(there, "a.txt"), "old a");
+  fs.writeFileSync(path.join(there, "sub", "a.txt"), "old sub a");
+  await drop(page, [{ name: "a.txt", text: "new a" }]);
+  await expect(page.locator("#dropdlg")).toBeVisible();
+  // The program moves on while the question is shown.
+  await page.evaluate(() => sendInput("d"));
+  await expect.poll(async () => ((await sessions()).find((s) => s.id === info.id) || {}).cwd || "", { timeout: 20000 }).toMatch(/sub$/);
+  await page.locator("#dropreplace").click();
+  await expect(page.locator("#prognote")).toHaveText("Nothing was uploaded: a.txt (the tab is in another directory now: drop it again).", { timeout: 20000 });
+  expect([fs.readFileSync(path.join(there, "a.txt"), "utf8"), fs.readFileSync(path.join(there, "sub", "a.txt"), "utf8")]).toEqual(["old a", "old sub a"]);
 });

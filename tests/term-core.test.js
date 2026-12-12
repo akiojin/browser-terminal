@@ -3202,6 +3202,8 @@ else {
   eq(h.uploadSaid(0, [{ name: "a", why: "exists" }, { name: "b", why: "name" }, { name: "c", why: "cancelled" }, { name: "d", why: "directory" }, { name: "e", why: "no-directory" }, { name: "f", why: "failed" }, { name: "g", why: "whatever" }], "/w"),
      "Nothing was uploaded: a (already there), b (its name cannot be used here), c (cancelled), d (a folder of that name is there), e (the directory is gone), and 2 more.", "upload: nothing went; the reasons, five at the most");
   eq(h.uploadSaid(0, [], "/w"), "Nothing was uploaded.", "upload: nothing to send");
+  // (PR #228, review.) The tab went to another directory between the question and the upload.
+  eq(h.uploadSaid(1, [{ name: "b.txt", why: "moved" }], "/w"), "Uploaded 1 file to /w. Not uploaded: b.txt (the tab is in another directory now: drop it again).", "upload: the directory changed meanwhile");
   eq(h.uploadProgress(2, 5, "a.bin", 0.337), "Uploading 2 of 5: a.bin (33%)", "upload: how far it is");
   eq(h.uploadProgress(1, 1, "a.bin", 1), "Uploading a.bin (100%)", "upload: one file");
 }
