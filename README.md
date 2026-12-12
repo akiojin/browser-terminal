@@ -157,6 +157,8 @@ The look of the page is a setting of the browser, not of the server: the **Setti
 
 A tab shows the title the program in it gives its terminal (OSC 0 / 2: what `ssh`, `vim` or a shell's prompt set) — after its number while the tab has no name of its own, and in its tooltip always. The number and a name you give are never replaced by it.
 
+To type into several tabs at once, right-click each tab and choose *Type into this tab too* (or right-click a group's label: *Type into all tabs of the group*). While one of the marked tabs is shown, what you type, paste or send with **Ctrl-C** / **Ctrl-D** goes to all of them; a bar above the terminal says which (*Typing into 3 tabs: …*) and **Stop** ends it. In a tab that is not marked, you type into that tab alone. The marks are this page's and are gone when it is opened again. Keys are encoded for the program in the tab that is shown.
+
 Closing a tab in which a program is still running asks first (*A program is running in …*); a tab whose shell is waiting at its prompt closes at once, as before. Either way, what the tab printed is kept under **Past sessions**.
 
 Drop files on the terminal to upload them into the directory the tab is in (the one in the header). A file that is there already is replaced only if you say so; folders are not sent; a file can be up to 1 GiB. Nothing is typed into the terminal.

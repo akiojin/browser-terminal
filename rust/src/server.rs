@@ -1465,6 +1465,9 @@ async fn at(deadline: Option<tokio::time::Instant>) {
 #[derive(Debug, PartialEq)]
 enum ClientFrame {
     Input(Vec<u8>),
+    /// Input that goes to the connection's session and, the same bytes,
+    /// to the other sessions it names (BT-006 FR-11, item 17).
+    InputAlso { data: Vec<u8>, also: Vec<String> },
     Resize { cols: u16, rows: u16 },
     /// The page has every frame up to this number (FR-26).
     Ack(u64),
@@ -1472,6 +1475,9 @@ enum ClientFrame {
     /// input without a string, resize with unusable numbers).
     Ignored,
 }
+
+/// How many other sessions one input can name.
+const CAST_MAX: usize = 32;
 
 /// `Number(value)` for the values a resize can carry.
 fn js_number(v: Option<&Value>) -> Option<f64> {
@@ -1491,7 +1497,21 @@ fn parse_text_frame(text: &str) -> ClientFrame {
             if let Some(kind) = ctrl.get("type").and_then(Value::as_str) {
                 return match kind {
                     "input" => match ctrl.get("data").and_then(Value::as_str) {
-                        Some(data) => ClientFrame::Input(data.as_bytes().to_vec()),
+                        Some(data) => {
+                            // "also": ids of other sessions, each once, CAST_MAX at the most.
+                            let mut also: Vec<String> = Vec::new();
+                            for id in ctrl.get("also").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                                if !id.is_empty() && also.len() < CAST_MAX && !also.iter().any(|a| a == id) {
+                                    also.push(id.to_string());
+                                }
+                            }
+                            let data = data.as_bytes().to_vec();
+                            if also.is_empty() {
+                                ClientFrame::Input(data)
+                            } else {
+                                ClientFrame::InputAlso { data, also }
+                            }
+                        }
                         None => ClientFrame::Ignored,
                     },
                     "resize" => {
@@ -1687,9 +1707,23 @@ async fn serve_socket(
                         ClientFrame::Input(data) => {
                             if let Some(audit) = &audit {
                                 // `data` is the frame's text (or its "data" string): valid UTF-8.
-                                for line in typed.feed(&String::from_utf8_lossy(&data)) {
-                                    audit.record(&attached.name, "ws", &line);
+                                // (A line of which a part went to other sessions too says so.)
+                                for (line, cast) in typed.feed_cast(&String::from_utf8_lossy(&data), false) {
+                                    audit.record(&attached.name, if cast { "ws-cast" } else { "ws" }, &line);
                                 }
+                            }
+                            coordinator.input(attached.session.clone(), data)
+                        }
+                        // The same to the sessions it names (one that is
+                        // not there, or whose shell has ended, takes none).
+                        ClientFrame::InputAlso { data, also } => {
+                            if let Some(audit) = &audit {
+                                for (line, _) in typed.feed_cast(&String::from_utf8_lossy(&data), true) {
+                                    audit.record(&attached.name, "ws-cast", &line);
+                                }
+                            }
+                            for id in also.into_iter().filter(|id| *id != attached.session) {
+                                coordinator.input(id, data.clone());
                             }
                             coordinator.input(attached.session.clone(), data)
                         }
@@ -2451,6 +2485,31 @@ mod tests {
         assert_eq!(since_param(Some("nan")), 0.0);
         assert_eq!(since_param(Some("inf")), 0.0);
         assert_eq!(since_param(Some("Infinity")), f64::INFINITY);
+    }
+
+    #[test]
+    fn input_can_name_other_sessions_that_get_it_too() {
+        let also = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_text_frame(r#"{"type":"input","data":"ls\r","also":["b","c"]}"#),
+            ClientFrame::InputAlso { data: b"ls\r".to_vec(), also: also(&["b", "c"]) }
+        );
+        // Named once each; what is no id is left out; none left: plain input.
+        assert_eq!(
+            parse_text_frame(r#"{"type":"input","data":"x","also":["b",5,"","b",null,"c"]}"#),
+            ClientFrame::InputAlso { data: b"x".to_vec(), also: also(&["b", "c"]) }
+        );
+        for plain in [r#"{"type":"input","data":"x","also":[]}"#, r#"{"type":"input","data":"x","also":"b"}"#, r#"{"type":"input","data":"x","also":[7]}"#] {
+            assert_eq!(parse_text_frame(plain), ClientFrame::Input(b"x".to_vec()), "{plain}");
+        }
+        // No more than CAST_MAX others.
+        let many: Vec<String> = (0..CAST_MAX + 9).map(|i| format!("\"s{i}\"")).collect();
+        match parse_text_frame(&format!(r#"{{"type":"input","data":"x","also":[{}]}}"#, many.join(","))) {
+            ClientFrame::InputAlso { also, .. } => assert_eq!((also.len(), also[0].as_str()), (CAST_MAX, "s0")),
+            other => panic!("{other:?}"),
+        }
+        // Without data it asks for nothing, whoever is named.
+        assert_eq!(parse_text_frame(r#"{"type":"input","also":["b"]}"#), ClientFrame::Ignored);
     }
 
     #[test]

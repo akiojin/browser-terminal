@@ -392,6 +392,10 @@ struct Hello<'a> {
     /// meanwhile (Issue #140, decision 1): what leaves memory now cannot
     /// be asked for later.
     history_stopped: bool,
+    /// Input on this connection can name other sessions that get it too
+    /// (BT-006 FR-11, item 17): a page shows what needs it only to a server that
+    /// says so.
+    cast: bool,
 }
 
 /// To every page, when histories stop being kept whole and when they
@@ -1713,6 +1717,7 @@ impl Core {
             replay_from,
             history_from,
             history_stopped,
+            cast: true,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -3046,7 +3051,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true}}"#
             )
         );
         assert_eq!(id.len(), 8);
