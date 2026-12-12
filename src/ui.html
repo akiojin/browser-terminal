@@ -270,6 +270,9 @@
   #tabs.dragging .tab:hover { background: var(--tab-sunk); color: var(--muted); }
   #tabs.dragging .tab.active:hover { background: var(--panel); color: var(--text); }
   .tab.moving { opacity: 0.45; }
+  /* Lifted by a long press of a finger (BT-009 FR-19): it can be dragged, or let go for its menu. */
+  .tab.lifted, .tgroup.lifted { outline: 2px solid var(--accent); outline-offset: -2px; transform: translateY(-2px); }
+  #tabs { -webkit-touch-callout: none; }
   #tabmark { position: fixed; z-index: 30; width: 3px; margin-left: -1.5px; border-radius: 2px;
              background: var(--accent); pointer-events: none; }
   #tabmark[hidden] { display: none; }
@@ -390,7 +393,8 @@
   .prow .pdelete { color: var(--err-text); border-color: var(--err-border); }
   .prow .pdelete:hover, .prow .pdelete.armed { background: var(--danger-soft); border-color: var(--danger-soft-border); color: var(--err-text); }
   .pempty { color: var(--muted); padding: 14px 2px; }
-  #termwrap { position: relative; flex: 1; overflow: hidden; background: var(--bg); cursor: text; }
+  /* (A finger: one scrolls the terminal — BT-009 FR-41; two zoom, as the browser has it.) */
+  #termwrap { position: relative; flex: 1; overflow: hidden; background: var(--bg); cursor: text; touch-action: pinch-zoom; }
   /* Two panes side by side (BT-009 FR-33): the terminal of this page on the
      left; on the right this same page once more, in a frame, as a pane —
      its header is not shown — on another session. */
@@ -3710,6 +3714,48 @@ function selHtml(lines, look) {
   });
   while (rows.length && rows[rows.length - 1] === "") rows.pop();
   return '<pre style="font-family:' + selEsc(look.font) + ";white-space:pre;background-color:" + selEsc(look.bg) + ";color:" + selEsc(look.fg) + ';padding:0.5em 0.6em;margin:0;">' + rows.join("\n") + "</pre>";
+}
+// --- Fingers (Issue #194; BT-009 FR-41, FR-19, FR-20) ----------------------
+// A finger on the terminal scrolls it once it went 8 px up or down (and
+// further that way than sideways); before that it may still be a tap.
+var TOUCH_SCROLL_PX = 8;
+function touchScrolls(dx, dy) { return Math.abs(dy) >= TOUCH_SCROLL_PX && Math.abs(dy) > Math.abs(dx); }
+// The speed a finger left with, in px / ms (down: positive), from where it
+// was when (`samples`: { t, y }, oldest first) — over its last 100 ms. A
+// finger that rested before it left (`now`: when it left), or hardly
+// moved, left with none. No faster than 6 px / ms.
+function touchSpeed(samples, now) {
+  if (!samples || samples.length < 2) return 0;
+  const last = samples[samples.length - 1];
+  if (now - last.t > 80) return 0;
+  let first = last;
+  for (let i = samples.length - 2; i >= 0 && last.t - samples[i].t <= 100; i--) first = samples[i];
+  const dt = last.t - first.t;
+  if (dt <= 0) return 0;
+  const v = (last.y - first.y) / dt;
+  return Math.abs(v) < 0.1 ? 0 : Math.max(-6, Math.min(6, v));
+}
+// The glide after the finger left: what `ms` more of it are → { px: how
+// far it goes in them, v: the speed after them }. It slows evenly (to a
+// 1/e in 325 ms) and is over (v: 0) under 0.05 px / ms.
+function touchGlide(v, ms) {
+  if (!v) return { px: 0, v: 0 };
+  const k = Math.exp(-ms / 325);
+  const after = v * k;
+  return { px: v * 325 * (1 - k), v: Math.abs(after) < 0.05 ? 0 : after };
+}
+// A finger on a tab (or the label of a group). `moved`: how far it went
+// from where it came down (px); `heldMs`: for how long it is down;
+// `lifted`: the tab was lifted already. → "wait": nothing yet (let go
+// now, it is a tap); "scroll": it moved before the tab was lifted — the row
+// of tabs scrolls, and the tab is not lifted any more; "lift": 0.5 s
+// without moving — the tab is lifted; "hold": lifted, not moved (let go
+// now, its menu opens); "drag": lifted and moved 6 px — it is dragged.
+var TOUCH_HOLD_MS = 500, TOUCH_SLOP_PX = 10, TOUCH_DRAG_PX = 6;
+function touchTabPress(moved, heldMs, lifted) {
+  if (lifted) return moved >= TOUCH_DRAG_PX ? "drag" : "hold";
+  if (moved > TOUCH_SLOP_PX) return "scroll";
+  return heldMs >= TOUCH_HOLD_MS ? "lift" : "wait";
 }
 // The two switches of the settings (Copy on select, Copy with colours): off unless stored "on".
 function selOnFrom(stored) { return stored === "on"; }
@@ -7186,41 +7232,111 @@ for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
 for (const type of ["mousedown", "click", "dblclick"]) {
   sbtrack.addEventListener(type, (e) => { e.preventDefault(); e.stopPropagation(); });
 }
-termwrap.addEventListener("wheel", (e) => {
-  e.preventDefault();
+// Scrolls by `px` (down: positive), for the wheel and for a finger (`e`:
+// the event, for where it is). → false: the history was at its end that
+// way already, nothing moved.
+function scrollByPx(px, e, forApp) {
   // When the app has mouse reporting on (full-screen TUIs such as Codex),
   // the alt screen accumulates no local scrollback, so local scrolling is a
   // no-op. Forward the wheel to the app instead, like other terminals do.
   // (Presses and moves go the same way: see the mouse reports above.)
-  if (!e.shiftKey && term.mouseModes.size > 0) {
+  if (forApp) {
     const now = performance.now();
     const gestureStart = now - lastWheelAt > WHEEL_GESTURE_IDLE_MS;
     lastWheelAt = now;
-    wheelAcc += e.deltaMode === 1 ? e.deltaY * lineH
-              : e.deltaMode === 2 ? e.deltaY * lineH * term.rows
-              : e.deltaY;
+    wheelAcc += px;
     const cell = pointerCell(e);
     wheelCol = cell.col; wheelRow = cell.row;
     const plan = planWheelSend(wheelAcc, lineH, WHEEL_EVENT_CAP, gestureStart);
     wheelAcc = plan.restPx;
     if (plan.steps !== 0) sendWheelSteps(plan.steps);
     scheduleWheelDrain();
-    return;
+    return true;
   }
   // Local scrollback: accumulate sub-line deltas across events too —
   // rounding each event on its own threw gentle trackpad scrolls away.
-  localWheelAcc += e.deltaMode === 1 ? e.deltaY * lineH
-                 : e.deltaMode === 2 ? e.deltaY * lineH * term.rows
-                 : e.deltaY;
+  localWheelAcc += px;
   const lines = Math.trunc(localWheelAcc / lineH);
-  if (lines !== 0) {
-    localWheelAcc -= lines * lineH;
-    if (lines < 0 && viewOffset >= term.scrollback.length) olderAsked = true; // up, at the first line: the band, if there is older history
-    else if (lines > 0) olderAsked = false;
-    viewOffset = Math.max(0, Math.min(term.scrollback.length, viewOffset - lines));
-    requestRender();
-  }
+  if (lines === 0) return true;
+  localWheelAcc -= lines * lineH;
+  if (lines < 0 && viewOffset >= term.scrollback.length) olderAsked = true; // up, at the first line: the band, if there is older history
+  else if (lines > 0) olderAsked = false;
+  const was = viewOffset;
+  viewOffset = Math.max(0, Math.min(term.scrollback.length, viewOffset - lines));
+  requestRender();
+  return viewOffset !== was;
+}
+termwrap.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  touchGlideStop();
+  scrollByPx(e.deltaMode === 1 ? e.deltaY * lineH : e.deltaMode === 2 ? e.deltaY * lineH * term.rows : e.deltaY, e, !e.shiftKey && term.mouseModes.size > 0);
 }, { passive: false });
+
+// --- A finger on the terminal (Issue #194; BT-009 FR-41) -----------------------
+// One finger that goes up or down scrolls, as the wheel does: the history
+// here — or, while the program takes the mouse, the program (as wheel
+// reports: a full-screen program has no history here to scroll). Let go
+// while moving, the history glides on and comes to rest. A tap, a long
+// press (the browser's selection) and two fingers (the browser's zoom) are
+// what they were.
+let touchScroll = null;   // the finger that is down: { id, x0, y0, y, on, samples, e }
+let touchGlideFrame = 0;  // the glide after it left
+const touchDown = new Set();
+function touchGlideStop() {
+  if (touchGlideFrame) { cancelAnimationFrame(touchGlideFrame); touchGlideFrame = 0; }
+}
+function touchGlideFrom(v, e) {
+  touchGlideStop();
+  if (!v) return;
+  let at = performance.now();
+  const frame = (now) => {
+    touchGlideFrame = 0;
+    const g = touchGlide(v, Math.max(0, Math.min(64, now - at)));
+    at = now;
+    v = g.v;
+    // (The finger went down: the text follows it — the view goes up the history.)
+    if (!scrollByPx(-g.px, e, false) || v === 0 || term.mouseModes.size > 0) return;
+    touchGlideFrame = requestAnimationFrame(frame);
+  };
+  touchGlideFrame = requestAnimationFrame(frame);
+}
+termwrap.addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "touch") return;
+  touchGlideStop();
+  touchDown.add(e.pointerId);
+  // (A second finger: the two are the browser's.)
+  if (touchDown.size > 1) { touchScroll = null; return; }
+  if (e.target !== termwrap && !e.target.closest("#term")) return; // (the search bar, the scroll bar, a band: their own)
+  touchScroll = { id: e.pointerId, x0: e.clientX, y0: e.clientY, y: e.clientY, on: false, samples: [{ t: e.timeStamp, y: e.clientY }] };
+});
+termwrap.addEventListener("pointermove", (e) => {
+  if (!touchScroll || e.pointerId !== touchScroll.id) return;
+  if (!touchScroll.on) {
+    if (!touchScrolls(e.clientX - touchScroll.x0, e.clientY - touchScroll.y0)) return;
+    // (A selection that the browser began under the finger is being drawn out: not a scroll.)
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) { touchScroll = null; return; }
+    touchScroll.on = true;
+    localWheelAcc = 0;
+  }
+  e.preventDefault();
+  const dy = e.clientY - touchScroll.y;
+  touchScroll.y = e.clientY;
+  touchScroll.samples.push({ t: e.timeStamp, y: e.clientY });
+  if (touchScroll.samples.length > 32) touchScroll.samples.splice(0, 16);
+  scrollByPx(-dy, e, term.mouseModes.size > 0);
+});
+function touchEnd(e, glide) {
+  touchDown.delete(e.pointerId);
+  if (!touchScroll || e.pointerId !== touchScroll.id) return;
+  const was = touchScroll;
+  touchScroll = null;
+  if (was.on && glide && term.mouseModes.size === 0) touchGlideFrom(touchSpeed(was.samples, e.timeStamp), e);
+}
+termwrap.addEventListener("pointerup", (e) => { if (e.pointerType === "touch") touchEnd(e, true); });
+termwrap.addEventListener("pointercancel", (e) => { if (e.pointerType === "touch") touchEnd(e, false); });
+// (Typing, or another tab: the glide is over.)
+window.addEventListener("keydown", touchGlideStop, true);
 
 // --- Session tabs (Issue #72) ----------------------------------------------------
 // One tab per open session; the active tab is the attached session, and
@@ -7778,7 +7894,7 @@ function tabDragEnd() {
   if (tabDragFrame) { cancelAnimationFrame(tabDragFrame); tabDragFrame = 0; }
   tabMark.hidden = true;
   tabsEl.classList.remove("dragging");
-  for (const el of tabsEl.querySelectorAll(".moving")) el.classList.remove("moving");
+  for (const el of tabsEl.querySelectorAll(".moving, .lifted")) el.classList.remove("moving", "lifted");
   if (tabDrag && tabDrag.active) {
     try { tabsEl.releasePointerCapture(tabDrag.pointer); } catch (e) { /* not held */ }
   }
@@ -7798,9 +7914,41 @@ function tabsRebuiltUnderDrag() {
   const gone = tabDrag.group ? !groupById(tabDrag.group) : !sessionList.some((s) => s.id === tabDrag.id) || closingTabs.has(tabDrag.id);
   if (gone) { tabDragGiveUp(); return; }
   if (tabDrag.active) tabDragPlace();
+  else if (tabDrag.touch) { const held = tabTouchHeld(); if (held) held.classList.add("lifted"); } // (the tab was built again: it is still lifted)
+}
+// A finger (Issue #194): a swipe scrolls the row of tabs, so a drag begins
+// with a long press — 0.5 s on a tab (or the label of a group) lifts it.
+// Moved from there, it is dragged as with the mouse; let go where it is,
+// its menu opens (the one of the right button).
+let tabTouch = null; // the finger that is down on a tab and has not lifted it yet: { id, group, pointer, x0, y0, x, y, timer }
+let tabTouchDone = false; // the finger that held a lifted tab has just left
+function tabTouchEnd() {
+  if (!tabTouch) return;
+  clearTimeout(tabTouch.timer);
+  tabTouch = null;
+}
+function tabTouchHeld() { return tabDrag.group ? chipElement(tabDrag.group) : tabElement(tabDrag.id); }
+function tabTouchLift() {
+  const touch = tabTouch;
+  tabTouch = null;
+  if (!touch || tabDrag || tabMoveOff || renaming || groupRename) return;
+  tabDrag = { id: touch.id, group: touch.group, pointer: touch.pointer, x0: touch.x, y0: touch.y, x: touch.x, active: false, over: false, before: null, into: null, touch: true };
+  const held = tabTouchHeld();
+  if (!held || (touch.id && closingTabs.has(touch.id))) { tabDrag = null; return; }
+  held.classList.add("lifted");
+  if (navigator.vibrate) { try { navigator.vibrate(12); } catch (e) { /* not allowed here */ } }
 }
 tabsEl.addEventListener("pointerdown", (ev) => {
-  if (ev.button !== 0 || ev.pointerType === "touch" || tabDrag || tabMoveOff || renaming || groupRename) return;
+  if (ev.pointerType === "touch") {
+    tabTouchEnd();
+    if (!ev.isPrimary || tabDrag || tabMoveOff || renaming || groupRename) return;
+    const chip = ev.target.closest(".tgroup");
+    const tab = chip ? null : ev.target.closest(".tab");
+    if (!chip && (!tab || ev.target.closest(".tclose") || closingTabs.has(tab.dataset.id))) return;
+    tabTouch = { id: tab ? tab.dataset.id : null, group: chip ? chip.dataset.group : null, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, y: ev.clientY, timer: setTimeout(tabTouchLift, TOUCH_HOLD_MS) };
+    return;
+  }
+  if (ev.button !== 0 || tabDrag || tabMoveOff || renaming || groupRename) return;
   // The label of a group: the group is dragged, all of it.
   const chip = ev.target.closest(".tgroup");
   if (chip) {
@@ -7812,10 +7960,16 @@ tabsEl.addEventListener("pointerdown", (ev) => {
   tabDrag = { id: tab.dataset.id, group: null, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, active: false, over: false, before: null, into: null };
 });
 window.addEventListener("pointermove", (ev) => {
+  if (tabTouch && ev.pointerId === tabTouch.pointer) {
+    // Not lifted yet: where the finger is — and, gone too far, it scrolls the row.
+    tabTouch.x = ev.clientX; tabTouch.y = ev.clientY;
+    if (touchTabPress(Math.hypot(ev.clientX - tabTouch.x0, ev.clientY - tabTouch.y0), 0, false) === "scroll") tabTouchEnd();
+    return;
+  }
   if (!tabDrag || tabDrag.over || ev.pointerId !== tabDrag.pointer) return;
   tabDrag.x = ev.clientX;
   if (!tabDrag.active) {
-    if (Math.abs(ev.clientX - tabDrag.x0) < TAB_DRAG_PX) return;
+    if (tabDrag.touch ? touchTabPress(Math.hypot(ev.clientX - tabDrag.x0, ev.clientY - tabDrag.y0), TOUCH_HOLD_MS, true) !== "drag" : Math.abs(ev.clientX - tabDrag.x0) < TAB_DRAG_PX) return;
     const held = tabDrag.group ? chipElement(tabDrag.group) : tabElement(tabDrag.id);
     if (renaming || groupRename || !held) { tabDrag = null; return; }
     tabDrag.active = true;
@@ -7823,6 +7977,7 @@ window.addEventListener("pointermove", (ev) => {
     // From here on the moves come here wherever the pointer is.
     try { tabsEl.setPointerCapture(tabDrag.pointer); } catch (e) { /* the pointer is gone */ }
     tabsEl.classList.add("dragging");
+    held.classList.remove("lifted");
     held.classList.add("moving");
     if (tabDrag.group) {
       for (const el of tabsEl.querySelectorAll(".tab")) if (el.dataset.group === tabDrag.group) el.classList.add("moving");
@@ -7833,8 +7988,20 @@ window.addEventListener("pointermove", (ev) => {
   tabDragPlace();
 });
 window.addEventListener("pointerup", (ev) => {
+  if (tabTouch && ev.pointerId === tabTouch.pointer) tabTouchEnd(); // (a tap: the click event does the rest)
   if (!tabDrag || ev.pointerId !== tabDrag.pointer) return;
   const drag = tabDrag;
+  if (drag.touch) tabTouchDone = true;
+  if (drag.touch && !drag.active && !drag.over) {
+    // Lifted, and let go where it was: its menu — and no click on it.
+    const held = tabTouchHeld();
+    tabDragEnd();
+    tabDrag = null;
+    tabClickVoid = true;
+    setTimeout(() => { tabClickVoid = false; }, 0);
+    if (held) tabMenuFor(held, ev.clientX, ev.clientY);
+    return;
+  }
   tabDrag = null;
   if (!drag.active && !drag.over) return; // a click: the click event does the rest
   // The click that follows this (the button went down and up in the
@@ -7852,11 +8019,23 @@ window.addEventListener("pointerup", (ev) => {
   else moveTab(drag.id, drag.before, drag.into);
 });
 window.addEventListener("pointercancel", (ev) => {
+  if (tabTouch && ev.pointerId === tabTouch.pointer) tabTouchEnd(); // (the browser took the finger: it scrolls the row)
   if (!tabDrag || ev.pointerId !== tabDrag.pointer) return;
   tabDragEnd();
   tabDrag = null;
 });
-window.addEventListener("blur", () => { if (tabDrag) { tabDragEnd(); tabDrag = null; } });
+window.addEventListener("blur", () => { tabTouchEnd(); if (tabDrag) { tabDragEnd(); tabDrag = null; } });
+// A lifted tab is the page's: the browser does not scroll the row under
+// the finger that holds it, and does not show its own menu for the press.
+tabsEl.addEventListener("touchmove", (ev) => { if (tabDrag && tabDrag.touch && ev.cancelable) ev.preventDefault(); }, { passive: false });
+// The press of a lifted tab is over: what the browser makes of a finger
+// that leaves (a click, the focus to what was under it) is not made of it
+// — the menu that opened keeps the focus.
+window.addEventListener("touchend", (ev) => {
+  if (!tabTouchDone) return;
+  tabTouchDone = false;
+  if (ev.cancelable) ev.preventDefault();
+}, { passive: false, capture: true });
 window.addEventListener("keydown", (ev) => {
   // Esc gives a drag up, and is nobody else's key while one is under way.
   if (ev.key !== "Escape" || !tabDrag || !tabDrag.active) return;
@@ -8200,6 +8379,8 @@ function tabMenuFor(el, x, y) {
 tabsEl.addEventListener("contextmenu", (ev) => {
   const el = ev.target.closest(".tab, .tgroup");
   if (!el || ev.target.closest("input")) return;
+  // (A long press with a finger: the page's own — the menu opens when the finger lets go.)
+  if (tabTouch || (tabDrag && tabDrag.touch)) { ev.preventDefault(); return; }
   // (By keyboard the event has no place of its own: under the tab.)
   const box = el.getBoundingClientRect();
   const inside = ev.clientX >= box.left && ev.clientX <= box.right && ev.clientY >= box.top && ev.clientY <= box.bottom;
