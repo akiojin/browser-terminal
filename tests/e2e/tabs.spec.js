@@ -3,9 +3,8 @@
 //  - going back to a tab shows its screen at once, as it was left, and the
 //    screen is never emptied and built again on the page;
 //  - what the session printed meanwhile is there after the switch;
-//  - the tabs look like tabs (the active one is one surface with the panel
-//    under the tab row, the others are sunk);
-//  - a click on the active tab renames the session in the tab itself.
+//  - the tabs look like tabs (the active one is raised, the others are sunk);
+//  - a double-click on the active tab renames the session in the tab itself.
 const { test, expect } = require("@playwright/test");
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -212,7 +211,7 @@ test("the screens of several tabs stay apart through repeated switches", async (
   }
 });
 
-test("the tabs look like tabs: the active one joins the panel below, the others are sunk", async ({ page }) => {
+test("the tabs look like tabs: the active one is raised, the others are sunk", async ({ page }) => {
   await open(page);
   await openSecond(page, 1);
   await openSecond(page, 2);
@@ -223,31 +222,30 @@ test("the tabs look like tabs: the active one joins the panel below, the others 
     const active = document.querySelector("#tabs .tab.active");
     const other = document.querySelector("#tabs .tab:not(.active)");
     const row = document.querySelector(".hrow.tabrow");
-    const panel = document.querySelector(".hrow.keys");
+    const actions = document.querySelector("#actions");
     return {
       activeBg: css(active).backgroundColor,
       panelBg: css(document.querySelector("header")).backgroundColor,
-      panelRowBg: css(panel).backgroundColor,
+      actionTop: actions.getBoundingClientRect().top,
       rowLight: light(css(row).backgroundColor),
       otherLight: light(css(other).backgroundColor),
       activeLight: light(css(active).backgroundColor),
       activeBottom: active.getBoundingClientRect().bottom,
       otherBottom: other.getBoundingClientRect().bottom,
       rowBottom: row.getBoundingClientRect().bottom,
-      panelTop: panel.getBoundingClientRect().top,
+      rowTop: row.getBoundingClientRect().top,
       activeBorderBottom: css(active).borderBottomWidth,
       activeRadius: [css(active).borderTopLeftRadius, css(active).borderBottomLeftRadius],
       otherShadow: css(other).boxShadow,
       activeShadow: css(active).boxShadow,
     };
   });
-  // One surface with the panel under the tab row: same colour, no edge
-  // between them, and the tab reaches the panel.
+  // Tabs and actions share a row. The active tab uses the panel colour.
   expect(look.activeBg).toBe(look.panelBg);
-  expect(["rgba(0, 0, 0, 0)", look.panelBg]).toContain(look.panelRowBg);
+  expect(look.actionTop).toBeGreaterThanOrEqual(look.rowTop);
   expect(look.activeBorderBottom).toBe("0px");
   expect(Math.abs(look.activeBottom - look.rowBottom)).toBeLessThan(0.6);
-  expect(Math.abs(look.rowBottom - look.panelTop)).toBeLessThan(0.6);
+  expect(look.actionTop).toBeLessThan(look.rowBottom);
   // A tab, not a button: round at the top only.
   expect(parseFloat(look.activeRadius[0])).toBeGreaterThan(0);
   expect(parseFloat(look.activeRadius[1])).toBe(0);
@@ -262,7 +260,7 @@ test("the tabs look like tabs: the active one joins the panel below, the others 
   await page.locator("header").screenshot({ path: test.info().outputPath("tabs-header.png") });
 });
 
-test("a click on the active tab renames the session in the tab itself", async ({ page }) => {
+test("a double-click on the active tab renames the session in the tab itself", async ({ page }) => {
   await open(page);
   await openSecond(page, 1);
   const active = page.locator("#tabs .tab.active");
@@ -274,8 +272,10 @@ test("a click on the active tab renames the session in the tab itself", async ({
   await expect(input).toBeHidden();
   await expect(page.locator("#tabs .tab").first()).toHaveClass(/active/);
 
-  // A click on the active tab: the input is in that tab, in place of the name.
   await active.click();
+  await expect(input).toBeHidden();
+  // A double-click on the active tab: the input is in that tab, in place of the name.
+  await active.dblclick();
   await expect(active.locator("#renameinput")).toBeVisible();
   await expect(input).toBeFocused();
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
@@ -290,7 +290,7 @@ test("a click on the active tab renames the session in the tab itself", async ({
   await expect(page.locator("#ime")).toBeFocused();
 
   // Escape leaves the name as it was.
-  await active.click();
+  await active.dblclick();
   await expect(input).toBeFocused();
   await page.keyboard.type("thrown away");
   await page.keyboard.press("Escape");
@@ -342,7 +342,7 @@ test("a tab shows its shell number beside its name, also after a rename and afte
   const active = page.locator("#tabs .tab.active");
   const activeNumber = await active.locator(".tnum").innerText();
   const long = "bt Mac tray work — a name that is much longer than any tab";
-  await active.click();
+  await active.dblclick();
   await expect(page.locator("#renameinput")).toBeFocused();
   // While the name is being typed the number is still there.
   await whole(active);
@@ -375,4 +375,89 @@ test("there is no Rename button: the name is changed in the tab", async ({ page 
   await expect(page.locator("#rename")).toHaveCount(0);
   await expect(page.getByRole("button", { name: /rename/i })).toHaveCount(0);
   expect(await page.locator("header").innerText()).not.toMatch(/Rename/);
+});
+
+test("the header folds actions in order and remembers a drag across reloads", async ({ page }) => {
+  await open(page);
+  await expect(page.locator("#cwd, #chip")).toHaveCount(0);
+  const ids = ["split", "find", "alltabs", "paste", "settings"];
+  const visible = () => page.locator("#actions button:visible").evaluateAll(bs => bs.map(b => b.id).sort());
+  for (const id of [...ids, "more"]) {
+    const button = page.locator("#" + id);
+    await expect(button.locator("svg")).toBeVisible();
+    await expect(button).toHaveAttribute("aria-label", /.+/);
+    await expect(button).toHaveAttribute("title", /.+/);
+  }
+  for (let i = 0; i <= ids.length; i++) {
+    await page.setViewportSize({ width: 530 - 34 * i, height: 640 });
+    await expect.poll(visible).toEqual([...ids.slice(i), "more"].sort());
+  }
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.locator("#more").click();
+  for (const id of ids) await expect(page.locator('[data-action="' + id + '"]')).toBeVisible();
+  await expect(page.locator("#moremenu h3")).toHaveText(["Session", "Send", "Clipboard", "View"]);
+  await expect(page.locator("#copyhistory + #downloadhistory")).toHaveCount(1);
+  await expect(page.locator('[data-action="split"]')).toBeDisabled();
+  await expect(page.locator('[data-action="split"]')).toHaveAttribute("data-reason", "open a second tab");
+  await page.locator('[data-action="find"]').click();
+  await expect(page.locator("#findq")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await page.locator("#more").click();
+  await page.locator('[data-action="settings"]').click();
+  await expect(page.locator("#setpanel")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#ime")).toBeFocused();
+  await page.setViewportSize({ width: 1100, height: 640 });
+  await expect(page.locator("#split")).toBeVisible();
+  const box = await page.locator("#headersep").boundingBox();
+  await page.mouse.move(box.x + 5, box.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 65, box.y + 8);
+  await page.mouse.up();
+  await expect.poll(visible).toEqual(["alltabs", "more", "paste", "settings"]);
+  await page.goto(`${base}/?token=${TOKEN}&session=${(await sessions())[0].id}`);
+  await expect.poll(visible).toEqual(["alltabs", "more", "paste", "settings"]);
+  await page.locator("#headersep").dblclick();
+  await expect(page.locator("#split")).toBeVisible();
+});
+
+test("overflow lists all sessions and keeps the chosen one in the strip", async ({ page }) => {
+  await open(page);
+  for (let n = 1; n < 4; n++) await openSecond(page, n);
+  const first = page.locator("#tabs .tab").first();
+  const id = await first.getAttribute("data-id");
+  await expect(page.locator("#overflow")).toBeHidden();
+  await page.setViewportSize({ width: 320, height: 600 });
+  await expect(page.locator("#overflow")).toBeVisible();
+  await expect(page.locator(".tab.active")).toBeInViewport({ ratio: 0.99 });
+  await page.locator("#overflow").click();
+  await expect(page.locator("#tabslist [role=option]")).toHaveCount(4);
+  await expect(page.locator("#pastsection")).toBeVisible();
+  await page.locator('#tabslist [data-id="' + id + '"]').click();
+  await expect(first).toHaveClass(/active/);
+  await expect(first).toBeInViewport({ ratio: 0.99 });
+  await expect(page.locator("#ime")).toBeFocused();
+});
+
+test("a server without past sessions keeps an ended tab and explains disabled commands", async ({ page }) => {
+  await page.route(/\/past-sessions(?:\?|$)/, route => route.fulfill({ status: 404 }));
+  await open(page);
+  // Model an older server that retains the tab after shell exit.
+  await page.evaluate(() => {
+    sessionList[0].alive = false;
+    setStatus("connected (exited)", true);
+    renderTabs();
+  });
+  await expect(page.locator(".tab.active .tstate")).toContainText("exited");
+  await page.locator("#more").click();
+  await expect(page.locator("#past")).toBeHidden();
+  for (const item of ["#ctrlc", "#ctrld", '[data-action="paste"]']) {
+    await expect(page.locator(item)).toBeDisabled();
+    await expect(page.locator(item)).toHaveAttribute("data-reason", "session ended");
+  }
+  await expect(page.locator("#copyscreen")).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await page.locator("#alltabs").click();
+  await expect(page.locator("#tabslist .pname")).toContainText("exited");
+  await expect(page.locator("#pastsection")).toBeHidden();
 });

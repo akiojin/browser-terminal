@@ -243,7 +243,8 @@ test("grouping touches no session: the shells are the ones they were and the pag
   const g = await group([a, c], "work");
   await expect(chip(page, g)).toBeVisible();
   await chip(page, g).click();
-  await expect(tab(page, a)).toHaveCount(0);
+  await expect(tab(page, a)).toHaveClass(/active/);
+  await expect(tab(page, c)).toHaveCount(0);
   await expect(chip(page, g), "the label says that the session on show is inside").toHaveClass(/holds-active/);
   await chip(page, g).click();
   await drag(page, chip(page, g), { x: (await along(tab(page, b), 1)).x + 30, y: (await along(tab(page, b), 1)).y });

@@ -206,7 +206,7 @@ test("a shell that ends takes its tab with it, and the page that was not looking
   // From the note to the past sessions, where it is.
   await page.locator("#tabnotepast").click();
   await expect(page.locator("#tabnote")).toBeHidden();
-  await expect(page.locator("#pastdlg")).toBeVisible();
+  await expect(page.locator("#tabsdlg")).toBeVisible();
   await expect(page.locator("#pastlist")).toContainText(name);
   await page.keyboard.press("Escape");
   // A tab the user closes is no news.

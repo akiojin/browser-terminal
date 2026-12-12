@@ -125,13 +125,13 @@ test("the history keys reach the program after tabs were chosen, opened, closed 
   await historyKeysArrive(page, "after another tab was closed");
 
   // Renamed in the tab, and a rename given up.
-  await first.click();
+  await first.dblclick();
   await expect(page.locator("#renameinput")).toBeFocused();
   await page.keyboard.type("keys");
   await page.keyboard.press("Enter");
   await expect(page.locator("#renameinput")).toBeHidden();
   await historyKeysArrive(page, "after a rename");
-  await first.click();
+  await first.dblclick();
   await expect(page.locator("#renameinput")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.locator("#renameinput")).toBeHidden();
@@ -140,6 +140,7 @@ test("the history keys reach the program after tabs were chosen, opened, closed 
 
 test("the history keys reach the program after header buttons, a selection and a scroll", async ({ page }) => {
   await openWithReader(page);
+  await page.locator("#more").click();
   await page.locator("#clear").click();
   await historyKeysArrive(page, "after Clear");
 

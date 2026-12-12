@@ -213,7 +213,7 @@ test("a press that hardly moves is a click, and a drag is not one", async ({ pag
   await expect(tab(page, b)).toHaveClass(/active/);
   expect(asked.length, "requests to move").toBe(1);
   // The × still closes, and a click on the chosen tab still opens its name.
-  await tab(page, b).click();
+  await tab(page, b).dblclick();
   await expect(page.locator("#renameinput")).toBeVisible();
   await page.keyboard.press("Escape");
   await tab(page, c).locator(".tclose").click();
