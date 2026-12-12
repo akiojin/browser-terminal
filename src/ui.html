@@ -7169,7 +7169,7 @@ function selectedNow() {
 // (Copy on select; Ctrl+Shift+C): the text, and with it the HTML when
 // there is one and the browser takes both.
 async function copySelected(sel) {
-  if (!sel.text) return;
+  if (!sel.text) return false;
   let ok = false;
   if (sel.html && navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem === "function") {
     try {
@@ -7179,6 +7179,7 @@ async function copySelected(sel) {
   }
   if (!ok) ok = await copyPlainText(sel.text);
   clipNote(ok ? "" : COPY_FAILED);
+  return ok;
 }
 function keyToSeq(e) {
   // What the key of the event sends ([tcKeySeq], in the terminal core).
@@ -7197,7 +7198,10 @@ function onTerminalKey(e) {
   // Ctrl+C (Cmd+C), and not a key that the page was given.
   if (!action && (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C") && selectionText()) return;
   if (action === "copy") {
-    copySelected(selectedNow()).then(boxClear);
+    // (Copied, it is selected no more — as after the browser's own copy:
+    // the next Ctrl+C is the program's again. One that did not get to the
+    // clipboard stays selected, to be copied another way.)
+    copySelected(selectedNow()).then((ok) => { if (!ok) return; const s = window.getSelection(); if (s) s.removeAllRanges(); boxClear(); });
     e.preventDefault(); return;
   }
   if (action === "paste") { e.preventDefault(); pasteFromClipboard(); return; }
