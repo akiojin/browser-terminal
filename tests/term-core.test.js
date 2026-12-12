@@ -3476,5 +3476,34 @@ else {
   }
 }
 
+// --- Fingers (Issue #194; BT-009 FR-41, FR-19, FR-20) ---
+{
+  const html = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  let t = null;
+  try { t = new Function(html.slice(hBegin, hEnd) + "\nreturn { touchScrolls, touchSpeed, touchGlide, touchTabPress };")(); } catch (e) { failures++; console.log("FAIL: the helpers for fingers are not there: " + e.message); }
+  if (t) {
+    // A finger scrolls once it has gone 8 px up or down, and more so than sideways.
+    eq([t.touchScrolls(0, 7), t.touchScrolls(0, 8), t.touchScrolls(0, -8), t.touchScrolls(3, -12), t.touchScrolls(12, 9), t.touchScrolls(-9, 9), t.touchScrolls(30, 0)].join(","), "false,true,true,true,false,false,false", "touch: up or down by 8 px is a scroll; sideways is none");
+    // The speed the finger left with: over its last 100 ms; none if it rested first.
+    const at = (pairs) => pairs.map(([t0, y]) => ({ t: t0, y }));
+    eq(t.touchSpeed(at([[0, 0], [50, 50], [100, 100]]), 105), 1, "touch: the speed over the last 100 ms (px / ms)");
+    eq(t.touchSpeed(at([[0, 0], [400, 10], [450, -40], [500, -90]]), 500), -1, "touch: ... of the end of the move alone");
+    eq(t.touchSpeed(at([[0, 0], [50, 50], [100, 100]]), 300), 0, "touch: a finger that rested before it left has none");
+    eq(t.touchSpeed(at([[0, 0]]), 0) + t.touchSpeed([], 0) + t.touchSpeed(at([[0, 0], [100, 5]]), 100), 0, "touch: one place, no place, hardly a move: none");
+    eq(t.touchSpeed(at([[0, 0], [10, 500]]), 10), 6, "touch: the speed has a most");
+    // The glide: slower and slower, and over.
+    let v = 2, px = 0, ms = 0;
+    for (let i = 0; i < 1000 && v !== 0; i++) { const g = t.touchGlide(v, 16); ok(Math.abs(g.v) < Math.abs(v), "touch: the glide slows (" + i + ")"); px += g.px; v = g.v; ms += 16; if (i > 3) break; }
+    for (let i = 0; i < 1000 && v !== 0; i++) { const g = t.touchGlide(v, 16); px += g.px; v = g.v; ms += 16; }
+    ok(v === 0 && ms > 500 && ms < 2500 && px > 400 && px < 700, "touch: a glide from 2 px/ms goes on for " + ms + " ms and " + Math.round(px) + " px");
+    eq(t.touchGlide(-1, 16).px < 0, true, "touch: the glide goes the way the finger went");
+    eq(JSON.stringify(t.touchGlide(0.04, 16).v) + JSON.stringify(t.touchGlide(0, 16)), '0{"px":0,"v":0}', "touch: too slow is over");
+    // A finger on a tab: (how far it went, how long it is down, was it lifted) → what it is.
+    eq([t.touchTabPress(0, 100, false), t.touchTabPress(9, 499, false), t.touchTabPress(11, 100, false), t.touchTabPress(11, 600, false), t.touchTabPress(3, 500, false), t.touchTabPress(3, 900, true), t.touchTabPress(6, 900, true)].join(","),
+      "wait,wait,scroll,scroll,lift,hold,drag", "touch: a finger on a tab waits, scrolls the row, lifts the tab after 0.5 s, drags it after 6 px");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
