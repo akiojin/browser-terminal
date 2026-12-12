@@ -5,8 +5,9 @@ name: Release
 # - Every push to develop publishes a release candidate, vX.Y.Z-rc.N
 #   (a prerelease). X.Y.Z is rust/Cargo.toml's version; N is one more than
 #   the highest RC tag of that version. Once vX.Y.Z itself is tagged,
-#   develop stops producing RCs for it: raise Cargo.toml's version to
-#   start the next cycle.
+#   develop stops producing RCs for it. After the stable release is public,
+#   Version Release pushes the next patch version to develop, starting
+#   the next RC cycle. This workflow never bumps the version itself.
 # - Pushing the tag vX.Y.Z publishes the release itself. The tag must be
 #   Cargo.toml's version.
 #
@@ -29,6 +30,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/version-release.yml
+      - .github/bump-version.py
       - .github/windows-system-dlls.txt
       - rust/build.rs
       - rust/rust-toolchain.toml
@@ -78,8 +81,9 @@ jobs:
             fi
             PRERELEASE=false
           else
-            if git rev-parse -q --verify "refs/tags/v$BASE" >/dev/null; then
-              echo "::notice::v$BASE is released: no release candidate. Raise rust/Cargo.toml's version to start the next cycle."
+            # Rehearse even on a tagged base. Only push runs can sign or publish.
+            if [ "$GITHUB_EVENT_NAME" = push ] && git rev-parse -q --verify "refs/tags/v$BASE" >/dev/null; then
+              echo "::notice::v$BASE is released: no release candidate. Waiting for the next version on develop."
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -94,6 +98,23 @@ jobs:
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "::notice::this run makes v$VERSION from $GITHUB_SHA"
+
+      - name: Rehearse version changes without pushing
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          for bump in patch minor major; do
+            git restore rust/Cargo.toml rust/Cargo.lock
+            stable=$(python3 .github/bump-version.py "$bump")
+            next=$(python3 .github/bump-version.py patch --expected "$stable")
+            test "$next" = "${stable%.*}.$(( ${stable##*.} + 1 ))"
+            echo "$bump: $stable -> $next"
+            cargo metadata --manifest-path rust/Cargo.toml --locked --no-deps --format-version 1 >/dev/null
+            if python3 .github/bump-version.py patch --expected "$stable"; then
+              echo "::error::the same release advanced develop twice"
+              exit 1
+            fi
+          done
 
   # The product for one target. No secret is in reach of this job: the
   # manifest it makes and signs here is a rehearsal with a key made on the

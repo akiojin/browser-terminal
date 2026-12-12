@@ -117,7 +117,11 @@ test("a new tab is opened in the directory another tab is in: by the tab's menu,
   expect(made.profile == null).toBe(true); // (the shell of +)
   // It is the tab on show, and the page says where it is.
   await expect(page.locator(".tab.active")).toHaveAttribute("data-id", made.id);
-  await expect(page.locator("#cwd")).toContainText("work here");
+  await expect(page.locator("header #cwd")).toHaveCount(0);
+  await page.locator("#alltabs").click();
+  await expect(page.locator(`#tabslist .tpick[data-id="${made.id}"] .pmeta`)).toContainText("work here");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#ime")).toBeFocused();
   // The shell itself is there: it is asked.
   await page.locator("#ime").focus();
   await page.waitForTimeout(1000);

@@ -1399,9 +1399,15 @@ The compiler is the one `rust-toolchain.toml` names.
 - on every push to `develop`, a release candidate `vX.Y.Z-rc.N` (a
   prerelease). `X.Y.Z` is `Cargo.toml`'s version, N one more than the
   highest RC tag of that version. Once `vX.Y.Z` is tagged, `develop` makes
-  no more RCs of it: raise `Cargo.toml`'s version to start the next cycle;
+  no more RCs of that version;
 - on a pushed tag `vX.Y.Z` (it must be `Cargo.toml`'s version), the release
   itself, marked latest.
+
+The manual **Version Release** workflow bumps the current version on
+`develop` as selected, waits for its RC, then tags that commit. After the
+stable release is public it pushes one more commit to `develop`, increasing
+the patch component in both Cargo files to start the next RC cycle.
+For example, releasing 0.6.0 starts RCs for 0.6.1.
 
 A release holds the product for each target as a bare binary
 (`browser-terminal-<version>-<target>[.exe]`; Windows x86_64, macOS arm64

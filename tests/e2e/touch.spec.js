@@ -175,6 +175,52 @@ test("let go while moving, the history glides on and comes to rest; a touch stop
   await f.up();
 });
 
+test("a glide is of the tab it began in: another tab, switched to meanwhile, stays where it is", async ({ page }) => {
+  // (PR #234, review.)
+  await openWithRows(page, 600);
+  const first = (await sessions())[0].id;
+  const second = (await (await fetch(`${base}/api/sessions`, { method: "POST", headers: { ...AUTH, "Content-Type": "application/json" }, body: "{}" })).json()).id;
+  await expect(page.locator("#tabs .tab")).toHaveCount(2);
+  // The second tab has a history too.
+  await tab(page, second).locator(".tname").click();
+  await expect(tab(page, second)).toHaveClass(/active/);
+  await page.waitForTimeout(1500);
+  await page.keyboard.type(`node "${say}" 300`);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => allText(page), { timeout: 60000 }).toContain("PRINTED-300");
+  await tab(page, first).locator(".tname").click();
+  await expect(tab(page, first)).toHaveClass(/active/);
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain("PRINTED-600");
+  // A flick in the first — and, while it glides, over to the second.
+  const f = await finger(page), mid = await middle(page);
+  await f.down({ x: mid.x, y: mid.y - 80 });
+  await f.move({ x: mid.x, y: mid.y + 80 }, 8, 8);
+  await f.up();
+  expect(await page.evaluate(() => touchGlideFrame !== 0), "it glides").toBe(true);
+  await page.evaluate((id) => switchToSession(id), second);
+  await expect(tab(page, second)).toHaveClass(/active/);
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain("PRINTED-300");
+  await page.waitForTimeout(700);
+  expect(await offset(page), "the second tab is at its end").toBe(0);
+});
+
+test("a finger that leaves outside the terminal is gone: the next one scrolls", async ({ page }) => {
+  // (PR #234, review.) The row under the finger was drawn again, and the finger left over the header: the terminal is not told.
+  await openWithRows(page, 200);
+  await page.evaluate(() => {
+    const at = { pointerType: "touch", pointerId: 77, isPrimary: true, bubbles: true, clientX: 300, clientY: 300 };
+    document.getElementById("term").dispatchEvent(new PointerEvent("pointerdown", at));
+    document.body.dispatchEvent(new PointerEvent("pointerup", { ...at, clientY: 5 }));
+  });
+  expect(await page.evaluate(() => [touchDown.size, touchScroll === null])).toEqual([0, true]);
+  const f = await finger(page), mid = await middle(page), lh = await lineHeight(page);
+  await f.down(mid);
+  await f.move({ x: mid.x, y: mid.y + 4 * lh }, 8, 30);
+  await page.waitForTimeout(300);
+  await f.up();
+  expect(await offset(page)).toBeGreaterThanOrEqual(3);
+});
+
 test("while the program takes the mouse, the finger scrolls the program: wheel reports, and no glide", async ({ page }) => {
   try { fs.rmSync(log, { force: true }); } catch (e) { /* not there */ }
   await page.goto(`${base}/?token=${TOKEN}&session=new`);
@@ -213,10 +259,11 @@ async function openTabs(page, count) {
   }
   await page.goto(`${base}/?token=${TOKEN}&session=${ids[0]}`);
   await expect(page.locator("#tabs .tab")).toHaveCount(count);
-  await expect(page.locator("#dot")).toHaveClass(/on/);
+  await expect(page.locator("#connection")).toHaveText(/^connected/); // (the header has no dot any more: BT-009 FR-36)
   return ids;
 }
-const centre = async (page, id) => { const box = await tab(page, id).boundingBox(); return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; };
+// (The middle of the tab's name: in the one-row header — BT-009 FR-36 — the middle of a short tab is its "×", which lifts nothing.)
+const centre = async (page, id) => { const box = await tab(page, id).locator(".tname").boundingBox(); return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; };
 
 test("a long press lifts a tab; dragged from there it is dropped where the finger leaves it", async ({ page }) => {
   const ids = await openTabs(page, 4);
