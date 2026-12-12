@@ -3505,5 +3505,47 @@ else {
   }
 }
 
+// --- New output, for screen readers (Issue #195; BT-009 FR-42) ---
+{
+  const html = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  let s = null;
+  try { s = new Function(html.slice(hBegin, hEnd) + "\nreturn { sayNext, sayJoin, sayOnFrom };")(); } catch (e) { failures++; console.log("FAIL: the helpers for reading output out are not there: " + e.message); }
+  if (s) {
+    const said = (lines, prev, typed, known) => s.sayNext(lines, prev, typed, known).join("|");
+    // What was not said yet: the rest of the line that was the last, and the lines after it.
+    eq(said(["$ make", "cc a.c", "cc b.c", "$ "], "$ make", false, true), "cc a.c|cc b.c|$", "say: the lines after the one that was said");
+    eq(said(["Downloading... done", "ok"], "Downloading...", false, true), "done|ok", "say: what was added to the line that was said");
+    eq(said(["50%"], "10%", false, true), "50%", "say: a line that was written over is said again");
+    eq(said(["same"], "same", false, true), "", "say: nothing new, nothing said");
+    eq(said(["a", "", "   ", "b"], "", false, false), "a|b", "say: empty lines are not said");
+    eq(said(["one  ", "two"], "", false, false), "one|two", "say: without the blanks at a line's end");
+    // What is typed is heard as it is typed: the line typed on is not said.
+    eq(said(["$ ls"], "$ ", true, true), "", "say: the echo of what is typed is not said");
+    eq(said(["$ ls", "a.txt", "$ "], "$ ", true, true), "a.txt|$", "say: ... the output of the command is");
+    // The line that was said is not there any more (the screen was cleared): what there is.
+    eq(said(["$ "], "old", false, false), "$", "say: after a clear, the lines of the screen");
+    eq(said(["typed here"], "", true, false), "typed here", "say: ... which were not typed on");
+    // Much output: how much, and its last lines.
+    const many = []; for (let i = 1; i <= 100; i++) many.push("line " + i);
+    eq(said(["$ x"].concat(many), "$ x", false, true), "100 lines of output. The last ones:|line 96|line 97|line 98|line 99|line 100", "say: of much output, the number of its lines and the last five");
+    eq(s.sayNext(["p"].concat(many.slice(0, 20)), "p", false, true).length + "/" + s.sayNext(["p"].concat(many.slice(0, 21)), "p", false, true).length, "20/6", "say: twenty lines are said, twenty-one are much");
+    eq(said([], "", false, true) + said(null, "", false, false), "", "say: no lines");
+    // The rows of a screen as lines: a wrapped line is one.
+    const t = new TermCore(10, 6);
+    t.feed("abcdefghijKLMNOP\r\nxyz\r\n\r\nlast");
+    const rows = t.scrollback.concat(t.grid.slice(0, t.cy + 1));
+    const j = s.sayJoin(rows, 10);
+    eq(j.lines.join("|") + "/" + j.last, "abcdefghijKLMNOP|xyz||last/4", "say: rows to lines (a wrapped line is one), and the row the last line begins at");
+    const w = new TermCore(10, 6);
+    w.feed("0123456789abc");
+    const jw = s.sayJoin(w.grid.slice(0, w.cy + 1), 10);
+    eq(jw.lines.join("|") + "/" + jw.last, "0123456789abc/0", "say: the last line begins at its first row");
+    eq(JSON.stringify(s.sayJoin([], 10)), '{"lines":[],"last":-1}', "say: no rows");
+    // On, unless turned off.
+    eq([s.sayOnFrom(null), s.sayOnFrom("on"), s.sayOnFrom("off"), s.sayOnFrom("")].join(","), "true,true,false,true", "say: on unless stored off");
+  }
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

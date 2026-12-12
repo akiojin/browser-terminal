@@ -573,6 +573,9 @@
      the whole area; over a screen that is there already (kept from the
      last time, to be brought up to date) it is a small note in the
      corner, and the screen stays readable. */
+  /* New output, for screen readers (BT-009 FR-42): there, and not to be seen or selected. */
+  #said { position: absolute; left: 0; top: 0; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden;
+          clip-path: inset(50%); white-space: nowrap; user-select: none; -webkit-user-select: none; pointer-events: none; }
   #loading { position: absolute; inset: 0; z-index: 6; display: flex; align-items: center; justify-content: center;
              background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; pointer-events: none; cursor: default; }
   #loading[hidden] { display: none; }
@@ -704,6 +707,8 @@
     </span></div>
   <div class="setrow"><span id="osc52label" title="OSC 52: a program in the terminal (vim or tmux over ssh, say) puts text on this computer's clipboard. A program can never read the clipboard.">Programs may copy</span>
     <button type="button" id="osc52" role="switch" aria-checked="false" aria-labelledby="osc52label">Off</button></div>
+  <div class="setrow"><span id="sayoutlabel" title="New output of the tab on show is given to screen readers, line by line (not what you type, not a full-screen program's screen). Nothing changes on the screen.">Announce output</span>
+    <button type="button" id="sayout" role="switch" aria-checked="true" aria-labelledby="sayoutlabel">On</button></div>
   <div class="setrow"><span id="selcopylabel" title="What you select on the terminal with the mouse is copied when the button is let go.">Copy on select</span>
     <button type="button" id="selcopy" role="switch" aria-checked="false" aria-labelledby="selcopylabel">Off</button></div>
   <div class="setrow"><span id="selhtmllabel" title="A copy of a selection carries its colours too (as HTML, beside the plain text): for pasting into a document or a mail.">Copy with colours</span>
@@ -759,7 +764,8 @@
   <div id="termimages" aria-hidden="true"></div>
   <div id="boxsel" aria-hidden="true" hidden></div>
   <div id="dropzone" hidden></div>
-  <div id="term"></div>
+  <div id="term" role="region" aria-label="Terminal screen"></div>
+  <div id="said" role="log" aria-live="polite" aria-relevant="additions" aria-label="New terminal output"></div>
   <div id="mdview" hidden>
     <div id="mdhead"><span id="mdstate" role="status"></span><span class="grow"></span><button id="mdback" type="button" title="Back to the terminal (Esc)">Terminal</button></div>
     <div id="mdbody" tabindex="0" role="document" aria-label="The output of this tab, as a document"></div>
@@ -3871,6 +3877,55 @@ function selHtml(lines, look) {
   while (rows.length && rows[rows.length - 1] === "") rows.pop();
   return '<pre style="font-family:' + selEsc(look.font) + ";white-space:pre;background-color:" + selEsc(look.bg) + ";color:" + selEsc(look.fg) + ';padding:0.5em 0.6em;margin:0;">' + rows.join("\n") + "</pre>";
 }
+// --- New output, for screen readers (Issue #195; BT-009 FR-42) -------------
+// What is given to a screen reader of the output that came since it was
+// last given some. `lines`: the lines from the one that was the last then
+// (if it is still there: `known`) through the one the cursor is on;
+// `prevText`: what that line said then; `typed`: something was typed
+// since. → the lines to say.
+//  - Of the line that was the last: what was added to it (all of it, if
+//    it was written over) — nothing, if it was typed on: what is typed is
+//    heard key by key, its echo is not said again.
+//  - The lines after it, the empty ones left out.
+//  - More than 20: how many, and the last five.
+var SAY_LINES_MAX = 20, SAY_TAIL = 5;
+function sayNext(lines, prevText, typed, known) {
+  let rest = (lines || []).map((l) => String(l).replace(/\s+$/, ""));
+  const out = [];
+  if (known && rest.length) {
+    const first = rest[0];
+    rest = rest.slice(1);
+    if (!typed) {
+      const was = String(prevText || "");
+      const more = (was && first.startsWith(was) ? first.slice(was.length) : first).trim();
+      if (more) out.push(more);
+    }
+  }
+  for (const l of rest) if (l.trim()) out.push(l);
+  if (out.length > SAY_LINES_MAX) return [out.length + " lines of output. The last ones:"].concat(out.slice(-SAY_TAIL));
+  return out;
+}
+// Rows of the screen (arrays of cells, top to bottom) as lines: a row that
+// goes on in the next is one line with it. → { lines, last: the index of
+// the row the last line begins at (-1: no rows) }.
+function sayJoin(rows, cols) {
+  const lines = [];
+  let line = "", last = -1, open = false;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!open) { last = i; open = true; }
+    const joins = i + 1 < rows.length && typeof row.wrapped === "number" && row.wrapped > 0 && row.wrapped <= cols;
+    const width = joins ? row.wrapped - (row.wrapPad || 0) : Math.min(row.length, cols);
+    let s = "";
+    for (let x = 0; x < Math.min(row.length, width); x++) { const c = row[x]; if (c.w !== 0) s += c.t; }
+    if (joins) { for (let x = row.length; x < width; x++) s += " "; line += s; continue; }
+    lines.push((line + s).replace(/\s+$/, ""));
+    line = ""; open = false;
+  }
+  return { lines, last };
+}
+// The setting: on, unless it was turned off.
+function sayOnFrom(stored) { return stored !== "off"; }
 // --- Fingers (Issue #194; BT-009 FR-41, FR-19, FR-20) ----------------------
 // A finger on the terminal scrolls it once it went 8 px up or down (and
 // further that way than sideways); before that it may still be a tap.
@@ -5058,7 +5113,7 @@ function paintSettings() {
   const sw = document.getElementById("osc52");
   sw.setAttribute("aria-checked", String(osc52Allowed));
   sw.textContent = osc52Allowed ? "On" : "Off";
-  for (const [id, on] of [["selcopy", copyOnSelect], ["selhtml", copyWithColours]]) {
+  for (const [id, on] of [["selcopy", copyOnSelect], ["selhtml", copyWithColours], ["sayout", sayOn]]) {
     const el = document.getElementById(id);
     el.setAttribute("aria-checked", String(on));
     el.textContent = on ? "On" : "Off";
@@ -5067,6 +5122,89 @@ function paintSettings() {
 // Selections (BT-009 FR-40): two settings of this browser, both off at first.
 var copyOnSelect = selOnFrom(settingStored("bt.copyOnSelect"));
 var copyWithColours = selOnFrom(settingStored("bt.copyHtml"));
+// --- New output, for screen readers (Issue #195; BT-009 FR-42) -----------------
+// The terminal's rows are made again with every paint: as a live region
+// they would be read over and over. What is new is put, line by line,
+// into a region of its own that is not seen (#said, a log): when output
+// has been quiet for a moment — and once a second while it keeps coming.
+// Not what was typed (its echo), not what a replay brings back, not the
+// screen of a full-screen program (said once: it is not read out).
+var sayOn = sayOnFrom(settingStored("bt.announce"));
+const SAY_QUIET_MS = 250, SAY_MOST_MS = 1000, SAY_BACK_MAX = 5000, SAY_KEPT = 60;
+let saidTerm = null, saidCols = 0; // the screen what was said is of, and its width then
+let saidRow = null;                // the row the last line that was said begins at
+let saidText = "";                 // ... and what that line said
+let saidAlt = false;               // a full-screen program is up, and that was said
+let sayTyped = false;              // something was typed since
+let sayTimer = null, sayFirstAt = 0;
+function sayRowsEnd() { return term.scrollback.length + term.cy + 1; }
+function sayRowAt(i) { return i < term.scrollback.length ? term.scrollback[i] : term.grid[i - term.scrollback.length]; }
+function sayMark() {
+  // From here on: what is on the screen now is not new.
+  saidTerm = term; saidCols = term.cols;
+  saidAlt = term.altActive;
+  const end = sayRowsEnd();
+  let from = end - 1;
+  while (from > 0 && tcFindJoins(sayRowAt(from - 1), term.cols) && end - from < TC_FIND_JOIN_MAX) from--;
+  const rows = [];
+  for (let i = from; i < end; i++) rows.push(sayRowAt(i));
+  const j = sayJoin(rows, term.cols);
+  saidRow = rows.length ? rows[0] : null;
+  saidText = j.lines.length ? j.lines[j.lines.length - 1] : "";
+}
+function sayReset() {
+  // Turned on or off: nothing waits, nothing that was said is kept.
+  if (sayTimer !== null) { clearTimeout(sayTimer); sayTimer = null; }
+  saidTerm = null; saidRow = null; sayTyped = false;
+  document.getElementById("said").textContent = "";
+}
+function sayPut(lines) {
+  const el = document.getElementById("said");
+  for (const line of lines) {
+    const div = document.createElement("div");
+    div.textContent = line;
+    el.appendChild(div);
+  }
+  while (el.childNodes.length > SAY_KEPT) el.removeChild(el.firstChild);
+}
+// Before output is read into the screen: is what was said of this screen, as it is?
+function sayBefore() {
+  if (!sayOn) return;
+  if (saidTerm !== term || saidCols !== term.cols || !saidRow) sayMark();
+}
+// After: it is said when the output rests, and no later than a second after it began.
+function sayAfter() {
+  if (!sayOn) return;
+  const now = performance.now();
+  if (sayTimer === null) sayFirstAt = now; else clearTimeout(sayTimer);
+  sayTimer = setTimeout(sayFlush, Math.max(0, Math.min(SAY_QUIET_MS, SAY_MOST_MS - (now - sayFirstAt))));
+}
+function sayFlush() {
+  sayTimer = null;
+  if (!sayOn) return;
+  const typed = sayTyped;
+  sayTyped = false;
+  // Another screen, or another width (its lines are other rows now): nothing of it is new.
+  if (saidTerm !== term || saidCols !== term.cols) { sayMark(); return; }
+  if (term.altActive) {
+    if (!saidAlt) { saidAlt = true; sayPut(["A full-screen program is on the screen. Its output is not read out."]); }
+    return;
+  }
+  // (It left: the screen that was there before is back, with the rows it
+  // had — what came after the line said last is new, as ever.)
+  saidAlt = false;
+  const end = sayRowsEnd();
+  let from = -1;
+  for (let i = end - 1, n = 0; i >= 0 && n < SAY_BACK_MAX; i--, n++) if (sayRowAt(i) === saidRow) { from = i; break; }
+  const known = from >= 0;
+  if (!known) from = Math.max(0, end - 1 - term.cy); // (cleared, or far too much: what the screen holds)
+  const rows = [];
+  for (let i = from; i < end; i++) rows.push(sayRowAt(i));
+  const j = sayJoin(rows, term.cols);
+  sayPut(sayNext(j.lines, saidText, typed, known));
+  saidRow = j.last >= 0 ? rows[j.last] : null;
+  saidText = j.lines.length ? j.lines[j.lines.length - 1] : "";
+}
 // --- a program sets the clipboard: OSC 52 (BT-009 FR-34) --------------------
 // Off until the user turns it on (a setting of this browser). Only the
 // output that arrives now counts — not what a replay of the history
@@ -5125,6 +5263,12 @@ document.getElementById("fontup").onclick = () => setFontSize(fontSizeStep(fontS
 document.getElementById("osc52").onclick = () => setOsc52(!osc52Allowed);
 document.getElementById("selcopy").onclick = () => { copyOnSelect = !copyOnSelect; storeSetting("bt.copyOnSelect", copyOnSelect ? "on" : "off"); paintSettings(); };
 document.getElementById("selhtml").onclick = () => { copyWithColours = !copyWithColours; storeSetting("bt.copyHtml", copyWithColours ? "on" : "off"); paintSettings(); };
+document.getElementById("sayout").onclick = () => {
+  sayOn = !sayOn;
+  storeSetting("bt.announce", sayOn ? "on" : "off");
+  sayReset();
+  paintSettings();
+};
 setPanel.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSettings(true); }
 });
@@ -5804,7 +5948,9 @@ function flushOutput() {
       outScan.consume(s.length);
       const bells = term.bells;
       mdDirty = true; // (the reading view asks for the text again)
+      sayBefore();
       term.feed(s);
+      sayAfter();
       if (term.bells !== bells) bellRang();
       if (perfAgg) perfAgg.noteFeed(s.length, utf8ByteLength(s));
       fed += s.length;
@@ -6613,6 +6759,7 @@ var castSupported = false;
 // and nothing the page says on its own (replies, reports), goes to the
 // other marked tabs too.
 function sendInput(data, typed) {
+  if (typed) sayTyped = true; // (its echo is not read out: BT-009 FR-42)
   if (typed && boxSel) boxClear(); // (as a selection goes when something is typed)
   if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
