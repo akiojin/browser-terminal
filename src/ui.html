@@ -7512,7 +7512,7 @@ function renderPast() {
   if (signature === pastSignature) return;
   pastSignature = signature;
   pastNoteEl.textContent = "Select a session to reopen its history in a new shell. Deleting it removes its history permanently." +
-    (pastRetentionDays ? " Sessions are kept for " + pastRetentionDays + " days after it was closed." : "");
+    (pastRetentionDays ? " A session is kept for " + pastRetentionDays + " days after it was closed." : "");
   // The rebuild replaces the focused button (Delete turning into its
   // confirmation, most of all): remember it and give the focus back.
   const focused = pastListEl.contains(document.activeElement) ? document.activeElement : null;

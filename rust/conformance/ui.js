@@ -182,15 +182,15 @@ async function shellPid(page, tag) {
 // Click the × of tab `id`.
 const closeTab = (page, id) => page.click(`#tabs .tab[data-id="${id}"] .tclose`);
 
-// The Past sessions dialog as rendered.
+// The Past sessions section of the shared Tabs dialog.
 function pastDialog(page) {
   return page.evaluate(() => ({
-    open: document.getElementById('pastdlg').open,
+    open: document.getElementById('tabsdlg').open && !document.getElementById('pastsection').hidden,
     rows: Array.from(document.querySelectorAll('#pastlist .prow')).map((el) => ({
       id: el.dataset.id,
       name: el.querySelector('.pname').textContent,
       meta: el.querySelector('.pmeta').textContent,
-      buttons: Array.from(el.querySelectorAll('button')).map((b) => b.textContent),
+      buttons: Array.from(el.querySelectorAll('button')).map((b) => b.getAttribute('aria-label') || (b.classList.contains('preopen') ? b.title : b.textContent)),
     })),
     empty: (document.querySelector('#pastlist .pempty') || {}).textContent || null,
     note: document.getElementById('pastnote').textContent,
@@ -538,10 +538,11 @@ const UI_CHECKS = [
   {
     id: 'U14', title: 'past sessions: the dialog lists the closed sessions with their names and times, with Reopen and Delete',
     async run({ page, id2, id3 }) {
+      await page.click('#more');
       await page.click('#past');
       const dlg = await waitPastDialog(page, (d) => d.open && d.rows.length === 2);
       assertEq(dlg.rows.map((r) => [r.id, r.name, r.buttons]),
-        [[id2, 'shell-2', ['Reopen', 'Delete']], [id3, 'shell-3', ['Reopen', 'Delete']]], 'the entries, the most recently closed first');
+        [[id2, 'shell-2', ['Reopen with a fresh shell', 'Delete shell-2']], [id3, 'shell-3', ['Reopen with a fresh shell', 'Delete shell-3']]], 'the entries, the most recently closed first');
       const time = '\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d';
       assert(new RegExp(`^closed ${time} · created ${time} · last active ${time} · `).test(dlg.rows[0].meta),
         `the entry's times: ${JSON.stringify(dlg.rows[0].meta)}`);
@@ -587,6 +588,7 @@ const UI_CHECKS = [
       await closeTab(page, reopened);
       await waitTabs(page, (t) => t.length === 1);
       assertEq((await pastSessions(s)).map((x) => x.id), [reopened, id3], 'past sessions after closing the reopened tab');
+      await page.click('#more');
       await page.click('#past');
       await waitPastDialog(page, (d) => d.open && d.rows.length === 2 && d.rows[0].id === reopened);
       const del = `#pastlist .prow[data-id="${reopened}"] .pdelete`;
@@ -599,20 +601,20 @@ const UI_CHECKS = [
       await page.keyboard.press('Enter');
       // The first one only asks: nothing is deleted yet — and the focus is
       // on the question, where the second Enter answers it.
-      const asked = await waitPastDialog(page, (d) => d.rows.length === 2 && d.rows[0].buttons[1] !== 'Delete');
-      assertEq(asked.rows[0].buttons, ['Reopen', 'Delete for good?'], 'the buttons after the first Enter');
+      const asked = await waitPastDialog(page, (d) => d.rows.length === 2 && d.rows[0].buttons[1] === 'Delete for good?');
+      assertEq(asked.rows[0].buttons, ['Reopen with a fresh shell', 'Delete for good?'], 'the buttons after the first Enter');
       assertEq(await focus(), [reopened, 'pdelete armed'], 'the focus after the first Enter');
       assertEq((await pastSessions(s)).map((x) => x.id), [reopened, id3], 'past sessions after the first Enter');
       await page.keyboard.press('Enter');
       const after = await waitPastDialog(page, (d) => d.rows.length === 1);
       assertEq(after.rows[0].id, id3, 'the entry that is left');
       assertEq((await pastSessions(s)).map((x) => x.id), [id3], 'past sessions after the delete');
-      assertEq(await page.evaluate(() => document.getElementById('pastdlg').contains(document.activeElement)), true,
+      assertEq(await page.evaluate(() => document.getElementById('tabsdlg').contains(document.activeElement)), true,
         'the focus is still inside the dialog after the delete');
       // The other one too: with none left the file is the plain format again.
       const del3 = `#pastlist .prow[data-id="${id3}"] .pdelete`;
       await page.click(del3);
-      await waitPastDialog(page, (d) => d.rows.length === 1 && d.rows[0].buttons[1] !== 'Delete');
+      await waitPastDialog(page, (d) => d.rows.length === 1 && d.rows[0].buttons[1] === 'Delete for good?');
       await page.click(del3);
       const none = await waitPastDialog(page, (d) => d.rows.length === 0);
       assertEq(none.empty, 'No past sessions.', 'the empty dialog');
@@ -622,10 +624,10 @@ const UI_CHECKS = [
       assertEq(Object.keys(saved.value.store), ['version', 'sessions'], 'top-level keys with no past sessions');
       assert(!saved.value.text.includes(reopened) && !saved.value.text.includes(id3), 'the store still mentions a deleted session');
       assertEq(saved.value.store.sessions.map((r) => r.id), [id], 'the open tabs in the store');
-      // Closed without reopening anything: back to where it was opened from.
+      // Closing the panel returns focus to the terminal.
       await page.keyboard.press('Escape');
       assertEq((await pastDialog(page)).open, false, 'the dialog closed');
-      assertEq(await page.evaluate(() => document.activeElement && document.activeElement.id), 'past', 'the focus after closing the dialog');
+      await page.waitForSelector('#ime:focus', { state: 'attached', timeout: 5000 });
     },
   },
   {
@@ -675,10 +677,11 @@ const UI_CHECKS = [
       // GET /past-sessions still answers 200: pastSessions asserts it).
       const past = await pastSessions(s);
       assertEq(past.map((x) => x.id), [closed], 'past sessions after the restart');
+      await page.click('#more');
       await page.click('#past');
       const dlg = await waitPastDialog(page, (d) => d.open && d.rows.length === 1);
       assertEq(dlg.rows[0].id, closed, 'the dialog after the restart');
-      await page.click('#pastclose');
+      await page.click('#tabsclose');
       ctx.kept = closed;
       return `2 tabs restored (restore marker lines rendered: ${markers}); ${closed} is still a past session`;
     },
