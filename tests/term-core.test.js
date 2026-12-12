@@ -3602,6 +3602,12 @@ else {
     ok(!clash.ok && /Find a tab/.test(clash.why), "keys: ... unless another action has that key meanwhile: " + clash.why);
     // What is stored is read with care.
     eq(JSON.stringify(k.keysStored(k.keysFrom('{"new":"Ctrl+Alt+N","find":"","nonsense":"Ctrl+Q","prev":"A","next":5,"pane":"Ctrl+Alt+N"}'))), '{"new":"Ctrl+Alt+N","find":""}', "keys: what is stored: known actions, keys that may be ones, no key twice");
+    // (PR #236, review.) What is stored is read as a whole: two actions that took each other's keys keep them.
+    eq(JSON.stringify(k.keysStored(k.keysFrom('{"new":"Alt+Shift+ArrowLeft","prev":"Alt+Shift+T"}'))), '{"new":"Alt+Shift+ArrowLeft","prev":"Alt+Shift+T"}', "keys: two keys that were exchanged are kept");
+    eq(JSON.stringify(k.keysStored(k.keysFrom('{"prev":"Alt+Shift+T","new":"Alt+Shift+ArrowLeft"}'))), '{"prev":"Alt+Shift+T","new":"Alt+Shift+ArrowLeft"}', "keys: ... in whatever order they are stored");
+    eq(JSON.stringify(k.keysStored(k.keysFrom('{"new":"Alt+Shift+ArrowLeft"}'))), "{}", "keys: a key that another action has (and keeps) is left out");
+    eq(JSON.stringify(k.keysStored(k.keysFrom('{"prev":"","new":"Alt+Shift+ArrowLeft"}'))), '{"prev":"","new":"Alt+Shift+ArrowLeft"}', "keys: ... but not one the other action gave up");
+    eq(JSON.stringify(k.keysStored(k.keysFrom('{"new":"Ctrl+Alt+N","pane":"Ctrl+Alt+N","find":"Ctrl+Alt+N"}'))), '{"new":"Ctrl+Alt+N"}', "keys: of those that want one key, the first has it");
     eq(JSON.stringify(k.keysStored(k.keysFrom("not json"))) + JSON.stringify(k.keysStored(k.keysFrom("[1]"))) + JSON.stringify(k.keysStored(k.keysFrom(""))), "{}{}{}", "keys: what is no such thing is nothing");
     // As it is shown.
     eq([k.keyShown("Alt+Shift+ArrowLeft"), k.keyShown("Shift+PageUp"), k.keyShown("Ctrl+Shift+F"), k.keyShown("Shift+Meta+F"), k.keyShown("Ctrl+Space"), k.keyShown("")].join("|"), "Alt+Shift+\u2190|Shift+PageUp|Ctrl+Shift+F|Shift+Cmd+F|Ctrl+Space|None", "keys: as they are shown");

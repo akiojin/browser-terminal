@@ -201,3 +201,44 @@ test("an action can be without a key; Reset and Reset all give the keys back; th
   await page.keyboard.press("Alt+Shift+T");
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
 });
+
+test("keys that were exchanged are there after a reload; Find says its key; a key of the page is the page's on a selection too", async ({ page }) => {
+  // (PR #236, review.)
+  const info = await opened(page);
+  await page.evaluate(() => localStorage.setItem("bt.keys", JSON.stringify({ new: "Alt+Shift+ArrowLeft", prev: "Alt+Shift+T", search: "Ctrl+Alt+S", pageup: "Ctrl+Alt+C" })));
+  await page.goto(`${base}/?token=${TOKEN}&session=${info.id}`); // (the page is read again)
+  await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
+  expect(await page.evaluate(() => [keysOf(pageKeys, "new")[0], keysOf(pageKeys, "prev")[0]])).toEqual(["Alt+Shift+ArrowLeft", "Alt+Shift+T"]);
+  // The button says the key that is set, to the eye and to who cannot see it — and none when there is none.
+  await expect(page.locator("#find")).toHaveAttribute("aria-keyshortcuts", "Control+Alt+S");
+  await expect(page.locator("#find")).toHaveAttribute("title", /\(Ctrl\+Alt\+S\)$/);
+  await page.evaluate(() => { const r = keySet(pageKeys, "search", ""); pageKeys = r.keys; paintKeyHints(); });
+  expect(await page.locator("#find").getAttribute("aria-keyshortcuts")).toBeNull();
+  // Ctrl+Alt+C scrolls up a page — with text selected as without, wherever the focus is.
+  const sent = (target) => page.evaluate((target) => {
+    if (target === "body") document.activeElement.blur(); else ime.focus();
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById("term"));
+    const sel = window.getSelection();
+    sel.removeAllRanges(); sel.addRange(range);
+    if (!selectionText()) throw new Error("nothing is selected");
+    const e = new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
+    (target === "body" ? document.body : ime).dispatchEvent(e);
+    return e.defaultPrevented;
+  }, target);
+  expect(await sent("ime"), "from the terminal's field").toBe(true);
+  expect(await sent("body"), "from the page").toBe(true);
+  // The plain Ctrl+C on a selection is the browser's copy, as it was.
+  expect(await page.evaluate(() => {
+    ime.focus();
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById("term"));
+    const sel = window.getSelection();
+    sel.removeAllRanges(); sel.addRange(range);
+    if (!selectionText()) throw new Error("nothing is selected");
+    const e = new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true, bubbles: true, cancelable: true });
+    ime.dispatchEvent(e);
+    return e.defaultPrevented;
+  })).toBe(false);
+  await page.evaluate(() => localStorage.removeItem("bt.keys"));
+});
