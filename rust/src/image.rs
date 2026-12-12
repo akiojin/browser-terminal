@@ -1,4 +1,4 @@
-//! The images a program shows (BT-003 FR-74).
+//! The images a program shows (BT-003 FR-80).
 //!
 //! A program shows an image with iTerm2's inline image sequence:
 //! `ESC ] 1337 ; File = <arguments> : <base64 of an image file> BEL` (or

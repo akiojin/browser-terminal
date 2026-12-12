@@ -2008,7 +2008,7 @@ class TermCore {
       this.link = !this.oscOver && tcIsLinkUrl(url) ? url : null;
       return;
     }
-    // An image, as the server refers to it (BT-009 FR-45; BT-003 FR-74):
+    // An image, as the server refers to it (BT-009 FR-45; BT-003 FR-80):
     // 7373;bt;image;<id>;<pixels wide>;<pixels high>;<width>;<height>;<keep the ratio>;<stay>
     // or, for one that is not shown, 7373;bt;image;0;<why>.
     if (payload.startsWith("7373;bt;image;")) {
@@ -6207,7 +6207,7 @@ function paintImages() {
     el.style.cssText = "left:" + (termPadL + im.x * charW) + "px;top:" + (termPadT + y * lineH) + "px;width:" + (im.c * charW) + "px;height:" + (im.r * lineH) + "px;";
   }
 }
-// An image the server did not keep (BT-003 FR-74): said, for the output of now on the screen on show.
+// An image the server did not keep (BT-003 FR-80): said, for the output of now on the screen on show.
 function imageRefused(screen, why) {
   if (screen !== term || (replayJob && replayJob.fresh === screen)) return;
   progNote("An image was not shown: " + (why === "big" ? "it is larger than 8 MiB." : why === "type" ? "it is not a PNG, JPEG, GIF or WebP image." : "its data could not be read."), 6000);

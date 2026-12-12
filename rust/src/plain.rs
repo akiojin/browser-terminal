@@ -87,7 +87,7 @@ struct Row {
     wrapped: bool,
     /// Characters without a width, each behind the cell it joins.
     joined: Vec<(usize, char)>,
-    /// The images that begin in the row, in words (BT-003 FR-74), each
+    /// The images that begin in the row, in words (BT-003 FR-80), each
     /// in front of the cell it begins at. They take no cell: the text
     /// that is there stays (a page draws an image under the text).
     images: Vec<(usize, String)>,
@@ -433,7 +433,7 @@ impl PlainText {
         self.screen[at].clear();
     }
 
-    /// An OSC ended. An image's reference (BT-003 FR-74) is said in
+    /// An OSC ended. An image's reference (BT-003 FR-80) is said in
     /// words, where the image is: `[image 640x480]`. Every other OSC is
     /// nothing in the text.
     fn osc(&mut self, out: &mut String) {
@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn an_image_is_said_in_words_where_it_is() {
-        // BT-003 FR-74: the reference the server leaves for an image.
+        // BT-003 FR-80: the reference the server leaves for an image.
         same_in_any_pieces(b"plot: \x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\r\nnext\r\n", "plot: [image 640x480]\nnext\n");
         same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b\\b\r\n", "a[image 2x3]b\n");
         // One that could not be shown, other OSCs, and what only looks like one: nothing.

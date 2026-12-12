@@ -40,7 +40,7 @@ pub fn strip_ansi(input: &str) -> String {
                         i += 1;
                         if c2 == '\x07' || (prev == '\x1b' && c2 == '\\') {
                             // (An image, lifted out of the output, is said
-                            // in words: BT-003 FR-74.)
+                            // in words: BT-003 FR-80.)
                             let start: String = chars[from..i.min(from + 64)].iter().collect();
                             if let Some(said) = crate::image::said(&start) {
                                 out.push_str(&said);

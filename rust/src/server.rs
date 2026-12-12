@@ -716,7 +716,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     // GET /sessions/<id>/images/<n> — an image a program of the session
-    // showed (BT-003 FR-74): the file as the program gave it, of one of
+    // showed (BT-003 FR-80): the file as the program gave it, of one of
     // the kinds that are shown.
     if method == Method::GET {
         let asked = path.strip_prefix("/sessions/").and_then(|rest| rest.split_once("/images/"));

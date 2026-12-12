@@ -1,4 +1,4 @@
-// Images (Issue #188; BT-003 FR-74, BT-009 FR-45): a program shows an
+// Images (Issue #188; BT-003 FR-80, BT-009 FR-45): a program shows an
 // image with iTerm2's inline image sequence; the server keeps the file
 // apart and the page draws it on the cells it takes.
 //
