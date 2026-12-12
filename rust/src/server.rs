@@ -837,13 +837,19 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             let name = Some(js_text(body.get("name"))).filter(|n| !n.is_empty());
             // (A profile is named by a string; anything else names none.)
             let profile = body.get("profile").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string);
+            // (The session whose directory it starts in: its id, a string.
+            // BT-003 FR-73.)
+            let cwd_of = body.get("cwd_of").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             if state.coordinator.updating() {
                 return updating();
             }
-            return match state.coordinator.create(name, profile).await {
+            return match state.coordinator.create(name, profile, cwd_of).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
-                // The asker named a profile the config does not have.
-                Err(message) if message.starts_with(crate::coordinator::NO_SUCH_PROFILE) => send_json(StatusCode::BAD_REQUEST, &json!({ "error": message })),
+                // The asker named a profile the config does not have, or a
+                // session that is not there.
+                Err(message) if message.starts_with(crate::coordinator::NO_SUCH_PROFILE) || message.starts_with(crate::coordinator::NO_SUCH_SESSION) => {
+                    send_json(StatusCode::BAD_REQUEST, &json!({ "error": message }))
+                }
                 Err(message) => send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message })),
             };
         }
@@ -1247,8 +1253,9 @@ async fn ws_upgrade(
     let session = query_param(uri.query(), "session");
     let name = query_param(uri.query(), "name").filter(|n| !n.is_empty());
     let profile = query_param(uri.query(), "profile").filter(|p| !p.is_empty());
+    let cwd_of = query_param(uri.query(), "cwd_of").filter(|s| !s.is_empty());
     let target = match session.as_deref() {
-        None | Some("") | Some("new") => AttachTarget::New { name, profile },
+        None | Some("") | Some("new") => AttachTarget::New { name, profile, cwd_of },
         Some(id) => AttachTarget::Existing(id.to_string()),
     };
     let coordinator = state.coordinator.clone();
@@ -1740,7 +1747,7 @@ mod tests {
 
         // A session whose scrollback is REPLAY bytes, with nobody attached.
         let (tx, first) = crate::coordinator::client_channel();
-        let attached = coordinator.attach(AttachTarget::New { name: None, profile: None }, tx).await.expect("session");
+        let attached = coordinator.attach(AttachTarget::New { name: None, profile: None, cwd_of: None }, tx).await.expect("session");
         coordinator.detach(attached.session.clone(), attached.client);
         drop(first);
         for _ in 0..REPLAY >> 20 {

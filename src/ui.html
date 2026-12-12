@@ -3565,6 +3565,7 @@ let sessionId = params.get("session") || null;
 // session that is open already, and starts none.
 let newSessionWanted = sessionId === "new";
 let newProfile = null; // the profile the new session is asked for with (BT-009 FR-25); null: the shell of +
+let newCwdOf = null;   // the session in whose directory the new one is asked to start (BT-009 FR-35); null: where every tab starts
 if (newSessionWanted) sessionId = null;
 // The session this browser showed last (in any of its tabs): where a page
 // opened without a session goes, while that session is still open.
@@ -5485,6 +5486,7 @@ function connect() {
   const q = new URLSearchParams({ token });
   q.set("session", sessionId || "new");
   if (!sessionId && newProfile) q.set("profile", newProfile);
+  if (!sessionId && newCwdOf) q.set("cwd_of", newCwdOf);
   // The count belongs to one session, and to the screen as it is now.
   if (!sessionId || streamSession !== sessionId) streamSession = null;
   q.set("client", streamClient);
@@ -5569,7 +5571,7 @@ function connect() {
           resetRecovery();
           errorAlertArmed = false;
           sessionId = msg.id;
-          newSessionWanted = false; newProfile = null; // the one asked for is this one
+          newSessionWanted = false; newProfile = null; newCwdOf = null; // the one asked for is this one
           if (!PANE) try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
           streamSession = numbered ? msg.id : null;
@@ -6566,13 +6568,16 @@ function switchToSession(id) {
   paintHistoryBar();
   renderTabs();
 }
-function openNewSession(profile) {
+function openNewSession(profile, cwdOf) {
   if (PANE) return;
   // A new session in this page: its tab appears and becomes the active one.
-  // (`profile`: the name of the profile to open it with; none: the shell of +.)
+  // (`profile`: the name of the profile to open it with; none: the shell of +.
+  // `cwdOf`: the id of the session in whose directory it starts; none:
+  // where every tab starts.)
   armInputGuard();
   showScreen(null);
   newProfile = profile || null;
+  newCwdOf = cwdOf || null;
   sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
   paintHistoryBar();
   renderTabs();
@@ -7164,6 +7169,8 @@ function tabMenuFor(el, x, y) {
   // (After the items for the groups: the menu begins as it did.)
   if (id === sideId) items.push({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
   else if (sidePaneCan(sessionList, sessionId, id)) items.push({ key: "side", label: "Show to the side", run: () => openSide(id) });
+  // A new tab where this one is (BT-009 FR-35): the shell of +, in this tab's directory.
+  items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id); ime.focus({ preventScroll: true }); } });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
   return true;
 }
