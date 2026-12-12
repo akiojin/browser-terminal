@@ -2987,5 +2987,35 @@ else {
   eq(JSON.stringify(table("WIDE")), JSON.stringify(Array.from(TC_WIDTH_WIDE)), "width tables: the server's table of the wide characters is the page's");
 }
 
+// --- the title a program gave its terminal, on the tab (Issue #184) ---------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { sessionTitle, sessionTabParts, sessionOptionLabel, sessionTabTip, sessionMatches };")();
+  const plain = { id: "a", name: "shell-3", user_name: null, alive: true, title: "vim README.md" };
+  const named = { id: "b", name: "shell-4", user_name: "Build", alive: true, title: "make -j8", profile: "PowerShell" };
+  eq([h.sessionTitle(plain), h.sessionTitle({ title: "  spaced  " }), h.sessionTitle({}), h.sessionTitle({ title: 5 }), h.sessionTitle(null)].join("|"), "vim README.md|spaced|||", "title: a session's title, or none");
+  // What a Windows console gives a program that set no title — the path of the shell's program — is no title.
+  eq(["C:\\Program Files\\PowerShell\\7\\pwsh.exe", "C:/Windows/system32/cmd.exe", "c:\\x\\node.EXE", "\\\\server\\share\\tools\\sh.exe", "  D:\\a.exe "].map((title) => h.sessionTitle({ title })).join("|"), "||||", "title: the path of a program is none");
+  eq(["vim C:\\a.exe", "C:\\Windows\\system32\\cmd.exe - ping", "node.exe", "C:\\dir\\file.txt", "/usr/bin/zsh", "C:\\a.exe\nx"].map((title) => h.sessionTitle({ title })).join("|"),
+     "vim C:\\a.exe|C:\\Windows\\system32\\cmd.exe - ping|node.exe|C:\\dir\\file.txt|/usr/bin/zsh|C:\\a.exe\nx", "title: what only has a path in it is a title");
+  eq(h.sessionTabTip({ name: "shell-2", alive: true, title: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }), "shell-2", "title: the tooltip has no such title either");
+  // A console that runs with the administrator's rights says so in front of the path (in the language of the system).
+  eq(["Administrator: C:\\Program Files\\PowerShell\\7\\pwsh.exe", "\u7ba1\u7406\u8005: C:\\Windows\\system32\\cmd.exe", "Administrator:  C:\\x\\sh.exe"].map((title) => h.sessionTitle({ title })).join("|"), "||", "title: ... nor is the path with the administrator's mark in front of it");
+  eq(["Administrator: C:\\Windows\\cmd.exe - ping", "Administrator: build", "a/b: C:\\x.exe", "one: two: C:\\x.exe"].map((title) => h.sessionTitle({ title })).join("|"), "Administrator: C:\\Windows\\cmd.exe - ping|Administrator: build|a/b: C:\\x.exe|one: two: C:\\x.exe", "title: ... while other titles with a mark in front are titles");
+  // A title with more than one path in it is a title (cmd.exe's, while it runs a program).
+  eq(["C:\\Windows\\cmd.exe - C:\\tools\\ping.exe", "\\\\srv\\share\\a.exe C:\\b.exe", "C:\\a.exe:D:\\b.exe"].map((title) => h.sessionTitle({ title })).join("|"), "C:\\Windows\\cmd.exe - C:\\tools\\ping.exe|\\\\srv\\share\\a.exe C:\\b.exe|C:\\a.exe:D:\\b.exe", "title: more than one path is a title");
+  // The search looks in the title that is shown: not in a program's path.
+  eq([h.sessionMatches({ name: "shell-1", title: "C:\\OnlyProgram\\pwsh.exe" }, "onlyprogram"), h.sessionMatches({ name: "shell-1", title: "vim OnlyProgram.md" }, "onlyprogram")].join("|"), "false|true", "title: the search does not find a title that is not shown");
+  eq(JSON.stringify(h.sessionTabParts(plain)), JSON.stringify({ label: "shell-3", user: "", title: "vim README.md", state: "" }), "title: a tab without a name shows it after its number");
+  eq(JSON.stringify(h.sessionTabParts(named)), JSON.stringify({ label: "shell-4", user: "Build", title: "", state: "" }), "title: a tab with a name shows the name, not the title");
+  eq(JSON.stringify(h.sessionTabParts({ name: "shell-5", alive: false })), JSON.stringify({ label: "shell-5", user: "", title: "", state: " (exited)" }), "title: a session without one (an older server's) is as it was");
+  // The number and the name are what the tab is called: the title is never in that.
+  eq([h.sessionOptionLabel(plain), h.sessionOptionLabel(named)].join("|"), "shell-3|shell-4 · Build", "title: what a tab is called has no title in it");
+  eq([h.sessionTabTip(plain), h.sessionTabTip(named), h.sessionTabTip({ name: "shell-5", alive: false, profile: "" })].join("|"),
+     "shell-3 — vim README.md|shell-4 · Build (PowerShell) — make -j8|shell-5 (exited)", "title: the tooltip says it, after the profile");
+  ok(h.sessionMatches(plain, "readme") && h.sessionMatches(named, "MAKE build") && !h.sessionMatches(plain, "make"), "title: the list of the tabs is filtered by it too");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

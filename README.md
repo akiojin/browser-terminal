@@ -155,6 +155,8 @@ Every key, and how keys written by earlier versions are treated, is in
 
 The look of the page is a setting of the browser, not of the server: the **Settings** button in the toolbar chooses a dark or a light theme and the terminal's text size, and the browser remembers them. Tabs have keys: **Alt+Shift+T** opens a new tab, **Alt+Shift+←** / **→** go to the tab before / after, and **Alt+Shift+F** (or the **Tabs** button) lists the open tabs with a filter by name, number or directory — Up / Down choose one, Enter goes to it (these four keys are the page's; a program in the terminal does not get them). The past sessions have the same filter.
 
+A tab shows the title the program in it gives its terminal (OSC 0 / 2: what `ssh`, `vim` or a shell's prompt set) — after its number while the tab has no name of its own, and in its tooltip always. The number and a name you give are never replaced by it.
+
 **Read** in the toolbar shows the tab's output as a document instead of a terminal: Markdown in it is drawn (headings, lists, tables, code blocks, links), which is what an agent's answers are written in. It reads the end of the history (the last 512 KB), follows new output, and Esc goes back to the terminal; while it is open, nothing typed goes to the program.
 
 ## Agent API (when `api_enabled = true`)
