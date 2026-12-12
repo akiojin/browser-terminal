@@ -262,7 +262,6 @@ test("the border is dragged, and kept; Split chooses a tab; a tab that leaves ta
   // With one tab there is nothing to show beside it: Split says so.
   await tab(page, ids[0]).locator(".tclose").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
-  await page.locator("#split").click();
-  await expect(page.locator("#tabsdlg")).toBeHidden();
-  await expect(page.locator("#tabnote")).toContainText("open a second tab first");
+  await expect(page.locator("#split")).toBeDisabled();
+  await expect(page.locator("#split")).toHaveAttribute("title", /open a second tab/);
 });

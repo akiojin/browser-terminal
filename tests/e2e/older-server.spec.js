@@ -338,13 +338,16 @@ async function saved(download) {
 test("Download history saves the whole history as a text file: also what the page has not loaded", async ({ page }) => {
   test.setTimeout(240000);
   await open(page);
+  await page.locator("#more").click();
   await expect(dl(page)).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(dl(page)).toHaveText("Download history");
   await run(page, "wide 20000", "PRINTED-20000");
   await page.waitForTimeout(2500); // a save
   await again(page, "PRINTED-20000");
   const s0 = await state(page);
   expect(s0.from, "the page holds the last part only").toBeGreaterThan(256 * 1024);
+  await page.locator("#more").click();
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), dl(page).click()]);
   expect(download.suggestedFilename(), "the name the server gives: the tab's").toMatch(/^[\w.-]+-history\.txt$/);
   expect(download.url(), "the browser's own download, from the server").toContain(`/sessions/${await page.evaluate(() => sessionId)}/history.txt`);
@@ -374,6 +377,7 @@ test("the server cannot give the file: said in the page, and nothing is download
   // The answer takes its time: the button waits.
   let release;
   await page.route(/history\.txt/, async (route) => { await new Promise((r) => { release = r; }); await route.fulfill({ status: 503, body: "" }); });
+  await page.locator("#more").click();
   await dl(page).click();
   await expect(dl(page)).toHaveText("Preparing download…");
   await expect(dl(page)).toBeDisabled();
@@ -385,6 +389,7 @@ test("the server cannot give the file: said in the page, and nothing is download
   // The tab is gone on the server (404), the server is not ready (503).
   for (const [status, said] of [[404, "closed"], [503, "starting or being updated"]]) {
     await page.route(/history\.txt/, (route) => route.fulfill({ status, body: "" }));
+    await page.locator("#more").click();
     await dl(page).click();
     await expect(page.locator("#clipnote")).toContainText("History was not downloaded: ");
     await expect(page.locator("#clipnote")).toContainText(said);
@@ -394,6 +399,7 @@ test("the server cannot give the file: said in the page, and nothing is download
   }
   expect(downloads, "no file was made").toBe(0);
   // And then it works.
+  await page.locator("#more").click();
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), dl(page).click()]);
   expect(await saved(download)).toContain("PRINTED-200");
 });
@@ -411,6 +417,7 @@ test("a history of 100 MB is downloaded without the page holding it", async ({ p
   let most = 0;
   const watch = setInterval(async () => { try { most = Math.max(most, await heap()); } catch (e) { /* the page is busy */ } }, 100);
   const t0 = Date.now();
+  await page.locator("#more").click();
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 300000 }), dl(page).click()]);
   const ms = Date.now() - t0;
   const to = path.join(tmp, "saved-long.txt");

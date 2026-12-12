@@ -168,7 +168,7 @@ test("the keys work from the search field and from the row of tabs, and not unde
   await page.keyboard.press("Alt+Shift+ArrowRight");
   await expect.poll(() => active(page)).toBe(ids[2]);
   // While a tab is being named the keys are the field's: no tab is gone to, and the name typed so far stays.
-  await page.locator(`#tabs .tab[data-id="${ids[2]}"]`).click();
+  await page.locator(`#tabs .tab[data-id="${ids[2]}"]`).dblclick();
   await expect(page.locator("#renameinput")).toBeVisible();
   await page.keyboard.type("half a na");
   await page.keyboard.press("Alt+Shift+ArrowRight");
@@ -187,11 +187,22 @@ test("the keys work from the search field and from the row of tabs, and not unde
   await expect(page.locator("#tabs .tab")).toHaveCount(3);
   await page.keyboard.press("Escape");
   await expect(page.locator("#tabmenu")).toBeHidden();
+  // More takes the keys until it closes.
+  await page.locator("#more").click();
+  await page.keyboard.press("Alt+Shift+ArrowLeft");
+  await page.keyboard.press("Alt+Shift+T");
+  await page.keyboard.press("Control+Shift+F");
+  await expect(page.locator("#moremenu")).toBeVisible();
+  await expect(page.locator("#tabs .tab")).toHaveCount(3);
+  expect(await active(page)).toBe(ids[2]);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#ime")).toBeFocused();
   // Under the dialog of the past sessions nothing moves, and no tab is opened.
   await page.locator(`#tabs .tab[data-id="${ids[0]}"] .tclose`).click();
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
+  await page.locator("#more").click();
   await page.locator("#past").click();
-  await expect(page.locator("#pastdlg")).toBeVisible();
+  await expect(page.locator("#tabsdlg")).toBeVisible();
   await page.keyboard.press("Alt+Shift+ArrowLeft");
   await page.keyboard.press("Alt+Shift+T");
   await page.waitForTimeout(400);

@@ -96,9 +96,10 @@ test("the × of a tab ends its session and moves it to the past sessions", async
   expect((await sessions()).map((s) => s.id)).not.toContain(id);
   expect((await past()).map((s) => s.id)).toContain(id);
   // …and the page lists it there.
+  await page.locator("#more").click();
   await page.locator("#past").click();
   await expect(page.locator("#pastlist .prow", { hasText: number })).toHaveCount(1);
-  await page.locator("#pastclose").click();
+  await page.locator("#tabsclose").click();
 
   // A tab that is not on show closes the same way; the one on show stays.
   await page.locator("#new").click();
@@ -200,7 +201,12 @@ test("a session whose connection is gone says so: what is typed is not dropped i
   await expect(page.locator("#loading")).toBeVisible();
   await expect(page.locator("#loading")).toHaveAttribute("data-state", "failed");
   await expect(page.locator("#loadtitle")).toContainText(/connection was lost|Not connected/);
-  await expect(page.locator("#ctrlc")).toBeDisabled();
+  await page.locator("#more").click();
+  for (const action of ["#ctrlc", "#ctrld", '[data-action="paste"]']) {
+    await expect(page.locator(action)).toBeDisabled();
+    await expect(page.locator(action)).toHaveAttribute("data-reason", "not connected");
+  }
+  await page.keyboard.press("Escape");
   expect(await screenText(page)).toContain("typed-while-connected");
   // Typing now: the page still says that there is no connection.
   await page.locator("#termwrap").click();

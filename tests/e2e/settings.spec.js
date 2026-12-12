@@ -203,7 +203,7 @@ test("in the light theme the dialogs, the menus and the search are light too", a
     const m = /rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)/.exec(getComputedStyle(el).backgroundColor);
     return !m || m[4] === "0" ? null : (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255;
   }, selector);
-  for (const selector of ["body", "header", "#termwrap", "#find", "#tabs .tab.active"]) expect(await lightness(selector), selector).toBeGreaterThan(0.8);
+  for (const selector of ["body", "header", "#termwrap", ".tabrow", "#tabs .tab.active"]) expect(await lightness(selector), selector).toBeGreaterThan(0.8);
   // The search.
   await page.locator("#find").click();
   await expect(page.locator("#findbar")).toBeVisible();
@@ -224,9 +224,10 @@ test("in the light theme the dialogs, the menus and the search are light too", a
   await page.keyboard.press("Escape");
   // The past sessions: close the tab, open the dialog.
   await page.locator("#tabs .tab.active .tclose").click();
-  await expect(page.locator("#past")).toBeVisible();
+  await page.locator("#more").click();
+  expect(await lightness("#moremenu")).toBeGreaterThan(0.8);
   await page.locator("#past").click();
-  await expect(page.locator("#pastdlg")).toBeVisible();
-  expect(await lightness("#pastdlg")).toBeGreaterThan(0.8);
+  await expect(page.locator("#tabsdlg")).toBeVisible();
+  expect(await lightness("#tabsdlg")).toBeGreaterThan(0.8);
   await page.screenshot({ path: test.info().outputPath("light-past.png") });
 });
