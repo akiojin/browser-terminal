@@ -3186,17 +3186,18 @@ function mdInline(src) {
       let j = i;
       while (j < n && !/[\s<>"'`]/.test(s[j])) j++;
       // Not the stop after it, nor a bracket that was opened before it.
-      let href = s.slice(i, j);
-      for (;;) {
-        const last = href[href.length - 1];
-        if (/[.,;:!?*_~\]]/.test(last)) { href = href.slice(0, -1); continue; }
-        if (last === ")") {
-          let open = 0, shut = 0;
-          for (const c of href) { if (c === "(") open++; else if (c === ")") shut++; }
-          if (shut > open) { href = href.slice(0, -1); continue; }
-        }
+      // (The brackets are counted once, and the end is found without
+      // making the text again for every character that is not of it.)
+      let open = 0, shut = 0;
+      for (let k = i; k < j; k++) { if (s[k] === "(") open++; else if (s[k] === ")") shut++; }
+      let end = j;
+      while (end > i) {
+        const last = s[end - 1];
+        if (/[.,;:!?*_~\]]/.test(last)) { end--; continue; }
+        if (last === ")" && shut > open) { shut--; end--; continue; }
         break;
       }
+      const href = s.slice(i, end);
       if (mdLinkOk(href)) {
         flush();
         out.push({ t: "link", href, c: [{ t: "text", v: href }] });
@@ -3210,7 +3211,74 @@ function mdInline(src) {
   return out;
 }
 function mdIndent(line) { let k = 0; while (k < line.length && (line[k] === " " || line[k] === "\t")) k++; return k; }
-const MD_FENCE = /^(`{3,}|~{3,})[ \t]*([^\s`]*)[^`]*$/;
+// A line that opens a fenced block: three or more ` or ~, then the name
+// of a language, and no ` after them. [the line, the fence, the name], or
+// null. (Read by hand, in one pass: a pattern for it took a time that grew
+// with the square of a long line's length.)
+function mdFence(body) {
+  const ch = body[0];
+  if (ch !== "`" && ch !== "~") return null;
+  let k = 0;
+  while (body[k] === ch) k++;
+  if (k < 3 || body.indexOf("`", k) >= 0) return null;
+  let a = k;
+  while (body[a] === " " || body[a] === "\t") a++;
+  let b = a;
+  while (b < body.length && !/\s/.test(body[b])) b++;
+  return [body, body.slice(0, k), body.slice(a, b)];
+}
+// The end of a text that comes as pieces of bytes (UTF-8): no more than
+// `max` bytes of it, from the start of a line (of a character, when the
+// last line alone is longer) — and no more is held meanwhile than about
+// twice that. push(Uint8Array); finish() → { bytes, cut }.
+function mdEndKeeper(max) {
+  let chunks = [], total = 0, dropped = false, prev = -1; // prev: the byte in front of what is held
+  return {
+    push(chunk) {
+      if (chunk.length > max + 1) {
+        chunk = chunk.slice(chunk.length - max - 1);
+        chunks = []; total = 0; dropped = true; prev = -1;
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+      while (chunks.length > 1 && total - chunks[0].length >= max) {
+        const first = chunks.shift();
+        total -= first.length;
+        if (first.length) prev = first[first.length - 1];
+        dropped = true;
+      }
+    },
+    held() { return total; },
+    finish() {
+      const all = new Uint8Array(total);
+      let at = 0;
+      for (const c of chunks) { all.set(c, at); at += c.length; }
+      if (!dropped && total <= max) return { bytes: all, cut: false };
+      let from = Math.max(0, total - max);
+      const atLine = (from > 0 ? all[from - 1] : prev) === 10;
+      while (from < total && (all[from] & 0xc0) === 0x80) from++; // (to a whole character)
+      if (!atLine) {
+        const nl = all.indexOf(10, from);
+        if (nl >= 0 && nl + 1 < total) from = nl + 1;
+      }
+      return { bytes: all.subarray(from), cut: true };
+    },
+  };
+}
+// Where the block that was at the top of the reading view is, after the
+// text was read again: `keys` are the blocks now, `key` that block,
+// `was` its place before. Blocks in front may have been dropped (the
+// history's end moves on): the same block nearest in front of its old
+// place — or, with none there, the first one after it. -1: it is gone.
+function mdAnchorIndex(keys, key, was) {
+  let best = -1;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] !== key) continue;
+    if (i <= was) best = i;
+    else { if (best < 0) best = i; break; }
+  }
+  return best;
+}
 const MD_HEADING = /^(#{1,6})[ \t]+(\S.*)$/;
 const MD_RULE = /^([-*_])(?:[ \t]*\1){2,}$/;
 const MD_ITEM = /^([-*+•]|\d{1,9}[.)])[ \t]+(\S.*)$/;
@@ -3268,7 +3336,7 @@ function mdBlockLines(lines, depth) {
     const body = line.slice(ind);
     let m;
     // A fenced block: to the fence that closes it, or to the end.
-    if ((body[0] === "`" || body[0] === "~") && (m = MD_FENCE.exec(body))) {
+    if ((m = mdFence(body))) {
       endPara();
       const fence = m[1], code = [];
       i++;
@@ -7113,11 +7181,18 @@ setInterval(() => { refreshSessions(); if (pastSupported !== false) refreshPast(
 document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ preventScroll: true }); };
 // --- the keys for the tabs (BT-009 FR-29) -----------------------------------
 // Wherever the focus is in the page — the terminal, the row of tabs, the
-// search field — but not while a dialog is open over it. They are taken
-// before the terminal sees them: the program does not get them.
+// search field — but not while a dialog or a menu is open over it, and not
+// while a tab or a group is being named (the keys are the field's: going
+// to another tab would drop the name typed so far). They are taken before
+// the terminal sees them: the program does not get them.
+function tabKeysYield() {
+  if (document.querySelector("dialog[open], #tabmenu:not([hidden]), #profmenu:not([hidden])")) return true;
+  const ae = document.activeElement;
+  return !!(ae && ae.tagName === "INPUT" && ae.closest("#tabs"));
+}
 window.addEventListener("keydown", (e) => {
   const action = tabKeyAction(e);
-  if (!action || e.isComposing || document.querySelector("dialog[open]")) return;
+  if (!action || e.isComposing || tabKeysYield()) return;
   e.preventDefault();
   e.stopPropagation();
   if (e.repeat && action === "new") return; // (a key held down opens one tab)
@@ -7762,6 +7837,19 @@ function mdPaint(text, cut) {
   // At the end (or nothing drawn yet): it stays at the end.
   const atEnd = mdShown === null || mdBody.scrollHeight - mdBody.scrollTop - mdBody.clientHeight < 32;
   const top = mdBody.scrollTop;
+  // Read in the middle: the block the view begins in, and how far into it.
+  // (When the history is longer than what is read, lines leave its front
+  // as output comes: the same offset would then show other text.)
+  const blockKey = (el) => el.tagName + "\n" + el.textContent;
+  let anchor = null;
+  if (!atEnd) {
+    const base = mdBody.getBoundingClientRect().top;
+    const kids = mdBody.children;
+    for (let i = 0; i < kids.length; i++) {
+      const r = kids[i].getBoundingClientRect();
+      if (r.bottom - base > 0.5) { anchor = { key: blockKey(kids[i]), index: i, into: base - r.top }; break; }
+    }
+  }
   mdShown = shown;
   const page = document.createDocumentFragment();
   if (cut) page.appendChild(mdNote("Earlier output is not shown here: this is the end of the history (about " + Math.round(MD_TAIL_BYTES / 1024) + " KB). Download history has all of it."));
@@ -7769,7 +7857,13 @@ function mdPaint(text, cut) {
   else mdInto(page, mdBlocks(text));
   mdBody.textContent = "";
   mdBody.appendChild(page);
-  mdBody.scrollTop = atEnd ? mdBody.scrollHeight : top;
+  let to = atEnd ? mdBody.scrollHeight : top;
+  if (anchor) {
+    const kids = Array.from(mdBody.children);
+    const at = mdAnchorIndex(kids.map(blockKey), anchor.key, anchor.index);
+    if (at >= 0) to = mdBody.scrollTop + kids[at].getBoundingClientRect().top - mdBody.getBoundingClientRect().top + anchor.into;
+  }
+  mdBody.scrollTop = to;
 }
 async function mdLoad() {
   if (!mdOpen || mdBusy) return;
@@ -7786,10 +7880,21 @@ async function mdLoad() {
     const res = await fetch("/sessions/" + encodeURIComponent(id) + "/history.txt" + authQuery() + "&tail=" + MD_TAIL_BYTES, { signal: ctl.signal, cache: "no-store" });
     status = res.status;
     if (res.ok) {
-      text = await res.text();
-      cut = res.headers.get("X-BT-History-Cut") === "1";
-      // (A server that does not know `tail` gives all of it: the end is taken here.)
-      if (text.length > MD_TAIL_BYTES) { text = text.slice(-MD_TAIL_BYTES); text = text.slice(text.indexOf("\n") + 1); cut = true; }
+      // A server that does not know `tail` gives all of the history: it
+      // is read as it comes, and only its end is held (in bytes, as the
+      // server counts them).
+      const keep = mdEndKeeper(MD_TAIL_BYTES);
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          keep.push(value);
+        }
+      } else keep.push(new Uint8Array(await res.arrayBuffer()));
+      const end = keep.finish();
+      text = new TextDecoder().decode(end.bytes);
+      cut = end.cut || res.headers.get("X-BT-History-Cut") === "1";
     }
   } catch (e) { status = 0; }
   clearTimeout(wait);
