@@ -3040,5 +3040,46 @@ else {
      "true,false,false,false,false,false", "split: the side pane shows another open tab, never the one on the left");
 }
 
+// --- a program sets the clipboard: OSC 52 (Issue #186; BT-009 FR-34) --------
+{
+  const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
+  const cBegin = html.indexOf("/* === TERM-CORE-BEGIN === */"), cEnd = html.indexOf("/* === TERM-CORE-END === */");
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  const core = new Function(html.slice(cBegin, cEnd) + "\nreturn { TermCore, TC_OSC52_MAX };")();
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { osc52From, osc52Said };")();
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  // What the terminal hands over, for a stream fed in pieces of `step`.
+  const copied = (stream, step) => {
+    const t = new core.TermCore(40, 5);
+    const got = [], answered = [];
+    t.onClipboard = (text) => got.push(text);
+    t.onResponse = (s) => answered.push(s);
+    for (let i = 0; i < stream.length; i += step) t.feed(stream.slice(i, i + step));
+    return { got, answered, screen: t.screenText().split("\n")[0] };
+  };
+  for (const step of [1, 3, 4096]) {
+    const r = copied("a\x1b]52;c;" + b64("hello") + "\x07b\x1b]52;p;" + b64("second \u65e5\u672c\u8a9e\n2 lines") + "\x1b\\c", step);
+    eq(JSON.stringify(r.got), JSON.stringify(["hello", "second \u65e5\u672c\u8a9e\n2 lines"]), "osc52: the text a program sets, ended by BEL or ST (pieces of " + step + ")");
+    eq(r.screen, "abc", "osc52: nothing of it is drawn (pieces of " + step + ")");
+  }
+  // Which clipboard is named does not matter; base64 without its padding is read.
+  eq(JSON.stringify(copied("\x1b]52;;" + b64("x") + "\x07\x1b]52;s0;" + b64("yy") + "\x07\x1b]52;c;" + b64("zz").replace(/=+$/, "") + "\x07", 4096).got), JSON.stringify(["x", "yy", "zz"]), "osc52: any selection name; padding or none");
+  // A program is never told what the clipboard holds.
+  const asked = copied("\x1b]52;c;?\x07\x1b]52;;?\x1b\\", 4096);
+  eq(JSON.stringify([asked.got, asked.answered]), "[[],[]]", "osc52: asking for the clipboard is not answered");
+  // What is not base64, or is empty, sets nothing (the clipboard is not emptied by a program).
+  eq(JSON.stringify(copied("\x1b]52;c;not base64!\x07\x1b]52;c;\x07\x1b]52;c\x07\x1b]52\x07\x1b]520;c;" + b64("no") + "\x07\x1b]5;c;" + b64("no") + "\x07", 4096).got), "[]", "osc52: bad or empty data, and other sequences, set nothing");
+  // A long text is whole; one that is too long is dropped whole, and what follows is read.
+  const long = "0123456789".repeat(5000);
+  eq(copied("\x1b]52;c;" + b64(long) + "\x07", 4096).got[0] === long, true, "osc52: 50,000 characters are handed over whole");
+  const tooLong = copied("\x1b]52;c;" + "QUJD".repeat(core.TC_OSC52_MAX / 4 + 10) + "\x07after\x1b]52;c;" + b64("ok") + "\x07", 65536);
+  eq(JSON.stringify([tooLong.got, tooLong.screen]), JSON.stringify([["ok"], "after"]), "osc52: more than the most is not cut short and handed over: it is dropped");
+  // Without anyone to hand it to, nothing happens.
+  { const t = new core.TermCore(20, 3); t.feed("\x1b]52;c;" + b64("x") + "\x07ok"); eq(t.screenText().split("\n")[0], "ok", "osc52: a terminal nobody listens to reads on"); }
+  // The setting: off unless it was turned on.
+  eq([h.osc52From("on"), h.osc52From("off"), h.osc52From(null), h.osc52From(""), h.osc52From("true"), h.osc52From("ON")].join(","), "true,false,false,false,false,false", "osc52: allowed only when it was turned on");
+  eq([h.osc52Said(1), h.osc52Said(1234), h.osc52Said(0)].join("|"), "A program copied 1 character to the clipboard.|A program copied 1,234 characters to the clipboard.|A program copied 0 characters to the clipboard.", "osc52: what is said when it was done");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);
