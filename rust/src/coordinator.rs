@@ -1368,8 +1368,17 @@ impl Core {
         // is there, or not at all.
         let beside = match new.cwd_of.as_deref() {
             None => None,
-            Some(other) => match self.sessions.iter().find(|s| s.id == other) {
-                Some(session) => Some(session.cwd.clone()),
+            Some(other) => match self.sessions.iter().position(|s| s.id == other) {
+                Some(index) => {
+                    // Asked of the operating system now: a shell that says
+                    // no OSC 7 may have moved since anybody asked for the
+                    // list. (What the system cannot say, and a shell that
+                    // has ended: the directory known last.)
+                    if self.refresh_cwd(index) {
+                        self.schedule_persist();
+                    }
+                    Some(self.sessions[index].cwd.clone())
+                }
                 None => return Err(format!("{NO_SUCH_SESSION}{other}")),
             },
         };
@@ -3072,6 +3081,23 @@ mod tests {
     fn started(rig: &Rig, n: usize) -> (String, Vec<String>, String) {
         let spec = rig.backend.spawns.lock().unwrap()[n].spec.clone();
         (spec.program, spec.args, spec.cwd.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn a_new_session_starts_where_the_other_one_is_now_though_nobody_asked_for_the_list() {
+        // (PR #217, review.) A shell that says no OSC 7 has changed its
+        // directory, and no list was asked for since: the directory is the
+        // one the operating system reports now, not the one known before.
+        let mut rig = rig();
+        let mut first = rig.attach_new();
+        let id = first.session();
+        first.drain();
+        rig.os_cwd("/srv/app");
+        rig.core.create(None, None, Some(id.clone())).unwrap();
+        assert_eq!(started(&rig, 1).2, "/srv/app");
+        // The page of the other one is told where it is, as it is with the list.
+        assert_eq!(first.drain(), [Outbound::Text(r#"{"type":"cwd","cwd":"/srv/app"}"#.into())]);
+        assert_eq!(rig.list()[0].cwd, "/srv/app");
     }
 
     #[test]
