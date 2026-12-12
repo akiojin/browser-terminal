@@ -11,7 +11,8 @@ name: Version Release
 #   3. commits "Version X.Y.Z" (Cargo.toml + Cargo.lock) directly to
 #      develop — that push makes the Release workflow publish the RC,
 #   4. pushes the tag vX.Y.Z on that commit — that makes the Release
-#      workflow publish the formal release.
+#      workflow publish the formal release,
+#   5. after publication, advances develop to X.Y.(Z+1) for the next RCs.
 #
 # The pushes use PERSONAL_ACCESS_TOKEN on purpose: a push made with
 # GITHUB_TOKEN does not trigger other workflows, so the Release
@@ -42,6 +43,8 @@ jobs:
   release:
     name: bump, tag and release
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.next }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -49,107 +52,89 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
 
-      - name: Compute the next version
+      - name: Bump and push the release version to develop
         id: version
         env:
           BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
-          current=$(python3 - <<'PY'
-          import re
-          text = open('rust/Cargo.toml').read()
-          package = text.split('[package]', 1)[1].split('[', 1)[0]
-          print(re.search(r'version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', package).group(1))
-          PY
-          )
-          IFS=. read -r major minor patch <<<"$current"
-          case "$BUMP" in
-            major) major=$((major + 1)); minor=0; patch=0 ;;
-            minor) minor=$((minor + 1)); patch=0 ;;
-            patch) patch=$((patch + 1)) ;;
-            *) echo "unknown bump: $BUMP" >&2; exit 1 ;;
-          esac
-          next="$major.$minor.$patch"
-          if git rev-parse "v$next" >/dev/null 2>&1; then
-            echo "tag v$next already exists; refusing to release it twice" >&2
+          next=$(python3 .github/bump-version.py "$BUMP")
+          if git show-ref --verify --quiet "refs/tags/v$next"; then
+            echo "::error::v$next is already tagged"
             exit 1
           fi
-          echo "current=$current" >>"$GITHUB_OUTPUT"
-          echo "next=$next" >>"$GITHUB_OUTPUT"
-          echo "Version $current -> $next (bump: $BUMP)"
-
-      - name: Write the new version into Cargo.toml and Cargo.lock
-        env:
-          NEXT: ${{ steps.version.outputs.next }}
-        run: |
-          set -euo pipefail
-          python3 - "$NEXT" <<'PY'
-          import re, sys
-          nxt = sys.argv[1]
-
-          toml_path = 'rust/Cargo.toml'
-          text = open(toml_path).read()
-          head, sep, rest = text.partition('[package]')
-          package, sep2, tail = rest.partition('\n[')
-          package_new, count = re.subn(
-              r'version\s*=\s*"[0-9]+\.[0-9]+\.[0-9]+"',
-              f'version = "{nxt}"', package, count=1)
-          assert count == 1, 'Cargo.toml [package] version not found'
-          open(toml_path, 'w').write(head + sep + package_new + sep2 + tail)
-
-          lock_path = 'rust/Cargo.lock'
-          lock = open(lock_path).read()
-          lock_new, count = re.subn(
-              r'(name = "browser-terminal"\nversion = ")[0-9]+\.[0-9]+\.[0-9]+(")',
-              rf'\g<1>{nxt}\g<2>', lock, count=1)
-          assert count == 1, 'Cargo.lock browser-terminal entry not found'
-          open(lock_path, 'w').write(lock_new)
-          PY
-          git diff --stat
-
-      - name: Commit and push to develop
-        env:
-          NEXT: ${{ steps.version.outputs.next }}
-        run: |
-          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Version $NEXT"
+          git commit -m "Version $next" -- rust/Cargo.toml rust/Cargo.lock
           git push origin develop
+          echo "next=$next" >> "$GITHUB_OUTPUT"
 
-      # The tag goes out only after the RC for this exact commit has
-      # been published: if the formal tag already exists when the
-      # Release workflow's plan step runs, it skips the RC entirely,
-      # and a failed RC build must stop the formal release anyway.
-      - name: Wait for the RC run of this commit
+      # The two push runs share a commit. Match the ref too, and require
+      # publish to have run: a skipped publication can still mean success.
+      - name: Wait for the RC, tag its commit and verify formal publication
         env:
           GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          TAG: v${{ steps.version.outputs.next }}
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD)
-          run_id=""
-          for i in $(seq 1 30); do
-            run_id=$(gh run list --workflow release.yml --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-            [ -n "$run_id" ] && break
-            sleep 10
-          done
-          if [ -z "$run_id" ]; then
-            echo "no Release run appeared for $sha; refusing to tag" >&2
+          wait_for_publication() {
+            local ref=$1 run_id
+            for i in {1..30}; do
+              run_id=$(gh run list --workflow release.yml --event push --commit "$sha" \
+                --branch "$ref" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+              if [ -n "$run_id" ]; then
+                gh run watch "$run_id" --exit-status --interval 20
+                published=$(gh run view "$run_id" --json jobs --jq 'any(.jobs[]; .name == "publish" and .conclusion == "success")')
+                if [ "$published" != true ]; then
+                  echo "::error::Release run $run_id did not publish $ref"
+                  exit 1
+                fi
+                return
+              fi
+              sleep 10
+            done
+            echo "::error::No Release push run for $ref at $sha"
+            exit 1
+          }
+
+          wait_for_publication develop
+          git tag "$TAG" "$sha"
+          git push origin "refs/tags/$TAG"
+          wait_for_publication "$TAG"
+          public=$(gh release view "$TAG" --json isDraft,isPrerelease,publishedAt \
+            --jq '.isDraft == false and .isPrerelease == false and .publishedAt != null')
+          if [ "$public" != true ]; then
+            echo "::error::$TAG is not a published stable release"
             exit 1
           fi
-          gh run watch "$run_id" --exit-status --interval 20
+          echo "## Published $TAG (bump: ${{ inputs.bump }})" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Push the release tag
+  # A separate job so a rejected push can be retried with "Re-run failed
+  # jobs" without repeating the release. Include intervening develop merges.
+  next-cycle:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: develop
+          fetch-depth: 0
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+
+      - name: Start the next RC cycle
         env:
-          NEXT: ${{ steps.version.outputs.next }}
+          RELEASED: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
-          git tag "v$NEXT"
-          git push origin "v$NEXT"
-          {
-            echo "## Version $NEXT released"
-            echo
-            echo "- Bump: ${{ inputs.bump }} (from ${{ steps.version.outputs.current }})"
-            echo "- The RC for this commit is published; the tag v$NEXT now publishes the formal release."
-            echo "- Watch the Release workflow for the tag run to finish."
-          } >>"$GITHUB_STEP_SUMMARY"
+          git merge-base --is-ancestor "refs/tags/v$RELEASED" HEAD
+          next=$(python3 .github/bump-version.py patch --expected "$RELEASED")
+          if git show-ref --verify --quiet "refs/tags/v$next"; then
+            echo "::error::v$next is already tagged"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Start the $next RC cycle" -- rust/Cargo.toml rust/Cargo.lock
+          git push origin develop
+          echo "Started the $next RC cycle on develop after v$RELEASED." >> "$GITHUB_STEP_SUMMARY"
