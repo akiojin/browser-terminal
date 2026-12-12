@@ -3346,6 +3346,21 @@ function selOnFrom(stored) { return stored === "on"; }
 // tabs that are marked; `list`: the sessions, in the order of the tabs;
 // `shown`: the tab on show. What is typed goes to the others of the set
 // when — and only when — the tab on show is of the set itself.
+// The most tabs of one set: the server passes input to the tab itself
+// and to 32 others (BT-006 FR-11, item 17).
+const CAST_SET_MAX = 33;
+// The set after the tabs `ids` are marked (`on`) or their marks taken
+// away: { set, refused }. Marks that would make it more than the most
+// are refused — all of them, and the set is as it was.
+function castMarked(set, ids, on) {
+  const next = new Set(set);
+  for (const id of ids) { if (on) next.add(id); else next.delete(id); }
+  if (on && next.size > CAST_SET_MAX && next.size > set.size) return { set: new Set(set), refused: true };
+  return { set: next, refused: false };
+}
+// Whether the tab of `s` shows the mark: not on a server that passes no
+// input on (`supported`), not when its shell has ended.
+function castShown(set, s, supported) { return !!(supported && s && s.alive && set && set.has(s.id)); }
 function castTargets(set, list, shown) {
   if (!set || !shown || !set.has(shown)) return [];
   return (list || []).filter((s) => s.id !== shown && s.alive && set.has(s.id)).map((s) => s.id);
@@ -7113,7 +7128,9 @@ function paintCast() {
 }
 // Marks the tabs `ids` (or takes their marks away).
 function castMark(ids, on) {
-  for (const id of ids) { if (on) castIds.add(id); else castIds.delete(id); }
+  const marked = castMarked(castIds, ids, on);
+  if (marked.refused) { progNote("No more than " + CAST_SET_MAX + " tabs can be typed into together: nothing was marked.", 7000); return; }
+  castIds = marked.set;
   paintTabMarks();
 }
 document.getElementById("caststop").onclick = () => { castIds.clear(); paintTabMarks(); ime.focus({ preventScroll: true }); };
@@ -7133,7 +7150,7 @@ function paintTabMarks() {
     if (!s) continue;
     const mark = tabSays(s);
     // (A tab opened with a profile says which.)
-    const cast = castIds.has(s.id) && s.alive;
+    const cast = castShown(castIds, s, castSupported);
     put(el, mark, sessionTabTip(s) + (s.id === sideId ? " — shown in the side pane" : "") + (cast ? " — typed into together with the other marked tabs" : "") + (mark ? " — " + TAB_MARK_SAID[mark] : ""));
     el.classList.toggle("side", s.id === sideId); // (shown in the side pane)
     el.classList.toggle("cast", cast);

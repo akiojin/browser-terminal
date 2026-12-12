@@ -1707,8 +1707,9 @@ async fn serve_socket(
                         ClientFrame::Input(data) => {
                             if let Some(audit) = &audit {
                                 // `data` is the frame's text (or its "data" string): valid UTF-8.
-                                for line in typed.feed(&String::from_utf8_lossy(&data)) {
-                                    audit.record(&attached.name, "ws", &line);
+                                // (A line of which a part went to other sessions too says so.)
+                                for (line, cast) in typed.feed_cast(&String::from_utf8_lossy(&data), false) {
+                                    audit.record(&attached.name, if cast { "ws-cast" } else { "ws" }, &line);
                                 }
                             }
                             coordinator.input(attached.session.clone(), data)
@@ -1717,7 +1718,7 @@ async fn serve_socket(
                         // not there, or whose shell has ended, takes none).
                         ClientFrame::InputAlso { data, also } => {
                             if let Some(audit) = &audit {
-                                for line in typed.feed(&String::from_utf8_lossy(&data)) {
+                                for (line, _) in typed.feed_cast(&String::from_utf8_lossy(&data), true) {
                                     audit.record(&attached.name, "ws-cast", &line);
                                 }
                             }
