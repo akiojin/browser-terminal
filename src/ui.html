@@ -3880,14 +3880,33 @@ function keysStored(keys) { return Object.assign({}, keys || {}); }
 function keysFrom(stored) {
   let obj = null;
   try { obj = typeof stored === "string" && stored ? JSON.parse(stored) : null; } catch (e) { obj = null; }
-  let keys = {};
+  const keys = {};
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return keys;
+  // All of it first — what is an action, and a key that may be one — and
+  // then, as a whole, whether a key is there twice: two actions that took
+  // each other's keys keep them (read one by one, each would meet the key
+  // the other still had). Of two that want one key, the first has it; one
+  // that wants a key another action has of its own does not get it.
   for (const id of Object.keys(obj)) {
-    if (typeof obj[id] !== "string") continue;
-    const r = keySet(keys, id, obj[id]);
-    if (r.ok) keys = r.keys;
+    if (typeof obj[id] !== "string" || !KEY_ACTIONS.some((a) => a.id === id)) continue;
+    if (obj[id] !== "" && keyComboWhyNot(obj[id])) continue;
+    keys[id] = obj[id];
   }
-  return keys;
+  for (;;) {
+    let drop = null;
+    const has = new Map(); // key → the action that has it
+    for (const action of KEY_ACTIONS) {
+      if (Object.prototype.hasOwnProperty.call(keys, action.id)) continue; // (its own keys: they stay)
+      for (const key of action.keys) has.set(key, action.id);
+    }
+    for (const id of Object.keys(keys)) {
+      if (keys[id] === "") continue;
+      if (has.has(keys[id])) { drop = id; break; }
+      has.set(keys[id], id);
+    }
+    if (drop === null) return keys;
+    delete keys[drop];
+  }
 }
 // A key as it is shown.
 function keyShown(combo) {
@@ -5253,7 +5272,7 @@ function paintKeyHints() {
   for (const [id, action, said, aria] of [
     ["new", "new", "New session", true],
     ["alltabs", "find", "Find a tab: the open tabs, filtered by name, number or directory", true],
-    ["find", "search", "Find text in the history and on the screen", false],
+    ["find", "search", "Find text in the history and on the screen", true],
   ]) {
     const el = document.getElementById(id);
     if (!el) continue;
@@ -7172,10 +7191,11 @@ function keyToSeq(e) {
 }
 function onTerminalKey(e) {
   if (composing || e.isComposing) return;
-  // Ctrl-C copies when there is a selection, like xterm.js.
-  if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
   // The keys of the page (BT-009 FR-43): as they are set.
   const action = pageKeyAction(e);
+  // Ctrl-C copies when there is a selection, like xterm.js — the plain
+  // Ctrl+C (Cmd+C), and not a key that the page was given.
+  if (!action && (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C") && selectionText()) return;
   if (action === "copy") {
     copySelected(selectedNow()).then(boxClear);
     e.preventDefault(); return;
@@ -7223,8 +7243,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
   // Copying (and the other browser shortcuts on a selection) keep the
   // selection: giving the field the focus would drop it.
-  if ((e.ctrlKey || e.metaKey) && selectionText() && keyToSeq(e) === undefined) return;
-  if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C") && selectionText()) return;
+  // (Not a key the page was given: that one is the page's, on a selection too.)
+  if (!pageKeyAction(e)) {
+    if ((e.ctrlKey || e.metaKey) && selectionText() && keyToSeq(e) === undefined) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "c" || e.key === "C") && selectionText()) return;
+  }
   ime.focus({ preventScroll: true });
   if (document.activeElement === ime) onTerminalKey(e);
 });
