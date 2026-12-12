@@ -3199,7 +3199,26 @@ else {
   eq(h.uploadSaid(3, [], "C:\\work"), "Uploaded 3 files to C:\\work.", "upload: said when all went");
   // Typing into several tabs at once (BT-009 FR-39).
   {
-    const c = new Function(html.slice(hBegin, hEnd) + "\nreturn { castTargets, castSaid };")();
+    const c = new Function(html.slice(hBegin, hEnd) + "\nreturn { castTargets, castSaid, castMarked, castShown, CAST_SET_MAX };")();
+    {
+      // (PR #231, review.) No more tabs are marked than the server passes input to
+      // (itself and 32 others): a mark past that is refused, and the set stays as it was.
+      eq(c.CAST_SET_MAX, 33, "cast: the most tabs of a set");
+      const many = Array.from({ length: 33 }, (_, i) => "t" + i);
+      const full = c.castMarked(new Set(), many, true);
+      eq([full.set.size, full.refused].join(), "33,false", "cast: 33 tabs can be marked");
+      const over = c.castMarked(full.set, ["x"], true);
+      eq([over.set.size, over.set.has("x"), over.refused].join(), "33,false,true", "cast: the 34th is refused, the set is as it was");
+      eq(c.castMarked(full.set, ["t0", "t1"], true).refused, false, "cast: marking what is marked is no more tabs");
+      const group = c.castMarked(new Set(many.slice(0, 30)), ["a", "b", "c", "d"], true);
+      eq([group.set.size, group.refused].join(), "30,true", "cast: a group that would not all fit is not marked in part");
+      const less = c.castMarked(full.set, ["t0"], false);
+      eq([less.set.size, less.set.has("t0"), less.refused].join(), "32,false,false", "cast: a mark is taken away at any time");
+      // A server that passes no input on shows no tab as typed into together.
+      const s = { id: "a", alive: true };
+      eq([c.castShown(new Set(["a"]), s, true), c.castShown(new Set(["a"]), s, false), c.castShown(new Set(["b"]), s, true), c.castShown(new Set(["a"]), { id: "a", alive: false }, true)].join(),
+         "true,false,false,false", "cast: a tab shows the mark only where the server takes such input, it is marked, and its shell lives");
+    }
     const list = [{ id: "a", name: "shell-1", alive: true }, { id: "b", name: "shell-2", user_name: "build", alive: true }, { id: "c", name: "shell-3", alive: false }, { id: "d", name: "shell-4", alive: true }];
     const set = (...ids) => new Set(ids);
     eq(c.castTargets(set("a", "b", "d"), list, "a").join(","), "b,d", "cast: the others of the set, in the order of the tabs");
