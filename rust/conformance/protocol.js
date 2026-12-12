@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const {
   UI_HTML, JP_TEXT, RESTORE_HISTORY, POSIX, sh, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
-  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, readAudit, pollFor,
+  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, streamLines, readAudit, pollFor,
 } = require('./lib');
 
 const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
@@ -182,9 +182,8 @@ const MAIN_CHECKS = [
       const exec = async (command, tag, after) => {
         await c.idle(800);
         const from = c.frames.length;
-        const lines = () => stripAnsi(Buffer.concat(
-          c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8'))
-          .split(/\r?\n/).map((l) => l.trim());
+        const lines = () => streamLines(stripAnsi(Buffer.concat(
+          c.frames.slice(from).filter((f) => f.kind === 'binary').map((f) => f.data)).toString('utf8')));
         c.input(`${markerCommand(command, tag, after)}\r`);
         const got = await c.waitFor(() => readMarked(lines(), tag));
         assert(got, `the command did not complete: ${command}`);

@@ -605,6 +605,17 @@ function markerCommand(command, tag, after, posix = POSIX) {
   ].join('; ');
 }
 
+// The lines of what a session sent (escape sequences taken out already),
+// as a terminal would show them: a carriage return alone goes back to the
+// start of the row, and what follows is what the row says. A console
+// writes one where the typed command filled its row to the last column —
+// it is on the next row by itself then, and sends no line feed: the marker
+// that follows was read as the end of the command's own line, and the
+// check failed with "got undefined" (CI's Windows, now and then).
+function streamLines(plain) {
+  return String(plain).split('\n').map((l) => l.replace(/\r+$/, '').split('\r').pop().trim());
+}
+
 // From the lines of the session (each tag is used once): what was printed
 // between the begin marker `<tag><` and the end marker `<tag>:<exit>`, and
 // the exit code. null while the end marker is missing.
@@ -646,5 +657,5 @@ async function checkIssue73(exec, expected, posix = POSIX) {
 module.exports = {
   REPO, RUST_EXE, UI_HTML, TOKEN, ESC, JP_TEXT, POSIX, POSIX_SHELL, LOGIN_MARKER, PROMPT_RE, sh, RESTORE_HISTORY, restoreFixture,
   sleep, startServer, stopServer, interruptServer, armInterrupt, request, wsOpen, stripAnsi, readStore, readSplitStore, readAudit, pollFor, backlogFiles, backlogBytes,
-  assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked,
+  assert, assertEq, runChecks, CheckError, KnownIssue, UnexpectedPass, checkIssue73, markerCommand, readMarked, streamLines,
 };
