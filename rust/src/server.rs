@@ -658,6 +658,10 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
 
         // PATCH /sessions/:id — rename a session. The body is
         // { name: string | null }; an empty name clears it.
+        // With `pinned` (true | false) and `color` (a colour's name |
+        // null) the tab is pinned or unpinned, and given a colour of its
+        // own or none (BT-003 FR-77, FR-78; BT-006 FR-11, item 18). A body
+        // with one of them and no `name` leaves the name as it is.
         if method == Method::PATCH {
             if !authed {
                 return empty(StatusCode::UNAUTHORIZED);
@@ -675,7 +679,33 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => return empty(StatusCode::BAD_REQUEST),
             };
-            return match state.coordinator.rename(id, name).await {
+            let pinned = match body.get("pinned") {
+                None => None,
+                Some(Value::Bool(on)) => Some(*on),
+                Some(_) => return empty(StatusCode::BAD_REQUEST),
+            };
+            let color = match body.get("color") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(c)) if crate::tabs::COLORS.contains(&c.as_str()) => Some(Some(c.clone())),
+                Some(_) => return empty(StatusCode::BAD_REQUEST),
+            };
+            let marks = pinned.is_some() || color.is_some();
+            // (The name first: the answer of what comes last is the tab as it is then.)
+            let mut answer = None;
+            if !marks || body.contains_key("name") {
+                match state.coordinator.rename(id.clone(), name).await {
+                    Some(info) => answer = Some(info),
+                    None => return empty(StatusCode::NOT_FOUND),
+                }
+            }
+            if marks {
+                match state.coordinator.mark_tab(id, pinned, color).await {
+                    Ok(info) => answer = Some(info),
+                    Err(why) => return row_refused(why),
+                }
+            }
+            return match answer {
                 Some(info) => send_json(StatusCode::OK, &info),
                 None => empty(StatusCode::NOT_FOUND),
             };
@@ -2407,7 +2437,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":""}}"#,
+                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null}}"#,
                 info["created_at"], info["cwd"]
             )
         );
@@ -2600,6 +2630,62 @@ mod tests {
         // Not before the restore at start has been executed.
         let starting = test_server(true, false).await;
         assert_eq!(starting.post("/sessions/abc/move", "{}").await.0, 503);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tab_is_pinned_and_coloured_over_http() {
+        // BT-003 FR-77, FR-78; BT-006 FR-11, item 18.
+        let server = test_server(true, true).await;
+        let auth = "Authorization: Bearer t\r\n";
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let info: Value = serde_json::from_str(&server.post("/api/sessions", "{}").await.1).unwrap();
+            ids.push(info["id"].as_str().unwrap().to_string());
+        }
+        let (a, b, c) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        let patch = |id: &str, body: &str| {
+            let (path, body) = (format!("/sessions/{id}"), body.to_string());
+            let server = &server;
+            async move { server.request("PATCH", &path, auth, &body).await }
+        };
+        let marks = |body: &str| -> Vec<(String, bool, Option<String>, Option<String>)> {
+            let list: Value = serde_json::from_str(body).unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| (s["id"].as_str().unwrap().to_string(), s["pinned"].as_bool().unwrap(), s["color"].as_str().map(str::to_string), s["user_name"].as_str().map(str::to_string)))
+                .collect()
+        };
+        assert_eq!(patch(&a, r#"{"name":"first"}"#).await.0, 200);
+        // Pinned: the answer is the tab; it stands first; its name is what it was.
+        let (code, body) = patch(&c, r#"{"pinned":true}"#).await;
+        let info: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((code, info["id"].as_str(), info["pinned"].as_bool(), info["color"].is_null()), (200, Some(c.as_str()), Some(true), true));
+        let (code, body) = patch(&a, r#"{"color":"red"}"#).await;
+        let info: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((code, info["color"].as_str(), info["user_name"].as_str()), (200, Some("red"), Some("first")));
+        assert_eq!(
+            marks(&server.get("/sessions").await.1),
+            [(c.clone(), true, None, None), (a.clone(), false, Some("red".into()), Some("first".into())), (b.clone(), false, None, None)]
+        );
+        // With a name, in one request; a colour taken away; unpinned.
+        assert_eq!(patch(&b, r#"{"name":"second","pinned":true,"color":"grey"}"#).await.0, 200);
+        assert_eq!(patch(&a, r#"{"color":null}"#).await.0, 200);
+        assert_eq!(patch(&c, r#"{"pinned":false}"#).await.0, 200);
+        assert_eq!(
+            marks(&server.get("/sessions").await.1),
+            [(b.clone(), true, Some("grey".into()), Some("second".into())), (c.clone(), false, None, None), (a.clone(), false, None, Some("first".into()))]
+        );
+        // A body without them is a rename, as it always was: without a name, the name goes.
+        assert_eq!(patch(&a, "{}").await.0, 200);
+        assert_eq!(marks(&server.get("/sessions").await.1)[2], (a.clone(), false, None, None));
+        // What is no pin and no colour is refused, and changes nothing — the name neither.
+        for body in [r#"{"pinned":"yes"}"#, r#"{"pinned":null}"#, r#"{"color":"mauve"}"#, r#"{"color":7}"#, r#"{"name":"x","pinned":1}"#, r#"{"name":"x","color":""}"#] {
+            assert_eq!(patch(&b, body).await.0, 400, "{body}");
+        }
+        assert_eq!(marks(&server.get("/sessions").await.1)[0], (b.clone(), true, Some("grey".into()), Some("second".into())));
+        assert_eq!(patch("nope", r#"{"pinned":true}"#).await.0, 404);
+        assert_eq!(server.status("PATCH", &format!("/sessions/{a}"), "", r#"{"pinned":true}"#).await, 401);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

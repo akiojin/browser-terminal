@@ -289,6 +289,10 @@ pub struct SessionInfo {
     /// The title the program in it gave its terminal (OSC 0 / 2; BT-003
     /// FR-72); empty: none.
     pub title: String,
+    /// The tab is pinned: it stands first, in no group (BT-003 FR-77).
+    pub pinned: bool,
+    /// The colour of its own the tab was given (FR-78); `null`: none.
+    pub color: Option<String>,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -540,6 +544,8 @@ pub enum Command {
     /// Remove a past session for good.
     DeletePast { id: String, reply: oneshot::Sender<bool> },
     Rename { id: String, name: Option<String>, reply: oneshot::Sender<Option<SessionInfo>> },
+    /// Pin a tab or unpin it; give it a colour of its own or take it away (`None`: as it is).
+    MarkTab { id: String, pinned: Option<bool>, color: Option<Option<String>>, reply: oneshot::Sender<Result<SessionInfo, MoveError>> },
     /// Move a tab to in front of another one (`None`: to the end).
     MoveTab { id: String, before: Option<String>, into: crate::tabs::Into, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
     /// The groups of tabs, in the order of the row (BT-003 FR-63).
@@ -624,6 +630,9 @@ struct Session {
     /// The profile it was opened with (BT-003 FR-70): the shell it gets
     /// again when it is restored. `None`: the shell of `+`.
     profile: Option<String>,
+    /// Its tab is pinned (BT-003 FR-77), and the colour of its own (FR-78).
+    pinned: bool,
+    color: Option<String>,
     /// Where the output is, as far as telling a bell takes.
     bells: BellTracker,
     /// The commands the shell's marks tell of (BT-003 FR-71).
@@ -739,6 +748,8 @@ impl Session {
             // A shell the product ended is restored like a live one.
             alive: self.alive || self.stopped_by_product,
             profile: self.profile.clone(),
+            pinned: self.pinned,
+            color: self.color.clone(),
             start: start as u64,
             from: from as u64,
             bytes,
@@ -761,6 +772,8 @@ impl Session {
             bell: self.bell,
             profile: self.profile.clone(),
             title: self.title.clone(),
+            pinned: self.pinned,
+            color: self.color.clone(),
         }
     }
 
@@ -1478,6 +1491,8 @@ impl Core {
             // server gave out: the history that is restored still names those.)
             images: Images::numbered_apart(),
             profile: profile.as_ref().map(|p| p.name.clone()),
+            pinned: false,
+            color: None,
             bells: BellTracker::default(),
             commands: Commands::default(),
             shown: false,
@@ -2162,20 +2177,24 @@ impl Core {
     /// The row as it is: the tabs in their order, and the groups as far
     /// as their tabs are still there.
     fn layout(&self) -> Layout {
-        Layout::new(self.sessions.iter().map(|s| s.id.clone()).collect(), self.groups.clone())
+        let pins = self.sessions.iter().filter(|s| s.pinned).map(|s| s.id.clone()).collect();
+        Layout::with_pins(self.sessions.iter().map(|s| s.id.clone()).collect(), self.groups.clone(), pins)
     }
 
     /// Hold the row `layout`: the sessions in its order, and its groups.
     fn hold(&mut self, layout: Layout) {
         let place = |id: &str| layout.order.iter().position(|s| s == id).unwrap_or(usize::MAX);
         self.sessions.sort_by_key(|s| place(&s.id)); // stable
+        for session in &mut self.sessions {
+            session.pinned = layout.is_pinned(&session.id);
+        }
         self.groups = layout.groups;
     }
 
     /// The groups without what a closed tab left in them (a group whose
     /// last tab was closed is gone: BT-003 FR-63).
     fn tidy_groups(&mut self) {
-        if !self.groups.is_empty() {
+        if !self.groups.is_empty() || self.sessions.iter().any(|s| s.pinned) {
             let layout = self.layout();
             self.hold(layout);
         }
@@ -2239,6 +2258,47 @@ impl Core {
     fn move_group(&mut self, id: &str, before: Option<&str>) -> Result<Vec<SessionInfo>, MoveError> {
         self.change_row(|row| row.move_group(id, before))?;
         Ok(self.list())
+    }
+
+    /// Pin the tab of the session `id` or unpin it, and give it a colour
+    /// of its own or take it away (BT-003 FR-77, FR-78) — `None`: as it
+    /// is. Only the row changes: no session, no shell and no history is
+    /// touched. Saved at once, and every attached page is told (once),
+    /// when anything changed. The answer is the tab as it is then.
+    fn mark_tab(&mut self, id: &str, pinned: Option<bool>, color: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
+        if !self.guard.accepts_work() {
+            return Err(MoveError::Updating);
+        }
+        if !self.sessions.iter().any(|s| s.id == id) {
+            return Err(MoveError::NoSuchTab);
+        }
+        if let Some(Some(color)) = &color {
+            if !tabs::COLORS.contains(&color.as_str()) {
+                return Err(MoveError::Invalid);
+            }
+        }
+        let was = self.layout();
+        let mut layout = was.clone();
+        if let Some(on) = pinned {
+            layout.pin(id, on)?;
+        }
+        let mut changed = layout != was;
+        if changed {
+            self.hold(layout);
+        }
+        let session = self.sessions.iter_mut().find(|s| s.id == id).expect("the tab is there");
+        if let Some(color) = color {
+            if session.color != color {
+                session.color = color;
+                changed = true;
+            }
+        }
+        let info = session.info();
+        if changed {
+            self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
+            self.persist_now();
+        }
+        Ok(info)
     }
 
     fn rename(&mut self, id: &str, name: Option<String>) -> Option<SessionInfo> {
@@ -2305,6 +2365,14 @@ impl Core {
             self.restored_profiles.clear();
             // The groups the store names, as far as their tabs came back.
             self.groups = std::mem::take(&mut reading.groups);
+            // The pinned tabs, and the colours the tabs have of their own (BT-003 FR-79).
+            for (id, (pinned, color)) in std::mem::take(&mut reading.tab_marks) {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    session.pinned = pinned;
+                    session.color = color.filter(|c| tabs::COLORS.contains(&c.as_str()));
+                }
+            }
+            self.tidy_groups();
             self.tidy_groups();
             report(self, store::restored_line(&reading, planned, restored));
             if let Some(line) = store::past_kept_line(self.past.len()) {
@@ -2474,6 +2542,9 @@ impl Core {
             }
             Command::Rename { id, name, reply } => {
                 let _ = reply.send(self.rename(&id, name));
+            }
+            Command::MarkTab { id, pinned, color, reply } => {
+                let _ = reply.send(self.mark_tab(&id, pinned, color));
             }
             Command::MoveTab { id, before, into, reply } => {
                 let _ = reply.send(self.move_tab(&id, before.as_deref(), into));
@@ -2689,6 +2760,12 @@ impl Coordinator {
 
     pub async fn rename(&self, id: String, name: Option<String>) -> Option<SessionInfo> {
         self.ask(|reply| Command::Rename { id, name, reply }).await.flatten()
+    }
+
+    /// Pin a tab or unpin it, give it a colour of its own or take it away
+    /// (BT-003 FR-77, FR-78); `None`: as it is. The answer is the tab.
+    pub async fn mark_tab(&self, id: String, pinned: Option<bool>, color: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
+        self.ask(|reply| Command::MarkTab { id, pinned, color, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     /// Move the tab of `id` to in front of the tab of `before` (`None`:
@@ -5986,6 +6063,102 @@ mod tests {
         assert_eq!((rig.core.list_groups(), ids(&rig.list())), (vec![], vec![ib, ic, ia]));
     }
 
+    // --- pinned tabs, and a tab's own colour (BT-003 FR-77, FR-78; Issue #197) ---
+
+    #[test]
+    fn a_tab_is_pinned_and_coloured_every_page_is_told_and_no_session_is_touched() {
+        let mut rig = rig();
+        let (mut a, mut b, mut c) = (rig.attach_new(), rig.attach_new(), rig.attach_new());
+        let (ia, ib, ic) = (a.session(), b.session(), c.session());
+        for client in [&mut a, &mut b, &mut c] {
+            client.drain();
+        }
+        let told = Outbound::Text(TABS_MOVED_MSG.to_string());
+        let marks = |list: &[SessionInfo]| list.iter().map(|s| (s.id.clone(), s.pinned, s.color.clone())).collect::<Vec<_>>();
+        assert_eq!(marks(&rig.list()), [(ia.clone(), false, None), (ib.clone(), false, None), (ic.clone(), false, None)]);
+        // Pinned: it stands first; the answer is the tab as it is then.
+        let info = rig.core.mark_tab(&ic, Some(true), None).unwrap();
+        assert_eq!((info.id.as_str(), info.pinned, info.color.clone()), (ic.as_str(), true, None));
+        assert_eq!(marks(&rig.list()), [(ic.clone(), true, None), (ia.clone(), false, None), (ib.clone(), false, None)]);
+        // A colour of its own; and none again.
+        let info = rig.core.mark_tab(&ib, None, Some(Some("red".into()))).unwrap();
+        assert_eq!((info.pinned, info.color.as_deref()), (false, Some("red")));
+        rig.core.mark_tab(&ic, None, Some(Some("green".into()))).unwrap();
+        assert_eq!(marks(&rig.list()), [(ic.clone(), true, Some("green".into())), (ia.clone(), false, None), (ib.clone(), false, Some("red".into()))]);
+        for client in [&mut a, &mut b, &mut c] {
+            assert_eq!(client.drain(), [told.clone(), told.clone(), told.clone()]);
+        }
+        // What is so already says nothing; nor does what is refused.
+        rig.core.mark_tab(&ic, Some(true), Some(Some("green".into()))).unwrap();
+        rig.core.mark_tab(&ia, Some(false), Some(None)).unwrap();
+        rig.core.mark_tab(&ia, None, None).unwrap();
+        assert_eq!(rig.core.mark_tab(&ia, None, Some(Some("mauve".into()))).unwrap_err(), MoveError::Invalid);
+        assert_eq!(rig.core.mark_tab("nope", Some(true), None).unwrap_err(), MoveError::NoSuchTab);
+        assert_eq!(a.drain(), []);
+        // Both at once: one change, said once.
+        rig.core.mark_tab(&ib, Some(true), Some(None)).unwrap();
+        assert_eq!(marks(&rig.list()), [(ic.clone(), true, Some("green".into())), (ib.clone(), true, None), (ia.clone(), false, None)]);
+        assert_eq!(a.drain(), [told.clone()]);
+        // The pinned stay first under a move; a tab put into a group is pinned no more.
+        rig.core.move_tab(&ia, Some(&ic), tabs::Into::AsPlaced).unwrap();
+        assert_eq!(ids(&rig.list()), [ic.clone(), ib.clone(), ia.clone()]);
+        let g = rig.core.create_group("", None, &[ia.clone(), ib.clone()]).unwrap();
+        assert_eq!(g.sessions, [ib.clone(), ia.clone()]);
+        assert_eq!(marks(&rig.list()), [(ic.clone(), true, Some("green".into())), (ib.clone(), false, None), (ia.clone(), false, None)]);
+        // A pinned tab of a group leaves it.
+        rig.core.mark_tab(&ia, Some(true), None).unwrap();
+        assert_eq!(rig.core.list_groups()[0].sessions, [ib.clone()]);
+        assert_eq!(ids(&rig.list()), [ic.clone(), ia.clone(), ib.clone()]);
+        // A renamed tab keeps what it has, and says so in its answer.
+        let info = rig.core.rename(&ic, Some("kept".into())).unwrap();
+        assert_eq!((info.pinned, info.color.as_deref()), (true, Some("green")));
+        // No session was touched by any of it.
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 3);
+        assert_eq!((rig.ops(0, 0), rig.ops(2, 0)), (vec![], vec![]));
+        assert!(rig.list().iter().all(|s| s.alive));
+        // A pinned tab can be closed (the page only shows no × for it).
+        assert!(rig.core.close(&ic));
+        assert_eq!(ids(&rig.list()), [ia.clone(), ib.clone()]);
+        // Not while an update is handed over.
+        let (reply, _answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        assert_eq!(rig.core.mark_tab(&ib, Some(true), None).unwrap_err(), MoveError::Updating);
+    }
+
+    #[test]
+    fn pins_and_colours_are_saved_at_once_and_a_restart_keeps_them() {
+        // BT-003 FR-79.
+        let p = Persisted::new();
+        let (ia, ib, ic);
+        {
+            let mut rig = p.started();
+            (ia, ib, ic) = (rig.attach_new().session(), rig.attach_new().session(), rig.attach_new().session());
+            rig.core.mark_tab(&ic, Some(true), Some(Some("pink".into()))).unwrap();
+            rig.core.mark_tab(&ia, None, Some(Some("grey".into()))).unwrap();
+            p.disk.flush();
+            let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.index()).unwrap()).unwrap();
+            let saved: Vec<(String, serde_json::Value, serde_json::Value)> =
+                index["sessions"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap().to_string(), s["pinned"].clone(), s["color"].clone())).collect();
+            // (A tab without them is written as it always was: without the fields.)
+            assert_eq!(
+                saved,
+                [
+                    (ic.clone(), serde_json::json!(true), serde_json::json!("pink")),
+                    (ia.clone(), serde_json::Value::Null, serde_json::json!("grey")),
+                    (ib.clone(), serde_json::Value::Null, serde_json::Value::Null)
+                ]
+            );
+        }
+        // The next start (a restart, or the version an update starts).
+        let mut rig = p.started();
+        let marks: Vec<(String, bool, Option<String>)> = rig.list().iter().map(|s| (s.id.clone(), s.pinned, s.color.clone())).collect();
+        assert_eq!(marks, [(ic.clone(), true, Some("pink".into())), (ia.clone(), false, Some("grey".into())), (ib.clone(), false, None)]);
+        // Closed, and opened again from the past sessions: it has neither.
+        assert!(rig.core.close(&ic));
+        let again = rig.core.reopen(&ic).expect("reopened");
+        assert_eq!((again.pinned, again.color), (false, None));
+    }
+
     #[test]
     fn rename_sanitizes_notifies_and_clears() {
         let mut rig = rig();
@@ -6120,7 +6293,8 @@ mod tests {
         // On the wire: a field after the others.
         let wire = serde_json::to_value(&rig.list()[1]).unwrap();
         assert_eq!(wire["title"], "other");
-        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other"}"#));
+        // (Behind it: the pin and the colour of the tab — BT-003 FR-77, FR-78.)
+        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other","pinned":false,"color":null}"#));
     }
 
     // --- review hardening: counter, ids, worker release, backlog -------------
