@@ -9,6 +9,11 @@
 const READ_MAX: usize = 1024;
 /// The most characters of a title that are kept.
 pub const TITLE_MAX: usize = 256;
+/// The most bytes of a string that is no OSC (DCS, SOS, PM, APC) that are
+/// passed over as one: one that has not ended by then never will, and
+/// titles are read again. (A picture a program draws is such a string;
+/// they are not this long.)
+const STRING_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum State {
@@ -24,6 +29,11 @@ enum State {
     Text(bool),
     /// After `ESC` in the text: `\` ends the OSC.
     TextEsc(bool),
+    /// In a string of another kind (DCS, SOS, PM, APC): what is in it is
+    /// its own, whatever it looks like, up to its end.
+    Str,
+    /// After `ESC` in such a string: `\` ends it.
+    StrEsc,
 }
 
 /// Reads the titles out of a stream of output, in pieces of any size.
@@ -31,6 +41,8 @@ enum State {
 pub struct TitleTracker {
     state: State,
     text: Vec<u8>,
+    /// The bytes of the string of another kind that is being passed over.
+    passed: usize,
 }
 
 impl TitleTracker {
@@ -49,6 +61,11 @@ impl TitleTracker {
                 }
                 State::Esc => match b {
                     b']' => State::Osc,
+                    // (DCS, SOS, PM, APC.)
+                    b'P' | b'X' | b'^' | b'_' => {
+                        self.passed = 0;
+                        State::Str
+                    }
                     0x1b => State::Esc,
                     _ => State::Ground,
                 },
@@ -88,6 +105,16 @@ impl TitleTracker {
                         State::Text(title)
                     }
                 },
+                State::Str | State::StrEsc => {
+                    self.passed += 1;
+                    match (self.state, b) {
+                        (_, 0x18 | 0x1a) => State::Ground,
+                        (State::StrEsc, b'\\') => State::Ground,
+                        _ if self.passed > STRING_MAX => State::Ground,
+                        (_, 0x1b) => State::StrEsc,
+                        _ => State::Str,
+                    }
+                }
                 State::TextEsc(title) => match b {
                     b'\\' => {
                         if title {
@@ -149,6 +176,24 @@ mod tests {
             // Text that is no sequence; a CSI; a string of another kind.
             assert_eq!(titles(b"]0;not one\x07 \x1b[0;1m \x1bPq0;title\x1b\\ \x1b^0;x\x1b\\", step), [] as [&str; 0], "in pieces of {step}");
         }
+    }
+
+    #[test]
+    fn what_is_in_a_string_of_another_kind_is_no_title() {
+        for step in [1, 3, 4096] {
+            // A DCS, an SOS, a PM and an APC that carry what looks like a title: it is theirs.
+            assert_eq!(titles(b"\x1bPq\x1b]2;fake\x07\x1b\\", step), [] as [&str; 0], "in pieces of {step}");
+            assert_eq!(titles(b"\x1bX\x1b]0;a\x07\x1b\\\x1b^\x1b]2;b\x07\x1b\\\x1b_\x1b]2;c\x1b\x1b\\", step), [] as [&str; 0], "in pieces of {step}");
+            // After its end, titles are read again.
+            assert_eq!(titles(b"\x1bPq\x1b]2;fake\x07\x1b\\\x1b]2;real\x07", step), ["real"], "in pieces of {step}");
+            // CAN and SUB end it; so does a string that never ends, once it is too long to be one.
+            assert_eq!(titles(b"\x1bPq\x18\x1b]2;one\x07", step), ["one"], "in pieces of {step}");
+            assert_eq!(titles(b"\x1b_x\x1a\x1b]2;two\x07", step), ["two"], "in pieces of {step}");
+        }
+        let mut endless = b"\x1bP".to_vec();
+        endless.resize(STRING_MAX + 16, b'x');
+        endless.extend_from_slice(b"\x1b]2;after\x07");
+        assert_eq!(titles(&endless, 4096), ["after"]);
     }
 
     #[test]

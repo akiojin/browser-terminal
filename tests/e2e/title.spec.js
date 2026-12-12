@@ -109,9 +109,9 @@ test("a tab without a name shows the program's title after its number; the list 
   // The server lists it; the page shows it (it reads the list every 5 s).
   await expect.poll(async () => (await listed(titled.id)).title, { timeout: 15000 }).toBe("vim README.md");
   // A program that sets none has none — but a Windows console gives every program one: its path.
-  const own = (await listed(plain.id)).title;
-  if (process.platform === "win32") expect(own.toLowerCase()).toContain("node");
-  else expect(own).toBe("");
+  // (The console's comes with the program's first output: it is waited for.)
+  if (process.platform === "win32") await expect.poll(async () => (await listed(plain.id)).title.toLowerCase(), { timeout: 15000 }).toContain("node");
+  else expect((await listed(plain.id)).title).toBe("");
   const label = (await listed(titled.id)).name;
   await expect(tab(page, titled.id).locator(".ttitle")).toHaveText("vim README.md", { timeout: 15000 });
   await expect(tab(page, titled.id).locator(".tnum")).toHaveText(label);

@@ -3000,6 +3000,10 @@ else {
   eq(["vim C:\\a.exe", "C:\\Windows\\system32\\cmd.exe - ping", "node.exe", "C:\\dir\\file.txt", "/usr/bin/zsh", "C:\\a.exe\nx"].map((title) => h.sessionTitle({ title })).join("|"),
      "vim C:\\a.exe|C:\\Windows\\system32\\cmd.exe - ping|node.exe|C:\\dir\\file.txt|/usr/bin/zsh|C:\\a.exe\nx", "title: what only has a path in it is a title");
   eq(h.sessionTabTip({ name: "shell-2", alive: true, title: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }), "shell-2", "title: the tooltip has no such title either");
+  // A title with more than one path in it is a title (cmd.exe's, while it runs a program).
+  eq(["C:\\Windows\\cmd.exe - C:\\tools\\ping.exe", "\\\\srv\\share\\a.exe C:\\b.exe", "C:\\a.exe:D:\\b.exe"].map((title) => h.sessionTitle({ title })).join("|"), "C:\\Windows\\cmd.exe - C:\\tools\\ping.exe|\\\\srv\\share\\a.exe C:\\b.exe|C:\\a.exe:D:\\b.exe", "title: more than one path is a title");
+  // The search looks in the title that is shown: not in a program's path.
+  eq([h.sessionMatches({ name: "shell-1", title: "C:\\OnlyProgram\\pwsh.exe" }, "onlyprogram"), h.sessionMatches({ name: "shell-1", title: "vim OnlyProgram.md" }, "onlyprogram")].join("|"), "false|true", "title: the search does not find a title that is not shown");
   eq(JSON.stringify(h.sessionTabParts(plain)), JSON.stringify({ label: "shell-3", user: "", title: "vim README.md", state: "" }), "title: a tab without a name shows it after its number");
   eq(JSON.stringify(h.sessionTabParts(named)), JSON.stringify({ label: "shell-4", user: "Build", title: "", state: "" }), "title: a tab with a name shows the name, not the title");
   eq(JSON.stringify(h.sessionTabParts({ name: "shell-5", alive: false })), JSON.stringify({ label: "shell-5", user: "", title: "", state: " (exited)" }), "title: a session without one (an older server's) is as it was");

@@ -2343,7 +2343,8 @@ function sessionTabParts(s) {
 // nothing the tab does not say, and it is on every tab: it is no title.
 function sessionTitle(s) {
   const title = s && typeof s.title === "string" ? s.title.trim() : "";
-  return /^(?:[A-Za-z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)[\\/][^<>|"*?\r\n]*\.exe$/i.test(title) ? "" : title;
+  // (One path: after the drive there is no other ":" in it.)
+  return /^(?:[A-Za-z]:|[\\/]{2}[^\\/:]+[\\/][^\\/:]+)[\\/][^<>|"*?:\r\n]*\.exe$/i.test(title) ? "" : title;
 }
 // A tab's tooltip: what it is called, the profile it was opened with, the title.
 function sessionTabTip(s) {
@@ -3045,13 +3046,13 @@ function tabKeyAction(e) {
 // --- the list of the tabs, filtered (BT-009 FR-30) --------------------------
 // Does the session have every word of `query`? The words are looked for,
 // whatever their case, in its label (shell-N: the number), the name the
-// user gave it, its directory, its profile and `extra` (what the caller
-// adds: the name of its group).
+// user gave it, its directory, its profile, its title (the one that is
+// shown: sessionTitle) and `extra` (what the caller adds: the name of its group).
 function sessionMatches(s, query, extra) {
   const words = String(query == null ? "" : query).toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
   if (!s) return false;
-  const text = [s.name, s.user_name, s.cwd, s.profile, s.title, extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
+  const text = [s.name, s.user_name, s.cwd, s.profile, sessionTitle(s), extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
   return words.every((w) => text.includes(w));
 }
 // The sessions of `list` that match, in the list's order. (`extraOf`: what
