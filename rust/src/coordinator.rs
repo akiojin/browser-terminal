@@ -6414,6 +6414,27 @@ mod tests {
     }
 
     #[test]
+    fn a_live_conpty_redraw_shortens_only_the_reattach_message() {
+        let mut rig = rig_with_cap(64);
+        let c = rig.attach_new();
+        let id = c.session();
+        rig.output(0, b"shell$ app\r\n\x1b[?1049h");
+        rig.output(0, &[b'x'; 1024]);
+        let redraw = b"\x1b[H\x1b[?25h\x1b[2J\x1b[?25l\x1b[36m000099\x1b[m";
+        rig.output(0, redraw);
+        let mut again = rig.attach_to(&id);
+        let msgs = again.drain();
+        let hello = text_json(&msgs[0]);
+        let expected = [b"\x1b[?1049h".as_slice(), redraw].concat();
+        assert_eq!(hello["replay_from"], b"shell$ app\r\n".len());
+        assert_eq!(hello["replay_bytes"], expected.len());
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1], Outbound::Binary(expected));
+        rig.output(0, b"next\x1b[?1049l");
+        assert_eq!(again.drain(), [Outbound::Binary(b"next\x1b[?1049l".to_vec())]);
+    }
+
+    #[test]
     fn an_alt_screen_tail_keeps_its_entry_and_may_exceed_the_cap() {
         let mut rig = rig_with_cap(64);
         let c = rig.attach_new();
