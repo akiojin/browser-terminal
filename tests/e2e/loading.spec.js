@@ -184,14 +184,14 @@ test("the first display of a long history says each step, then gives way to the 
   await page.goto(`${base}/?token=${TOKEN}&session=${big}`);
 
   // Nothing has come from the server yet: the page says it is waiting,
-  // the screen under it is empty, and the header's dot is still there.
+  // the screen under it is empty.
   await expect(loading(page)).toBeVisible();
   await expect(loading(page)).toHaveAttribute("data-state", "busy");
   await expect(loading(page)).toHaveAttribute("data-phase", "connect");
   await expect(page.locator("#loadtitle")).toContainText(/Connect/);
   await expect(page.locator('#loadsteps li[data-step="connect"]')).toHaveAttribute("data-at", "now");
   await expect(page.locator('#loadsteps li[data-step="receive"]')).toHaveAttribute("data-at", "todo");
-  await expect(page.locator("#dot")).toBeVisible();
+  await expect(page.locator("header #dot, header #machine")).toHaveCount(0);
   expect((await termText(page)).trim()).toBe("");
   expect(await loading(page).evaluate((el) => el.classList.contains("compact"))).toBe(false);
 

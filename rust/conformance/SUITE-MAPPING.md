@@ -95,7 +95,7 @@ checks since the fixes.
 | api: transcript strips ANSI (261-267) | | H | A03 (`no ESC`) | |
 | api: strips OSC-ST, charset, ESC-char -> "XYZW" (271-277) | stripAnsi families | U | `transcript.rs strips_what_the_node_server_strips` | |
 | sessions: cwd follows `cd /tmp` via OS readback (281-289) | /proc (Linux) / lsof (macOS) | NA/GAP | — | Rust has no OS readback (only OSC 7). Node has none on win32 either. Whether dropped on purpose for Linux/macOS: not determined |
-| sessions: OSC 7 pushes `{"type":"cwd","cwd":"/usr"}` to attached clients (295-298) | cwd message | H | F18 (wire, list, later hello, the page's label; unusable reports ignored); U `coordinator.rs an_osc7_report_updates_the_cwd_and_notifies_once`, `osc7.rs *` |  |
+| sessions: OSC 7 pushes `{"type":"cwd","cwd":"/usr"}` to attached clients (295-298) | cwd message | H | F18 (wire, list, later hello, Tabs panel and page title; unusable reports ignored); U `coordinator.rs an_osc7_report_updates_the_cwd_and_notifies_once`, `osc7.rs *` |  |
 | sessions: exited shell alive=false (302-311) | exit | H | P18 (the tab is closed; a past session) | differs from the Node suite on purpose: BT-003 FR-32 |
 | api: exec on exited -> 410 (313) | | H | A05 (404: the exit closed the tab) | U `coordinator.rs exec_refuses_a_missing_or_exited_session` (410 path = shell ended by the product) |
 | kill: exited session destroyed 200, second 404 (314-317) | | H | P19 | |
