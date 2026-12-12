@@ -3231,7 +3231,8 @@ function uploadPlan(files, folders, check) {
   return plan;
 }
 const UPLOAD_WHY = { folder: "a folder", name: "its name cannot be used here", "too-big": "larger than 1 GiB", exists: "already there",
-                     cancelled: "cancelled", directory: "a folder of that name is there", "no-directory": "the directory is gone" };
+                     cancelled: "cancelled", directory: "a folder of that name is there", "no-directory": "the directory is gone",
+                     moved: "the tab is in another directory now: drop it again" };
 // What is said when an upload is over: `sent` files went to `dir`,
 // `failed` [{ name, why }] did not.
 // What is asked before a tab in which a program runs is closed (BT-009
@@ -6301,11 +6302,14 @@ function askReplace(names, dir) {
   });
 }
 // One file: "ok", or why not (the server's word, "cancelled", "failed").
-function sendFile(id, file, replace, onProgress) {
+function sendFile(id, file, replace, dir, onProgress) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     uploadXhr = xhr;
-    xhr.open("POST", "/sessions/" + encodeURIComponent(id) + "/upload" + authQuery() + "&name=" + encodeURIComponent(file.name) + (replace ? "&replace=1" : ""));
+    // (`dir`: the directory the server was asked about — and the user, where a file is replaced.
+    // A session that is elsewhere by now gets nothing written: "moved".)
+    xhr.open("POST", "/sessions/" + encodeURIComponent(id) + "/upload" + authQuery() + "&name=" + encodeURIComponent(file.name) + (replace ? "&replace=1" : "")
+      + "&dir=" + encodeURIComponent(dir));
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total) onProgress(e.loaded / e.total); };
     xhr.onload = () => {
@@ -6319,17 +6323,35 @@ function sendFile(id, file, replace, onProgress) {
     xhr.send(file);
   });
 }
-document.getElementById("dropcancel").onclick = () => { uploadStopped = true; if (uploadXhr) uploadXhr.abort(); };
+var uploadAsking = null; // the question to the server that is under way (an AbortController)
+document.getElementById("dropcancel").onclick = () => { uploadStopped = true; if (uploadAsking) uploadAsking.abort(); if (uploadXhr) uploadXhr.abort(); };
 async function uploadFiles(id, files, folders) {
   if (!files.length) return;
   if (uploadBusy) { progNote("An upload is under way: drop the files again when it is over.", 6000); return; }
   uploadBusy = true; uploadStopped = false;
   const bar = document.getElementById("dropbar"), text = document.getElementById("droptext");
   try {
-    const res = await fetch("/sessions/" + encodeURIComponent(id) + "/upload-check" + authQuery(),
-                            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names: files.map((f) => f.name) }) });
-    if (!res.ok) throw new Error("check " + res.status);
-    const check = await res.json();
+    // The question first: where the files go, and which are there. It can
+    // be given up (Cancel), and is given up when the server does not
+    // answer in time — the page takes drops again then.
+    text.textContent = "Asking the server where the files go…";
+    bar.hidden = false;
+    const asking = uploadAsking = new AbortController();
+    const late = setTimeout(() => asking.abort(), REQUEST_TIMEOUT_MS);
+    let check;
+    try {
+      const res = await fetch("/sessions/" + encodeURIComponent(id) + "/upload-check" + authQuery(),
+                              { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names: files.map((f) => f.name) }), signal: asking.signal });
+      if (!res.ok) throw new Error("check " + res.status);
+      check = await res.json();
+    } catch (e) {
+      if (uploadStopped) { progNote("Nothing was uploaded: cancelled.", 5000); return; }
+      throw e;
+    } finally {
+      clearTimeout(late);
+      uploadAsking = null;
+      bar.hidden = true;
+    }
     if (!check.there) { progNote("Nothing was uploaded: the directory of this tab is not there (" + check.dir + ").", 9000); return; }
     const plan = uploadPlan(files.map((f) => ({ name: f.name, size: f.size })), folders, check);
     const failed = plan.skip.slice();
@@ -6344,18 +6366,20 @@ async function uploadFiles(id, files, folders) {
     let sent = 0;
     for (let i = 0; i < todo.length; i++) {
       const file = todo[i];
-      if (uploadStopped) { failed.push({ name: file.name, why: "cancelled" }); continue; }
+      if (uploadStopped) { failed.push({ name: file.name, why: failed.some((f) => f.why === "moved") ? "moved" : "cancelled" }); continue; }
       const show = (share) => { text.textContent = uploadProgress(i + 1, todo.length, file.name, share); bar.hidden = false; };
       show(0);
-      const result = await sendFile(id, file, replace && plan.ask.includes(file.name), show);
+      const result = await sendFile(id, file, replace && plan.ask.includes(file.name), check.dir, show);
       if (result === "ok") sent++; else failed.push({ name: file.name, why: result });
+      // (The tab is in another directory now: the rest is not sent either — the answers were for the one that was shown.)
+      if (result === "moved") uploadStopped = true;
     }
     bar.hidden = true;
     progNote(uploadSaid(sent, failed, check.dir), failed.length ? 12000 : 5000);
   } catch (e) {
     progNote("The upload failed: the server did not answer.", 9000);
   } finally {
-    uploadBusy = false; uploadXhr = null;
+    uploadBusy = false; uploadXhr = null; uploadAsking = null;
     bar.hidden = true;
   }
 }
