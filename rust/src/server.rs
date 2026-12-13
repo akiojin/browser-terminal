@@ -192,8 +192,32 @@ fn authorization(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
 }
 
-fn is_authorized(state: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+/// Whether the request is let in: with the token (`Authorization`,
+/// `?token=`), from anywhere — or, for this server's own page, with the
+/// cookie the browser was given when it was first let in (Issue #240;
+/// [`crate::gate`]). The cookie is the page's: it does not count for the
+/// agent API (`/api/…`), which is asked with the token as before.
+/// `socket`: the request is a WebSocket's.
+fn is_authorized(state: &AppState, method: &Method, path: &str, headers: &HeaderMap, query: Option<&str>, socket: bool) -> bool {
     authorized(&state.cfg, authorization(headers), query_param(query, "token").as_deref())
+        || (!path.starts_with("/api/")
+            && crate::gate::has_cookie(headers, state.cfg.port, &state.cfg.token)
+            && crate::gate::from_own_page(method, headers, socket))
+}
+
+/// The answer, with the cookie that lets this browser in from now on.
+fn with_cookie(state: &AppState, mut response: Response) -> Response {
+    if let Ok(line) = crate::gate::set_cookie(state.cfg.port, &state.cfg.token).parse() {
+        response.headers_mut().append(header::SET_COOKIE, line);
+    }
+    response
+}
+
+/// Not kept by the browser or anything between: the gate, and the answer
+/// to its form.
+fn not_stored(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response
 }
 
 /// The largest request body read (a rename, an API command).
@@ -349,26 +373,63 @@ fn html(code: StatusCode, body: impl Into<Body>) -> Response {
     (code, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body.into()).into_response()
 }
 
-/// The token gate. The form submits via GET to "/", so `perf=1` is carried
-/// across that hop as a hidden field; other parameters are not.
-fn token_form(query: Option<&str>) -> String {
-    let perf_field = if query_param(query, "perf").as_deref() == Some("1") {
-        "<input type=\"hidden\" name=\"perf\" value=\"1\">\n"
-    } else {
-        ""
-    };
+/// Where the gate's form goes (`POST`): the token in the body, not in an
+/// address.
+const GATE_ROUTE: &str = "/auth";
+
+/// `&`, `<`, `>`, `"` and `'` as text in HTML and in an attribute.
+fn html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The token gate (Issue #240). The form is sent with POST to
+/// [`GATE_ROUTE`]: the token is in no address, so in no history. What the
+/// page was asked for — `session`, `perf`, everything but the token — goes
+/// along in `next`, and the page is opened with it. `refused`: a token
+/// was given, and it was not the one.
+fn token_form(query: Option<&str>, refused: bool) -> String {
+    let next = html_text(&crate::gate::carried(query));
+    let refused = if refused { "<p role=\"alert\">That token did not match.</p>\n" } else { "" };
     format!(
         "<!DOCTYPE html>\n\
 <html><head><meta charset=\"utf-8\"><title>browser-terminal</title></head>\n\
 <body style=\"font-family:monospace;background:#111;color:#ddd;padding:2em\">\n\
 <h1>browser-terminal</h1>\n\
 <p>Access token required.</p>\n\
-<form method=\"GET\" action=\"/\">\n\
-{perf_field}<label>Token: <input type=\"password\" name=\"token\" size=\"48\"></label>\n\
+{refused}<form method=\"POST\" action=\"{GATE_ROUTE}\">\n\
+<input type=\"hidden\" name=\"next\" value=\"{next}\">\n\
+<label>Token: <input type=\"password\" name=\"token\" size=\"48\" autocomplete=\"off\" autofocus></label>\n\
 <button type=\"submit\">Open terminal</button>\n\
 </form>\n\
 </body></html>"
     )
+}
+
+/// `POST /auth`: the gate's form. The right token: the browser is given
+/// its cookie and sent to the page it asked for. Another one: the gate
+/// again, saying so.
+async fn gate_answer(state: &AppState, req: Request) -> Response {
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await else {
+        return empty(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let field = |name: &str| form_urlencoded::parse(&bytes).find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+    let next = field("next").unwrap_or_default();
+    if !authorized(&state.cfg, None, field("token").as_deref()) {
+        return not_stored(html(StatusCode::UNAUTHORIZED, token_form(Some(&next), true)));
+    }
+    let to = crate::gate::page_address(&next);
+    not_stored(with_cookie(state, (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response()))
 }
 
 /// `<prefix><id><suffix>` → the decoded id (one path segment).
@@ -431,7 +492,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
     let query = query.as_deref();
-    let authed = is_authorized(&state, req.headers(), query);
+    let authed = is_authorized(&state, &method, &path, req.headers(), query, false);
     let auth_header = authorization(req.headers()).map(str::to_string);
     // Not before the restore at start has been executed (after the token
     // check: an unauthorized caller learns nothing about the state).
@@ -485,13 +546,26 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         return empty(StatusCode::NOT_FOUND);
     }
 
+    // POST /auth — the gate's form (before the token check: it is the check).
+    if method == Method::POST && path == GATE_ROUTE {
+        return gate_answer(&state, req).await;
+    }
+
     // GET / — the UI page (or the token form, with 401, when unauthorized)
     if method == Method::GET && path == "/" {
         if !authed {
-            return html(StatusCode::UNAUTHORIZED, token_form(query));
+            // (A token in the address that is not the one: said.)
+            return not_stored(html(StatusCode::UNAUTHORIZED, token_form(query, query_param(query, "token").is_some())));
         }
         return match state.ui.load() {
-            Ok(page) => html(StatusCode::OK, page),
+            // Let in: this browser is, from now on (Issue #240). The page
+            // is shown in no other site's frame — its cookie would let a
+            // page that frames it show the terminal under its own buttons.
+            Ok(page) => {
+                let mut page = with_cookie(&state, html(StatusCode::OK, page));
+                page.headers_mut().insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static("frame-ancestors 'self'"));
+                page
+            }
             Err(e) => {
                 eprintln!("cannot read the UI page: {e}");
                 empty(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1443,7 +1517,7 @@ async fn ws_upgrade(
 ) -> Response {
     // A plain request to /ws is just an unknown path.
     let Ok(upgrade) = upgrade else { return empty(StatusCode::NOT_FOUND) };
-    if !is_authorized(&state, &headers, uri.query()) {
+    if !is_authorized(&state, &Method::GET, uri.path(), &headers, uri.query(), true) {
         return (StatusCode::UNAUTHORIZED, [(header::CONNECTION, "close")]).into_response();
     }
     // No attach before the restore at start has been executed: the client
@@ -2110,6 +2184,11 @@ mod tests {
         /// One request; the status and the body. `head` is extra header
         /// lines ("Name: value\r\n" each).
         async fn request(&self, method: &str, path: &str, head: &str, body: &str) -> (u16, String) {
+            let (status, _, body) = self.exchange(method, path, head, body).await;
+            (status, body)
+        }
+        /// One request; the status, the answer's head and its body.
+        async fn exchange(&self, method: &str, path: &str, head: &str, body: &str) -> (u16, String, String) {
             let addr = self.addr;
             let request = format!(
                 "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{head}Content-Length: {}\r\n\r\n{body}",
@@ -2135,8 +2214,8 @@ mod tests {
                 }
                 let response = String::from_utf8(response).expect("UTF-8 response");
                 let status = response.split(' ').nth(1).and_then(|code| code.parse().ok()).expect("status line");
-                let body = response.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
-                (status, body)
+                let (head, body) = response.split_once("\r\n\r\n").map(|(head, body)| (head.to_string(), body.to_string())).unwrap_or_default();
+                (status, format!("{head}\r\n"), body)
             })
             .await
             .unwrap()
@@ -2960,13 +3039,88 @@ mod tests {
         assert_eq!(session_path_id("/sessions"), None);
     }
 
+    /// Issue #240: the gate's form goes by POST, with what the page was
+    /// asked for — and never a token.
     #[test]
-    fn the_gate_form_carries_perf_only() {
-        let plain = token_form(Some("x=1"));
+    fn the_gate_form_carries_what_was_asked_for_and_no_token() {
+        let plain = token_form(None, false);
         assert!(plain.contains("Access token required."));
-        assert!(!plain.contains("name=\"perf\""));
-        assert!(token_form(Some("perf=1&x=2")).contains("<input type=\"hidden\" name=\"perf\" value=\"1\">\n<label>"));
-        assert!(!token_form(Some("perf=2")).contains("name=\"perf\""));
+        assert!(plain.contains("<form method=\"POST\" action=\"/auth\">"));
+        assert!(plain.contains("<input type=\"hidden\" name=\"next\" value=\"\">"));
+        assert!(!plain.contains("did not match"));
+        let asked = token_form(Some("session=abc&perf=1&token=s3cret"), true);
+        assert!(asked.contains("name=\"next\" value=\"session=abc&amp;perf=1\""), "{asked}");
+        assert!(!asked.contains("s3cret"));
+        assert!(asked.contains("That token did not match."));
+        // What was asked for is text in the page, whatever it holds.
+        let odd = token_form(Some("session=%22%3E%3Cscript%3Ealert(1)%3C/script%3E"), false);
+        assert!(!odd.contains("<script>"), "{odd}");
+        assert_eq!(html_text("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&#39;");
+    }
+
+    /// Issue #240: let in once with the token, the browser is given a
+    /// cookie; with it, its own page is let in — and nobody else's.
+    #[tokio::test]
+    async fn a_browser_let_in_once_is_let_in_with_its_cookie() {
+        let server = test_server(true, true).await;
+        let port = 0; // (the test config's)
+        let cookie = format!("Cookie: {}={}\r\n", crate::gate::cookie_name(port), crate::gate::cookie_value("t"));
+        let own = format!("{cookie}Origin: http://{}\r\n", server.addr);
+
+        // No token: the gate, and no cookie.
+        let (status, head, body) = server.exchange("GET", "/?session=abc", "", "").await;
+        assert_eq!(status, 401);
+        assert!(!head.to_ascii_lowercase().contains("set-cookie"), "{head}");
+        assert!(body.contains("name=\"next\" value=\"session=abc\""), "{body}");
+        assert!(!body.contains("did not match"));
+        // A wrong token in the address: said, and no cookie.
+        let (status, head, body) = server.exchange("GET", "/?token=wrong", "", "").await;
+        assert_eq!(status, 401);
+        assert!(!head.to_ascii_lowercase().contains("set-cookie"));
+        assert!(body.contains("That token did not match.") && !body.contains("wrong"));
+
+        // The token in the address: the page, and the cookie — which is
+        // not the token, and which the page cannot read.
+        let (status, head, _) = server.exchange("GET", "/?token=t", "", "").await;
+        assert_eq!(status, 200);
+        let set = head.lines().find(|line| line.to_ascii_lowercase().starts_with("set-cookie:")).expect("a cookie").to_string();
+        assert!(set.contains(&format!("{}={}", crate::gate::cookie_name(port), crate::gate::cookie_value("t"))), "{set}");
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Max-Age="), "{set}");
+        assert!(head.to_ascii_lowercase().contains("content-security-policy: frame-ancestors 'self'"), "{head}");
+
+        // The gate's form: the right token gives the cookie and the page
+        // that was asked for; the token is in no address.
+        let form = "Content-Type: application/x-www-form-urlencoded\r\n";
+        let (status, head, _) = server.exchange("POST", "/auth", form, "next=session%3Dabc%26perf%3D1%26token%3Dx&token=t").await;
+        assert_eq!(status, 303);
+        assert!(head.contains("\r\nlocation: /?session=abc&perf=1\r\n") || head.contains("\r\nLocation: /?session=abc&perf=1\r\n"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("set-cookie: bt_auth_"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("cache-control: no-store"), "{head}");
+        // Another one: the gate again, saying so, with what was asked for.
+        let (status, head, body) = server.exchange("POST", "/auth", form, "next=session%3Dabc&token=nope").await;
+        assert_eq!(status, 401);
+        assert!(!head.to_ascii_lowercase().contains("set-cookie"));
+        assert!(body.contains("That token did not match.") && body.contains("value=\"session=abc\"") && !body.contains("nope"), "{body}");
+        assert_eq!(server.exchange("POST", "/auth", form, "").await.0, 401);
+
+        // With the cookie: the page (a reload, a new tab), its requests.
+        assert_eq!(server.status("GET", "/", &cookie, "").await, 200);
+        assert_eq!(server.status("GET", "/?session=abc", &format!("{cookie}Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\n"), "").await, 200);
+        assert_eq!(server.status("GET", "/sessions", &format!("{cookie}Sec-Fetch-Site: same-origin\r\n"), "").await, 200);
+        assert_eq!(server.status("PATCH", "/sessions/none", &own, r#"{"name":"x"}"#).await, 404);
+        // Not another site's page with this browser's cookie …
+        assert_eq!(server.status("GET", "/sessions", &format!("{cookie}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\n"), "").await, 401);
+        assert_eq!(server.status("PATCH", "/sessions/none", &format!("{cookie}Origin: http://evil.example\r\n"), r#"{"name":"x"}"#).await, 401);
+        assert_eq!(server.status("DELETE", "/sessions/none", &cookie, "").await, 401);
+        // … not the agent API, which is asked with the token as before …
+        assert_eq!(server.status("GET", "/api/sessions", &own, "").await, 401);
+        assert_eq!(server.status("GET", "/api/sessions", "Authorization: Bearer t\r\n", "").await, 200);
+        // … and not the cookie of another token (the config's was changed).
+        let old = format!("Cookie: {}={}\r\n", crate::gate::cookie_name(port), crate::gate::cookie_value("before"));
+        assert_eq!(server.status("GET", "/", &old, "").await, 401);
+        assert_eq!(server.status("GET", "/sessions", &old, "").await, 401);
+        // The token is let in from anywhere, as it was.
+        assert_eq!(server.status("PATCH", "/sessions/none?token=t", "Origin: http://evil.example\r\n", r#"{"name":"x"}"#).await, 404);
     }
 
     #[test]

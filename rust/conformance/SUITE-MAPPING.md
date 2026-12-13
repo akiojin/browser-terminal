@@ -69,7 +69,7 @@ checks since the fixes.
 | main: pty self-check passed (137) | `pty spawn self-check: ok` in log | NA | — | node-pty spawn-helper (Node-internal) |
 | main: api enabled announced (138) | stdout `agent API: enabled` | H | F11 |  |
 | http: / without token 401 + gate text, no perf field (141-145) | token gate | H | P03 | |
-| http: /?perf=1 -> 401, hidden field (146-149) | gate carries perf=1 | H | P03; U `server.rs the_gate_form_carries_perf_only` | |
+| http: /?perf=1 -> 401, hidden field (146-149) | gate carries what was asked for (`next`: perf=1, the session), by POST to `/auth` — an intended difference (BT-006 FR-24 item 12, Issue #240) | H | P03; U `server.rs the_gate_form_carries_what_was_asked_for_and_no_token` | |
 | http: / wrong token 401 (150) | wrong Bearer on `/` | H | F11; P01, P03 |  |
 | http: / Bearer 200, html contains "browser-terminal" (152-154) | UI served | H | P04 (byte-identical, query token) | |
 | http: raw Authorization / query token on `/` (155-158) | 3 token forms | H | P02 (on /version), P04 (query on /); U `config.rs token_check_matches_the_node_server` | |

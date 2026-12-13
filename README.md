@@ -81,6 +81,12 @@ This tool exposes a shell. It is built to be safe by default:
   `?token=` for the page/WebSocket). A token is generated on first run and
   stored in the config file, which is created with `0600` permissions.
   Treat the token like a password.
+- **A browser is asked once.** When the page has been opened with the
+  token, the server gives that browser a cookie (`HttpOnly`; a digest of
+  the token, not the token), and a reload, a new tab or a restart of the
+  browser needs no token. The cookie counts only for the server's own
+  page, not for the API. Change `token` in the config and restart: every
+  browser is asked again.
 - **sudo is yours to type.** The server never stores, handles or injects
   passwords. If a command asks for a sudo password, the PTY presents the
   prompt and a human types the password at the terminal, as usual.

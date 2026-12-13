@@ -39,6 +39,7 @@ pub mod commands;
 pub mod config;
 pub mod coordinator;
 pub mod disk;
+pub mod gate;
 pub mod guard;
 pub mod image;
 pub mod install;
