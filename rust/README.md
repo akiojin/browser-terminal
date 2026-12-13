@@ -1144,8 +1144,11 @@ built binary itself.
   it leads a session of its own — so the agent needs no
   `AbandonProcessGroup`. The icons changing places during an update
   (AC-5) and the start after a new login (AC-2) are a person's checks.
-- The other verbs of the Node tray's command line (`status`, `open`,
-  `copy-token`, `start`, `stop`; BT-006 FR-8) are not there yet.
+- `browser-terminal copy-token [--config <file>]` puts the config's
+  token on the clipboard and says nothing else (Issue #241; Windows and
+  macOS, where the tray's "Copy token" writes the clipboard). The other
+  verbs of the Node tray's command line (`status`, `open`, `start`,
+  `stop`; BT-006 FR-8) are not there yet.
 - While stopped by the menu, the process answers no request: `update
   status` from a command line finds nobody.
 - The first check's delay and the interval are provisional.

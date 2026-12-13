@@ -107,6 +107,9 @@ cargo build --release
 On first run the server writes its config file — with a generated token —
 and listens on `127.0.0.1:17337`. Open `http://127.0.0.1:17337/` in a
 browser on the same machine and enter the token when the page asks for it.
+The page that asks says where the token is found on this machine: the
+tray's **Copy token**, `browser-terminal copy-token`, or the `token` value
+in the config file, whose path it shows. A browser is asked once.
 
 Opening the page starts no session by itself: it shows a session that is
 open already — the one this browser showed last, if that is still open —
