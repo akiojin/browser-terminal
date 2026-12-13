@@ -1,6 +1,6 @@
 # BT-006 設定と互換
 
-- 版: 21
+- 版: 22
 - 状態: 確定
 - 出典: 設計書 v0.2 §2（互換を維持するもの）、§3（設定の読み書き、機械名ラベル、
   診断出力）、§8（互換の義務のうち store の形式の版数と `min_update_from`）、§12-U4、
@@ -22,6 +22,8 @@
   、版 16：機械名ラベルのヘッダー表示を撤去（FR-14、AC-7。Issue #218）
   、版 21：一度通したブラウザを Cookie で通す（FR-11 の 19、AC-25。Issue #240、
   2026-12-13 の本人指示）
+  、版 22：トークンの入力画面の見た目と、トークンの取得方法の案内。`copy-token`
+  コマンド（FR-11 の 20、FR-8、AC-26。Issue #241、2026-12-13 の本人指示）
 
 ## 目的
 
@@ -111,6 +113,11 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
   互換に保つ。
 - FR-8: CLI の表面（start、copy-token、autostart、status 等を含む）を現行と互換に
   保つ。
+  - `browser-terminal copy-token [--config <file>]`（版 22。Issue #241）：config の
+    トークンをクリップボードに入れる。コンソールには「入れた」ことだけを言い、
+    トークンは出さない。config が無い・読めないときは、その理由を言って終了コード 1
+    （読めなかった行の中身は出さない）。クリップボードを書けるのは Windows と macOS
+    （トレイの「Copy token」と同じ実装）。ほかの OS では、できない旨を言って 1。
 - FR-9: 監査ログの形式を現行と互換に保つ。テキストフレームは記録し、バイナリは
   記録しない（現行仕様）。
 - FR-10: ブラウザ UI（`src/ui.html`）は原則そのまま流用する。Rust バイナリは
@@ -288,6 +295,35 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
        のが普通なので、新しく渡るものは少ないが、別の利用者や隔離された環境
        （コンテナ）が同じホスト名のポートで待ち受けている場合は、これまで無かった
        経路である。トークンを変えれば、渡った Cookie は無効になる。
+  20. トークンの入力画面（版 22。Issue #241）：トークンなしの `GET /` と、合わなかった
+     `POST /auth` が返すページ。これまでは、等幅の文字と固定の暗い背景に、入力欄と
+     ボタンだけだった。
+     - **見た目**：製品のページ（`ui.html`）と同じ色・書体・ボタンの、窓の中央の
+       カード。テーマは、製品のページの設定（BT-009 FR-28。このブラウザの
+       `bt.theme`）に従う：Light が保存されていれば Light、そうでなければ Dark。
+       描く前に読むので、Light のときに Dark が先に出ることはない。色の値は
+       `ui.html` の同じ名前の変数と同じにする（ページは別なので、値を写している。
+       一致は AC-26 の (b) が確かめる）。
+     - **書いてあること**（英語。製品の UI と同じ）：
+       - 見出し「Access token required.」と、なぜ要るかの 1 行：「The token keeps
+         other programs on this computer, and web pages, out of your terminal.」
+       - 入力欄（`type=password`、`autocomplete=off`、最初からフォーカス、貼り付け可）、
+         表示／非表示を切り替える「Show」／「Hide」、主ボタン「Open terminal」。
+       - 「Where to find the token」：この機械で使える経路だけを、この順で。
+         1. トレイ（macOS ではメニューバー）のアイコン →「Copy token」。トレイが
+            ある OS で、config で切られておらず、`BT_NO_TRAY` でもないとき。
+         2. `browser-terminal copy-token`（FR-8）。クリップボードを書ける OS のとき。
+         3. config ファイルの `token` の値。**このサーバーが起動に使った config の
+            絶対パスを、そのまま出す**（OS ごとの一般論ではない。`--config` が
+            相対パスでも絶対パスにする）。
+       - 「This browser is asked once. …」（FR-11 の 19 の動きを 1 行で）。
+     - **合わなかったとき**：フォームの上に「That token did not match. Check it and
+       try again.」（`role=alert`）を出し、入力欄に `aria-invalid` を付ける。入力欄は
+       空で、フォーカスがある。`next` は保つ。
+     - **出さないもの**：トークンの値（合っているものも、入力されたものも）。
+       config のパスは、トークンを持たない相手にも見える（この機械の利用者名を
+       含むことがある）。待ち受けを 127.0.0.1 から変えている場合は、届く相手すべてに
+       見える。
   16. 実行中なら閉じない（版 18。Issue #190。規則は BT-003 FR-76、BT-009 FR-38）：
      `POST /sessions/<id>/close` と `DELETE /sessions/<id>` の問い合わせ
      `unless=running`（実行中なら 409、本文 `{"running": true}`）。これを知らない
@@ -627,6 +663,18 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
   消せる。`pinned`・`color` だけの本文は名前を変えず、`{}` は名前を消す。だめな値は
   400 で、名前も変わらない。無い id は 404、トークンなしは 401。一覧の要素の
   並び（`title`、`pinned`、`color`）は、適合ハーネス（BT-008）の P13 が確かめる。
+- AC-26（版 22。Issue #241）: (a) 製品のテスト（`gate::tests`、
+  `server::tests::the_gate_carries_what_was_asked_for_and_says_where_the_token_is`）：
+  画面の文、3 つの経路の並びと、その機械に無い経路を出さないこと、config の実パス
+  （HTML として安全に書かれる）、合わなかったときの文と入力欄の印、HTML にトークンが
+  現れないこと。`copy-token` がトークンをクリップボードにだけ渡し、コンソールに
+  出さないこと。(b) 実際のブラウザで（`tests/e2e/gate.spec.js`）：カードが窓の中央に
+  ある。入力欄にフォーカスがあり、貼り付けられ、表示／非表示を切り替えられる。
+  相対パスの `--config` で起動したサーバーが、config の絶対パスを出す。合わない
+  トークンで文が出て、入力欄に留まり、`next` が保たれる。Dark と Light のそれぞれで、
+  画面の背景・カード・主ボタンの色が、同じブラウザで開いた製品のページの背景・
+  ヘッダー・「+」ボタンの色と一致する。(c) 両テーマの画面を、製品のページと並べて
+  目で確かめる（スクリーンショット。人が行う）。
 - AC-25（版 21。Issue #240）: (a) 製品のテスト（`gate::tests`、
   `server::tests::a_browser_let_in_once_is_let_in_with_its_cookie`、
   `the_gate_form_carries_what_was_asked_for_and_no_token`）：Cookie の値と属性、

@@ -300,6 +300,7 @@ fn main() {
     browser_terminal::update::spawn::answer_internal_modes();
     browser_terminal::update::cli::answer_update_command();
     autostart::answer_autostart_command();
+    browser_terminal::gate::answer_copy_token_command();
     browser_terminal::installer::run::answer_install_command();
     let args = parse_args().unwrap_or_else(|e| fail(e));
     if let Some(cap) = args.dev_trim_scrollback {
@@ -783,6 +784,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         resumable: Default::default(),
         trial: trial_state.clone(),
         update: update_host.clone(),
+        // (As it is on this machine: the gate says it to who looks for the token.)
+        config_path: Some(std::path::absolute(&cfg_path).unwrap_or_else(|_| cfg_path.clone())),
     });
 
     // The tray (BT-005). Its picks become requests to the coordinator and

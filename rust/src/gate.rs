@@ -119,6 +119,217 @@ pub fn page_address(carried_query: &str) -> String {
     }
 }
 
+/// What the gate shows (Issue #241).
+#[derive(Debug, Clone, Default)]
+pub struct Gate {
+    /// What the page was asked for, as [`carried`] gives it.
+    pub next: String,
+    /// A token was given, and it was not the one.
+    pub refused: bool,
+    /// The config file of this server, as it is on this machine.
+    pub config_path: Option<String>,
+    /// The tray's menu is there to copy the token from.
+    pub tray: bool,
+    /// `browser-terminal copy-token` works on this system.
+    pub command: bool,
+}
+
+/// `&`, `<`, `>`, `"` and `'` as text in HTML and in an attribute.
+pub fn html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where the gate's form goes (`POST`): the token in the body, not in an
+/// address.
+pub const GATE_ROUTE: &str = "/auth";
+
+/// The colours, the type and the button of the product's page
+/// (`src/ui.html`: the same names, the same values), in both themes. The
+/// theme is the one the page's settings keep in this browser
+/// (`bt.theme`), read before anything is painted, as the page does.
+const GATE_HEAD: &str = r#"<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>browser-terminal</title>
+<script>
+(function () {
+  try {
+    if (localStorage.getItem("bt.theme") === "light") document.documentElement.dataset.theme = "light";
+  } catch (e) { /* (no storage in this browser: the usual look) */ }
+})();
+</script>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0c0f14; --panel: #12161d; --border: #232a35;
+    --btn-bg: #1a2029; --btn-border: #2a323f; --btn-hover: #232b36;
+    --text: #e6ebf2; --muted: #8a94a3;
+    --accent: #4c9aff; --accent-hover: #6cb0ff; --accent-ink: #08111d;
+    --err-bg: #2d1418; --err-border: #5c232a; --err-text: #ffb8bd;
+    --code-bg: #080a0e; --shadow: rgba(0, 0, 0, 0.5);
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #ffffff; --panel: #f3f5f8; --border: #d0d7e0;
+    --btn-bg: #ffffff; --btn-border: #c3cbd6; --btn-hover: #eaeef3;
+    --text: #1b2330; --muted: #57606f;
+    --accent: #0969da; --accent-hover: #0550ae; --accent-ink: #ffffff;
+    --err-bg: #ffebe9; --err-border: #f1aeb5; --err-text: #82071e;
+    --code-bg: #e2e6ec; --shadow: rgba(27, 35, 48, 0.2);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center;
+         padding: 24px 16px; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5;
+         font-family: system-ui, -apple-system, "Segoe UI", Roboto,
+           "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", sans-serif; }
+  main { width: 100%; max-width: 460px; padding: 26px 28px 22px; background: var(--panel);
+         border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 32px var(--shadow); }
+  .brand { margin: 0 0 14px; font-size: 12.5px; font-weight: 600; letter-spacing: 0.02em; color: var(--muted); }
+  h1 { margin: 0 0 6px; font-size: 19px; font-weight: 600; line-height: 1.3; }
+  .why { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  .refused { margin: 0 0 14px; padding: 8px 12px; border-radius: 6px; font-size: 13px;
+             background: var(--err-bg); border: 1px solid var(--err-border); color: var(--err-text); }
+  label { display: block; margin: 0 0 6px; font-size: 12.5px; font-weight: 600; }
+  .field { display: flex; gap: 6px; }
+  input[type="password"], input[type="text"] { flex: 1; min-width: 0; font: inherit; font-size: 13.5px; padding: 7px 10px;
+         background: var(--btn-bg); color: var(--text); border: 1px solid var(--btn-border); border-radius: 6px; }
+  input[aria-invalid="true"] { border-color: var(--err-border); }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button { font: inherit; font-size: 12.5px; background: var(--btn-bg); color: var(--text);
+           border: 1px solid var(--btn-border); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
+           transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
+  button:hover { background: var(--btn-hover); cursor: pointer; }
+  .open { display: block; width: 100%; margin: 14px 0 0; padding: 8px 12px; font-size: 13.5px; font-weight: 600;
+          background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  .open:hover { background: var(--accent-hover); }
+  .where { margin: 22px 0 0; padding: 16px 0 0; border-top: 1px solid var(--border); }
+  h2 { margin: 0 0 8px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+  ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+  li b { font-weight: 600; }
+  code { font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, Menlo, monospace; font-size: 12.5px;
+         padding: 1px 5px; border-radius: 4px; background: var(--code-bg); overflow-wrap: anywhere; }
+  .path { display: block; margin: 4px 0 0; padding: 5px 8px; user-select: all; }
+  .once { margin: 16px 0 0; font-size: 12px; color: var(--muted); }
+</style>"#;
+
+/// The gate: the page a browser gets instead of the terminal until it has
+/// said the token (Issue #241). It says why, where the token is found on
+/// this machine — never the token —, and whether the one that was given
+/// was not it.
+pub fn page(gate: &Gate) -> String {
+    let next = html_text(&gate.next);
+    let (refused, invalid) = if gate.refused {
+        ("<p class=\"refused\" id=\"refused\" role=\"alert\">That token did not match. Check it and try again.</p>\n", " aria-invalid=\"true\" aria-describedby=\"refused\"")
+    } else {
+        ("", "")
+    };
+    let mut ways = String::new();
+    if gate.tray {
+        let icon = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
+        ways.push_str(&format!("<li>The browser-terminal icon in the {icon} → <b>Copy token</b>, then paste it here.</li>\n"));
+    }
+    if gate.command {
+        ways.push_str("<li>In a terminal: <code>browser-terminal copy-token</code> — copies it to the clipboard.</li>\n");
+    }
+    match &gate.config_path {
+        Some(path) => ways.push_str(&format!(
+            "<li>The <code>token</code> value in this server’s config file:<code class=\"path\">{}</code></li>\n",
+            html_text(path)
+        )),
+        None => ways.push_str("<li>The <code>token</code> value in this server’s <code>config.toml</code>.</li>\n"),
+    }
+    format!(
+        "<!DOCTYPE html>\n\
+<html lang=\"en\"><head>\n{GATE_HEAD}\n</head>\n\
+<body>\n\
+<main>\n\
+<p class=\"brand\">browser-terminal</p>\n\
+<h1>Access token required.</h1>\n\
+<p class=\"why\">The token keeps other programs on this computer, and web pages, out of your terminal.</p>\n\
+{refused}<form method=\"POST\" action=\"{GATE_ROUTE}\">\n\
+<input type=\"hidden\" name=\"next\" value=\"{next}\">\n\
+<label for=\"token\">Access token</label>\n\
+<div class=\"field\">\n\
+<input type=\"password\" id=\"token\" name=\"token\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" required autofocus{invalid}>\n\
+<button type=\"button\" id=\"show\" aria-pressed=\"false\">Show</button>\n\
+</div>\n\
+<button type=\"submit\" class=\"open\">Open terminal</button>\n\
+</form>\n\
+<section class=\"where\">\n\
+<h2>Where to find the token</h2>\n\
+<ul>\n{ways}</ul>\n\
+</section>\n\
+<p class=\"once\">This browser is asked once. After that it is let in without the token, until the token is changed.</p>\n\
+</main>\n\
+<script>\n\
+(function () {{\n\
+  var field = document.getElementById(\"token\"), show = document.getElementById(\"show\");\n\
+  show.onclick = function () {{\n\
+    var shown = field.type === \"password\";\n\
+    field.type = shown ? \"text\" : \"password\";\n\
+    show.textContent = shown ? \"Hide\" : \"Show\";\n\
+    show.setAttribute(\"aria-pressed\", String(shown));\n\
+    field.focus();\n\
+  }};\n\
+}})();\n\
+</script>\n\
+</body></html>"
+    )
+}
+
+/// `browser-terminal copy-token [--config <file>]`: the token of the
+/// config goes to the clipboard — and nowhere else: not to the console.
+/// The lines to say, and the exit code. `copy`: puts a text on the
+/// clipboard.
+pub fn copy_token_command(args: &[String], default_config: &std::path::Path, copy: impl FnOnce(&str) -> Result<(), String>) -> (Vec<String>, i32) {
+    let path = match args {
+        [] => default_config.to_path_buf(),
+        [flag, path] if flag == "--config" => std::path::PathBuf::from(path),
+        _ => return (vec!["usage: browser-terminal copy-token [--config <file>]".to_string()], 2),
+    };
+    let token = match crate::config::load_existing(&path) {
+        Ok(loaded) => loaded.cfg.token,
+        // (Without what the file holds: a line of it may be the token.)
+        Err(e) => return (vec![format!("copy-token: the config cannot be used ({}): {}", path.display(), e.without_content())], 1),
+    };
+    match copy(&token) {
+        Ok(()) => (vec!["copy-token: the token is on the clipboard".to_string()], 0),
+        Err(why) => (vec![format!("copy-token: {why}")], 1),
+    }
+}
+
+/// `copy-token` as the first argument: answered, and nothing is started.
+pub fn answer_copy_token_command() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("copy-token") {
+        return;
+    }
+    let (lines, code) = copy_token_command(&args[1..], &crate::config::default_config_path(), crate::tray::desktop::copy);
+    for line in lines {
+        if code == 0 {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    }
+    std::process::exit(code);
+}
+
+/// Whether `browser-terminal copy-token` can work here: the systems the
+/// clipboard is written on.
+pub const COMMAND_COPIES: bool = cfg!(any(windows, target_os = "macos"));
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +421,94 @@ mod tests {
         assert_eq!(page_address("session=abc&token=t&perf=1"), "/?session=abc&perf=1");
         // Whatever it holds, it is the page's own address: a path on this server.
         assert!(page_address("//evil.example/&x=http://evil.example").starts_with("/?"));
+    }
+    /// Issue #241: the gate says why, where the token is found on this
+    /// machine, and what was wrong — and never a token.
+    #[test]
+    fn the_gate_says_where_the_token_is_found_and_never_the_token() {
+        let all = Gate {
+            next: "session=abc&perf=1".into(),
+            refused: false,
+            config_path: Some(r"C:\Users\秦 <a&b>\AppData\Roaming\browser-terminal\config.toml".into()),
+            tray: true,
+            command: true,
+        };
+        let html = page(&all);
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("Access token required."));
+        assert!(html.contains("keeps other programs on this computer, and web pages, out of your terminal"));
+        // The form: by POST, with what was asked for; the field.
+        assert!(html.contains("<form method=\"POST\" action=\"/auth\">"));
+        assert!(html.contains("<input type=\"hidden\" name=\"next\" value=\"session=abc&amp;perf=1\">"));
+        assert!(html.contains("name=\"token\" autocomplete=\"off\""));
+        assert!(html.contains(" autofocus>"));
+        assert!(!html.contains("did not match") && !html.contains("aria-describedby"));
+        // The three ways, in this order; the path as it is, as text.
+        let (tray, command, config) = (html.find("<b>Copy token</b>").unwrap(), html.find("browser-terminal copy-token").unwrap(), html.find("config file").unwrap());
+        assert!(tray < command && command < config);
+        assert!(html.contains(r"C:\Users\秦 &lt;a&amp;b&gt;\AppData\Roaming\browser-terminal\config.toml</code>"), "{html}");
+        // Both themes, the page's way.
+        assert!(html.contains("localStorage.getItem(\"bt.theme\") === \"light\""));
+        assert!(html.contains(":root[data-theme=\"light\"]") && html.contains("color-scheme: dark"));
+
+        // The token that was not the one: said, and the field says so.
+        let refused = page(&Gate { refused: true, ..all.clone() });
+        assert!(refused.contains("role=\"alert\">That token did not match."));
+        assert!(refused.contains("autofocus aria-invalid=\"true\" aria-describedby=\"refused\">"));
+        assert!(refused.contains("value=\"session=abc&amp;perf=1\""));
+
+        // Only the ways there are on this machine.
+        let bare = page(&Gate::default());
+        assert!(!bare.contains("Copy token") && !bare.contains("copy-token"));
+        assert!(bare.contains("<code>config.toml</code>"));
+        assert!(bare.contains("name=\"next\" value=\"\""));
+        // What was asked for is text, whatever it holds.
+        let odd = page(&Gate { next: "session=\"><script>alert(1)</script>".into(), ..Gate::default() });
+        assert!(!odd.contains("<script>alert"), "{odd}");
+        assert_eq!(html_text("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&#39;");
+    }
+
+    /// Issue #241: the command puts the token on the clipboard and says
+    /// it nowhere.
+    #[test]
+    fn copy_token_puts_the_token_on_the_clipboard_and_nowhere_else() {
+        let dir = std::env::temp_dir().join(format!("bt-copy-token-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(&config, "port = 18000\ntoken = \"s3cret-token\"\n").unwrap();
+        let other = dir.join("other.toml");
+        std::fs::write(&other, "token = \"another-one\"\n").unwrap();
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let run = |words: &[&str], default: &std::path::Path| {
+            let copied = std::cell::RefCell::new(None);
+            let (lines, code) = copy_token_command(&args(words), default, |text| {
+                *copied.borrow_mut() = Some(text.to_string());
+                Ok(())
+            });
+            (lines.join("\n"), code, copied.into_inner())
+        };
+
+        let (said, code, copied) = run(&[], &config);
+        assert_eq!((code, copied.as_deref()), (0, Some("s3cret-token")));
+        assert_eq!(said, "copy-token: the token is on the clipboard");
+        let (said, code, copied) = run(&["--config", other.to_str().unwrap()], &config);
+        assert_eq!((code, copied.as_deref()), (0, Some("another-one")));
+        assert!(!said.contains("another-one"));
+
+        // No config, one that does not read: said without what it holds.
+        let (said, code, copied) = run(&[], &dir.join("none.toml"));
+        assert_eq!((code, copied), (1, None));
+        assert!(said.starts_with("copy-token: the config cannot be used"), "{said}");
+        std::fs::write(&config, "token = \"s3cret-token\" trailing\n").unwrap();
+        let (said, code, copied) = run(&[], &config);
+        assert_eq!((code, copied), (1, None));
+        assert!(!said.contains("s3cret"), "{said}");
+        // The clipboard did not take it; a wrong use.
+        std::fs::write(&config, "token = \"s3cret-token\"\n").unwrap();
+        let (lines, code) = copy_token_command(&[], &config, |_| Err("the clipboard did not take the text".to_string()));
+        assert_eq!((lines.join(""), code), ("copy-token: the clipboard did not take the text".to_string(), 1));
+        assert_eq!(run(&["--what"], &config).1, 2);
+        assert_eq!(run(&["--config"], &config).1, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

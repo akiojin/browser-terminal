@@ -99,6 +99,9 @@ pub struct AppState {
     /// The install this product runs from, for the update endpoints;
     /// `None` when it is not an installed copy.
     pub update: Option<Arc<crate::update::resident::UpdateHost>>,
+    /// The config file this server was started with, as the gate says it
+    /// to who looks for the token (Issue #241).
+    pub config_path: Option<PathBuf>,
 }
 
 /// How long the end of the server waits for the socket tasks to deliver
@@ -373,47 +376,19 @@ fn html(code: StatusCode, body: impl Into<Body>) -> Response {
     (code, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body.into()).into_response()
 }
 
-/// Where the gate's form goes (`POST`): the token in the body, not in an
-/// address.
-const GATE_ROUTE: &str = "/auth";
-
-/// `&`, `<`, `>`, `"` and `'` as text in HTML and in an attribute.
-fn html_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// The token gate (Issue #240). The form is sent with POST to
-/// [`GATE_ROUTE`]: the token is in no address, so in no history. What the
-/// page was asked for — `session`, `perf`, everything but the token — goes
-/// along in `next`, and the page is opened with it. `refused`: a token
-/// was given, and it was not the one.
-fn token_form(query: Option<&str>, refused: bool) -> String {
-    let next = html_text(&crate::gate::carried(query));
-    let refused = if refused { "<p role=\"alert\">That token did not match.</p>\n" } else { "" };
-    format!(
-        "<!DOCTYPE html>\n\
-<html><head><meta charset=\"utf-8\"><title>browser-terminal</title></head>\n\
-<body style=\"font-family:monospace;background:#111;color:#ddd;padding:2em\">\n\
-<h1>browser-terminal</h1>\n\
-<p>Access token required.</p>\n\
-{refused}<form method=\"POST\" action=\"{GATE_ROUTE}\">\n\
-<input type=\"hidden\" name=\"next\" value=\"{next}\">\n\
-<label>Token: <input type=\"password\" name=\"token\" size=\"48\" autocomplete=\"off\" autofocus></label>\n\
-<button type=\"submit\">Open terminal</button>\n\
-</form>\n\
-</body></html>"
-    )
+/// The token gate (Issues #240, #241; the page is [`crate::gate::page`]).
+/// Its form is sent with POST to `/auth`: the token is in no address, so
+/// in no history. What the page was asked for — `session`, `perf`,
+/// everything but the token — goes along in `next`, and the page is
+/// opened with it. `refused`: a token was given, and it was not the one.
+fn token_form(state: &AppState, query: Option<&str>, refused: bool) -> String {
+    crate::gate::page(&crate::gate::Gate {
+        next: crate::gate::carried(query),
+        refused,
+        config_path: state.config_path.as_ref().map(|path| path.display().to_string()),
+        tray: state.cfg.tray_enabled && cfg!(any(windows, target_os = "macos")) && !crate::tray::switched_off(),
+        command: crate::gate::COMMAND_COPIES,
+    })
 }
 
 /// `POST /auth`: the gate's form. The right token: the browser is given
@@ -426,7 +401,7 @@ async fn gate_answer(state: &AppState, req: Request) -> Response {
     let field = |name: &str| form_urlencoded::parse(&bytes).find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
     let next = field("next").unwrap_or_default();
     if !authorized(&state.cfg, None, field("token").as_deref()) {
-        return not_stored(html(StatusCode::UNAUTHORIZED, token_form(Some(&next), true)));
+        return not_stored(html(StatusCode::UNAUTHORIZED, token_form(state, Some(&next), true)));
     }
     let to = crate::gate::page_address(&next);
     not_stored(with_cookie(state, (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response()))
@@ -547,7 +522,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     // POST /auth — the gate's form (before the token check: it is the check).
-    if method == Method::POST && path == GATE_ROUTE {
+    if method == Method::POST && path == crate::gate::GATE_ROUTE {
         return gate_answer(&state, req).await;
     }
 
@@ -555,7 +530,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     if method == Method::GET && path == "/" {
         if !authed {
             // (A token in the address that is not the one: said.)
-            return not_stored(html(StatusCode::UNAUTHORIZED, token_form(query, query_param(query, "token").is_some())));
+            return not_stored(html(StatusCode::UNAUTHORIZED, token_form(&state, query, query_param(query, "token").is_some())));
         }
         return match state.ui.load() {
             // Let in: this browser is, from now on (Issue #240). The page
@@ -2050,6 +2025,7 @@ mod tests {
             resumable: Resumable::default(),
             trial: None,
             update: None,
+            config_path: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2173,6 +2149,7 @@ mod tests {
             resumable: Resumable::default(),
             trial: None,
             update: None,
+            config_path: Some(dir.join("config.toml")),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3039,23 +3016,27 @@ mod tests {
         assert_eq!(session_path_id("/sessions"), None);
     }
 
-    /// Issue #240: the gate's form goes by POST, with what the page was
-    /// asked for — and never a token.
-    #[test]
-    fn the_gate_form_carries_what_was_asked_for_and_no_token() {
-        let plain = token_form(None, false);
-        assert!(plain.contains("Access token required."));
-        assert!(plain.contains("<form method=\"POST\" action=\"/auth\">"));
-        assert!(plain.contains("<input type=\"hidden\" name=\"next\" value=\"\">"));
-        assert!(!plain.contains("did not match"));
-        let asked = token_form(Some("session=abc&perf=1&token=s3cret"), true);
-        assert!(asked.contains("name=\"next\" value=\"session=abc&amp;perf=1\""), "{asked}");
-        assert!(!asked.contains("s3cret"));
-        assert!(asked.contains("That token did not match."));
+    /// Issues #240, #241: the gate over HTTP — what was asked for goes
+    /// along, the config's path of this server is said, and no token is.
+    #[tokio::test]
+    async fn the_gate_carries_what_was_asked_for_and_says_where_the_token_is() {
+        let server = test_server(false, true).await;
+        let (status, head, gate) = server.exchange("GET", "/?session=abc&perf=1&token=s3cret", "", "").await;
+        assert_eq!(status, 401);
+        assert!(head.to_ascii_lowercase().contains("cache-control: no-store"), "{head}");
+        assert!(gate.contains("Access token required."));
+        assert!(gate.contains("<form method=\"POST\" action=\"/auth\">"));
+        assert!(gate.contains("name=\"next\" value=\"session=abc&amp;perf=1\""), "{gate}");
+        assert!(gate.contains("That token did not match."));
+        assert!(!gate.contains("s3cret"));
+        // The config file of this server, as it is here — and not what
+        // it holds (the test config's token is "t": the path has no such word).
+        let path = crate::gate::html_text(&server.dir.join("config.toml").display().to_string());
+        assert!(gate.contains(&format!("<code class=\"path\">{path}</code>")), "{gate}");
+        assert!(!gate.contains("\"t\"") && !gate.contains(">t<"));
         // What was asked for is text in the page, whatever it holds.
-        let odd = token_form(Some("session=%22%3E%3Cscript%3Ealert(1)%3C/script%3E"), false);
-        assert!(!odd.contains("<script>"), "{odd}");
-        assert_eq!(html_text("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&#39;");
+        let (_, _, odd) = server.exchange("GET", "/?session=%22%3E%3Cscript%3Ealert(1)%3C/script%3E", "", "").await;
+        assert!(!odd.contains("<script>alert"), "{odd}");
     }
 
     /// Issue #240: let in once with the token, the browser is given a
