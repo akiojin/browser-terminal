@@ -153,8 +153,10 @@ test("the gate opens the session that was asked for, and the browser is let in f
   expect(await back.evaluate(() => sessionId)).toBe(id);
 
   // Another site's page in this browser is not let in with that cookie:
-  // a WebSocket and a request from another origin (another port of this
-  // machine) are refused.
+  // a WebSocket and a request that changes something, from another origin
+  // (another port of this machine), are refused. (The request is one a
+  // page can send to another site without being asked: a POST that closes
+  // the session.)
   const other = net.createServer((socket) => {
     socket.once("data", () => socket.end("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 14\r\nConnection: close\r\n\r\n<p>another</p>"));
   });
@@ -167,15 +169,21 @@ test("the gate opens the session that was asked for, and the browser is let in f
       ws.onopen = () => { ws.close(); resolve("open"); };
       ws.onerror = () => resolve("refused");
     });
-    const request = await fetch(base + "/sessions/" + id, { method: "DELETE", credentials: "include", mode: "no-cors" }).then(() => "sent", () => "failed");
+    const request = await fetch(base + "/sessions/" + id + "/close", { method: "POST", credentials: "include", mode: "no-cors" }).then(() => "sent", (e) => "not sent: " + e);
     return { socket, request };
   }, { base, id });
   expect(refused.socket).toBe("refused");
+  expect(refused.request).toBe("sent");
   other.close();
-  // (The session is still there: the DELETE was not let in.)
+  // The request went out, and was not let in: the session is still there
+  // — listed, and the page is on it.
+  const listed = await (await fetch(base + "/sessions", { headers: { Authorization: "Bearer " + TOKEN } })).json();
+  expect(listed.map((s) => s.id)).toContain(id);
   await back.reload();
   await connected(back);
   expect(await back.evaluate(() => sessionId)).toBe(id);
+  // (The same request from the page itself is let in: that is what was refused.)
+  expect(await back.evaluate((id) => fetch("/sessions/" + id + "/close", { method: "POST" }).then((r) => r.status), id)).toBe(200);
   await again.close();
 });
 
