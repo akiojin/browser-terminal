@@ -4649,10 +4649,17 @@ function mdBlockLines(lines, depth) {
 
 // --- token handling -------------------------------------------------------
 const params = new URLSearchParams(location.search);
-let token = params.get("token") || sessionStorage.getItem("bt_token") || "";
-if (params.get("token")) {
-  token = params.get("token");
-  sessionStorage.setItem("bt_token", token);
+// How this page is let in (Issue #240): the server gave the browser a
+// cookie when it first let it in — with the token in the address, or in
+// the gate's form — and the browser sends it with everything this page
+// asks for. The page cannot read it, and keeps no token: none in the
+// browser's storage (the one an earlier version kept there is removed),
+// none in the address. A token the page was opened with is used for what
+// this page asks, as long as it is open, and that is all — a server that
+// gives no cookie is asked with it, as before.
+let token = params.get("token") || "";
+try { sessionStorage.removeItem("bt_token"); } catch (e) { /* storage unavailable */ }
+if (token) {
   params.delete("token");
   history.replaceState(null, "", location.pathname + (params.toString() ? "?" + params : ""));
 }
@@ -4720,7 +4727,7 @@ function perfSend(final) {
   }, performance.now());
   perfVisChanges = 0;
   const body = JSON.stringify(snap);
-  const url = "/perf?token=" + encodeURIComponent(token);
+  const url = "/perf" + authQuery();
   if (final && navigator.sendBeacon) {
     try {
       if (navigator.sendBeacon(url, new Blob([body], { type: "application/json" }))) return;
@@ -6655,8 +6662,9 @@ async function fallbackAttach() {
   let list = null;
   let updating = false;
   try {
-    const res = await fetchWithin("/sessions?token=" + encodeURIComponent(token));
+    const res = await fetchWithin("/sessions" + authQuery());
     if (res.ok) list = await res.json();
+    else if (res.status === 401) notLetIn();
     // 503 {"updating":true}: the server is there, and is being updated
     // (this page did not hear it said — it was not connected then).
     else if (res.status === 503) updating = !!((await res.json().catch(() => null)) || {}).updating;
@@ -6815,7 +6823,7 @@ function connect() {
   // No session to attach to, and none asked for: nothing is started.
   if (!sessionId && !newSessionWanted) { showNoSession(); refreshSessions(); return; }
   dropSocket();
-  const q = new URLSearchParams({ token });
+  const q = new URLSearchParams(token ? { token } : {});
   q.set("session", sessionId || "new");
   if (!sessionId && newProfile) q.set("profile", newProfile);
   if (!sessionId && newCwdOf) q.set("cwd_of", newCwdOf);
@@ -8086,7 +8094,21 @@ let armedDeleteId = null;  // the past session whose Delete awaits its second cl
 let armedDeleteTimer = null;
 const closingTabs = new Set();
 let closeFailureText = ""; // the failure of a close on show in the error bar: a hello does not clear it
-const authQuery = () => "?token=" + encodeURIComponent(token);
+// The start of a request's query: the token this page was opened with,
+// or — the usual case — nothing of the kind, the browser's cookie being
+// what lets the request in. (Always a query, so that "&name=value" can
+// follow.)
+function authQuery() { return token ? "?token=" + encodeURIComponent(token) : "?by=cookie"; }
+// The server does not let this page in any more: the token in its config
+// was changed, or the browser lost its cookie. The page is opened again —
+// the server answers with its gate, which keeps the session that was
+// asked for. Once: a page that is not let in, and gets no gate, stays.
+let notLetInSeen = false;
+function notLetIn() {
+  if (notLetInSeen || PANE) return;
+  notLetInSeen = true;
+  location.reload();
+}
 // A request to the server is waited for this long and no longer (Issue
 // #120). One that never comes back used to be waited for without end: the
 // × of a tab did nothing more then, and said nothing; and each poll that
@@ -9223,6 +9245,7 @@ async function refreshSessions() {
       fetchWithin("/sessions" + authQuery()),
       groupsOff ? null : fetchWithin("/groups" + authQuery()).catch(() => null),
     ]);
+    if (res.status === 401) notLetIn();
     if (!res.ok) return false;
     const list = await res.json();
     let groups = null;
@@ -9702,7 +9725,7 @@ async function endRename(commit) {
   ime.focus({ preventScroll: true });
   if (commit && id && id === sessionId && value !== renameWas) {
     try {
-      const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + "?token=" + encodeURIComponent(token), {
+      const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery(), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: value }),
@@ -10147,10 +10170,10 @@ ime.addEventListener("focus", () => { if (mdOpen) mdBody.focus({ preventScroll: 
 // The side pane is this same page, opened once more in a frame as a pane
 // (?pane=1&session=<id>): a whole terminal of its own — its connection,
 // its screen, its scrolling, its selection — on another session. To the
-// server it is one more page attached to that session. The server gives
-// the page only with the token, so the frame's address carries it, as
-// the address this page was opened with did (the pane takes it out of
-// its address as this page does).
+// server it is one more page attached to that session. The frame is let
+// in as this page is: by the browser's cookie — or, where this page was
+// opened with the token in its address, with that token in the frame's
+// (the pane takes it out of its address as this page does).
 const SPLIT_KEY = "bt.split";           // the left pane's share of the width (localStorage)
 const SIDE_KEY = "bt_side";             // the session in the side pane (sessionStorage: this browser tab's)
 const splitBtn = document.getElementById("split");

@@ -63,19 +63,47 @@ const MAIN_CHECKS = [
     },
   },
   {
-    id: 'P03', title: 'GET / without a token is 401 + the token form (perf=1 carried)',
+    // BT-006 FR-11 item 19 (Issue #240), an intended difference from the
+    // Node server: the form goes by POST to /auth and carries everything
+    // the page was asked for (not perf=1 alone) in `next`; the right token
+    // gives the browser its cookie and the page that was asked for.
+    id: 'P03', title: 'GET / without a token is 401 + the token form (what was asked for carried); its form gives the cookie',
     async run({ s }) {
       let res = await request(s, 'GET', '/', { auth: 'none' });
       assertEq(res.status, 401, 'status');
       assertEq(res.headers.get('content-type'), 'text/html; charset=utf-8', 'content-type');
+      assertEq(res.headers.get('set-cookie'), null, 'no cookie at the gate');
       const gate = await res.text();
       assert(gate.includes('Access token required.'), 'gate text');
-      assert(!gate.includes('name="perf"'), 'no perf field without perf=1');
-      res = await request(s, 'GET', '/?perf=1', { auth: 'none' });
+      assert(gate.includes('<form method="POST" action="/auth">'), 'the form goes by POST to /auth');
+      assert(gate.includes('<input type="hidden" name="next" value="">'), 'nothing carried without parameters');
+      res = await request(s, 'GET', '/?perf=1&session=abc', { auth: 'none' });
       assertEq(res.status, 401, 'status with perf=1');
       const gatePerf = await res.text();
-      assert(gatePerf.includes('<input type="hidden" name="perf" value="1">'), 'perf carried as hidden field');
-      return `form ${gate.length} bytes`;
+      assert(gatePerf.includes('<input type="hidden" name="next" value="perf=1&amp;session=abc">'), 'perf and the session carried in next');
+      assert(!gatePerf.includes(s.token), 'no token in the gate');
+
+      const form = (fields) => fetch(s.base + '/auth', {
+        method: 'POST', redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(fields).toString(),
+      });
+      res = await form({ next: 'perf=1&session=abc', token: s.token + 'x' });
+      assertEq(res.status, 401, 'another token: the gate again');
+      assertEq(res.headers.get('set-cookie'), null, 'no cookie for another token');
+      assert((await res.text()).includes('That token did not match.'), 'said');
+      res = await form({ next: 'perf=1&session=abc', token: s.token });
+      assertEq(res.status, 303, 'the token: sent to the page');
+      assertEq(res.headers.get('location'), '/?perf=1&session=abc', 'the page that was asked for');
+      const cookie = String(res.headers.get('set-cookie'));
+      assert(/^bt_auth_\d+=[0-9a-f]{64}; Path=\/; Max-Age=\d+; HttpOnly; SameSite=Lax$/.test(cookie), `the cookie: ${cookie}`);
+      assert(!cookie.includes(s.token), 'the cookie is not the token');
+      const pair = cookie.split(';')[0];
+      res = await request(s, 'GET', '/', { auth: 'none', headers: { Cookie: pair } });
+      assertEq(res.status, 200, 'the page with the cookie');
+      res = await request(s, 'GET', '/sessions', { auth: 'none', headers: { Cookie: pair, Origin: 'http://another.example' } });
+      assertEq(res.status, 401, 'not for another site\'s page');
+      return `form ${gate.length} bytes; cookie ${pair.split('=')[0]}`;
     },
   },
   {
