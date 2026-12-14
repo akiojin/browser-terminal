@@ -140,16 +140,17 @@ const TRANSCRIPT_CHECKS = [
       assertEq([closed.session, closed.name, closed.alive], [other.id, 'closed-live', false], 'the closed tab');
       assert(closed.text.includes('live-42') && !closed.text.includes('[process exited]'),
         'its output, and no exit note: the shell did not exit, the tab was closed');
-      // A tab closed before its shell printed anything: nothing to read, no error.
+      // A tab closed with nothing typed into it: it is not kept as a past
+      // session (BT-003 FR-82, Issue #248 — the Node server kept it), and
+      // its id reads like one that never existed.
       const silent = await (await request(ctx.s, 'POST', '/api/sessions', { body: {} })).json();
       assertEq((await request(ctx.s, 'POST', `/sessions/${silent.id}/close`)).status, 200, 'close at once');
-      const nothing = (await transcript(ctx.s, silent.id)).body;
-      assertEq([nothing.alive, typeof nothing.text, typeof nothing.seq], [false, 'string', 'number'], 'a past session with (almost) no output');
+      assertEq((await transcript(ctx.s, silent.id)).status, 404, 'a session nothing was typed into is not a past session');
 
       // A hard kill and a restart: the history is read from the store.
       const saved = await pollFor(() => readStore(ctx.s.dir),
-        (st) => (st.store.past_sessions || []).length === 3, 10000);
-      assert(saved.ok, 'the three past sessions were not saved');
+        (st) => (st.store.past_sessions || []).length === 2, 10000);
+      assert(saved.ok, 'the two past sessions were not saved');
       const s = await restart(ctx);
       const back = (await transcript(s, id)).body;
       assertEq([back.session, back.name, back.alive, back.seq], [id, 'reader', false, 1], 'after the restart: one entry');

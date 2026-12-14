@@ -184,6 +184,9 @@ test("the server leaves a session in which a program runs alone when it is asked
   // Without the parameter — and with another value — it is closed, as it always was.
   expect((await api("POST", `/sessions/${busy.id}/close?unless=other`)).status).toBe(200);
   expect(await ids()).toEqual([]);
-  // (Past sessions of the tests before are there too.)
-  expect(await past()).toEqual(expect.arrayContaining([busy.id, idle.id]));
+  // (Past sessions of the tests before are there too.) The one in which a
+  // program ran is kept; the one that ran nothing, and into which nothing
+  // was typed, is not (BT-003 FR-82).
+  expect(await past()).toContain(busy.id);
+  expect(await past()).not.toContain(idle.id);
 });

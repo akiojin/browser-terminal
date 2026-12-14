@@ -86,6 +86,9 @@ async function typeAndSee(page, word) {
 test("the × of a tab ends its session and moves it to the past sessions", async ({ page }) => {
   const id = await openTwo(page);
   const number = await page.locator("#tabs .tab.active .tnum").innerText();
+  // (Something is typed into it: a tab nothing was typed into is not kept
+  // — BT-003 FR-82, tests/e2e/empty-session.spec.js.)
+  await typeAndSee(page, "typed-into-it");
   await page.locator("#tabs .tab.active .tclose").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
   await expect(page.locator(`#tabs .tab[data-id="${id}"]`)).toHaveCount(0);

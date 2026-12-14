@@ -1544,6 +1544,9 @@ async fn at(deadline: Option<tokio::time::Instant>) {
 #[derive(Debug, PartialEq)]
 enum ClientFrame {
     Input(Vec<u8>),
+    /// Input the page sent on its own — an answer to a query of the
+    /// program, a focus report (`"auto": true`; BT-006 FR-11, item 21).
+    Answer(Vec<u8>),
     /// Input that goes to the connection's session and, the same bytes,
     /// to the other sessions it names (BT-006 FR-11, item 17).
     InputAlso { data: Vec<u8>, also: Vec<String> },
@@ -1585,7 +1588,10 @@ fn parse_text_frame(text: &str) -> ClientFrame {
                                 }
                             }
                             let data = data.as_bytes().to_vec();
-                            if also.is_empty() {
+                            if ctrl.get("auto").and_then(Value::as_bool) == Some(true) {
+                                // (Never to other sessions: nobody typed it.)
+                                ClientFrame::Answer(data)
+                            } else if also.is_empty() {
                                 ClientFrame::Input(data)
                             } else {
                                 ClientFrame::InputAlso { data, also }
@@ -1792,6 +1798,16 @@ async fn serve_socket(
                                 }
                             }
                             coordinator.input(attached.session.clone(), data)
+                        }
+                        // What the page said on its own: to the shell like
+                        // input (and to the audit log as it always went).
+                        ClientFrame::Answer(data) => {
+                            if let Some(audit) = &audit {
+                                for (line, cast) in typed.feed_cast(&String::from_utf8_lossy(&data), false) {
+                                    audit.record(&attached.name, if cast { "ws-cast" } else { "ws" }, &line);
+                                }
+                            }
+                            coordinator.answer(attached.session.clone(), data)
                         }
                         // The same to the sessions it names (one that is
                         // not there, or whose shell has ended, takes none).
@@ -2898,6 +2914,9 @@ mod tests {
         let (_, body) = server.post("/api/sessions", r#"{"name":"work"}"#).await;
         let info: Value = serde_json::from_str(&body).unwrap();
         let id = info["id"].as_str().unwrap().to_string();
+        // (A command went into it: a session nothing was typed into is
+        // not kept — BT-003 FR-82.)
+        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{id}","command":"echo kept"}}"#)).await.0, 200);
         (server.backend.0.lock().unwrap()[0])(PtyEvent::Output(b"kept\r
 ".to_vec()));
 
@@ -2941,6 +2960,32 @@ mod tests {
     /// BT-003 FR-58: the last lines of a past session, without opening
     /// it — as text, whatever the session wrote.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tab_nothing_was_typed_into_is_not_a_past_session_when_it_is_closed() {
+        // BT-003 FR-82 (Issue #248), over HTTP: the close answers as any
+        // close, and the session is in neither list.
+        let server = test_server(true, true).await;
+        let (_, body) = server.post("/api/sessions", "{}").await;
+        let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        (server.backend.0.lock().unwrap()[0])(PtyEvent::Output(b"PS> ".to_vec()));
+        assert_eq!(server.post(&format!("/sessions/{id}/close"), "").await, (200, r#"{"ok":true}"#.to_string()));
+        assert_eq!(server.get("/sessions").await, (200, "[]".to_string()));
+        assert_eq!(server.get("/past-sessions").await, (200, r#"{"retention_days":90,"sessions":[]}"#.to_string()));
+        assert_eq!(server.post(&format!("/past-sessions/{id}/reopen"), "").await.0, 404);
+    }
+
+    #[test]
+    fn a_frame_the_page_sent_on_its_own_is_read_as_an_answer() {
+        // BT-006 FR-11, item 21.
+        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"\u001b[?1;2c","auto":true}"#), ClientFrame::Answer(data) if data == b"\x1b[?1;2c"));
+        // Never to other sessions, whatever the frame names.
+        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"x","auto":true,"also":["abc"]}"#), ClientFrame::Answer(_)));
+        // Anything else is input, as it was.
+        for frame in [r#"{"type":"input","data":"x"}"#, r#"{"type":"input","data":"x","auto":false}"#, r#"{"type":"input","data":"x","auto":"yes"}"#, "x"] {
+            assert!(matches!(parse_text_frame(frame), ClientFrame::Input(data) if data == b"x"), "{frame}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_past_session_has_a_preview_of_its_last_lines() {
         let server = test_server(true, true).await;
         let auth = "Authorization: Bearer t\r\n";
@@ -2955,6 +3000,8 @@ mod tests {
         };
         let id = open().await;
         assert_eq!(server.get(&format!("/past-sessions/{id}/preview")).await.0, 404, "an open tab");
+        // (A command went into it: BT-003 FR-82.)
+        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{id}","command":"echo one"}}"#)).await.0, 200);
 
         let mut output = b"PS> echo one\r\none\r\n\r\n".to_vec();
         for n in 2..=7 {
@@ -2976,8 +3023,10 @@ mod tests {
         assert_eq!(server.get("/sessions").await.1, "[]", "and not a tab");
         assert_eq!(server.status("POST", &format!("/past-sessions/{id}/preview"), auth, "").await, 404);
 
-        // A session that wrote nothing: no lines.
+        // A session that wrote nothing: no lines. (A command went into
+        // it, or it would not be kept: BT-003 FR-82.)
         let quiet = open().await;
+        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{quiet}","command":"true"}}"#)).await.0, 200);
         assert_eq!(server.post(&format!("/sessions/{quiet}/close"), "").await.0, 200);
         assert_eq!(server.get(&format!("/past-sessions/{quiet}/preview")).await, (200, r#"{"lines":[]}"#.to_string()));
 

@@ -108,7 +108,9 @@ The store keeps two things apart:
 - **Past sessions** (`past_sessions`) — sessions whose tab was closed, by
   its × or because its shell exited. The name, cwd, timestamps and
   scrollback tail are kept. They are never restored on their own and get
-  no shell.
+  no shell. A new session into which nothing was typed (no key, no paste,
+  no `/api/exec`) is not kept when its tab is closed: there is nothing in
+  it but what its shell said at its start.
 
 **A shell that exits closes its tab** (the user's `exit`, the program
 ending, a crash): the session becomes a past session, exactly as with the

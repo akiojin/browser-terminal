@@ -4785,7 +4785,7 @@ function newScreen(cols, rows) {
   const screen = new TermCore(cols, rows, {
     fg: TERM_FG, bg: TERM_BG, // (what a program is told when it asks: OSC 10 / 11)
   });
-  screen.onResponse = (s) => sendInput(s);
+  screen.onResponse = (s) => sendInput(s, false, true);
   screen.onClipboard = (text) => programCopies(screen, text);
   screen.onCellSize = () => [charW, lineH];
   screen.onImageRefused = (why) => imageRefused(screen, why);
@@ -7044,14 +7044,17 @@ var castIds = new Set();
 var castSupported = false;
 // `typed`: what the user typed, pasted or pressed a button for — that,
 // and nothing the page says on its own (replies, reports), goes to the
-// other marked tabs too.
-function sendInput(data, typed) {
+// other marked tabs too. `auto`: the page says it on its own, to a program
+// that asked (an answer to a query, a focus report). The server is told,
+// so that a session into which nothing else went counts as one nobody
+// typed into (BT-003 FR-82); a server that does not know it reads past it.
+function sendInput(data, typed, auto) {
   if (typed) sayTyped = true; // (its echo is not read out: BT-009 FR-42)
   if (typed && boxSel) boxClear(); // (as a selection goes when something is typed)
   if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
     const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId) : [];
-    ws.send(JSON.stringify(also.length ? { type: "input", data, also } : { type: "input", data }));
+    ws.send(JSON.stringify(also.length ? { type: "input", data, also } : auto && !typed ? { type: "input", data, auto: true } : { type: "input", data }));
     return true;
   }
   // Not sent, and said (Issue #120): there is a session, no connection to
@@ -7093,7 +7096,7 @@ function sayFocus(has) {
   if (!term.focusReport) { focusSaid = null; return; }
   if (focusSaid === has) return;
   focusSaid = has;
-  sendInput(has ? "\x1b[I" : "\x1b[O");
+  sendInput(has ? "\x1b[I" : "\x1b[O", false, true);
 }
 window.addEventListener("focus", () => sayFocus(true));
 window.addEventListener("blur", () => sayFocus(false));
@@ -8221,7 +8224,7 @@ function renderTabs() {
     closeEl.tabIndex = -1; // not a tab stop: by keyboard, Delete on the focused tab closes it
     closeEl.title = closing ? "Closing… (waiting for the server)"
       : pastSupported
-      ? "Close this tab: ends the session (it is kept in Past sessions)"
+      ? "Close this tab: ends the session (it is kept in Past sessions, unless nothing was typed into it)"
       : "Close this tab: ends the session";
     if (closing) { closeEl.textContent = "…"; closeEl.setAttribute("aria-label", "Closing " + label); }
     tab.append(dotEl, nameEl, closeEl);
