@@ -4344,6 +4344,9 @@ function groupsShown(groups) {
 // without a heading. (An empty group that is the only one keeps its
 // heading: it is deleted from there.)
 function groupsPlain(groups) {
+  // (Groups of a server from before the default group: each is a stretch of
+  // the tabs with a heading, as it was there — never a plain list.)
+  if ((groups || []).length && !(groups || []).some((g) => g && g.id === DEFAULT_GROUP_ID)) return false;
   const shown = groupsShown(groups);
   return shown.length === 0 || (shown.length === 1 && shown[0].sessions.length > 0);
 }
@@ -4351,9 +4354,11 @@ function groupsPlain(groups) {
 // group; { id, group } — a session, and the group it is in (null: none
 // names it yet). A folded group is its heading — and the session on show
 // (`active`), which is never folded away. A plain list is not folded.
-function sideRows(sessions, groups, active) {
+// (`headed`: the headings are there whatever the list — while a group is
+// being named.)
+function sideRows(sessions, groups, active, headed) {
   const have = new Set((sessions || []).map((s) => s.id));
-  const plain = groupsPlain(groups);
+  const plain = !headed && groupsPlain(groups);
   const rows = [], put = new Set();
   for (const g of groups || []) {
     if (!g || !Array.isArray(g.sessions)) continue;
@@ -8303,6 +8308,9 @@ const pastErrEl = document.getElementById("pasterr");
 let sessionList = [];      // the last list /sessions answered
 let groupList = [];        // the groups of tabs, as /groups answered last (Issue #169)
 let groupRecent = [];      // the ids of the groups this page was in, the latest first (BT-009 FR-49)
+let groupsKnown = false;   // the server has said what groups it has (or that it has none)
+let activePending = null;  // a session chosen before that: said to the server once the groups are known
+let groupNaming = null;    // the id of a group being named: its heading is there, whatever the list
 let groupsOff = false;     // the server has no groups (an older one)
 let groupRename = null;    // the group whose name is being typed: { id, input, was }
 let pastSupported = null;  // the server keeps past sessions: null until known
@@ -8381,7 +8389,7 @@ function renderTabs() {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
+  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -8400,10 +8408,13 @@ function renderTabs() {
   // The rows (BT-009 FR-46): the heading of a group, then its sessions —
   // one group with sessions is a plain list, without a heading; of a
   // folded group only the session on show is listed.
-  const plain = groupsPlain(groupList);
+  const headed = !!groupNaming && groupList.some((g) => g.id === groupNaming);
+  const plain = !headed && groupsPlain(groupList);
   const byId = new Map(sessionList.map((s) => [s.id, s]));
   tabsEl.classList.toggle("plain", plain);
-  for (const row of sideRows(sessionList, groupList, sessionId)) {
+  // (A server without groups makes none.)
+  document.getElementById("newgroup").hidden = groupsOff;
+  for (const row of sideRows(sessionList, groupList, sessionId, headed)) {
     const group = row.group ? groupById(row.group) : null;
     if (!row.id) {
       if (group) tabsEl.appendChild(groupChip(group));
@@ -8636,8 +8647,12 @@ function groupChip(group) {
 function noteActive(id) {
   const group = groupOf(id);
   if (group) group.last_active = id; // (known here at once)
+  if (PANE || groupsOff) return;
+  // (Chosen before the server said what groups it has — a page opened on a
+  // new session: said once that is known.)
+  if (!groupsKnown) { activePending = id; return; }
   // (A server without the default group has no such memory: an older one.)
-  if (PANE || groupsOff || !groupById(DEFAULT_GROUP_ID)) return;
+  if (!groupById(DEFAULT_GROUP_ID)) return;
   fetchWithin("/sessions/" + encodeURIComponent(id) + "/active" + authQuery(), { method: "POST" }).catch(() => { /* (said again with the next choice) */ });
 }
 // The groups with the sessions that are there, as the list has them now.
@@ -8647,7 +8662,8 @@ function liveGroups() {
 }
 // The session shown when the one on show, `id`, is closed (BT-009 FR-49).
 function nextAfterClose(id) {
-  return groupList.length ? tabAfterCloseIn(liveGroups(), id, groupRecent) : tabAfterClose(sessionList, id);
+  // (A session no group names — a server from before the default group — is one to go to as well.)
+  return (groupList.length ? tabAfterCloseIn(liveGroups(), id, groupRecent) : null) || tabAfterClose(sessionList, id);
 }
 function switchToSession(id) {
   if (!id || id === sessionId || PANE) return;
@@ -8662,6 +8678,7 @@ function switchToSession(id) {
   noteActive(id);
   paintHistoryBar();
   renderTabs();
+  sideChosen(); // (a session was chosen — with the pointer, a key or a menu: the sidebar that lies over the terminal is put away)
 }
 function openNewSession(profile, cwdOf, group) {
   if (PANE) return;
@@ -9090,7 +9107,14 @@ async function moveTab(id, before, into) {
   if (tabMoveOff || !sessionList.some((s) => s.id === id)) return;
   if (!groupList.length) return moveTabPlain(id, before); // (a server without groups)
   const own = groupOf(id);
-  into = into || (own ? own.id : null);
+  if (!own) {
+    // A tab no group names (a server from before the default group): the
+    // server is asked, and what it then has is shown.
+    await rowRequest("POST", "/sessions/" + encodeURIComponent(id) + "/move", into ? { before, group: into } : { before }, "move the tab", "The tabs are in the order they were.");
+    await refreshSessions();
+    return;
+  }
+  into = into || own.id;
   // As the server will have it (the pinned first in their group).
   const next = into ? rowWithMove(sessionList, groupList, id, before, into) : null;
   if (!next) return; // the place is gone
@@ -9137,7 +9161,10 @@ async function moveGroup(id, before) {
   const held = [sessionList, groupList];
   showRow(next.sessions, next.groups);
   if (rowText() === was) return;
-  const answer = await rowRequest("POST", "/groups/" + encodeURIComponent(id) + "/move", { before_group: before }, "move the group", "The groups are in the order they were.");
+  // (`before`: the same place for a server from before `before_group` — in front of that group's first tab.)
+  const place = before === null ? null : groupById(before);
+  const answer = await rowRequest("POST", "/groups/" + encodeURIComponent(id) + "/move", { before_group: before, before: place && place.sessions.length ? place.sessions[0] : null },
+    "move the group", "The groups are in the order they were.");
   if (!answer.ok && sessionList === next.sessions) showRow(held[0], held[1]);
   await refreshSessions();
 }
@@ -9270,14 +9297,21 @@ async function newGroupOf(id) {
   // The tab in a new group; its name is asked for at once (it can stay empty).
   const answer = await rowRequest("POST", "/groups", { sessions: [id] }, "make the group");
   await refreshSessions();
-  if (answer.ok && answer.data && answer.data.id) beginGroupRename(answer.data.id);
+  if (answer.ok && answer.data && answer.data.id) nameNewGroup(answer.data.id);
+}
+function nameNewGroup(id) {
+  // (The only group that shows has no heading: while it is named it has one.)
+  groupNaming = id;
+  renderTabs();
+  beginGroupRename(id);
+  if (!groupRename) { groupNaming = null; renderTabs(); }
 }
 async function makeGroup() {
   // A new group, empty (Issue #258): sessions are moved into it, or made in it.
   if (groupsOff) return;
   const answer = await rowRequest("POST", "/groups", {}, "make the group");
   await refreshSessions();
-  if (answer.ok && answer.data && answer.data.id) beginGroupRename(answer.data.id);
+  if (answer.ok && answer.data && answer.data.id) nameNewGroup(answer.data.id);
 }
 function intoGroup(id, group) {
   // Behind the group's last tab.
@@ -9288,11 +9322,17 @@ function toggleGroup(group, land) {
   // to (BT-009 FR-48): the page shows the session of it that was looked at
   // last (its first, when none was) — unless it shows one of them already.
   // Folding changes nothing of what the page shows.
+  // (Where it was left is asked of the server first: another page may have
+  // been in the group since this one last heard.)
   if (!group || groupRename) return;
-  const opened = group.collapsed;
-  const to = opened && !group.sessions.includes(sessionId) ? groupLanding(liveGroups().find((g) => g.id === group.id)) : null;
-  editGroup(group.id, { collapsed: !group.collapsed });
-  if (to && land !== false) switchToSession(to);
+  const id = group.id;
+  const go = group.collapsed && land !== false && !group.sessions.includes(sessionId);
+  return editGroup(id, { collapsed: !group.collapsed }).then(() => {
+    const now = go ? liveGroups().find((g) => g.id === id) : null;
+    if (!now || now.collapsed || now.sessions.includes(sessionId)) return;
+    const to = groupLanding(now);
+    if (to) switchToSession(to);
+  });
 }
 function newSessionIn(id) {
   // A new session in the group `id` (BT-009 FR-49): the group opens, and
@@ -9359,6 +9399,7 @@ function endGroupRename(commit) {
   if (!groupRename) return;
   const { id, input, was } = groupRename;
   groupRename = null;
+  groupNaming = null;
   tabsSignature = "";
   renderTabs();
   ime.focus({ preventScroll: true });
@@ -9411,7 +9452,7 @@ function tabMenuFor(el, x, y) {
     const marked = castIds.has(id);
     items.push({ key: "cast", label: marked ? "Stop typing into this tab" : "Type into this tab too", run: () => { castMark([id], !marked); ime.focus({ preventScroll: true }); } });
   }
-  // A new tab where this one is (BT-009 FR-35): the shell of +, in this tab's directory — and in its group.
+  // A new tab where this one is (BT-009 FR-35, FR-49): the shell of +, in this tab's directory — and in this tab's group.
   items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id, own ? own.id : null); ime.focus({ preventScroll: true }); } });
   // Pinned first in its group, and a colour of its own (BT-009 FR-44) — with a server that holds them.
   // (After the items there were: the menu begins as it did.)
@@ -9446,7 +9487,7 @@ tabsEl.addEventListener("click", (ev) => {
     const opened = !!group && group.collapsed;
     toggleGroup(group);
     // (Gone to the group: what is typed goes to the session that is shown.)
-    if (opened && ev.detail > 0) { ime.focus({ preventScroll: true }); sideChosen(); }
+    if (opened && ev.detail > 0) ime.focus({ preventScroll: true });
     return;
   }
   const tab = ev.target.closest(".tab");
@@ -9545,7 +9586,11 @@ async function refreshSessions() {
     if (seq < sessionListShown) return false;
     sessionListShown = seq;
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
-    if (groups) groupList = groups;
+    if (groups) {
+      groupList = groups;
+      groupsKnown = true;
+      if (activePending) { const chosen = activePending; activePending = null; if (sessionList.some((s) => s.id === chosen)) noteActive(chosen); }
+    }
     forgetScreens(new Set(sessionList.map((s) => s.id)));
     renderTabs();
     const cur = sessionList.find((s) => s.id === sessionId);
@@ -9607,9 +9652,14 @@ function runTabKey(action, fromPane) {
   if (action === "find") { openTabPicker(); return; }
   if (action === "prevgroup" || action === "nextgroup") {
     // The group before, or after (BT-009 FR-48): where it was left.
-    const here = groupOf(sessionId);
-    const to = groupKeyTarget(liveGroups(), here ? here.id : null, action === "prevgroup" ? -1 : 1);
-    if (to && to !== sessionId) { switchToSession(to); ime.focus({ preventScroll: true }); }
+    // (Asked of the server first, as when a group is opened.)
+    const from = sessionId;
+    refreshSessions().then(() => {
+      if (sessionId !== from) return; // (the page went elsewhere meanwhile)
+      const here = groupOf(sessionId);
+      const to = groupKeyTarget(liveGroups(), here ? here.id : null, action === "prevgroup" ? -1 : 1);
+      if (to && to !== sessionId) { switchToSession(to); ime.focus({ preventScroll: true }); }
+    });
     return;
   }
   if (action !== "prev" && action !== "next") return;

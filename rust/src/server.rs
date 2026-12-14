@@ -1049,8 +1049,9 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 return updating();
             }
             // (The group its tab is to be in — Issue #258; not said: the
-            // default group. A string; anything else names none.)
-            let group = body.get("group").and_then(Value::as_str).filter(|g| !g.is_empty()).map(str::to_string);
+            // default group. A string — an empty one too, which names a
+            // group that is not there; anything else names none.)
+            let group = body.get("group").and_then(Value::as_str).map(str::to_string);
             return match state.coordinator.create(name, profile, cwd_of, group).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
                 // The asker named a group that is not there.
@@ -2977,6 +2978,8 @@ mod tests {
         assert_eq!((code, made["group"].as_str()), (200, Some(g.as_str())));
         let (code, body) = server.post("/api/sessions", r#"{"group":"nope"}"#).await;
         assert_eq!((code, body.as_str()), (404, r#"{"error":"no such group: nope"}"#));
+        // (A group named by an empty string is one that is not there — not the default group.)
+        assert_eq!(server.post("/api/sessions", r#"{"group":""}"#).await, (404, r#"{"error":"no such group: "}"#.to_string()));
         let now: Value = serde_json::from_str(&server.get("/groups").await.1).unwrap();
         assert_eq!((&now[0]["sessions"], &now[0]["last_active"]), (&json!([a, c, b, e]), &json!(c)));
 

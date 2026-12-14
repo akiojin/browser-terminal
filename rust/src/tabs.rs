@@ -160,14 +160,8 @@ impl Layout {
                 tabs.push(id);
             }
         }
-        let mut ids: Vec<String> = Vec::new();
-        self.groups.retain(|g| {
-            let keep = !g.id.is_empty() && !ids.contains(&g.id);
-            if keep {
-                ids.push(g.id.clone());
-            }
-            keep
-        });
+        let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        self.groups.retain(|g| !g.id.is_empty() && ids.insert(g.id.clone()));
         if !self.has_group(DEFAULT_GROUP) {
             self.groups.insert(0, Group::default_group());
         }

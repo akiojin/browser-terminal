@@ -3732,6 +3732,11 @@ else {
     eq(text(h.sideRows(S("a", "b"), [g("default", ["a", "b"], { collapsed: true })], null)), "a b", "sidebar: a plain list is never folded away");
     eq(text(h.sideRows(S("a", "b", "c"), [g("default", ["a", "gone"]), g("x", ["b"])], "a")), "[default] a [x] b c", "sidebar: a session the groups do not name yet is listed last; one that is gone is not listed");
     eq(text(h.sideRows(S("a", "b"), [], "a")), "a b", "sidebar: a server without groups: the sessions");
+    // While a group is named, the headings are there whatever the list.
+    eq(text(h.sideRows(S("a"), [g("default", []), g("x", ["a"])], "a", true)), "[x] a", "sidebar: the only group has its heading while it is named");
+    // A server from before the default group: its groups keep their headings, and fold; the tabs of no group come after.
+    eq(h.groupsPlain([g("x", ["a", "b"])]), false, "sidebar: the one group of an older server is not a plain list");
+    eq(text(h.sideRows(S("a", "b", "c"), [g("x", ["a", "b"], { collapsed: true })], "c")), "[x] c", "sidebar: an older server's folded group is folded");
     eq(h.sideRows(S("a"), two, "a").filter((r) => r.id).map((r) => r.group).join(","), "default", "sidebar: a row says its group");
 
     // Where a page lands in a group: the session looked at last, else the first.

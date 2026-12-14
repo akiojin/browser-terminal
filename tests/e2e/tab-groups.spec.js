@@ -157,6 +157,11 @@ function find(dir) {
   }
   return null;
 }
+// The groups as the index of the store has them, on disk: [id, colour, folded, last_active].
+// (The store is written behind the answer: a test that kills the server waits for it.)
+function written() {
+  try { return JSON.parse(fs.readFileSync(find(tmp), "utf8")).groups.map((x) => [x.id, x.color, x.collapsed, x.last_active]); } catch (e) { return null; }
+}
 // A point of the element `el`: `part` of the way down it (0: its upper edge).
 async function down(el, part) {
   // (The list is built again when it changes: the element of a moment
@@ -242,6 +247,7 @@ test("one group is a plain list; a group is made, named, filled, folded and colo
   await expect(chip(page, g)).toHaveClass(/collapsed/);
 
   // The server stopped and started again: as it was left.
+  await expect.poll(written).toEqual([["default", "grey", false, null], [g, "red", true, null]]);
   await stop();
   await start();
   expect(await serverGroups()).toEqual([["General", "grey", false, [a]], ["build", "red", true, [d, b, c]]]);
@@ -355,6 +361,41 @@ test("the default group is named and coloured, is not deleted, has no heading wh
   await expect.poll(() => pageRow(page)).toEqual([b, a]);
 });
 
+test("the only tab is moved to a new group: the group is named all the same; a group is gone to where another page left it", async ({ page, context }) => {
+  const [a] = await make(1);
+  await open(page, a, 1);
+  // The new group is the only one with tabs — a plain list — and its name is asked for under a heading.
+  await tab(page, a).click({ button: "right" });
+  await menu(page, "new").click();
+  const input = page.locator("#tabs .tginput");
+  await expect(input).toBeFocused();
+  await page.keyboard.type("solo");
+  await page.keyboard.press("Enter");
+  await expect.poll(serverGroups).toEqual([["General", "grey", false, []], ["solo", "blue", false, [a]]]);
+  await expect.poll(() => pageRow(page), "named, it is a plain list again").toEqual([a]);
+  const g = (await groups())[1].id;
+
+  // Another page chooses a session of a group this page has not heard of
+  // since: opened here — and gone to with the key — the page lands there.
+  const [b, c] = [(await (await api("POST", "/api/sessions", { group: g })).json()).id, (await (await api("POST", "/api/sessions", {})).json()).id];
+  await expect(page.locator("#tabs .tab")).toHaveCount(3, { timeout: 8000 });
+  await tab(page, c).click();
+  await chip(page, g).click();
+  await expect(chip(page, g)).toHaveClass(/collapsed/);
+  // (The list is asked for every 5 s: the choice is made right after one, and used before the next.)
+  await page.evaluate(() => refreshSessions());
+  expect((await api("POST", `/sessions/${b}/active`)).status).toBe(200);
+  await chip(page, g).click();
+  await expect(tab(page, b)).toHaveClass(/active/);
+  await tab(page, c).click();
+  await expect.poll(serverLast).toEqual({ General: c, solo: b });
+  await page.evaluate(() => refreshSessions());
+  expect((await api("POST", `/sessions/${a}/active`)).status).toBe(200);
+  await page.locator("#termwrap").click();
+  await page.keyboard.press("Alt+Shift+ArrowDown");
+  await expect(tab(page, a)).toHaveClass(/active/);
+});
+
 test("+ makes the session in the group of the session on show; a heading's menu makes one in its group; the API names a group or gets the default one, and takes nothing from the page", async ({ page }) => {
   test.setTimeout(90000);
   const [a, b] = await make(2);
@@ -423,6 +464,7 @@ test("a folded group says how many sessions it has and how many have ended; open
   await page.screenshot({ path: test.info().outputPath("ended.png") });
 
   // What the groups remember is kept over a restart.
+  await expect.poll(written).toEqual([["default", "grey", false, b], [g, "blue", true, d]]);
   await stop();
   await start();
   expect(await serverLast()).toEqual({ General: b, deep: d });
@@ -821,6 +863,15 @@ test("the sidebar is hidden and shown again, the terminal takes its width, and b
   await expect.poll(() => page.evaluate(() => sessionId)).toBe(b);
   await expect(page.locator("#sidebar")).toBeHidden();
   expect(await stored("bt.sidebar"), "what a narrow window does with it is not what is kept").toBe("shown");
+  // Chosen by keyboard, it is put away as well; a focus that only moves leaves it.
+  await page.locator("#sidetoggle").click();
+  await tab(page, b).focus();
+  await page.keyboard.press("ArrowUp");
+  await expect(tab(page, a)).toBeFocused();
+  await expect(page.locator("#sidebar")).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => sessionId)).toBe(a);
+  await expect(page.locator("#sidebar")).toBeHidden();
   // Wide again: as it is kept.
   await page.setViewportSize({ width: 1100, height: 720 });
   await expect(page.locator("#sidebar")).toBeVisible();
@@ -833,11 +884,7 @@ test("a store from before every tab was in a group: its groups are as they were,
   const g = await group([b], "old");
   await api("PATCH", `/groups/${g}`, { color: "pink", collapsed: true });
   await api("POST", `/sessions/${a}/active`);
-  // (The store is written behind the answer: until it has what was said last.)
-  const written = () => {
-    try { return JSON.parse(fs.readFileSync(find(tmp), "utf8")).groups.map((x) => [x.id, x.collapsed, x.last_active]); } catch (e) { return null; }
-  };
-  await expect.poll(written).toEqual([["default", false, a], [g, true, null]]);
+  await expect.poll(written).toEqual([["default", "grey", false, a], [g, "pink", true, null]]);
   await stop();
   // The index as a version before Issue #258 wrote it: the tabs in one
   // order, a group that is a stretch of them, and no default group.
@@ -869,7 +916,7 @@ test("a store from before every tab was in a group: its groups are as they were,
   // Kept once: a later start leaves it alone.
   await tab(page, c).click();
   await expect.poll(serverLast).toEqual({ General: c, old: null });
-  await expect.poll(written).toEqual([["default", false, c], [g, true, null]]);
+  await expect.poll(written).toEqual([["default", "grey", false, c], [g, "pink", true, null]]);
   await stop();
   await start();
   expect(fs.readFileSync(kept, "utf8")).toBe(before);
@@ -881,6 +928,7 @@ test("a server without groups shows a plain list and offers none; its tabs are d
   await page.route("**/groups*", (route) => route.fulfill({ status: 404, body: "" }));
   await open(page, a, 3);
   expect(await pageRow(page)).toEqual([a, b, c]);
+  await expect(page.locator("#newgroup")).toBeHidden();
   await tab(page, b).click({ button: "right" });
   await page.waitForTimeout(200);
   await expect(page.locator("#tabmenu")).toBeHidden();

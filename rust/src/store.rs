@@ -607,7 +607,14 @@ pub fn keep_before_default_group(reading: &StoreReading) -> Option<OutcomeLine> 
         return None; // (kept once: the first one is the one from before)
     }
     let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Some(match fs::copy(&reading.read_from, &to) {
+    // Written beside it and given its name when all of it is there: a copy
+    // that broke off half-way is not taken for the index as it was.
+    let tmp = to.with_file_name(format!("{name}.tmp"));
+    let copied = fs::copy(&reading.read_from, &tmp).and_then(|_| fs::rename(&tmp, &to));
+    if copied.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Some(match copied {
         Ok(_) => OutcomeLine {
             problem: false,
             text: format!("session persistence: every tab is in a group from now on (the ones that were in none are in the default group); the index as it was is kept as {name}"),

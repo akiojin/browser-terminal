@@ -2324,8 +2324,10 @@ impl Core {
         let mut layout = self.layout();
         if layout.activate(id)? {
             self.hold(layout);
-            self.persist_now();
         }
+        // (Saved also when the group remembered it already: a save that
+        // did not reach the disk is made again by the choice said again.)
+        self.persist_now();
         Ok(())
     }
 
@@ -6438,6 +6440,12 @@ mod tests {
             a.drain();
             assert_eq!(last(&mut rig.core), [None, None]);
             rig.core.activate(&ib).unwrap();
+            // Said again, it is saved again (the save before may not have reached the disk).
+            p.disk.flush();
+            std::fs::remove_file(p.index()).unwrap();
+            rig.core.activate(&ib).unwrap();
+            p.disk.flush();
+            assert!(std::fs::read_to_string(p.index()).unwrap().contains(&format!("\"last_active\": \"{ib}\"")));
             rig.core.activate(&ia).unwrap();
             rig.core.activate(&ia).unwrap();
             assert_eq!(last(&mut rig.core), [Some(ia.clone()), Some(ib.clone())]);
@@ -6481,8 +6489,12 @@ mod tests {
         std::fs::write(p.index(), &before).unwrap();
         let kept = store::before_default_group_path(&p.store());
         assert!(!kept.exists());
+        // (What an earlier try to keep it left half-written is not taken for it.)
+        let half = kept.with_file_name(format!("{}.tmp", kept.file_name().unwrap().to_string_lossy()));
+        std::fs::write(&half, "{ half").unwrap();
         {
             let mut rig = p.started();
+            assert!(!half.exists());
             // The group as it was — name, colour, folding, tabs — and the
             // tabs of no group in the default group; no group remembers a tab.
             let groups = rig.core.list_groups();

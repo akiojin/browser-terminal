@@ -42,11 +42,23 @@ directly. Humans can of course use it as a plain browser terminal too.
   is in is that window's own, so two windows can be in two groups.
   - Coming from a version in which a tab could be in no group: the groups
     are as they were (names, colours, tabs, order), and the tabs that were
-    in none are in the default group. The first start of this version
-    keeps the index of the saved sessions as it was, beside it:
-    `sessions.index.json.before-default-group`. To go back: stop the
-    server, install the earlier version, copy that file over
-    `sessions.index.json`, and start it.
+    in none are in the default group.
+  - Going back to an earlier version needs nothing: it reads the saved
+    sessions of this one as they are (the default group shows there as an
+    ordinary group named *General*; what the groups remember is dropped).
+  - The first start of this version also keeps the index of the saved
+    sessions as it was before, beside it:
+    `sessions.index.json.before-default-group` (only for a store in the
+    split form, `sessions.index.json` with `history/`; a single-file
+    `sessions.json` of an older version is left where it was by its own
+    migration; if the copy cannot be made, the start says so in its log
+    and goes on). It is a record of how the tabs were arranged then, not
+    a backup of the sessions: sessions made later are not in it, and the
+    history of a tab closed later is no longer where it points. To use it
+    — only to get that arrangement back, with the earlier version — stop
+    the server, set the current `sessions.index.json` aside, copy the
+    kept file in its place, and start the earlier version; tabs opened
+    since then are not listed by it.
 - Sessions persist across server restarts: names, working directories and
   history are restored from `sessions.json` in the config directory, with a
   fresh shell per session.
