@@ -7141,7 +7141,8 @@ function connect() {
           sessionId = msg.id;
           castSupported = msg.cast === true;
           // (A session somebody asked for here is one they chose: its group remembers it.)
-          if (newSessionWanted) noteActive(msg.id);
+          if (newSessionWanted || activeToSay === msg.id) noteActive(msg.id);
+          activeToSay = null;
           newSessionWanted = false; newProfile = null; newCwdOf = null; newGroup = null; // the one asked for is this one
           if (!PANE) try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
@@ -8310,6 +8311,7 @@ let groupList = [];        // the groups of tabs, as /groups answered last (Issu
 let groupRecent = [];      // the ids of the groups this page was in, the latest first (BT-009 FR-49)
 let groupsKnown = false;   // the server has said what groups it has (or that it has none)
 let activePending = null;  // a session chosen before that: said to the server once the groups are known
+let activeToSay = null;    // the session a person went to: said to the server when its attach has settled
 let groupNaming = null;    // the id of a group being named: its heading is there, whatever the list
 let groupsOff = false;     // the server has no groups (an older one)
 let groupRename = null;    // the group whose name is being typed: { id, input, was }
@@ -8675,7 +8677,14 @@ function switchToSession(id) {
   // brings it up to date.
   showScreen(id);
   sessionId = id; newSessionWanted = false; errorAlertArmed = true; resetRecovery(); connect();
-  noteActive(id);
+  // Its group remembers it (BT-003 FR-84): known here at once, and said to
+  // the server when the attach has settled — the server saves on hearing
+  // it, and the attach, with what is typed after it, does not wait for that.
+  // (One that was left again before its attach settled was chosen all the same: said now.)
+  if (activeToSay && activeToSay !== id) noteActive(activeToSay);
+  const group = groupOf(id);
+  if (group) group.last_active = id;
+  activeToSay = id;
   paintHistoryBar();
   renderTabs();
   sideChosen(); // (a session was chosen — with the pointer, a key or a menu: the sidebar that lies over the terminal is put away)
@@ -8689,6 +8698,7 @@ function openNewSession(profile, cwdOf, group) {
   // none: the group of the session on show — BT-009 FR-49 — and, with no
   // session on show, the default group.)
   const here = groupOf(sessionId);
+  if (activeToSay) { noteActive(activeToSay); activeToSay = null; } // (as when another session is gone to)
   armInputGuard();
   showScreen(null);
   newProfile = profile || null;
