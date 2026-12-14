@@ -1681,6 +1681,9 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(v.state, "busy", "loading: an update is not a stall");
   ok(/being updated/.test(v.title), "loading: the update is said (" + v.title + ")");
 
+  v = h.loadingView({ ...base, updating: true }, 121000);
+  ok(/Stop server.*Start server/.test(v.note) && /bt update status/.test(v.note), "loading: recovery after a long update");
+
   // A failure: shown at once, with what failed and where.
   v = h.loadingView({ ...base, phase: "receive", state: "failed", error: "The connection was lost.", note: "Trying again…" }, 1001);
   eq(v.show, true, "loading: a failure is shown at once");

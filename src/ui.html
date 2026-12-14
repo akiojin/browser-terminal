@@ -3381,7 +3381,9 @@ function loadingView(l, now) {
     view.note = "No progress for " + Math.floor(quiet / 1000) + " s — this may be stuck. It is still being waited for.";
   } else {
     const secs = Math.floor(Math.max(0, now - l.since) / 1000);
-    view.note = secs >= 1 ? secs + " s" : "";
+    view.note = l.updating && secs >= 120
+      ? secs + " s — Still waiting for the server. Check the update stage and running version with bt update status. If stalled, use Stop server then Start server in the tray."
+      : secs >= 1 ? secs + " s" : "";
   }
   return view;
 }

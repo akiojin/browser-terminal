@@ -1101,6 +1101,7 @@ impl Core {
     fn final_saved(&mut self, saved: bool) {
         match self.guard.final_save(saved) {
             Some(FinalSave::Saved) => {
+                self.audit("server", "server", "update: final save complete, waiting for shells to exit");
                 // Saved: now the shells end (FR-13). The tabs stay tabs.
                 self.quiesce();
                 self.handover_shells_ended();
@@ -1126,6 +1127,7 @@ impl Core {
             return;
         }
         if let Some(reply) = self.handover_reply.take() {
+            self.audit("server", "server", "update: shells ended, handing over to the host");
             let _ = reply.send(HandoverStep::Saved);
         }
     }

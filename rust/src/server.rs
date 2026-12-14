@@ -514,7 +514,16 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 resident::cancel(host, &state.coordinator).await
             } else {
                 let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
-                resident::apply(host, &state.cfg, &state.coordinator, &body).await
+                // The requesting CLI may run inside a shell that apply itself
+                // stops. Losing the HTTP connection must not cancel the final
+                // save, host notification or rollback (Issue #253).
+                let (host, cfg, coordinator) = (host.clone(), state.cfg.clone(), state.coordinator.clone());
+                tokio::spawn(async move { resident::apply(&host, &cfg, &coordinator, &body).await })
+                    .await
+                    .unwrap_or_else(|err| {
+                        eprintln!("update: apply task failed: {err}");
+                        (500, json!({ "state": "error", "error": "update task failed" }))
+                    })
             };
             return send_json(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &answer);
         }
@@ -565,7 +574,13 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         if !state.ready() {
             return not_ready();
         }
-        return send_json(StatusCode::OK, &state.coordinator.list().await);
+        // Keep the page's last tab list while shells are being replaced.
+        // Check after the await in case the handover began during the list.
+        let sessions = state.coordinator.list().await;
+        if state.coordinator.updating() {
+            return updating();
+        }
+        return send_json(StatusCode::OK, &sessions);
     }
 
     // GET /version — the running build's version and the answering pid
