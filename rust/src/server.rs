@@ -376,6 +376,10 @@ fn html(code: StatusCode, body: impl Into<Body>) -> Response {
     (code, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body.into()).into_response()
 }
 
+fn tray_available(state: &AppState) -> bool {
+    state.cfg.tray_enabled && cfg!(any(windows, target_os = "macos")) && !crate::tray::switched_off()
+}
+
 /// The token gate (Issues #240, #241; the page is [`crate::gate::page`]).
 /// Its form is sent with POST to `/auth`: the token is in no address, so
 /// in no history. What the page was asked for — `session`, `perf`,
@@ -386,7 +390,7 @@ fn token_form(state: &AppState, query: Option<&str>, refused: bool) -> String {
         next: crate::gate::carried(query),
         refused,
         config_path: state.config_path.as_ref().map(|path| path.display().to_string()),
-        tray: state.cfg.tray_enabled && cfg!(any(windows, target_os = "macos")) && !crate::tray::switched_off(),
+        tray: tray_available(state),
         command: crate::gate::COMMAND_COPIES,
     })
 }
@@ -514,7 +518,16 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 resident::cancel(host, &state.coordinator).await
             } else {
                 let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
-                resident::apply(host, &state.cfg, &state.coordinator, &body).await
+                // The requesting CLI may run inside a shell that apply itself
+                // stops. Losing the HTTP connection must not cancel the final
+                // save, host notification or rollback (Issue #253).
+                let (host, cfg, coordinator) = (host.clone(), state.cfg.clone(), state.coordinator.clone());
+                tokio::spawn(async move { resident::apply(&host, &cfg, &coordinator, &body).await })
+                    .await
+                    .unwrap_or_else(|err| {
+                        eprintln!("update: apply task failed: {err}");
+                        (500, json!({ "state": "error", "error": "update task failed" }))
+                    })
             };
             return send_json(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &answer);
         }
@@ -565,7 +578,14 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         if !state.ready() {
             return not_ready();
         }
-        return send_json(StatusCode::OK, &state.coordinator.list().await);
+        let mut response = match state.coordinator.page_list().await {
+            Some(sessions) => send_json(StatusCode::OK, &sessions),
+            None => updating(),
+        };
+        if tray_available(&state) {
+            response.headers_mut().insert("x-bt-tray", header::HeaderValue::from_static("1"));
+        }
+        return response;
     }
 
     // GET /version — the running build's version and the answering pid

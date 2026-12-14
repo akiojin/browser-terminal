@@ -85,6 +85,11 @@ async function main() {
     // Everything the connection status announces from here on.
     await page.evaluate(() => {
       window.__said = [];
+      window.__exited = false;
+      const row = document.getElementById('tabs');
+      new MutationObserver(() => {
+        if (row.querySelector('.tab.exited')) window.__exited = true;
+      }).observe(row, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
       const status = document.getElementById('connection');
       new MutationObserver(() => window.__said.push(status.textContent)).observe(status, { childList: true });
     });
@@ -111,6 +116,7 @@ async function main() {
       await sleep(200);
     }
 
+    check(!await page.evaluate(() => window.__exited), 'a tab was shown as exited during handover');
     const said = await page.evaluate(() => window.__said);
     // Never "no such session", never an error, never given up on.
     check(!said.some((s) => /^error|no such session|no session/.test(s)), `the page reported a failure on the way: ${JSON.stringify(said)}`);

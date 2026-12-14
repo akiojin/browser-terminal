@@ -178,7 +178,9 @@ impl Run {
             R::Failed => text.push_str("; recovery failed"),
         }
         if self.is_stalled(now_ms) {
-            text.push_str("; stalled");
+            text.push_str(&format!("; stalled at {:?}", self.phase));
+        } else if self.is_open() {
+            text.push_str(&format!("; phase {:?}", self.phase));
         }
         if let Some(detail) = &self.detail {
             text.push_str(&format!(" — {detail}"));
@@ -423,7 +425,7 @@ mod tests {
         assert!(!open.is_stalled(NOW + STALLED_AFTER_MS));
         assert!(open.is_stalled(NOW + STALLED_AFTER_MS + 1));
         let headline = open.headline(NOW + STALLED_AFTER_MS + 1);
-        assert_eq!((headline.level, headline.text.as_str()), (Level::Unknown, "update to 0.5.1 pending; service pending; stalled"));
+        assert_eq!((headline.level, headline.text.as_str()), (Level::Unknown, "update to 0.5.1 pending; service pending; stalled at TrialStarting"));
         open.phase = Phase::Closed;
         assert!(!open.is_stalled(NOW + 10 * STALLED_AFTER_MS));
 
