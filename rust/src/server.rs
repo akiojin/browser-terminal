@@ -1959,7 +1959,10 @@ mod tests {
             Arc::new(|| {})
         }
         fn pid(&self) -> u32 {
-            1
+            // No process of the machine the tests run on: a close looks
+            // at the processes for a session nothing was typed into
+            // (BT-003 FR-82), and pid 1 has children on Linux and macOS.
+            0
         }
     }
 
