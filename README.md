@@ -26,59 +26,20 @@
 
 ## Quick start
 
-### Give this prompt to your AI agent
+### Let your AI set it up
 
-Copy the whole block into an agent that can run commands and use a browser
-on your machine. Prefer to install it yourself? [Follow the manual steps](#manual-setup).
+Using an AI coding assistant such as Claude Code, Cursor, Codex or GitHub
+Copilot? Paste this into one that can use your local terminal and browser.
 
 ```text
-Install browser-terminal (bt) for my user account on this computer.
-Use my local browser and keep the server on localhost.
-
-1. Detect my OS and CPU architecture. Get the latest stable release from
-   https://github.com/akiojin/browser-terminal/releases/latest
-   Download SHA256SUMS and the binary whose name ends in:
-   - Windows x64: x86_64-pc-windows-msvc.exe
-   - macOS Apple silicon: aarch64-apple-darwin
-   - macOS Intel: x86_64-apple-darwin
-   - Linux x64 (glibc): x86_64-unknown-linux-gnu
-   Verify the binary's SHA-256 against its entry in SHA256SUMS before
-   renaming it. Stop if there's no match or the checksum differs.
-
-2. In the download folder, rename the binary and run the installer:
-   - Windows (PowerShell): name it browser-terminal.exe and run
-     .\browser-terminal.exe install
-   - macOS or Linux: name it browser-terminal and run
-     chmod +x ./browser-terminal && ./browser-terminal install
-   This places bt in a slot, installs its launcher and starts the server
-   in the background. If an existing installation needs to stop running
-   shells, ask me before proceeding. Stop and report any install error.
-
-3. Check start at login using the installed launcher:
-   - Windows (PowerShell): & "$env:LOCALAPPDATA\browser-terminal\bt.exe" autostart
-   - macOS: ~/.local/share/browser-terminal/bt autostart
-   Expect "autostart: on". Linux has no built-in start at login.
-
-4. GET http://127.0.0.1:17337/ and verify that browser-terminal responds.
-   Expect its terminal page or its token form (HTTP 401). Stop if another
-   service answers. Open that URL in my local browser.
-   If prompted, read only the token field from my config.toml locally
-   and enter it into the browser-terminal form. Use this file:
-   - Windows: %APPDATA%\browser-terminal\config.toml
-   - macOS: ~/Library/Application Support/browser-terminal/config.toml
-   - Linux: $XDG_CONFIG_HOME/browser-terminal/config.toml, or
-     ~/.config/browser-terminal/config.toml if XDG_CONFIG_HOME is unset or empty.
-   Keep the token out of chat, tool output, screenshots and reports.
-   If you can't enter it privately, pause for me to enter it.
-
-5. Click + to create a session. Run pwd in PowerShell or a Unix shell
-   (cd in cmd.exe) and read the resulting directory from the terminal.
-   Report the clean URL http://127.0.0.1:17337/, the test result, the
-   verified start-at-login status (unsupported on Linux) and the path
-   to the config file that holds the token. Report any failed checks.
+Set up browser-terminal on this machine for me: https://github.com/akiojin/browser-terminal - follow docs/AI_SETUP.md in that repository.
 ```
 
-### Manual setup
+Your assistant follows the [setup guide](docs/AI_SETUP.md) to install bt,
+start it in the background and enable start at login on Windows and macOS.
+It runs a command in a new session and gives you the local URL.
+
+### Or do it yourself
 
 Download the binary for your OS from the [latest stable release](https://github.com/akiojin/browser-terminal/releases/latest).
 Rename it as shown below and run the commands in the download folder.
