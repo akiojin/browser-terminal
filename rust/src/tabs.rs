@@ -1,20 +1,25 @@
-//! The row of tabs: its order and its groups (BT-003 FR-59 to FR-67;
-//! Issues #168, #169). Pure: ids in, ids out — no session, no I/O.
+//! The tabs and their groups (BT-003 FR-59 to FR-67, FR-80 to FR-84;
+//! Issues #168, #169, #258). Pure: ids in, ids out — no session, no I/O.
 //!
-//! The tabs are one row, in one order. A group is a stretch of that row:
-//! its tabs stand next to each other, under a name and a colour, and can
-//! be folded away. So the order of the groups is the order of the tabs,
-//! and nothing else needs to be kept for it.
+//! Every tab is in a group, always (Issue #258). The groups stand in an
+//! order of their own, and the tabs of a group in an order within it: the
+//! order of all tabs is the groups' tabs, one group after the other.
 //!
-//! A group is there as long as it has a tab. It is made by putting tabs
-//! into it; when its last tab leaves (moved out, or closed) it is gone.
-//! Taking a group apart ([`Layout::ungroup`]) leaves its tabs where they
-//! are, in no group.
+//! One group is always there: the default group ([`DEFAULT_GROUP`]). It
+//! takes the tabs nobody put anywhere — a new one that names no group, the
+//! ones of a group that is deleted, the ones a store written before there
+//! were groups for all holds without one. It can be named and coloured as
+//! any other; it cannot be deleted.
 //!
-//! Every operation leaves the row well-formed ([`Layout::tidy`]): each tab
-//! in at most one group, each group in one piece and not empty. An
-//! operation that would put a tab into the middle of a group it is not to
-//! be in is refused ([`Refused::Conflict`]) and changes nothing.
+//! A group stays when its last tab leaves: it is deleted by asking for it
+//! ([`Layout::ungroup`]), and its tabs then are the default group's.
+//!
+//! A group remembers the tab of it that was looked at last
+//! ([`Group::last_active`]): where a page lands that goes to the group.
+//!
+//! Every operation leaves the layout well-formed ([`Layout::tidy`]). One
+//! that names a place and a group that do not go together is refused
+//! ([`Refused::Conflict`]) and changes nothing.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +30,12 @@ pub const COLORS: [&str; 8] = ["blue", "green", "yellow", "orange", "red", "pink
 /// The longest name of a group, in characters (as a session's name).
 pub const GROUP_NAME_MAX: usize = 64;
 
+/// The id of the group that is always there.
+pub const DEFAULT_GROUP: &str = "default";
+/// What the default group is called until it is given another name.
+pub const DEFAULT_GROUP_NAME: &str = "General";
+const DEFAULT_GROUP_COLOR: &str = "grey";
+
 /// A group of tabs, as it is listed (`GET /groups`) and as the index keeps
 /// it (field order is the wire's and the file's order).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,19 +44,36 @@ pub struct Group {
     /// May be empty: a group without a name is its colour.
     pub name: String,
     pub color: String,
-    /// Folded away: the page shows the group's label and none of its tabs.
+    /// Folded away: the page shows the group's heading and none of its tabs.
     pub collapsed: bool,
-    /// Its tabs, in the order of the row.
+    /// Its tabs, in their order.
     pub sessions: Vec<String>,
+    /// The tab of the group somebody looked at last (Issue #258); `None`:
+    /// none yet, or that tab has left the group.
+    #[serde(default)]
+    pub last_active: Option<String>,
+}
+
+impl Group {
+    fn default_group() -> Group {
+        Group {
+            id: DEFAULT_GROUP.to_string(),
+            name: DEFAULT_GROUP_NAME.to_string(),
+            color: DEFAULT_GROUP_COLOR.to_string(),
+            collapsed: false,
+            sessions: Vec::new(),
+            last_active: None,
+        }
+    }
 }
 
 /// Which group a moved tab is to be in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Into {
-    /// Not said (a caller that knows no groups): the group the place lies
-    /// inside of, or none.
+    /// Not said: the group of the tab it is put in front of — or, put at
+    /// an end, the group it is in.
     AsPlaced,
-    /// No group.
+    /// The default group.
     None,
     /// This group.
     Group(String),
@@ -56,12 +84,12 @@ pub enum Into {
 pub enum Refused {
     /// A session that was named has no tab.
     NoSuchTab,
-    /// The tab to move in front of is not there.
+    /// The tab (or the group) to move in front of is not there.
     NoSuchPlace,
     /// The group that was named is not there.
     NoSuchGroup,
-    /// The place and the group do not go together: the tab would stand
-    /// inside a group it is not in, or apart from the one it is in.
+    /// The place and the group do not go together: the tab to stand in
+    /// front of is in another group. Or: the default group was to be deleted.
     Conflict,
     /// What was sent is not a name, a colour or a list of tabs.
     Invalid,
@@ -74,19 +102,21 @@ pub fn clean_name(name: &str) -> String {
     cleaned.trim().chars().take(GROUP_NAME_MAX).collect::<String>().trim_end().to_string()
 }
 
-/// The row: the tabs in their order, and the groups.
+/// The tabs in their order, and the groups.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Layout {
+    /// All tabs: the groups' tabs, one group after the other.
     pub order: Vec<String>,
+    /// The groups, in their order. The default group is one of them.
     pub groups: Vec<Group>,
-    /// The tabs that are pinned (BT-003 FR-77), in the order of the row:
-    /// they stand first, and in no group.
+    /// The tabs that are pinned (BT-003 FR-77), in the order of the tabs:
+    /// a pinned tab stands first in its group.
     pub pins: Vec<String>,
 }
 
 impl Layout {
-    /// The row of `order` with `groups` as far as they fit it (a store can
-    /// hold anything): tidy.
+    /// The tabs `order` in the groups `groups` as far as they fit (a store
+    /// can hold anything): tidy.
     pub fn new(order: Vec<String>, groups: Vec<Group>) -> Layout {
         Layout::with_pins(order, groups, Vec::new())
     }
@@ -102,7 +132,7 @@ impl Layout {
         self.pins.iter().any(|s| s == id)
     }
 
-    /// The group the tab `id` is in.
+    /// The group the tab `id` is in (every tab of a tidy layout is in one).
     pub fn group_of(&self, id: &str) -> Option<&str> {
         self.groups.iter().find(|g| g.sessions.iter().any(|s| s == id)).map(|g| g.id.as_str())
     }
@@ -111,74 +141,73 @@ impl Layout {
         self.order.iter().any(|s| s == id)
     }
 
-    /// Make the row well-formed: a group's tabs are tabs of the row, each
-    /// tab is in the first group that names it, a group without tabs is
-    /// gone, a group stands in one piece (where its first tab is), and
-    /// the groups are listed in the order of the row. Names and colours
-    /// are what they may be. The pinned tabs are tabs of the row, in no
-    /// group, and stand first (in the order they have among themselves).
+    fn has_group(&self, id: &str) -> bool {
+        self.groups.iter().any(|g| g.id == id)
+    }
+
+    /// Make the layout well-formed. `order` says which tabs there are; a
+    /// group's tabs are tabs that are there, each tab is in the first group
+    /// that names it, and one no group names is the default group's (behind
+    /// the tabs that has, in the order of `order`). A group id is one
+    /// group; the default group is there (first, when it had to be made).
+    /// In a group the pinned tabs stand first. A group's last-looked-at tab
+    /// is one of its tabs. Names and colours are what they may be. Then
+    /// `order` is the groups' tabs, one group after the other.
     pub fn tidy(&mut self) {
+        let mut tabs: Vec<String> = Vec::with_capacity(self.order.len());
+        for id in std::mem::take(&mut self.order) {
+            if !tabs.contains(&id) {
+                tabs.push(id);
+            }
+        }
         let mut ids: Vec<String> = Vec::new();
-        let order = &self.order;
-        let mut pins: Vec<String> = Vec::new();
-        for id in order {
-            if self.pins.contains(id) && !pins.contains(id) {
-                pins.push(id.clone());
-            }
-        }
-        for group in &mut self.groups {
-            group.sessions.retain(|s| order.iter().any(|o| o == s) && !pins.contains(s));
-            let mut own: Vec<String> = Vec::new();
-            for s in &group.sessions {
-                if !own.contains(s) {
-                    own.push(s.clone());
-                }
-            }
-            group.sessions = own;
-            group.name = clean_name(&group.name);
-            if !COLORS.contains(&group.color.as_str()) {
-                group.color = COLORS[0].to_string();
-            }
-        }
-        // A tab is in one group; a group id is one group.
-        let mut taken: Vec<String> = Vec::new();
-        for group in &mut self.groups {
-            group.sessions.retain(|s| !taken.contains(s));
-            taken.extend(group.sessions.iter().cloned());
-        }
         self.groups.retain(|g| {
-            let keep = !g.sessions.is_empty() && !g.id.is_empty() && !ids.contains(&g.id);
+            let keep = !g.id.is_empty() && !ids.contains(&g.id);
             if keep {
                 ids.push(g.id.clone());
             }
             keep
         });
-        // In one piece: where its first tab is.
-        let mut row: Vec<String> = Vec::with_capacity(self.order.len());
-        for id in &self.order {
-            if row.contains(id) {
-                continue;
-            }
-            match self.groups.iter().find(|g| g.sessions.contains(id)) {
-                Some(group) => row.extend(self.order.iter().filter(|s| group.sessions.contains(s)).cloned()),
-                None => row.push(id.clone()),
-            }
+        if !self.has_group(DEFAULT_GROUP) {
+            self.groups.insert(0, Group::default_group());
         }
-        // The pinned first. (They are in no group: the groups stay in one piece.)
-        let (first, rest): (Vec<String>, Vec<String>) = row.into_iter().partition(|id| pins.contains(id));
-        self.pins = first.clone();
-        self.order = first.into_iter().chain(rest).collect();
+        // A tab is in one group.
+        let mut taken: Vec<String> = Vec::new();
         for group in &mut self.groups {
-            let members = std::mem::take(&mut group.sessions);
-            group.sessions = self.order.iter().filter(|s| members.contains(s)).cloned().collect();
+            let mut own: Vec<String> = Vec::new();
+            for s in std::mem::take(&mut group.sessions) {
+                if tabs.contains(&s) && !taken.contains(&s) && !own.contains(&s) {
+                    own.push(s);
+                }
+            }
+            taken.extend(own.iter().cloned());
+            group.sessions = own;
         }
-        let order = &self.order;
-        self.groups.sort_by_key(|g| order.iter().position(|s| *s == g.sessions[0]));
+        // Every tab is in a group.
+        let loose: Vec<String> = tabs.iter().filter(|s| !taken.contains(s)).cloned().collect();
+        if !loose.is_empty() {
+            let default = self.groups.iter_mut().find(|g| g.id == DEFAULT_GROUP).expect("the default group is there");
+            default.sessions.extend(loose);
+        }
+        let pinned = std::mem::take(&mut self.pins);
+        for group in &mut self.groups {
+            let (first, rest): (Vec<String>, Vec<String>) = std::mem::take(&mut group.sessions).into_iter().partition(|s| pinned.contains(s));
+            group.sessions = first.into_iter().chain(rest).collect();
+            group.name = clean_name(&group.name);
+            if !COLORS.contains(&group.color.as_str()) {
+                group.color = COLORS[0].to_string();
+            }
+            if group.last_active.as_ref().is_some_and(|s| !group.sessions.contains(s)) {
+                group.last_active = None;
+            }
+        }
+        self.order = self.groups.iter().flat_map(|g| g.sessions.iter().cloned()).collect();
+        self.pins = self.order.iter().filter(|s| pinned.contains(s)).cloned().collect();
     }
 
-    /// Pin the tab `id`, or unpin it (BT-003 FR-77). Pinned, it leaves its
-    /// group and stands behind the tabs pinned before it; unpinned, it is
-    /// the first of the tabs that are not pinned.
+    /// Pin the tab `id`, or unpin it (BT-003 FR-77). Pinned, it stands
+    /// behind the tabs of its group pinned before it; unpinned, it is the
+    /// first of the group's tabs that are not pinned.
     pub fn pin(&mut self, id: &str, on: bool) -> Result<(), Refused> {
         if !self.has_tab(id) {
             return Err(Refused::NoSuchTab);
@@ -186,10 +215,15 @@ impl Layout {
         if self.is_pinned(id) == on {
             return Ok(());
         }
-        self.order.retain(|s| s != id);
+        // Behind the pinned tabs of its group (pinned: the last of them;
+        // unpinned: the first of the others — the tidying does the rest).
+        let pins = self.pins.clone();
+        if let Some(group) = self.groups.iter_mut().find(|g| g.sessions.iter().any(|s| s == id)) {
+            group.sessions.retain(|s| s != id);
+            let at = group.sessions.iter().filter(|s| pins.contains(s)).count();
+            group.sessions.insert(at, id.to_string());
+        }
         self.pins.retain(|s| s != id);
-        let at = self.pins.len().min(self.order.len());
-        self.order.insert(at, id.to_string());
         if on {
             self.pins.push(id.to_string());
         }
@@ -197,11 +231,22 @@ impl Layout {
         Ok(())
     }
 
-    /// The tabs of the row without `gone` (closed): its group, if that
-    /// was its last tab, goes with it.
+    /// The tabs without `gone` (closed). Its group stays, also when that
+    /// was its last tab.
     pub fn without(&mut self, gone: &str) {
         self.order.retain(|s| s != gone);
         self.tidy();
+    }
+
+    /// The tab `id` was looked at (a person chose it in a page): it is the
+    /// one its group remembers. Says whether that changed anything.
+    pub fn activate(&mut self, id: &str) -> Result<bool, Refused> {
+        let group = self.groups.iter_mut().find(|g| g.sessions.iter().any(|s| s == id)).ok_or(Refused::NoSuchTab)?;
+        if group.last_active.as_deref() == Some(id) {
+            return Ok(false);
+        }
+        group.last_active = Some(id.to_string());
+        Ok(true)
     }
 
     /// The colour a new group gets when none is said: the first one no
@@ -216,7 +261,8 @@ impl Layout {
     }
 
     /// Move the tab `id` to in front of the tab `before` (`None`: to the
-    /// end), into the group `into`.
+    /// end of the group), into the group `into`. The tab to stand in front
+    /// of is one of that group.
     pub fn move_tab(&mut self, id: &str, before: Option<&str>, into: Into) -> Result<(), Refused> {
         if !self.has_tab(id) {
             return Err(Refused::NoSuchTab);
@@ -226,71 +272,55 @@ impl Layout {
                 return Err(Refused::NoSuchPlace);
             }
         }
-        if let Into::Group(group) = &into {
-            if !self.groups.iter().any(|g| g.id == *group) {
-                return Err(Refused::NoSuchGroup);
+        let own = self.group_of(id).ok_or(Refused::NoSuchTab)?.to_string();
+        let target: String = match into {
+            Into::AsPlaced => match before {
+                Some(before) => self.group_of(before).ok_or(Refused::NoSuchPlace)?.to_string(),
+                None => own.clone(),
+            },
+            Into::None => DEFAULT_GROUP.to_string(),
+            Into::Group(group) => {
+                if !self.has_group(&group) {
+                    return Err(Refused::NoSuchGroup);
+                }
+                group
+            }
+        };
+        if let Some(before) = before {
+            if self.group_of(before) != Some(target.as_str()) {
+                return Err(Refused::Conflict);
             }
         }
         // To in front of itself: where it is (the tab after it is the place).
         let before: Option<String> = match before {
             Some(b) if b == id => {
-                let at = self.order.iter().position(|s| s == id).unwrap();
-                self.order.get(at + 1).cloned()
+                let group = self.groups.iter().find(|g| g.id == own).expect("its group is there");
+                let at = group.sessions.iter().position(|s| s == id).expect("it is in its group");
+                group.sessions.get(at + 1).cloned()
             }
             other => other.map(str::to_string),
         };
         let mut next = self.clone();
-        // (Put into a group, a pinned tab is pinned no more: what was done last holds.)
-        if matches!(into, Into::Group(_)) {
-            next.pins.retain(|s| s != id);
-        }
-        next.order.retain(|s| s != id);
         for group in &mut next.groups {
             group.sessions.retain(|s| s != id);
         }
+        let group = next.groups.iter_mut().find(|g| g.id == target).expect("the group is there");
         let at = match &before {
-            Some(before) => next.order.iter().position(|s| s == before).unwrap(),
-            None => next.order.len(),
+            Some(before) => group.sessions.iter().position(|s| s == before).expect("the place is in the group"),
+            None => group.sessions.len(),
         };
-        let left = at.checked_sub(1).and_then(|i| next.order.get(i)).and_then(|s| next.group_of(s)).map(str::to_string);
-        let right = next.order.get(at).and_then(|s| next.group_of(s)).map(str::to_string);
-        let inside = if left.is_some() && left == right { left.clone() } else { None };
-        let target: Option<String> = match into {
-            Into::AsPlaced => inside,
-            Into::None => {
-                if inside.is_some() {
-                    return Err(Refused::Conflict);
-                }
-                None
-            }
-            Into::Group(group) => {
-                if inside.as_ref().is_some_and(|g| *g != group) {
-                    return Err(Refused::Conflict);
-                }
-                // Next to a tab of the group — or the group's only tab,
-                // which takes its group along.
-                let alone = next.groups.iter().any(|g| g.id == group && g.sessions.is_empty());
-                if !alone && left.as_deref() != Some(&group) && right.as_deref() != Some(&group) {
-                    return Err(Refused::Conflict);
-                }
-                Some(group)
-            }
-        };
-        next.order.insert(at, id.to_string());
-        if let Some(target) = target {
-            next.groups.iter_mut().find(|g| g.id == target).unwrap().sessions.push(id.to_string());
-        }
+        group.sessions.insert(at, id.to_string());
         next.tidy();
         *self = next;
         Ok(())
     }
 
-    /// Put the tabs `sessions` into a new group `id`. They leave the
-    /// groups they were in and stand together where the first of them
-    /// (in the order of the row) stood — behind the group that one was
-    /// in the middle of, if it was. Answers the group.
+    /// Make a new group `id` of the tabs `sessions` — none: an empty one.
+    /// The tabs leave the groups they were in. The group stands behind the
+    /// group the first of them (in the order of the tabs) was in; an empty
+    /// one is the last. Answers the group.
     pub fn group(&mut self, id: String, name: &str, color: Option<&str>, sessions: &[String]) -> Result<Group, Refused> {
-        if sessions.is_empty() || id.is_empty() || self.groups.iter().any(|g| g.id == id) {
+        if id.is_empty() || self.has_group(&id) {
             return Err(Refused::Invalid);
         }
         if sessions.iter().any(|s| !self.has_tab(s)) {
@@ -302,40 +332,30 @@ impl Layout {
             None => self.next_color(),
         };
         let mut next = self.clone();
-        // (Made a group, pinned tabs are pinned no more: what was done last holds.)
-        next.pins.retain(|s| !sessions.contains(s));
         let chosen: Vec<String> = next.order.iter().filter(|s| sessions.contains(s)).cloned().collect();
-        let first = next.order.iter().position(|s| *s == chosen[0]).unwrap();
-        let mut at = next.order[..first].iter().filter(|s| !chosen.contains(s)).count();
-        next.order.retain(|s| !chosen.contains(s));
+        let at = match chosen.first() {
+            Some(first) => next.groups.iter().position(|g| g.sessions.contains(first)).map_or(next.groups.len(), |i| i + 1),
+            None => next.groups.len(),
+        };
         for group in &mut next.groups {
             group.sessions.retain(|s| !chosen.contains(s));
         }
-        // Not into the middle of another group: behind it.
-        while at > 0 && at < next.order.len() {
-            let (left, right) = (next.group_of(&next.order[at - 1]), next.group_of(&next.order[at]));
-            if left.is_none() || left != right {
-                break;
-            }
-            at += 1;
-        }
-        for (n, s) in chosen.iter().enumerate() {
-            next.order.insert(at + n, s.clone());
-        }
-        next.groups.push(Group { id: id.clone(), name: clean_name(name), color, collapsed: false, sessions: chosen });
+        next.groups.insert(at, Group { id: id.clone(), name: clean_name(name), color, collapsed: false, sessions: chosen, last_active: None });
         next.tidy();
         let made = next.groups.iter().find(|g| g.id == id).cloned().ok_or(Refused::Invalid)?;
         *self = next;
         Ok(made)
     }
 
-    /// Take the group `id` apart: its tabs stay where they are, in no group.
+    /// Delete the group `id`: its tabs are the default group's then
+    /// (behind the tabs that has). The default group is not deleted.
     pub fn ungroup(&mut self, id: &str) -> Result<(), Refused> {
-        let before = self.groups.len();
-        self.groups.retain(|g| g.id != id);
-        if self.groups.len() == before {
-            return Err(Refused::NoSuchGroup);
+        let at = self.groups.iter().position(|g| g.id == id).ok_or(Refused::NoSuchGroup)?;
+        if id == DEFAULT_GROUP {
+            return Err(Refused::Conflict);
         }
+        self.groups.remove(at);
+        self.tidy();
         Ok(())
     }
 
@@ -358,35 +378,25 @@ impl Layout {
         Ok(group.clone())
     }
 
-    /// Move the group `id`, all of it, to in front of the tab `before`
-    /// (`None`: to the end). Not into the middle of another group.
+    /// Move the group `id`, all of it, to in front of the group `before`
+    /// (`None`: to the end).
     pub fn move_group(&mut self, id: &str, before: Option<&str>) -> Result<(), Refused> {
-        let members = self.groups.iter().find(|g| g.id == id).ok_or(Refused::NoSuchGroup)?.sessions.clone();
-        // To in front of one of its own tabs: where it is.
-        let before: Option<String> = match before {
-            Some(b) if members.iter().any(|m| m == b) => {
-                let end = self.order.iter().rposition(|s| members.contains(s)).unwrap();
-                self.order.get(end + 1).cloned()
+        let from = self.groups.iter().position(|g| g.id == id).ok_or(Refused::NoSuchGroup)?;
+        if let Some(before) = before {
+            if !self.has_group(before) {
+                return Err(Refused::NoSuchPlace);
             }
-            Some(b) if !self.has_tab(b) => return Err(Refused::NoSuchPlace),
-            other => other.map(str::to_string),
-        };
-        let mut next = self.clone();
-        next.order.retain(|s| !members.contains(s));
-        let at = match &before {
-            Some(before) => next.order.iter().position(|s| s == before).unwrap(),
-            None => next.order.len(),
-        };
-        let left = at.checked_sub(1).and_then(|i| next.order.get(i)).and_then(|s| next.group_of(s));
-        let right = next.order.get(at).and_then(|s| next.group_of(s));
-        if left.is_some() && left == right {
-            return Err(Refused::Conflict);
+            if before == id {
+                return Ok(()); // in front of itself: where it is
+            }
         }
-        for (n, s) in members.iter().enumerate() {
-            next.order.insert(at + n, s.clone());
-        }
-        next.tidy();
-        *self = next;
+        let group = self.groups.remove(from);
+        let at = match before {
+            Some(before) => self.groups.iter().position(|g| g.id == before).expect("the place is there"),
+            None => self.groups.len(),
+        };
+        self.groups.insert(at, group);
+        self.tidy();
         Ok(())
     }
 }
@@ -400,124 +410,127 @@ mod tests {
     }
 
     fn group(id: &str, color: &str, sessions: &[&str]) -> Group {
-        Group { id: id.into(), name: id.to_uppercase(), color: color.into(), collapsed: false, sessions: ids(sessions) }
+        Group { id: id.into(), name: id.to_uppercase(), color: color.into(), collapsed: false, sessions: ids(sessions), last_active: None }
     }
 
-    /// `a [b c] d [e f] g`: two groups, X (b c) and Y (e f).
+    /// `[default: a d g] [x: b c] [y: e f]`.
     fn row() -> Layout {
         Layout::new(ids(&["a", "b", "c", "d", "e", "f", "g"]), vec![group("x", "blue", &["b", "c"]), group("y", "green", &["e", "f"])])
     }
 
-    /// The row as text: `a [x: b c] d`.
+    /// The layout as text: `[default: a] [x: b c] [y:]`.
     fn shown(layout: &Layout) -> String {
-        let mut out: Vec<String> = Vec::new();
-        let mut open: Option<&str> = None;
-        for id in &layout.order {
-            let group = layout.group_of(id);
-            if group != open {
-                if open.is_some() {
-                    let last = out.pop().unwrap();
-                    out.push(format!("{last}]"));
-                }
-                match group {
-                    Some(group) => out.push(format!("[{group}: {id}")),
-                    None => out.push(id.clone()),
-                }
-                open = group;
-            } else {
-                out.push(id.clone());
-            }
-        }
-        if open.is_some() {
-            let last = out.pop().unwrap();
-            out.push(format!("{last}]"));
-        }
-        out.join(" ")
+        // (The order of all tabs is the groups' tabs, always.)
+        assert_eq!(layout.order, layout.groups.iter().flat_map(|g| g.sessions.iter().cloned()).collect::<Vec<_>>());
+        layout
+            .groups
+            .iter()
+            .map(|g| if g.sessions.is_empty() { format!("[{}:]", g.id) } else { format!("[{}: {}]", g.id, g.sessions.join(" ")) })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    // --- every tab is in a group (Issue #258) ---
+
+    #[test]
+    fn the_default_group_is_always_there_and_takes_the_tabs_no_group_names() {
+        // No tab, no group: the default group, empty.
+        let empty = Layout::new(vec![], vec![]);
+        assert_eq!(shown(&empty), "[default:]");
+        let d = &empty.groups[0];
+        assert_eq!((d.name.as_str(), d.color.as_str(), d.collapsed, d.last_active.clone()), (DEFAULT_GROUP_NAME, "grey", false, None));
+        // Tabs and no group (a store from before there were groups).
+        assert_eq!(shown(&Layout::new(ids(&["a", "b"]), vec![])), "[default: a b]");
+        // Groups, and tabs in none of them (a store from before every tab
+        // was in one): the groups as they were, the others in the default
+        // group, which stands first.
+        assert_eq!(shown(&row()), "[default: a d g] [x: b c] [y: e f]");
+        // A default group the store has stays where it is, as it is.
+        let kept = Layout::new(
+            ids(&["a", "b", "c"]),
+            vec![group("x", "blue", &["b"]), Group { name: "Mine".into(), color: "pink".into(), collapsed: true, ..group(DEFAULT_GROUP, "", &["c"]) }],
+        );
+        assert_eq!(shown(&kept), "[x: b] [default: c a]");
+        let d = &kept.groups[1];
+        assert_eq!((d.name.as_str(), d.color.as_str(), d.collapsed), ("Mine", "pink", true));
+        // Tidy again: the same.
+        let mut again = kept.clone();
+        again.tidy();
+        assert_eq!(again, kept);
     }
 
     #[test]
-    fn a_row_is_shown_as_it_is() {
-        assert_eq!(shown(&row()), "a [x: b c] d [y: e f] g");
-        assert_eq!(row().groups.iter().map(|g| g.sessions.clone()).collect::<Vec<_>>(), [ids(&["b", "c"]), ids(&["e", "f"])]);
-    }
-
-    #[test]
-    fn a_row_that_is_not_well_formed_is_made_so() {
+    fn a_layout_that_is_not_well_formed_is_made_so() {
         // (A store can hold anything.) A tab that is not there; a tab in
-        // two groups; a group in two pieces; a group without tabs; two
-        // groups of one id; a colour that is none; a name with a control
-        // character; groups listed out of the row's order.
+        // two groups; a tab twice; a group without tabs (it stays); two
+        // groups of one id; a group without an id; a colour that is none;
+        // a name with a control character; a last-looked-at tab that is
+        // not the group's.
         let layout = Layout::new(
-            ids(&["a", "b", "c", "d", "e"]),
+            ids(&["a", "b", "c", "d", "e", "a"]),
             vec![
-                Group { id: "y".into(), name: " late\u{7} ".into(), color: "mauve".into(), collapsed: true, sessions: ids(&["e", "gone", "e"]) },
-                group("x", "red", &["a", "c"]),
+                Group { name: " late\u{7} ".into(), color: "mauve".into(), collapsed: true, last_active: Some("e".into()), ..group("y", "", &["e", "gone", "e"]) },
+                Group { last_active: Some("d".into()), ..group("x", "red", &["a", "c"]) },
                 group("z", "blue", &["c", "d"]),
                 group("x", "pink", &["b"]),
                 group("w", "grey", &[]),
+                group("", "grey", &["b"]),
             ],
         );
-        assert_eq!(shown(&layout), "[x: a c] b [z: d] [y: e]");
-        assert_eq!(layout.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["x", "z", "y"]);
-        let y = &layout.groups[2];
-        assert_eq!((y.name.as_str(), y.color.as_str(), y.collapsed), ("late", "blue", true));
+        assert_eq!(shown(&layout), "[default: b] [y: e] [x: a c] [z: d] [w:]");
+        let y = &layout.groups[1];
+        assert_eq!((y.name.as_str(), y.color.as_str(), y.collapsed, y.last_active.as_deref()), ("late", "blue", true, Some("e")));
+        assert_eq!(layout.groups[2].last_active, None);
     }
 
     #[test]
-    fn a_tab_moved_within_its_group_or_out_of_it_or_into_another() {
+    fn a_tab_is_moved_within_its_group_and_into_another() {
         // Within its group.
         let mut l = row();
         l.move_tab("c", Some("b"), Into::Group("x".into())).unwrap();
-        assert_eq!(shown(&l), "a [x: c b] d [y: e f] g");
-        // Out of it: in front of the group, and behind it.
-        let mut l = row();
-        l.move_tab("c", Some("d"), Into::None).unwrap();
-        assert_eq!(shown(&l), "a [x: b] c d [y: e f] g");
-        let mut l = row();
-        l.move_tab("c", Some("b"), Into::None).unwrap();
-        assert_eq!(shown(&l), "a c [x: b] d [y: e f] g");
-        // (Where it stood, and in no group: the first tab steps out in front.)
-        let mut l = row();
-        l.move_tab("b", Some("c"), Into::None).unwrap();
-        assert_eq!(shown(&l), "a b [x: c] d [y: e f] g");
+        assert_eq!(shown(&l), "[default: a d g] [x: c b] [y: e f]");
+        l.move_tab("c", None, Into::Group("x".into())).unwrap();
+        assert_eq!(shown(&l), "[default: a d g] [x: b c] [y: e f]");
         // Into another group: at its front, in its middle, at its end.
         let mut l = row();
         l.move_tab("a", Some("e"), Into::Group("y".into())).unwrap();
-        assert_eq!(shown(&l), "[x: b c] d [y: a e f] g");
-        let mut l = row();
-        l.move_tab("a", Some("f"), Into::Group("y".into())).unwrap();
-        assert_eq!(shown(&l), "[x: b c] d [y: e a f] g");
-        let mut l = row();
-        l.move_tab("a", Some("g"), Into::Group("y".into())).unwrap();
-        assert_eq!(shown(&l), "[x: b c] d [y: e f a] g");
-        // The same place, in no group: behind the group.
-        let mut l = row();
+        assert_eq!(shown(&l), "[default: d g] [x: b c] [y: a e f]");
+        l.move_tab("d", Some("f"), Into::Group("y".into())).unwrap();
+        assert_eq!(shown(&l), "[default: g] [x: b c] [y: a e d f]");
+        l.move_tab("b", None, Into::Group("y".into())).unwrap();
+        assert_eq!(shown(&l), "[default: g] [x: c] [y: a e d f b]");
+        // Into the default group: by its id, and by "no group".
+        l.move_tab("e", None, Into::Group(DEFAULT_GROUP.into())).unwrap();
+        assert_eq!(shown(&l), "[default: g e] [x: c] [y: a d f b]");
         l.move_tab("a", Some("g"), Into::None).unwrap();
-        assert_eq!(shown(&l), "[x: b c] d [y: e f] a g");
-        // From one group into another.
-        let mut l = row();
-        l.move_tab("b", Some("f"), Into::Group("y".into())).unwrap();
-        assert_eq!(shown(&l), "a [x: c] d [y: e b f] g");
+        assert_eq!(shown(&l), "[default: a g e] [x: c] [y: d f b]");
+        // To where it is: nothing changes.
+        let was = l.clone();
+        l.move_tab("g", Some("g"), Into::None).unwrap();
+        l.move_tab("g", Some("e"), Into::AsPlaced).unwrap();
+        l.move_tab("e", None, Into::AsPlaced).unwrap();
+        l.move_tab("e", Some("e"), Into::Group(DEFAULT_GROUP.into())).unwrap();
+        assert_eq!(l, was);
     }
 
     #[test]
-    fn a_group_whose_last_tab_leaves_is_gone_and_its_only_tab_takes_it_along() {
+    fn a_group_stays_when_its_last_tab_leaves() {
         let mut l = Layout::new(ids(&["a", "b", "c"]), vec![group("x", "blue", &["b"])]);
-        // The only tab of a group, moved in its group: the group moves.
-        l.move_tab("b", Some("a"), Into::Group("x".into())).unwrap();
-        assert_eq!(shown(&l), "[x: b] a c");
-        l.move_tab("b", None, Into::Group("x".into())).unwrap();
-        assert_eq!(shown(&l), "a c [x: b]");
-        // Moved out of it: the group is gone.
+        // Moved out of it.
         l.move_tab("b", Some("c"), Into::None).unwrap();
-        assert_eq!((shown(&l).as_str(), l.groups.len()), ("a b c", 0));
-        // A tab that is closed leaves its group; the last one ends it.
-        let mut l = row();
-        l.without("b");
-        assert_eq!(shown(&l), "a [x: c] d [y: e f] g");
+        assert_eq!(shown(&l), "[default: a b c] [x:]");
+        // An empty group takes a tab.
+        l.move_tab("c", None, Into::Group("x".into())).unwrap();
+        assert_eq!(shown(&l), "[default: a b] [x: c]");
+        // Closed.
         l.without("c");
-        assert_eq!(shown(&l), "a d [y: e f] g");
-        assert_eq!(l.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["y"]);
+        assert_eq!(shown(&l), "[default: a b] [x:]");
+        // The last tab of all: the groups are there, empty.
+        l.without("a");
+        l.without("b");
+        assert_eq!(shown(&l), "[default:] [x:]");
+        l.without("nope");
+        assert_eq!(shown(&l), "[default:] [x:]");
     }
 
     #[test]
@@ -529,66 +542,64 @@ mod tests {
             assert_eq!(tried, l, "{id} {before:?} changed something");
             why
         };
-        // Into the middle of a group, and not into it.
+        // In front of a tab of another group than the one said.
         assert_eq!(refused("a", Some("c"), Into::None), Refused::Conflict);
         assert_eq!(refused("a", Some("c"), Into::Group("y".into())), Refused::Conflict);
         assert_eq!(refused("b", Some("f"), Into::Group("x".into())), Refused::Conflict);
-        // Into a group, and not next to it.
-        assert_eq!(refused("a", None, Into::Group("x".into())), Refused::Conflict);
         assert_eq!(refused("g", Some("a"), Into::Group("y".into())), Refused::Conflict);
+        // In front of itself, into another group.
+        assert_eq!(refused("a", Some("a"), Into::Group("x".into())), Refused::Conflict);
         // What is not there.
         assert_eq!(refused("nope", None, Into::None), Refused::NoSuchTab);
         assert_eq!(refused("a", Some("nope"), Into::None), Refused::NoSuchPlace);
         assert_eq!(refused("a", Some("b"), Into::Group("nope".into())), Refused::NoSuchGroup);
+        assert_eq!(refused("a", None, Into::Group("nope".into())), Refused::NoSuchGroup);
     }
 
     #[test]
-    fn a_move_that_does_not_say_the_group_takes_the_one_the_place_lies_inside_of() {
-        // (A caller that knows no groups: Issue #168's request.)
+    fn a_move_that_does_not_say_the_group_takes_the_one_of_the_place() {
+        // (Issue #168's request: a place, and no group.)
         let mut l = row();
         l.move_tab("a", Some("c"), Into::AsPlaced).unwrap();
-        assert_eq!(shown(&l), "[x: b a c] d [y: e f] g");
-        // At the edge of a group, or anywhere else: no group.
+        assert_eq!(shown(&l), "[default: d g] [x: b a c] [y: e f]");
         l.move_tab("a", Some("d"), Into::AsPlaced).unwrap();
-        assert_eq!(shown(&l), "[x: b c] a d [y: e f] g");
-        l.move_tab("c", None, Into::AsPlaced).unwrap();
-        assert_eq!(shown(&l), "[x: b] a d [y: e f] g c");
-        // To where it is: nothing changes — its group neither.
-        let mut l = row();
-        let was = l.clone();
-        l.move_tab("b", Some("b"), Into::Group("x".into())).unwrap();
-        l.move_tab("b", Some("c"), Into::Group("x".into())).unwrap();
-        assert_eq!(l, was);
+        assert_eq!(shown(&l), "[default: a d g] [x: b c] [y: e f]");
+        // To the end: the end of the group it is in.
+        l.move_tab("a", None, Into::AsPlaced).unwrap();
+        assert_eq!(shown(&l), "[default: d g a] [x: b c] [y: e f]");
+        l.move_tab("b", None, Into::AsPlaced).unwrap();
+        assert_eq!(shown(&l), "[default: d g a] [x: c b] [y: e f]");
     }
 
     #[test]
-    fn tabs_are_put_into_a_new_group_where_the_first_of_them_stood() {
+    fn a_new_group_is_made_of_tabs_or_of_none() {
         let mut l = Layout::new(ids(&["a", "b", "c", "d"]), vec![]);
         let made = l.group("x".into(), "  build\u{7} ", None, &ids(&["c", "a"])).unwrap();
-        assert_eq!(shown(&l), "[x: a c] b d");
-        assert_eq!((made.name.as_str(), made.color.as_str(), made.collapsed, made.sessions.clone()), ("build", "blue", false, ids(&["a", "c"])));
-        // The next one gets the next colour; a colour can be said.
-        assert_eq!(l.group("y".into(), "", None, &ids(&["d"])).unwrap().color, "green");
-        assert_eq!(shown(&l), "[x: a c] b [y: d]");
-        // Out of a group into a new one: behind the group it was in the
-        // middle of; the group it leaves empty is gone.
-        let mut l = Layout::new(ids(&["a", "b", "c", "d"]), vec![group("x", "blue", &["a", "b", "c"])]);
-        assert_eq!(l.group("z".into(), "", Some("pink"), &ids(&["b"])).unwrap().color, "pink");
-        assert_eq!(shown(&l), "[x: a c] [z: b] d");
-        l.group("w".into(), "", None, &ids(&["a", "c"])).unwrap();
-        assert_eq!(shown(&l), "[w: a c] [z: b] d");
-        assert_eq!(l.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["w", "z"]);
+        // Behind the group the first of its tabs was in.
+        assert_eq!(shown(&l), "[default: b d] [x: a c]");
+        assert_eq!((made.name.as_str(), made.color.as_str(), made.collapsed, made.sessions.clone(), made.last_active.clone()), ("build", "blue", false, ids(&["a", "c"]), None));
+        // The next one gets the next colour; a colour can be said. Of no
+        // tab: an empty group, the last.
+        let made = l.group("y".into(), "", None, &[]).unwrap();
+        assert_eq!((made.color.as_str(), made.sessions.len()), ("green", 0));
+        assert_eq!(shown(&l), "[default: b d] [x: a c] [y:]");
+        assert_eq!(l.group("z".into(), "", Some("pink"), &ids(&["a"])).unwrap().color, "pink");
+        assert_eq!(shown(&l), "[default: b d] [x: c] [z: a] [y:]");
+        // Of every tab of a group: that group stays, empty.
+        l.group("w".into(), "", None, &ids(&["d", "b", "c"])).unwrap();
+        assert_eq!(shown(&l), "[default:] [w: b d c] [x:] [z: a] [y:]");
         // What is refused.
         let was = l.clone();
-        assert_eq!(l.group("v".into(), "", None, &[]).unwrap_err(), Refused::Invalid);
         assert_eq!(l.group("v".into(), "", None, &ids(&["nope"])).unwrap_err(), Refused::NoSuchTab);
         assert_eq!(l.group("v".into(), "", Some("mauve"), &ids(&["d"])).unwrap_err(), Refused::Invalid);
         assert_eq!(l.group("z".into(), "", None, &ids(&["d"])).unwrap_err(), Refused::Invalid);
+        assert_eq!(l.group(DEFAULT_GROUP.into(), "", None, &[]).unwrap_err(), Refused::Invalid);
+        assert_eq!(l.group("".into(), "", None, &[]).unwrap_err(), Refused::Invalid);
         assert_eq!(l, was);
     }
 
     #[test]
-    fn a_group_is_renamed_coloured_folded_and_taken_apart() {
+    fn a_group_is_renamed_coloured_folded_and_deleted_and_the_default_group_is_not_deleted() {
         let mut l = row();
         let g = l.edit("x", Some(" api "), None, None).unwrap();
         assert_eq!((g.name.as_str(), g.color.as_str(), g.collapsed), ("api", "blue", false));
@@ -597,57 +608,104 @@ mod tests {
         assert_eq!(l.edit("x", Some(""), None, Some(false)).unwrap().name, "");
         assert_eq!(l.edit("x", None, Some("mauve"), None).unwrap_err(), Refused::Invalid);
         assert_eq!(l.edit("nope", Some("n"), None, None).unwrap_err(), Refused::NoSuchGroup);
-        // Taken apart: its tabs are where they were, in no group.
+        // Folding is each group's own: several are folded, or none.
+        l.edit("x", None, None, Some(true)).unwrap();
+        l.edit("y", None, None, Some(true)).unwrap();
+        assert_eq!(l.groups.iter().map(|g| g.collapsed).collect::<Vec<_>>(), [false, true, true]);
+        // The default group is named and coloured as any other …
+        let d = l.edit(DEFAULT_GROUP, Some("Inbox"), Some("pink"), Some(true)).unwrap();
+        assert_eq!((d.id.as_str(), d.name.as_str(), d.color.as_str(), d.collapsed), (DEFAULT_GROUP, "Inbox", "pink", true));
+        // … and not deleted.
+        let was = l.clone();
+        assert_eq!(l.ungroup(DEFAULT_GROUP).unwrap_err(), Refused::Conflict);
+        assert_eq!(l, was);
+        // Deleted: its tabs are the default group's, behind the ones it has.
         l.ungroup("x").unwrap();
-        assert_eq!(shown(&l), "a b c d [y: e f] g");
+        assert_eq!(shown(&l), "[default: a d g b c] [y: e f]");
         assert_eq!(l.ungroup("x").unwrap_err(), Refused::NoSuchGroup);
+        // An empty one is deleted too.
+        l.group("n".into(), "", None, &[]).unwrap();
+        l.ungroup("n").unwrap();
+        assert_eq!(shown(&l), "[default: a d g b c] [y: e f]");
         // A name is no longer than it may be.
         let long = "n".repeat(GROUP_NAME_MAX + 9);
         assert_eq!(l.edit("y", Some(&long), None, None).unwrap().name.chars().count(), GROUP_NAME_MAX);
     }
 
     #[test]
-    fn a_group_is_moved_whole_and_not_into_another() {
+    fn a_group_is_moved_among_the_groups() {
         let mut l = row();
-        l.move_group("y", Some("a")).unwrap();
-        assert_eq!(shown(&l), "[y: e f] a [x: b c] d g");
-        l.move_group("y", None).unwrap();
-        assert_eq!(shown(&l), "a [x: b c] d g [y: e f]");
-        // To in front of another group, and behind it.
-        l.move_group("y", Some("b")).unwrap();
-        assert_eq!(shown(&l), "a [y: e f] [x: b c] d g");
-        l.move_group("y", Some("d")).unwrap();
-        assert_eq!(shown(&l), "a [x: b c] [y: e f] d g");
-        // To where it is: in front of one of its own tabs.
+        l.group("n".into(), "", None, &[]).unwrap();
+        assert_eq!(shown(&l), "[default: a d g] [x: b c] [y: e f] [n:]");
+        l.move_group("y", Some(DEFAULT_GROUP)).unwrap();
+        assert_eq!(shown(&l), "[y: e f] [default: a d g] [x: b c] [n:]");
+        // An empty one, and the default group, are moved as any other.
+        l.move_group("n", Some("x")).unwrap();
+        assert_eq!(shown(&l), "[y: e f] [default: a d g] [n:] [x: b c]");
+        l.move_group(DEFAULT_GROUP, None).unwrap();
+        assert_eq!(shown(&l), "[y: e f] [n:] [x: b c] [default: a d g]");
+        // To where it is.
         let was = l.clone();
-        l.move_group("y", Some("f")).unwrap();
-        l.move_group("y", Some("e")).unwrap();
-        l.move_group("y", Some("d")).unwrap();
+        l.move_group("n", Some("n")).unwrap();
+        l.move_group("n", Some("x")).unwrap();
+        l.move_group(DEFAULT_GROUP, None).unwrap();
         assert_eq!(l, was);
-        // Not into the middle of another group; not to what is not there.
-        assert_eq!(l.move_group("y", Some("c")).unwrap_err(), Refused::Conflict);
+        // What is not there.
         assert_eq!(l.move_group("y", Some("nope")).unwrap_err(), Refused::NoSuchPlace);
         assert_eq!(l.move_group("nope", None).unwrap_err(), Refused::NoSuchGroup);
         assert_eq!(l, was);
     }
 
-    // --- Pinned tabs (BT-003 FR-77; Issue #197) ---
+    // --- the tab of a group that was looked at last (Issue #258) ---
 
     #[test]
-    fn pinned_tabs_stand_first_and_in_no_group() {
+    fn a_group_remembers_the_tab_looked_at_last_until_that_tab_leaves_it() {
+        let mut l = row();
+        let last = |l: &Layout| l.groups.iter().map(|g| g.last_active.clone().unwrap_or_default()).collect::<Vec<_>>().join(",");
+        assert_eq!(last(&l), ",,");
+        assert_eq!(l.activate("c"), Ok(true));
+        assert_eq!(l.activate("d"), Ok(true));
+        assert_eq!(last(&l), "d,c,");
+        // Again: nothing changes.
+        assert_eq!(l.activate("c"), Ok(false));
+        // Another tab of the group: that one.
+        assert_eq!(l.activate("b"), Ok(true));
+        assert_eq!(last(&l), "d,b,");
+        // A tab that is not there.
+        assert_eq!(l.activate("nope"), Err(Refused::NoSuchTab));
+        // Moved within its group, it is still the one; so when another tab comes or goes.
+        l.move_tab("b", None, Into::Group("x".into())).unwrap();
+        l.move_tab("a", None, Into::Group("x".into())).unwrap();
+        l.move_group("x", None).unwrap();
+        l.edit("x", Some("n"), None, Some(true)).unwrap();
+        assert_eq!(last(&l), "d,,b");
+        // Moved to another group: its old group remembers none, and the new one what it did.
+        l.move_tab("b", None, Into::Group("y".into())).unwrap();
+        assert_eq!(last(&l), "d,,");
+        // Closed: none.
+        l.without("d");
+        assert_eq!(last(&l), ",,");
+        // The group deleted: the default group remembers what it did.
+        l.activate("g").unwrap();
+        l.activate("e").unwrap();
+        l.ungroup("y").unwrap();
+        assert_eq!((shown(&l), last(&l)), ("[default: g e f b] [x: c a]".to_string(), "g,".to_string()));
+    }
+
+    // --- Pinned tabs (BT-003 FR-77; Issues #197, #258) ---
+
+    #[test]
+    fn a_pinned_tab_stands_first_in_its_group() {
         let mut r = row();
+        r.pin("g", true).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: g a d] [x: b c] [y: e f]".to_string(), ids(&["g"])));
+        // Behind the ones pinned before it; in its own group.
         r.pin("d", true).unwrap();
-        assert_eq!((shown(&r), r.pins.clone()), ("d a [x: b c] [y: e f] g".to_string(), ids(&["d"])));
-        // A tab of a group that is pinned leaves the group …
         r.pin("c", true).unwrap();
-        assert_eq!((shown(&r), r.pins.clone()), ("d c a [x: b] [y: e f] g".to_string(), ids(&["d", "c"])));
-        // … and the group goes with its last tab.
-        r.pin("b", true).unwrap();
-        assert_eq!(shown(&r), "d c b a [y: e f] g");
-        assert_eq!(r.groups.len(), 1);
-        // Unpinned: the first of the tabs that are not pinned.
-        r.pin("c", false).unwrap();
-        assert_eq!((shown(&r), r.pins.clone()), ("d b c a [y: e f] g".to_string(), ids(&["d", "b"])));
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: g d a] [x: c b] [y: e f]".to_string(), ids(&["g", "d", "c"])));
+        // Unpinned: the first of the group's tabs that are not pinned.
+        r.pin("g", false).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: d g a] [x: c b] [y: e f]".to_string(), ids(&["d", "c"])));
         // What is so already stays so; a tab that is not there is said.
         let was = r.clone();
         r.pin("d", true).unwrap();
@@ -656,41 +714,49 @@ mod tests {
         assert_eq!(r.pin("zz", true), Err(Refused::NoSuchTab));
         // A closed tab is pinned no more.
         r.without("d");
-        assert_eq!((shown(&r), r.pins.clone()), ("b c a [y: e f] g".to_string(), ids(&["b"])));
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: g a] [x: c b] [y: e f]".to_string(), ids(&["c"])));
     }
 
     #[test]
-    fn moves_keep_the_pinned_tabs_first() {
+    fn moves_keep_the_pinned_tabs_first_in_their_group() {
         let mut r = row();
         r.pin("a", true).unwrap();
         r.pin("d", true).unwrap();
-        assert_eq!(shown(&r), "a d [x: b c] [y: e f] g");
+        assert_eq!(shown(&r), "[default: a d g] [x: b c] [y: e f]");
         // A pinned tab goes no further than the last of the pinned.
         r.move_tab("a", None, Into::AsPlaced).unwrap();
-        assert_eq!((shown(&r), r.pins.clone()), ("d a [x: b c] [y: e f] g".to_string(), ids(&["d", "a"])));
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: d a g] [x: b c] [y: e f]".to_string(), ids(&["d", "a"])));
         // A tab that is not pinned comes no further forward than behind them.
         r.move_tab("g", Some("d"), Into::AsPlaced).unwrap();
-        assert_eq!(shown(&r), "d a g [x: b c] [y: e f]");
-        // Dropped into a group by a page that says no group: it stays pinned, and out of the group.
-        r.move_tab("d", Some("c"), Into::AsPlaced).unwrap();
-        assert_eq!((shown(&r), r.pins.clone()), ("a d g [x: b c] [y: e f]".to_string(), ids(&["a", "d"])));
-        // Put into a group: it is pinned no more.
-        r.move_tab("d", Some("c"), Into::Group("x".into())).unwrap();
-        assert_eq!((shown(&r), r.pins.clone()), ("a g [x: b d c] [y: e f]".to_string(), ids(&["a"])));
-        // A group comes no further forward either.
-        r.move_group("y", Some("a")).unwrap();
-        assert_eq!(shown(&r), "a [y: e f] g [x: b d c]");
-        // Tabs made a group are pinned no more.
-        r.group("n".into(), "N", None, &ids(&["a", "g"])).unwrap();
-        assert_eq!((shown(&r), r.pins.clone()), ("[n: a g] [y: e f] [x: b d c]".to_string(), ids(&[])));
+        assert_eq!(shown(&r), "[default: d a g] [x: b c] [y: e f]");
+        // Into another group: it stays pinned, and is the first there.
+        r.move_tab("d", None, Into::Group("x".into())).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: a g] [x: d b c] [y: e f]".to_string(), ids(&["a", "d"])));
+        // Made a group of: pinned still.
+        r.group("n".into(), "N", None, &ids(&["g", "a"])).unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("[default:] [n: a g] [x: d b c] [y: e f]".to_string(), ids(&["a", "d"])));
+        // Its group deleted: pinned in the default group.
+        r.ungroup("x").unwrap();
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: d b c] [n: a g] [y: e f]".to_string(), ids(&["d", "a"])));
     }
 
     #[test]
-    fn a_row_from_a_store_is_made_well_formed_with_its_pins() {
+    fn a_layout_from_a_store_is_made_well_formed_with_its_pins() {
+        // (As a store from before Issue #258 has them: pinned, in no group.)
         let r = Layout::with_pins(ids(&["a", "b", "c", "d"]), vec![group("x", "blue", &["a", "b"])], ids(&["d", "b", "zz", "b"]));
-        assert_eq!((shown(&r), r.pins.clone()), ("b d [x: a] c".to_string(), ids(&["b", "d"])));
+        assert_eq!((shown(&r), r.pins.clone()), ("[default: d c] [x: b a]".to_string(), ids(&["d", "b"])));
         // Without pins: as it was.
         assert_eq!(Layout::new(ids(&["a", "b"]), vec![]).pins, ids(&[]));
     }
 
+    #[test]
+    fn a_group_is_written_with_what_it_remembers_and_read_without() {
+        let g = Group { last_active: Some("b".into()), ..group("x", "blue", &["a", "b"]) };
+        let text = serde_json::to_string(&g).unwrap();
+        assert_eq!(text, r#"{"id":"x","name":"X","color":"blue","collapsed":false,"sessions":["a","b"],"last_active":"b"}"#);
+        assert_eq!(serde_json::from_str::<Group>(&text).unwrap(), g);
+        // (A store from before Issue #258.)
+        let old: Group = serde_json::from_str(r#"{"id":"x","name":"X","color":"blue","collapsed":false,"sessions":["a","b"]}"#).unwrap();
+        assert_eq!(old, group("x", "blue", &["a", "b"]));
+    }
 }

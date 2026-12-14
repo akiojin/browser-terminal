@@ -65,6 +65,8 @@ pub const TABS_MOVED_MSG: &str = r#"{"type":"tabs_moved"}"#;
 /// How the refusal of a profile the config does not have begins: the
 /// asker made the mistake, not the server (`POST /api/sessions`: 400).
 pub const NO_SUCH_PROFILE: &str = "no such profile: ";
+/// … named a group that is not there (Issue #258).
+pub const NO_SUCH_GROUP: &str = "no such group: ";
 /// How the refusal of a new session begins when it was asked to start
 /// where a session is that is not there (BT-003 FR-73).
 pub const NO_SUCH_SESSION: &str = "no such session: ";
@@ -226,7 +228,9 @@ pub enum AttachTarget {
     /// `?session=new` (or no session parameter): create, then attach.
     /// (`cwd_of`: the id of a session; the new one starts in the directory
     /// that one is in now. BT-003 FR-73.)
-    New { name: Option<String>, profile: Option<String>, cwd_of: Option<String> },
+    /// (`group`: the group its tab is to be in — Issue #258; `None`, or a
+    /// group that is not there: the default group.)
+    New { name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String> },
     Existing(String),
 }
 
@@ -289,10 +293,12 @@ pub struct SessionInfo {
     /// The title the program in it gave its terminal (OSC 0 / 2; BT-003
     /// FR-72); empty: none.
     pub title: String,
-    /// The tab is pinned: it stands first, in no group (BT-003 FR-77).
+    /// The tab is pinned: it stands first in its group (BT-003 FR-77).
     pub pinned: bool,
     /// The colour of its own the tab was given (FR-78); `null`: none.
     pub color: Option<String>,
+    /// The id of the group its tab is in (BT-003 FR-85; Issue #258).
+    pub group: String,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -561,12 +567,14 @@ pub enum Command {
     /// Take a group apart: its tabs stay, in no group.
     GroupDelete { id: String, reply: oneshot::Sender<Result<(), MoveError>> },
     /// Move a group, all of it, to in front of a tab (`None`: to the end).
-    GroupMove { id: String, before: Option<String>, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
+    GroupMove { id: String, before: Option<String>, before_group: Option<String>, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
     /// The executing half of the restore at start. `None`: persistence is
     /// off — nothing is restored, but the start is complete all the same.
     ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
     /// `POST /api/sessions`: create without attaching.
-    Create { name: Option<String>, profile: Option<String>, cwd_of: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    Create { name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    /// A person chose the tab in a page: its group remembers it (Issue #258).
+    Activate { id: String, reply: oneshot::Sender<Result<(), MoveError>> },
     /// `GET /profiles`: the names a tab can be opened with.
     Profiles { reply: oneshot::Sender<Vec<String>> },
     Image { session: String, image: u64, reply: oneshot::Sender<Option<Image>> },
@@ -637,6 +645,9 @@ struct Session {
     /// Its tab is pinned (BT-003 FR-77), and the colour of its own (FR-78).
     pinned: bool,
     color: Option<String>,
+    /// The id of the group its tab is in, as the layout was held last
+    /// ([`Core::hold`]).
+    group: String,
     /// Nothing was typed into it yet, by a page or through the API: it is
     /// a new session, and what its history holds is what its shell said
     /// when it started. Closed like that, it is not kept as a past
@@ -792,6 +803,7 @@ impl Session {
             title: self.title.clone(),
             pinned: self.pinned,
             color: self.color.clone(),
+            group: self.group.clone(),
         }
     }
 
@@ -898,6 +910,9 @@ struct NewSession {
     cwd: Option<String>,
     /// The id of the session whose directory it starts in (BT-003 FR-73).
     cwd_of: Option<String>,
+    /// The group its tab is to be in (Issue #258); `None`, or one that is
+    /// not there: the default group.
+    group: Option<String>,
     created_at: Option<String>,
     restored: Option<Restored>,
 }
@@ -1518,6 +1533,7 @@ impl Core {
             profile: profile.as_ref().map(|p| p.name.clone()),
             pinned: false,
             color: None,
+            group: String::new(),
             untouched: new.restored.is_none(),
             bells: BellTracker::default(),
             commands: Commands::default(),
@@ -1581,18 +1597,40 @@ impl Core {
             let transcript_limit = self.cfg.scrollback_cap.saturating_mul(4);
             stages::startup_timed("restore_transcript", || session.transcript.seed(&session.scrollback, transcript_limit));
         }
+        let made = session.id.clone();
         self.sessions.push(session);
         // A new session is saved at once. Restored ones are what the store
         // already holds.
         if fresh {
+            // Its tab is in a group (Issue #258): the one that was asked
+            // for, or the default group. (The restored ones are put where
+            // the store has them, when all of them are there.)
+            if let Some(group) = new.group.as_ref().and_then(|wanted| self.groups.iter_mut().find(|g| g.id == *wanted)) {
+                group.sessions.push(made.clone());
+            }
+            self.tidy_groups();
             self.persist_now();
         }
-        Ok(self.sessions.len() - 1)
+        // (Its place among the sessions is the one its group gives it.)
+        Ok(self.sessions.iter().position(|s| s.id == made).expect("the session was made"))
     }
 
     /// `POST /api/sessions`: a session nobody is attached to.
+    #[cfg(test)]
     fn create(&mut self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>) -> Result<SessionInfo, String> {
-        let index = self.create_session(NewSession { name, profile, cwd_of, ..Default::default() })?;
+        self.create_in(name, profile, cwd_of, None)
+    }
+
+    /// … in the group `group` (`None`: the default group). A group that is
+    /// not there is said: nothing is made.
+    fn create_in(&mut self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
+        if let Some(wanted) = &group {
+            self.tidy_groups();
+            if !self.groups.iter().any(|g| g.id == *wanted) {
+                return Err(format!("{NO_SUCH_GROUP}{wanted}"));
+            }
+        }
+        let index = self.create_session(NewSession { name, profile, cwd_of, group, ..Default::default() })?;
         Ok(self.sessions[index].info())
     }
 
@@ -1725,7 +1763,7 @@ impl Core {
             return None;
         }
         let index = match target {
-            AttachTarget::New { name, profile, cwd_of } => match self.create_session(NewSession { name, profile, cwd_of, ..Default::default() }) {
+            AttachTarget::New { name, profile, cwd_of, group } => match self.create_session(NewSession { name, profile, cwd_of, group, ..Default::default() }) {
                 Ok(index) => index,
                 Err(message) => {
                     error("session_create_failed", &message);
@@ -2153,6 +2191,7 @@ impl Core {
             user_name: record.user_name.clone(),
             cwd: text(&record.cwd),
             cwd_of: None,
+            group: None,
             created_at: text(&record.created_at),
             restored: Some(Restored {
                 scrollback: self.past_history(&record).into_owned(),
@@ -2246,8 +2285,8 @@ impl Core {
         self.sessions.iter().map(Session::info).collect()
     }
 
-    /// The row as it is: the tabs in their order, and the groups as far
-    /// as their tabs are still there.
+    /// The tabs and their groups as they are: every tab in a group
+    /// (one in none yet — a new one — in the default group).
     fn layout(&self) -> Layout {
         let pins = self.sessions.iter().filter(|s| s.pinned).map(|s| s.id.clone()).collect();
         Layout::with_pins(self.sessions.iter().map(|s| s.id.clone()).collect(), self.groups.clone(), pins)
@@ -2259,17 +2298,32 @@ impl Core {
         self.sessions.sort_by_key(|s| place(&s.id)); // stable
         for session in &mut self.sessions {
             session.pinned = layout.is_pinned(&session.id);
+            session.group = layout.group_of(&session.id).unwrap_or(tabs::DEFAULT_GROUP).to_string();
         }
         self.groups = layout.groups;
     }
 
-    /// The groups without what a closed tab left in them (a group whose
-    /// last tab was closed is gone: BT-003 FR-63).
+    /// The groups as the sessions that are there leave them: without the
+    /// tabs that were closed, with every tab in one, and the default group
+    /// among them (BT-003 FR-63, FR-85).
     fn tidy_groups(&mut self) {
-        if !self.groups.is_empty() || self.sessions.iter().any(|s| s.pinned) {
-            let layout = self.layout();
-            self.hold(layout);
+        let layout = self.layout();
+        self.hold(layout);
+    }
+
+    /// A person chose the tab of `id` in a page (Issue #258): its group
+    /// remembers it as the one looked at last. Saved at once; no page
+    /// is told (what a page shows does not change by it).
+    fn activate(&mut self, id: &str) -> Result<(), MoveError> {
+        if !self.guard.accepts_work() {
+            return Err(MoveError::Updating);
         }
+        let mut layout = self.layout();
+        if layout.activate(id)? {
+            self.hold(layout);
+            self.persist_now();
+        }
+        Ok(())
     }
 
     /// Change the row with `change`, if the product takes work: saved at
@@ -2322,13 +2376,22 @@ impl Core {
         self.change_row(|row| row.edit(id, name, color, collapsed))
     }
 
-    /// Take a group apart. Its tabs stay open, where they are.
+    /// Delete a group. Its tabs stay open: they are the default group's then.
     fn delete_group(&mut self, id: &str) -> Result<(), MoveError> {
         self.change_row(|row| row.ungroup(id))
     }
 
-    fn move_group(&mut self, id: &str, before: Option<&str>) -> Result<Vec<SessionInfo>, MoveError> {
-        self.change_row(|row| row.move_group(id, before))?;
+    /// Move the group `id` to in front of the group `before_group` — or of
+    /// the group the tab `before` is in; neither: to the end.
+    fn move_group(&mut self, id: &str, before: Option<&str>, before_group: Option<&str>) -> Result<Vec<SessionInfo>, MoveError> {
+        self.change_row(|row| {
+            let place = match (before_group, before) {
+                (Some(group), _) => Some(group.to_string()),
+                (None, Some(tab)) => Some(row.group_of(tab).ok_or(tabs::Refused::NoSuchPlace)?.to_string()),
+                (None, None) => None,
+            };
+            row.move_group(id, place.as_deref())
+        })?;
         Ok(self.list())
     }
 
@@ -2436,6 +2499,11 @@ impl Core {
             restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk, reading.tab_order));
             self.restored_profiles.clear();
             // The groups the store names, as far as their tabs came back.
+            // A store from before every tab was in a group (Issue #258)
+            // is kept as it was, beside the one that is written from now on.
+            if let Some(line) = store::keep_before_default_group(&reading) {
+                report(self, line);
+            }
             self.groups = std::mem::take(&mut reading.groups);
             // The pinned tabs, and the colours the tabs have of their own (BT-003 FR-79).
             for id in std::mem::take(&mut reading.untouched) {
@@ -2535,6 +2603,7 @@ impl Core {
                 user_name,
                 cwd,
                 cwd_of: None,
+                group: None,
                 created_at,
                 restored: Some(Restored { scrollback, on_disk, was_alive: alive, marker: restore_suffix, mark_empty: false, adopt: None }),
             };
@@ -2644,14 +2713,17 @@ impl Core {
             Command::GroupDelete { id, reply } => {
                 let _ = reply.send(self.delete_group(&id));
             }
-            Command::GroupMove { id, before, reply } => {
-                let _ = reply.send(self.move_group(&id, before.as_deref()));
+            Command::GroupMove { id, before, before_group, reply } => {
+                let _ = reply.send(self.move_group(&id, before.as_deref(), before_group.as_deref()));
+            }
+            Command::Activate { id, reply } => {
+                let _ = reply.send(self.activate(&id));
             }
             Command::ExecuteRestore { reading, reply } => {
                 let _ = reply.send(self.execute_startup_restore(reading));
             }
-            Command::Create { name, profile, cwd_of, reply } => {
-                let _ = reply.send(self.create(name, profile, cwd_of));
+            Command::Create { name, profile, cwd_of, group, reply } => {
+                let _ = reply.send(self.create_in(name, profile, cwd_of, group));
             }
             Command::Image { session, image, reply } => {
                 let found = self.sessions.iter().find(|s| s.id == session).and_then(|s| s.images.get(image)).cloned();
@@ -2880,8 +2952,13 @@ impl Coordinator {
         self.ask(|reply| Command::GroupDelete { id, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
-    pub async fn move_group(&self, id: String, before: Option<String>) -> Result<Vec<SessionInfo>, MoveError> {
-        self.ask(|reply| Command::GroupMove { id, before, reply }).await.unwrap_or(Err(MoveError::Updating))
+    pub async fn move_group(&self, id: String, before: Option<String>, before_group: Option<String>) -> Result<Vec<SessionInfo>, MoveError> {
+        self.ask(|reply| Command::GroupMove { id, before, before_group, reply }).await.unwrap_or(Err(MoveError::Updating))
+    }
+
+    /// A person chose the tab of `id` in a page: its group remembers it.
+    pub async fn activate(&self, id: String) -> Result<(), MoveError> {
+        self.ask(|reply| Command::Activate { id, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     /// Queue the restore at start and return at once; the receiver answers
@@ -2893,8 +2970,8 @@ impl Coordinator {
         done
     }
 
-    pub async fn create(&self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>) -> Result<SessionInfo, String> {
-        self.ask(|reply| Command::Create { name, profile, cwd_of, reply })
+    pub async fn create(&self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
+        self.ask(|reply| Command::Create { name, profile, cwd_of, group, reply })
             .await
             .unwrap_or_else(|| Err("the server is shutting down".to_string()))
     }
@@ -3135,7 +3212,7 @@ mod tests {
             Client { rx, attached }
         }
         fn attach_new(&mut self) -> Client {
-            self.attach(AttachTarget::New { name: None, profile: None, cwd_of: None })
+            self.attach(AttachTarget::New { name: None, profile: None, cwd_of: None, group: None })
         }
         fn attach_to(&mut self, id: &str) -> Client {
             self.attach(AttachTarget::Existing(id.to_string()))
@@ -3357,7 +3434,7 @@ mod tests {
         rig.output(0, b"\x1b]7;file:///srv/app\x07");
         assert_eq!(rig.list()[0].cwd, "/srv/app");
         // Asked for by a page: the shell of + starts in the directory the other one is in now.
-        let beside = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: Some(first.clone()) });
+        let beside = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: Some(first.clone()), group: None });
         assert_eq!(started(&rig, 1), ("shell.exe".into(), vec!["-NoLogo".to_string()], "/srv/app".into()));
         assert_eq!(rig.list()[1].cwd, "/srv/app", "and it is listed there");
         // By the API; with a profile, the directory asked for goes before the profile's own.
@@ -3368,7 +3445,7 @@ mod tests {
         rig.attach_new();
         assert_eq!(started(&rig, 3).2, "/home/test");
         // A session that is not there: nothing is made, and the counter of labels does not move.
-        let mut none = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: Some("nope".into()) });
+        let mut none = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: Some("nope".into()), group: None });
         assert!(none.attached.is_none());
         assert_eq!(
             none.drain(),
@@ -3390,7 +3467,7 @@ mod tests {
         let plus = rig.attach_new();
         assert_eq!(started(&rig, 0), ("shell.exe".into(), vec!["-NoLogo".to_string()], "/home/test".into()));
         // A profile: its program, its arguments, its directory.
-        let mut alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()), cwd_of: None });
+        let mut alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()), cwd_of: None, group: None });
         assert_eq!(started(&rig, 1), ("alt.exe".into(), vec!["-x".to_string(), "two words".to_string()], "/alt".into()));
         alt.drain();
         // One without a directory starts where every tab starts; by the API as well.
@@ -3401,7 +3478,7 @@ mod tests {
         assert_eq!(list.iter().map(|s| s.profile.as_deref()).collect::<Vec<_>>(), [None, Some("alt"), Some("plain")]);
         assert_eq!((list[1].name.as_str(), list[1].cwd.as_str()), ("shell-2", "/alt"), "its label is a label like the others");
         // A name the config does not have: nothing is made, and the counter of labels does not move.
-        let mut none = rig.attach(AttachTarget::New { name: None, profile: Some("nope".into()), cwd_of: None });
+        let mut none = rig.attach(AttachTarget::New { name: None, profile: Some("nope".into()), cwd_of: None, group: None });
         assert!(none.attached.is_none());
         assert_eq!(
             none.drain(),
@@ -3421,8 +3498,8 @@ mod tests {
         let p = Persisted::new();
         let (alt, plain) = {
             let mut rig = p.started();
-            let alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()), cwd_of: None }).session();
-            let plain = rig.attach(AttachTarget::New { name: None, profile: Some("plain".into()), cwd_of: None }).session();
+            let alt = rig.attach(AttachTarget::New { name: None, profile: Some("alt".into()), cwd_of: None, group: None }).session();
+            let plain = rig.attach(AttachTarget::New { name: None, profile: Some("plain".into()), cwd_of: None, group: None }).session();
             rig.attach_new();
             (alt, plain)
         };
@@ -6039,7 +6116,7 @@ mod tests {
     fn sessions_are_independent() {
         let mut rig = rig();
         let mut a = rig.attach_new();
-        let mut b = rig.attach(AttachTarget::New { name: Some("custom".into()), profile: None, cwd_of: None });
+        let mut b = rig.attach(AttachTarget::New { name: Some("custom".into()), profile: None, cwd_of: None, group: None });
         a.drain();
         b.drain();
         assert_ne!(a.session(), b.session());
@@ -6165,7 +6242,11 @@ mod tests {
         let index = std::fs::read_to_string(p.index()).unwrap();
         let said = "  \"tab_order\": true,\n";
         assert!(index.contains(said), "{index}");
-        std::fs::write(p.index(), index.replace(said, "")).unwrap();
+        // (Such a version wrote no groups either.)
+        let mut older: serde_json::Value = serde_json::from_str(&index).unwrap();
+        older.as_object_mut().unwrap().remove("tab_order");
+        older.as_object_mut().unwrap().remove("groups");
+        std::fs::write(p.index(), serde_json::to_string_pretty(&older).unwrap()).unwrap();
         assert_eq!(ids(&p.started().list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
     }
 
@@ -6192,31 +6273,49 @@ mod tests {
             client.drain();
         }
         let told = Outbound::Text(TABS_MOVED_MSG.to_string());
+        let shown = |core: &mut Core| core.list_groups().iter().map(|g| (g.id.clone(), g.sessions.clone())).collect::<Vec<_>>();
+        let d = tabs::DEFAULT_GROUP.to_string();
+        // Every tab is in a group (Issue #258): the default group, until it is put into another.
+        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![ia.clone(), ib.clone(), ic.clone()])]);
+        assert!(rig.list().iter().all(|s| s.group == d));
         let g = rig.core.create_group("work", None, &[ic.clone(), ia.clone()]).unwrap();
         assert_eq!((g.name.as_str(), g.color.as_str(), g.collapsed, g.sessions.clone()), ("work", "blue", false, vec![ia.clone(), ic.clone()]));
-        assert_eq!(ids(&rig.list()), [ia.clone(), ic.clone(), ib.clone()]);
-        assert_eq!(rig.core.list_groups(), [g.clone()]);
+        // (The sessions are listed group after group; each says its group.)
+        assert_eq!(ids(&rig.list()), [ib.clone(), ia.clone(), ic.clone()]);
+        assert_eq!(rig.list().iter().map(|s| s.group.clone()).collect::<Vec<_>>(), [d.clone(), g.id.clone(), g.id.clone()]);
+        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![ib.clone()]), (g.id.clone(), vec![ia.clone(), ic.clone()])]);
         rig.core.edit_group(&g.id, None, Some("red"), Some(true)).unwrap();
         rig.core.move_tab(&ib, Some(&ic), tabs::Into::Group(g.id.clone())).unwrap();
-        rig.core.move_group(&g.id, None).unwrap(); // (where it is: nothing is said)
+        rig.core.move_group(&g.id, None, None).unwrap(); // (where it is: nothing is said)
         for client in [&mut a, &mut b, &mut c] {
             assert_eq!(client.drain(), [told.clone(), told.clone(), told.clone()]);
         }
-        assert_eq!(rig.core.list_groups()[0].sessions, [ia.clone(), ib.clone(), ic.clone()]);
+        // (The group its last tab left is still there.)
+        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![]), (g.id.clone(), vec![ia.clone(), ib.clone(), ic.clone()])]);
         // What is refused changes nothing and says nothing.
         assert_eq!(rig.core.move_tab(&ia, None, tabs::Into::Group("nope".into())).unwrap_err(), MoveError::NoSuchGroup);
         assert_eq!(rig.core.move_tab(&ia, Some(&ic), tabs::Into::None).unwrap_err(), MoveError::Conflict);
         assert_eq!(rig.core.edit_group(&g.id, None, Some("mauve"), None).unwrap_err(), MoveError::Invalid);
         assert_eq!(rig.core.create_group("", None, &["nope".to_string()]).unwrap_err(), MoveError::NoSuchTab);
+        assert_eq!(rig.core.delete_group(&d).unwrap_err(), MoveError::Conflict, "the default group is not deleted");
+        assert_eq!(rig.core.move_group(&g.id, Some("nope"), None).unwrap_err(), MoveError::NoSuchPlace);
+        assert_eq!(rig.core.move_group(&g.id, None, Some("nope")).unwrap_err(), MoveError::NoSuchPlace);
         assert_eq!(a.drain(), []);
+        // A group is moved to in front of another: named by its id (an
+        // empty one has no tab to name it by), or by one of its tabs.
+        rig.core.move_group(&g.id, None, Some(&d)).unwrap();
+        assert_eq!(shown(&mut rig.core), [(g.id.clone(), vec![ia.clone(), ib.clone(), ic.clone()]), (d.clone(), vec![])]);
+        rig.core.move_group(&d, Some(&ib), None).unwrap();
+        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![]), (g.id.clone(), vec![ia.clone(), ib.clone(), ic.clone()])]);
+        assert_eq!(a.drain(), [told.clone(), told.clone()]);
 
-        // A tab that is closed leaves its group; the group is taken apart
-        // and every tab is still there.
+        // A tab that is closed leaves its group; the group is deleted
+        // and every tab is still there, in the default group.
         assert!(rig.core.close(&ib));
-        assert_eq!(rig.core.list_groups()[0].sessions, [ia.clone(), ic.clone()]);
+        assert_eq!(shown(&mut rig.core)[1].1, [ia.clone(), ic.clone()]);
         rig.core.delete_group(&g.id).unwrap();
         assert_eq!(rig.core.delete_group(&g.id).unwrap_err(), MoveError::NoSuchGroup);
-        assert_eq!(rig.core.list_groups(), []);
+        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![ia.clone(), ic.clone()])]);
         assert_eq!(ids(&rig.list()), [ia.clone(), ic.clone()]);
         // No session was touched by any of it: the shells of the start,
         // nothing sent to those that are open, each page with its own.
@@ -6226,10 +6325,10 @@ mod tests {
         assert_eq!(c.drain().last(), Some(&Outbound::Binary(b"for c".to_vec())));
         assert!(rig.list().iter().all(|s| s.alive));
 
-        // A group whose last tab is closed is gone.
+        // A group whose last tab is closed stays, empty.
         let g = rig.core.create_group("", None, &[ic.clone()]).unwrap();
         assert!(rig.core.close(&ic));
-        assert_eq!(rig.core.list_groups(), []);
+        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![ia.clone()]), (g.id.clone(), vec![])]);
         // Not while an update is handed over.
         let (reply, _answer) = oneshot::channel();
         rig.core.handle(Command::UpdateProceed { token: None, reply });
@@ -6247,22 +6346,151 @@ mod tests {
             (ia, ib, ic) = (rig.attach_new().session(), rig.attach_new().session(), rig.attach_new().session());
             g = rig.core.create_group("work", Some("pink"), &[ic.clone(), ib.clone()]).unwrap();
             rig.core.edit_group(&g.id, None, None, Some(true)).unwrap();
-            rig.core.move_group(&g.id, Some(&ia)).unwrap();
+            rig.core.move_group(&g.id, Some(&ia), None).unwrap();
             p.disk.flush();
             let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.index()).unwrap()).unwrap();
-            assert_eq!(index["groups"], serde_json::json!([{ "id": g.id, "name": "work", "color": "pink", "collapsed": true, "sessions": [ib, ic] }]));
+            assert_eq!(
+                index["groups"],
+                serde_json::json!([
+                    { "id": g.id, "name": "work", "color": "pink", "collapsed": true, "sessions": [ib, ic], "last_active": null },
+                    { "id": "default", "name": "General", "color": "grey", "collapsed": false, "sessions": [ia], "last_active": null },
+                ])
+            );
         }
         // The next start (a restart, or the version an update starts).
         let mut rig = p.started();
         assert_eq!(ids(&rig.list()), [ib.clone(), ic.clone(), ia.clone()]);
-        assert_eq!(rig.core.list_groups(), [Group { collapsed: true, ..g.clone() }]);
-        // Taken apart: the index names no groups (as before there were any).
+        let groups = rig.core.list_groups();
+        assert_eq!((groups.len(), &groups[0], groups[1].id.as_str(), &groups[1].sessions), (2, &Group { collapsed: true, ..g.clone() }, "default", &vec![ia.clone()]));
+        // The default group renamed; an empty group: kept too.
+        rig.core.edit_group("default", Some("Inbox"), Some("red"), None).unwrap();
+        let empty = rig.core.create_group("later", None, &[]).unwrap();
+        // Deleted: its tabs are the default group's.
         rig.core.delete_group(&g.id).unwrap();
         p.disk.flush();
         drop(rig);
-        assert!(!std::fs::read_to_string(p.index()).unwrap().contains("\"groups\""));
         let mut rig = p.started();
-        assert_eq!((rig.core.list_groups(), ids(&rig.list())), (vec![], vec![ib, ic, ia]));
+        let groups = rig.core.list_groups();
+        assert_eq!(groups.iter().map(|g| (g.id.as_str(), g.name.as_str(), g.color.as_str(), g.sessions.clone())).collect::<Vec<_>>(), [
+            ("default", "Inbox", "red", vec![ia.clone(), ib.clone(), ic.clone()]),
+            (empty.id.as_str(), "later", empty.color.as_str(), vec![]),
+        ]);
+        assert_eq!(ids(&rig.list()), [ia, ib, ic]);
+        // (A store that has the default group is not one from before: nothing is kept beside it.)
+        assert!(!store::before_default_group_path(&p.store()).exists());
+    }
+
+    #[test]
+    fn a_new_tab_is_in_the_group_that_was_asked_for_or_in_the_default_group() {
+        // Issue #258; BT-003 FR-85.
+        let mut rig = rig();
+        let ia = rig.attach_new().session();
+        let g = rig.core.create_group("work", None, &[]).unwrap();
+        // A page's +: in the group the page names …
+        let ib = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: None, group: Some(g.id.clone()) }).session();
+        // … and, when that group is not there any more, in the default group.
+        let ic = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: None, group: Some("nope".into()) }).session();
+        // The agent API: the group it names, or the default group. A group
+        // that is not there is said, and nothing is made.
+        let made = rig.core.create_in(None, None, None, Some(g.id.clone())).unwrap();
+        let plain = rig.core.create(None, None, None).unwrap();
+        assert_eq!((made.group.as_str(), plain.group.as_str()), (g.id.as_str(), tabs::DEFAULT_GROUP));
+        assert_eq!(rig.core.create_in(None, None, None, Some("nope".into())).unwrap_err(), "no such group: nope");
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 5);
+        let groups = rig.core.list_groups();
+        assert_eq!(groups.iter().map(|g| g.sessions.clone()).collect::<Vec<_>>(), [vec![ia.clone(), ic.clone(), plain.id.clone()], vec![ib.clone(), made.id.clone()]]);
+        assert_eq!(ids(&rig.list()), [ia, ic, plain.id, ib, made.id]);
+        // No group remembers a tab nobody chose.
+        assert!(groups.iter().all(|g| g.last_active.is_none()));
+    }
+
+    #[test]
+    fn a_group_remembers_the_tab_a_person_chose_and_a_restart_keeps_it() {
+        // Issue #258; BT-003 FR-86.
+        let p = Persisted::new();
+        let last = |core: &mut Core| core.list_groups().iter().map(|g| g.last_active.clone()).collect::<Vec<_>>();
+        let (ia, ib, g);
+        {
+            let mut rig = p.started();
+            let mut a = rig.attach_new();
+            ia = a.session();
+            ib = rig.attach_new().session();
+            g = rig.core.create_group("work", None, &[ib.clone()]).unwrap();
+            a.drain();
+            assert_eq!(last(&mut rig.core), [None, None]);
+            rig.core.activate(&ib).unwrap();
+            rig.core.activate(&ia).unwrap();
+            rig.core.activate(&ia).unwrap();
+            assert_eq!(last(&mut rig.core), [Some(ia.clone()), Some(ib.clone())]);
+            // A tab that is not there; and no page is told of any of it.
+            assert_eq!(rig.core.activate("nope").unwrap_err(), MoveError::NoSuchTab);
+            assert_eq!(a.drain(), []);
+            p.disk.flush();
+        }
+        let mut rig = p.started();
+        assert_eq!(last(&mut rig.core), [Some(ia.clone()), Some(ib.clone())]);
+        // Moved to another group, or closed: its group remembers none.
+        rig.core.move_tab(&ia, None, tabs::Into::Group(g.id.clone())).unwrap();
+        assert_eq!(last(&mut rig.core), [None, Some(ib.clone())]);
+        assert!(rig.core.close(&ib));
+        assert_eq!(last(&mut rig.core), [None, None]);
+        // Not while an update is handed over.
+        let (reply, _answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        assert_eq!(rig.core.activate(&ia).unwrap_err(), MoveError::Updating);
+    }
+
+    #[test]
+    fn a_store_from_before_every_tab_was_in_a_group_is_read_and_kept_as_it_was() {
+        // Issue #258; BT-003 FR-87.
+        let p = Persisted::new();
+        let (ia, ib, ic, g);
+        {
+            let mut rig = p.started();
+            (ia, ib, ic) = (rig.attach_new().session(), rig.attach_new().session(), rig.attach_new().session());
+            g = rig.core.create_group("work", Some("pink"), &[ib.clone()]).unwrap();
+            rig.core.edit_group(&g.id, None, None, Some(true)).unwrap();
+            p.disk.flush();
+        }
+        // As a version before Issue #258 wrote it: the tabs in one order,
+        // a group that is a stretch of them, and no default group.
+        let mut index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.index()).unwrap()).unwrap();
+        let place = |id: &str| [&ia, &ib, &ic].iter().position(|s| s.as_str() == id).unwrap();
+        index["sessions"].as_array_mut().unwrap().sort_by_key(|s| place(s["id"].as_str().unwrap()));
+        index["groups"] = serde_json::json!([{ "id": g.id, "name": "work", "color": "pink", "collapsed": true, "sessions": [ib] }]);
+        let before = serde_json::to_string_pretty(&index).unwrap();
+        std::fs::write(p.index(), &before).unwrap();
+        let kept = store::before_default_group_path(&p.store());
+        assert!(!kept.exists());
+        {
+            let mut rig = p.started();
+            // The group as it was — name, colour, folding, tabs — and the
+            // tabs of no group in the default group; no group remembers a tab.
+            let groups = rig.core.list_groups();
+            assert_eq!(
+                groups.iter().map(|g| (g.id.as_str(), g.name.as_str(), g.color.as_str(), g.collapsed, g.sessions.clone(), g.last_active.clone())).collect::<Vec<_>>(),
+                [("default", "General", "grey", false, vec![ia.clone(), ic.clone()], None), (g.id.as_str(), "work", "pink", true, vec![ib.clone()], None)]
+            );
+            assert_eq!(rig.list().iter().map(|s| (s.id.clone(), s.group.clone())).collect::<Vec<_>>(), [(ia.clone(), "default".to_string()), (ic.clone(), "default".to_string()), (ib.clone(), g.id.clone())]);
+            // The index as it was is kept beside the one written from now on.
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), before);
+            rig.core.activate(&ia).unwrap();
+            p.disk.flush();
+            assert!(std::fs::read_to_string(p.index()).unwrap().contains("\"default\""));
+        }
+        // Kept once: a later start does not write over it.
+        drop(p.started());
+        p.disk.flush();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), before);
+        // Put back, it is the store that is read: what the tabs were like is had back.
+        std::fs::copy(&kept, p.index()).unwrap();
+        let reading = store::read_store(&p.store());
+        assert_eq!(reading.groups.iter().map(|g| (g.id.clone(), g.sessions.clone())).collect::<Vec<_>>(), [(g.id.clone(), vec![ib.clone()])]);
+        // A new store has nothing from before: nothing is kept.
+        let fresh = Persisted::new();
+        drop(fresh.started());
+        fresh.disk.flush();
+        assert!(!store::before_default_group_path(&fresh.store()).exists());
     }
 
     // --- pinned tabs, and a tab's own colour (BT-003 FR-77, FR-78; Issue #197) ---
@@ -6301,15 +6529,17 @@ mod tests {
         rig.core.mark_tab(&ib, Some(true), Some(None)).unwrap();
         assert_eq!(marks(&rig.list()), [(ic.clone(), true, Some("green".into())), (ib.clone(), true, None), (ia.clone(), false, None)]);
         assert_eq!(a.drain(), [told.clone()]);
-        // The pinned stay first under a move; a tab put into a group is pinned no more.
+        // The pinned stay first under a move; a tab put into another group is pinned still.
         rig.core.move_tab(&ia, Some(&ic), tabs::Into::AsPlaced).unwrap();
         assert_eq!(ids(&rig.list()), [ic.clone(), ib.clone(), ia.clone()]);
         let g = rig.core.create_group("", None, &[ia.clone(), ib.clone()]).unwrap();
         assert_eq!(g.sessions, [ib.clone(), ia.clone()]);
-        assert_eq!(marks(&rig.list()), [(ic.clone(), true, Some("green".into())), (ib.clone(), false, None), (ia.clone(), false, None)]);
-        // A pinned tab of a group leaves it.
+        assert_eq!(marks(&rig.list()), [(ic.clone(), true, Some("green".into())), (ib.clone(), true, None), (ia.clone(), false, None)]);
+        // A pinned tab stands first in its group (Issue #258): behind the ones pinned before it.
         rig.core.mark_tab(&ia, Some(true), None).unwrap();
-        assert_eq!(rig.core.list_groups()[0].sessions, [ib.clone()]);
+        assert_eq!(rig.core.list_groups()[1].sessions, [ib.clone(), ia.clone()]);
+        rig.core.mark_tab(&ib, Some(false), None).unwrap();
+        assert_eq!(rig.core.list_groups()[1].sessions, [ia.clone(), ib.clone()]);
         assert_eq!(ids(&rig.list()), [ic.clone(), ia.clone(), ib.clone()]);
         // A renamed tab keeps what it has, and says so in its answer.
         let info = rig.core.rename(&ic, Some("kept".into())).unwrap();
@@ -6496,7 +6726,7 @@ mod tests {
         let wire = serde_json::to_value(&rig.list()[1]).unwrap();
         assert_eq!(wire["title"], "other");
         // (Behind it: the pin and the colour of the tab — BT-003 FR-77, FR-78.)
-        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other","pinned":false,"color":null}"#));
+        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other","pinned":false,"color":null,"group":"default"}"#));
     }
 
     // --- review hardening: counter, ids, worker release, backlog -------------
@@ -6505,13 +6735,13 @@ mod tests {
     fn a_huge_label_number_cannot_exhaust_the_counter() {
         let mut rig = rig();
         // u64::MAX as a client-supplied label: just a name.
-        rig.attach(AttachTarget::New { name: Some("shell-18446744073709551615".into()), profile: None, cwd_of: None });
-        rig.attach(AttachTarget::New { name: Some("shell-99999999999999999999999999".into()), profile: None, cwd_of: None });
+        rig.attach(AttachTarget::New { name: Some("shell-18446744073709551615".into()), profile: None, cwd_of: None, group: None });
+        rig.attach(AttachTarget::New { name: Some("shell-99999999999999999999999999".into()), profile: None, cwd_of: None, group: None });
         let c = rig.attach_new();
         let name = rig.list().into_iter().find(|s| s.id == c.session()).unwrap().name;
         assert_eq!(name, "shell-3");
         // A label inside the range is still adopted (restored shell-7 rule).
-        rig.attach(AttachTarget::New { name: Some("shell-40".into()), profile: None, cwd_of: None });
+        rig.attach(AttachTarget::New { name: Some("shell-40".into()), profile: None, cwd_of: None, group: None });
         let d = rig.attach_new();
         assert_eq!(rig.list().into_iter().find(|s| s.id == d.session()).unwrap().name, "shell-41");
     }
@@ -6521,8 +6751,8 @@ mod tests {
         let mut rig = rig();
         // 2^53 + 1 is beyond the adoption range (just a name); 2^53 is
         // adopted, which puts the counter right below the first label.
-        rig.attach(AttachTarget::New { name: Some("shell-9007199254740993".into()), profile: None, cwd_of: None });
-        rig.attach(AttachTarget::New { name: Some("shell-9007199254740992".into()), profile: None, cwd_of: None });
+        rig.attach(AttachTarget::New { name: Some("shell-9007199254740993".into()), profile: None, cwd_of: None, group: None });
+        rig.attach(AttachTarget::New { name: Some("shell-9007199254740992".into()), profile: None, cwd_of: None, group: None });
         let c = rig.attach_new();
         let d = rig.attach_new();
         let name = |rig: &mut Rig, id: String| rig.list().into_iter().find(|s| s.id == id).unwrap().name;
@@ -6667,7 +6897,7 @@ mod tests {
         let mut rig = p.started();
         let (tx, mut stalled) = client_channel_with_limit(8);
         let watch = tx.clone();
-        let attached = rig.core.attach(AttachTarget::New { name: None, profile: None, cwd_of: None }, tx).unwrap();
+        let attached = rig.core.attach(AttachTarget::New { name: None, profile: None, cwd_of: None, group: None }, tx).unwrap();
         rig.output(0, &[b'x'; 64]);
         rig.output(0, &[b'y'; 64]);
         assert!(watch.on_disk() > 0);
