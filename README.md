@@ -1,4 +1,63 @@
-# browser-terminal
+<h1 align="center">browser-terminal</h1>
+
+<p align="center"><strong>A local terminal for AI agents to run commands and read output in your browser.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/akiojin/browser-terminal/actions/workflows/ci.yml"><img alt="CI on develop" src="https://github.com/akiojin/browser-terminal/actions/workflows/ci.yml/badge.svg?branch=develop"></a>
+  <a href="https://github.com/akiojin/browser-terminal/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/akiojin/browser-terminal"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <a href="#quick-start"><img alt="Windows, macOS and Linux" src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-475569"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> ·
+  <a href="docs/images/session.gif">Watch Codex run tests (GIF)</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#agent-api-when-api_enabled--true">Agent API</a> ·
+  <a href="#why-this-exists-terminal-access-for-muse">Why Muse needed it</a>
+</p>
+
+[![PowerShell on Windows in browser-terminal. The Project and Website groups contain four sessions. The Tests tab shows a Git diff summary and passing unit tests.](docs/images/browser-terminal.png)](docs/images/session.gif)
+
+- **Browser control.** An agent can type commands and read the output as DOM text.
+- **Optional agent API.** Create sessions, run commands and fetch just the new output.
+- **Persistent sessions.** Name and group tabs. Close the browser and the shells keep running on the server.
+- **One Rust binary.** The server includes the page and runs real shells on Windows, macOS and Linux.
+
+## Quick start
+
+1. Download the binary for your OS from the [latest stable release](https://github.com/akiojin/browser-terminal/releases/latest).
+2. Rename it as shown below and run the commands in the download folder. Leave the server running.
+3. Open <http://127.0.0.1:17337/> on the same machine. Enter the token from [`config.toml`](#build-and-run) when prompted, then click **+** to start a shell.
+
+### Windows (PowerShell)
+
+Rename the file ending in `x86_64-pc-windows-msvc.exe` to `browser-terminal.exe`.
+
+```powershell
+.\browser-terminal.exe
+```
+
+### macOS
+
+Choose `aarch64-apple-darwin` for Apple silicon or `x86_64-apple-darwin` for Intel.
+Rename the file to `browser-terminal`.
+
+```sh
+chmod +x ./browser-terminal
+./browser-terminal
+```
+
+### Linux (x86-64)
+
+Rename the file ending in `x86_64-unknown-linux-gnu` to `browser-terminal`.
+
+```sh
+chmod +x ./browser-terminal
+./browser-terminal
+```
+
+## Features
 
 A tiny local web terminal: a small server runs real shells on PTYs and
 serves one web page, so you can operate those shells from a browser tab.
@@ -8,6 +67,12 @@ typing commands into a real terminal view and reading the output as real DOM
 text — on machines where the agent cannot operate the OS terminal app
 directly. Humans can of course use it as a plain browser terminal too.
 
+- Output is rendered as DOM text (not a canvas). ANSI colours are supported,
+  and the text itself stays in the DOM so it can be selected, searched and
+  read reliably.
+- Optional agent API (off by default): create sessions, inject commands, and
+  read back a plain-text (ANSI-stripped) transcript with incremental `seq`
+  offsets.
 - One self-contained program, written in Rust (`rust/`). Windows (ConPTY),
   macOS and Linux (POSIX pty). The page is compiled into the release build.
 - Several independent sessions, shown as tabs in the page. Sessions live on
@@ -28,15 +93,9 @@ directly. Humans can of course use it as a plain browser terminal too.
 - Sessions persist across server restarts: names, working directories and
   history are restored from `sessions.json` in the config directory, with a
   fresh shell per session.
-- Output is rendered as DOM text (not a canvas). ANSI colours are supported,
-  and the text itself stays in the DOM so it can be selected, searched and
-  read reliably.
 - The mouse reaches full-screen programs that ask for it (xterm mouse
   reports: clicks, drags, moves and the wheel), so what they draw can be
   clicked. Hold Shift to select text with the mouse instead.
-- Optional agent API (off by default): create sessions, inject commands, and
-  read back a plain-text (ANSI-stripped) transcript with incremental `seq`
-  offsets.
 
 What the product is to do is written in [specs/](specs/README.md); how the
 implementation does it, in [rust/README.md](rust/README.md). The first
