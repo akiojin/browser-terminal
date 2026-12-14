@@ -453,7 +453,15 @@ const UI_CHECKS = [
       assertEq(await page.evaluate(() => document.getElementById('ime').value), '', 'the IME textarea after the switch');
       await page.click('#termwrap');
       await type(page, 'echo AFTERSWITCH');
-      assert(await waitRows(page, (x) => x.includes('AFTERSWITCH')), 'typing works after the switch');
+      if (!await waitRows(page, (x) => x.includes('AFTERSWITCH'))) {
+        // (What the page was doing, for the one who reads the report.)
+        const state = await page.evaluate(() => ({
+          focus: document.activeElement ? document.activeElement.id || document.activeElement.className || document.activeElement.tagName : null,
+          guarded: inputGuarded(), session: sessionId, socket: ws ? ws.readyState : null, ime: document.getElementById('ime').value,
+        }));
+        const tail = (await rows(page)).filter((l) => l).slice(-6);
+        throw new CheckError(`typing works after the switch — the page: ${JSON.stringify(state)}; the last rows: ${JSON.stringify(tail)}`);
+      }
       assertEq([...await leaked('LEAKPROBE78'), ...await leaked('LEAKCOMP78')], [], 'lines holding the probe text');
       // Back to the second tab, where the next check goes on.
       await page.click(`#tabs .tab[data-id="${id2}"]`);
