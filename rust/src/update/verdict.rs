@@ -465,6 +465,18 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_candidate_gets_its_full_stability_window_after_ready() {
+        let mut t = trial();
+        let ready = T0 + TIMING.ready_within_ms;
+        let pass = t.judge_ready(&report(), ready).unwrap();
+        assert_eq!(t.settle(pass), Ok(Stage::Ready));
+        let stable = ready + TIMING.stable_after_ms;
+        assert_eq!(t.overdue(stable), None);
+        let pass = t.judge_stable(&report(), stable).unwrap().unwrap();
+        assert_eq!(t.settle(pass), Ok(Stage::Stable));
+    }
+
+    #[test]
     fn a_candidate_that_does_not_answer_in_time_has_failed() {
         let t = trial();
         assert_eq!(t.overdue(T0 + 20_000), None);

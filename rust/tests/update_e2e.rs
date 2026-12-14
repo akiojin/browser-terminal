@@ -1918,6 +1918,29 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
 
 // ========================================================== fault injection
 
+/// The CLI can itself be running in a shell ended by this update (#253).
+#[test]
+fn apply_survives_the_requesting_shell_disconnecting() {
+    let world = World::new();
+    let (host, before) = world.host_with_two_tabs(&[("BT_DEBUG_UPDATE_PAUSE_SAVED", "1")]);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let mut cli = TcpStream::connect(world.address()).unwrap();
+    let body = r#"{"mode":"now"}"#;
+    write!(cli, "POST /update/apply HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        world.address(), world.token, body.len()).unwrap();
+    wait_for("shell shutdown", Duration::from_secs(60), || host.output().contains("paused after final save"));
+    drop(cli);
+    let during = world.get("/sessions");
+    let status = world.get("/update/status").json().unwrap();
+    wait_for("handover despite disconnect", Duration::from_secs(20), || host.output().contains("handing over to v0.5.1"));
+    world.wait_serving("0.5.1");
+    world.wait_headline("updated to 0.5.1");
+    assert_eq!(world.sessions(), before);
+    assert_eq!(during.status, 503);
+    assert_eq!(during.json().unwrap()["updating"], true);
+    assert_eq!(status["latest"]["phase"], "quiescing");
+}
+
 /// Apply an update with the process that reaches `point` dying there.
 /// Returns the world, the host and the sessions as they were.
 fn update_dying_at(point: &str) -> (World, Host, Vec<(String, String, bool)>) {
@@ -2299,7 +2322,8 @@ candidate: {}",
 #[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
 fn the_page_keeps_its_tabs_across_an_update() {
     let world = World::with_shell(None);
-    let mut host = world.start_host(&[]);
+    // Hold the handover across a full five-second session list poll.
+    let mut host = world.start_host(&[("BT_DEBUG_UPDATE_PAUSE_SAVED", "1")]);
     world.wait_serving(OLD);
     world.releases.publish("0.5.1", Wrong::Nothing);
     page_across_an_update(&world, &[]);

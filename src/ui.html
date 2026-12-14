@@ -3387,6 +3387,11 @@ function loadSize(bytes) {
   if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
   return (n / (1024 * 1024)).toFixed(1) + " MB";
 }
+function updateRecovery(tray) {
+  return "Check the update stage and running version with bt update status. If stalled, " +
+    (tray ? "use Stop server then Start server in the tray."
+          : "press Ctrl+C in the server console, wait for it to exit, then run bt again.");
+}
 function loadingView(l, now) {
   if (!l) return { show: false };
   const at = LOAD_PHASES.indexOf(l.phase);
@@ -3399,6 +3404,7 @@ function loadingView(l, now) {
     // Shown at once: a failure is not something to wait out.
     view.title = l.error || "The session could not be loaded.";
     view.note = l.note || "";
+    if (l.wasUpdating) view.note = (view.note + " " + updateRecovery(l.tray)).trim();
     view.retry = true;
     return view;
   }
@@ -3419,7 +3425,9 @@ function loadingView(l, now) {
     view.note = "No progress for " + Math.floor(quiet / 1000) + " s — this may be stuck. It is still being waited for.";
   } else {
     const secs = Math.floor(Math.max(0, now - l.since) / 1000);
-    view.note = secs >= 1 ? secs + " s" : "";
+    view.note = l.updating && secs >= 120
+      ? secs + " s — Still waiting for the server. " + updateRecovery(l.tray)
+      : secs >= 1 ? secs + " s" : "";
   }
   return view;
 }
@@ -6697,6 +6705,7 @@ const loadNoteEl = document.getElementById("loadnote");
 const loadBarEl = document.getElementById("loadbar");
 const loadFillEl = document.getElementById("loadfill");
 const loadRetryEl = document.getElementById("loadretry");
+let serverHasTray = false;
 let load = null;
 let loadTick = null;      // repaints while a load is in hand: the time, the stall
 let loadEndTimer = null;  // takes a finished display down after LOAD_MIN_MS
@@ -6706,7 +6715,7 @@ function paintLoading() {
   // A piece of older history being loaded is said here too, when no
   // session is being loaded (the same note in the corner; BT-009 FR-14).
   const cur = load || (older && older.term === term && older.state !== "failed" ? older : null);
-  const v = load ? loadingView(load, now) : olderLoadView(cur, now);
+  const v = load ? loadingView({ ...load, tray: serverHasTray }, now) : olderLoadView(cur, now);
   if (!cur && loadTick) { clearInterval(loadTick); loadTick = null; }
   if (cur && !loadTick) loadTick = setInterval(paintLoading, 250);
   if (!v.show) {
@@ -6803,6 +6812,7 @@ function loadUpdating() {
   load.phase = "connect";
   load.open = false;
   load.updating = true;
+  load.wasUpdating = true; // Keep recovery instructions after the retry window expires.
   load.progressAt = performance.now();
   paintLoading();
 }
@@ -9521,6 +9531,7 @@ async function refreshSessions() {
       groupsOff ? null : fetchWithin("/groups" + authQuery()).catch(() => null),
     ]);
     if (res.status === 401) notLetIn();
+    if (res.ok || res.status === 503) serverHasTray = res.headers.get("x-bt-tray") === "1";
     if (!res.ok) return false;
     const list = await res.json();
     let groups = null;

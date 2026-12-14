@@ -179,7 +179,7 @@ pub async fn status(host: Option<&UpdateHost>) -> Value {
         let journal = Journal::open(&install, &stamp()).ok()?;
         let run = journal.latest()?;
         let headline = run.headline(now_ms());
-        Some(json!({ "run_id": run.run_id, "from": run.from_version, "to": run.to_version, "headline": headline.text, "level": format!("{:?}", headline.level) }))
+        Some(json!({ "run_id": run.run_id, "from": run.from_version, "to": run.to_version, "phase": run.phase, "headline": headline.text, "level": format!("{:?}", headline.level) }))
     })
     .await
     .ok()
@@ -475,6 +475,10 @@ async fn go(host: &UpdateHost, coordinator: &Coordinator, version: &str, staged:
             Ok((200, json!({ "state": "failed", "version": version, "error": FINAL_SAVE_FAILED })))
         }
         HandoverStep::Saved => {
+            if cfg!(debug_assertions) && std::env::var_os("BT_DEBUG_UPDATE_PAUSE_SAVED").is_some() {
+                println!("update: paused after final save and shell shutdown");
+                tokio::time::sleep(Duration::from_secs(6)).await;
+            }
             *host.staged.lock().unwrap() = None;
             let request = HandoverRequest { staged, run_id: run_id.clone(), to_version: version.clone() };
             if host.handover.send(request).await.is_err() {
