@@ -697,7 +697,7 @@ const RESTORE_CHECKS = [
       assert(clearAt >= 0, 'no screen clear after the first marker in the saved history');
       assert(fromMarker.indexOf('POST_RESTORE_CMD') > clearAt, 'the screen clear is not before era 2\'s output in the saved history');
       // Era 3, in the page.
-      const { context, page, errors } = await openPage(ctx.browser, ctx.s, id, { width: 900, height: 560 });
+      const { context, page, errors } = await openPage(ctx.browser, ctx.s, id, { width: 1140, height: 560 }); // (900 px of terminal beside the sidebar: the marker is one line)
       try {
         await sleep(5000);
         const lines = await ui.allLines(page);
