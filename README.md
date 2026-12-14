@@ -26,36 +26,62 @@
 
 ## Quick start
 
-1. Download the binary for your OS from the [latest stable release](https://github.com/akiojin/browser-terminal/releases/latest).
-2. Rename it as shown below and run the commands in the download folder. Leave the server running.
-3. Open <http://127.0.0.1:17337/> on the same machine. Enter the token from [`config.toml`](#build-and-run) when prompted, then click **+** to start a shell.
+### Let your AI set it up
 
-### Windows (PowerShell)
+Using an AI coding assistant such as Claude Code, Cursor, Codex or GitHub
+Copilot? Paste this into one that can use your local terminal and browser.
+
+```text
+Set up browser-terminal on this machine for me: https://github.com/akiojin/browser-terminal - follow docs/AI_SETUP.md in that repository.
+```
+
+Your assistant follows the [setup guide](docs/AI_SETUP.md) to install bt,
+start it in the background and enable start at login on Windows and macOS.
+It runs a command in a new session and gives you the local URL.
+
+### Or do it yourself
+
+Download the binary for your OS from the [latest stable release](https://github.com/akiojin/browser-terminal/releases/latest).
+Rename it as shown below and run the commands in the download folder.
+
+**Use `install` so you can close the terminal after setup.** It starts the
+server in the background and registers it at login on Windows and macOS.
+Linux has no built-in login registration. Running the binary without
+`install` keeps the server in that window. Closing it or pressing Ctrl+C
+stops the server and its shells.
+
+#### Windows (PowerShell)
 
 Rename the file ending in `x86_64-pc-windows-msvc.exe` to `browser-terminal.exe`.
 
 ```powershell
-.\browser-terminal.exe
+.\browser-terminal.exe install
 ```
 
-### macOS
+#### macOS
 
 Choose `aarch64-apple-darwin` for Apple silicon or `x86_64-apple-darwin` for Intel.
 Rename the file to `browser-terminal`.
 
 ```sh
 chmod +x ./browser-terminal
-./browser-terminal
+./browser-terminal install
 ```
 
-### Linux (x86-64)
+#### Linux (x86-64)
 
 Rename the file ending in `x86_64-unknown-linux-gnu` to `browser-terminal`.
 
 ```sh
 chmod +x ./browser-terminal
-./browser-terminal
+./browser-terminal install
 ```
+
+#### Open your first session
+
+Open <http://127.0.0.1:17337/> on the same machine. Enter the token from
+[`config.toml`](#build-and-run) when prompted, then click **+** and run
+`pwd` in PowerShell or a Unix shell to check that you get a directory back.
 
 ## Features
 
