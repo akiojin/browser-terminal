@@ -37,7 +37,17 @@ pub const MAX_USER_NAME_LENGTH: usize = 64;
 /// screen" ([`crate::scrollback::KEEP_SCREEN`], BT-003 FR-42): a
 /// full-screen program that was running when the shell ended leaves its
 /// last screen in the page's history instead of nothing (Issue #124).
-pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b7\x1b[r\x1b8";
+///
+/// After it, what a program asks the terminal to SEND is switched off
+/// (Issue #247): the program that asked is gone, and the fresh shell did
+/// not ask. Left on, mouse reports (`?1000` / `?1002` / `?1003`, in the
+/// encodings `?1005` / `?1006` / `?1015`) reached the new shell with every
+/// move of the pointer and were echoed as text; focus reports (`?1004`),
+/// application cursor keys (`?1`), the application keypad (`?66`) and
+/// bracketed paste (`?2004`) are the same kind of leftover. A cursor the
+/// program hid (`?25`) is shown again. A program started in the session
+/// afterwards sets what it needs itself.
+pub const RESTORE_BOUNDARY: &str = "\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b[?1;66;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25h\x1b7\x1b[r\x1b8";
 
 /// Appended to a restored session's scrollback.
 pub const RESTORE_MARKER_TEXT: &str =
@@ -505,6 +515,27 @@ mod tests {
         assert!(suffix[reset + 3..].starts_with("\x1b8\r\n\x1b[33m--- session restored"), "and put back right after it: {suffix:?}");
         // One prefix for both markers: only the text differs.
         assert_eq!(RESTORE_BOUNDARY, REOPEN_BOUNDARY);
+    }
+
+    #[test]
+    fn the_boundary_switches_off_what_a_dead_program_asked_the_terminal_to_send() {
+        // Issue #247: a past session whose program had asked for mouse
+        // reports was reopened, and every move of the pointer was typed
+        // into the new shell.
+        for suffix in [restore_suffix(b"done\r\n"), reopen_suffix(b"done\r\n")] {
+            let suffix = String::from_utf8(suffix).unwrap();
+            let left = suffix.find("\x1b[?1049l").expect("the alt screen is left") + "\x1b[?1049l".len();
+            let off = &suffix[left..];
+            let end = off.find('l').expect("one reset of private modes");
+            assert!(off.starts_with("\x1b[?"), "{suffix:?}");
+            let modes: Vec<&str> = off[3..end].split(';').collect();
+            for mode in ["1000", "1002", "1003", "1005", "1006", "1015", "1004", "2004", "1", "66"] {
+                assert!(modes.contains(&mode), "?{mode} is switched off: {suffix:?}");
+            }
+            // The server's reader of the history holds 64 bytes of parameters.
+            assert!(end - 3 < 64, "{suffix:?}");
+            assert!(off[end + 1..].starts_with("\x1b[?25h\x1b7\x1b[r\x1b8"), "the cursor is shown, and the rest is as it was: {suffix:?}");
+        }
     }
 
     /// The conformance harness checks the boundary byte for byte, and it

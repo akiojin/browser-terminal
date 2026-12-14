@@ -1490,7 +1490,7 @@ mod tests {
     /// what a program left unfinished, says "keep the screen", leaves the
     /// alt screen and writes its line.
     fn marker() -> Vec<u8> {
-        format!("\x07\x1b\\\x1b[?2026l{KEEP_SCREEN}\x1b[?1049l\x1b7\x1b[r\x1b8\r\n--- session restored ---\r\n").into_bytes()
+        format!("\x07\x1b\\\x1b[?2026l{KEEP_SCREEN}\x1b[?1049l\x1b[?1;66;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25h\x1b7\x1b[r\x1b8\r\n--- session restored ---\r\n").into_bytes()
     }
 
     /// BT-003 FR-42: a restored history that ends inside a full-screen

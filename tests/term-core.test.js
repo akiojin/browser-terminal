@@ -537,6 +537,35 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(JSON.stringify(got), JSON.stringify(want), "kept screen: nothing is lost on a small screen");
 }
 
+// What a dead program asked the terminal to send is off after the marker
+// (Issue #247): a past session whose program had asked for mouse reports
+// was reopened, and every move of the pointer was typed into the new
+// shell. The boundary is the server's (RESTORE_BOUNDARY in
+// rust/src/restore.rs).
+{
+  const boundary = "\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b[?1;66;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25h\x1b7\x1b[r\x1b8";
+  const marker = "\r\n\x1b[33m--- session reopened; the previous shell and its programs ended ---\x1b[0m\r\n";
+  const asked = "\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?1h\x1b[?66h\x1b[?25lTUI";
+  const t = new TermCore(80, 24);
+  t.feed("PS> app\r\n" + asked);
+  eq([...t.mouseModes].sort().join(" "), "1003 1006", "leftover modes: the program asked for mouse reports");
+  ok(t.focusReport && t.bracketedPaste && t.appCursor && t.appKeypad && !t.cursorVisible, "leftover modes: …and for the rest");
+  t.feed(boundary + marker + "PS> ");
+  eq(t.mouseModes.size, 0, "leftover modes: no mouse reports after the marker");
+  ok(!t.focusReport && !t.bracketedPaste && !t.appCursor && !t.appKeypad, "leftover modes: no focus reports, bracketed paste, application keys");
+  ok(t.cursorVisible, "leftover modes: the cursor is shown again");
+  ok(!t.altActive, "leftover modes: the alt screen is left, as before");
+  const lines = (t.scrollbackText() + "\n" + t.screenText()).split("\n").map((l) => l.trimEnd()).filter(Boolean);
+  eq(lines.slice(-3).join("|"), "TUI|--- session reopened; the previous shell and its programs ended ---|PS>", "leftover modes: the kept screen, the marker and the prompt are where they were");
+  // A program started afterwards is heard as before.
+  t.feed("\x1b[?1000h\x1b[?1006h");
+  eq([...t.mouseModes].sort().join(" "), "1000 1006", "leftover modes: a program that asks afterwards gets its reports");
+  // With the boundary it had, the modes stayed on.
+  const old = new TermCore(80, 24);
+  old.feed("PS> app\r\n" + asked + "\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b7\x1b[r\x1b8" + marker + "PS> ");
+  eq([...old.mouseModes].sort().join(" "), "1003 1006", "leftover modes: the boundary it had left them on");
+}
+
 // Reopened past session (Issue #72): the marker must land AFTER the
 // history's last line. The boundary resets the scroll region with
 // DECSTBM, which also homes the cursor; the reopen boundary wraps it in
