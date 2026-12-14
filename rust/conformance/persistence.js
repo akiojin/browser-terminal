@@ -98,9 +98,11 @@ const CHECKS = [
       // history — two-space JSON with a final newline. No `sessions.json`
       // was read, and none is written. `tab_order` (BT-003 FR-62, Issue
       // #168): the order of `sessions` is the order of the tabs.
-      assertEq(Object.keys(index), ['version', 'migrated_from', 'tab_order', 'sessions', 'past_sessions'], 'top-level keys of the index, in order');
+      assertEq(Object.keys(index), ['version', 'migrated_from', 'tab_order', 'groups', 'sessions', 'past_sessions'], 'top-level keys of the index, in order');
+      // The groups of the tabs (BT-003 FR-83, FR-85): the default group is always written.
+      assertEq(index.groups.map((g) => [g.id, g.name, g.color, g.collapsed, g.last_active]), [['default', 'General', 'grey', false, null]], 'the default group');
       assertEq([index.version, index.migrated_from, index.tab_order], [3, null, true], 'format version; no sessions.json was read; the order is the tabs\'');
-      assert(text.startsWith('{\n  "version": 3,\n  "migrated_from": null,\n  "tab_order": true,\n  "sessions": [\n    {\n      "id": "') && text.endsWith('\n}\n'),
+      assert(text.startsWith('{\n  "version": 3,\n  "migrated_from": null,\n  "tab_order": true,\n  "groups": [\n    {\n      "id": "default",') && text.endsWith('\n}\n'),
         `layout: ${JSON.stringify(text.slice(0, 80))} … ${JSON.stringify(text.slice(-8))}`);
       for (const r of index.sessions) assertEq(Object.keys(r), INDEX_KEYS, 'record keys of the index, in order');
       assertEq(index.sessions.map((r) => r.history.file), [`open-${ctx.a}.log`], 'the history file of the open tab');

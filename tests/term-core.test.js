@@ -2864,8 +2864,11 @@ else {
   eq([key("T", "KeyT", { altKey: true }), key("T", "KeyT", { shiftKey: true }), key("ArrowLeft", "ArrowLeft", { altKey: true }),
       key("ArrowRight", "ArrowRight", { shiftKey: true }), key("ArrowLeft", "ArrowLeft", { ctrlKey: true, shiftKey: true }),
       key("T", "KeyT", { altKey: true, shiftKey: true, ctrlKey: true }), key("ArrowLeft", "ArrowLeft", { altKey: true, shiftKey: true, metaKey: true }),
-      key("ArrowUp", "ArrowUp", AS), key("R", "KeyR", AS), key("Alt", "AltLeft", AS)].map(String).join(","),
+      key("ArrowUp", "ArrowUp", { altKey: true }), key("R", "KeyR", AS), key("Alt", "AltLeft", AS)].map(String).join(","),
      "null,null,null,null,null,null,null,null,null,null", "tab keys: no other key or set of modifiers is one");
+  // The groups, and the sidebar (Issue #258).
+  eq([key("ArrowUp", "ArrowUp", AS), key("ArrowDown", "ArrowDown", AS), key("B", "KeyB", AS), key("b", "KeyB", AS)].join(","),
+     "prevgroup,nextgroup,sidebar,sidebar", "tab keys: Alt+Shift+Up and Down go to the group before and after; Alt+Shift+B shows or hides the sidebar");
   // Which tab is the one before / after, going round.
   eq([tabKeyTarget(["a", "b", "c"], "b", 1), tabKeyTarget(["a", "b", "c"], "c", 1), tabKeyTarget(["a", "b", "c"], "a", -1), tabKeyTarget(["a", "b", "c"], "b", -1)].join(","),
      "c,a,c,a", "tab keys: the next and the one before, round the ends");
@@ -3614,7 +3617,7 @@ else {
     eq([act(ev("F", "KeyF", C)), act(ev("f", "KeyF", { metaKey: true, shiftKey: true })), act(ev("PageUp", "PageUp", { shiftKey: true })), act(ev("PageDown", "PageDown", { shiftKey: true })), act(ev("ArrowUp", "ArrowUp", C)), act(ev("ArrowDown", "ArrowDown", C)), act(ev("C", "KeyC", C)), act(ev("V", "KeyV", C)), act(ev("v", "KeyV", { metaKey: true, shiftKey: true }))].join(","),
       "search,search,pageup,pagedown,promptup,promptdown,copy,paste,paste", "keys: the search, the view, the prompts, copy and paste");
     eq([act(ev("t", "KeyT", { altKey: true })), act(ev("T", "KeyT", { altKey: true, shiftKey: true, ctrlKey: true })), act(ev("f", "KeyF", { ctrlKey: true })), act(ev("PageUp", "PageUp", {})), act(ev("a", "KeyA", {}))].join(","), ",,,,", "keys: other keys do nothing of the page's");
-    eq(k.KEY_ACTIONS.map((a) => a.id).join(","), "new,prev,next,find,pane,search,pageup,pagedown,promptup,promptdown,copy,paste", "keys: the actions, in the order they are listed");
+    eq(k.KEY_ACTIONS.map((a) => a.id).join(","), "new,prev,next,prevgroup,nextgroup,sidebar,find,pane,search,pageup,pagedown,promptup,promptdown,copy,paste", "keys: the actions, in the order they are listed");
     // tabKeyAction is what it was (the keys for the tabs alone), and follows a change.
     eq([k.tabKeyAction(ev("T", "KeyT", A)), k.tabKeyAction(ev("F", "KeyF", C)), k.tabKeyAction(ev("PageUp", "PageUp", { shiftKey: true }))].join(","), "new,,", "keys: tabKeyAction answers for the tabs' keys only");
     // What may be a key of the page.
@@ -3697,6 +3700,94 @@ else {
     // The tooltip says a tab is pinned.
     const tip = p.sessionTabTip({ id: "a", name: "shell-1", user_name: null, alive: true, pinned: true });
     eq([/ — pinned$/.test(tip), / — pinned/.test(p.sessionTabTip({ id: "a", name: "shell-1", user_name: null, alive: true, pinned: false }))], [true, false], "the tooltip of a pinned tab");
+  }
+}
+
+// --- the groups in the sidebar (Issue #258; BT-009 FR-46 to FR-49) ----------
+{
+  const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
+  let h = null;
+  try {
+    h = new Function(html.slice(hBegin, hEnd) + "\nreturn { DEFAULT_GROUP_ID, groupsShown, groupsPlain, sideRows, groupLanding, tabAfterCloseIn, groupKeyTarget, rowTidy, rowWithMove, rowWithGroupMove, sideDropTab, groupExited, sideWidthFrom, sideOpenFrom };")();
+  } catch (e) { failures++; console.log("FAIL: the helpers for the sidebar are not there: " + e.message); }
+  if (h) {
+    const g = (id, sessions, more) => Object.assign({ id, name: id.toUpperCase(), color: "blue", collapsed: false, sessions, last_active: null }, more || {});
+    const S = (...ids) => ids.map((id) => ({ id, alive: true }));
+    const text = (rows) => rows.map((r) => (r.id ? r.id : "[" + r.group + "]")).join(" ");
+    eq(h.DEFAULT_GROUP_ID, "default", "sidebar: the id of the default group");
+
+    // Which groups have a heading: all of them, but the default group while it is empty.
+    const two = [g("default", ["a"]), g("x", ["b", "c"])];
+    eq(h.groupsShown(two).map((x) => x.id).join(","), "default,x", "sidebar: every group with sessions has a heading");
+    eq(h.groupsShown([g("default", []), g("x", ["b"]), g("y", [])]).map((x) => x.id).join(","), "x,y", "sidebar: the default group has none while it is empty; an empty group of another kind has one");
+    // One group to show: no heading — a plain list.
+    eq([h.groupsPlain([g("default", ["a", "b"])]), h.groupsPlain([g("default", []), g("x", ["a"])]), h.groupsPlain(two), h.groupsPlain([]), h.groupsPlain([g("default", []), g("x", [])]), h.groupsPlain([g("default", [])])].join(","),
+       "true,true,false,true,false,true", "sidebar: one group with sessions is a plain list; an empty group that is the only one keeps its heading (it is deleted from there)");
+
+    // The rows: a heading, then the group's sessions.
+    eq(text(h.sideRows(S("a", "b", "c"), two, "a")), "[default] a [x] b c", "sidebar: the rows of two groups");
+    eq(text(h.sideRows(S("a", "b"), [g("default", ["a", "b"])], "a")), "a b", "sidebar: one group: its sessions, and no heading");
+    eq(text(h.sideRows(S("a", "b", "c"), [g("default", ["a"]), g("x", ["b", "c"], { collapsed: true }), g("y", [])], "a")), "[default] a [x] [y]", "sidebar: a folded group is its heading; an empty group has one too");
+    eq(text(h.sideRows(S("a", "b", "c"), [g("default", ["a"]), g("x", ["b", "c"], { collapsed: true })], "c")), "[default] a [x] c", "sidebar: the session on show stays visible in a folded group");
+    eq(text(h.sideRows(S("a", "b"), [g("default", ["a", "b"], { collapsed: true })], null)), "a b", "sidebar: a plain list is never folded away");
+    eq(text(h.sideRows(S("a", "b", "c"), [g("default", ["a", "gone"]), g("x", ["b"])], "a")), "[default] a [x] b c", "sidebar: a session the groups do not name yet is listed last; one that is gone is not listed");
+    eq(text(h.sideRows(S("a", "b"), [], "a")), "a b", "sidebar: a server without groups: the sessions");
+    // While a group is named, the headings are there whatever the list.
+    eq(text(h.sideRows(S("a"), [g("default", []), g("x", ["a"])], "a", true)), "[x] a", "sidebar: the only group has its heading while it is named");
+    // A server from before the default group: its groups keep their headings, and fold; the tabs of no group come after.
+    eq(h.groupsPlain([g("x", ["a", "b"])]), false, "sidebar: the one group of an older server is not a plain list");
+    eq(text(h.sideRows(S("a", "b", "c"), [g("x", ["a", "b"], { collapsed: true })], "c")), "[x] c", "sidebar: an older server's folded group is folded");
+    eq(h.sideRows(S("a"), two, "a").filter((r) => r.id).map((r) => r.group).join(","), "default", "sidebar: a row says its group");
+
+    // Where a page lands in a group: the session looked at last, else the first.
+    eq([h.groupLanding(g("x", ["a", "b"], { last_active: "b" })), h.groupLanding(g("x", ["a", "b"])), h.groupLanding(g("x", ["a", "b"], { last_active: "gone" })), h.groupLanding(g("x", [])), h.groupLanding(null)].map(String).join(","),
+       "b,a,a,null,null", "sidebar: the landing of a group");
+
+    // After a close: the next one in the group, else the one before; the group empty: the group used last.
+    const three = [g("default", ["a", "b", "c"]), g("x", ["d"], { last_active: "d" }), g("y", ["e", "f"], { last_active: "f" }), g("z", [])];
+    eq([h.tabAfterCloseIn(three, "a", []), h.tabAfterCloseIn(three, "c", []), h.tabAfterCloseIn(three, "b", ["y"])].join(","), "b,b,c", "close: the next session of the group, else the one before it");
+    eq([h.tabAfterCloseIn(three, "d", ["x", "y", "default"]), h.tabAfterCloseIn(three, "d", ["z", "gone"]), h.tabAfterCloseIn(three, "d", [])].join(","), "f,a,a",
+       "close: the last session of a group: the group used last that has sessions, where it was left; none: the first group that has any");
+    eq([h.tabAfterCloseIn([g("default", ["a"]), g("x", [])], "a", ["x"]), h.tabAfterCloseIn([], "a", []), h.tabAfterCloseIn(three, "nope", ["y"])].map(String).join(","), "null,null,f",
+       "close: the last session of all: none; a session of no group: the group used last");
+
+    // The key for the next group, and the one before.
+    eq([h.groupKeyTarget(three, "default", 1), h.groupKeyTarget(three, "x", 1), h.groupKeyTarget(three, "y", 1), h.groupKeyTarget(three, "default", -1), h.groupKeyTarget(three, "y", -1)].join(","),
+       "d,f,a,f,d", "group keys: round the groups that have sessions, landing where each was left");
+    eq([h.groupKeyTarget([g("default", ["a"]), g("x", [])], "default", 1), h.groupKeyTarget([], null, 1), h.groupKeyTarget(three, null, 1), h.groupKeyTarget(three, "z", -1)].map(String).join(","),
+       "null,null,a,f", "group keys: nowhere to go with one group; from no group, the first or the last");
+
+    // The row as the server will have it: after a move, pinned first in each group.
+    const list = [{ id: "a", pinned: true }, { id: "b" }, { id: "c" }, { id: "d" }, { id: "e", pinned: true }];
+    const row = [g("default", ["a", "b", "c"]), g("x", ["e", "d"])];
+    const said = (r) => (r ? r.groups.map((x) => x.id + ":" + x.sessions.join("")).join(" ") + " | " + r.sessions.map((s) => s.id).join("") : "null");
+    eq(said(h.rowWithMove(list, row, "c", "b", "default")), "default:acb x:ed | acbed", "move: within its group");
+    eq(said(h.rowWithMove(list, row, "b", null, "x")), "default:ac x:edb | acedb", "move: to the end of another group");
+    eq(said(h.rowWithMove(list, row, "b", "e", "x")), "default:ac x:ebd | acebd", "move: not in front of a pinned session");
+    eq(said(h.rowWithMove(list, row, "a", null, "x")), "default:bc x:ead | bcead", "move: a pinned session is behind the pinned ones of its new group");
+    eq(said(h.rowWithMove(list, row, "b", "b", "default")), "default:abc x:ed | abced", "move: in front of itself is where it is");
+    eq([said(h.rowWithMove(list, row, "b", "d", "default")), said(h.rowWithMove(list, row, "b", null, "nope")), said(h.rowWithMove(list, row, "nope", null, "x"))].join(","), "null,null,null", "move: a place that is not in the group, a group or a session that is not there");
+    eq(said(h.rowWithGroupMove(list, row, "x", "default")), "x:ed default:abc | edabc", "move: a group in front of another");
+    eq(said(h.rowWithGroupMove(list, row, "default", null)), "x:ed default:abc | edabc", "move: a group to the end");
+    eq([said(h.rowWithGroupMove(list, row, "x", "nope")), said(h.rowWithGroupMove(list, row, "nope", null))].join(","), "null,null", "move: a group that is not there");
+    eq(said(h.rowTidy([{ id: "n" }].concat(list), row)), "default:abc x:ed | abcedn", "a session no group names yet is last");
+
+    // Where a dragged session is dropped: `at` is the first row whose middle is below the pointer.
+    const rows = h.sideRows(S("a", "b", "c", "d"), [g("default", ["a", "b"]), g("x", ["c"], { collapsed: true }), g("y", ["d"]), g("z", [])], "a");
+    eq(text(rows), "[default] a b [x] [y] d [z]", "(the rows of the drops)");
+    const drop = (at) => { const p = h.sideDropTab(rows, at, [g("default", ["a", "b"]), g("x", ["c"]), g("y", ["d"]), g("z", [])]); return p.into + "<" + p.before; };
+    eq([drop(0), drop(1), drop(2), drop(3), drop(4), drop(5), drop(6), drop(7)].join(" "),
+       "default<a default<a default<b default<null x<null y<d y<null z<null",
+       "drop: in front of a session is into its group; on a heading is behind the group above (a folded or an empty one too); above everything is the first place");
+
+    // What a folded group says of its sessions.
+    eq(h.groupExited(g("x", ["a", "b", "c", "gone"]), [{ id: "a", alive: false }, { id: "b", alive: true }, { id: "c", alive: false }]), 2, "sidebar: how many sessions of a group have ended");
+
+    // The sidebar's width, and whether it is shown.
+    eq([h.sideWidthFrom(null, 1100), h.sideWidthFrom("300", 1100), h.sideWidthFrom("50", 1100), h.sideWidthFrom("900", 1100), h.sideWidthFrom("x", 1100), h.sideWidthFrom("400", 500)].join(","),
+       "240,300,160,480,240,250", "sidebar: its width is the stored one, no narrower than 160 and no wider than 480 or half the window");
+    eq([h.sideOpenFrom(null, 1100), h.sideOpenFrom("hidden", 1100), h.sideOpenFrom("shown", 1100), h.sideOpenFrom(null, 600), h.sideOpenFrom("shown", 600)].join(","),
+       "true,false,true,false,false", "sidebar: shown unless it was hidden; in a narrow window it starts hidden");
   }
 }
 

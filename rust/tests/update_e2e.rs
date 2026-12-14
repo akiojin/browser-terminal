@@ -1231,9 +1231,10 @@ fn the_order_of_the_tabs_is_kept_across_an_update() {
     assert_eq!(world.tab_order(), [build, third, logs]);
 }
 
-/// Issue #169, BT-003 FR-66: the groups of tabs — who is in them, their
-/// names, colours and folding, and where they stand — are what they were
-/// after an update, and grouping starts no shell.
+/// Issues #169, #258; BT-003 FR-66, FR-84: the groups of tabs — who is in
+/// them, their names, colours and folding, where they stand, and the tab
+/// of each that was looked at last — are what they were after an update,
+/// and grouping starts no shell.
 #[test]
 fn the_groups_of_tabs_are_kept_across_an_update() {
     let world = World::new();
@@ -1250,7 +1251,14 @@ fn the_groups_of_tabs_are_kept_across_an_update() {
     assert_eq!(folded.status, 200, "{}", String::from_utf8_lossy(&folded.body));
     let moved = world.post(&format!("/groups/{group}/move"), json!({ "before": null }));
     assert_eq!(moved.status, 200, "{}", String::from_utf8_lossy(&moved.body));
-    let groups = json!([{ "id": group, "name": "work", "color": "pink", "collapsed": true, "sessions": [build, third] }]);
+    // (The tab a person chose in a page: its group remembers it.)
+    let chosen = world.post(&format!("/sessions/{third}/active"), json!({}));
+    assert_eq!(chosen.status, 200, "{}", String::from_utf8_lossy(&chosen.body));
+    // Every tab is in a group: the one left over is in the default group.
+    let groups = json!([
+        { "id": "default", "name": "General", "color": "grey", "collapsed": false, "sessions": [logs], "last_active": null },
+        { "id": group, "name": "work", "color": "pink", "collapsed": true, "sessions": [build, third], "last_active": third },
+    ]);
     let order = [logs.clone(), build.clone(), third.clone()];
     assert_eq!(world.get("/groups").json().unwrap(), groups);
     assert_eq!(world.tab_order(), order);
@@ -1265,10 +1273,13 @@ fn the_groups_of_tabs_are_kept_across_an_update() {
     assert_eq!(world.get("/groups").json().unwrap(), groups, "{}", world.trial_log());
     assert_eq!(world.tab_order(), order);
     assert_eq!(world.shell_starts(), 6);
-    // And the new version takes the group apart: its tabs stay.
+    // And the new version deletes the group: its tabs stay, in the default group.
     let apart = world.request("DELETE", &format!("/groups/{group}"), None).unwrap();
     assert_eq!(apart.status, 200, "{}", String::from_utf8_lossy(&apart.body));
-    assert_eq!(world.get("/groups").json().unwrap(), json!([]));
+    assert_eq!(
+        world.get("/groups").json().unwrap(),
+        json!([{ "id": "default", "name": "General", "color": "grey", "collapsed": false, "sessions": [logs, build, third], "last_active": null }])
+    );
     assert_eq!(world.tab_order(), order);
 }
 

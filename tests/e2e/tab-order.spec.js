@@ -101,11 +101,11 @@ async function open(page, id, count) {
   await expect(page.locator("#connection")).toHaveText(/^connected/);
 }
 
-// Where to put the pointer to drop in front of the tab `id` (just right
-// of its left edge), or behind it (`after`: just left of its right edge).
+// Where to put the pointer to drop in front of the tab `id` (just below
+// its upper edge), or behind it (`after`: just above its lower edge).
 async function spot(page, id, after) {
   const box = await tab(page, id).boundingBox();
-  return { x: after ? box.x + box.width - 4 : box.x + 4, y: box.y + box.height / 2 };
+  return { x: box.x + box.width / 2, y: after ? box.y + box.height - 4 : box.y + 4 };
 }
 
 // Press on the middle of the tab `id` and move to `to`, without letting go.
@@ -114,7 +114,7 @@ async function dragTo(page, id, to) {
   const from = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   await page.mouse.move(from.x, from.y);
   await page.mouse.down();
-  await page.mouse.move(from.x + (to.x > from.x ? 10 : -10), from.y, { steps: 2 });
+  await page.mouse.move(from.x, from.y + (to.y > from.y ? 10 : -10), { steps: 2 });
   await page.mouse.move(to.x, to.y, { steps: 8 });
 }
 
@@ -144,7 +144,7 @@ test("a tab dragged along the row stays where it was dropped: in the page, on th
   await expect(mark).toBeVisible();
   await expect(tab(page, c)).toHaveClass(/moving/);
   const [markBox, firstBox] = [await mark.boundingBox(), await tab(page, a).boundingBox()];
-  expect(Math.abs(markBox.x + markBox.width / 2 - firstBox.x), "the mark is at the front edge of the first tab").toBeLessThanOrEqual(4);
+  expect(Math.abs(markBox.y + markBox.height / 2 - firstBox.y), "the mark is at the upper edge of the first tab").toBeLessThanOrEqual(4);
   expect(await pageOrder(page)).toEqual([a, b, c]);
   await page.screenshot({ path: test.info().outputPath("dragging.png") });
   await page.mouse.up();
@@ -307,8 +307,10 @@ test("a move the server refuses is not shown as done", async ({ page }) => {
 });
 
 test("on a server that moves no tabs, a drag is tried once and the tabs are not dragged after it", async ({ page }) => {
-  // (A server from before BT-003 FR-60: it has no such route, and says 404.)
+  // (A server from before BT-003 FR-60: it has no such route, and says 404 —
+  // and it has no groups either.)
   const [a, b, c] = await make(3);
+  await page.route("**/groups*", (route) => route.fulfill({ status: 404, body: "" }));
   await open(page, a, 3);
   const asked = moves(page);
   await page.route("**/sessions/*/move*", (route) => route.fulfill({ status: 404, body: "" }));
@@ -326,20 +328,20 @@ test("on a server that moves no tabs, a drag is tried once and the tabs are not 
   await expect(page.locator("#errtext")).toHaveText("");
 });
 
-test("a row too long for the page scrolls under the drag", async ({ page }) => {
+test("a list too long for the page scrolls under the drag", async ({ page }) => {
   test.setTimeout(120000);
-  await page.setViewportSize({ width: 620, height: 600 });
+  await page.setViewportSize({ width: 900, height: 280 });
   const ids = await make(12);
   await open(page, ids[0], 12);
   const strip = page.locator("#tabs");
-  const scroll = () => strip.evaluate((el) => ({ left: el.scrollLeft, max: el.scrollWidth - el.clientWidth }));
+  const scroll = () => strip.evaluate((el) => ({ left: el.scrollTop, max: el.scrollHeight - el.clientHeight }));
   expect((await scroll()).max, "the tabs do not fit").toBeGreaterThan(100);
   expect((await scroll()).left).toBe(0);
 
-  // The first tab, held at the right end of the row: the row scrolls to
+  // The first tab, held at the lower end of the list: the list scrolls to
   // its end, and the tab is dropped behind the last one.
   const stripBox = await strip.boundingBox();
-  await dragTo(page, ids[0], { x: stripBox.x + stripBox.width - 6, y: stripBox.y + stripBox.height / 2 });
+  await dragTo(page, ids[0], { x: stripBox.x + stripBox.width / 2, y: stripBox.y + stripBox.height - 6 });
   await expect.poll(async () => { const s = await scroll(); return s.max - s.left; }, { timeout: 15000 }).toBeLessThanOrEqual(1);
   await expect(page.locator("#tabmark")).toBeVisible();
   await page.mouse.up();
@@ -347,9 +349,9 @@ test("a row too long for the page scrolls under the drag", async ({ page }) => {
   await expect.poll(serverOrder).toEqual(moved);
   await expect.poll(() => pageOrder(page)).toEqual(moved);
 
-  // And back: the last tab, held at the left end.
+  // And back: the last tab, held at the upper end.
   await tab(page, ids[0]).scrollIntoViewIfNeeded();
-  await dragTo(page, ids[0], { x: stripBox.x + 6, y: stripBox.y + stripBox.height / 2 });
+  await dragTo(page, ids[0], { x: stripBox.x + stripBox.width / 2, y: stripBox.y + 6 });
   await expect.poll(async () => (await scroll()).left, { timeout: 15000 }).toBeLessThanOrEqual(1);
   await page.mouse.up();
   await expect.poll(serverOrder).toEqual(ids);
@@ -373,7 +375,7 @@ test("the keyboard moves the focused tab", async ({ page }) => {
   const [a, b, c] = await make(3);
   await open(page, a, 3);
   await tab(page, a).focus();
-  await page.keyboard.press("Control+Shift+ArrowRight");
+  await page.keyboard.press("Control+Shift+ArrowDown");
   await expect.poll(serverOrder).toEqual([b, a, c]);
   await expect.poll(() => pageOrder(page)).toEqual([b, a, c]);
   // The focus went with the tab: again, to the end; further does nothing.
@@ -386,7 +388,7 @@ test("the keyboard moves the focused tab", async ({ page }) => {
   await expect.poll(serverOrder).toEqual([b, a, c]);
   await expect(tab(page, a)).toBeFocused();
   // The arrows alone still only move the focus.
-  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowUp");
   await expect(tab(page, b)).toBeFocused();
   expect(await serverOrder()).toEqual([b, a, c]);
 });

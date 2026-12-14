@@ -211,7 +211,7 @@ test("the screens of several tabs stay apart through repeated switches", async (
   }
 });
 
-test("the tabs look like tabs: the active one is raised, the others are sunk", async ({ page }) => {
+test("the tabs are rows of the sidebar: the one on show stands out, and the sidebar is left of the terminal", async ({ page }) => {
   await open(page);
   await openSecond(page, 1);
   await openSecond(page, 2);
@@ -219,94 +219,46 @@ test("the tabs look like tabs: the active one is raised, the others are sunk", a
     const rgb = (c) => (c.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
     const light = (c) => { const [r, g, b] = rgb(c); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
     const css = (el) => getComputedStyle(el);
+    const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; };
     const active = document.querySelector("#tabs .tab.active");
     const other = document.querySelector("#tabs .tab:not(.active)");
-    const row = document.querySelector(".hrow.tabrow");
-    const actions = document.querySelector("#actions");
     return {
-      activeBg: css(active).backgroundColor,
-      panelBg: css(document.querySelector("header")).backgroundColor,
-      actionTop: actions.getBoundingClientRect().top,
-      rowLight: light(css(row).backgroundColor),
-      otherLight: light(css(other).backgroundColor),
+      tabs: Array.from(document.querySelectorAll("#tabs .tab")).map(box),
+      side: box(document.getElementById("sidebar")),
+      header: box(document.querySelector("header")),
+      term: box(document.getElementById("termwrap")),
+      inHeader: !!document.querySelector("header #tabs"),
+      sideLight: light(css(document.getElementById("sidebar")).backgroundColor),
       activeLight: light(css(active).backgroundColor),
-      activeBottom: active.getBoundingClientRect().bottom,
-      otherBottom: other.getBoundingClientRect().bottom,
-      rowBottom: row.getBoundingClientRect().bottom,
-      rowTop: row.getBoundingClientRect().top,
-      activeBorderBottom: css(active).borderBottomWidth,
-      activeRadius: [css(active).borderTopLeftRadius, css(active).borderBottomLeftRadius],
+      otherBg: css(other).backgroundColor,
       otherShadow: css(other).boxShadow,
       activeShadow: css(active).boxShadow,
+      orientation: document.getElementById("tabs").getAttribute("aria-orientation"),
     };
   });
-  // Tabs and actions share a row. The active tab uses the panel colour.
-  expect(look.activeBg).toBe(look.panelBg);
-  expect(look.actionTop).toBeGreaterThanOrEqual(look.rowTop);
-  expect(look.activeBorderBottom).toBe("0px");
-  expect(Math.abs(look.activeBottom - look.rowBottom)).toBeLessThan(0.6);
-  expect(look.actionTop).toBeLessThan(look.rowBottom);
-  // A tab, not a button: round at the top only.
-  expect(parseFloat(look.activeRadius[0])).toBeGreaterThan(0);
-  expect(parseFloat(look.activeRadius[1])).toBe(0);
-  // The others stand on the same line, darker than the row they sit in
-  // and darker than the active one, with the row's line kept along their foot.
-  expect(Math.abs(look.otherBottom - look.rowBottom)).toBeLessThan(0.6);
-  expect(look.otherLight).toBeLessThan(look.rowLight);
-  expect(look.otherLight).toBeLessThan(look.activeLight);
-  expect(look.otherShadow).toContain("inset");
+  // The sidebar: under the header, left of the terminal, down to the foot of the window.
+  expect(look.inHeader).toBe(false);
+  expect(look.side.left).toBe(0);
+  expect(Math.abs(look.side.top - look.header.bottom)).toBeLessThan(1.5);
+  expect(Math.abs(look.side.right - look.term.left)).toBeLessThan(1.5);
+  expect(look.header.left, "the header is as wide as the window").toBe(0);
+  // One tab under the other, each as wide as the list.
+  expect(look.orientation).toBe("vertical");
+  expect(look.tabs).toHaveLength(3);
+  for (let i = 1; i < look.tabs.length; i++) {
+    expect(look.tabs[i].top).toBeGreaterThanOrEqual(look.tabs[i - 1].bottom);
+    expect(look.tabs[i].left).toBe(look.tabs[0].left);
+    expect(look.tabs[i].right).toBe(look.tabs[0].right);
+  }
+  expect(look.tabs[0].left).toBeGreaterThan(look.side.left);
+  expect(look.tabs[0].right).toBeLessThan(look.side.right);
+  // The one on show stands out from the sidebar; the others lie flat in it.
+  expect(look.activeLight).not.toBe(look.sideLight);
+  expect(look.otherBg).toBe("rgba(0, 0, 0, 0)");
+  expect(look.activeShadow).toContain("inset");
   expect(look.otherShadow).not.toBe(look.activeShadow);
   await page.screenshot({ path: test.info().outputPath("tabs.png") });
-  await page.locator("header").screenshot({ path: test.info().outputPath("tabs-header.png") });
-});
-
-test("a double-click on the active tab renames the session in the tab itself", async ({ page }) => {
-  await open(page);
-  await openSecond(page, 1);
-  const active = page.locator("#tabs .tab.active");
-  const input = page.locator("#renameinput");
-  await expect(input).toBeHidden();
-
-  // A click on a tab that is not the active one switches, and renames nothing.
-  await page.locator("#tabs .tab:not(.active)").click();
-  await expect(input).toBeHidden();
-  await expect(page.locator("#tabs .tab").first()).toHaveClass(/active/);
-
-  await active.click();
-  await expect(input).toBeHidden();
-  // A double-click on the active tab: the input is in that tab, in place of the name.
-  await active.dblclick();
-  await expect(active.locator("#renameinput")).toBeVisible();
-  await expect(input).toBeFocused();
-  await expect(page.locator("#tabs .tab")).toHaveCount(2);
-  await page.screenshot({ path: test.info().outputPath("rename-in-tab.png") });
-  await page.keyboard.type("build box");
-  await page.keyboard.press("Enter");
-  await expect(input).toBeHidden();
-  await expect(active.locator(".tname")).toContainText("build box");
-  const id = await active.getAttribute("data-id");
-  expect((await sessions()).find((s) => s.id === id).user_name).toBe("build box");
-  // The keyboard is back in the terminal.
-  await expect(page.locator("#ime")).toBeFocused();
-
-  // Escape leaves the name as it was.
-  await active.dblclick();
-  await expect(input).toBeFocused();
-  await page.keyboard.type("thrown away");
-  await page.keyboard.press("Escape");
-  await expect(input).toBeHidden();
-  await expect(active.locator(".tname")).toContainText("build box");
-  expect((await sessions()).find((s) => s.id === id).user_name).toBe("build box");
-
-  // F2 on the active tab opens the same input; an empty name clears it.
-  await active.focus();
-  await page.keyboard.press("F2");
-  await expect(active.locator("#renameinput")).toBeVisible();
-  await page.keyboard.press("Control+A");
-  await page.keyboard.press("Delete");
-  await page.keyboard.press("Enter");
-  await expect(input).toBeHidden();
-  expect((await sessions()).find((s) => s.id === id).user_name).toBeNull();
+  await page.locator("#sidebar").screenshot({ path: test.info().outputPath("tabs-sidebar.png") });
 });
 
 // Issue #108: seats are called by their shell number, so the number the
@@ -377,24 +329,26 @@ test("there is no Rename button: the name is changed in the tab", async ({ page 
   expect(await page.locator("header").innerText()).not.toMatch(/Rename/);
 });
 
-test("the header folds actions in order and remembers a drag across reloads", async ({ page }) => {
+test("the header folds its actions in order as the window narrows", async ({ page }) => {
   await open(page);
   await expect(page.locator("#dot, #machine, #cwd, #chip")).toHaveCount(0);
-  await expect(page.locator(".tabrow > :first-child")).toHaveId("tabs");
+  // The button of the sidebar first, then +; the tabs are not in the header.
+  await expect(page.locator(".tabrow > :first-child")).toHaveId("sidetoggle");
+  await expect(page.locator("header #tabs, #headersep, #overflow")).toHaveCount(0);
   await expect(page.locator("#actions #past")).toHaveCount(0);
   const ids = ["split", "find", "alltabs", "paste", "settings"];
   const visible = () => page.locator("#actions button:visible").evaluateAll(bs => bs.map(b => b.id).sort());
-  for (const id of [...ids, "more"]) {
+  for (const id of [...ids, "more", "sidetoggle"]) {
     const button = page.locator("#" + id);
     await expect(button.locator("svg")).toBeVisible();
     await expect(button).toHaveAttribute("aria-label", /.+/);
     await expect(button).toHaveAttribute("title", /.+/);
   }
   for (let i = 0; i <= ids.length; i++) {
-    await page.setViewportSize({ width: 530 - 34 * i, height: 640 });
+    await page.setViewportSize({ width: 354 - 34 * i, height: 640 });
     await expect.poll(visible).toEqual([...ids.slice(i), "more"].sort());
   }
-  await page.setViewportSize({ width: 320, height: 640 });
+  await page.setViewportSize({ width: 200, height: 640 });
   await page.locator("#more").click();
   for (const id of ids) await expect(page.locator('[data-action="' + id + '"]')).toBeVisible();
   await expect(page.locator("#moremenu h3")).toHaveText(["Session", "Send", "Clipboard", "View"]);
@@ -411,35 +365,25 @@ test("the header folds actions in order and remembers a drag across reloads", as
   await expect(page.locator("#ime")).toBeFocused();
   await page.setViewportSize({ width: 1100, height: 640 });
   await expect(page.locator("#split")).toBeVisible();
-  const box = await page.locator("#headersep").boundingBox();
-  await page.mouse.move(box.x + 5, box.y + 8);
-  await page.mouse.down();
-  await page.mouse.move(box.x + 65, box.y + 8);
-  await page.mouse.up();
-  await expect.poll(visible).toEqual(["alltabs", "more", "paste", "settings"]);
-  await page.goto(`${base}/?token=${TOKEN}&session=${(await sessions())[0].id}`);
-  await expect.poll(visible).toEqual(["alltabs", "more", "paste", "settings"]);
-  await page.locator("#headersep").dblclick();
-  await expect(page.locator("#split")).toBeVisible();
+  expect(await visible()).toEqual([...ids, "more"].sort());
 });
 
-test("overflow lists all sessions and keeps the chosen one in the strip", async ({ page }) => {
+test("a list longer than the sidebar scrolls, and the tab on show is kept in view", async ({ page }) => {
+  test.setTimeout(120000);
+  await page.setViewportSize({ width: 1100, height: 230 });
   await open(page);
-  for (let n = 1; n < 4; n++) await openSecond(page, n);
+  for (let n = 1; n < 6; n++) await openSecond(page, n);
   const first = page.locator("#tabs .tab").first();
   const id = await first.getAttribute("data-id");
-  await expect(page.locator("#overflow")).toBeHidden();
-  // The profile button must leave room for the active tab.
-  await page.evaluate(() => {
-    document.getElementById("newwith").hidden = false;
-  });
-  await page.setViewportSize({ width: 561, height: 600 });
+  const scroll = () => page.locator("#tabs").evaluate((el) => ({ top: el.scrollTop, max: el.scrollHeight - el.clientHeight, across: el.scrollWidth - el.clientWidth }));
+  expect((await scroll()).max, "the tabs do not fit").toBeGreaterThan(20);
+  expect((await scroll()).across, "nothing sticks out sideways").toBe(0);
+  // The one on show — the last one — is in view, and the first is not.
   await expect(page.locator(".tab.active")).toBeInViewport({ ratio: 0.99 });
-  await page.setViewportSize({ width: 320, height: 600 });
-  await expect(page.locator("#overflow")).toBeVisible();
-  await expect(page.locator(".tab.active")).toBeInViewport({ ratio: 0.99 });
-  await page.locator("#overflow").click();
-  await expect(page.locator("#tabslist [role=option]")).toHaveCount(4);
+  await expect(first).not.toBeInViewport({ ratio: 0.99 });
+  // The list of all tabs: every one of them, and the past sessions.
+  await page.locator("#alltabs").click();
+  await expect(page.locator("#tabslist [role=option]")).toHaveCount(6);
   await expect(page.locator("#pastsection")).toBeVisible();
   await page.locator('#tabslist [data-id="' + id + '"]').click();
   await expect(first).toHaveClass(/active/);

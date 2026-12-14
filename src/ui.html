@@ -15,6 +15,17 @@
   } catch (e) { /* (no storage in this browser: the usual look) */ }
   // The page as a pane of another page (BT-009 FR-33): a terminal and nothing else.
   if (/[?&]pane=1(&|$)/.test(location.search)) document.documentElement.classList.add("pane");
+  // The sidebar (BT-009 FR-46), before the terminal measures itself: shown
+  // unless it was hidden, and not in a narrow window (as sideOpenFrom and
+  // sideWidthFrom have it).
+  else {
+    try {
+      var inner = window.innerWidth, side = Number(localStorage.getItem("bt.sidebarWidth"));
+      if (inner >= 700 && localStorage.getItem("bt.sidebar") !== "hidden") document.documentElement.classList.add("side-open");
+      var most = Math.max(160, Math.min(480, Math.floor(inner / 2)));
+      document.documentElement.style.setProperty("--side-w", Math.max(160, Math.min(most, side > 0 ? Math.round(side) : 240)) + "px");
+    } catch (e) { if (window.innerWidth >= 700) document.documentElement.classList.add("side-open"); }
+  }
 })();
 </script>
 <style>
@@ -108,13 +119,9 @@
   button:disabled { opacity: 0.48; cursor: default; }
   button:disabled:hover { background: var(--btn-bg); }
   #actions, #create { display: flex; flex: none; align-items: center; justify-content: flex-end; }
-  #actions button, #overflow { flex: none; background: transparent; border: none; width: 34px; height: 32px; padding: 0; }
-  #actions button:hover:not(:disabled), #overflow:hover, #more[aria-expanded=true] { background: var(--btn-hover); }
-  #actions svg, .pdelete svg { display: block; margin: auto; pointer-events: none; }
-  #overflow { flex: none; font-size: 20px; width: 24px; }
-  #headersep { flex: none; width: 10px; height: 26px; touch-action: none; cursor: col-resize;
-               background: linear-gradient(var(--btn-border), var(--btn-border)) center / 2px 100% no-repeat; }
-  #headersep:is(:focus-visible,:hover,:active) { background-image: linear-gradient(var(--accent), var(--accent)); }
+  #actions button, #sidetoggle { flex: none; background: transparent; border: none; width: 34px; height: 32px; padding: 0; }
+  #actions button:hover:not(:disabled), #sidetoggle:hover, #more[aria-expanded=true] { background: var(--btn-hover); }
+  #actions svg, #sidetoggle svg, .pdelete svg { display: block; margin: auto; pointer-events: none; }
   #moremenu { position: fixed; right: 6px; top: 42px; z-index: 40; overflow: auto; max-height: calc(100vh - 60px);
               width: min(260px, 90vw); padding: 6px; background: var(--pop-bg); border: 1px solid var(--pop-border);
               border-radius: 9px; box-shadow: 0 8px 24px var(--shadow); }
@@ -206,29 +213,53 @@
   #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
   #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
-  /* Session tabs: one per open session. The strip scrolls sideways when
-     the tabs do not fit; the active tab is kept in view. */
-  #tabs { display: flex; gap: 2px; align-items: flex-end; align-self: flex-end; flex: 0 1 auto; min-width: 0;
-          overflow-x: auto; scrollbar-width: none; padding: 3px 3px 0; margin: -3px -3px 0; }
-  #tabs::-webkit-scrollbar { display: none; }
+  /* The sidebar (Issue #258; BT-009 FR-46): the sessions, one under the
+     other, in their groups. It lies left of everything under the header;
+     hidden, it leaves the whole width to the terminal. In a narrow window
+     it lies over the terminal instead. */
+  html.side-open body { padding-left: var(--side-w, 240px); }
+  html.side-open header { margin-left: calc(-1 * var(--side-w, 240px)); }
+  #sidebar { position: fixed; z-index: 20; left: 0; top: var(--header-h, 43px); bottom: 0; width: var(--side-w, 240px);
+             display: none; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border);
+             font-size: 13px; color: var(--muted); }
+  html.side-open #sidebar { display: flex; }
+  html.pane #sidebar, html.pane #sideshade { display: none; }
+  html.pane body { padding-left: 0; }
+  #sidesep { position: absolute; top: 0; bottom: 0; right: -4px; width: 8px; cursor: col-resize; touch-action: none; }
+  #sidesep:is(:focus-visible,:hover,:active) { background: linear-gradient(var(--accent), var(--accent)) center / 2px 100% no-repeat; outline: none; }
+  #sidefoot { flex: none; display: flex; padding: 5px; border-top: 1px solid var(--border); }
+  #sidefoot button { flex: 1; text-align: left; background: transparent; border-color: transparent; color: var(--muted); }
+  #sidefoot button:hover { background: var(--btn-hover); color: var(--text); }
+  #sideshade { position: fixed; inset: 0; z-index: 19; background: var(--backdrop); }
+  #sideshade[hidden] { display: none; }
+  html.side-narrow.side-open body { padding-left: 0; }
+  html.side-narrow.side-open header { margin-left: 0; }
+  html.side-narrow #sidebar { width: min(var(--side-w, 240px), 86vw); box-shadow: 0 8px 24px var(--shadow); }
+  html.side-narrow #sidesep { display: none; }
+  /* The session on show, said in the header while the sidebar is hidden. */
+  #curname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  #curname[hidden] { display: none; }
+  /* Session tabs: one row per open session, under the heading of its
+     group. The list scrolls when the rows do not fit; the row of the
+     session on show is kept in view. */
+  #tabs { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; padding: 6px 5px; }
   #tabs[hidden] { display: none; }
-  .tab { flex: 0 1 auto; min-width: 116px; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; max-width: min(36ch, 100%);
-         font-size: 12.5px; line-height: 1.3; padding: 6px 4px 7px 10px; cursor: pointer;
-         background: var(--tab-sunk); color: var(--muted);
-         border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0;
-         box-shadow: inset 0 -1px 0 var(--border), inset 0 2px 3px var(--shadow);
+  .tab { flex: none; box-sizing: border-box; display: flex; align-items: flex-start; gap: 6px; min-height: 28px;
+         font-size: 12.5px; line-height: 1.35; padding: 5px 4px 5px 8px; cursor: pointer;
+         color: var(--muted); border-left: 3px solid transparent; border-radius: 6px;
          user-select: none; -webkit-user-select: none;
          transition: background 0.12s ease, color 0.12s ease; }
   .tab:hover { background: var(--tab-sunk-hover); color: var(--text); }
-  .tab.active { background: var(--panel); color: var(--text); border-color: var(--border);
-                box-shadow: inset 0 2px 0 var(--accent); cursor: text; }
+  .tab.active { background: var(--btn-hover); color: var(--text); box-shadow: inset 0 0 0 1px var(--btn-border); cursor: default; }
   /* While the name is typed, the input stands where the name was; the
      shell number stays. */
   .tab.renaming .tsep, .tab.renaming .tuser, .tab.renaming .tstate { display: none; }
-  .tab #renameinput { min-width: 0; width: 18ch; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
+  .tab.renaming .tname { flex: none; }
+  .tab.renaming #renameinput { flex: 1; }
+  .tab #renameinput { min-width: 0; width: 100%; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
                       border-radius: 4px; background: var(--bg); }
-  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-  .tab .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ok); }
+  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .tab .tdot { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; flex: none; background: var(--ok); }
   .tab.exited .tdot { background: var(--idle); }
   /* A tab nobody is looking at says what happened in it (BT-003 FR-68):
      there was output; the bell rang. */
@@ -237,7 +268,7 @@
   .tab[data-mark="bell"] .tdot { animation: tabbell 1.2s ease-in-out 3; }
   @keyframes tabbell { 50% { box-shadow: 0 0 0 6px rgba(227, 179, 65, 0.12); } }
   @media (prefers-reduced-motion: reduce) { .tab[data-mark="bell"] .tdot { animation: none; } }
-  .tgroup[data-mark]::after { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; margin-left: 2px; }
+  .tgroup[data-mark]::after { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; margin: 0 3px 0 2px; }
   #tabnote { position: fixed; left: 50%; top: 46px; transform: translateX(-50%); z-index: 30; max-width: min(92vw, 46em);
              display: flex; align-items: center; gap: 0.7em; padding: 6px 10px; border-radius: 8px;
              background: var(--pop-bg); border: 1px solid var(--pop-border); color: var(--pop-text); font-size: 13px; box-shadow: 0 6px 20px var(--shadow); }
@@ -245,24 +276,22 @@
   #tabnote button { flex: none; }
   #tabnote #tabnoteclose { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
   .tab.exited .tname { opacity: 0.7; }
-  /* A tab's text: the shell number the session was made with, then the
-     name it was given (Issue #108). Seats are called by their number, so
-     the number is never what gets cut off: it does not shrink, and a
-     name too long for the tab ends in an ellipsis behind it. */
-  .tab.renaming, .tab.exited { min-width: 166px; }
-  .tab .tname { overflow: hidden; display: inline-flex; align-items: baseline; min-width: 0; white-space: nowrap; }
-  .tab .tnum { flex: none; font-variant-numeric: tabular-nums; }
-  .tab .tsep { flex: none; white-space: pre; opacity: 0.6; }
-  .tab .tuser { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  /* A row's text: the shell number the session was made with, then the
+     name it was given (Issue #108) — all of it (Issue #258): a name too
+     long for the sidebar goes on in the next line. */
+  .tab .tname { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .tab .tnum { font-variant-numeric: tabular-nums; }
+  .tab .tsep { white-space: pre; opacity: 0.6; }
   /* The title the program gave its terminal (a tab without a name): an aid, said softly. */
-  .tab .ttitle { flex: 0 1 auto; min-width: 0; max-width: 18em; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+  .tab .ttitle { color: var(--muted); }
   .tab .ttitle:empty { display: none; }
   .tab .ttitle::before { content: " \00b7  "; white-space: pre; opacity: 0.6; }
   .tab.renaming .ttitle { display: none; }
-  .tab .tstate { color: var(--warn); flex: none; white-space: pre; }
+  .tab .tstate { color: var(--warn); white-space: pre; }
   .tab:not(.active) .tnum { color: var(--text); opacity: 0.85; }
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
-                 padding: 1px 6px; font-size: 14px; line-height: 1; }
+                 padding: 1px 6px; font-size: 14px; line-height: 1; opacity: 0.55; }
+  .tab:hover .tclose, .tab.active .tclose, .tab .tclose:focus-visible, .tab.closing .tclose { opacity: 1; }
   .tab .tclose:hover { background: var(--danger-soft); color: var(--err-text); }
   /* A tab whose close has been asked for and not answered yet (Issue #120). */
   .tab.closing .tname { opacity: 0.55; font-style: italic; }
@@ -270,45 +299,49 @@
   .tab.closing .tclose:hover { background: transparent; color: var(--warn); }
   @keyframes tabclosing { 50% { opacity: 0.35; } }
   @media (prefers-reduced-motion: reduce) { .tab.closing .tclose { animation: none; } }
-  /* A tab being dragged to another place in the row (Issue #168): it stays
+  /* A tab being dragged to another place in the list (Issue #168): it stays
      where it is, dimmed, and a mark shows where it would go. */
-  #tabs.dragging, #tabs.dragging .tab, #tabs.dragging .tab .tclose { cursor: grabbing; }
-  #tabs.dragging .tab:hover { background: var(--tab-sunk); color: var(--muted); }
-  #tabs.dragging .tab.active:hover { background: var(--panel); color: var(--text); }
+  #tabs.dragging, #tabs.dragging .tab, #tabs.dragging .tgroup, #tabs.dragging .tab .tclose { cursor: grabbing; }
+  #tabs.dragging .tab:hover { background: transparent; color: var(--muted); }
+  #tabs.dragging .tab.active:hover { background: var(--btn-hover); color: var(--text); }
   .tab.moving { opacity: 0.45; }
   /* Lifted by a long press of a finger (BT-009 FR-19): it can be dragged, or let go for its menu. */
-  .tab.lifted, .tgroup.lifted { outline: 2px solid var(--accent); outline-offset: -2px; transform: translateY(-2px); }
+  .tab.lifted, .tgroup.lifted { outline: 2px solid var(--accent); outline-offset: -2px; transform: translateX(3px); }
   #tabs { -webkit-touch-callout: none; }
-  #tabmark { position: fixed; z-index: 30; width: 3px; margin-left: -1.5px; border-radius: 2px;
+  #tabmark { position: fixed; z-index: 30; height: 3px; margin-top: -1.5px; border-radius: 2px;
              background: var(--accent); pointer-events: none; }
   #tabmark[hidden] { display: none; }
-  /* Groups of tabs (Issue #169): a label in front of the group's tabs, in
-     the group's colour, and a line of that colour under each of them. A
-     folded group is its label alone. */
-  .tgroup { flex: none; align-self: center; display: inline-flex; align-items: center; gap: 5px;
-            max-width: 22ch; margin: 0 1px 3px 5px; padding: 2px 8px; border-radius: 6px;
+  /* Groups of tabs (Issues #169, #258): a heading in the group's colour,
+     and under it the group's sessions, a line of that colour along them.
+     A folded group is its heading alone, which then says how many
+     sessions it has, and how many of them have ended. */
+  .tgroup { flex: none; display: flex; align-items: center; gap: 6px; margin-top: 7px; padding: 4px 6px;
+            border-radius: 6px; border-left: 3px solid var(--gcolor);
             font-size: 11.5px; font-weight: 600; line-height: 1.35; cursor: pointer;
-            background: var(--gcolor); color: #0d1117; border: 1px solid transparent;
+            background: color-mix(in srgb, var(--gcolor) 16%, transparent); color: var(--text);
             user-select: none; -webkit-user-select: none; }
-  .tgroup:first-child { margin-left: 0; }
-  .tgroup .tgname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tgroup.unnamed:not(.collapsed):not(.renaming) { padding: 0; width: 14px; height: 14px; border-radius: 50%; }
+  .tgroup:first-child { margin-top: 0; }
+  .tgroup::before { content: ""; flex: none; width: 0; height: 0; margin: 0 1px; border: 4px solid transparent; border-top: 5px solid currentColor;
+                    border-bottom-width: 0; opacity: 0.7; transition: transform 0.12s ease; }
+  .tgroup.collapsed::before { transform: rotate(-90deg); }
+  @media (prefers-reduced-motion: reduce) { .tgroup::before { transition: none; } }
+  .tgroup .tgname { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .tgroup.unnamed .tgname::after { content: attr(data-fallback); font-weight: 500; opacity: 0.8; }
   .tgroup .tgcount { flex: none; font-variant-numeric: tabular-nums; opacity: 0.75; }
-  .tgroup.collapsed { background: transparent; color: var(--gcolor); border-color: var(--gcolor); }
-  .tgroup.collapsed.holds-active { box-shadow: 0 0 0 2px var(--accent); }
-  .tgroup:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .tgroup .tgexited { flex: none; font-variant-numeric: tabular-nums; color: var(--warn); }
+  .tgroup.collapsed.holds-active { box-shadow: inset 0 0 0 1px var(--accent); }
+  .tgroup:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
   .tgroup.moving { opacity: 0.45; }
-  .tgroup.renaming { padding: 1px 3px; background: transparent; border-color: var(--gcolor); }
-  .tgroup .tginput { width: 14ch; font-size: 11.5px; line-height: 1.3; padding: 0 4px; border-radius: 4px;
+  .tgroup.renaming { padding: 2px 4px; }
+  .tgroup.renaming::before { display: none; }
+  .tgroup .tginput { flex: 1; min-width: 0; width: 100%; font-size: 11.5px; line-height: 1.3; padding: 1px 4px; border-radius: 4px;
                      background: var(--bg); }
-  .tab.grouped { box-shadow: inset 0 -2px 0 var(--gcolor), inset 0 2px 3px var(--shadow); }
-  .tab.grouped.active { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--gcolor); }
+  .tab.grouped { margin-left: 6px; border-left-color: color-mix(in srgb, var(--gcolor) 60%, transparent); border-radius: 0 6px 6px 0; }
   /* A tab with a colour of its own (BT-009 FR-44): the line, and a wash of it. */
-  .tab.tinted { box-shadow: inset 0 -2px 0 var(--gcolor), inset 0 2px 3px var(--shadow);
+  .tab.tinted { border-left-color: var(--gcolor);
                 background-image: linear-gradient(color-mix(in srgb, var(--gcolor) 22%, transparent), color-mix(in srgb, var(--gcolor) 22%, transparent)); }
-  .tab.tinted.active { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--gcolor); }
   /* A pinned tab: the pin in front of its number, and no × (it is closed from its menu). */
-  .tab .tpin { flex: none; width: 9px; height: 11px; margin-right: 1px; opacity: 0.8; background: currentColor;
+  .tab .tpin { flex: none; width: 9px; height: 11px; margin: 3px 1px 0 0; opacity: 0.8; background: currentColor;
                clip-path: polygon(20% 0, 80% 0, 80% 12%, 68% 12%, 68% 48%, 100% 62%, 100% 72%, 58% 72%, 50% 100%, 42% 72%, 0 72%, 0 62%, 32% 48%, 32% 12%, 20% 12%); }
   .tab.pinned .tclose { display: none; }
   .tab.pinned.closing .tclose { display: inline; }
@@ -677,15 +710,14 @@
 <div id="connection" role="status">connecting…</div>
 <header>
   <div class="hrow tabrow">
-    <div id="tabs" role="tablist" aria-label="Sessions"></div>
-    <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
-    <button id="overflow" hidden title="All tabs" aria-label="All tabs" aria-haspopup="dialog">»</button>
+    <button id="sidetoggle" title="Show or hide the sidebar (Alt+Shift+B)" aria-label="Sidebar" aria-controls="sidebar" aria-expanded="true" aria-keyshortcuts="Alt+Shift+B"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
     <div id="create">
       <button id="new" title="New session (Alt+Shift+T)" aria-label="New session" aria-keyshortcuts="Alt+Shift+T">+</button>
       <button id="newwith" hidden aria-haspopup="menu" aria-expanded="false" title="New session with a profile" aria-label="New session with a profile">&#9662;</button>
     </div>
+    <span id="curname" hidden></span>
+    <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
     <span class="grow"></span>
-    <div id="headersep" role="separator" aria-orientation="vertical" aria-label="Tab area width" tabindex="0" title="Drag to resize, double-click to reset"></div>
     <div id="actions">
       <button id="alltabs" title="Tabs (Alt+Shift+F)" aria-label="Tabs" aria-keyshortcuts="Alt+Shift+F" aria-haspopup="dialog"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h17M3 10h7M3 15h5M19 17l3 3M20 14a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg></button>
       <button id="paste" title="Paste" aria-label="Paste"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6M9 16h4"/></svg></button>
@@ -716,6 +748,12 @@
     <button data-action="settings" hidden>Settings</button>
   </div>
 </header>
+<aside id="sidebar" aria-label="Sessions">
+  <div id="tabs" role="tablist" aria-orientation="vertical" aria-label="Sessions"></div>
+  <div id="sidefoot"><button id="newgroup" type="button" title="Make a new group: sessions are moved into it from their menu, or by dragging">New group</button></div>
+  <div id="sidesep" role="separator" aria-orientation="vertical" aria-label="Sidebar width" tabindex="0" title="Drag to resize, double-click to reset"></div>
+</aside>
+<div id="sideshade" hidden></div>
 <div id="profmenu" role="menu" aria-label="Profiles" hidden></div>
 <div id="setpanel" role="dialog" aria-label="Settings" hidden>
   <div class="setrow"><span id="setthemelabel">Theme</span>
@@ -3796,6 +3834,9 @@ var KEY_ACTIONS = [
   { id: "new", label: "New tab", keys: ["Alt+Shift+T"] },                         // (FR-29)
   { id: "prev", label: "Previous tab", keys: ["Alt+Shift+ArrowLeft"] },
   { id: "next", label: "Next tab", keys: ["Alt+Shift+ArrowRight"] },
+  { id: "prevgroup", label: "Previous group", keys: ["Alt+Shift+ArrowUp"] },      // (FR-47)
+  { id: "nextgroup", label: "Next group", keys: ["Alt+Shift+ArrowDown"] },
+  { id: "sidebar", label: "Show or hide the sidebar", keys: ["Alt+Shift+B"] },    // (FR-45)
   { id: "find", label: "Find a tab", keys: ["Alt+Shift+F"] },                     // (FR-30)
   { id: "pane", label: "The other pane (when split)", keys: ["Alt+Shift+P"] },    // (FR-33)
   { id: "search", label: "Search the output", keys: ["Ctrl+Shift+F", "Shift+Meta+F"] }, // (FR-12)
@@ -3935,11 +3976,12 @@ function keyShownOn(combo, mac) {
   const name = { ArrowLeft: "\u2190", ArrowRight: "\u2192", ArrowUp: "\u2191", ArrowDown: "\u2193" }[p.name] || p.name;
   return (p.ctrl ? "Ctrl+" : "") + (p.alt ? keyAltName(mac) + "+" : "") + (p.shift ? "Shift+" : "") + (p.meta ? "Cmd+" : "") + name;
 }
-// The keys for the tabs (FR-29, FR-30, FR-33): "new", "prev", "next",
-// "find", "pane", or null. (`keys`: what was changed of the keys.)
+// The keys for the tabs (FR-29, FR-30, FR-33, FR-45, FR-47): "new",
+// "prev", "next", "prevgroup", "nextgroup", "sidebar", "find", "pane", or
+// null. (`keys`: what was changed of the keys.)
 function tabKeyAction(e, keys) {
   const action = keyActionOf(e, keys);
-  return ["new", "prev", "next", "find", "pane"].includes(action) ? action : null;
+  return ["new", "prev", "next", "prevgroup", "nextgroup", "sidebar", "find", "pane"].includes(action) ? action : null;
 }
 // --- files dropped on a tab are uploaded (BT-009 FR-37) ---------------------
 // Whether what is dragged is files (`types`: the drag's DataTransfer.types).
@@ -4287,6 +4329,156 @@ function tabKeyTarget(ids, at, dir) {
   if (ids.length === 1) return null;
   return ids[(i + (dir < 0 ? ids.length - 1 : 1)) % ids.length];
 }
+// --- the groups in the sidebar (Issue #258; BT-009 FR-46 to FR-49) ----------
+// Every session is in a group (BT-003 FR-83). The sidebar lists the groups
+// one under the other: a heading, and under it the group's sessions.
+// (`groups`: as the server lists them — { id, name, color, collapsed,
+// sessions, last_active }; `sessions`: the sessions, as it lists them.)
+var DEFAULT_GROUP_ID = "default";
+// The groups that have a heading: all of them — but the default group
+// only while it has sessions.
+function groupsShown(groups) {
+  return (groups || []).filter((g) => g && Array.isArray(g.sessions) && (g.id !== DEFAULT_GROUP_ID || g.sessions.length > 0));
+}
+// One group to show, with sessions in it (or none at all): a plain list,
+// without a heading. (An empty group that is the only one keeps its
+// heading: it is deleted from there.)
+function groupsPlain(groups) {
+  // (Groups of a server from before the default group: each is a stretch of
+  // the tabs with a heading, as it was there — never a plain list.)
+  if ((groups || []).length && !(groups || []).some((g) => g && g.id === DEFAULT_GROUP_ID)) return false;
+  const shown = groupsShown(groups);
+  return shown.length === 0 || (shown.length === 1 && shown[0].sessions.length > 0);
+}
+// The rows of the sidebar, from the top: { group } — the heading of that
+// group; { id, group } — a session, and the group it is in (null: none
+// names it yet). A folded group is its heading — and the session on show
+// (`active`), which is never folded away. A plain list is not folded.
+// (`headed`: the headings are there whatever the list — while a group is
+// being named.)
+function sideRows(sessions, groups, active, headed) {
+  const have = new Set((sessions || []).map((s) => s.id));
+  const plain = !headed && groupsPlain(groups);
+  const rows = [], put = new Set();
+  for (const g of groups || []) {
+    if (!g || !Array.isArray(g.sessions)) continue;
+    if (!plain && (g.id !== DEFAULT_GROUP_ID || g.sessions.length > 0)) rows.push({ group: g.id });
+    for (const id of g.sessions) {
+      if (!have.has(id) || put.has(id)) continue;
+      put.add(id);
+      if (!plain && g.collapsed && id !== active) continue;
+      rows.push({ id, group: g.id });
+    }
+  }
+  // (The list of the sessions can be newer than the groups.)
+  for (const s of sessions || []) if (!put.has(s.id)) rows.push({ id: s.id, group: null });
+  return rows;
+}
+// Where a page lands that goes to the group: the session of it that was
+// looked at last, else its first; null: it has none.
+function groupLanding(group) {
+  if (!group || !Array.isArray(group.sessions) || !group.sessions.length) return null;
+  return group.sessions.includes(group.last_active) ? group.last_active : group.sessions[0];
+}
+// Which session is shown when the one on show (`closedId`) is closed: the
+// next one of its group, else the one before it. It was the group's last:
+// the group this page was in most recently that has sessions (`recent`:
+// the ids of the groups, the latest first), where that was left — else the
+// first group that has any. null: no session is left.
+function tabAfterCloseIn(groups, closedId, recent) {
+  const list = (groups || []).filter((g) => g && Array.isArray(g.sessions));
+  const own = list.find((g) => g.sessions.includes(closedId));
+  if (own) {
+    const at = own.sessions.indexOf(closedId);
+    if (at + 1 < own.sessions.length) return own.sessions[at + 1];
+    if (at > 0) return own.sessions[at - 1];
+  }
+  const others = list.filter((g) => g !== own && g.sessions.length > 0);
+  for (const id of recent || []) {
+    const g = others.find((x) => x.id === id);
+    if (g) return groupLanding(g);
+  }
+  return others.length ? groupLanding(others[0]) : null;
+}
+// The session to go to with the key for the next group (`dir` 1) or the
+// one before (-1), from the group `at`: round the groups that have
+// sessions, landing in each where it was left. Null: there is no other.
+function groupKeyTarget(groups, at, dir) {
+  const list = (groups || []).filter((g) => g && Array.isArray(g.sessions) && g.sessions.length > 0);
+  if (!list.length) return null;
+  const i = list.findIndex((g) => g.id === at);
+  if (i < 0) return groupLanding(dir < 0 ? list[list.length - 1] : list[0]);
+  if (list.length === 1) return null;
+  return groupLanding(list[(i + (dir < 0 ? list.length - 1 : 1)) % list.length]);
+}
+// How many sessions of the group have ended.
+function groupExited(group, sessions) {
+  const ended = new Set((sessions || []).filter((s) => s && !s.alive).map((s) => s.id));
+  return group.sessions.filter((id) => ended.has(id)).length;
+}
+// The sessions and the groups as the server holds them (BT-003 FR-77,
+// FR-83): in each group the pinned sessions first; the sessions listed
+// group after group, and one no group names yet behind them.
+function rowTidy(sessions, groups) {
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const pinned = (id) => !!byId.get(id) && byId.get(id).pinned === true;
+  const tidy = groups.map((g) => Object.assign({}, g, { sessions: g.sessions.filter(pinned).concat(g.sessions.filter((id) => !pinned(id))) }));
+  const put = new Set();
+  const list = [];
+  for (const g of tidy) for (const id of g.sessions) if (byId.has(id) && !put.has(id)) { put.add(id); list.push(byId.get(id)); }
+  for (const s of sessions) if (!put.has(s.id)) list.push(s);
+  return { sessions: list, groups: tidy };
+}
+// … after the session `id` was moved to in front of `before` (null: to
+// the end) in the group `into`. Null: that cannot be done (the group, the
+// session or the place is not there; the place is not in the group).
+function rowWithMove(sessions, groups, id, before, into) {
+  const own = groups.find((g) => g.sessions.includes(id));
+  if (!own || !groups.some((g) => g.id === into)) return null;
+  if (before === id) {
+    if (own.id !== into) return null;
+    before = own.sessions[own.sessions.indexOf(id) + 1] || null; // (in front of itself: where it is)
+  }
+  const next = groups.map((g) => Object.assign({}, g, { sessions: g.sessions.filter((s) => s !== id) }));
+  const target = next.find((g) => g.id === into);
+  const at = before === null ? target.sessions.length : target.sessions.indexOf(before);
+  if (at < 0) return null;
+  target.sessions.splice(at, 0, id);
+  return rowTidy(sessions, next);
+}
+// … after the group `id` was moved to in front of the group `before`
+// (null: to the end).
+function rowWithGroupMove(sessions, groups, id, before) {
+  const moved = groups.find((g) => g.id === id);
+  if (!moved || (before !== null && !groups.some((g) => g.id === before))) return null;
+  if (before === id) return rowTidy(sessions, groups);
+  const next = groups.filter((g) => g !== moved);
+  next.splice(before === null ? next.length : next.findIndex((g) => g.id === before), 0, moved);
+  return rowTidy(sessions, next);
+}
+// Where a dragged session is dropped. `rows`: the rows of the sidebar
+// (sideRows); `at`: the first of them whose middle is below the pointer
+// (rows.length: none is). → { into, before }: in front of a session is in
+// its group; on a heading — or below everything — is behind the group
+// above (a folded one, or an empty one, too); above everything is the
+// first place of the first group.
+function sideDropTab(rows, at, groups) {
+  if (at < rows.length && rows[at].id) return { into: rows[at].group, before: rows[at].id };
+  if (at > 0) return { into: rows[at - 1].group, before: null };
+  const first = rows.length ? (groups || []).find((g) => g.id === rows[0].group) : null;
+  return { into: first ? first.id : null, before: first && first.sessions.length ? first.sessions[0] : null };
+}
+// The sidebar's width (px): the stored one, no narrower than 160 and no
+// wider than 480 or half the window (`inner`: the window's width).
+var SIDE_WIDTH = 240, SIDE_WIDTH_MIN = 160, SIDE_WIDTH_MAX = 480, SIDE_NARROW = 700;
+function sideWidthFrom(stored, inner) {
+  const v = stored === null || stored === undefined || stored === "" ? NaN : Number(stored);
+  const most = Math.max(SIDE_WIDTH_MIN, Math.min(SIDE_WIDTH_MAX, Math.floor(inner / 2)));
+  return Math.max(SIDE_WIDTH_MIN, Math.min(most, Number.isFinite(v) ? Math.round(v) : SIDE_WIDTH));
+}
+// Is the sidebar shown when the page is opened? Unless it was hidden — and
+// not in a narrow window, where it lies over the terminal.
+function sideOpenFrom(stored, inner) { return inner >= SIDE_NARROW && stored !== "hidden"; }
 // --- Markdown, for the reading view (BT-009 FR-31) --------------------------
 // The text of a terminal, read as Markdown: what an agent writes there.
 // Only what is on the lines is read — no HTML is understood, and nothing
@@ -4697,6 +4889,7 @@ let sessionId = params.get("session") || null;
 let newSessionWanted = sessionId === "new";
 let newProfile = null; // the profile the new session is asked for with (BT-009 FR-25); null: the shell of +
 let newCwdOf = null;   // the session in whose directory the new one is asked to start (BT-009 FR-35); null: where every tab starts
+let newGroup = null;   // the group the new one is asked to be made in (BT-009 FR-49); null: the default group
 if (newSessionWanted) sessionId = null;
 // The session this browser showed last (in any of its tabs): where a page
 // opened without a session goes, while that session is still open.
@@ -5298,6 +5491,7 @@ function setPageKeys(keys) {
 function paintKeyHints() {
   for (const [id, action, said, aria] of [
     ["new", "new", "New session", true],
+    ["sidetoggle", "sidebar", "Show or hide the sidebar", true],
     ["alltabs", "find", "Find a tab: the open tabs, filtered by name, number or directory", true],
     ["find", "search", "Find text in the history and on the screen", true],
   ]) {
@@ -5563,7 +5757,12 @@ document.getElementById("keylist").addEventListener("click", (e) => {
   if (r.ok) setPageKeys(r.keys);
   paintKeys(r.ok ? "" : "Not reset: " + r.why + ".");
 });
-document.getElementById("keysreset").onclick = () => { keyAsk = null; setPageKeys({}); paintKeys(""); };
+document.getElementById("keysreset").onclick = () => {
+  keyAsk = null; setPageKeys({}); paintKeys("");
+  // (The button is off now: the focus stays in the panel, so that Esc still closes it.)
+  const first = setPanel.querySelector(".keyset");
+  if (first) first.focus({ preventScroll: true });
+};
 // While a key is asked for, the next key pressed is the answer — before
 // anything else on the page sees it (it does nothing else, and is not sent).
 window.addEventListener("keydown", (e) => {
@@ -6855,6 +7054,7 @@ function connect() {
   q.set("session", sessionId || "new");
   if (!sessionId && newProfile) q.set("profile", newProfile);
   if (!sessionId && newCwdOf) q.set("cwd_of", newCwdOf);
+  if (!sessionId && newGroup) q.set("group", newGroup);
   // The count belongs to one session, and to the screen as it is now.
   if (!sessionId || streamSession !== sessionId) streamSession = null;
   q.set("client", streamClient);
@@ -6940,7 +7140,10 @@ function connect() {
           errorAlertArmed = false;
           sessionId = msg.id;
           castSupported = msg.cast === true;
-          newSessionWanted = false; newProfile = null; newCwdOf = null; // the one asked for is this one
+          // (A session somebody asked for here is one they chose: its group remembers it.)
+          if (newSessionWanted || activeToSay === msg.id) noteActive(msg.id);
+          activeToSay = null;
+          newSessionWanted = false; newProfile = null; newCwdOf = null; newGroup = null; // the one asked for is this one
           if (!PANE) try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
           streamSession = numbered ? msg.id : null;
@@ -8105,6 +8308,11 @@ var sideId = null;           // the session in the side pane (BT-009 FR-33); nul
 const pastErrEl = document.getElementById("pasterr");
 let sessionList = [];      // the last list /sessions answered
 let groupList = [];        // the groups of tabs, as /groups answered last (Issue #169)
+let groupRecent = [];      // the ids of the groups this page was in, the latest first (BT-009 FR-49)
+let groupsKnown = false;   // the server has said what groups it has (or that it has none)
+let activePending = null;  // a session chosen before that: said to the server once the groups are known
+let activeToSay = null;    // the session a person went to: said to the server when its attach has settled
+let groupNaming = null;    // the id of a group being named: its heading is there, whatever the list
 let groupsOff = false;     // the server has no groups (an older one)
 let groupRename = null;    // the group whose name is being typed: { id, input, was }
 let pastSupported = null;  // the server keeps past sessions: null until known
@@ -8162,6 +8370,11 @@ function renderTabs() {
   if (tabsDlg && tabsDlg.open) renderTabPicker(false); // (the list of the tabs shows the same sessions)
   if (actionBar) paintSplitControl();
   if (typeof sideKeep === "function") sideKeep();  // (the side pane shows one of them)
+  // The groups this page was in, the latest first (BT-009 FR-49): where
+  // it goes when the last session of a group is closed.
+  const here = groupOf(sessionId);
+  if (here && groupRecent[0] !== here.id) groupRecent = [here.id].concat(groupRecent.filter((id) => id !== here.id)).slice(0, 32);
+  if (actionBar) paintCurName();
   // Rebuilt only when something shown has changed: the list is polled,
   // and replacing a tab under the pointer would swallow a click.
   // The tab being renamed holds the input: it is left alone until the
@@ -8173,12 +8386,12 @@ function renderTabs() {
     endRename(false);
     return;
   }
-  // (So does the label of a group whose name is being typed.)
+  // (So does the heading of a group whose name is being typed.)
   if (groupRename) {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
+  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -8191,26 +8404,35 @@ function renderTabs() {
   const focusedChip = focused && focused.closest(".tgroup");
   const focusedGroup = focusedChip ? focusedChip.dataset.group : null;
   tabsEl.textContent = "";
-  // One tab stop for the whole strip (the arrow keys move between tabs):
+  // One tab stop for the whole list (the arrow keys move between rows):
   // the active tab, or the first one while no session is attached.
   const stopId = sessionList.some((s) => s.id === sessionId) ? sessionId : (sessionList[0] && sessionList[0].id);
-  let shownGroup = null; // the group whose label was put out last
-  for (const s of sessionList) {
-    // A group: its label, then its tabs — when folded, keep the current tab visible.
-    const group = groupOf(s.id);
-    if (group && group !== shownGroup) tabsEl.appendChild(groupChip(group));
-    shownGroup = group;
-    if (group && group.collapsed && s.id !== sessionId) continue;
+  // The rows (BT-009 FR-46): the heading of a group, then its sessions —
+  // one group with sessions is a plain list, without a heading; of a
+  // folded group only the session on show is listed.
+  const headed = !!groupNaming && groupList.some((g) => g.id === groupNaming);
+  const plain = !headed && groupsPlain(groupList);
+  const byId = new Map(sessionList.map((s) => [s.id, s]));
+  tabsEl.classList.toggle("plain", plain);
+  // (A server without groups makes none.)
+  document.getElementById("newgroup").hidden = groupsOff;
+  for (const row of sideRows(sessionList, groupList, sessionId, headed)) {
+    const group = row.group ? groupById(row.group) : null;
+    if (!row.id) {
+      if (group) tabsEl.appendChild(groupChip(group));
+      continue;
+    }
+    const s = byId.get(row.id);
     const label = sessionOptionLabel(s);
     const active = s.id === sessionId;
     const tab = document.createElement("div");
     const closing = closingTabs.has(s.id);
     const moving = tabDrag && tabDrag.active && (tabDrag.group ? !!group && group.id === tabDrag.group : tabDrag.id === s.id);
     tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited") + (closing ? " closing" : "")
-      + (moving ? " moving" : "") + (group ? " grouped" : "");
+      + (moving ? " moving" : "") + (group && !plain ? " grouped" : "");
     if (group) {
       tab.dataset.group = group.id;
-      tab.style.setProperty("--gcolor", groupColor(group));
+      if (!plain) tab.style.setProperty("--gcolor", groupColor(group));
     }
     // Its own colour, before its group's; the pin (BT-009 FR-44).
     const pinned = s.pinned === true;
@@ -8231,7 +8453,7 @@ function renderTabs() {
     tab.title = label;
     const dotEl = document.createElement("span");
     dotEl.className = "tdot";
-    // The number first and never cut off; the name after it (CSS).
+    // The number first; the name after it — all of it (CSS).
     const parts = sessionTabParts(s);
     const nameEl = document.createElement("span");
     nameEl.className = "tname";
@@ -8383,9 +8605,10 @@ function chipElement(id) {
   return null;
 }
 function groupChip(group) {
-  // The label of a group: in front of its tabs, or — folded — in their place.
+  // The heading of a group: over its sessions, or — folded — in their place.
   const el = document.createElement("div");
   const n = group.sessions.length;
+  const ended = group.collapsed ? groupExited(group, sessionList) : 0;
   const moving = tabDrag && tabDrag.active && tabDrag.group === group.id;
   el.className = "tgroup" + (group.collapsed ? " collapsed" : "") + (group.name ? "" : " unnamed")
     + (group.collapsed && group.sessions.includes(sessionId) ? " holds-active" : "") + (moving ? " moving" : "");
@@ -8393,20 +8616,56 @@ function groupChip(group) {
   el.style.setProperty("--gcolor", groupColor(group));
   el.setAttribute("role", "button");
   el.setAttribute("aria-expanded", group.collapsed ? "false" : "true");
-  el.setAttribute("aria-label", "Group " + groupSaid(group) + ", " + n + (n === 1 ? " tab" : " tabs") + (group.collapsed ? ", collapsed" : ""));
+  const count = n + (n === 1 ? " tab" : " tabs") + (ended ? ", " + ended + " ended" : "");
+  el.setAttribute("aria-label", "Group " + groupSaid(group) + ", " + count + (group.collapsed ? ", collapsed" : ""));
   el.tabIndex = -1;
-  el.title = (group.name || "Group") + " (" + n + (n === 1 ? " tab" : " tabs") + "): click to " + (group.collapsed ? "expand" : "collapse") + ", right-click for more";
+  el.title = (group.name || "Group") + " (" + count + "): click to " + (group.collapsed ? "expand" : "collapse") + ", right-click for more";
   const nameEl = document.createElement("span");
   nameEl.className = "tgname";
   nameEl.textContent = group.name;
+  // (A group without a name is its colour.)
+  nameEl.dataset.fallback = group.name ? "" : group.color.charAt(0).toUpperCase() + group.color.slice(1) + " group";
   el.appendChild(nameEl);
+  // Folded, it says how many sessions it has, and how many of them have ended (BT-009 FR-47).
   if (group.collapsed) {
+    if (ended) {
+      const endedEl = document.createElement("span");
+      endedEl.className = "tgexited";
+      endedEl.textContent = "⚠ " + ended;
+      endedEl.title = ended + (ended === 1 ? " session has ended" : " sessions have ended");
+      el.appendChild(endedEl);
+    }
     const countEl = document.createElement("span");
     countEl.className = "tgcount";
     countEl.textContent = String(n);
     el.appendChild(countEl);
   }
   return el;
+}
+// The server is told which session a person chose here (BT-003 FR-84): its
+// group remembers it as the one looked at last — where a page lands that
+// goes to the group. (Not what the page attaches to on its own: a page
+// that is opened, a connection that is made again.)
+function noteActive(id) {
+  const group = groupOf(id);
+  if (group) group.last_active = id; // (known here at once)
+  if (PANE || groupsOff) return;
+  // (Chosen before the server said what groups it has — a page opened on a
+  // new session: said once that is known.)
+  if (!groupsKnown) { activePending = id; return; }
+  // (A server without the default group has no such memory: an older one.)
+  if (!groupById(DEFAULT_GROUP_ID)) return;
+  fetchWithin("/sessions/" + encodeURIComponent(id) + "/active" + authQuery(), { method: "POST" }).catch(() => { /* (said again with the next choice) */ });
+}
+// The groups with the sessions that are there, as the list has them now.
+function liveGroups() {
+  const have = new Set(sessionList.map((s) => s.id));
+  return groupList.map((g) => Object.assign({}, g, { sessions: g.sessions.filter((id) => have.has(id)) }));
+}
+// The session shown when the one on show, `id`, is closed (BT-009 FR-49).
+function nextAfterClose(id) {
+  // (A session no group names — a server from before the default group — is one to go to as well.)
+  return (groupList.length ? tabAfterCloseIn(liveGroups(), id, groupRecent) : null) || tabAfterClose(sessionList, id);
 }
 function switchToSession(id) {
   if (!id || id === sessionId || PANE) return;
@@ -8418,19 +8677,33 @@ function switchToSession(id) {
   // brings it up to date.
   showScreen(id);
   sessionId = id; newSessionWanted = false; errorAlertArmed = true; resetRecovery(); connect();
+  // Its group remembers it (BT-003 FR-84): known here at once, and said to
+  // the server when the attach has settled — the server saves on hearing
+  // it, and the attach, with what is typed after it, does not wait for that.
+  // (One that was left again before its attach settled was chosen all the same: said now.)
+  if (activeToSay && activeToSay !== id) noteActive(activeToSay);
+  const group = groupOf(id);
+  if (group) group.last_active = id;
+  activeToSay = id;
   paintHistoryBar();
   renderTabs();
+  sideChosen(); // (a session was chosen — with the pointer, a key or a menu: the sidebar that lies over the terminal is put away)
 }
-function openNewSession(profile, cwdOf) {
+function openNewSession(profile, cwdOf, group) {
   if (PANE) return;
   // A new session in this page: its tab appears and becomes the active one.
   // (`profile`: the name of the profile to open it with; none: the shell of +.
   // `cwdOf`: the id of the session in whose directory it starts; none:
-  // where every tab starts.)
+  // where every tab starts. `group`: the id of the group it is made in;
+  // none: the group of the session on show — BT-009 FR-49 — and, with no
+  // session on show, the default group.)
+  const here = groupOf(sessionId);
+  if (activeToSay) { noteActive(activeToSay); activeToSay = null; } // (as when another session is gone to)
   armInputGuard();
   showScreen(null);
   newProfile = profile || null;
   newCwdOf = cwdOf || null;
+  newGroup = group || (here ? here.id : null);
   sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
   paintHistoryBar();
   renderTabs();
@@ -8442,7 +8715,7 @@ function leaveClosedTab(sock) {
   // (A pane shows no other session: the outer page takes the pane away.)
   if (PANE) { toOuter({ type: "closed", id: sessionId }); showNoSession(); return; }
   const id = sessionId;
-  const next = tabAfterClose(sessionList, id);
+  const next = nextAfterClose(id);
   sessionList = sessionList.filter((s) => s.id !== id);
   if (next && next !== id) switchToSession(next);
   else showNoSession();
@@ -8495,7 +8768,7 @@ async function closeTabNow(id, sure) {
       return;
     }
     const wasActive = id === sessionId;
-    const next = wasActive ? tabAfterClose(sessionList, id) : null;
+    const next = wasActive ? nextAfterClose(id) : null;
     // The connection to the session stays up while the answer is waited
     // for (Issue #120): let go first, as it used to be, a request that got
     // no answer left the page with a session nothing reached any more —
@@ -8552,34 +8825,36 @@ async function closeTabNow(id, sure) {
     renderTabs();
   }
 }
-// --- Moving a tab (Issue #168; BT-009 FR-19) -------------------------------
-// A tab is dragged along the row to another place. The order of the tabs
-// is the server's (BT-003 FR-59): the drop asks the server to move the tab
-// (POST /sessions/:id/move), and every page shows the order the server
-// then has. Moving a tab is about the row only: it chooses no tab, opens
-// no name, and touches no session.
+// --- Moving a tab (Issues #168, #258; BT-009 FR-19) -------------------------
+// A tab is dragged up or down the list to another place. The order of the
+// tabs is the server's (BT-003 FR-59): the drop asks the server to move
+// the tab (POST /sessions/:id/move), and every page shows the order the
+// server then has. Moving a tab is about the list only: it chooses no tab,
+// opens no name, and touches no session.
 //
-// A press on a tab becomes a drag once the pointer has moved TAB_DRAG_PX
-// sideways; up to then, and when the button is let go before, it is the
-// click it always was. While a tab is dragged it stays in its place,
-// dimmed, and a mark stands where it would go: in front of the first tab
-// whose middle is right of the pointer, or behind the last one. Held near
-// an end of a row that does not fit, the row scrolls. Esc gives the drag
-// up; so does the tab going away under it (closed here or elsewhere).
-// The mouse and the pen drag; a finger scrolls the row, as before.
+// A press on a tab becomes a drag once the pointer has moved TAB_DRAG_PX;
+// up to then, and when the button is let go before, it is the click it
+// always was. While a tab is dragged it stays in its place, dimmed, and a
+// mark stands where it would go: in front of the first row whose middle is
+// below the pointer, or behind the last one. Held near an end of a list
+// that does not fit, the list scrolls. Esc gives the drag up; so does the
+// tab going away under it (closed here or elsewhere). The mouse and the
+// pen drag; a finger scrolls the list, and drags after a long press.
 const TAB_DRAG_PX = 6;
-const TAB_DRAG_EDGE_PX = 36;      // this near an end of the row, the row scrolls
+const TAB_DRAG_EDGE_PX = 36;      // this near an end of the list, the list scrolls
 const TAB_DRAG_SCROLL_PX = 12;    // …by this much a frame, at most
 // The press on a tab that is or may become a drag:
 //   id       the session of the pressed tab
+//   group    (instead) the group whose heading was pressed
 //   pointer  the pointer that pressed
 //   x0, y0   where
-//   x        where the pointer is now
+//   x, y     where the pointer is now
 //   active   it is a drag (the pointer moved far enough)
 //   over     the drag was given up while the button was still down: the
 //            rest of the press does nothing
-//   before   (active) the tab it would go in front of: an id, or null for
-//            the end
+//   before   (active) the tab it would go in front of — for a group: the
+//            group — an id, or null for the end
+//   into     (active, a tab) the group it would be in
 let tabDrag = null;
 let tabClickVoid = false; // the click that ends a press which was a drag is not a click
 let tabMoveOff = false;   // the server moves no tabs (an older one): nothing is dragged
@@ -8592,64 +8867,56 @@ document.body.appendChild(tabMark);
 function tabDragPlace() {
   // Where the dragged tab would go, and the mark there.
   //
-  // With groups (Issue #169) the place also says the group: between two
-  // tabs of a group it is that group; at an end of a group it is the group
-  // while the pointer is still over the group's last tab (or past the
-  // middle of its label), and no group once it is past. A group that is
-  // dragged (by its label) goes between the others, never into one.
+  // A tab (BT-009 FR-20): in front of a tab is in that tab's group; on a
+  // heading — or below everything — is behind the group above, a folded or
+  // an empty one too (sideDropTab). A group that is dragged (by its
+  // heading) goes between the others: in front of the group over whose
+  // upper half the pointer is, or behind the last one.
   if (!tabDrag || !tabDrag.active) return;
   const els = Array.from(tabsEl.children).filter((el) => el.classList.contains("tab") || el.classList.contains("tgroup"));
   const boxes = els.map((el) => el.getBoundingClientRect());
-  const row = tabsEl.getBoundingClientRect();
-  const x = tabDrag.x;
-  const isChip = (i) => els[i].classList.contains("tgroup");
-  const groupAt = (i) => (i >= 0 && i < els.length ? els[i].dataset.group || null : null);
-  let i = boxes.findIndex((box) => x < box.left + box.width / 2);
-  if (i < 0) i = els.length;
-  let into = null;
+  const list = tabsEl.getBoundingClientRect();
+  const y = tabDrag.y;
+  const rows = els.map((el) => (el.classList.contains("tgroup") ? { group: el.dataset.group } : { id: el.dataset.id, group: el.dataset.group || null }));
+  const end = els.length ? boxes[els.length - 1].bottom + 1 : list.top + 4;
+  let before = null, into = null, at = end;
   if (tabDrag.group) {
-    const g = groupAt(i);
-    if (g && g !== tabDrag.group && !isChip(i)) {
-      // Over the tabs of another group: to the nearer end of it.
-      let a = i, z = i;
-      while (a > 0 && groupAt(a - 1) === g) a--;
-      while (z < els.length && groupAt(z) === g) z++;
-      i = x < (boxes[a].left + boxes[z - 1].right) / 2 ? a : z;
+    const heads = rows.map((r, n) => (r.id ? -1 : n)).filter((n) => n >= 0);
+    for (let n = 0; n < heads.length; n++) {
+      const last = (n + 1 < heads.length ? heads[n + 1] : rows.length) - 1;
+      if (y < (boxes[heads[n]].top + boxes[last].bottom) / 2) { before = rows[heads[n]].group; at = boxes[heads[n]].top - 1; break; }
     }
-  } else if (i < els.length && !isChip(i) && groupAt(i)) {
-    into = groupAt(i);
-  } else if (i > 0 && !isChip(i - 1) && groupAt(i - 1) && x <= boxes[i - 1].right) {
-    into = groupAt(i - 1);
+  } else {
+    let i = boxes.findIndex((box) => y < box.top + box.height / 2);
+    if (i < 0) i = els.length;
+    const place = sideDropTab(rows, i, groupList);
+    before = place.before;
+    into = place.into;
+    // (Above everything: under the first heading, where its first tab is.)
+    at = i < els.length ? (i === 0 && !rows[0].id ? boxes[0].bottom + 1 : boxes[i].top - 1) : end;
   }
-  // In front of a group is in front of its first tab (shown or folded away).
-  let before = null;
-  if (i < els.length) {
-    const g = isChip(i) ? groupById(els[i].dataset.group) : null;
-    before = isChip(i) ? (g && g.sessions[0]) || null : els[i].dataset.id;
-  }
-  const at = i < els.length ? boxes[i].left - 1 : els.length ? boxes[els.length - 1].right + 1 : row.left;
   tabDrag.before = before;
   tabDrag.into = into;
   const intoGroup = into ? groupById(into) : null;
-  tabMark.style.background = intoGroup ? groupColor(intoGroup) : "";
-  // (Within the part of the row that shows.)
-  tabMark.style.left = Math.max(row.left + 1, Math.min(row.right - 1, at)) + "px";
-  tabMark.style.top = (row.top + 3) + "px";
-  tabMark.style.height = Math.max(0, row.height - 3) + "px";
+  tabMark.style.background = intoGroup && !groupsPlain(groupList) ? groupColor(intoGroup) : "";
+  // (Within the part of the list that shows.)
+  tabMark.style.left = (list.left + 5) + "px";
+  tabMark.style.width = Math.max(0, list.width - 10) + "px";
+  tabMark.style.top = Math.max(list.top + 1, Math.min(list.bottom - 1, at)) + "px";
   tabMark.hidden = false;
 }
 function tabDragScroll() {
-  // Held near an end of the row: the row scrolls, faster the nearer.
+  // Held near an end of the list: the list scrolls, faster the nearer.
   tabDragFrame = 0;
   if (!tabDrag || !tabDrag.active) return;
-  const row = tabsEl.getBoundingClientRect();
-  const left = row.left + TAB_DRAG_EDGE_PX - tabDrag.x;
-  const right = tabDrag.x - (row.right - TAB_DRAG_EDGE_PX);
-  const by = left > 0 ? -Math.min(1, left / TAB_DRAG_EDGE_PX) : right > 0 ? Math.min(1, right / TAB_DRAG_EDGE_PX) : 0;
+  const list = tabsEl.getBoundingClientRect();
+  const up = list.top + TAB_DRAG_EDGE_PX - tabDrag.y;
+  const down = tabDrag.y - (list.bottom - TAB_DRAG_EDGE_PX);
+  const by = up > 0 ? -Math.min(1, up / TAB_DRAG_EDGE_PX) : down > 0 ? Math.min(1, down / TAB_DRAG_EDGE_PX) : 0;
   if (by) {
-    const was = tabsEl.scrollLeft;
-    tabsEl.scrollLeft = was + Math.ceil(Math.abs(by) * TAB_DRAG_SCROLL_PX) * Math.sign(by);
-    if (tabsEl.scrollLeft !== was) tabDragPlace();
+    const was = tabsEl.scrollTop;
+    tabsEl.scrollTop = was + Math.ceil(Math.abs(by) * TAB_DRAG_SCROLL_PX) * Math.sign(by);
+    if (tabsEl.scrollTop !== was) tabDragPlace();
   }
   tabDragFrame = requestAnimationFrame(tabDragScroll);
 }
@@ -8696,7 +8963,7 @@ function tabTouchLift() {
   const touch = tabTouch;
   tabTouch = null;
   if (!touch || tabDrag || tabMoveOff || renaming || groupRename) return;
-  tabDrag = { id: touch.id, group: touch.group, pointer: touch.pointer, x0: touch.x, y0: touch.y, x: touch.x, active: false, over: false, before: null, into: null, touch: true };
+  tabDrag = { id: touch.id, group: touch.group, pointer: touch.pointer, x0: touch.x, y0: touch.y, x: touch.x, y: touch.y, active: false, over: false, before: null, into: null, touch: true };
   const held = tabTouchHeld();
   if (!held || (touch.id && closingTabs.has(touch.id))) { tabDrag = null; return; }
   held.classList.add("lifted");
@@ -8716,12 +8983,12 @@ tabsEl.addEventListener("pointerdown", (ev) => {
   // The label of a group: the group is dragged, all of it.
   const chip = ev.target.closest(".tgroup");
   if (chip) {
-    tabDrag = { id: null, group: chip.dataset.group, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, active: false, over: false, before: null, into: null };
+    tabDrag = { id: null, group: chip.dataset.group, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, y: ev.clientY, active: false, over: false, before: null, into: null };
     return;
   }
   const tab = ev.target.closest(".tab");
   if (!tab || ev.target.closest(".tclose") || closingTabs.has(tab.dataset.id)) return;
-  tabDrag = { id: tab.dataset.id, group: null, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, active: false, over: false, before: null, into: null };
+  tabDrag = { id: tab.dataset.id, group: null, pointer: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, y: ev.clientY, active: false, over: false, before: null, into: null };
 });
 window.addEventListener("pointermove", (ev) => {
   if (tabTouch && ev.pointerId === tabTouch.pointer) {
@@ -8731,9 +8998,9 @@ window.addEventListener("pointermove", (ev) => {
     return;
   }
   if (!tabDrag || tabDrag.over || ev.pointerId !== tabDrag.pointer) return;
-  tabDrag.x = ev.clientX;
+  tabDrag.x = ev.clientX; tabDrag.y = ev.clientY;
   if (!tabDrag.active) {
-    if (tabDrag.touch ? touchTabPress(Math.hypot(ev.clientX - tabDrag.x0, ev.clientY - tabDrag.y0), TOUCH_HOLD_MS, true) !== "drag" : Math.abs(ev.clientX - tabDrag.x0) < TAB_DRAG_PX) return;
+    if (tabDrag.touch ? touchTabPress(Math.hypot(ev.clientX - tabDrag.x0, ev.clientY - tabDrag.y0), TOUCH_HOLD_MS, true) !== "drag" : Math.hypot(ev.clientX - tabDrag.x0, ev.clientY - tabDrag.y0) < TAB_DRAG_PX) return;
     const held = tabDrag.group ? chipElement(tabDrag.group) : tabElement(tabDrag.id);
     if (renaming || groupRename || !held) { tabDrag = null; return; }
     tabDrag.active = true;
@@ -8774,7 +9041,7 @@ window.addEventListener("pointerup", (ev) => {
   setTimeout(() => { tabClickVoid = false; }, 0);
   if (drag.over) return;
   // Dropped: the place is the one under the pointer now.
-  drag.x = ev.clientX;
+  drag.x = ev.clientX; drag.y = ev.clientY;
   tabDrag = drag;
   tabDragPlace();
   tabDragEnd();
@@ -8839,111 +9106,106 @@ function showRow(sessions, groups) {
   // Shown at once; the server's answer is the row that stays. (An answer
   // to a list request made before this is the row before it.)
   sessionList = sessions;
-  // The groups in the order of the row, as the server lists them: the row
-  // shown now is then the one its answer brings, and is not built again
-  // when it comes (a press on a label in that moment would be lost).
-  const place = new Map(sessions.map((s, n) => [s.id, n]));
-  const first = (g) => (place.has(g.sessions[0]) ? place.get(g.sessions[0]) : Infinity);
-  groupList = groups.slice().sort((a, b) => first(a) - first(b));
+  groupList = groups;
   sessionListShown = ++sessionListSeq;
   renderTabs();
 }
 
-async function moveTab(id, before, into, unpin) {
-  // Move the tab of `id` to in front of the tab of `before` (null: to
-  // the end), into the group `into` (null: into none).
-  into = into || null;
-  const from = sessionList.findIndex((s) => s.id === id);
-  if (from < 0 || tabMoveOff) return;
-  // (In front of itself: where it is.)
-  if (before === id) before = from + 1 < sessionList.length ? sessionList[from + 1].id : null;
-  // The pinned tabs stay first (BT-003 FR-77). A pinned tab is put into a
-  // group only from its menu (`unpin`): it is pinned no more then.
-  let moved = sessionList[from];
-  if (moved.pinned === true && into && unpin) moved = Object.assign({}, moved, { pinned: false });
-  else {
-    if (moved.pinned === true) into = null;
-    before = tabPinClamp(sessionList, [id], before);
+async function moveTab(id, before, into) {
+  // Move the tab of `id` to in front of the tab of `before` (null: to the
+  // end of the group), into the group `into` (none: the one it is in).
+  if (tabMoveOff || !sessionList.some((s) => s.id === id)) return;
+  if (!groupList.length) return moveTabPlain(id, before); // (a server without groups)
+  const own = groupOf(id);
+  if (!own) {
+    // A tab no group names (a server from before the default group): the
+    // server is asked, and what it then has is shown.
+    await rowRequest("POST", "/sessions/" + encodeURIComponent(id) + "/move", into ? { before, group: into } : { before }, "move the tab", "The tabs are in the order they were.");
+    await refreshSessions();
+    return;
   }
-  const rest = sessionList.filter((s) => s.id !== id);
-  const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
-  if (to < 0 || (into && !groupById(into))) return; // the place is gone
-  rest.splice(to, 0, moved);
-  const place = new Map(rest.map((s, n) => [s.id, n]));
-  const groups = groupList
-    .map((g) => {
-      const sessions = g.sessions.filter((s) => s !== id);
-      if (g.id === into) sessions.push(id);
-      sessions.sort((a, b) => place.get(a) - place.get(b));
-      return Object.assign({}, g, { sessions });
-    })
-    .filter((g) => g.sessions.length);
+  into = into || own.id;
+  // As the server will have it (the pinned first in their group).
+  const next = into ? rowWithMove(sessionList, groupList, id, before, into) : null;
+  if (!next) return; // the place is gone
   const was = rowText();
   const held = [sessionList, groupList];
-  showRow(rest, groups);
+  showRow(next.sessions, next.groups);
   if (rowText() === was) return; // it is there already
   const answer = await rowRequest("POST", "/sessions/" + encodeURIComponent(id) + "/move", { before, group: into },
     "move the tab", "The tabs are in the order they were.");
   // Not moved: the row it was — and then the one the server has (which
   // cannot be asked for when the server cannot be reached).
-  if (!answer.ok && sessionList === rest) showRow(held[0], held[1]);
+  if (!answer.ok && sessionList === next.sessions) showRow(held[0], held[1]);
   // Moved or not: the row the server has.
-  const answered = await refreshSessions();
-  // 404 for a tab the server still lists, and no group named: a server
-  // that moves no tabs (one before BT-003 FR-60). Its tabs are not dragged
-  // from here on.
-  if (!answer.ok && answer.status === 404 && !into && answered && sessionList.some((s) => s.id === id)) tabMoveOff = true;
+  await refreshSessions();
 }
-async function moveGroup(id, before) {
-  // Move the group `id`, all of it, to in front of the tab of `before`.
-  const group = groupById(id);
-  if (!group || tabMoveOff || (before !== null && group.sessions.includes(before))) return;
-  before = tabPinClamp(sessionList, group.sessions, before); // (behind the pinned tabs)
-  const rest = sessionList.filter((s) => !group.sessions.includes(s.id));
+async function moveTabPlain(id, before) {
+  // … with a server that has no groups: the tabs are one row.
+  const from = sessionList.findIndex((s) => s.id === id);
+  if (from < 0) return;
+  // (In front of itself: where it is.)
+  if (before === id) before = from + 1 < sessionList.length ? sessionList[from + 1].id : null;
+  const rest = sessionList.filter((s) => s.id !== id);
   const to = before === null ? rest.length : rest.findIndex((s) => s.id === before);
   if (to < 0) return;
-  rest.splice(to, 0, ...sessionList.filter((s) => group.sessions.includes(s.id)));
+  rest.splice(to, 0, sessionList[from]);
   const was = rowText();
   const held = sessionList;
   showRow(rest, groupList);
   if (rowText() === was) return;
-  const answer = await rowRequest("POST", "/groups/" + encodeURIComponent(id) + "/move", { before }, "move the group", "The tabs are in the order they were.");
+  const answer = await rowRequest("POST", "/sessions/" + encodeURIComponent(id) + "/move", { before }, "move the tab", "The tabs are in the order they were.");
   if (!answer.ok && sessionList === rest) showRow(held, groupList);
+  const answered = await refreshSessions();
+  // 404 for a tab the server still lists: a server that moves no tabs (one
+  // before BT-003 FR-60). Its tabs are not dragged from here on.
+  if (!answer.ok && answer.status === 404 && answered && sessionList.some((s) => s.id === id)) tabMoveOff = true;
+}
+async function moveGroup(id, before) {
+  // Move the group `id`, all of it, to in front of the group `before`
+  // (null: to the end).
+  if (tabMoveOff) return;
+  const next = rowWithGroupMove(sessionList, groupList, id, before);
+  if (!next) return;
+  const was = rowText();
+  const held = [sessionList, groupList];
+  showRow(next.sessions, next.groups);
+  if (rowText() === was) return;
+  // (`before`: the same place for a server from before `before_group` — in front of that group's first tab.)
+  const place = before === null ? null : groupById(before);
+  const answer = await rowRequest("POST", "/groups/" + encodeURIComponent(id) + "/move", { before_group: before, before: place && place.sessions.length ? place.sessions[0] : null },
+    "move the group", "The groups are in the order they were.");
+  if (!answer.ok && sessionList === next.sessions) showRow(held[0], held[1]);
   await refreshSessions();
 }
-function stepTab(id, right) {
+function stepTab(id, down) {
   // Move the tab of `id` one place (the keyboard's move). At the edge of
-  // its group the step takes it out of the group, and the step after that
-  // on; a step towards a group takes it into the group — a folded one is
-  // stepped over.
-  const at = sessionList.findIndex((s) => s.id === id);
-  if (at < 0) return;
+  // its group the step takes it into the group next to it — its first
+  // place, going down; its last, going up — a folded one is stepped over.
   const own = groupOf(id);
-  const next = sessionList[right ? at + 1 : at - 1] || null;
-  const other = next ? groupOf(next.id) : null;
-  const idAt = (n) => (n >= 0 && n < sessionList.length ? sessionList[n].id : null);
-  if (own && other !== own) return moveTab(id, id, null); // out of its group, where it stands
-  if (!next) return;
-  if (own) return moveTab(id, right ? idAt(at + 2) : next.id, own.id);
-  if (other && other.collapsed) {
-    const edge = sessionList.findIndex((s) => s.id === other.sessions[right ? other.sessions.length - 1 : 0]);
-    return moveTab(id, right ? idAt(edge + 1) : idAt(edge), null);
+  if (!own) {
+    const at = sessionList.findIndex((s) => s.id === id);
+    const other = sessionList[at + (down ? 2 : -1)];
+    if (at < 0 || (!down && !other) || (down && at + 1 >= sessionList.length)) return;
+    return moveTabPlain(id, other ? other.id : null);
   }
-  if (other) return moveTab(id, id, other.id); // into the group, where it stands
-  return moveTab(id, right ? idAt(at + 2) : next.id, null);
+  const at = own.sessions.indexOf(id);
+  const to = at + (down ? 1 : -1);
+  if (to >= 0 && to < own.sessions.length) return moveTab(id, down ? own.sessions[to + 1] || null : own.sessions[to], own.id);
+  const shown = groupsShown(groupList).filter((g) => g === own || !g.collapsed);
+  const next = shown[shown.indexOf(own) + (down ? 1 : -1)];
+  if (!next) return;
+  return moveTab(id, down ? next.sessions[0] || null : null, next.id);
 }
-function stepGroup(id, right) {
-  // Move the group `id` one place: past the tab, or the group, next to it.
-  const group = groupById(id);
-  if (!group) return;
-  const first = sessionList.findIndex((s) => s.id === group.sessions[0]);
-  const last = first + group.sessions.length - 1;
-  const next = sessionList[right ? last + 1 : first - 1] || null;
-  if (first < 0 || !next) return;
-  const other = groupOf(next.id);
-  const idAt = (n) => (n >= 0 && n < sessionList.length ? sessionList[n].id : null);
-  if (right) return moveGroup(id, idAt(last + 1 + (other ? other.sessions.length : 1)));
-  return moveGroup(id, other ? other.sessions[0] : next.id);
+function stepGroup(id, down) {
+  // Move the group `id` one place: past the group next to it.
+  const shown = groupsShown(groupList);
+  const at = shown.findIndex((g) => g.id === id);
+  const other = at < 0 ? null : shown[at + (down ? 1 : -1)];
+  if (!other) return;
+  if (!down) return moveGroup(id, other.id);
+  const after = groupList[groupList.indexOf(other) + 1];
+  return moveGroup(id, after && after.id !== id ? after.id : null);
 }
 
 // --- Groups of tabs (Issue #169; BT-009 FR-20) ------------------------------
@@ -9043,29 +9305,59 @@ window.addEventListener("resize", () => closeTabMenu(false));
 
 async function newGroupOf(id) {
   // The tab in a new group; its name is asked for at once (it can stay empty).
-  const answer = await rowRequest("POST", "/groups", { sessions: [id] }, "group the tab");
+  const answer = await rowRequest("POST", "/groups", { sessions: [id] }, "make the group");
   await refreshSessions();
-  if (answer.ok && answer.data && answer.data.id) beginGroupRename(answer.data.id);
+  if (answer.ok && answer.data && answer.data.id) nameNewGroup(answer.data.id);
+}
+function nameNewGroup(id) {
+  // (The only group that shows has no heading: while it is named it has one.)
+  groupNaming = id;
+  renderTabs();
+  beginGroupRename(id);
+  if (!groupRename) { groupNaming = null; renderTabs(); }
+}
+async function makeGroup() {
+  // A new group, empty (Issue #258): sessions are moved into it, or made in it.
+  if (groupsOff) return;
+  const answer = await rowRequest("POST", "/groups", {}, "make the group");
+  await refreshSessions();
+  if (answer.ok && answer.data && answer.data.id) nameNewGroup(answer.data.id);
 }
 function intoGroup(id, group) {
   // Behind the group's last tab.
-  const last = sessionList.findIndex((s) => s.id === group.sessions[group.sessions.length - 1]);
-  const after = sessionList.slice(last + 1).find((s) => s.id !== id);
-  return moveTab(id, after ? after.id : null, group.id, true);
+  return moveTab(id, null, group.id);
+}
+function toggleGroup(group, land) {
+  // Fold the group, or unfold it. A folded group that is opened is gone
+  // to (BT-009 FR-48): the page shows the session of it that was looked at
+  // last (its first, when none was) — unless it shows one of them already.
+  // Folding changes nothing of what the page shows.
+  // (Where it was left is asked of the server first: another page may have
+  // been in the group since this one last heard.)
+  if (!group || groupRename) return;
+  const id = group.id;
+  const go = group.collapsed && land !== false && !group.sessions.includes(sessionId);
+  return editGroup(id, { collapsed: !group.collapsed }).then(() => {
+    const now = go ? liveGroups().find((g) => g.id === id) : null;
+    if (!now || now.collapsed || now.sessions.includes(sessionId)) return;
+    const to = groupLanding(now);
+    if (to) switchToSession(to);
+  });
+}
+function newSessionIn(id) {
+  // A new session in the group `id` (BT-009 FR-49): the group opens, and
+  // the page shows the session.
+  const group = groupById(id);
+  if (!group) return;
+  if (group.collapsed) editGroup(id, { collapsed: false });
+  openNewSession(null, null, id);
+  ime.focus({ preventScroll: true });
 }
 async function markTab(id, change) {
   // Pin the tab or unpin it, give it a colour of its own or none (BT-009
   // FR-44): asked of the server, and the row is the one it then has.
   await rowRequest("PATCH", "/sessions/" + encodeURIComponent(id), change, change.pinned === undefined ? "colour the tab" : change.pinned ? "pin the tab" : "unpin the tab");
   await refreshSessions();
-}
-function outOfGroup(id) {
-  // Behind its group, in none.
-  const group = groupOf(id);
-  if (!group) return;
-  const last = sessionList.findIndex((s) => s.id === group.sessions[group.sessions.length - 1]);
-  const after = sessionList[last + 1];
-  return moveTab(id, after ? after.id : null, null);
 }
 async function editGroup(id, change) {
   const group = groupById(id);
@@ -9083,7 +9375,7 @@ async function editGroup(id, change) {
   await refreshSessions();
 }
 async function ungroup(id) {
-  await rowRequest("DELETE", "/groups/" + encodeURIComponent(id), undefined, "take the group apart");
+  await rowRequest("DELETE", "/groups/" + encodeURIComponent(id), undefined, "delete the group");
   await refreshSessions();
 }
 function beginGroupRename(id) {
@@ -9117,6 +9409,7 @@ function endGroupRename(commit) {
   if (!groupRename) return;
   const { id, input, was } = groupRename;
   groupRename = null;
+  groupNaming = null;
   tabsSignature = "";
   renderTabs();
   ime.focus({ preventScroll: true });
@@ -9131,29 +9424,35 @@ function castGroupItem(group) {
   return [{ key: "cast", label: all ? "Stop typing into the group" : "Type into all tabs of the group", run: () => { castMark(ids, !all); ime.focus({ preventScroll: true }); } }];
 }
 function tabMenuFor(el, x, y) {
-  // The menu of the tab or the group's label `el`, at (x, y).
+  // The menu of the tab or the group's heading `el`, at (x, y).
   if (groupsOff || renaming || groupRename) return false;
   if (el.classList.contains("tgroup")) {
     const group = groupById(el.dataset.group);
     if (!group) return false;
-    openTabMenu(x, y, "Group " + groupSaid(group), [
+    const items = [
       { key: "rename", label: "Name the group…", run: () => beginGroupRename(group.id) },
       { colors: group.color, run: (color) => editGroup(group.id, { color }) },
-      { key: "fold", label: group.collapsed ? "Expand" : "Collapse", run: () => editGroup(group.id, { collapsed: !group.collapsed }) },
-      // (Before the last item: the menu begins and ends as it did.)
+      { key: "fold", label: group.collapsed ? "Expand" : "Collapse", run: () => toggleGroup(groupById(group.id)) },
+      { key: "newin", label: "New session in this group", run: () => newSessionIn(group.id) },
       ...castGroupItem(group),
-      { key: "ungroup", label: "Ungroup (the tabs stay open)", run: () => ungroup(group.id) },
-    ], el);
+    ];
+    // (The default group is always there: it is not deleted.)
+    if (group.id !== DEFAULT_GROUP_ID) {
+      const rest = groupById(DEFAULT_GROUP_ID);
+      items.push({ key: "ungroup", label: "Delete the group (its tabs stay open" + (rest ? ", in " + groupSaid(rest) : "") + ")", run: () => ungroup(group.id) });
+    }
+    openTabMenu(x, y, "Group " + groupSaid(group), items, el);
     return true;
   }
   const id = el.dataset.id;
   if (!id || closingTabs.has(id)) return false;
   const own = groupOf(id);
-  const items = [{ key: "new", label: "Add to a new group", run: () => newGroupOf(id) }];
+  // Every group is a place to move to — the default group too, while it is
+  // empty and has no heading.
+  const items = [{ key: "new", label: "Move to a new group", run: () => newGroupOf(id) }];
   for (const g of groupList) {
-    if (g !== own) items.push({ key: "into:" + g.id, label: "Add to " + groupSaid(g), run: () => intoGroup(id, g) });
+    if (g !== own) items.push({ key: "into:" + g.id, label: "Move to " + groupSaid(g), run: () => intoGroup(id, g) });
   }
-  if (own) items.push({ key: "out", label: "Remove from " + groupSaid(own), run: () => outOfGroup(id) });
   // Two panes (BT-009 FR-33): this tab beside the one that is shown.
   // (After the items for the groups: the menu begins as it did.)
   if (id === sideId) items.push({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
@@ -9163,9 +9462,9 @@ function tabMenuFor(el, x, y) {
     const marked = castIds.has(id);
     items.push({ key: "cast", label: marked ? "Stop typing into this tab" : "Type into this tab too", run: () => { castMark([id], !marked); ime.focus({ preventScroll: true }); } });
   }
-  // A new tab where this one is (BT-009 FR-35): the shell of +, in this tab's directory.
-  items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id); ime.focus({ preventScroll: true }); } });
-  // Pinned first in the row, and a colour of its own (BT-009 FR-44) — with a server that holds them.
+  // A new tab where this one is (BT-009 FR-35, FR-49): the shell of +, in this tab's directory — and in this tab's group.
+  items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id, own ? own.id : null); ime.focus({ preventScroll: true }); } });
+  // Pinned first in its group, and a colour of its own (BT-009 FR-44) — with a server that holds them.
   // (After the items there were: the menu begins as it did.)
   const info = sessionList.find((s) => s.id === id);
   const marks = !!info && tabMarksKnown(sessionList);
@@ -9195,7 +9494,10 @@ tabsEl.addEventListener("click", (ev) => {
   const chip = ev.target.closest(".tgroup");
   if (chip) {
     const group = groupById(chip.dataset.group);
-    if (group && !groupRename) editGroup(group.id, { collapsed: !group.collapsed });
+    const opened = !!group && group.collapsed;
+    toggleGroup(group);
+    // (Gone to the group: what is typed goes to the session that is shown.)
+    if (opened && ev.detail > 0) ime.focus({ preventScroll: true });
     return;
   }
   const tab = ev.target.closest(".tab");
@@ -9212,40 +9514,43 @@ tabsEl.addEventListener("click", (ev) => {
   if (ev.target === renameInput) return;
   if (tab.dataset.id !== sessionId) switchToSession(tab.dataset.id);
   ime.focus({ preventScroll: true });
+  sideChosen();
 });
 tabsEl.addEventListener("dblclick", (ev) => {
   if (ev.target.closest(".tab.active") && !ev.target.closest("button, input")) beginRename();
 });
 tabsEl.addEventListener("keydown", (ev) => {
-  // The tab strip by keyboard: the arrow keys (and Home / End) move the
-  // focus between tabs without switching, Enter / Space selects the
-  // focused tab, Delete closes it. The × is a button of its own.
-  // The labels of the groups are in the row too: the arrows reach them,
-  // Enter / Space folds or unfolds the group, F2 names it.
+  // The list by keyboard: the arrow keys (and Home / End) move the focus
+  // between rows without switching, Enter / Space selects the focused
+  // tab, Delete closes it. The × is a button of its own.
+  // The headings of the groups are in the list too: the arrows reach
+  // them, Enter / Space folds or unfolds the group, F2 names it.
   const onChip = ev.target.classList.contains("tgroup");
   if (!ev.target.classList.contains("tab") && !onChip) return;
   const tabs = Array.from(tabsEl.querySelectorAll(".tab, .tgroup"));
   const at = tabs.indexOf(ev.target);
-  if (ev.ctrlKey && ev.shiftKey && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+  const down = ev.key === "ArrowDown" || ev.key === "ArrowRight";
+  const up = ev.key === "ArrowUp" || ev.key === "ArrowLeft";
+  if (ev.ctrlKey && ev.shiftKey && (down || up)) {
     // Ctrl+Shift+arrow moves the focused tab — or group — one place
-    // (Issues #168, #169); the focus stays on it. At the end of the row
+    // (Issues #168, #169); the focus stays on it. At the end of the list
     // there is nowhere to go.
     ev.preventDefault();
-    if (onChip) stepGroup(ev.target.dataset.group, ev.key === "ArrowRight");
-    else stepTab(ev.target.dataset.id, ev.key === "ArrowRight");
+    if (onChip) stepGroup(ev.target.dataset.group, down);
+    else stepTab(ev.target.dataset.id, down);
     return;
   }
   if (onChip && (ev.key === "Enter" || ev.key === " " || ev.key === "F2")) {
     ev.preventDefault();
     const group = groupById(ev.target.dataset.group);
     if (group && ev.key === "F2") beginGroupRename(group.id);
-    else if (group) editGroup(group.id, { collapsed: !group.collapsed });
+    else if (group) toggleGroup(group);
     return;
   }
   if (onChip && ev.key === "Delete") return; // (closes nothing)
   let to = -1;
-  if (ev.key === "ArrowRight") to = (at + 1) % tabs.length;
-  else if (ev.key === "ArrowLeft") to = (at - 1 + tabs.length) % tabs.length;
+  if (down) to = (at + 1) % tabs.length;
+  else if (up) to = (at - 1 + tabs.length) % tabs.length;
   else if (ev.key === "Home") to = 0;
   else if (ev.key === "End") to = tabs.length - 1;
   if (to >= 0) {
@@ -9285,13 +9590,17 @@ async function refreshSessions() {
     else if (groupsRes && groupsRes.ok) {
       try {
         const answered = await groupsRes.json();
-        groups = Array.isArray(answered) ? answered.filter((g) => g && g.id && Array.isArray(g.sessions) && g.sessions.length) : [];
+        groups = Array.isArray(answered) ? answered.filter((g) => g && g.id && Array.isArray(g.sessions)) : [];
       } catch (e) { /* as they were */ }
     }
     if (seq < sessionListShown) return false;
     sessionListShown = seq;
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
-    if (groups) groupList = groups;
+    if (groups) {
+      groupList = groups;
+      groupsKnown = true;
+      if (activePending) { const chosen = activePending; activePending = null; if (sessionList.some((s) => s.id === chosen)) noteActive(chosen); }
+    }
     forgetScreens(new Set(sessionList.map((s) => s.id)));
     renderTabs();
     const cur = sessionList.find((s) => s.id === sessionId);
@@ -9334,8 +9643,9 @@ window.addEventListener("keydown", (e) => {
   e.preventDefault();
   e.stopPropagation();
   // In a pane: the keys are the outer page's (the tabs are there).
-  if (PANE) { if (!e.repeat || action === "prev" || action === "next") toOuter({ type: "key", action }); return; }
-  if (e.repeat && action !== "prev" && action !== "next") return; // (a key held down opens one tab)
+  const held = action === "prev" || action === "next" || action === "prevgroup" || action === "nextgroup"; // (a key held down goes on)
+  if (PANE) { if (!e.repeat || held) toOuter({ type: "key", action }); return; }
+  if (e.repeat && !held) return; // (a key held down opens one tab)
   runTabKey(action, false);
 }, true);
 // What a key for the tabs does (`fromPane`: it was pressed in the side pane).
@@ -9347,11 +9657,25 @@ function runTabKey(action, fromPane) {
   }
   if (document.querySelector("dialog[open]")) return;
   if (fromPane) window.focus();
+  if (action === "sidebar") { setSidebar(!sidebarOpen); return; }
   if (action === "new") { openNewSession(); ime.focus({ preventScroll: true }); return; }
   if (action === "find") { openTabPicker(); return; }
+  if (action === "prevgroup" || action === "nextgroup") {
+    // The group before, or after (BT-009 FR-48): where it was left.
+    // (Asked of the server first, as when a group is opened.)
+    const from = sessionId;
+    refreshSessions().then(() => {
+      if (sessionId !== from) return; // (the page went elsewhere meanwhile)
+      const here = groupOf(sessionId);
+      const to = groupKeyTarget(liveGroups(), here ? here.id : null, action === "prevgroup" ? -1 : 1);
+      if (to && to !== sessionId) { switchToSession(to); ime.focus({ preventScroll: true }); }
+    });
+    return;
+  }
   if (action !== "prev" && action !== "next") return;
-  // The tabs of the row, as they are shown (those of a folded group are not).
-  const ids = Array.from(tabsEl.querySelectorAll(".tab")).filter((el) => el.offsetParent !== null && el.dataset.id).map((el) => el.dataset.id);
+  // The tabs of the list, as they are listed — whatever their group
+  // (those of a folded group are not) — also while the sidebar is hidden.
+  const ids = sideRows(sessionList, groupList, sessionId).filter((row) => row.id).map((row) => row.id);
   const to = tabKeyTarget(ids, sessionId, action === "prev" ? -1 : 1);
   if (to && to !== sessionId) { switchToSession(to); ime.focus({ preventScroll: true }); }
 }
@@ -9780,68 +10104,120 @@ renameInput.addEventListener("keydown", (e) => {
 });
 renameInput.addEventListener("blur", () => { if (renaming) endRename(true); });
 
-// The strip and actions share a single row. Remember the desired action
-// width independently of any temporary limit imposed by a small window.
+// The actions of the header fold into the menu, one after the other, when
+// the window is too narrow for them.
 // var: renderTabs can run before the header controls are initialised.
 var actionBar = document.getElementById("actions");
-const separator = document.getElementById("headersep");
-const overflowBtn = document.getElementById("overflow");
 const moreBtn = document.getElementById("more");
 const moreMenu = document.getElementById("moremenu");
-const widthKey = "bt.headerActions";
 const iconWidth = 34;
 const foldOrder = ["split", "find", "alltabs", "paste", "settings"];
 const defaultWidth = (foldOrder.length + 1) * iconWidth;
-let desiredWidth = Number(settingStored(widthKey)) || defaultWidth;
-// Reserve room for the active tab, overflow and creation controls.
-const stripReserve = 320;
-function clampActionWidth(width) {
-  return Math.max(iconWidth, Math.min(width, window.innerWidth - stripReserve));
-}
+// Room for the sidebar's button, + and the name of the session on show.
+const headerReserve = 150;
 function layoutHeader() {
   if (PANE) return;
-  const width = clampActionWidth(desiredWidth);
+  const width = Math.max(iconWidth, Math.min(defaultWidth, window.innerWidth - headerReserve));
   actionBar.style.width = width + "px";
-  separator.setAttribute("aria-valuenow", String(Math.round(100 * (1 - width / window.innerWidth))));
   foldOrder.forEach((id, i) => {
     const folded = width < defaultWidth - i * iconWidth;
     document.getElementById(id).hidden = folded;
     if (id !== "paste") moreMenu.querySelector('[data-action="' + id + '"]').hidden = !folded;
   });
-  // Measure without the chevron so a newly fitting strip can release it.
-  overflowBtn.hidden = true;
-  overflowBtn.hidden = tabsEl.scrollWidth <= tabsEl.clientWidth;
+  layoutSidebar();
   const active = tabsEl.querySelector(".active");
   if (active && !tabDrag && !tabsEl.contains(document.activeElement)) active.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
-function resizeHeader(width) {
-  desiredWidth = clampActionWidth(width);
-  layoutHeader();
-  storeSetting(widthKey, String(desiredWidth));
+// --- the sidebar (Issue #258; BT-009 FR-46) ---------------------------------
+// The sessions are listed in a sidebar, left of the terminal. Its button
+// in the header — or its key — hides it, all of it, and shows it again;
+// this browser keeps whether it is hidden, and how wide it is. In a narrow
+// window it lies over the terminal instead of beside it: it starts hidden
+// there, and choosing a session hides it again.
+const sideBarEl = document.getElementById("sidebar");
+const sideToggle = document.getElementById("sidetoggle");
+const sideSep = document.getElementById("sidesep");
+const sideShade = document.getElementById("sideshade");
+const SIDEBAR_KEY = "bt.sidebar", SIDEBAR_WIDTH_KEY = "bt.sidebarWidth";
+var sidebarNarrow = window.innerWidth < SIDE_NARROW;
+var sidebarOpen = !PANE && sideOpenFrom(settingStored(SIDEBAR_KEY), window.innerWidth);
+var sidebarWidth = settingStored(SIDEBAR_WIDTH_KEY); // as it is kept; null: the usual one
+function layoutSidebar() {
+  if (PANE) return;
+  const root = document.documentElement;
+  const narrow = window.innerWidth < SIDE_NARROW;
+  // The window became narrow: the sidebar would lie over the terminal — it
+  // is hidden. Wide again: as this browser keeps it.
+  if (narrow !== sidebarNarrow) {
+    sidebarNarrow = narrow;
+    sidebarOpen = sideOpenFrom(settingStored(SIDEBAR_KEY), window.innerWidth);
+  }
+  const width = sideWidthFrom(sidebarWidth, window.innerWidth);
+  root.classList.toggle("side-narrow", narrow);
+  root.classList.toggle("side-open", sidebarOpen);
+  root.style.setProperty("--side-w", width + "px");
+  root.style.setProperty("--header-h", document.querySelector("header").offsetHeight + "px");
+  sideShade.hidden = !(narrow && sidebarOpen);
+  sideToggle.setAttribute("aria-expanded", String(sidebarOpen));
+  sideSep.setAttribute("aria-valuenow", String(width));
+  sideSep.setAttribute("aria-valuemin", String(SIDE_WIDTH_MIN));
+  sideSep.setAttribute("aria-valuemax", String(SIDE_WIDTH_MAX));
+  paintCurName();
 }
-let actionRight;
-separator.onpointerdown = e => {
+function setSidebar(open) {
+  if (PANE || open === sidebarOpen) return;
+  const within = sideBarEl.contains(document.activeElement);
+  sidebarOpen = open;
+  // (What a narrow window does with it is not what is kept.)
+  if (!sidebarNarrow) storeSetting(SIDEBAR_KEY, open ? "shown" : "hidden");
+  layoutSidebar();
+  refit(); // (the terminal has another width)
+  if (!open && within) ime.focus({ preventScroll: true });
+  if (open) { const active = tabsEl.querySelector(".active"); if (active) active.scrollIntoView({ block: "nearest" }); }
+}
+// A session was chosen in the sidebar: where it lies over the terminal, it is in the way.
+function sideChosen() { if (sidebarNarrow && sidebarOpen) setSidebar(false); }
+// The session on show, said in the header while the sidebar is hidden.
+function paintCurName() {
+  const el = document.getElementById("curname");
+  const s = sessionList.find((x) => x.id === sessionId);
+  const show = !!s && !sidebarOpen && !PANE;
+  el.hidden = !show;
+  if (!show) return;
+  const group = groupOf(s.id);
+  const said = (group && !groupsPlain(groupList) ? groupSaid(group) + " › " : "") + sessionOptionLabel(s);
+  if (el.textContent !== said) { el.textContent = said; el.title = said; }
+}
+sideToggle.onclick = () => { setSidebar(!sidebarOpen); if (!sidebarOpen || !sidebarNarrow) ime.focus({ preventScroll: true }); };
+sideShade.onclick = () => { setSidebar(false); ime.focus({ preventScroll: true }); };
+document.getElementById("newgroup").onclick = () => makeGroup();
+function resizeSidebar(width) {
+  sidebarWidth = String(sideWidthFrom(String(width), window.innerWidth));
+  storeSetting(SIDEBAR_WIDTH_KEY, sidebarWidth);
+  layoutSidebar();
+  refit();
+}
+sideSep.onpointerdown = e => {
   if (e.button !== 0) return;
-  actionRight = actionBar.clientWidth + e.clientX;
-  separator.setPointerCapture(e.pointerId);
+  sideSep.setPointerCapture(e.pointerId);
   e.preventDefault();
 };
-separator.onpointermove = e => {
-  if (separator.hasPointerCapture(e.pointerId)) resizeHeader(actionRight - e.clientX);
+sideSep.onpointermove = e => {
+  if (sideSep.hasPointerCapture(e.pointerId)) resizeSidebar(e.clientX);
 };
-separator.onlostpointercapture = () => ime.focus({ preventScroll: true });
-separator.ondblclick = () => {
-  desiredWidth = defaultWidth;
-  storeSetting(widthKey, String(desiredWidth));
-  layoutHeader();
+sideSep.onlostpointercapture = () => ime.focus({ preventScroll: true });
+sideSep.ondblclick = () => {
+  sidebarWidth = null;
+  storeSetting(SIDEBAR_WIDTH_KEY, "");
+  layoutSidebar();
+  refit();
 };
-separator.onkeydown = e => {
+sideSep.onkeydown = e => {
   if (e.key === "Escape") ime.focus({ preventScroll: true });
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  resizeHeader(actionBar.clientWidth + (e.key === "ArrowLeft" ? iconWidth : -iconWidth));
+  resizeSidebar(sideWidthFrom(sidebarWidth, window.innerWidth) + (e.key === "ArrowLeft" ? -16 : 16));
 };
-overflowBtn.onclick = () => openTabPicker();
 function toggleMore(open) {
   moreBtn.setAttribute("aria-expanded", String(open));
   moreMenu.hidden = !open;

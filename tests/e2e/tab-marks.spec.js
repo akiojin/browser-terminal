@@ -141,7 +141,8 @@ test("a tab that is not looked at is marked when it prints and when its bell rin
   await expect(chip(page, g)).toHaveAttribute("data-mark", "bell");
   await expect(chip(page, g)).toHaveAttribute("title", /the bell rang in it$/);
   await page.screenshot({ path: test.info().outputPath("group-bell.png") });
-  await chip(page, g).click();
+  // (Opened elsewhere: a page that opens a folded group goes to it — BT-009 FR-48 — and its tab is looked at.)
+  await api("PATCH", `/groups/${g}`, { collapsed: false });
   await expect(chip(page, g)).not.toHaveClass(/collapsed/);
   // Another page lists it marked as well.
   const other = await page.context().newPage();

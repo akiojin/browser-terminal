@@ -587,6 +587,45 @@ pub fn history_problem_lines(reading: &StoreReading) -> Vec<OutcomeLine> {
 }
 
 /// The line reporting that format 1 was read into the split layout.
+/// Where the index is kept as it was before every tab was in a group
+/// (Issue #258; BT-003 FR-85).
+pub fn before_default_group_path(path: &Path) -> PathBuf {
+    with_suffix(&split::index_path(path), ".before-default-group")
+}
+
+/// A store that was written before every tab was in a group (its index
+/// names no default group) is read as one in which the tabs of no group are
+/// the default group's — and the next save writes it so. The index it was
+/// read from is copied first, once, so that what the tabs were like can be
+/// had back (BT-003 FR-85). `None`: there was nothing to keep.
+pub fn keep_before_default_group(reading: &StoreReading) -> Option<OutcomeLine> {
+    if reading.layout != Layout::Split || reading.source == Source::None || reading.groups.iter().any(|g| g.id == crate::tabs::DEFAULT_GROUP) {
+        return None;
+    }
+    let to = before_default_group_path(&reading.path);
+    if to.exists() {
+        return None; // (kept once: the first one is the one from before)
+    }
+    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // Written beside it and given its name when all of it is there: a copy
+    // that broke off half-way is not taken for the index as it was.
+    let tmp = to.with_file_name(format!("{name}.tmp"));
+    let copied = fs::copy(&reading.read_from, &tmp).and_then(|_| fs::rename(&tmp, &to));
+    if copied.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Some(match copied {
+        Ok(_) => OutcomeLine {
+            problem: false,
+            text: format!("session persistence: every tab is in a group from now on (the ones that were in none are in the default group); the index as it was is kept as {name}"),
+        },
+        Err(e) => OutcomeLine {
+            problem: true,
+            text: format!("session persistence: the index as it was before every tab was put into a group could not be kept as {name}: {e}"),
+        },
+    })
+}
+
 pub fn migrated_line(reading: &StoreReading) -> Option<OutcomeLine> {
     (reading.layout == Layout::One && reading.source != Source::None).then(|| OutcomeLine {
         problem: false,
