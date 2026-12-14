@@ -308,7 +308,10 @@ const UI_CHECKS = [
       await page.setViewportSize({ width: 1500, height: 900 });
       const wide = await settled(before);
       await shellSays('W', wide);
-      await page.setViewportSize({ width: 900, height: 600 });
+      // (The sidebar takes 240 px of it: the terminal is as wide as the
+      // checks after this one were written for — a line typed there does
+      // not come to fill a row to its last column.)
+      await page.setViewportSize({ width: 1140, height: 600 });
       const small = await settled(wide);
       assert(small.cols < wide.cols && small.rows < wide.rows, `the grid shrank: ${JSON.stringify([wide, small])}`);
       await shellSays('w2', small);
