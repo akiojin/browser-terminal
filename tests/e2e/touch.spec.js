@@ -273,7 +273,7 @@ test("a long press lifts a tab; dragged from there it is dropped where the finge
   await expect(tab(page, ids[0])).toHaveClass(/lifted/, { timeout: 2000 });
   // Behind the third tab.
   const box = await tab(page, ids[2]).boundingBox();
-  await f.move({ x: box.x + box.width - 4, y: box.y + box.height / 2 }, 8, 15);
+  await f.move({ x: box.x + box.width / 2, y: box.y + box.height - 4 }, 8, 15);
   await expect(page.locator("#tabs")).toHaveClass(/dragging/);
   await expect(tab(page, ids[0])).toHaveClass(/moving/);
   await expect(page.locator("#tabmark")).toBeVisible();
@@ -302,10 +302,10 @@ test("a lifted tab that is let go where it is opens its menu; a tap and a swipe 
   expect(await page.evaluate(() => sessionId)).toBe(ids[0]);
   await page.keyboard.press("Escape");
   await expect(page.locator("#tabmenu")).toBeHidden();
-  // A swipe along the row: no tab is lifted, none moves.
+  // A swipe along the list: no tab is lifted, none moves.
   const from = await centre(page, ids[2]);
   await f.down(from);
-  await f.move({ x: from.x - 60, y: from.y }, 6, 10);
+  await f.move({ x: from.x, y: from.y - 60 }, 6, 10);
   await page.waitForTimeout(700);
   await expect(page.locator("#tabs .lifted, #tabs .moving")).toHaveCount(0);
   await f.up();

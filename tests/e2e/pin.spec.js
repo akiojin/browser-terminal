@@ -70,7 +70,10 @@ test.afterEach(async () => {
   for (const s of await sessions()) {
     await fetch(`${base}/sessions/${s.id}`, { method: "DELETE", headers: AUTH });
   }
-  expect(await groups(), "a group does not outlive its tabs").toEqual([]);
+  for (const g of await groups()) {
+    if (g.id !== "default") await api("DELETE", `/groups/${g.id}`);
+  }
+  expect((await groups()).map((g) => [g.id, g.sessions]), "the default group is all that is left").toEqual([["default", []]]);
 });
 
 const api = (method, url, body) => fetch(`${base}${url}`, { method, headers: { ...AUTH, "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -118,16 +121,16 @@ async function drag(page, from, to) {
   const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   await page.mouse.move(at.x, at.y);
   await page.mouse.down();
-  await page.mouse.move(at.x + (to.x > at.x ? 10 : -10), at.y, { steps: 2 });
+  await page.mouse.move(at.x, at.y + (to.y > at.y ? 10 : -10), { steps: 2 });
   await page.mouse.move(to.x, to.y, { steps: 8 });
 }
-// A point of the element `el`: `part` of the way along it (0: its front edge).
-async function along(el, part) {
+// A point of the element `el`: `part` of the way down it (0: its upper edge).
+async function down(el, part) {
   // (The row is built again when its list changes: the element of a
   // moment ago may be gone, and the one in its place is asked.)
   let box = null;
   await expect.poll(async () => { box = await el.boundingBox(); return box !== null; }).toBe(true);
-  return { x: box.x + box.width * part, y: box.y + box.height / 2 };
+  return { x: box.x + box.width / 2, y: box.y + box.height * part };
 }
 
 
@@ -203,7 +206,7 @@ test("a tab is pinned and coloured from its menu; both are kept over a reload an
   expect((await sessions()).map((s) => [s.id, s.alive])).toEqual([[c, true], [a, true]]);
 });
 
-test("a pinned tab leaves its group and shows its own colour; drags keep the pinned first; another page follows", async ({ page, context }) => {
+test("a pinned tab stays in its group, first in it, and shows its own colour; drags keep the pinned first; another page follows", async ({ page, context }) => {
   test.setTimeout(120000);
   const [a, b, c, d] = await make(4);
   const g = await group([b, c], "work");
@@ -213,43 +216,47 @@ test("a pinned tab leaves its group and shows its own colour; drags keep the pin
   await open(page, a, 4);
   const other = await context.newPage();
   await open(other, d, 4);
+  expect(await pageRow(page)).toEqual(["[General]", a + "*", d + "*", "[work]", b + "*", c + "*"]);
   expect(await colorOf(page, c)).toEqual([true, "pink", "#ff8bcb"]);
   expect(await tab(page, b).evaluate((el) => [el.classList.contains("tinted"), el.style.getPropertyValue("--gcolor")])).toEqual([false, "#8ab4f8"]);
 
-  // Pinned from the menu: out of the group, in front; the other page shows it too.
+  // Pinned from the menu: the first of its group, and still in it; the other page shows it too.
   await tab(page, c).click({ button: "right" });
   await menu(page, "pin").click();
-  await expect.poll(() => pageRow(page)).toEqual([c, a, "[work]", b + "*", d]);
-  await expect.poll(() => pageRow(other)).toEqual([c, a, "[work]", b + "*", d]);
+  await expect.poll(() => pageRow(page)).toEqual(["[General]", a + "*", d + "*", "[work]", c + "*", b + "*"]);
+  await expect.poll(() => pageRow(other)).toEqual(["[General]", a + "*", d + "*", "[work]", c + "*", b + "*"]);
   await expect(tab(other, c)).toHaveClass(/pinned/);
-  expect(await serverGroups()).toEqual([["work", "blue", false, [b]]]);
-  await tab(page, a).click({ button: "right" });
+  expect(await serverGroups()).toEqual([["General", "grey", false, [a, d]], ["work", "blue", false, [c, b]]]);
+  await tab(page, d).click({ button: "right" });
   await menu(page, "pin").click();
-  await expect.poll(() => pageOrder(page)).toEqual([c, a, b, d]);
+  await expect.poll(() => pageOrder(page)).toEqual([d, a, c, b]);
 
-  // A pinned tab dragged to the end: no further than the last of the pinned.
-  const end = await along(tab(page, d), 0.9);
-  await drag(page, tab(page, c), { x: end.x + 20, y: end.y });
+  // A pinned tab dragged to the end of its group: no further than the last of the pinned.
+  await drag(page, tab(page, d), await down(tab(page, a), 0.9));
   await page.mouse.up();
-  await expect.poll(() => serverOrder()).toEqual([a, c, b, d]);
-  await expect.poll(() => pageOrder(page)).toEqual([a, c, b, d]);
-  expect((await marks()).map((m) => m[1])).toEqual([true, true, false, false]);
-  expect(await serverGroups()).toEqual([["work", "blue", false, [b]]]);
-  // A tab that is not pinned dragged to the front: behind them.
-  await drag(page, tab(page, d), await along(tab(page, a), 0.1));
+  await page.waitForTimeout(300);
+  expect(await serverOrder()).toEqual([d, a, c, b]);
+  // A tab that is not pinned dragged to the front of its group: behind them.
+  await drag(page, tab(page, a), await down(tab(page, d), 0.1));
   await page.mouse.up();
-  await expect.poll(() => serverOrder()).toEqual([a, c, d, b]);
+  await page.waitForTimeout(300);
+  expect(await serverOrder()).toEqual([d, a, c, b]);
+  expect((await marks()).map((m) => m[1])).toEqual([true, false, true, false]);
+  // Dragged into another group it is pinned still: behind the pinned of that group.
+  await drag(page, tab(page, d), await down(tab(page, b), 0.9));
+  await page.mouse.up();
+  await expect.poll(serverGroups).toEqual([["General", "grey", false, [a]], ["work", "blue", false, [c, d, b]]]);
   await expect.poll(() => pageOrder(other)).toEqual([a, c, d, b]);
   // Among themselves the pinned are moved.
-  await drag(page, tab(page, c), await along(tab(page, a), 0.1));
+  await drag(page, tab(page, d), await down(tab(page, c), 0.1));
   await page.mouse.up();
-  await expect.poll(() => serverOrder()).toEqual([c, a, d, b]);
-  // Put into a group from its menu: pinned no more.
-  await tab(page, a).click({ button: "right" });
-  await menu(page, "into:" + g).click();
-  await expect.poll(() => marks()).toEqual([[c, true, "pink"], [d, false, null], [b, false, null], [a, false, null]]);
-  expect(await serverGroups()).toEqual([["work", "blue", false, [b, a]]]);
-  await expect(tab(page, a)).not.toHaveClass(/pinned/);
+  await expect.poll(serverOrder).toEqual([a, d, c, b]);
+  // Moved to a group from its menu: pinned there too.
+  await tab(page, d).click({ button: "right" });
+  await menu(page, "into:default").click();
+  await expect.poll(() => marks()).toEqual([[d, true, null], [a, false, null], [c, true, "pink"], [b, false, null]]);
+  expect(await serverGroups()).toEqual([["General", "grey", false, [d, a]], ["work", "blue", false, [c, b]]]);
+  await expect(tab(page, d)).toHaveClass(/pinned/);
   await other.close();
 });
 

@@ -16,7 +16,8 @@ module.exports = defineConfig({
     // project's choice; `--headed` on the command line still overrides it.
     headless: true,
     channel: process.env.PW_CHANNEL || "chrome",
-    viewport: { width: 1100, height: 720 },
+    // (1100 px of terminal beside the 240 px of the sidebar: BT-009 FR-46.)
+    viewport: { width: 1340, height: 720 },
     screenshot: "only-on-failure",
   },
 });
