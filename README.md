@@ -170,7 +170,7 @@ Hold **Alt** and drag to select a box (while a program has the mouse — vim, tm
 
 To type into several tabs at once, right-click each tab and choose *Type into this tab too* (or right-click a group's label: *Type into all tabs of the group*). While one of the marked tabs is shown, what you type, paste or send with **Ctrl-C** / **Ctrl-D** goes to all of them; a bar above the terminal says which (*Typing into 3 tabs: …*) and **Stop** ends it. In a tab that is not marked, you type into that tab alone. The marks are this page's and are gone when it is opened again. Keys are encoded for the program in the tab that is shown.
 
-Closing a tab in which a program is still running asks first (*A program is running in …*); a tab whose shell is waiting at its prompt closes at once, as before. Either way, what the tab printed is kept under **Past sessions**.
+Closing a tab in which a program is still running asks first (*A program is running in …*); a tab whose shell is waiting at its prompt closes at once, as before. Either way, what the tab printed is kept under **Past sessions** — except for a new tab into which nothing was typed: it holds nothing but its shell's prompt, and is not kept.
 
 Drop files on the terminal to upload them into the directory the tab is in (the one in the header). A file that is there already is replaced only if you say so; folders are not sent; a file can be up to 1 GiB. Nothing is typed into the terminal.
 

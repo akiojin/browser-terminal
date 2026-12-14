@@ -177,6 +177,10 @@ struct IndexSession {
     pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color: Option<String>,
+    /// Nothing was typed into it yet (BT-003 FR-82). Written only while
+    /// that is so; a version that does not know it reads past it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    untouched: bool,
     history: HistoryRef,
 }
 
@@ -844,6 +848,8 @@ pub struct SplitReading {
     /// The open sessions whose tab is pinned or has a colour of its own
     /// (BT-003 FR-79), by the session's id: (pinned, colour).
     pub tab_marks: HashMap<String, (bool, Option<String>)>,
+    /// The open sessions nothing was typed into yet (BT-003 FR-82).
+    pub untouched: std::collections::HashSet<String>,
     /// History files that were named and could not be used.
     pub problems: Vec<String>,
 }
@@ -868,6 +874,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
     let mut plan = RestorePlan::default();
     let mut profiles = HashMap::new();
     let mut tab_marks = HashMap::new();
+    let mut untouched = std::collections::HashSet::new();
     let mut on_disk = Vec::new();
     let mut problems = Vec::new();
     let mut seen = HashSet::new();
@@ -905,6 +912,9 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
         }
         if s.pinned || s.color.is_some() {
             tab_marks.insert(s.id.clone(), (s.pinned, s.color));
+        }
+        if s.untouched {
+            untouched.insert(s.id.clone());
         }
         plan.sessions.push(StoredSession {
             id: s.id,
@@ -948,7 +958,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             on_disk: Some(on_disk),
         });
     }
-    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, groups: index.groups, profiles, tab_marks, problems }))
+    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, groups: index.groups, profiles, tab_marks, untouched, problems }))
 }
 
 /// One open tab in a save: who it is, and what of its history the save
@@ -966,6 +976,8 @@ pub struct OpenSave {
     /// The tab is pinned; the colour of its own (BT-003 FR-79).
     pub pinned: bool,
     pub color: Option<String>,
+    /// Nothing was typed into it yet (BT-003 FR-82).
+    pub untouched: bool,
     /// The history that is to be kept is `start..from + bytes.len()` of
     /// the session's stream…
     pub start: u64,
@@ -1690,6 +1702,7 @@ impl Writer {
                 profile: open.profile.clone().filter(|s| !s.is_empty()),
                 pinned: open.pinned,
                 color: open.color.clone().filter(|c| crate::tabs::COLORS.contains(&c.as_str())),
+                untouched: open.untouched,
                 history,
             });
         }
@@ -1885,7 +1898,7 @@ mod tests {
     }
 
     fn open(id: &str, start: u64, from: u64, bytes: &[u8]) -> OpenSave {
-        OpenSave { profile: None, pinned: false, color: None,
+        OpenSave { profile: None, pinned: false, color: None, untouched: false,
             id: id.into(),
             name: format!("shell-{id}"),
             user_name: None,

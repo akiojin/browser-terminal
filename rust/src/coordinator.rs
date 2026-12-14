@@ -529,6 +529,10 @@ pub enum Command {
     Attach { target: AttachTarget, client: ClientTx, reply: oneshot::Sender<Option<Attached>> },
     Detach { session: String, client: u64 },
     Input { session: String, data: Vec<u8> },
+    /// What a page says on its own to the session's program — an answer
+    /// to a query, a focus report: written like input, and nobody typed it
+    /// (BT-003 FR-82).
+    Answer { session: String, data: Vec<u8> },
     Resize { session: String, cols: u16, rows: u16 },
     List { reply: oneshot::Sender<Vec<SessionInfo>> },
     Kill { id: String, reply: oneshot::Sender<bool> },
@@ -633,6 +637,12 @@ struct Session {
     /// Its tab is pinned (BT-003 FR-77), and the colour of its own (FR-78).
     pinned: bool,
     color: Option<String>,
+    /// Nothing was typed into it yet, by a page or through the API: it is
+    /// a new session, and what its history holds is what its shell said
+    /// when it started. Closed like that, it is not kept as a past
+    /// session (BT-003 FR-82). Not so for a session that was opened again
+    /// from a past one.
+    untouched: bool,
     /// Where the output is, as far as telling a bell takes.
     bells: BellTracker,
     /// The commands the shell's marks tell of (BT-003 FR-71).
@@ -689,6 +699,13 @@ struct Session {
 
 /// How many changes of a session's size are remembered in memory.
 const SIZES_KEPT: usize = 1024;
+
+/// A session nothing was typed into is not kept as a past session when its
+/// tab is closed — unless its shell said more than this at its start
+/// (BT-003 FR-82): a banner and a prompt are well under it, and what is
+/// over it is output somebody may want (a profile whose shell is a
+/// program that prints on its own).
+const UNTOUCHED_KEPT_FROM: usize = 16 * 1024;
 
 impl Session {
     /// The shell's console is `cols` × `rows` from the history's end on.
@@ -750,6 +767,7 @@ impl Session {
             profile: self.profile.clone(),
             pinned: self.pinned,
             color: self.color.clone(),
+            untouched: self.untouched,
             start: start as u64,
             from: from as u64,
             bytes,
@@ -945,6 +963,11 @@ pub struct Core {
     /// saved in this run, because the first save would move that file over
     /// the backup and the second would drop it (Issue #61).
     saves_blocked: bool,
+    /// The tests of this module close sessions they typed nothing into
+    /// and look at the past session: for them, such a session is kept
+    /// (the tests of FR-82 itself switch this off).
+    #[cfg(test)]
+    keep_untouched: bool,
     /// [`StoreTarget::resync`], as the last snapshot saw it.
     resync_seen: u64,
     /// Histories are not kept whole (the disk is short of space), as the
@@ -983,6 +1006,8 @@ impl Core {
             restore_executed: false,
             persist_due: None,
             saves_blocked: false,
+            #[cfg(test)]
+            keep_untouched: false,
             resync_seen: 0,
             history_stopped: false,
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
@@ -1493,6 +1518,7 @@ impl Core {
             profile: profile.as_ref().map(|p| p.name.clone()),
             pinned: false,
             color: None,
+            untouched: new.restored.is_none(),
             bells: BellTracker::default(),
             commands: Commands::default(),
             shown: false,
@@ -1580,22 +1606,36 @@ impl Core {
         self.audit(&session.name, "api", command);
         pty.send(PtyOp::Write(format!("{command}\r").into_bytes()));
         let outcome = ExecOutcome::Sent { session: session.id.clone(), seq: session.transcript.seq() };
+        self.typed_into(id);
         if let Some(session) = self.session_mut(id) {
             session.touch();
         }
         outcome
     }
 
-    /// Input from an attached client.
-    fn input(&mut self, id: &str, data: Vec<u8>) {
+    /// Input from an attached client. `typed`: somebody typed it (or
+    /// pasted it, or pressed a button for it); not so for what the page
+    /// says on its own.
+    fn input(&mut self, id: &str, data: Vec<u8>, typed: bool) {
         if !self.guard.accepts_work() {
             return; // Quiescing: input is refused (BT-004 FR-9)
         }
         let Some(session) = self.session_mut(id) else { return };
-        if let Some(pty) = session.pty.as_ref() {
-            pty.send(PtyOp::Write(data));
-            session.touch();
+        let Some(pty) = session.pty.as_ref() else { return };
+        pty.send(PtyOp::Write(data));
+        session.touch();
+        if typed {
+            self.typed_into(id);
         }
+    }
+
+    /// Something was typed into the session, for the first time: from
+    /// now on it is kept when its tab is closed (BT-003 FR-82). Saved at
+    /// once — a restart must not take it for a session nobody used.
+    fn typed_into(&mut self, id: &str) {
+        let Some(session) = self.session_mut(id).filter(|s| s.untouched) else { return };
+        session.untouched = false;
+        self.persist_now();
     }
 
     /// `GET /api/transcript`: the plain text after entry `since`.
@@ -1897,6 +1937,18 @@ impl Core {
         Some(session.alive && session.pty.as_ref().is_some_and(|pty| has_child(pty.pid())))
     }
 
+    /// A session nothing was typed into, in which a program runs all the
+    /// same — its profile's shell started one: what that program printed
+    /// is kept when the tab is closed (BT-003 FR-82), as the page says
+    /// when it asks before closing such a tab (FR-76).
+    fn keep_if_running(&mut self, id: &str, has_child: &dyn Fn(u32) -> bool) {
+        if self.running_in(id, has_child) == Some(true) {
+            if let Some(session) = self.session_mut(id) {
+                session.untouched = false;
+            }
+        }
+    }
+
     /// Close a tab (BT-003 FR-23): end the shell if it is alive, close the
     /// attached clients, and keep the session — name, cwd, timestamps and
     /// the scrollback tail — as a past session. Saved at once.
@@ -1909,7 +1961,8 @@ impl Core {
         true
     }
 
-    /// Move the session at `index` to the past sessions.
+    /// Move the session at `index` to the past sessions — or, when
+    /// nothing was typed into it and its tab is closed, nowhere.
     fn close_tab(&mut self, index: usize, by: ClosedBy) {
         let mut session = self.sessions.remove(index);
         self.guard.session_destroyed();
@@ -1917,6 +1970,25 @@ impl Core {
             ClosedBy::Tab => "tab",
             ClosedBy::Exit => "exit",
         };
+        // A new session nothing was typed into, closed by its tab: what it
+        // holds is what its shell said when it started, and that is not
+        // kept (BT-003 FR-82, Issue #248). A shell that ended by itself is
+        // kept — what it said may be why it ended — and so is a history
+        // that is more than a shell says at its start.
+        let said = session.scrollback.base() + session.scrollback.len();
+        #[cfg(test)]
+        let said = if self.keep_untouched { usize::MAX } else { said };
+        if by == ClosedBy::Tab && session.untouched && said <= UNTOUCHED_KEPT_FROM {
+            self.audit(&session.name, "server", &format!("tab closed: nothing was typed, not kept as a past session ({})", session.id));
+            // At once: it must not be a tab again after a restart.
+            self.persist_now();
+            session.broadcast(&Outbound::Text(json(&ClosedMsg { kind: "closed", reason })));
+            session.broadcast(&Outbound::Close);
+            if let Some(pty) = session.pty.take() {
+                pty.kill();
+            }
+            return;
+        }
         if by == ClosedBy::Exit {
             // Nobody asked for this tab to go: say where it went.
             self.audit(&session.name, "server", &format!("tab closed: the shell exited ({})", session.id));
@@ -2366,6 +2438,11 @@ impl Core {
             // The groups the store names, as far as their tabs came back.
             self.groups = std::mem::take(&mut reading.groups);
             // The pinned tabs, and the colours the tabs have of their own (BT-003 FR-79).
+            for id in std::mem::take(&mut reading.untouched) {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    session.untouched = true;
+                }
+            }
             for (id, (pinned, color)) in std::mem::take(&mut reading.tab_marks) {
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
                     session.pinned = pinned;
@@ -2501,7 +2578,8 @@ impl Core {
                 }
             }
             Command::Viewing { session, client, viewing } => self.viewing(&session, client, viewing),
-            Command::Input { session, data } => self.input(&session, data),
+            Command::Input { session, data } => self.input(&session, data, true),
+            Command::Answer { session, data } => self.input(&session, data, false),
             Command::Resize { session, cols, rows } => {
                 if cols > 0 && rows > 0 {
                     if let Some(s) = self.session_mut(&session) {
@@ -2522,6 +2600,11 @@ impl Core {
                 let _ = reply.send(self.destroy(&id));
             }
             Command::Close { id, reply } => {
+                // (The processes are looked at only for a session nothing was typed into.)
+                if self.sessions.iter().any(|s| s.id == id && s.untouched) {
+                    let parents = crate::update::process::Parents::now();
+                    self.keep_if_running(&id, &|pid| parents.has(pid));
+                }
                 let _ = reply.send(self.close(&id));
             }
             Command::Running { id, reply } => {
@@ -2714,6 +2797,12 @@ impl Coordinator {
 
     pub fn input(&self, session: String, data: Vec<u8>) {
         self.send(Command::Input { session, data });
+    }
+
+    /// What a page says on its own (an answer to a query, a focus
+    /// report): written like input, and not counted as typing.
+    pub fn answer(&self, session: String, data: Vec<u8>) {
+        self.send(Command::Answer { session, data });
     }
 
     pub fn resize(&self, session: String, cols: u16, rows: u16) {
@@ -2958,7 +3047,9 @@ mod tests {
                 Profile { name: "plain".into(), shell: ShellCommand { program: "plain.exe".into(), args: vec![] }, cwd: None },
             ],
         };
-        Rig { core: Core::new(cfg, backend.clone(), tx), rx, backend }
+        let mut core = Core::new(cfg, backend.clone(), tx);
+        core.keep_untouched = true;
+        Rig { core, rx, backend }
     }
 
     /// A config directory of its own, a rig that saves into it, and the
@@ -5081,6 +5172,117 @@ mod tests {
         assert!(rig.attach_to(&id).attached.is_none());
     }
 
+    // --- a session nothing was typed into (BT-003 FR-82; Issue #248) ----------
+
+    /// A rig in which FR-82 is in force (the rig of the other tests keeps
+    /// every closed session).
+    fn strict(mut rig: Rig) -> Rig {
+        rig.core.keep_untouched = false;
+        rig
+    }
+
+    #[test]
+    fn a_tab_nothing_was_typed_into_is_closed_without_a_past_session() {
+        let mut rig = strict(rig());
+        let mut c = rig.attach_new();
+        let id = c.session();
+        rig.output(0, b"Shell 7.4\r\nPS> ");
+        // What the page says on its own is written to the shell, and is
+        // not typing: an answer to a query, a focus report.
+        rig.core.handle(Command::Answer { session: id.clone(), data: b"\x1b[?1;2c".to_vec() });
+        rig.core.handle(Command::Answer { session: id.clone(), data: b"\x1b[I".to_vec() });
+        c.drain();
+
+        assert!(rig.core.close(&id));
+        // The page is told as for any closed tab, and the shell is ended.
+        let said = c.drain();
+        assert_eq!(said[said.len() - 2..], [Outbound::Text(r#"{"type":"closed","reason":"tab"}"#.into()), Outbound::Close]);
+        // (The kill does not wait in the queue of the writes.)
+        let ops = rig.ops(0, 3);
+        assert_eq!(ops.len(), 3, "{ops:?}");
+        for op in [PtyOp::Write(b"\x1b[?1;2c".to_vec()), PtyOp::Write(b"\x1b[I".to_vec()), PtyOp::Kill] {
+            assert!(ops.contains(&op), "{op:?} in {ops:?}");
+        }
+        assert!(rig.list().is_empty());
+        assert!(rig.core.list_past().sessions.is_empty(), "not kept");
+        assert!(matches!(rig.core.reopen(&id), Err(ReopenError::NoSuchSession)));
+        // Its label is free again for nobody: the next one is shell-2.
+        assert_eq!(rig.attach_new().attached.unwrap().name, "shell-2");
+    }
+
+    #[test]
+    fn what_was_typed_into_is_kept_and_so_is_what_ended_by_itself_or_said_much() {
+        let mut rig = strict(rig_with_cap(1 << 20));
+        let kept = |rig: &Rig| rig.core.list_past().sessions.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        // Typed into by a page.
+        let a = rig.attach_new().session();
+        rig.core.handle(Command::Input { session: a.clone(), data: b"ls\r".to_vec() });
+        assert!(rig.core.close(&a));
+        assert_eq!(kept(&rig), ["shell-1"]);
+        // A command through the API.
+        let b = rig.attach_new().session();
+        assert!(matches!(rig.core.exec(&b, "echo hi"), ExecOutcome::Sent { .. }));
+        assert!(rig.core.close(&b));
+        assert_eq!(kept(&rig), ["shell-2", "shell-1"]);
+        // A shell that ended by itself: what it said may be why.
+        let _c = rig.attach_new().session();
+        rig.output(2, b"shell: cannot start\r\n");
+        rig.emit(2, PtyEvent::Exited);
+        assert!(kept(&rig).contains(&"shell-3".to_string()), "{:?}", kept(&rig));
+        // More than a shell says at its start.
+        let d = rig.attach_new().session();
+        rig.output(3, &vec![b'x'; UNTOUCHED_KEPT_FROM + 1]);
+        assert!(rig.core.close(&d));
+        assert!(kept(&rig).contains(&"shell-4".to_string()), "{:?}", kept(&rig));
+        // Just a prompt, up to the bound: not kept.
+        let e = rig.attach_new().session();
+        rig.output(4, &vec![b'x'; UNTOUCHED_KEPT_FROM]);
+        assert!(rig.core.close(&e));
+        assert!(!kept(&rig).contains(&"shell-5".to_string()), "{:?}", kept(&rig));
+        // A program runs in it (its profile's shell started one): kept.
+        let f = rig.attach_new().session();
+        rig.core.keep_if_running(&f, &|_| false);
+        assert!(rig.core.sessions.iter().any(|s| s.id == f && s.untouched), "a shell at its prompt");
+        rig.core.keep_if_running(&f, &|_| true);
+        assert!(rig.core.close(&f));
+        assert!(kept(&rig).contains(&"shell-6".to_string()), "{:?}", kept(&rig));
+        // A past session opened again has a history: closed untouched, it stays.
+        let again = rig.core.reopen(&a).expect("reopened");
+        assert!(rig.core.close(&again.id));
+        assert!(kept(&rig).contains(&"shell-1".to_string()), "{:?}", kept(&rig));
+    }
+
+    #[test]
+    fn whether_something_was_typed_is_saved_at_once_and_a_restart_keeps_it() {
+        let p = Persisted::new();
+        let (ia, ib);
+        {
+            let mut rig = strict(p.started());
+            (ia, ib) = (rig.attach_new().session(), rig.attach_new().session());
+            rig.output(0, b"PS> ");
+            rig.output(1, b"PS> ");
+            rig.core.handle(Command::Input { session: ib.clone(), data: b"ls\r".to_vec() });
+            p.disk.flush();
+            let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.index()).unwrap()).unwrap();
+            let saved: Vec<(String, serde_json::Value)> =
+                index["sessions"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap().to_string(), s["untouched"].clone())).collect();
+            // (Written only while nothing was typed.)
+            assert_eq!(saved, [(ia.clone(), serde_json::json!(true)), (ib.clone(), serde_json::Value::Null)]);
+        }
+        // The next start (a restart, or the version an update starts):
+        // both are restored, with the marker.
+        let mut rig = strict(p.started());
+        assert_eq!(rig.list().iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [ia.clone(), ib.clone()]);
+        assert!(rig.core.close(&ia));
+        assert!(rig.core.close(&ib));
+        assert_eq!(rig.core.list_past().sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [ib.clone()]);
+        p.disk.flush();
+        // …and after one more start, neither is a tab and the one is past.
+        let mut rig = strict(p.started());
+        assert!(rig.list().is_empty());
+        assert_eq!(rig.core.list_past().sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [ib]);
+    }
+
     // --- open tabs and past sessions (BT-003 FR-21..FR-29) --------------------
 
     #[test]
@@ -5507,7 +5709,7 @@ mod tests {
         assert_eq!(ticket.confirmation().len(), 3, "{:?}", ticket.confirmation());
         // The request changed nothing.
         assert!(!rig.core.updating_flag().load(Ordering::Acquire));
-        rig.core.input(&a.session(), b"still typing".to_vec());
+        rig.core.input(&a.session(), b"still typing".to_vec(), true);
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"still typing".to_vec())]);
 
         let mut answer = proceed(&mut rig, &ticket);
@@ -5516,7 +5718,7 @@ mod tests {
         assert!(rig.core.updating_flag().load(Ordering::Acquire));
         assert_eq!(a.drain(), [Outbound::Text(UPDATING_MSG.into())]);
         assert_eq!(b.drain(), [Outbound::Text(UPDATING_MSG.into())]);
-        rig.core.input(&a.session(), b"too late".to_vec());
+        rig.core.input(&a.session(), b"too late".to_vec(), true);
         assert_eq!(rig.core.exec(&a.session(), "dir"), ExecOutcome::Updating);
         assert_eq!(rig.core.create(None, None, None), Err(UPDATING_REFUSAL.to_string()));
         assert!(!rig.core.close(&a.session()) && !rig.core.destroy(&b.session()));
@@ -5630,7 +5832,7 @@ mod tests {
         assert!(!rig.core.updating_flag().load(Ordering::Acquire));
         assert_eq!(a.drain(), [Outbound::Text(RESUMED_MSG.into())]);
         // The shell was never touched and takes input again.
-        rig.core.input(&a.session(), b"dir\r".to_vec());
+        rig.core.input(&a.session(), b"dir\r".to_vec(), true);
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"dir\r".to_vec())]);
         assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true]);
         assert!(rig.core.create(None, None, None).is_ok());
@@ -5765,7 +5967,7 @@ mod tests {
         assert_eq!(got[0], Outbound::Binary(crate::restore::restore_suffix(b"PS> work\r\n")), "{got:?}");
         assert_eq!(got[1], Outbound::Text(RESUMED_MSG.into()));
         // The fresh shell serves the same tab.
-        rig.core.input(&id, b"dir\r".to_vec());
+        rig.core.input(&id, b"dir\r".to_vec(), true);
         assert_eq!(rig.ops(1, 1), [PtyOp::Write(b"dir\r".to_vec())]);
         rig.output(1, b"new output");
         assert_eq!(a.drain(), [Outbound::Binary(b"new output".to_vec())]);
