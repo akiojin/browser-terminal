@@ -1681,8 +1681,16 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(v.state, "busy", "loading: an update is not a stall");
   ok(/being updated/.test(v.title), "loading: the update is said (" + v.title + ")");
 
-  v = h.loadingView({ ...base, updating: true }, 121000);
+  v = h.loadingView({ ...base, updating: true, tray: true }, 121000);
   ok(/Stop server.*Start server/.test(v.note) && /bt update status/.test(v.note), "loading: recovery after a long update");
+
+  v = h.loadingView({ ...base, updating: true, tray: false }, 121000);
+  ok(!/tray/.test(v.note) && /Ctrl\+C/.test(v.note) && /bt update status/.test(v.note), "loading: recovery without a tray");
+  for (const tray of [true, false]) {
+    v = h.loadingView({ ...base, state: "failed", wasUpdating: true, tray, note: "Gave up." }, 190000);
+    ok(v.retry && /Gave up.*bt update status/.test(v.note) && (tray ? /Stop server/.test(v.note) : /Ctrl\+C/.test(v.note)),
+      "loading: update recovery survives exhausted retries");
+  }
 
   // A failure: shown at once, with what failed and where.
   v = h.loadingView({ ...base, phase: "receive", state: "failed", error: "The connection was lost.", note: "Trying again…" }, 1001);

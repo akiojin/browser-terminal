@@ -535,6 +535,7 @@ pub enum Command {
     Answer { session: String, data: Vec<u8> },
     Resize { session: String, cols: u16, rows: u16 },
     List { reply: oneshot::Sender<Vec<SessionInfo>> },
+    PageList { reply: oneshot::Sender<Option<Vec<SessionInfo>>> },
     Kill { id: String, reply: oneshot::Sender<bool> },
     /// Close a tab: end the shell and keep the session as a past session.
     Close { id: String, reply: oneshot::Sender<bool> },
@@ -2595,6 +2596,11 @@ impl Core {
                     }
                 }
             }
+            Command::PageList { reply } => {
+                // Decide in the same actor turn as the snapshot. Resume may
+                // already have run when the HTTP task reads this reply.
+                let _ = reply.send(self.guard.accepts_work().then(|| self.list()));
+            }
             Command::List { reply } => {
                 let _ = reply.send(self.list());
             }
@@ -2813,6 +2819,11 @@ impl Coordinator {
 
     pub async fn list(&self) -> Vec<SessionInfo> {
         self.ask(|reply| Command::List { reply }).await.unwrap_or_default()
+    }
+
+    /// None keeps the page's last tab list while shells are replaced.
+    pub async fn page_list(&self) -> Option<Vec<SessionInfo>> {
+        self.ask(|reply| Command::PageList { reply }).await.flatten()
     }
 
     pub async fn kill(&self, id: String) -> bool {
@@ -5960,8 +5971,14 @@ mod tests {
         rig.core.persist_timer_fired();
         assert_eq!(p.saved()[0].scrollback, b"PS> work\r\n");
 
+        let (reply, mut during) = oneshot::channel();
+        rig.core.handle(Command::PageList { reply });
         let (reply, _done) = oneshot::channel();
         rig.core.handle(Command::UpdateResume { reply });
+        assert!(during.try_recv().unwrap().is_none());
+        let (reply, mut after) = oneshot::channel();
+        rig.core.handle(Command::PageList { reply });
+        assert!(after.try_recv().unwrap().unwrap()[0].alive);
         assert!(!rig.core.updating_flag().load(Ordering::Acquire));
         assert_eq!(rig.backend.spawns.lock().unwrap().len(), 2);
         assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id.clone(), true)]);
