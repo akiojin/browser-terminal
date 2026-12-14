@@ -1063,12 +1063,36 @@ impl Snapshot {
     /// counted — the caller has to bring them whole.
     pub fn take_over(&mut self, earlier: &Snapshot) -> usize {
         let mut apart = 0;
+        // A close moves the last save to the past record. Only the queued
+        // snapshot knows which earlier bytes it inherited (#266). Preserve
+        // that record across further saves, up to and including a reopen.
+        let closed: HashMap<_, _> = earlier.past.iter()
+            .filter(|p| p.closed.is_some())
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        for past in &mut self.past {
+            if past.closed.is_none() {
+                continue;
+            }
+            if let Some(before) = closed.get(past.id.as_str()) {
+                Arc::clone_from(past, before);
+            } else if let Some(before) = earlier.open.iter().find(|o| o.id == past.id) {
+                let last = &mut Arc::make_mut(past).closed.as_mut().unwrap().last;
+                if !last.take_over(before) {
+                    apart += 1;
+                }
+            }
+        }
         for open in &mut self.open {
             if let Some(before) = earlier.open.iter().find(|o| o.id == open.id) {
                 if !open.take_over(before) {
                     apart += 1;
                 }
-            } else if open.from != 0 && open.from != open.start && open.adopt.is_none() {
+            } else if let Some(adopt) = &mut open.adopt {
+                if let Some(before) = closed.get(adopt.past_id.as_str()) {
+                    *adopt = Arc::new(Adopt { past_id: before.id.clone(), closed: before.closed.clone() });
+                }
+            } else if open.from != 0 && open.from != open.start {
                 // (A session the earlier one did not have began after
                 // it: what it brings begins with its first byte — or
                 // goes on from the past session's file it takes over.)
@@ -3018,6 +3042,27 @@ mod tests {
 
     fn body(dir: &TempDir, name: &str) -> Vec<u8> {
         fs::read(dir.history(name)).unwrap()[16..].to_vec()
+    }
+
+    /// A pending append is the only copy of bytes no longer in memory.
+    /// Closing, then replacing the close again, must keep it and its marks.
+    #[test]
+    fn a_pending_append_survives_a_close_and_another_save() {
+        let dir = TempDir::new();
+        let (mut w, resync) = writer(&dir);
+        w.save(&Snapshot { open: vec![open("b", 0, 0, b"0123")], ..Snapshot::default() }).unwrap();
+        let mut append = open("b", 3, 4, b"4567");
+        append.marks.push(Mark { at: 5, kind: MarkKind::Line });
+        let waiting = Snapshot { open: vec![append], ..Snapshot::default() };
+        let record = closed("b", open("b", 8, 8, b"89"), b"89");
+        let mut close = Snapshot { past: vec![record.clone()], ..Snapshot::default() };
+        assert_eq!(close.take_over(&waiting), 0);
+        let mut next = Snapshot { past: vec![record], ..Snapshot::default() };
+        assert_eq!(next.take_over(&close), 0);
+        w.save(&next).unwrap();
+        assert_eq!(body(&dir, "past-b.log"), b"0123456789");
+        assert_eq!(fs::read(dir.history("past-b.marks")).unwrap().len(), 9);
+        assert_eq!(resync.load(Ordering::Acquire), 0);
     }
 
     /// A tab is closed: its history file — everything it ever put out,

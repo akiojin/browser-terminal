@@ -3108,6 +3108,14 @@ mod tests {
             rig.core.execute_startup_restore(Some(reading));
             rig
         }
+        /// Keep the next saves pending until the sender is dropped.
+        fn hold_writes(&self) -> std::sync::mpsc::Sender<()> {
+            self.disk.flush();
+            let (release, blocked) = std::sync::mpsc::channel();
+            self.disk.run(move || { let _ = blocked.recv(); });
+            release
+        }
+
         /// The sessions on disk, once every queued write is done.
         fn saved(&self) -> Vec<StoredSession> {
             self.disk.flush();
@@ -4001,12 +4009,15 @@ mod tests {
         let (closed, all) = {
             let mut rig = p.started();
             let a = rig.attach_new();
+            let release = p.hold_writes();
             let all = three_mib(&mut rig, &a.session());
             assert!(rig.core.close(&a.session()));
+            drop(release);
             assert_eq!(rig.core.list_past().sessions[0].bytes, all.len());
             (a.session(), all)
         };
-        assert!(file_body(&p, &format!("past-{closed}.log")) == all, "the past session's file is the whole history");
+        let body = file_body(&p, &format!("past-{closed}.log"));
+        assert!(body == all, "past history: got {} bytes, expected {}", body.len(), all.len());
 
         let mut rig = p.started();
         assert_eq!(rig.core.list_past().sessions[0].bytes, all.len());
@@ -4049,9 +4060,12 @@ mod tests {
         let p = Persisted::new();
         let mut rig = p.started();
         let a = rig.attach_new();
+        let release = p.hold_writes();
         let all = three_mib(&mut rig, &a.session());
         assert!(rig.core.close(&a.session()));
+        rig.core.persist_now(); // Another save also replaces the pending close.
         let info = rig.core.reopen(&a.session()).expect("reopened");
+        drop(release);
         rig.output(1, b"PS> ");
         let hello = text_json(&rig.attach_to(&info.id).drain()[0]);
         assert_eq!(hello["history_from"], 0);
