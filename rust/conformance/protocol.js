@@ -18,7 +18,7 @@ const RESTORE_MARKER = RESTORE_BOUNDARY +
 const HELLO_KEYS = ['type', 'id', 'name', 'user_name', 'machine', 'alive', 'restored', 'cwd', 'replay_bytes', 'replay_from', 'history_from', 'history_stopped', 'cast'];
 // (`cast`: the server takes input for other tabs along with this one's — BT-006 FR-11, item 17.)
 // (`unseen`, `bell`: what a tab nobody is looking at has to say — BT-003 FR-68. `profile`: the profile the tab was opened with — FR-70. `title`: the title the program gave its terminal — FR-72. `pinned`, `color`: a tab that is pinned, and its colour — FR-77, FR-78.)
-const SESSION_KEYS = ['id', 'name', 'user_name', 'created_at', 'alive', 'cwd', 'unseen', 'bell', 'profile', 'title', 'pinned', 'color'];
+const SESSION_KEYS = ['id', 'name', 'user_name', 'created_at', 'alive', 'cwd', 'unseen', 'bell', 'profile', 'title', 'pinned', 'color', 'group'];
 // One audit log line: local RFC 3339 time, session label, origin, text.
 const AUDIT_LINE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\tsession=[^\t]+\tvia=(ws|api|server)\t[^\t\r\n]*$/;
 
@@ -475,70 +475,94 @@ const MAIN_CHECKS = [
     },
   },
   {
-    id: 'P24', title: 'the groups of tabs: /groups lists, makes, changes, moves and takes apart; a move says the group; every attached client is told; no session is touched (BT-003 FR-63 to FR-65)',
+    id: 'P24', title: 'the groups of tabs: every tab is in one, the default group is always there; /groups lists, makes, changes, moves and deletes; a move says the group; a group remembers the tab that was chosen; every attached client is told; no session is touched (BT-003 FR-63 to FR-65, FR-83, FR-84)',
     async run({ s }) {
       const clients = [];
       for (let n = 0; n < 4; n++) clients.push(await wsOpen(s, { session: 'new' }));
       for (const c of clients) await c.waitFor((x) => x.hello());
       const [a, b, c, d] = clients.map((x) => x.hello().id);
-      const order = async () => (await (await request(s, 'GET', '/sessions')).json()).map((x) => x.id);
+      const list = async () => (await request(s, 'GET', '/sessions')).json();
+      const order = async () => (await list()).map((x) => x.id);
       const groups = async () => (await request(s, 'GET', '/groups')).json();
+      const tabsOf = async () => (await groups()).map((x) => x.sessions);
       const told = () => clients.map((x) => x.text().filter((t) => t === '{"type":"tabs_moved"}').length);
       const toldAll = async (n) => { await clients[0].waitFor(() => told().every((k) => k === n), 5000); };
-      assertEq(await groups(), [], 'no groups to begin with');
+      // Every tab is in a group: the default group, to begin with.
+      const general = { id: 'default', name: 'General', color: 'grey', collapsed: false, sessions: [a, b, c, d], last_active: null };
+      assertEq(await groups(), [general], 'the default group, with every tab');
+      assertEq((await list()).map((x) => x.group), ['default', 'default', 'default', 'default'], 'each session says its group');
+      const before = told()[0];
 
-      // A new group of two tabs: they stand together where the first stood.
+      // A new group of two tabs: it stands behind the group they were in.
       let res = await request(s, 'POST', '/groups', { body: { name: ' build ', sessions: [c, a] } });
       assertEq(res.status, 200, 'status');
       const made = await res.json();
-      assertEq(Object.keys(made), ['id', 'name', 'color', 'collapsed', 'sessions'], 'a group: keys, in order');
-      assertEq([made.name, made.color, made.collapsed, made.sessions], ['build', 'blue', false, [a, c]], 'the new group');
+      assertEq(Object.keys(made), ['id', 'name', 'color', 'collapsed', 'sessions', 'last_active'], 'a group: keys, in order');
+      assertEq([made.name, made.color, made.collapsed, made.sessions, made.last_active], ['build', 'blue', false, [a, c], null], 'the new group');
       const g = made.id;
-      assertEq(await groups(), [made], '/groups');
-      assertEq(await order(), [a, c, b, d], 'the tabs of the group stand together');
-      await toldAll(1);
+      assertEq(await groups(), [{ ...general, sessions: [b, d] }, made], '/groups');
+      assertEq(await order(), [b, d, a, c], 'the list is group after group');
+      assertEq((await list()).map((x) => x.group), ['default', 'default', g, g], 'each session says its group');
+      await toldAll(before + 1);
       // Its name, its colour, its folding.
       res = await request(s, 'PATCH', `/groups/${g}`, { body: { color: 'red', collapsed: true } });
       assertEq([res.status, await res.json()], [200, { ...made, color: 'red', collapsed: true }], 'changed');
-      await toldAll(2);
+      await toldAll(before + 2);
       // A tab into the group (the place and the group go together), and out.
       res = await request(s, 'POST', `/sessions/${d}/move`, { body: { before: c, group: g } });
-      assertEq([res.status, (await res.json()).map((x) => x.id)], [200, [a, d, c, b]], 'into the group');
-      assertEq((await groups())[0].sessions, [a, d, c], 'its tabs');
-      await toldAll(3);
-      assertEq((await request(s, 'POST', `/sessions/${b}/move`, { body: { before: c, group: null } })).status, 409, 'inside a group, and in none');
+      assertEq([res.status, (await res.json()).map((x) => x.id)], [200, [b, a, d, c]], 'into the group');
+      assertEq(await tabsOf(), [[b], [a, d, c]], 'its tabs');
+      await toldAll(before + 3);
+      assertEq((await request(s, 'POST', `/sessions/${b}/move`, { body: { before: c, group: null } })).status, 409, 'a place inside one group, and the default group');
       assertEq((await request(s, 'POST', `/sessions/${b}/move`, { body: { before: a, group: 'deadbeef' } })).status, 404, 'unknown group');
       assertEq((await request(s, 'POST', `/sessions/${b}/move`, { body: { before: null, group: 3 } })).status, 400, 'a group that is no id');
       // (A move that does not say the group takes the one the place lies inside of.)
       res = await request(s, 'POST', `/sessions/${b}/move`, { body: { before: c } });
-      assertEq([res.status, (await groups())[0].sessions], [200, [a, d, b, c]], 'a move that does not say the group');
-      await toldAll(4);
+      assertEq([res.status, await tabsOf()], [200, [[], [a, d, b, c]]], 'a move that does not say the group');
+      await toldAll(before + 4);
+      // (The default group has no tab now: it is still there.)
       res = await request(s, 'POST', `/sessions/${b}/move`, { body: { before: null, group: null } });
-      assertEq([res.status, (await groups())[0].sessions, await order()], [200, [a, d, c], [a, d, c, b]], 'out of the group');
-      await toldAll(5);
-      // The group, whole.
+      assertEq([res.status, await tabsOf(), await order()], [200, [[b], [a, d, c]], [b, a, d, c]], 'out of the group: into the default group');
+      await toldAll(before + 5);
+      // The group, whole: in front of another group, or behind the last.
+      res = await request(s, 'POST', `/groups/${g}/move`, { body: { before_group: 'default' } });
+      assertEq([res.status, (await res.json()).map((x) => x.id)], [200, [a, d, c, b]], 'the group moved');
+      await toldAll(before + 6);
       res = await request(s, 'POST', `/groups/${g}/move`, { body: { before: null } });
-      assertEq([res.status, (await res.json()).map((x) => x.id)], [200, [b, a, d, c]], 'the group moved');
-      await toldAll(6);
+      assertEq([res.status, (await res.json()).map((x) => x.id)], [200, [b, a, d, c]], 'the group moved to the end');
+      await toldAll(before + 7);
+      // A group with no tab is made, and deleted.
+      res = await request(s, 'POST', '/groups', { body: { name: 'later' } });
+      const empty = await res.json();
+      assertEq([res.status, empty.name, empty.sessions], [200, 'later', []], 'a group without tabs');
+      assertEq((await request(s, 'DELETE', `/groups/${empty.id}`)).status, 200, 'deleted');
+      await toldAll(before + 9);
+      // What a group remembers (FR-84): the tab a person chose. Said to no one: nothing shown has changed.
+      assertEq([(await request(s, 'POST', `/sessions/${d}/active`)).status, (await groups())[1].last_active], [200, d], 'the group remembers the tab');
+      assertEq([(await request(s, 'POST', `/sessions/${b}/active`)).status, (await groups()).map((x) => x.last_active)], [200, [b, d]], 'each group its own');
+      assertEq((await request(s, 'POST', '/sessions/deadbeef/active')).status, 404, 'unknown tab');
+      assertEq((await request(s, 'POST', `/sessions/${d}/active`, { auth: 'none' })).status, 401, 'no token');
       // What is refused, and changes nothing.
-      assertEq((await request(s, 'POST', '/groups', { body: { sessions: [] } })).status, 400, 'no tabs');
       assertEq((await request(s, 'POST', '/groups', { body: { sessions: ['deadbeef'] } })).status, 404, 'unknown tab');
       assertEq((await request(s, 'POST', '/groups', { body: { sessions: [b], color: 'mauve' } })).status, 400, 'no such colour');
       assertEq((await request(s, 'PATCH', '/groups/deadbeef', { body: { name: 'n' } })).status, 404, 'unknown group');
       assertEq((await request(s, 'POST', `/groups/${g}/move`, { body: { before: 'deadbeef' } })).status, 409, 'unknown place');
+      assertEq((await request(s, 'POST', `/groups/${g}/move`, { body: { before_group: 'deadbeef' } })).status, 409, 'unknown group to stand in front of');
+      assertEq((await request(s, 'DELETE', '/groups/default')).status, 409, 'the default group is not deleted');
       assertEq((await request(s, 'GET', '/groups', { auth: 'none' })).status, 401, 'no token');
       assertEq((await request(s, 'DELETE', `/groups/${g}`, { auth: 'none' })).status, 401, 'no token');
-      assertEq(told(), [6, 6, 6, 6], 'nothing more was said');
-      // A tab of the group is closed: it is in the group no more. The
-      // group is taken apart: its tabs are all still there.
+      assertEq(told(), [0, 0, 0, 0].map(() => before + 9), 'nothing more was said');
+      // A tab of the group is closed: it is in the group no more, and the
+      // group remembers it no more. The group is deleted: its tabs are all
+      // still there, in the default group.
       await request(s, 'DELETE', `/sessions/${d}`);
-      assertEq((await groups())[0].sessions, [a, c], 'without the closed tab');
-      assertEq((await request(s, 'DELETE', `/groups/${g}`)).status, 200, 'taken apart');
+      assertEq([(await groups())[1].sessions, (await groups())[1].last_active], [[a, c], null], 'without the closed tab');
+      assertEq((await request(s, 'DELETE', `/groups/${g}`)).status, 200, 'deleted');
       assertEq((await request(s, 'DELETE', `/groups/${g}`)).status, 404, 'it is gone');
-      assertEq([await groups(), await order()], [[], [b, a, c]], 'no group, every tab');
+      assertEq([await groups(), await order()], [[{ ...general, sessions: [b, a, c], last_active: b }], [b, a, c]], 'the default group, every tab');
       // No session was touched: each is alive, attached, and its shell answers.
       await run(clients[2], "echo ('still'+'-C'+(8+8))", 'still-C16');
-      assert((await (await request(s, 'GET', '/sessions')).json()).every((x) => x.alive), 'a session ended');
+      assert((await list()).every((x) => x.alive), 'a session ended');
       for (const id of [a, b, c]) await request(s, 'DELETE', `/sessions/${id}`);
     },
   },

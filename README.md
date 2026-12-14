@@ -10,21 +10,43 @@ directly. Humans can of course use it as a plain browser terminal too.
 
 - One self-contained program, written in Rust (`rust/`). Windows (ConPTY),
   macOS and Linux (POSIX pty). The page is compiled into the release build.
-- Several independent sessions, shown as tabs in the page. Sessions live on
+- Several independent sessions, listed as tabs in a sidebar left of the
+  terminal (the button at the left of the toolbar, or **Alt+Shift+B**, hides
+  the sidebar and shows it again; the browser remembers it, and its width).
+  Sessions live on
   the server side, so closing the browser does not end the shell; open the
   page again and it attaches, with the history replayed. A tab that is
   closed is kept as a past session and can be opened again.
 - Sessions can be named: click the active tab (or press F2 on it) and type
   the name in the tab. A tab always shows the session's shell number
   (`shell-17`) first, and the name after it (`shell-17 · build box`).
-- Tabs can be put in any order: drag a tab along the row (or press
-  Ctrl+Shift+← / → on the focused tab). The order is kept by the server:
+- Tabs can be put in any order: drag a tab up or down the list (or press
+  Ctrl+Shift+↑ / ↓ on the focused tab). The order is kept by the server:
   every page shows it, and it is still there after a restart or an update.
-- Tabs can be grouped: right-click a tab to put it into a new group or an
-  existing one, drag tabs into and out of a group, drag a group by its
-  label, click the label to fold the group away. Right-click the label to
-  name, colour or ungroup it (ungrouping closes no tab). Groups are kept by
-  the server too, across restarts and updates.
+- Every tab is in a group. To begin with there is one, the default group
+  (*General*), and the sidebar is a plain list. Right-click a tab to move
+  it to a new group or to another one, or drag it there; *New group* at the
+  bottom of the sidebar makes an empty one. With more than one group, each
+  has a coloured heading: click it to fold the group away or open it (each
+  group on its own), drag it to move the whole group, right-click it to
+  name or colour it, to open a new session in it, or to delete it. Deleting
+  a group closes no tab — its tabs go to the default group, which can be
+  renamed and recoloured but not deleted. A group stays when its last tab
+  is closed. **+** opens the new session in the group of the session on
+  show.
+- Each group remembers the session that was looked at last in it: opening
+  a folded group, or going to a group with **Alt+Shift+↑** / **↓**, lands
+  there. A folded group's heading says how many sessions it has, and how
+  many of them have ended. Groups, their folding and what they remember are
+  kept by the server too, across restarts and updates; which group a window
+  is in is that window's own, so two windows can be in two groups.
+  - Coming from a version in which a tab could be in no group: the groups
+    are as they were (names, colours, tabs, order), and the tabs that were
+    in none are in the default group. The first start of this version
+    keeps the index of the saved sessions as it was, beside it:
+    `sessions.index.json.before-default-group`. To go back: stop the
+    server, install the earlier version, copy that file over
+    `sessions.index.json`, and start it.
 - Sessions persist across server restarts: names, working directories and
   history are restored from `sessions.json` in the config directory, with a
   fresh shell per session.
@@ -162,7 +184,7 @@ To open a tab where another one is, right-click the tab and choose *New tab in t
 Every key, and how keys written by earlier versions are treated, is in
 [specs/BT-006](specs/BT-006-config-and-compatibility.md).
 
-The look of the page is a setting of the browser, not of the server: the **Settings** button in the toolbar chooses a dark or a light theme and the terminal's text size, and the browser remembers them. Tabs have keys: **Alt+Shift+T** opens a new tab, **Alt+Shift+←** / **→** go to the tab before / after, and **Alt+Shift+F** (or the **Tabs** button) lists the open tabs with a filter by name, number or directory — Up / Down choose one, Enter goes to it (these four keys are the page's; a program in the terminal does not get them). The past sessions have the same filter.
+The look of the page is a setting of the browser, not of the server: the **Settings** button in the toolbar chooses a dark or a light theme and the terminal's text size, and the browser remembers them. Tabs have keys: **Alt+Shift+T** opens a new tab, **Alt+Shift+←** / **→** go to the tab before / after (through all groups), **Alt+Shift+↑** / **↓** go to the group before / after, **Alt+Shift+B** hides or shows the sidebar, and **Alt+Shift+F** (or the **Tabs** button) lists the open tabs with a filter by name, number or directory — Up / Down choose one, Enter goes to it (these keys are the page's; a program in the terminal does not get them). The past sessions have the same filter.
 
 A tab shows the title the program in it gives its terminal (OSC 0 / 2: what `ssh`, `vim` or a shell's prompt set) — after its number while the tab has no name of its own, and in its tooltip always. The number and a name you give are never replaced by it.
 
@@ -202,6 +224,10 @@ All endpoints require the token.
 # create a session
 curl -X POST http://127.0.0.1:17337/api/sessions \
   -H "Authorization: Bearer <token>" -d '{"name":"work"}'
+# … in a group ("group": the id of one of GET /groups; without it: the default
+# group, "default"). No window is moved to a session made this way.
+curl -X POST http://127.0.0.1:17337/api/sessions \
+  -H "Authorization: Bearer <token>" -d '{"name":"work","group":"<group id>"}'
 
 # list sessions
 curl http://127.0.0.1:17337/api/sessions -H "Authorization: Bearer <token>"

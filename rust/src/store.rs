@@ -588,7 +588,7 @@ pub fn history_problem_lines(reading: &StoreReading) -> Vec<OutcomeLine> {
 
 /// The line reporting that format 1 was read into the split layout.
 /// Where the index is kept as it was before every tab was in a group
-/// (Issue #258; BT-003 FR-87).
+/// (Issue #258; BT-003 FR-85).
 pub fn before_default_group_path(path: &Path) -> PathBuf {
     with_suffix(&split::index_path(path), ".before-default-group")
 }
@@ -597,7 +597,7 @@ pub fn before_default_group_path(path: &Path) -> PathBuf {
 /// names no default group) is read as one in which the tabs of no group are
 /// the default group's — and the next save writes it so. The index it was
 /// read from is copied first, once, so that what the tabs were like can be
-/// had back (BT-003 FR-87). `None`: there was nothing to keep.
+/// had back (BT-003 FR-85). `None`: there was nothing to keep.
 pub fn keep_before_default_group(reading: &StoreReading) -> Option<OutcomeLine> {
     if reading.layout != Layout::Split || reading.source == Source::None || reading.groups.iter().any(|g| g.id == crate::tabs::DEFAULT_GROUP) {
         return None;

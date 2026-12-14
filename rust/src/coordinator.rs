@@ -297,7 +297,7 @@ pub struct SessionInfo {
     pub pinned: bool,
     /// The colour of its own the tab was given (FR-78); `null`: none.
     pub color: Option<String>,
-    /// The id of the group its tab is in (BT-003 FR-85; Issue #258).
+    /// The id of the group its tab is in (BT-003 FR-83; Issue #258).
     pub group: String,
 }
 
@@ -2305,7 +2305,7 @@ impl Core {
 
     /// The groups as the sessions that are there leave them: without the
     /// tabs that were closed, with every tab in one, and the default group
-    /// among them (BT-003 FR-63, FR-85).
+    /// among them (BT-003 FR-63, FR-83).
     fn tidy_groups(&mut self) {
         let layout = self.layout();
         self.hold(layout);
@@ -6382,7 +6382,7 @@ mod tests {
 
     #[test]
     fn a_new_tab_is_in_the_group_that_was_asked_for_or_in_the_default_group() {
-        // Issue #258; BT-003 FR-85.
+        // Issue #258; BT-003 FR-83.
         let mut rig = rig();
         let ia = rig.attach_new().session();
         let g = rig.core.create_group("work", None, &[]).unwrap();
@@ -6406,7 +6406,7 @@ mod tests {
 
     #[test]
     fn a_group_remembers_the_tab_a_person_chose_and_a_restart_keeps_it() {
-        // Issue #258; BT-003 FR-86.
+        // Issue #258; BT-003 FR-84.
         let p = Persisted::new();
         let last = |core: &mut Core| core.list_groups().iter().map(|g| g.last_active.clone()).collect::<Vec<_>>();
         let (ia, ib, g);
@@ -6442,7 +6442,7 @@ mod tests {
 
     #[test]
     fn a_store_from_before_every_tab_was_in_a_group_is_read_and_kept_as_it_was() {
-        // Issue #258; BT-003 FR-87.
+        // Issue #258; BT-003 FR-85.
         let p = Persisted::new();
         let (ia, ib, ic, g);
         {

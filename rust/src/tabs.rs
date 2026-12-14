@@ -1,4 +1,4 @@
-//! The tabs and their groups (BT-003 FR-59 to FR-67, FR-80 to FR-84;
+//! The tabs and their groups (BT-003 FR-59 to FR-67, FR-77 to FR-79, FR-83 to FR-85;
 //! Issues #168, #169, #258). Pure: ids in, ids out — no session, no I/O.
 //!
 //! Every tab is in a group, always (Issue #258). The groups stand in an

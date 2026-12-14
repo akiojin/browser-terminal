@@ -109,7 +109,7 @@ test("the settings list the keys of the page; a key that is changed does it, and
   const info = await opened(page);
   await page.locator("#settings").click();
   expect(await page.locator("#keylist .keyrow").evaluateAll((rows) => rows.map((r) => r.querySelector(".keyname").textContent + " = " + r.querySelector(".keyset").textContent))).toEqual([
-    "New tab = Alt+Shift+T", "Previous tab = Alt+Shift+\u2190", "Next tab = Alt+Shift+\u2192", "Find a tab = Alt+Shift+F", "The other pane (when split) = Alt+Shift+P",
+    "New tab = Alt+Shift+T", "Previous tab = Alt+Shift+\u2190", "Next tab = Alt+Shift+\u2192", "Previous group = Alt+Shift+\u2191", "Next group = Alt+Shift+\u2193", "Show or hide the sidebar = Alt+Shift+B", "Find a tab = Alt+Shift+F", "The other pane (when split) = Alt+Shift+P",
     "Search the output = Ctrl+Shift+F / Shift+Cmd+F", "Scroll up a page = Shift+PageUp", "Scroll down a page = Shift+PageDown", "Previous prompt = Ctrl+Shift+\u2191", "Next prompt = Ctrl+Shift+\u2193",
     "Copy the selection = Ctrl+Shift+C / Shift+Cmd+C", "Paste = Ctrl+Shift+V / Shift+Cmd+V",
   ]);
@@ -294,7 +294,7 @@ test("on a Mac the keys are shown with the Mac's names: Option, and no Alt anywh
   // The list of the keys in the settings.
   await page.locator("#settings").click();
   expect(await keyRows(page)).toEqual([
-    "New tab = Option+Shift+T", "Previous tab = Option+Shift+←", "Next tab = Option+Shift+→", "Find a tab = Option+Shift+F", "The other pane (when split) = Option+Shift+P",
+    "New tab = Option+Shift+T", "Previous tab = Option+Shift+←", "Next tab = Option+Shift+→", "Previous group = Option+Shift+↑", "Next group = Option+Shift+↓", "Show or hide the sidebar = Option+Shift+B", "Find a tab = Option+Shift+F", "The other pane (when split) = Option+Shift+P",
     "Search the output = Ctrl+Shift+F / Shift+Cmd+F", "Scroll up a page = Shift+PageUp", "Scroll down a page = Shift+PageDown", "Previous prompt = Ctrl+Shift+↑", "Next prompt = Ctrl+Shift+↓",
     "Copy the selection = Ctrl+Shift+C / Shift+Cmd+C", "Paste = Ctrl+Shift+V / Shift+Cmd+V",
   ]);
@@ -340,7 +340,7 @@ for (const platform of ["Win32", "Linux x86_64"]) {
     await expect(page.locator('#moremenu [data-action="find"]')).toHaveAttribute("data-key", "Ctrl+Shift+F");
     await page.locator("#settings").click();
     expect(await keyRows(page)).toEqual([
-      "New tab = Alt+Shift+T", "Previous tab = Alt+Shift+←", "Next tab = Alt+Shift+→", "Find a tab = Alt+Shift+F", "The other pane (when split) = Alt+Shift+P",
+      "New tab = Alt+Shift+T", "Previous tab = Alt+Shift+←", "Next tab = Alt+Shift+→", "Previous group = Alt+Shift+↑", "Next group = Alt+Shift+↓", "Show or hide the sidebar = Alt+Shift+B", "Find a tab = Alt+Shift+F", "The other pane (when split) = Alt+Shift+P",
       "Search the output = Ctrl+Shift+F / Shift+Cmd+F", "Scroll up a page = Shift+PageUp", "Scroll down a page = Shift+PageDown", "Previous prompt = Ctrl+Shift+↑", "Next prompt = Ctrl+Shift+↓",
       "Copy the selection = Ctrl+Shift+C / Shift+Cmd+C", "Paste = Ctrl+Shift+V / Shift+Cmd+V",
     ]);

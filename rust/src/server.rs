@@ -616,7 +616,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     // POST /sessions/:id/active — a person chose the tab in a page: its
-    // group remembers it as the one looked at last (BT-003 FR-86; UI-facing).
+    // group remembers it as the one looked at last (BT-003 FR-84; UI-facing).
     // 404: the session has no tab.
     if method == Method::POST {
         if let Some(id) = path_id(&path, "/sessions/", "/active") {
@@ -633,7 +633,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         }
     }
 
-    // The groups of tabs (BT-003 FR-63 to FR-65, FR-85; UI-facing).
+    // The groups of tabs (BT-003 FR-63 to FR-65, FR-83; UI-facing).
     //   GET    /groups           the groups, in their order (the default group among them)
     //   POST   /groups           {sessions?, name?, color?} → the new group
     //   PATCH  /groups/:id       {name?, color?, collapsed?} → the group
