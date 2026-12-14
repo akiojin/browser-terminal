@@ -3581,7 +3581,11 @@ else {
   const html = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "ui.html"), "utf8");
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   let k = null;
-  try { k = new Function(html.slice(hBegin, hEnd) + "\nreturn { KEY_ACTIONS, keyCombos, keyComboWhyNot, keyActionOf, keysFrom, keysStored, keySet, keyShown, keysOf, tabKeyAction };")(); } catch (e) { failures++; console.log("FAIL: the helpers for the keys are not there: " + e.message); }
+  // (Without a navigator: Node has one of its own, whose platform is a
+  // Mac's on a Mac — and the keys would be named as there. On a Mac's and
+  // on another keyboard, each is asked for by name below.)
+  const helpersFor = (navigator) => new Function("navigator", html.slice(hBegin, hEnd) + "\nreturn { KEY_ACTIONS, keyCombos, keyComboWhyNot, keyActionOf, keysFrom, keysStored, keySet, keyShown, keyShownOn, keyAltName, keysOf, tabKeyAction };")(navigator);
+  try { k = helpersFor(undefined); } catch (e) { failures++; console.log("FAIL: the helpers for the keys are not there: " + e.message); }
   if (k) {
     const ev = (key, code, mods) => Object.assign({ key, code, altKey: false, shiftKey: false, ctrlKey: false, metaKey: false }, mods);
     const A = { altKey: true, shiftKey: true }, C = { ctrlKey: true, shiftKey: true };
@@ -3640,6 +3644,19 @@ else {
     eq(JSON.stringify(k.keysStored(k.keysFrom("not json"))) + JSON.stringify(k.keysStored(k.keysFrom("[1]"))) + JSON.stringify(k.keysStored(k.keysFrom(""))), "{}{}{}", "keys: what is no such thing is nothing");
     // As it is shown.
     eq([k.keyShown("Alt+Shift+ArrowLeft"), k.keyShown("Shift+PageUp"), k.keyShown("Ctrl+Shift+F"), k.keyShown("Shift+Meta+F"), k.keyShown("Ctrl+Space"), k.keyShown("")].join("|"), "Alt+Shift+\u2190|Shift+PageUp|Ctrl+Shift+F|Shift+Cmd+F|Ctrl+Space|None", "keys: as they are shown");
+    // The names of the keys are those of the keyboard (Issue #246): on a Mac's, Alt is Option. Nothing else differs.
+    eq(["Alt+Shift+T", "Alt+Shift+ArrowLeft", "Ctrl+Alt+N", "Alt+F5", "Ctrl+Shift+F", "Shift+Meta+F", "Shift+PageUp", ""].map((c) => k.keyShownOn(c, true)).join("|"), "Option+Shift+T|Option+Shift+\u2190|Ctrl+Option+N|Option+F5|Ctrl+Shift+F|Shift+Cmd+F|Shift+PageUp|None", "keys: as they are shown on a Mac");
+    eq(["Alt+Shift+T", "Alt+Shift+ArrowLeft", "Ctrl+Alt+N", "Shift+Meta+F", ""].map((c) => k.keyShownOn(c, false)).join("|"), "Alt+Shift+T|Alt+Shift+\u2190|Ctrl+Alt+N|Shift+Cmd+F|None", "keys: …and anywhere else, as they were");
+    eq(k.KEY_ACTIONS.flatMap((a) => a.keys).filter((c) => /Alt/.test(k.keyShownOn(c, true))).join(","), "", "keys: no key of the page is shown with \"Alt\" on a Mac");
+    eq(k.KEY_ACTIONS.flatMap((a) => a.keys).map((c) => k.keyShown(c)).join("|"), k.KEY_ACTIONS.flatMap((a) => a.keys).map((c) => k.keyShownOn(c, false)).join("|"), "keys: without a navigator, the keyboard is not a Mac's");
+    eq([k.keyAltName(true), k.keyAltName(false), k.keyAltName()].join(","), "Option,Alt,Alt", "keys: the name of the Alt key");
+    // The keyboard is told by navigator.platform.
+    const on = (platform) => { const h = helpersFor({ platform }); return [h.keyShown("Alt+Shift+T"), h.keyAltName(), /Ctrl, (\w+) or Cmd/.exec(h.keyComboWhyNot("A"))[1]].join(","); };
+    eq(["MacIntel", "iPad", "iPhone", "Win32", "Linux x86_64", "", undefined].map(on).join("|"), "Option+Shift+T,Option,Option|Option+Shift+T,Option,Option|Option+Shift+T,Option,Option|Alt+Shift+T,Alt,Alt|Alt+Shift+T,Alt,Alt|Alt+Shift+T,Alt,Alt|Alt+Shift+T,Alt,Alt", "keys: a Mac's keyboard by navigator.platform, any other otherwise");
+    ok(/Ctrl, Option or Cmd/.test(k.keyComboWhyNot("A", true)) && /Ctrl, Option or Cmd/.test(k.keyComboWhyNot("Enter", true)) && !/Alt/.test(k.keyComboWhyNot("A", true) + k.keyComboWhyNot("Enter", true)), "keys: why a key may not be one, in a Mac's words");
+    ok(/Ctrl, Alt or Cmd/.test(k.keyComboWhyNot("A", false)) && /Ctrl, Alt or Cmd/.test(k.keyComboWhyNot("Enter")), "keys: …and in the words it had");
+    // What is written and kept is the same everywhere: a key set on a Mac is "Alt+…".
+    eq(k.keyCombos({ key: "\u02c7", code: "KeyT", altKey: true, shiftKey: true })[0], "Alt+Shift+T", "keys: Option+Shift+T on a Mac (it types another character there) is the key written Alt+Shift+T");
   }
 }
 

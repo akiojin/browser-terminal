@@ -256,3 +256,97 @@ test("keys that were exchanged are there after a reload; Find says its key; a ke
   expect(copied).toEqual([true, "", true]);
   await page.evaluate(() => localStorage.removeItem("bt.keys"));
 });
+
+// --- the names of the keys are those of the keyboard (Issue #246) -----------
+// A Mac's keyboard has no key named Alt: the same key is Option there. The
+// page shows the names of the keyboard it is used with; what a key does,
+// and how it is written and kept ("Alt+Shift+T"), is the same everywhere.
+// (The keyboard is told by navigator.platform, which the test sets.)
+
+// The page as on a machine whose navigator.platform is `platform`.
+async function openedOn(page, platform) {
+  await page.addInitScript((p) => Object.defineProperty(navigator, "platform", { get: () => p }), platform);
+  return opened(page);
+}
+const keyRows = (page) => page.locator("#keylist .keyrow").evaluateAll((rows) => rows.map((r) => r.querySelector(".keyname").textContent + " = " + r.querySelector(".keyset").textContent));
+// Every place of the page that can name a key: the text of every element
+// (shown or not yet), its tooltip, its label, and the key a menu entry
+// names. (aria-keyshortcuts is not one: it takes the names of the keydown
+// event, "Alt" on every keyboard.)
+const keyNamesSaid = (page) => page.evaluate(() => {
+  const said = [];
+  for (const el of document.querySelectorAll("body *")) {
+    if (el.id === "term" || el.closest("#term") || el.tagName === "SCRIPT" || el.tagName === "STYLE") continue;
+    for (const attr of ["title", "aria-label", "data-key", "placeholder"]) if (el.hasAttribute(attr)) said.push(el.getAttribute(attr));
+    for (const node of el.childNodes) if (node.nodeType === 3 && node.textContent.trim()) said.push(node.textContent.trim());
+  }
+  return said;
+});
+
+test("on a Mac the keys are shown with the Mac's names: Option, and no Alt anywhere", async ({ page }) => {
+  const info = await openedOn(page, "MacIntel");
+  // The tooltips and the menu, before the settings were ever opened.
+  await expect(page.locator("#new")).toHaveAttribute("title", "New session (Option+Shift+T)");
+  await expect(page.locator("#alltabs")).toHaveAttribute("title", /\(Option\+Shift\+F\)$/);
+  await expect(page.locator('#moremenu [data-action="alltabs"]')).toHaveAttribute("data-key", "Option+Shift+F");
+  await expect(page.locator('#moremenu [data-action="paste"]')).toHaveAttribute("data-key", "Ctrl+Shift+V");
+  await expect(page.locator("#new")).toHaveAttribute("aria-keyshortcuts", "Alt+Shift+T");
+  // The list of the keys in the settings.
+  await page.locator("#settings").click();
+  expect(await keyRows(page)).toEqual([
+    "New tab = Option+Shift+T", "Previous tab = Option+Shift+←", "Next tab = Option+Shift+→", "Find a tab = Option+Shift+F", "The other pane (when split) = Option+Shift+P",
+    "Search the output = Ctrl+Shift+F / Shift+Cmd+F", "Scroll up a page = Shift+PageUp", "Scroll down a page = Shift+PageDown", "Previous prompt = Ctrl+Shift+↑", "Next prompt = Ctrl+Shift+↓",
+    "Copy the selection = Ctrl+Shift+C / Shift+Cmd+C", "Paste = Ctrl+Shift+V / Shift+Cmd+V",
+  ]);
+  await expect(keyOf(page, "new")).toHaveAttribute("aria-label", "New tab: Option+Shift+T. Change");
+  await page.screenshot({ path: test.info().outputPath("keys-mac.png") });
+  // What is said about a key that may not be one, and about one that is taken.
+  await keyOf(page, "new").click();
+  const err = page.locator("#keyerr");
+  await page.keyboard.press("a");
+  await expect(err).toContainText("Ctrl, Option or Cmd");
+  await page.keyboard.press("Enter");
+  await expect(err).toContainText("add Ctrl, Option or Cmd");
+  await page.keyboard.press("Alt+Shift+F");
+  await expect(err).toContainText("Option+Shift+F is the key of");
+  expect((await keyNamesSaid(page)).filter((s) => /\bAlt\b/.test(s))).toEqual([]);
+  // A key that is set with Option is shown with it — and kept as it is written everywhere.
+  await page.keyboard.press("Control+Alt+N");
+  await expect(keyOf(page, "new")).toHaveText("Ctrl+Option+N");
+  await expect(page.locator("#new")).toHaveAttribute("title", "New session (Ctrl+Option+N)");
+  expect(await page.evaluate(() => localStorage.getItem("bt.keys"))).toBe('{"new":"Ctrl+Alt+N"}');
+  await page.locator("#keysreset").click();
+  await expect(keyOf(page, "new")).toHaveText("Option+Shift+T");
+  // Nowhere on the page is a key named Alt.
+  expect((await keyNamesSaid(page)).filter((s) => /\bAlt\b/.test(s))).toEqual([]);
+  // The key itself is the one it was: the Option key (Alt, to the keydown
+  // event) with Shift and T opens a tab, and the program does not get it.
+  await toTerminal(page);
+  const before = await got(info.id);
+  await page.keyboard.press("Alt+Shift+T");
+  await expect(page.locator("#tabs .tab")).toHaveCount(2);
+  await page.waitForTimeout(500);
+  expect(await got(info.id)).toBe(before);
+  await page.evaluate(() => localStorage.removeItem("bt.keys"));
+});
+
+for (const platform of ["Win32", "Linux x86_64"]) {
+  test(`on ${platform} the keys are shown as they were: Alt`, async ({ page }) => {
+    await openedOn(page, platform);
+    await expect(page.locator("#new")).toHaveAttribute("title", "New session (Alt+Shift+T)");
+    await expect(page.locator("#alltabs")).toHaveAttribute("title", /\(Alt\+Shift\+F\)$/);
+    await expect(page.locator('#moremenu [data-action="alltabs"]')).toHaveAttribute("data-key", "Alt+Shift+F");
+    await expect(page.locator('#moremenu [data-action="paste"]')).toHaveAttribute("data-key", "Ctrl+Shift+V");
+    await expect(page.locator('#moremenu [data-action="find"]')).toHaveAttribute("data-key", "Ctrl+Shift+F");
+    await page.locator("#settings").click();
+    expect(await keyRows(page)).toEqual([
+      "New tab = Alt+Shift+T", "Previous tab = Alt+Shift+←", "Next tab = Alt+Shift+→", "Find a tab = Alt+Shift+F", "The other pane (when split) = Alt+Shift+P",
+      "Search the output = Ctrl+Shift+F / Shift+Cmd+F", "Scroll up a page = Shift+PageUp", "Scroll down a page = Shift+PageDown", "Previous prompt = Ctrl+Shift+↑", "Next prompt = Ctrl+Shift+↓",
+      "Copy the selection = Ctrl+Shift+C / Shift+Cmd+C", "Paste = Ctrl+Shift+V / Shift+Cmd+V",
+    ]);
+    await keyOf(page, "new").click();
+    await page.keyboard.press("a");
+    await expect(page.locator("#keyerr")).toContainText("Ctrl, Alt or Cmd");
+    expect((await keyNamesSaid(page)).filter((s) => /\bOption\b/.test(s))).toEqual([]);
+  });
+}
