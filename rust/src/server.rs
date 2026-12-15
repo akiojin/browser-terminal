@@ -747,8 +747,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             return send_json(StatusCode::OK, &json!({ "ok": true }));
         }
 
-        // PATCH /sessions/:id — rename a session. The body is
-        // { name: string | null }; an empty name clears it.
+        // PATCH /sessions/:id — edit a session.
+        // Name and subtitle can be edited independently. Null or blank clears a field.
         // With `pinned` (true | false) and `color` (a colour's name |
         // null) the tab is pinned or unpinned, and given a colour of its
         // own or none (BT-003 FR-77, FR-78; BT-006 FR-11, item 18). A body
@@ -770,6 +770,12 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => return empty(StatusCode::BAD_REQUEST),
             };
+            let subtitle = match body.get("subtitle") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => Some(Some(s.clone())),
+                Some(_) => return empty(StatusCode::BAD_REQUEST),
+            };
             let pinned = match body.get("pinned") {
                 None => None,
                 Some(Value::Bool(on)) => Some(*on),
@@ -784,10 +790,12 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             let marks = pinned.is_some() || color.is_some();
             // (The name first: the answer of what comes last is the tab as it is then.)
             let mut answer = None;
-            if !marks || body.contains_key("name") {
-                match state.coordinator.rename(id.clone(), name).await {
-                    Some(info) => answer = Some(info),
-                    None => return empty(StatusCode::NOT_FOUND),
+            // Preserve the legacy empty-body rename, but a subtitle alone leaves the name intact.
+            let name = (body.contains_key("name") || (!marks && subtitle.is_none())).then_some(name);
+            if name.is_some() || subtitle.is_some() {
+                match state.coordinator.edit_labels(id.clone(), name, subtitle).await {
+                    Ok(info) => answer = Some(info),
+                    Err(why) => return row_refused(why),
                 }
             }
             if marks {
@@ -1052,7 +1060,12 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             // default group. A string — an empty one too, which names a
             // group that is not there; anything else names none.)
             let group = body.get("group").and_then(Value::as_str).map(str::to_string);
-            return match state.coordinator.create(name, profile, cwd_of, group).await {
+            let subtitle = match body.get("subtitle") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return empty(StatusCode::BAD_REQUEST),
+            };
+            return match state.coordinator.create(name, subtitle, profile, cwd_of, group).await {
                 Ok(info) => send_json(StatusCode::OK, &info),
                 // The asker named a group that is not there.
                 Err(message) if message.starts_with(crate::coordinator::NO_SUCH_GROUP) => send_json(StatusCode::NOT_FOUND, &json!({ "error": message })),
@@ -2546,6 +2559,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_subtitles_are_optional_sanitized_and_independent() {
+        let server = test_server(true, true).await;
+        let auth = "Authorization: Bearer t\r\n";
+        let created: Value = serde_json::from_str(&server.post("/api/sessions", r#"{"name":"gwt","subtitle":"  #8121\u0007 主担当  "}"#).await.1).unwrap();
+        assert_eq!(created["name"], "gwt");
+        assert_eq!(created["subtitle"], "#8121 主担当");
+        let path = format!("/sessions/{}", created["id"].as_str().unwrap());
+        let list: Value = serde_json::from_str(&server.get("/api/sessions").await.1).unwrap();
+        assert_eq!(list[0]["subtitle"], created["subtitle"]);
+        let renamed: Value = serde_json::from_str(&server.request("PATCH", &path, auth, r#"{"name":"Project"}"#).await.1).unwrap();
+        assert_eq!(renamed["subtitle"], created["subtitle"]);
+        let patch = json!({"subtitle": "あ".repeat(70)}).to_string();
+        let changed: Value = serde_json::from_str(&server.request("PATCH", &path, auth, &patch).await.1).unwrap();
+        assert_eq!(changed["subtitle"], "あ".repeat(64));
+        assert_eq!(changed["user_name"], "Project");
+        assert_eq!(server.request("PATCH", &path, auth, r#"{"subtitle":42}"#).await.0, 400);
+        let clear: Value = serde_json::from_str(&server.request("PATCH", &path, auth, r#"{"subtitle":" "}"#).await.1).unwrap();
+        assert_eq!(clear.get("subtitle"), Some(&Value::Null));
+        assert_eq!(clear["user_name"], "Project");
+        for body in ["{}", r#"{"subtitle":""}"#] {
+            let info: Value = serde_json::from_str(&server.post("/api/sessions", body).await.1).unwrap();
+            assert_eq!(info.get("subtitle"), Some(&Value::Null));
+        }
+        assert_eq!(server.post("/api/sessions", r#"{"subtitle":false}"#).await.0, 400);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_agent_api_creates_types_and_reads_back() {
         let server = test_server(true, true).await;
         // The token: a header, or `token` in a POST body — a POST does not
@@ -2564,7 +2604,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default"}}"#,
+                r#"{{"id":"{id}","name":"agent","user_name":null,"subtitle":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default"}}"#,
                 info["created_at"], info["cwd"]
             )
         );

@@ -3050,6 +3050,10 @@ else {
   eq(["C:\\Windows\\cmd.exe - C:\\tools\\ping.exe", "\\\\srv\\share\\a.exe C:\\b.exe", "C:\\a.exe:D:\\b.exe"].map((title) => h.sessionTitle({ title })).join("|"), "C:\\Windows\\cmd.exe - C:\\tools\\ping.exe|\\\\srv\\share\\a.exe C:\\b.exe|C:\\a.exe:D:\\b.exe", "title: more than one path is a title");
   // The search looks in the title that is shown: not in a program's path.
   eq([h.sessionMatches({ name: "shell-1", title: "C:\\OnlyProgram\\pwsh.exe" }, "onlyprogram"), h.sessionMatches({ name: "shell-1", title: "vim OnlyProgram.md" }, "onlyprogram")].join("|"), "false|true", "title: the search does not find a title that is not shown");
+  const described = { ...named, subtitle: "#8121 主担当" };
+  eq(h.sessionOptionLabel(described), "Build - #8121 主担当 · shell-4", "subtitle: name first, number last");
+  eq(h.sessionOptionLabel({ ...described, alive: false }), "Build - #8121 主担当 · shell-4 (exited)", "subtitle: exit state last");
+  ok(h.sessionMatches(described, "主担当"), "subtitle: searchable");
   eq(JSON.stringify(h.sessionTabParts(plain)), JSON.stringify({ label: "shell-3", user: "", title: "vim README.md", state: "" }), "title: a tab without a name shows it after its number");
   eq(JSON.stringify(h.sessionTabParts(named)), JSON.stringify({ label: "shell-4", user: "Build", title: "", state: "" }), "title: a tab with a name shows the name, not the title");
   eq(JSON.stringify(h.sessionTabParts({ name: "shell-5", alive: false })), JSON.stringify({ label: "shell-5", user: "", title: "", state: " (exited)" }), "title: a session without one (an older server's) is as it was");

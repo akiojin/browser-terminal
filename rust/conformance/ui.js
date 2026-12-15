@@ -774,6 +774,67 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U21', title: 'a subtitle survives rename, restart, close and reopen (#257)',
+    async run({ page }) {
+      let s = await startServer({ api: true });
+      try {
+        const create = await request(s, 'POST', '/api/sessions', { body: { name: 'gwt', subtitle: '#8121 主担当' } });
+        const { id } = await create.json();
+        const visit = async (target = id) => {
+          await page.goto(s.base + '/?token=' + s.token + '&session=' + target);
+          await attached(page, target);
+        };
+        await visit();
+        const tab = page.locator('#tabs .tab.active');
+        await tab.locator('.tsubtitle').waitFor();
+        assertEq(await tab.locator('.tsubtitle').textContent(), '#8121 主担当', 'created subtitle');
+        assert((await tab.locator('.tname').innerText()).startsWith('gwt\n#8121'), 'subtitle on the second line');
+        await tab.click({ button: 'right' });
+        await page.click('#tabmenu [data-item="rename"]');
+        await page.fill('#sessionname', 'Project');
+        await page.fill('#sessionsubtitle', 'Review');
+        await page.click('#sessionedit button.primary');
+        await waitTabs(page, (t) => t[0]?.text === 'ProjectReviewgwt', 4000);
+        await tab.dblclick();
+        assertEq(await page.inputValue('#renameinput'), 'Project', 'inline rename edits the name only');
+        await page.fill('#renameinput', 'Build');
+        await page.press('#renameinput', 'Enter');
+        await waitTabs(page, (t) => t[0]?.text === 'BuildReviewgwt');
+        const persisted = await pollFor(() => readStore(s.dir),
+          (st) => st.store.sessions.some((r) => r.id === id && r.user_name === 'Build' && r.subtitle === 'Review'), 10000);
+        assert(persisted.ok, 'edited name and subtitle saved before restart');
+        const restart = async () => {
+          const { dir, port } = s;
+          await page.goto('about:blank');
+          await stopServer(s, { keep: true });
+          s = await startServer({ dir, port });
+        };
+        await restart();
+        await visit();
+        await waitTabs(page, (t) => t[0]?.text === 'BuildReviewgwt');
+        // Untouched shells are deliberately discarded when closed (#248).
+        await runInTab(page, "echo ('subtitle-test')", 'subtitle-test');
+        await closeTab(page, id);
+        await waitTabs(page, (t) => t.length === 0);
+        const saved = await pollFor(() => readStore(s.dir), (st) => st.store.past_sessions?.[0]?.subtitle === 'Review', 10000);
+        assert(saved.ok, 'subtitle in Past sessions');
+        await restart();
+        assertEq((await pastSessions(s))[0].subtitle, 'Review', 'past subtitle after restart');
+        const reopened = await (await request(s, 'POST', '/past-sessions/' + id + '/reopen')).json();
+        assertEq(reopened.subtitle, 'Review', 'reopened subtitle');
+        await visit(reopened.id);
+        await waitTabs(page, (t) => t[0]?.text === 'BuildReviewgwt');
+        await tab.click({ button: 'right' });
+        await page.click('#tabmenu [data-item="rename"]');
+        await page.fill('#sessionsubtitle', '');
+        await page.click('#sessionedit button.primary');
+        await waitTabs(page, (t) => t[0]?.text === 'gwt · Build');
+      } finally {
+        await stopServer(s);
+      }
+    },
+  },
+  {
     id: 'U19', title: 'the page raised no script errors',
     async run({ pageErrors }) {
       assertEq(pageErrors, [], 'page errors');

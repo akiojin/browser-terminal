@@ -1179,6 +1179,8 @@ fn two_updates_in_a_row_keep_the_tabs_open() {
 fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
     let world = World::new();
     let (mut host, before) = world.host_with_two_tabs(&[]);
+    let path = format!("/sessions/{}", before[0].0);
+    assert_eq!(world.request("PATCH", &path, Some(json!({ "subtitle": "Review" }))).unwrap().status, 200);
     world.releases.publish("0.5.1", Wrong::Nothing);
     let applied = world.cli(&["apply"], &[]);
     let said = format!("{}
@@ -1189,6 +1191,8 @@ fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
     world.wait_serving("0.5.1");
     assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
     assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    let sessions = world.get("/api/sessions").json().unwrap();
+    assert_eq!(sessions.as_array().unwrap().iter().find(|s| s["id"] == before[0].0).unwrap()["subtitle"], "Review");
     assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
     assert_eq!(world.shell_starts(), 4);
     assert_eq!(world.markers(), [1, 1]);

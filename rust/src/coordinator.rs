@@ -279,6 +279,7 @@ pub struct SessionInfo {
     pub id: String,
     pub name: String,
     pub user_name: Option<String>,
+    pub subtitle: Option<String>,
     pub created_at: String,
     pub alive: bool,
     pub cwd: String,
@@ -308,6 +309,8 @@ pub struct PastInfo {
     pub id: String,
     pub name: String,
     pub user_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
     pub created_at: String,
     pub last_active_at: Option<String>,
     pub closed_at: String,
@@ -554,7 +557,7 @@ pub enum Command {
     Reopen { id: String, reply: oneshot::Sender<Result<SessionInfo, ReopenError>> },
     /// Remove a past session for good.
     DeletePast { id: String, reply: oneshot::Sender<bool> },
-    Rename { id: String, name: Option<String>, reply: oneshot::Sender<Option<SessionInfo>> },
+    Rename { id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>, reply: oneshot::Sender<Result<SessionInfo, MoveError>> },
     /// Pin a tab or unpin it; give it a colour of its own or take it away (`None`: as it is).
     MarkTab { id: String, pinned: Option<bool>, color: Option<Option<String>>, reply: oneshot::Sender<Result<SessionInfo, MoveError>> },
     /// Move a tab to in front of another one (`None`: to the end).
@@ -573,7 +576,7 @@ pub enum Command {
     /// off — nothing is restored, but the start is complete all the same.
     ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
     /// `POST /api/sessions`: create without attaching.
-    Create { name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    Create { name: Option<String>, subtitle: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
     /// A person chose the tab in a page: its group remembers it (Issue #258).
     Activate { id: String, reply: oneshot::Sender<Result<(), MoveError>> },
     /// `GET /profiles`: the names a tab can be opened with.
@@ -629,6 +632,7 @@ struct Session {
     id: String,
     name: String,
     user_name: Option<String>,
+    subtitle: Option<String>,
     created_at: String,
     alive: bool,
     pty: Option<PtyWorker>,
@@ -772,6 +776,7 @@ impl Session {
             id: self.id.clone(),
             name: self.name.clone(),
             user_name: self.user_name.clone(),
+            subtitle: self.subtitle.clone(),
             cwd: self.cwd.clone(),
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
@@ -795,6 +800,7 @@ impl Session {
             id: self.id.clone(),
             name: self.name.clone(),
             user_name: self.user_name.clone(),
+            subtitle: self.subtitle.clone(),
             created_at: self.created_at.clone(),
             alive: self.alive,
             cwd: self.cwd.clone(),
@@ -908,6 +914,7 @@ struct NewSession {
     name: Option<String>,
     id: Option<String>,
     user_name: Option<String>,
+    subtitle: Option<String>,
     cwd: Option<String>,
     /// The id of the session whose directory it starts in (BT-003 FR-73).
     cwd_of: Option<String>,
@@ -1523,6 +1530,7 @@ impl Core {
             id,
             name,
             user_name: new.user_name,
+            subtitle: new.subtitle.as_deref().and_then(sanitize_user_name),
             created_at: new.created_at.unwrap_or_else(now_rfc3339),
             alive: pty.is_some(),
             pty,
@@ -1621,19 +1629,19 @@ impl Core {
     /// `POST /api/sessions`: a session nobody is attached to.
     #[cfg(test)]
     fn create(&mut self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>) -> Result<SessionInfo, String> {
-        self.create_in(name, profile, cwd_of, None)
+        self.create_in(name, None, profile, cwd_of, None)
     }
 
     /// … in the group `group` (`None`: the default group). A group that is
     /// not there is said: nothing is made.
-    fn create_in(&mut self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
+    fn create_in(&mut self, name: Option<String>, subtitle: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
         if let Some(wanted) = &group {
             self.tidy_groups();
             if !self.groups.iter().any(|g| g.id == *wanted) {
                 return Err(format!("{NO_SUCH_GROUP}{wanted}"));
             }
         }
-        let index = self.create_session(NewSession { name, profile, cwd_of, group, ..Default::default() })?;
+        let index = self.create_session(NewSession { name, subtitle, profile, cwd_of, group, ..Default::default() })?;
         Ok(self.sessions[index].info())
     }
 
@@ -2050,6 +2058,7 @@ impl Core {
             id: session.id.clone(),
             name: session.name.clone(),
             user_name: session.user_name.clone(),
+            subtitle: session.subtitle.clone(),
             cwd: session.cwd.clone(),
             created_at: session.created_at.clone(),
             last_active_at: session.last_active.map(rfc3339),
@@ -2129,6 +2138,7 @@ impl Core {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 user_name: p.user_name.clone(),
+                subtitle: p.subtitle.clone(),
                 created_at: p.created_at.clone(),
                 last_active_at: p.last_active_at.clone(),
                 closed_at: p.closed_at.clone(),
@@ -2192,6 +2202,7 @@ impl Core {
             name: Some(record.name.clone()),
             id: None,
             user_name: record.user_name.clone(),
+            subtitle: record.subtitle.clone(),
             cwd: text(&record.cwd),
             cwd_of: None,
             group: None,
@@ -2441,17 +2452,32 @@ impl Core {
         Ok(info)
     }
 
+    #[cfg(test)]
     fn rename(&mut self, id: &str, name: Option<String>) -> Option<SessionInfo> {
-        let index = self.sessions.iter().position(|s| s.id == id)?;
+        self.edit_labels(id, Some(name), None).ok()
+    }
+
+    // An omitted field stays as it was. A supplied null or blank clears it.
+    fn edit_labels(&mut self, id: &str, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
+        // The successor restores the final snapshot. A later edit would be lost.
+        if !self.guard.accepts_work() {
+            return Err(MoveError::Updating);
+        }
+        let index = self.sessions.iter().position(|s| s.id == id).ok_or(MoveError::NoSuchTab)?;
         self.refresh_cwd(index);
         let session = &mut self.sessions[index];
-        session.user_name = name.as_deref().and_then(sanitize_user_name);
+        if let Some(name) = name {
+            session.user_name = name.as_deref().and_then(sanitize_user_name);
+        }
+        if let Some(subtitle) = subtitle {
+            session.subtitle = subtitle.as_deref().and_then(sanitize_user_name);
+        }
         // Tell attached clients so their tab titles follow immediately.
         let msg = Outbound::Text(json(&RenamedMsg { kind: "renamed", user_name: session.user_name.as_deref() }));
         session.broadcast(&msg);
         let info = session.info();
         self.persist_now();
-        Some(info)
+        Ok(info)
     }
 
     /// The restore at start, executed (BT-003 FR-7, FR-20): move an
@@ -2569,7 +2595,7 @@ impl Core {
         // The past sessions first: a label one of them holds must not be
         // generated for a new session (reopening gives it back), and its
         // id must not be issued again.
-        for StoredPast { id, name, user_name, cwd, created_at, last_active_at, closed_at, scrollback, on_disk } in plan.past {
+        for StoredPast { id, name, user_name, subtitle, cwd, created_at, last_active_at, closed_at, scrollback, on_disk } in plan.past {
             if self.past.iter().any(|p| p.id == id) || plan.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
@@ -2581,6 +2607,7 @@ impl Core {
                 id,
                 name,
                 user_name,
+                subtitle,
                 cwd: cwd.unwrap_or_default(),
                 created_at: created_at.unwrap_or_default(),
                 last_active_at,
@@ -2596,7 +2623,7 @@ impl Core {
             }));
         }
         let mut restored = 0;
-        for (at, StoredSession { id, name, user_name, cwd, created_at, alive, scrollback }) in plan.sessions.into_iter().enumerate() {
+        for (at, StoredSession { id, name, user_name, subtitle, cwd, created_at, alive, scrollback }) in plan.sessions.into_iter().enumerate() {
             if self.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
@@ -2606,6 +2633,7 @@ impl Core {
                 name: Some(name),
                 id: Some(id),
                 user_name,
+                subtitle,
                 cwd,
                 cwd_of: None,
                 group: None,
@@ -2702,8 +2730,8 @@ impl Core {
             Command::DeletePast { id, reply } => {
                 let _ = reply.send(self.delete_past(&id));
             }
-            Command::Rename { id, name, reply } => {
-                let _ = reply.send(self.rename(&id, name));
+            Command::Rename { id, name, subtitle, reply } => {
+                let _ = reply.send(self.edit_labels(&id, name, subtitle));
             }
             Command::MarkTab { id, pinned, color, reply } => {
                 let _ = reply.send(self.mark_tab(&id, pinned, color));
@@ -2732,8 +2760,8 @@ impl Core {
             Command::ExecuteRestore { reading, reply } => {
                 let _ = reply.send(self.execute_startup_restore(reading));
             }
-            Command::Create { name, profile, cwd_of, group, reply } => {
-                let _ = reply.send(self.create_in(name, profile, cwd_of, group));
+            Command::Create { name, subtitle, profile, cwd_of, group, reply } => {
+                let _ = reply.send(self.create_in(name, subtitle, profile, cwd_of, group));
             }
             Command::Image { session, image, reply } => {
                 let found = self.sessions.iter().find(|s| s.id == session).and_then(|s| s.images.get(image)).cloned();
@@ -2934,8 +2962,8 @@ impl Coordinator {
         self.ask(|reply| Command::DeletePast { id, reply }).await.unwrap_or(false)
     }
 
-    pub async fn rename(&self, id: String, name: Option<String>) -> Option<SessionInfo> {
-        self.ask(|reply| Command::Rename { id, name, reply }).await.flatten()
+    pub async fn edit_labels(&self, id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
+        self.ask(|reply| Command::Rename { id, name, subtitle, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     /// Pin a tab or unpin it, give it a colour of its own or take it away
@@ -2985,8 +3013,8 @@ impl Coordinator {
         done
     }
 
-    pub async fn create(&self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
-        self.ask(|reply| Command::Create { name, profile, cwd_of, group, reply })
+    pub async fn create(&self, name: Option<String>, subtitle: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
+        self.ask(|reply| Command::Create { name, subtitle, profile, cwd_of, group, reply })
             .await
             .unwrap_or_else(|| Err("the server is shutting down".to_string()))
     }
@@ -3298,6 +3326,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             user_name: None,
+            subtitle: None,
             cwd: None,
             created_at: Some("2026-12-01T09:00:00.000+09:00".into()),
             alive,
@@ -4897,6 +4926,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             user_name: None,
+            subtitle: None,
             cwd: "/work".into(),
             created_at: "2026-12-01T09:00:00.000+09:00".into(),
             alive: true,
@@ -6286,6 +6316,20 @@ mod tests {
     }
 
     #[test]
+    fn session_labels_are_frozen_during_handover() {
+        let mut rig = rig();
+        let id = rig.attach_new().session();
+        rig.core.edit_labels(&id, Some(Some("Build".into())), Some(Some("Review".into()))).unwrap();
+        let (reply, _answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        let rejected = rig.core.edit_labels(&id, Some(None), Some(Some("Lost".into())));
+        let info = &rig.list()[0];
+        assert_eq!(info.user_name.as_deref(), Some("Build"));
+        assert_eq!(info.subtitle.as_deref(), Some("Review"));
+        assert!(matches!(rejected, Err(MoveError::Updating)));
+    }
+
+    #[test]
     fn a_tab_is_not_moved_while_an_update_is_handed_over() {
         // The final save of a handover is what the next version reads
         // (BT-004 FR-11): an order changed after it would be lost.
@@ -6427,10 +6471,10 @@ mod tests {
         let ic = rig.attach(AttachTarget::New { name: None, profile: None, cwd_of: None, group: Some("nope".into()) }).session();
         // The agent API: the group it names, or the default group. A group
         // that is not there is said, and nothing is made.
-        let made = rig.core.create_in(None, None, None, Some(g.id.clone())).unwrap();
+        let made = rig.core.create_in(None, None, None, None, Some(g.id.clone())).unwrap();
         let plain = rig.core.create(None, None, None).unwrap();
         assert_eq!((made.group.as_str(), plain.group.as_str()), (g.id.as_str(), tabs::DEFAULT_GROUP));
-        assert_eq!(rig.core.create_in(None, None, None, Some("nope".into())).unwrap_err(), "no such group: nope");
+        assert_eq!(rig.core.create_in(None, None, None, None, Some("nope".into())).unwrap_err(), "no such group: nope");
         assert_eq!(rig.backend.spawns.lock().unwrap().len(), 5);
         let groups = rig.core.list_groups();
         assert_eq!(groups.iter().map(|g| g.sessions.clone()).collect::<Vec<_>>(), [vec![ia.clone(), ic.clone(), plain.id.clone()], vec![ib.clone(), made.id.clone()]]);
