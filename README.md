@@ -108,9 +108,11 @@ directly. Humans can of course use it as a plain browser terminal too.
   the server side, so closing the browser does not end the shell; open the
   page again and it attaches, with the history replayed. A tab that is
   closed is kept as a past session and can be opened again.
-- Sessions can be named: click the active tab (or press F2 on it) and type
-  the name in the tab. A tab always shows the session's shell number
-  (`shell-17`) first, and the name after it (`shell-17 · build box`).
+- Double-click the active tab or press F2 to edit its name. To add a second
+  line for the task, right-click the tab and choose **Edit name and subtitle…**.
+  With a subtitle, the sidebar shows the name, subtitle and shell number in
+  that order. Clearing the subtitle restores the usual `shell-17 · build box`
+  label. Past sessions keep both fields.
 - Tabs can be put in any order: drag a tab up or down the list (or press
   Ctrl+Shift+↑ / ↓ on the focused tab). The order is kept by the server:
   every page shows it, and it is still there after a restart or an update.
@@ -317,10 +319,17 @@ A program in the terminal can put text on your clipboard (OSC 52 — what `vim` 
 
 All endpoints require the token.
 
+When creating a session, you can supply an optional `subtitle` alongside the
+fixed session label (`name`). Both the creation response and the session list
+include `subtitle` (`null` when absent). To update just the subtitle, send
+`PATCH /sessions/<id>` with `{"subtitle":"Review"}`. Like the editable display
+name, it is trimmed, stripped of control characters and limited to 64 Unicode
+characters. An empty string or `null` clears it.
+
 ```sh
 # create a session
 curl -X POST http://127.0.0.1:17337/api/sessions \
-  -H "Authorization: Bearer <token>" -d '{"name":"work"}'
+  -H "Authorization: Bearer <token>" -d '{"name":"work","subtitle":"Review #8121"}'
 # … in a group ("group": the id of one of GET /groups; without it: the default
 # group, "default"). No window is moved to a session made this way.
 curl -X POST http://127.0.0.1:17337/api/sessions \

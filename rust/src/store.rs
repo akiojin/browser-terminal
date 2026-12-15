@@ -46,6 +46,7 @@ pub struct Record {
     pub id: String,
     pub name: String,
     pub user_name: Option<String>,
+    pub subtitle: Option<String>,
     pub cwd: String,
     pub created_at: String,
     pub alive: bool,
@@ -59,6 +60,7 @@ pub struct PastRecord {
     pub id: String,
     pub name: String,
     pub user_name: Option<String>,
+    pub subtitle: Option<String>,
     pub cwd: String,
     pub created_at: String,
     /// When the session last saw input or output; `None` when this server
@@ -108,6 +110,8 @@ struct DiskPast<'a> {
     id: &'a str,
     name: &'a str,
     user_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<&'a str>,
     cwd: Option<&'a str>,
     created_at: Option<&'a str>,
     last_active_at: Option<&'a str>,
@@ -121,6 +125,8 @@ struct DiskSession<'a> {
     id: &'a str,
     name: &'a str,
     user_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<&'a str>,
     cwd: Option<&'a str>,
     created_at: Option<&'a str>,
     alive: bool,
@@ -158,6 +164,7 @@ pub fn serialize_store(records: &[Record], past: &[Arc<PastRecord>]) -> String {
             id: &r.id,
             name: &r.name,
             user_name: r.user_name.as_deref().and_then(non_empty),
+            subtitle: r.subtitle.as_deref().and_then(non_empty),
             cwd: non_empty(&r.cwd),
             created_at: non_empty(&r.created_at),
             alive: r.alive,
@@ -170,6 +177,7 @@ pub fn serialize_store(records: &[Record], past: &[Arc<PastRecord>]) -> String {
             id: &p.id,
             name: &p.name,
             user_name: p.user_name.as_deref().and_then(non_empty),
+            subtitle: p.subtitle.as_deref().and_then(non_empty),
             cwd: non_empty(&p.cwd),
             created_at: non_empty(&p.created_at),
             last_active_at: p.last_active_at.as_deref().and_then(non_empty),
@@ -672,6 +680,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             user_name: None,
+            subtitle: None,
             cwd: "C:\\work".into(),
             created_at: "2026-12-04T10:00:00.000+09:00".into(),
             alive: true,
@@ -705,6 +714,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             user_name: None,
+            subtitle: None,
             cwd: "C:\\work".into(),
             created_at: "2026-12-04T10:00:00.000+09:00".into(),
             last_active_at: Some("2026-12-04T11:00:00.000+09:00".into()),
@@ -746,7 +756,8 @@ mod tests {
     #[test]
     fn saved_past_sessions_read_back_and_an_older_reader_still_gets_the_open_tabs() {
         let dir = TempDir::new();
-        let kept = past("0a0a0a0a", "shell-1", "PS> 日本語\r\n".as_bytes());
+        let mut kept = past("0a0a0a0a", "shell-1", "PS> 日本語\r\n".as_bytes());
+        Arc::get_mut(&mut kept).unwrap().subtitle = Some("Review".into());
         save_snapshot(&dir.store(), &[record("abc12345", "shell-3", b"x")], &[kept.clone()]).unwrap();
         let plan = read_store(&dir.store()).plan;
         assert_eq!(plan.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["abc12345"]);
@@ -755,6 +766,7 @@ mod tests {
         assert_eq!((p.id.as_str(), p.name.as_str(), p.scrollback.as_slice()), ("0a0a0a0a", "shell-1", kept.scrollback.as_slice()));
         assert_eq!(p.closed_at.as_deref(), Some(kept.closed_at.as_str()));
         assert_eq!(p.last_active_at, kept.last_active_at);
+        assert_eq!(p.subtitle, kept.subtitle);
 
         // What a reader of the slice-2 format does with this file: it takes
         // the object's `sessions` array and nothing else. That array is a
@@ -772,6 +784,7 @@ mod tests {
         let dir = TempDir::new();
         let mut a = record("abc12345", "shell-3", "PS> 日本語\r\n".as_bytes());
         a.user_name = Some("build".into());
+        a.subtitle = Some("日本語".into());
         let mut b = record("def67890", "shell-4", b"bye\r\n");
         b.alive = false;
         save_store(&dir.store(), &[a.clone(), b.clone()]).unwrap();
@@ -783,6 +796,7 @@ mod tests {
             assert_eq!(stored.id, saved.id);
             assert_eq!(stored.name, saved.name);
             assert_eq!(stored.user_name, saved.user_name);
+            assert_eq!(stored.subtitle, saved.subtitle);
             assert_eq!(stored.cwd.as_deref(), Some(saved.cwd.as_str()));
             assert_eq!(stored.created_at.as_deref(), Some(saved.created_at.as_str()));
             assert_eq!(stored.alive, saved.alive);

@@ -200,16 +200,16 @@
   #dropbar[hidden] { display: none; }
   #dropbar #droptext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #dropbar button { padding: 2px 9px; font-size: 12.5px; }
-  :is(#dropdlg, #closedlg) { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+  :is(#dropdlg, #closedlg, #sessionedit) { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
              padding: 0; width: min(520px, calc(100vw - 32px)); }
-  :is(#dropdlg, #closedlg)::backdrop { background: var(--backdrop); }
-  :is(#dropdlg, #closedlg) .dhead { padding: 12px 14px 0; font-weight: 600; }
-  :is(#dropdlg, #closedlg) p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  :is(#dropdlg, #closedlg) ul { margin: 10px 14px 0; padding: 8px 10px 8px 26px; max-height: 9.5em; overflow: auto; font-size: 12.5px; line-height: 1.5;
+  :is(#dropdlg, #closedlg, #sessionedit)::backdrop { background: var(--backdrop); }
+  :is(#dropdlg, #closedlg, #sessionedit) .dhead { padding: 12px 14px 0; font-weight: 600; }
+  :is(#dropdlg, #closedlg, #sessionedit) p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  :is(#dropdlg, #closedlg, #sessionedit) ul { margin: 10px 14px 0; padding: 8px 10px 8px 26px; max-height: 9.5em; overflow: auto; font-size: 12.5px; line-height: 1.5;
                 background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
-  :is(#dropdlg, #closedlg) .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
-  :is(#dropdlg, #closedlg) .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  :is(#dropdlg, #closedlg) .dbtns .primary:hover { background: var(--accent-hover); }
+  :is(#dropdlg, #closedlg, #sessionedit) .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
+  :is(#dropdlg, #closedlg, #sessionedit) .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  :is(#dropdlg, #closedlg, #sessionedit) .dbtns .primary:hover { background: var(--accent-hover); }
   #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
   #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
@@ -253,7 +253,9 @@
   .tab.active { background: var(--btn-hover); color: var(--text); box-shadow: inset 0 0 0 1px var(--btn-border); cursor: default; }
   /* While the name is typed, the input stands where the name was; the
      shell number stays. */
-  .tab.renaming .tsep, .tab.renaming .tuser, .tab.renaming .tstate { display: none; }
+  .tab .tsubtitle { display: block; color: var(--muted); font-size: 12px; }
+  .tab .tsubtitle + .tnum { font-size: 11px; color: var(--muted); }
+  .tab.renaming .tsubtitle, .tab.renaming .tsep, .tab.renaming .tuser, .tab.renaming .tstate { display: none; }
   .tab.renaming .tname { flex: none; }
   .tab.renaming #renameinput { flex: 1; }
   .tab #renameinput { min-width: 0; width: 100%; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
@@ -386,6 +388,8 @@
   #tabsdlg .dhead button:hover { color: var(--text); }
   .dfilter { flex: none; margin: 0 12px 8px; padding: 5px 8px; font: inherit; color: var(--text); background: var(--bg);
              border: 1px solid var(--btn-border); border-radius: 6px; }
+  #sessionedit label { display: grid; gap: 4px; margin: 12px 14px 0; }
+  #sessionedit .dfilter { margin: 0; min-width: 0; }
   .dfilter:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   .dfilter[hidden] { display: none; }
   #tabsdlg .dfilter { margin-top: 10px; }
@@ -790,6 +794,15 @@
   <p id="dropnote"></p>
   <ul id="droplist"></ul>
   <div class="dbtns"><button id="dropno" type="button">Cancel</button><button id="dropskip" type="button">Skip those</button><button id="dropreplace" type="button" class="primary">Replace</button></div>
+</dialog>
+<dialog id="sessionedit" aria-labelledby="sessionedittitle">
+  <form>
+    <div class="dhead" id="sessionedittitle">Edit name and subtitle</div>
+    <label>Name<input class="dfilter" id="sessionname" maxlength="80" autocomplete="off" autofocus></label>
+    <label>Subtitle<input class="dfilter" id="sessionsubtitle" maxlength="80" autocomplete="off"></label>
+    <p role="alert" hidden>Could not save changes. Try again.</p>
+    <div class="dbtns"><button type="button">Cancel</button><button class="primary" type="submit">Save</button></div>
+  </form>
 </dialog>
 <dialog id="closedlg" aria-labelledby="closetitle" aria-describedby="closenote">
   <div class="dhead"><span id="closetitle"></span></div>
@@ -3101,7 +3114,7 @@ function sessionTabTitle(s) {
   return "browser-terminal — " + label;
 }
 function sessionTabParts(s) {
-  // What a session's tab says, in the order it says it (Issue #108):
+  // Parts of the tab label (Issue #108):
   // the label the session was made with (shell-N — the number seats are
   // called by; a rename never changes it), the name the user gave it,
   // if any, and the state when the shell has exited (in the tab).
@@ -3137,9 +3150,11 @@ function sessionTabTip(s) {
 function sessionOptionLabel(s) {
   // The same as one string (the tab's tooltip, the close button's name).
   const p = sessionTabParts(s);
+  if (s && s.subtitle) return (p.user || p.label) + " - " + s.subtitle + (p.user ? " · " + p.label : "") + p.state;
   return p.label + (p.user ? " · " + p.user : "") + p.state;
 }
 function pastSessionLabel(s) {
+  if (s && s.subtitle) return sessionOptionLabel({ ...s, alive: true });
   // Past-session entry text: as a tab's, without a state (a past
   // session has no shell).
   const label = (s && s.name) || "";
@@ -4302,7 +4317,7 @@ function sessionMatches(s, query, extra) {
   const words = String(query == null ? "" : query).toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
   if (!s) return false;
-  const text = [s.name, s.user_name, s.cwd, s.profile, sessionTitle(s), extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
+  const text = [s.name, s.user_name, s.subtitle, s.cwd, s.profile, sessionTitle(s), extra].filter((v) => typeof v === "string" && v).join("\n").toLowerCase();
   return words.every((w) => text.includes(w));
 }
 // The sessions of `list` that match, in the list's order. (`extraOf`: what
@@ -8391,7 +8406,7 @@ function renderTabs() {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
+  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -8453,7 +8468,7 @@ function renderTabs() {
     tab.title = label;
     const dotEl = document.createElement("span");
     dotEl.className = "tdot";
-    // The number first; the name after it — all of it (CSS).
+    // A subtitle gets its own line between the name and the number.
     const parts = sessionTabParts(s);
     const nameEl = document.createElement("span");
     nameEl.className = "tname";
@@ -8463,9 +8478,17 @@ function renderTabs() {
       el.textContent = text;
       nameEl.appendChild(el);
     };
-    part("tnum", parts.label);
-    if (parts.user) { part("tsep", " · "); part("tuser", parts.user); }
-    else part("ttitle", parts.title); // (kept up to date where the marks are: the tab is not built again for it)
+    if (s.subtitle) {
+      // An API-supplied label can itself be the name (#256, #257).
+      if (parts.user) part("tuser", parts.user);
+      else part("tnum", parts.label);
+      part("tsubtitle", s.subtitle);
+      if (parts.user) part("tnum", parts.label);
+    } else {
+      part("tnum", parts.label);
+      if (parts.user) { part("tsep", " · "); part("tuser", parts.user); }
+      else part("ttitle", parts.title);
+    }
     if (parts.state) part("tstate", parts.state);
     const closeEl = document.createElement("button");
     closeEl.className = "tclose";
@@ -9472,6 +9495,9 @@ function tabMenuFor(el, x, y) {
     items.push({ key: "pin", label: info.pinned ? "Unpin tab" : "Pin tab", run: () => markTab(id, { pinned: !info.pinned }) });
     items.push({ colors: tabColorName(info, null) || "none", none: true, run: (color) => markTab(id, { color }) });
   }
+  if (info && "subtitle" in info) {
+    items.push({ key: "rename", label: "Edit name and subtitle…", run: () => editSession(info) });
+  }
   // (A pinned tab has no ×: it is closed from here, or with Delete.)
   if (marks && info.pinned) items.push({ key: "close", label: "Close tab", run: () => closeTab(id) });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
@@ -10044,8 +10070,55 @@ pastBtn.onclick = () => openTabPicker("past");
 // A double-click on the active tab (or F2 on it) puts an input in the tab, in
 // place of the name; Enter (or blur) commits through PATCH
 // /sessions/:id, Esc cancels. The server sanitizes, so the UI just sends
-// the raw text. There is no Rename button (Issue #108): the tab is the
-// one way in.
+// the raw text. Only the tab menu's dialog edits the subtitle (#257).
+async function saveSessionLabels(id, changes) {
+  const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery(), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+  if (!res.ok) throw new Error("Session edit failed");
+  const info = await res.json();
+  if (sessionId === id) {
+    currentUserName = info.user_name || null;
+    updateTitle();
+  }
+  refreshSessions();
+}
+
+function editSession(info) {
+  const dlg = document.getElementById("sessionedit");
+  const name = document.getElementById("sessionname");
+  const subtitle = document.getElementById("sessionsubtitle");
+  const error = dlg.querySelector('[role="alert"]');
+  const save = dlg.querySelector(".primary");
+  name.placeholder = info.name;
+  name.value = info.user_name || "";
+  subtitle.value = info.subtitle || "";
+  error.hidden = true;
+  save.disabled = false;
+  dlg.querySelector('button[type="button"]').onclick = () => dlg.close();
+  dlg.querySelector("form").onsubmit = async function submit(event) {
+    event.preventDefault();
+    if (save.disabled) return;
+    const changes = {};
+    if (name.value !== (info.user_name || "")) changes.name = name.value;
+    if (subtitle.value !== (info.subtitle || "")) changes.subtitle = subtitle.value;
+    if (!Object.keys(changes).length) return dlg.close();
+    save.disabled = true;
+    try {
+      await saveSessionLabels(info.id, changes);
+      if (this.onsubmit === submit) dlg.close();
+    } catch {
+      if (this.onsubmit === submit) {
+        error.hidden = false;
+        save.disabled = false;
+      }
+    }
+  };
+  dlg.showModal();
+}
+
 function beginRename() {
   // The name is changed where it is shown: the input takes the place of
   // the name in the session's own tab.
@@ -10081,19 +10154,7 @@ async function endRename(commit) {
   ime.focus({ preventScroll: true });
   if (commit && id && id === sessionId && value !== renameWas) {
     try {
-      const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery(), {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: value }),
-      });
-      if (res.ok) {
-        const info = await res.json();
-        if (sessionId === id) {
-          currentUserName = info.user_name || null;
-          updateTitle();
-        }
-        refreshSessions();
-      }
+      await saveSessionLabels(id, { name: value });
     } catch (e) { /* the list poll reconciles the title either way */ }
   }
 }
