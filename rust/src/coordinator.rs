@@ -557,7 +557,7 @@ pub enum Command {
     Reopen { id: String, reply: oneshot::Sender<Result<SessionInfo, ReopenError>> },
     /// Remove a past session for good.
     DeletePast { id: String, reply: oneshot::Sender<bool> },
-    Rename { id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>, reply: oneshot::Sender<Option<SessionInfo>> },
+    Rename { id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>, reply: oneshot::Sender<Result<SessionInfo, MoveError>> },
     /// Pin a tab or unpin it; give it a colour of its own or take it away (`None`: as it is).
     MarkTab { id: String, pinned: Option<bool>, color: Option<Option<String>>, reply: oneshot::Sender<Result<SessionInfo, MoveError>> },
     /// Move a tab to in front of another one (`None`: to the end).
@@ -2454,12 +2454,16 @@ impl Core {
 
     #[cfg(test)]
     fn rename(&mut self, id: &str, name: Option<String>) -> Option<SessionInfo> {
-        self.edit_labels(id, Some(name), None)
+        self.edit_labels(id, Some(name), None).ok()
     }
 
     // An omitted field stays as it was. A supplied null or blank clears it.
-    fn edit_labels(&mut self, id: &str, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Option<SessionInfo> {
-        let index = self.sessions.iter().position(|s| s.id == id)?;
+    fn edit_labels(&mut self, id: &str, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
+        // The successor restores the final snapshot. A later edit would be lost.
+        if !self.guard.accepts_work() {
+            return Err(MoveError::Updating);
+        }
+        let index = self.sessions.iter().position(|s| s.id == id).ok_or(MoveError::NoSuchTab)?;
         self.refresh_cwd(index);
         let session = &mut self.sessions[index];
         if let Some(name) = name {
@@ -2473,7 +2477,7 @@ impl Core {
         session.broadcast(&msg);
         let info = session.info();
         self.persist_now();
-        Some(info)
+        Ok(info)
     }
 
     /// The restore at start, executed (BT-003 FR-7, FR-20): move an
@@ -2958,8 +2962,8 @@ impl Coordinator {
         self.ask(|reply| Command::DeletePast { id, reply }).await.unwrap_or(false)
     }
 
-    pub async fn edit_labels(&self, id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Option<SessionInfo> {
-        self.ask(|reply| Command::Rename { id, name, subtitle, reply }).await.flatten()
+    pub async fn edit_labels(&self, id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
+        self.ask(|reply| Command::Rename { id, name, subtitle, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     /// Pin a tab or unpin it, give it a colour of its own or take it away
@@ -6309,6 +6313,20 @@ mod tests {
         older.as_object_mut().unwrap().remove("groups");
         std::fs::write(p.index(), serde_json::to_string_pretty(&older).unwrap()).unwrap();
         assert_eq!(ids(&p.started().list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
+    }
+
+    #[test]
+    fn session_labels_are_frozen_during_handover() {
+        let mut rig = rig();
+        let id = rig.attach_new().session();
+        rig.core.edit_labels(&id, Some(Some("Build".into())), Some(Some("Review".into()))).unwrap();
+        let (reply, _answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        let rejected = rig.core.edit_labels(&id, Some(None), Some(Some("Lost".into())));
+        let info = &rig.list()[0];
+        assert_eq!(info.user_name.as_deref(), Some("Build"));
+        assert_eq!(info.subtitle.as_deref(), Some("Review"));
+        assert!(matches!(rejected, Err(MoveError::Updating)));
     }
 
     #[test]

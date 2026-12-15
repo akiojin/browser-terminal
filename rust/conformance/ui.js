@@ -813,7 +813,7 @@ const UI_CHECKS = [
         await visit();
         await waitTabs(page, (t) => t[0]?.text === 'BuildReviewgwt');
         // Untouched shells are deliberately discarded when closed (#248).
-        await runInTab(page, 'echo subtitle-test', 'subtitle-test');
+        await runInTab(page, "echo ('subtitle-test')", 'subtitle-test');
         await closeTab(page, id);
         await waitTabs(page, (t) => t.length === 0);
         const saved = await pollFor(() => readStore(s.dir), (st) => st.store.past_sessions?.[0]?.subtitle === 'Review', 10000);

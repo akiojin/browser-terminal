@@ -794,8 +794,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             let name = (body.contains_key("name") || (!marks && subtitle.is_none())).then_some(name);
             if name.is_some() || subtitle.is_some() {
                 match state.coordinator.edit_labels(id.clone(), name, subtitle).await {
-                    Some(info) => answer = Some(info),
-                    None => return empty(StatusCode::NOT_FOUND),
+                    Ok(info) => answer = Some(info),
+                    Err(why) => return row_refused(why),
                 }
             }
             if marks {
