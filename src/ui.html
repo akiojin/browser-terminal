@@ -4961,7 +4961,9 @@ let newProfile = null; // the profile the new session is asked for with (BT-009 
 let newCwdOf = null;   // the session in whose directory the new one is asked to start (BT-009 FR-35); null: where every tab starts
 let newGroup = null;   // the group the new one is asked to be made in (BT-009 FR-49); null: the default group
 if (newSessionWanted) sessionId = null;
-// The session last shown by this view in this window.
+// Only the session shown by the main pane is shared as a fallback for
+// opening a page without a session (BT-003 FR-36). Views stay window-local.
+const LAST_SESSION_KEY = "bt_last_session";
 const viewPicker = document.createElement("select");
 viewPicker.id = "profileview";
 viewPicker.setAttribute("aria-label", "Profile view and new session default");
@@ -4977,9 +4979,16 @@ let profileView = PANE ? "all" : params.get("view") || viewRead("bt_view") || "a
 viewSave("bt_view", profileView);
 if (newSessionWanted) newProfile = viewChoice(profileView);
 function inView(s) { return profileView === "all" || viewOf(s) === profileView; }
-function viewLanding(list) {
+function viewLanding(list, opening = false) {
   const last = viewLast.get(profileView) || viewRead("bt_view_last:" + profileView);
-  return list.find(s => s.id === last)?.id || list[0]?.id || null;
+  if (list.some(s => s.id === last)) return last;
+  if (opening && !PANE) {
+    try {
+      const browserLast = localStorage.getItem(LAST_SESSION_KEY);
+      if (list.some(s => s.id === browserLast)) return browserLast;
+    } catch { /* storage unavailable */ }
+  }
+  return list[0]?.id || null;
 }
 function rememberView() {
   if (!PANE && sessionId && viewLast.get(profileView) !== sessionId &&
@@ -5009,7 +5018,8 @@ function paintView() {
     viewPicker.replaceChildren(...choices.map(([value,label]) => new Option(label,value)));
   }
   viewPicker.value = profileView;
-  if (choices.length === 2) viewPicker.remove();
+  // Unassigned can still hide running sessions of a deleted profile.
+  if (choices.length === 2 && profileView === "all") viewPicker.remove();
   else if (!viewPicker.isConnected) document.getElementById("create").before(viewPicker);
   viewPicker.title = "Profile view and new session default: " + viewPicker.selectedOptions[0].text;
   const plus = document.getElementById("new");
@@ -7070,8 +7080,8 @@ async function fallbackAttach() {
       }
     }
     // No session of its own (the page was opened without one): the one
-    // this window showed last in this view, else its first open session.
-    sessionId = (!forId && viewLanding(list)) || pickRecoverySession(list, forId);
+    // this window showed last, the browser's last, then the first in scope.
+    sessionId = (!forId && viewLanding(list, true)) || pickRecoverySession(list, forId);
     paintHistoryBar();
     if (!sessionId && !newSessionWanted) {
       // None is open: say so, with the past sessions on offer if the
@@ -7293,6 +7303,7 @@ function connect() {
           activeToSay = null;
           newSessionWanted = false; newProfile = null; newCwdOf = null; newGroup = null; // the one asked for is this one
           rememberView();
+          if (!PANE) try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch { /* storage unavailable */ }
           // The numbering (if any) belongs to this session from here on.
           streamSession = numbered ? msg.id : null;
           currentLabel = msg.name || "";

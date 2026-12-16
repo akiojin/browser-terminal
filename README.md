@@ -232,9 +232,11 @@ The page that asks says where the token is found on this machine: the
 tray's **Copy token**, `browser-terminal copy-token`, or the `token` value
 in the config file, whose path it shows. A browser is asked once.
 
-Opening the page starts no session by itself: it shows a session that is
-open already — the last open tab in this window’s selected view, if available —
-or says that none is open. A session starts when you ask for one: the `+`
+Opening the page without a session ID starts no session. It shows the last tab
+you viewed in this window’s selected view. If that tab is unavailable, it tries
+the last tab shown in this browser, then the first open tab in the view.
+Only tabs in the selected view qualify. If none match, the page stays empty.
+A session starts when you ask for one: the `+`
 button, or the page opened with `?session=new`. (So the tray's "Open in
 browser" can be used as often as you like; it adds no sessions.)
 
@@ -292,7 +294,7 @@ Editing a definition affects future launches. Deleting it leaves running process
 | Unassigned | Tabs without a profile | Default shell |
 | A profile | Tabs assigned to it | That profile |
 
-Use the arrow next to **+** to override the default once, including **Default shell** for an unassigned session. If the selected profile becomes **Unavailable**, choose another view to re-enable **+**. API requests with an omitted or null profile still use the default shell.
+Use the arrow next to **+** to override the default once, including **Default shell** for an unassigned session. If the selected profile becomes **Unavailable**, choose another view to re-enable **+**. If the last profile is deleted while **Unassigned** is selected, you can still switch back to **All sessions** to see the remaining tabs. API requests with an omitted or null profile still use the default shell.
 
 Each window remembers its view and last tab per view across reloads. A view with no matching tabs opens an empty screen. Bookmark the URL after switching views. The `view` parameter takes precedence over the saved view and accepts `all`, `none`, a managed profile ID, or `config:Ubuntu` for a config entry named Ubuntu.
 

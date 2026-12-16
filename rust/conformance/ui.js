@@ -1239,6 +1239,70 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U34', title: 'BT-011 FR-19: leave Unassigned after the last definition is deleted',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      try {
+        const post = async (path, body) => (await request(s, 'POST', path, { body })).json();
+        const { id } = await post('/profiles', { name: 'Project', revision: 0, env: [] });
+        const managed = await post('/api/sessions', { profile_id: id });
+        const plain = await post('/api/sessions', {});
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + managed.id);
+        await attached(page, managed.id);
+        const view = page.locator('#profileview');
+        await view.selectOption('none');
+        await attached(page, plain.id);
+        await page.waitForFunction(() => inputSocket && inputSocket === ws);
+        assert((await post('/profiles/delete', { id, revision: 1, counts: [1,0,0] })).ok, 'delete last profile');
+        await page.waitForFunction(() => catalog?.profiles.length === 0);
+        assert(await view.isVisible(), 'Unassigned must still offer All sessions');
+        await page.reload();
+        await attached(page, plain.id);
+        await page.locator('#viewhidden').filter({ hasText: '1 hidden' }).waitFor();
+        assertEq(await view.inputValue(), 'none', 'still filtered on reload');
+        await view.selectOption('all');
+        await page.locator('#tabs .tab[data-id="' + managed.id + '"]').waitFor();
+        assertEq(await page.locator('#tabs .tab').count(), 2, 'both sessions visible');
+        assert(await view.isHidden(), 'no selector needed once back in All sessions');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
+    id: 'U35', title: 'BT-003 FR-36: bare URL restores the browser’s last tab within the window view',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      const context = await page.context().browser().newContext();
+      try {
+        const post = async (path, body) => (await request(s, 'POST', path, { body })).json();
+        const first = await post('/api/sessions', {});
+        const second = await post('/api/sessions', {});
+        const third = await post('/api/sessions', {});
+        const url = s.base + '/?token=' + s.token;
+        const visit = async (p, query, expected, reason) => {
+          await p.goto(url + query);
+          assertEq(await attached(p, null), expected, reason);
+          await p.waitForFunction(() => inputSocket && inputSocket === ws && sessionList.some(s => s.id === sessionId));
+        };
+        const initial = await context.newPage();
+        await visit(initial, '&session=' + third.id, third.id, 'initial third session');
+        await initial.close();
+        const back = await context.newPage();
+        await visit(back, '', third.id, 'new page restores third session');
+        const other = await context.newPage();
+        await visit(other, '&session=' + second.id, second.id, 'other window changes browser history');
+        await visit(back, '', third.id, 'window memory wins');
+        const { id } = await post('/profiles', { name: 'Project', revision: 0, env: [] });
+        const managed = await post('/api/sessions', { profile_id: id });
+        await visit(other, '&session=' + managed.id, managed.id, 'browser last is outside Unassigned');
+        const filtered = await context.newPage();
+        await visit(filtered, '&view=none', first.id, 'outside browser last excluded');
+        await visit(other, '&session=' + second.id, second.id, 'browser last in scope');
+        await visit(await context.newPage(), '&view=none', second.id, 'browser last in scope wins over first');
+        assertEq((await openSessions(s)).length, 4, 'opening a page never creates sessions');
+      } finally { await context.close(); await stopServer(s); }
+    },
+  },
+  {
     id: 'U29', title: 'BT-011: restarting a cast target with the same assignment invalidates a pending paste',
     async run({ page }) {
       const s = await startServer({api:true});
