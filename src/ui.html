@@ -200,16 +200,16 @@
   #dropbar[hidden] { display: none; }
   #dropbar #droptext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #dropbar button { padding: 2px 9px; font-size: 12.5px; }
-  :is(#dropdlg, #closedlg, #sessionedit) { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg) { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
              padding: 0; width: min(520px, calc(100vw - 32px)); }
-  :is(#dropdlg, #closedlg, #sessionedit)::backdrop { background: var(--backdrop); }
-  :is(#dropdlg, #closedlg, #sessionedit) .dhead { padding: 12px 14px 0; font-weight: 600; }
-  :is(#dropdlg, #closedlg, #sessionedit) p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-  :is(#dropdlg, #closedlg, #sessionedit) ul { margin: 10px 14px 0; padding: 8px 10px 8px 26px; max-height: 9.5em; overflow: auto; font-size: 12.5px; line-height: 1.5;
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg)::backdrop { background: var(--backdrop); }
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg) .dhead { padding: 12px 14px 0; font-weight: 600; }
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg) p { margin: 8px 14px 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg) ul { margin: 10px 14px 0; padding: 8px 10px 8px 26px; max-height: 9.5em; overflow: auto; font-size: 12.5px; line-height: 1.5;
                 background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
-  :is(#dropdlg, #closedlg, #sessionedit) .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
-  :is(#dropdlg, #closedlg, #sessionedit) .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  :is(#dropdlg, #closedlg, #sessionedit) .dbtns .primary:hover { background: var(--accent-hover); }
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg) .dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 14px; }
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg) .dbtns .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  :is(#dropdlg, #closedlg, #sessionedit, #lockdlg) .dbtns .primary:hover { background: var(--accent-hover); }
   #setpanel #fontnow { min-width: 4.2em; text-align: center; font-variant-numeric: tabular-nums; }
   #profmenu .pmdefault { color: var(--pop-muted); }
   #new:hover { background: var(--accent-hover); }
@@ -388,8 +388,11 @@
   #tabsdlg .dhead button:hover { color: var(--text); }
   .dfilter { flex: none; margin: 0 12px 8px; padding: 5px 8px; font: inherit; color: var(--text); background: var(--bg);
              border: 1px solid var(--btn-border); border-radius: 6px; }
-  #sessionedit label { display: grid; gap: 4px; margin: 12px 14px 0; }
-  #sessionedit .dfilter { margin: 0; min-width: 0; }
+  #locksummary { white-space: pre-line; }
+  .tab .towner { display: block; color: var(--accent); font-size: 11px; }
+  #lockdlg label[hidden] { display: none; }
+  #lockdlg label, #sessionedit label { display: grid; gap: 4px; margin: 12px 14px 0; }
+  #lockdlg .dfilter, #sessionedit .dfilter { margin: 0; min-width: 0; }
   .dfilter:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   .dfilter[hidden] { display: none; }
   #tabsdlg .dfilter { margin-top: 10px; }
@@ -794,6 +797,16 @@
   <p id="dropnote"></p>
   <ul id="droplist"></ul>
   <div class="dbtns"><button id="dropno" type="button">Cancel</button><button id="dropskip" type="button">Skip those</button><button id="dropreplace" type="button" class="primary">Replace</button></div>
+</dialog>
+<dialog id="lockdlg" aria-labelledby="locktitle" aria-describedby="locksummary">
+  <form>
+    <div class="dhead" id="locktitle"></div>
+    <p id="locksummary"></p>
+    <label>New owner<input class="dfilter" id="lockowner" maxlength="64" autocomplete="off" required></label>
+    <label>Reason<input class="dfilter" id="lockreason" maxlength="64" autocomplete="off" required></label>
+    <p role="alert" hidden>Could not change the lock. Check the owner and try again.</p>
+    <div class="dbtns"><button type="button">Cancel</button><button class="primary" type="submit"></button></div>
+  </form>
 </dialog>
 <dialog id="sessionedit" aria-labelledby="sessionedittitle">
   <form>
@@ -7296,11 +7309,12 @@ var castSupported = false;
 // so that a session into which nothing else went counts as one nobody
 // typed into (BT-003 FR-82); a server that does not know it reads past it.
 function sendInput(data, typed, auto) {
+  if (readOnlySession(sessionList.find((s) => s.id === sessionId))) return false;
   if (typed) sayTyped = true; // (its echo is not read out: BT-009 FR-42)
   if (typed && boxSel) boxClear(); // (as a selection goes when something is typed)
   if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
-    const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId) : [];
+    const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId).filter((id) => !readOnlySession(sessionList.find((s) => s.id === id))) : [];
     ws.send(JSON.stringify(also.length ? { type: "input", data, also } : auto && !typed ? { type: "input", data, auto: true } : { type: "input", data }));
     return true;
   }
@@ -8322,6 +8336,67 @@ var tabsPicked = null;       // the id of the row that is chosen
 var tabsFor = "go";          // what a chosen tab is for: "go" to it, or show it to the "side"
 var sideId = null;           // the session in the side pane (BT-009 FR-33); null: one pane
 const pastErrEl = document.getElementById("pasterr");
+// Operation keys are kept only in this page's memory, never in a URL or web storage.
+const operationKeys = new Map();
+function ownsLock(info) {
+  return !!info?.lock && operationKeys.get(info.id)?.revision === info.lock.revision;
+}
+function readOnlySession(info) { return !!info?.lock && !ownsLock(info); }
+function operationHeaders(id) {
+  const info = sessionList.find((s) => s.id === id) || pastList.find((s) => s.id === id);
+  const credential = ownsLock(info) && operationKeys.get(id);
+  return credential ? { "X-BT-Operation-Key": credential.key } : {};
+}
+function lockLabel(info) {
+  return !info.lock ? "Lock session…" : ownsLock(info) ? "Release lock…" : "Take over…";
+}
+function showLock(info) {
+  const dlg = document.getElementById("lockdlg");
+  if (dlg.open) return;
+  const release = ownsLock(info);
+  const takeover = readOnlySession(info);
+  const owner = document.getElementById("lockowner");
+  const reason = document.getElementById("lockreason");
+  const save = dlg.querySelector(".primary");
+  const error = dlg.querySelector('[role="alert"]');
+  const action = lockLabel(info).replace("…", "");
+  document.getElementById("locktitle").textContent = action;
+  document.getElementById("locksummary").textContent = (info.user_name || info.name) + " · ID " + info.id +
+    (info.lock ? "\nOwner: " + info.lock.owner + "\nLast operation: " + info.lock.last_operation_at : "") +
+    (takeover ? "\nTaking over invalidates the previous operation key." : "");
+  owner.disabled = owner.parentElement.hidden = release;
+  reason.disabled = reason.parentElement.hidden = !takeover;
+  owner.value = reason.value = "";
+  error.hidden = true;
+  save.disabled = false;
+  save.textContent = action;
+  dlg.querySelector('button[type="button"]').onclick = () => dlg.close();
+  dlg.querySelector("form").onsubmit = async function submit(event) {
+    event.preventDefault();
+    if (save.disabled) return;
+    save.disabled = true;
+    const body = { owner: owner.value, reason: reason.value, revision: info.lock?.revision };
+    try {
+      const path = "/sessions/" + encodeURIComponent(info.id) + (takeover ? "/takeover" : "/lock");
+      const res = await fetchWithin(path + authQuery(), {
+        method: release ? "DELETE" : "POST",
+        headers: { "Content-Type": "application/json", ...(release ? operationHeaders(info.id) : {}) },
+        body: release ? undefined : JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error("Lock change refused");
+      if (release) operationKeys.delete(info.id);
+      else operationKeys.set(info.id, await res.json());
+      if (this.onsubmit === submit) dlg.close();
+    } catch {
+      if (this.onsubmit === submit) { error.hidden = false; save.disabled = false; }
+    }
+    await refreshSessions();
+    if (tabsDlg.open) refreshPast();
+  };
+  dlg.showModal();
+  if (release) dlg.querySelector('button[type="button"]').focus();
+  else owner.focus();
+}
 let sessionList = [];      // the last list /sessions answered
 let groupList = [];        // the groups of tabs, as /groups answered last (Issue #169)
 let groupRecent = [];      // the ids of the groups this page was in, the latest first (BT-009 FR-49)
@@ -8407,7 +8482,7 @@ function renderTabs() {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
+  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, s.lock?.revision, ownsLock(s), sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -8491,8 +8566,10 @@ function renderTabs() {
       else part("ttitle", parts.title);
     }
     if (parts.state) part("tstate", parts.state);
+    if (s.lock) part("towner", (ownsLock(s) ? "Owner · " : "Read only · ") + s.lock.owner);
     const closeEl = document.createElement("button");
     closeEl.className = "tclose";
+    closeEl.disabled = readOnlySession(s);
     closeEl.textContent = "×";
     closeEl.setAttribute("aria-label", "Close " + label);
     closeEl.tabIndex = -1; // not a tab stop: by keyboard, Delete on the focused tab closes it
@@ -8771,7 +8848,7 @@ async function closeTab(id) {
   // Pin the selected tab before any capability probe, poll or confirmation.
   // The displayed session may be different, even with the same label.
   const target = sessionList.find((s) => s.id === id);
-  if (!target || document.getElementById("closedlg").open) return;
+  if (!target || readOnlySession(target) || document.getElementById("closedlg").open) return;
   const targetId = target.id;
   if ((await closeTabNow(targetId, false)) !== "running") return;
   const info = sessionList.find((s) => s.id === targetId);
@@ -8816,9 +8893,9 @@ async function closeTabNow(id, sure) {
       // (A server that does not know "unless" closes the tab, as it always did.)
       const unless = sure ? "" : "&unless=running";
       const res = pastSupported
-        ? await fetchWithin("/sessions/" + encodeURIComponent(id) + "/close" + authQuery() + unless, { method: "POST" }, CLOSE_TIMEOUT_MS)
-        : await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery() + unless, { method: "DELETE" }, CLOSE_TIMEOUT_MS);
-      running = !sure && res.status === 409;
+        ? await fetchWithin("/sessions/" + encodeURIComponent(id) + "/close" + authQuery() + unless, { method: "POST", headers: operationHeaders(id) }, CLOSE_TIMEOUT_MS)
+        : await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery() + unless, { method: "DELETE", headers: operationHeaders(id) }, CLOSE_TIMEOUT_MS);
+      running = !sure && res.status === 409 && (await res.json()).running === true;
       closed = res.ok || res.status === 404; // 404: already gone
       if (!closed) {
         why = res.status === 503 ? "the server is starting or being updated (503)" : "the server answered " + res.status;
@@ -9503,11 +9580,12 @@ function tabMenuFor(el, x, y) {
     items.push({ key: "pin", label: info.pinned ? "Unpin tab" : "Pin tab", run: () => markTab(id, { pinned: !info.pinned }) });
     items.push({ colors: tabColorName(info, null) || "none", none: true, run: (color) => markTab(id, { color }) });
   }
-  if (info && "subtitle" in info) {
+  if (info) items.push({ key: "lock", label: lockLabel(info), run: () => showLock(info) });
+  if (info && !readOnlySession(info) && "subtitle" in info) {
     items.push({ key: "rename", label: "Edit name and subtitle…", run: () => editSession(info) });
   }
   // (A pinned tab has no ×: it is closed from here, or with Delete.)
-  if (marks && info.pinned) items.push({ key: "close", label: "Close tab", run: () => closeTab(id) });
+  if (marks && info.pinned && !readOnlySession(info)) items.push({ key: "close", label: "Close tab", run: () => closeTab(id) });
   openTabMenu(x, y, "Tab " + (el.title || ""), items, el);
   return true;
 }
@@ -9908,7 +9986,17 @@ function renderPast() {
       del.innerHTML = '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></svg>';
     }
     del.title = "Remove this session and its history permanently";
-    row.append(info, del);
+    row.appendChild(info);
+    if (s.lock) {
+      name.textContent += " · " + s.lock.owner;
+      info.disabled = del.disabled = readOnlySession(s);
+      const lock = document.createElement("button");
+      lock.className = "plock";
+      lock.textContent = lockLabel(s);
+      lock.onclick = (e) => { e.stopPropagation(); showLock(s); };
+      row.appendChild(lock);
+    }
+    row.appendChild(del);
     pastListEl.appendChild(row);
     if (focusedId === s.id) row.querySelector(focusedKind).focus({ preventScroll: true });
   }
@@ -9926,7 +10014,7 @@ function showPastError(text) {
 async function reopenPast(id) {
   showPastError("");
   try {
-    const res = await fetchWithin("/past-sessions/" + encodeURIComponent(id) + "/reopen" + authQuery(), { method: "POST" });
+    const res = await fetchWithin("/past-sessions/" + encodeURIComponent(id) + "/reopen" + authQuery(), { method: "POST", headers: operationHeaders(id) });
     if (!res.ok) {
       let reason = "";
       try { reason = (await res.json()).error || ""; } catch (e) { /* no detail */ }
@@ -9936,6 +10024,8 @@ async function reopenPast(id) {
       return;
     }
     const info = await res.json();
+    if (ownsLock({ id, lock: info.lock })) operationKeys.set(info.id, operationKeys.get(id));
+    operationKeys.delete(id);
     tabsDlg.close();
     switchToSession(info.id);
     refreshSessions();
@@ -9957,7 +10047,7 @@ async function deletePast(id) {
   }
   disarmDelete();
   try {
-    const res = await fetchWithin("/past-sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE" });
+    const res = await fetchWithin("/past-sessions/" + encodeURIComponent(id) + authQuery(), { method: "DELETE", headers: operationHeaders(id) });
     if (!res.ok && res.status !== 404) showPastError("Could not delete the session");
   } catch (e) {
     showPastError("Could not delete the session: the server did not answer");
@@ -10083,7 +10173,7 @@ pastBtn.onclick = () => openTabPicker("past");
 async function saveSessionLabels(id, changes) {
   const res = await fetchWithin("/sessions/" + encodeURIComponent(id) + authQuery(), {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...operationHeaders(id) },
     body: JSON.stringify(changes),
   });
   if (!res.ok) throw new Error("Session edit failed");
@@ -10131,7 +10221,7 @@ function editSession(info) {
 function beginRename() {
   // The name is changed where it is shown: the input takes the place of
   // the name in the session's own tab.
-  if (!sessionId || renaming) return;
+  if (!sessionId || renaming || readOnlySession(sessionList.find((s) => s.id === sessionId))) return;
   const tab = tabElement(sessionId);
   if (!tab) return;
   renaming = true;

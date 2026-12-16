@@ -468,7 +468,7 @@ mod tests {
         let path = store_path(&dir);
         assert_eq!(store_report(None), StoreReport::Off);
         assert_eq!(store_report(Some(&read_store(&path))), StoreReport::Absent);
-        let record = |id: &str| Record { id: id.into(), name: id.into(), user_name: None, subtitle: None, cwd: String::new(), created_at: String::new(), alive: true, scrollback: vec![] };
+        let record = |id: &str| Record { id: id.into(), name: id.into(), user_name: None, subtitle: None, lock: None, cwd: String::new(), created_at: String::new(), alive: true, scrollback: vec![] };
         save_store(&path, &[record("a"), record("b")]).unwrap();
         assert_eq!(store_report(Some(&read_store(&path))), StoreReport::Readable { sessions: 2 });
         // Damaged: reported, and still exactly where and what it was.

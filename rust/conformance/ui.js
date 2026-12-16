@@ -953,6 +953,42 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U24', title: 'BT-010: owner, read-only view, explicit UI takeover and invalidation of the old key',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      try {
+        const { id } = await (await request(s, 'POST', '/api/sessions', { body: { name: 'Project' } })).json();
+        const { key } = await (await request(s, 'POST', '/api/sessions/' + id + '/lock', { body: { owner: 'line A' } })).json();
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
+        await attached(page, id);
+        const tab = page.locator('#tabs .tab.active');
+        const owner = tab.locator('.towner');
+        await owner.waitFor({ timeout: 6000 });
+        assert((await owner.innerText()).includes('line A'), 'owner shown');
+        assert(await tab.locator('.tclose').isDisabled(), 'read only');
+        await tab.click({ button: 'right' });
+        await page.click('#tabmenu [data-item="lock"]');
+        const dlg = page.locator('#lockdlg');
+        const summary = await dlg.innerText();
+        for (const field of [id, 'Project', 'line A', 'Last operation']) assert(summary.includes(field), 'confirmation includes ' + field);
+        await dlg.locator('#lockowner').fill('human');
+        await dlg.locator('#lockreason').fill('handoff');
+        await dlg.locator('button.primary').click();
+        await page.waitForFunction(() => document.querySelector('.tab.active .towner')?.textContent.includes('human'));
+        assert(await tab.locator('.tclose').isEnabled(), 'human now owns the tab');
+        const headers = { 'X-BT-Operation-Key': key };
+        assertEq((await request(s, 'DELETE', '/sessions/' + id, { headers })).status, 409, 'old key refused');
+        await tab.click({ button: 'right' });
+        await page.click('#tabmenu [data-item="lock"]');
+        await dlg.locator('button.primary').click();
+        await owner.waitFor({ state: 'detached' });
+        assertEq((await openSessions(s))[0].lock, undefined, 'released');
+      } finally {
+        await stopServer(s);
+      }
+    },
+  },
+  {
     id: 'U19', title: 'the page raised no script errors',
     async run({ pageErrors }) {
       assertEq(pageErrors, [], 'page errors');

@@ -21,9 +21,10 @@
 use crate::coordinator::Attached;
 use crate::resume::{valid_client_id, Parked, Registration, Resumable, Unacked};
 use std::collections::VecDeque;
+use crate::session_lock::{Action, Denied, Outcome};
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
-use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, MoveError, Outbound, ReopenError};
+use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, MoveError, Outbound};
 use crate::perf::{perf_line, PerfLog, MAX_PERF_BODY_BYTES};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -173,13 +174,17 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new().route("/ws", any(ws_upgrade)).fallback(http).with_state(state)
 }
 
-/// The first `token` query parameter, like `URLSearchParams.get`.
-/// `?unless=running` on a request that ends a session's shell (BT-003
-/// FR-76): whether the request is to be refused, because a program runs
-/// in the session. Without the parameter nothing is asked and nothing is
-/// refused.
-async fn unless_running(state: &AppState, query: Option<&str>, id: &str) -> bool {
-    query_param(query, "unless").as_deref() == Some("running") && state.coordinator.running(id.to_string()).await == Some(true)
+fn action_response(result: Result<Outcome, Denied>) -> Response {
+    match result {
+        Ok(Outcome::Key(key, revision)) => not_stored(send_json(StatusCode::OK, &json!({ "key": key, "revision": revision }))),
+        Ok(Outcome::Info(info)) => send_json(StatusCode::OK, &info),
+        Ok(Outcome::Done) => send_json(StatusCode::OK, &json!({ "ok": true })),
+        Err(Denied::Locked) => send_json(StatusCode::CONFLICT, &json!({ "code": "locked" })),
+        Err(Denied::Updating) => updating(),
+        Err(Denied::Missing) => empty(StatusCode::NOT_FOUND),
+        Err(Denied::Running) => running(),
+        Err(Denied::Shell(message)) => send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message })),
+    }
 }
 
 /// 409: the session was left as it is, a program runs in it.
@@ -473,6 +478,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     let query = query.as_deref();
     let authed = is_authorized(&state, &method, &path, req.headers(), query, false);
     let auth_header = authorization(req.headers()).map(str::to_string);
+    let operation_key = req.headers().get("x-bt-operation-key").map(|h| h.to_str().unwrap_or_default().to_owned());
+    let unless_running = query_param(query, "unless").as_deref() == Some("running");
     // Not before the restore at start has been executed (after the token
     // check: an unauthorized caller learns nothing about the state).
     let not_ready = || empty(StatusCode::SERVICE_UNAVAILABLE);
@@ -726,6 +733,35 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         }
     }
 
+    // BT-010. The agent surface deliberately has no takeover route.
+    let api = path.starts_with("/api/");
+    let prefix = if api { "/api/sessions/" } else { "/sessions/" };
+    let takeover = !api && path.ends_with("/takeover");
+    if let Some(id) = path_id(&path, prefix, if takeover { "/takeover" } else { "/lock" }) {
+        if api {
+            if let Some(code) = api_guard(&state, authed) { return empty(code); }
+        } else if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        if !state.ready() { return not_ready(); }
+        let action = if method == Method::DELETE && !takeover {
+            Action::Release { api }
+        } else if method == Method::POST {
+            let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+            let field = |name: &str| body.get(name).and_then(Value::as_str).and_then(crate::restore::sanitize_user_name);
+            let Some(owner) = field("owner") else { return empty(StatusCode::BAD_REQUEST) };
+            if takeover {
+                let (Some(reason), Some(revision)) = (field("reason"), field("revision")) else { return empty(StatusCode::BAD_REQUEST) };
+                Action::Takeover { owner, reason, revision }
+            } else {
+                Action::Acquire { owner, api }
+            }
+        } else {
+            return empty(StatusCode::NOT_FOUND);
+        };
+        return action_response(state.coordinator.act(id, operation_key, action).await);
+    }
+
     if let Some(id) = session_path_id(&path) {
         // DELETE /sessions/:id — kill a session (UI-facing)
         if method == Method::DELETE {
@@ -738,13 +774,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             if state.coordinator.updating() {
                 return updating();
             }
-            if unless_running(&state, query, &id).await {
-                return running();
-            }
-            if !state.coordinator.kill(id).await {
-                return empty(StatusCode::NOT_FOUND);
-            }
-            return send_json(StatusCode::OK, &json!({ "ok": true }));
+            return action_response(state.coordinator.act(id, operation_key, Action::Kill(unless_running)).await);
         }
 
         // PATCH /sessions/:id — edit a session.
@@ -793,9 +823,9 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             // Preserve the legacy empty-body rename, but a subtitle alone leaves the name intact.
             let name = (body.contains_key("name") || (!marks && subtitle.is_none())).then_some(name);
             if name.is_some() || subtitle.is_some() {
-                match state.coordinator.edit_labels(id.clone(), name, subtitle).await {
-                    Ok(info) => answer = Some(info),
-                    Err(why) => return row_refused(why),
+                match state.coordinator.act(id.clone(), operation_key, Action::Rename { name, subtitle }).await {
+                    Ok(Outcome::Info(info)) => answer = Some(info),
+                    result => return action_response(result),
                 }
             }
             if marks {
@@ -992,33 +1022,13 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         if !state.ready() {
             return not_ready();
         }
-        let done = |found: bool| {
-            if found {
-                send_json(StatusCode::OK, &json!({ "ok": true }))
-            } else {
-                empty(StatusCode::NOT_FOUND)
-            }
-        };
         return match route {
             PastRoute::List => send_json(StatusCode::OK, &state.coordinator.list_past().await),
             // The last lines of a past session, without opening it.
             PastRoute::Preview(id) => past_preview(&state, id).await,
-            // Close a tab: the shell ends, the session becomes a past session.
-            PastRoute::Close(_) if state.coordinator.updating() => updating(),
-            // Asked to leave a tab in which a program runs alone: said, not done.
-            PastRoute::Close(id) if unless_running(&state, query, &id).await => running(),
-            PastRoute::Close(id) => done(state.coordinator.close(id).await),
-            // Reopen: the kept history as a new tab with a fresh shell.
-            PastRoute::Reopen(id) => match state.coordinator.reopen(id).await {
-                Ok(info) => send_json(StatusCode::OK, &info),
-                Err(ReopenError::NoSuchSession) => empty(StatusCode::NOT_FOUND),
-                Err(ReopenError::Updating) => updating(),
-                Err(ReopenError::Shell(message)) => {
-                    send_json(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": message }))
-                }
-            },
-            // Delete: the one request that discards a session's history.
-            PastRoute::Delete(id) => done(state.coordinator.delete_past(id).await),
+            PastRoute::Close(id) => action_response(state.coordinator.act(id, operation_key, Action::Close(unless_running)).await),
+            PastRoute::Reopen(id) => action_response(state.coordinator.act(id, operation_key, Action::Reopen).await),
+            PastRoute::Delete(id) => action_response(state.coordinator.act(id, operation_key, Action::DeletePast).await),
         };
     }
 
@@ -2158,7 +2168,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await; // the server is inside a send now
 
         // The session is deleted while that send is pending.
-        assert!(coordinator.kill(attached.session).await);
+        assert!(coordinator.act(attached.session, None, Action::Kill(false)).await.is_ok());
         tokio::time::sleep(CLOSING_GRACE + Duration::from_millis(700)).await;
 
         // The server must have let go of the socket by now. Had it stayed
@@ -2587,6 +2597,58 @@ mod tests {
             assert_eq!(info.get("subtitle"), Some(&Value::Null));
         }
         assert_eq!(server.post("/api/sessions", r#"{"subtitle":false}"#).await.0, 400);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_lock_protects_live_and_past_actions() {
+        let s = test_server(true, true).await;
+        let item: Value = serde_json::from_str(&s.post("/api/sessions", "{}").await.1).unwrap();
+        let id = item["id"].as_str().unwrap();
+        let tab = format!("/sessions/{id}");
+        let acquire = format!("/api{tab}/lock");
+        let take = format!("{tab}/takeover");
+        let auth = "Authorization: Bearer t\r\n";
+        let owner = r#"{"owner":"line A"}"#;
+        assert_eq!(s.status("POST", &acquire, "", owner).await, 401);
+        let (status, body) = s.post(&acquire, owner).await;
+        assert_eq!(status, 200);
+        let issued: Value = serde_json::from_str(&body).unwrap();
+        let key = issued["key"].as_str().unwrap();
+        let header = format!("{auth}X-BT-Operation-Key: {key}\r\n");
+        let list = s.get("/api/sessions").await.1;
+        assert!(!list.contains(key) && !list.contains("key_hash"));
+        let info: Value = serde_json::from_str(&list).unwrap();
+        let lock = &info[0]["lock"];
+        assert_eq!(lock["owner"], "line A");
+        assert_eq!(s.post(&acquire, owner).await.0, 409);
+        assert_eq!(s.status("DELETE", &acquire, auth, "").await, 409);
+        assert_eq!(s.status("DELETE", &tab, auth, "").await, 409);
+        assert_eq!(s.post(&format!("{tab}/close"), "").await.0, 409);
+        assert_eq!(s.status("PATCH", &tab, auth, r#"{"subtitle":"other"}"#).await, 409);
+        assert_eq!(s.status("PATCH", &tab, &header, r#"{"name":"mine"}"#).await, 200);
+        let group = s.post("/groups", r#"{"name":"next"}"#).await.1;
+        let group: Value = serde_json::from_str(&group).unwrap();
+        assert_eq!(s.post(&format!("{tab}/move"), &json!({"group":group["id"],"before":null}).to_string()).await.0, 200);
+        let change = json!({"owner":"human","reason":"review","revision":lock["revision"]}).to_string();
+        assert_eq!(s.post(&format!("/api{take}"), &change).await.0, 404);
+        let (status, body) = s.post(&take, &change).await;
+        assert_eq!(status, 200);
+        assert_eq!(s.post(&take, &change).await.0, 409, "stale confirmation");
+        assert_eq!(s.status("DELETE", &tab, &header, "").await, 409);
+        let new: Value = serde_json::from_str(&body).unwrap();
+        let current = format!("{auth}X-BT-Operation-Key: {}\r\n", new["key"].as_str().unwrap());
+        assert_eq!(s.status("POST", &format!("{tab}/close"), &current, "").await, 200);
+        let past = format!("/past-sessions/{id}");
+        assert_eq!(s.status("DELETE", &past, auth, "").await, 409);
+        assert_eq!(s.post(&format!("{past}/reopen"), "").await.0, 409);
+        let (status, body) = s.request("POST", &format!("{past}/reopen"), &current, "").await;
+        assert_eq!(status, 200);
+        let live: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(live["lock"]["owner"], "human");
+        let next = format!("/sessions/{}", live["id"].as_str().unwrap());
+        assert_eq!(s.status("DELETE", &next, auth, "").await, 409);
+        assert_eq!(s.status("DELETE", &format!("{next}/lock"), &current, "").await, 200);
+        assert_eq!(s.status("DELETE", &next, auth, "").await, 200);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

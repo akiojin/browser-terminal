@@ -1190,6 +1190,9 @@ fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
     let (mut host, before) = world.host_with_two_tabs(&[]);
     let path = format!("/sessions/{}", before[0].0);
     assert_eq!(world.request("PATCH", &path, Some(json!({ "subtitle": "Review" }))).unwrap().status, 200);
+    let lock = format!("{path}/lock");
+    let issued = world.post(&lock, json!({"owner":"update-test"})).json().unwrap();
+    let key = issued["key"].as_str().unwrap();
     world.releases.publish("0.5.1", Wrong::Nothing);
     let applied = world.cli(&["apply"], &[]);
     let said = format!("{}
@@ -1201,7 +1204,16 @@ fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
     assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
     assert_eq!(world.sessions(), before, "{}", world.trial_log());
     let sessions = world.get("/api/sessions").json().unwrap();
-    assert_eq!(sessions.as_array().unwrap().iter().find(|s| s["id"] == before[0].0).unwrap()["subtitle"], "Review");
+    let restored = sessions.as_array().unwrap().iter().find(|s| s["id"] == before[0].0).unwrap();
+    assert_eq!(restored["subtitle"], "Review");
+    assert_eq!(restored["lock"]["owner"], "update-test");
+    assert_eq!(world.request("DELETE", &lock, None).unwrap().status, 409);
+    let mut stream = TcpStream::connect(world.address()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(stream, "DELETE {lock} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-BT-Operation-Key: {key}\r\nConnection: close\r\n\r\n", world.address(), world.token).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     assert_eq!(world.get("/past-sessions").json().unwrap()["sessions"].as_array().unwrap().len(), 0);
     assert_eq!(world.shell_starts(), 4);
     assert_eq!(world.markers(), [1, 1]);
