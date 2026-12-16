@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const {
   UI_HTML, JP_TEXT, RESTORE_HISTORY, POSIX, sh, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
-  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, streamLines, readAudit, pollFor,
+  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, streamLines, readAudit, pollFor, readStore,
 } = require('./lib');
 
 const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
@@ -609,6 +609,7 @@ const API_CHECKS = [
         const send = expected_assignment => post('/api/exec', { session: session.id, expected_session: session.id, expected_name: session.name, expected_assignment, command: 'echo hi' });
         assertEq((await post('/profiles', { ...edit, id, revision: 1, env: [] })).status, 200, 'rotated');
         assertEq((await send(0)).status, 200, 'still applied');
+        assert((await pollFor(() => readStore(s.dir), r => r.sessions.some(t => t.id === session.id && t.binding))).ok, 'initial binding saved');
         await restart();
         const [next] = await list();
         assert(next.assignment && next.assignment !== 0, 'assignment changed');
@@ -617,6 +618,9 @@ const API_CHECKS = [
         assertEq((await send(next.assignment)).status, 200, 'fresh assignment');
         const lock = await (await post('/api/sessions/' + session.id + '/lock', { owner: 'test' })).json();
         assertEq((await post('/profiles/delete', { id, revision: 2, counts: [1,0,0] })).status, 200, 'delete');
+        assert(lock.key, 'lock acquired');
+        // stopServer kills the process without waiting for the disk queue.
+        assert((await pollFor(() => readStore(s.dir), r => r.sessions.some(t => t.id === session.id && t.lock && t.binding.assignment === next.assignment))).ok, 'lock and applied assignment saved');
         await restart();
         const [held] = await list();
         assert(held.profile_pending && !held.alive, 'held');
