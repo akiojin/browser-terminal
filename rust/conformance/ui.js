@@ -924,6 +924,35 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U23', title: 'AC-9: confirmation and Kill stay on the chosen ID with a different same-name tab active',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      const past = (url) => url.pathname === '/past-sessions';
+      const check = (url) => url.pathname.startsWith('/sessions/') && url.searchParams.has('unless');
+      try {
+        const create = async () => (await request(s, 'POST', '/api/sessions', { body: { name: 'same' } })).json();
+        const target = await create();
+        const visible = await create();
+        // Exercise the UI's DELETE path (servers without Past). Simulate only
+        // the capability probe and busy check. The confirmed DELETE is real.
+        await page.route(past, (route) => route.fulfill({ status: 404 }));
+        await page.route(check, (route) => route.fulfill({ status: 409, json: { running: true } }));
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + visible.id);
+        await attached(page, visible.id);
+        await closeTab(page, target.id);
+        await page.locator('#closedlg').waitFor();
+        assert((await page.innerText('#closedlg')).includes(target.id), 'confirmation must identify the selected session');
+        await page.click('#closeyes');
+        await waitTabs(page, (t) => t.length === 1 && t[0].id === visible.id && t[0].active);
+        assertEq((await openSessions(s)).map((x) => x.id), [visible.id], 'only the requested session was killed');
+      } finally {
+        await page.unroute(check);
+        await page.unroute(past);
+        await stopServer(s);
+      }
+    },
+  },
+  {
     id: 'U19', title: 'the page raised no script errors',
     async run({ pageErrors }) {
       assertEq(pageErrors, [], 'page errors');

@@ -210,7 +210,7 @@ that unanswered ones do not pile up. Tests: `tests/e2e/close.spec.js`.
 ## Agent API and audit log (BT-006)
 
 With `api_enabled = true`: `GET /api/sessions`, `POST /api/sessions`
-(`{name?}`), `POST /api/exec` (`{session, command}` → `{ok, session, seq}`)
+(`{name?}`), `POST /api/exec` (`{session, expected_session, expected_name, command}` → `{ok, session, seq}`)
 and `GET /api/transcript?session=<id>&since=<seq>`. The token goes in the
 `Authorization` header, in the query string (GET) or as `token` in the body
 (POST). Disabled, every route answers 404 (a malformed POST body: 400), as

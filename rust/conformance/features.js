@@ -38,8 +38,8 @@ async function transcript(s, id, since, signal) {
   return { status: res.status, body: await json(res) };
 }
 
-async function exec(s, session, command) {
-  const res = await request(s, 'POST', '/api/exec', { body: { session, command } });
+async function exec(s, session, expected_name, command) {
+  const res = await request(s, 'POST', '/api/exec', { body: { session, expected_session: session, expected_name, command } });
   return { status: res.status, body: await json(res) };
 }
 
@@ -81,10 +81,10 @@ const TRANSCRIPT_CHECKS = [
       const made = await (await request(s, 'POST', '/api/sessions', { body: { name: 'reader' } })).json();
       const id = made.id;
       ctx.id = id;
-      assertEq((await exec(s, id, "echo ('tr'+'82-'+(40+2))")).status, 200, 'exec');
+      assertEq((await exec(s, id, 'reader', "echo ('tr'+'82-'+(40+2))")).status, 200, 'exec');
       await transcriptWhen(s, id, (b) => b.text.includes('tr82-42'), 'the output never showed');
       // The agent ends the shell itself and keeps the seq it was given.
-      const sent = await exec(s, id, 'exit');
+      const sent = await exec(s, id, 'reader', 'exit');
       assertEq(sent.status, 200, 'exec exit');
       const held = sent.body.seq;
       // The kept history ends with the exit note.
@@ -108,7 +108,7 @@ const TRANSCRIPT_CHECKS = [
       ctx.after = after;
       // The exit closed the tab (BT-003 FR-32). It is a past session,
       // read-only: nothing can be typed, nothing lists it as a session.
-      assertEq((await exec(s, id, 'x')).status, 404, 'exec into the past session');
+      assertEq((await exec(s, id, 'reader', 'x')).status, 404, 'exec into the past session');
       assertEq((await (await request(s, 'GET', '/api/sessions')).json()).map((x) => x.id), [], '/api/sessions');
       const past = (await (await request(s, 'GET', '/past-sessions')).json()).sessions;
       assertEq(past.map((x) => x.id), [id], 'the past sessions');
@@ -133,7 +133,7 @@ const TRANSCRIPT_CHECKS = [
       const { id, after } = ctx;
       // A tab closed by the user while its shell runs.
       const other = await (await request(ctx.s, 'POST', '/api/sessions', { body: { name: 'closed-live' } })).json();
-      assertEq((await exec(ctx.s, other.id, "echo ('li'+'ve-'+(7*6))")).status, 200, 'exec');
+      assertEq((await exec(ctx.s, other.id, other.name, "echo ('li'+'ve-'+(7*6))")).status, 200, 'exec');
       await transcriptWhen(ctx.s, other.id, (b) => b.text.includes('live-42'), 'the output never showed');
       assertEq((await request(ctx.s, 'POST', `/sessions/${other.id}/close`)).status, 200, 'close');
       const closed = (await transcript(ctx.s, other.id)).body;
@@ -156,7 +156,7 @@ const TRANSCRIPT_CHECKS = [
       assertEq([back.session, back.name, back.alive, back.seq], [id, 'reader', false, 1], 'after the restart: one entry');
       assertEq(back.text, after.text, 'the same text as before the restart');
       assertEq((await transcript(s, id, 1)).body.text, '', 'since=1 reads nothing after the restart');
-      assertEq((await exec(s, id, 'x')).status, 404, 'still nothing can be typed');
+      assertEq((await exec(s, id, 'reader', 'x')).status, 404, 'still nothing can be typed');
 
       // Reopened: the id is no session any more (the new tab has a new id).
       const reopened = await (await request(s, 'POST', `/past-sessions/${other.id}/reopen`)).json();
@@ -366,7 +366,7 @@ const CONFIG_CHECKS = [
       await c.waitFor((x) => x.hello());
       assertEq(c.hello().machine, 'test-box', 'hello.machine');
       const id = c.hello().id;
-      assertEq((await exec(s, id, "echo ('custom-'+'audit-line')")).status, 200, 'exec');
+      assertEq((await exec(s, id, c.hello().name, "echo ('custom-'+'audit-line')")).status, 200, 'exec');
       const custom = path.join(s.dir, 'custom-audit.log');
       const logged = await pollFor(() => { try { return fs.readFileSync(custom, 'utf8'); } catch (_) { return null; } },
         (t) => t.includes("via=api\techo ('custom-'+'audit-line')"), 5000);
@@ -387,7 +387,7 @@ const CONFIG_CHECKS = [
       late.close();
 
       // The transcript keeps about four times the cap: old entries go.
-      assertEq((await exec(s, id, "1..60 | % { echo ('row-{0:d2}-aaaaaaaaaaaaaaaaaaaa' -f $_); Start-Sleep -Milliseconds 60 }; echo ('ro'+'ws-done')")).status, 200, 'exec');
+      assertEq((await exec(s, id, c.hello().name, "1..60 | % { echo ('row-{0:d2}-aaaaaaaaaaaaaaaaaaaa' -f $_); Start-Sleep -Milliseconds 60 }; echo ('ro'+'ws-done')")).status, 200, 'exec');
       const body = await transcriptWhen(s, id, (b) => b.text.includes('rows-done'), 'the rows never finished', 40000);
       const settled = await transcriptWhen(s, id, (b) => b.seq >= body.seq, 'transcript');
       assert(settled.text.length <= 1200 + 400, `the transcript holds ${settled.text.length} chars (limit 4 x 300 plus the newest entry)`);
@@ -449,7 +449,7 @@ const WIRE_CHECKS = [
       assert((await wrong.text()).includes('name="token"'), 'the token form');
       assertEq((await request(s, 'POST', '/sessions', { body: {} })).status, 404, 'POST /sessions');
       assertEq((await request(s, 'PUT', '/')).status, 404, 'PUT /');
-      assertEq((await request(s, 'POST', '/api/exec', { body: { command: 'true' } })).status, 404, 'exec without `session`');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { command: 'true' } })).status, 400, 'exec without `session`');
       assertEq((await request(s, 'GET', '/sessions')).status, 200, 'the server is fine');
       const version = await (await request(s, 'GET', '/version')).json();
       assertEq(version.version, buildVersion(), '/version is the version this build was made from');

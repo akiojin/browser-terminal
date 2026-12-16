@@ -1079,8 +1079,12 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         }
 
         // POST /api/exec — type a command line (and Enter) into a session
-        let session = body.get("session").and_then(Value::as_str).unwrap_or_default().to_string();
-        return match state.coordinator.exec(session, js_text(body.get("command"))).await {
+        let required = |field: &str| body.get(field).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let (Some(id), Some(expected), Some(name)) = (required("session"), required("expected_session"), required("expected_name")) else {
+            return send_json(StatusCode::BAD_REQUEST, &json!({ "error": "session, expected_session and expected_name are required" }));
+        };
+        return match state.coordinator.exec(id.into(), expected.into(), name.into(), js_text(body.get("command"))).await {
+            ExecOutcome::TargetMismatch => send_json(StatusCode::CONFLICT, &json!({ "error": "session target mismatch" })),
             ExecOutcome::NoSuchSession => empty(StatusCode::NOT_FOUND),
             ExecOutcome::Updating => updating(),
             ExecOutcome::Exited => send_json(StatusCode::GONE, &json!({ "error": "session has exited" })),
@@ -2586,6 +2590,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_requires_the_expected_id_and_current_display_name() {
+        let server = test_server(true, true).await;
+        let create = || async {
+            let body = server.post("/api/sessions", r#"{"name":"work"}"#).await.1;
+            serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_owned()
+        };
+        let id = create().await;
+        let other = create().await;
+        let valid = json!({"session":id, "expected_session":id, "expected_name":"work", "command":"echo target"});
+        for field in ["expected_session", "expected_name", "session"] {
+            let mut body = valid.clone();
+            body.as_object_mut().unwrap().remove(field);
+            assert_eq!(server.post("/api/exec", &body.to_string()).await.0, 400, "{field}");
+            for bad in [json!(null), json!(42), json!("")] {
+                body[field] = bad;
+                assert_eq!(server.post("/api/exec", &body.to_string()).await.0, 400, "{field}");
+            }
+        }
+        let mut wrong = valid.clone();
+        wrong["expected_session"] = json!(other);
+        assert_eq!(server.post("/api/exec", &wrong.to_string()).await.0, 409);
+        assert_eq!(server.post("/api/exec", &valid.to_string()).await.0, 200);
+        let mut renamed = valid.clone();
+        for name in ["Build", "Review"] {
+            let change = json!({"name":name}).to_string();
+            assert_eq!(server.request("PATCH", &format!("/sessions/{id}"), "Authorization: Bearer t\r\n", &change).await.0, 200);
+            assert_eq!(server.post("/api/exec", &valid.to_string()).await.0, 409);
+            assert_eq!(server.post("/api/exec", &renamed.to_string()).await.0, 409);
+            renamed["expected_name"] = json!(name);
+            assert_eq!(server.post("/api/exec", &renamed.to_string()).await.0, 200);
+        }
+        assert_eq!(server.request("DELETE", &format!("/sessions/{id}"), "Authorization: Bearer t\r\n", "").await.0, 200);
+        let list: Value = serde_json::from_str(&server.get("/sessions").await.1).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["id"], other);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_agent_api_creates_types_and_reads_back() {
         let server = test_server(true, true).await;
         // The token: a header, or `token` in a POST body — a POST does not
@@ -2613,7 +2655,7 @@ mod tests {
         // Type a command with nobody attached; read what it printed.
         let emit = |bytes: &[u8]| (server.backend.0.lock().unwrap()[0])(PtyEvent::Output(bytes.to_vec()));
         emit(b"PS> ");
-        let exec = format!(r#"{{"session":"{id}","command":"echo hi"}}"#);
+        let exec = format!(r#"{{"session":"{id}","expected_session":"{id}","expected_name":"agent","command":"echo hi"}}"#);
         assert_eq!(server.post("/api/exec", &exec).await, (200, format!(r#"{{"ok":true,"session":"{id}","seq":1}}"#)));
         emit(b"echo hi\r\n\x1b[32mhi\x1b[0m\r\n");
         assert_eq!(
@@ -2625,7 +2667,7 @@ mod tests {
         let (_, none) = server.get(&format!("/api/transcript?session={id}&since=abc")).await;
         assert_eq!(none, all, "an unusable `since` reads from the start");
 
-        assert_eq!(server.post("/api/exec", r#"{"session":"nope","command":"x"}"#).await.0, 404);
+        assert_eq!(server.post("/api/exec", r#"{"session":"nope","expected_session":"nope","expected_name":"missing","command":"x"}"#).await.0, 404);
         assert_eq!(server.get("/api/transcript?session=nope").await.0, 404);
         assert_eq!(server.get("/api/transcript").await.0, 404);
         // The commands (BT-003 FR-71): none are known of a shell that says no marks.
@@ -3061,7 +3103,7 @@ mod tests {
         let id = info["id"].as_str().unwrap().to_string();
         // (A command went into it: a session nothing was typed into is
         // not kept — BT-003 FR-82.)
-        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{id}","command":"echo kept"}}"#)).await.0, 200);
+        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{id}","expected_session":"{id}","expected_name":"work","command":"echo kept"}}"#)).await.0, 200);
         (server.backend.0.lock().unwrap()[0])(PtyEvent::Output(b"kept\r
 ".to_vec()));
 
@@ -3146,7 +3188,7 @@ mod tests {
         let id = open().await;
         assert_eq!(server.get(&format!("/past-sessions/{id}/preview")).await.0, 404, "an open tab");
         // (A command went into it: BT-003 FR-82.)
-        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{id}","command":"echo one"}}"#)).await.0, 200);
+        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{id}","expected_session":"{id}","expected_name":"shell-1","command":"echo one"}}"#)).await.0, 200);
 
         let mut output = b"PS> echo one\r\none\r\n\r\n".to_vec();
         for n in 2..=7 {
@@ -3171,7 +3213,7 @@ mod tests {
         // A session that wrote nothing: no lines. (A command went into
         // it, or it would not be kept: BT-003 FR-82.)
         let quiet = open().await;
-        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{quiet}","command":"true"}}"#)).await.0, 200);
+        assert_eq!(server.post("/api/exec", &format!(r#"{{"session":"{quiet}","expected_session":"{quiet}","expected_name":"shell-2","command":"true"}}"#)).await.0, 200);
         assert_eq!(server.post(&format!("/sessions/{quiet}/close"), "").await.0, 200);
         assert_eq!(server.get(&format!("/past-sessions/{quiet}/preview")).await, (200, r#"{"lines":[]}"#.to_string()));
 

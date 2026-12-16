@@ -175,7 +175,7 @@ test("another tab's output is not read out, and a tab that comes on show is not 
   await type(page, "go");
   await expect.poll(() => said(page)).toEqual(["alpha", "beta", ">"]);
   // The other tab gets output meanwhile.
-  await api("POST", "/api/exec", { session: two.id, command: "go" });
+  await api("POST", "/api/exec", { session: two.id, expected_session: two.id, expected_name: two.user_name ?? two.name, command: "go" });
   await page.waitForTimeout(1000);
   expect(await said(page)).toEqual(["alpha", "beta", ">"]);
   // It comes on show: what it holds is not read out; what comes then is.
