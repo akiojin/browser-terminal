@@ -6622,6 +6622,63 @@ mod tests {
     }
 
     #[test]
+    fn held_profile_recovery_rejects_an_assignment_lost_across_restart() {
+        for source in ["pending write", "backup", "blocked"] {
+            let p = Persisted::new();
+            let path = p.dir.join("profiles.json");
+            let restore = |reading| {
+                let mut rig = p.rig();
+                rig.core.cfg.profiles_path = Some(path.clone());
+                rig.core.execute_startup_restore(Some(reading));
+                rig
+            };
+            let mut original = restore(store::read_store(&p.store()));
+            let db = original.core.catalog.as_mut().unwrap();
+            let mut create = |revision, name| db.edit(serde_json::json!({"name":name,"env":[],"revision":revision}),&[]).unwrap();
+            let (a,b,c) = (create(0,"a"),create(1,"b"),create(2,"c"));
+            let id = original.core.create(None,Some(Choice::Managed(a.clone())),None).unwrap().id;
+            original.core.catalog.as_mut().unwrap().delete(&a,3,true).unwrap();
+            p.disk.flush();
+            let mut seat = restore(store::read_store(&p.store()));
+            let start = |rig:&mut Rig, profile:&str| {
+                assert!(rig.core.session_mut(&id).unwrap().binding.profile_pending);
+                let request = serde_json::json!({"session":id,"profile_id":profile});
+                rig.core.manage("/profiles/start",request,None).unwrap();
+                rig.core.session_mut(&id).unwrap().binding.assignment.clone()
+            };
+            seat.core.saves_blocked = source == "blocked";
+            let delayed = (source == "pending write").then(|| p.hold_writes());
+            let stale = start(&mut seat,&b);
+            assert_ne!(stale,0);
+            if source == "backup" {
+                p.disk.flush();
+                assert!(split::index_backup_path(&p.store()).exists());
+                std::fs::write(p.index(),b"broken").unwrap();
+            }
+            let previous = store::read_store(&p.store());
+            drop(delayed);
+            p.disk.flush();
+            assert_eq!(previous.bindings[&id].assignment,0,"{source}");
+            let mut now = restore(previous);
+            let fresh = start(&mut now,&c);
+            assert_ne!(stale,fresh);
+            let (reply,mut result) = oneshot::channel();
+            now.core.handle(Command::Exec {
+                session:id.clone(),expected_session:id.clone(),expected_name:"shell-1".into(),
+                expected_assignment:Some(stale.clone()),command:"stale".into(),key:None,reply
+            });
+            assert_eq!(result.try_recv().unwrap(),ExecOutcome::TargetMismatch);
+            let mut sender = now.attach_new();
+            now.core.ws_input(&sender.session(),sender.attached.as_ref().unwrap().client,WsInput {
+                also:vec![id.clone()],assignments:Some(HashMap::from([(id.clone(),stale)])),
+                data:b"stale".to_vec(),..Default::default()
+            });
+            assert!(sender.drain().contains(&Outbound::Text(r#"{"type":"input-rejected","code":"assignment_mismatch"}"#.into())));
+            assert!(now.core.sessions.iter().all(|s| s.untouched));
+        }
+    }
+
+    #[test]
     fn config_baseline_and_rollback_do_not_reuse_assignments() {
         let p = Persisted::new();
         let mut first = p.started();
