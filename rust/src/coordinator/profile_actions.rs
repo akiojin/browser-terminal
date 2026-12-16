@@ -32,6 +32,22 @@ impl Core {
         )
     }
 
+    pub(super) fn pending_reason(&self, binding: &Binding) -> &'static str {
+        let Some(db) = &self.catalog else {
+            return "unreadable";
+        };
+        let Some(id) = binding.managed_id() else {
+            return "missing";
+        };
+        if db.deleted_name(id).is_some() {
+            "deleted"
+        } else if db.get(id).is_none() {
+            "missing"
+        } else {
+            "spawn_failed"
+        }
+    }
+
     fn counts(&self, id: &str) -> [usize; 3] {
         let mut counts = [0; 3];
         for s in &self.sessions {
@@ -51,9 +67,7 @@ impl Core {
         if !self.guard.accepts_work() {
             return Err(Error::Unavailable);
         }
-        if self.catalog.is_none() {
-            self.reload_catalog();
-        }
+        self.reload_catalog();
         if op == "/profiles/start" {
             return self.start_held(&body, key);
         }
@@ -118,9 +132,30 @@ impl Core {
             .filter(|_| changed)
             .and_then(|l| l.profile.cwd.clone())
             .unwrap_or_else(|| PathBuf::from(&s.cwd));
+        if !cwd.is_dir() {
+            cwd = self.cfg.home.clone();
+        }
+        let preview = json!({
+            "before":s.binding.profile_ref, "after":launch.as_ref().map(|l|&l.reference),
+            "name":launch.as_ref().map(|l|&l.profile.name),
+            "launch_revision":launch.as_ref().map(|l|&l.revision), "cwd":cwd,
+            "fallback":self.cfg.home, "assignment":s.binding.assignment
+        });
+        if body["preview"] == true {
+            return Ok(preview);
+        }
+        if body
+            .get("confirmed")
+            .is_some_and(|expected| *expected != preview)
+        {
+            return Err(Error::Conflict);
+        }
         let worker = self
             .spawn_shell(id, &cwd, launch.as_ref())
-            .or_else(|_| {
+            .or_else(|err| {
+                if cwd == self.cfg.home {
+                    return Err(err);
+                }
                 cwd = self.cfg.home.clone();
                 self.spawn_shell(id, &cwd, launch.as_ref())
             })

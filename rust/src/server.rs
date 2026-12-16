@@ -584,6 +584,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 response.headers_mut().insert("cache-control", "no-store".parse().unwrap());
                 response
             }
+            Err(Error::DuplicateName) => send_json(StatusCode::CONFLICT, &json!({"error":"duplicate_name"})),
             Err(Error::Conflict) => empty(StatusCode::CONFLICT),
             Err(Error::Invalid) => empty(StatusCode::BAD_REQUEST),
             Err(Error::Unavailable) => not_ready(),

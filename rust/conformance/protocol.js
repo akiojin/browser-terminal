@@ -624,9 +624,14 @@ const API_CHECKS = [
         await restart();
         const [held] = await list();
         assert(held.profile_pending && !held.alive, 'held');
+        assertEq(held.profile_pending_reason, 'deleted', 'specific reason for hold');
         const recovery = { session: session.id, profile_id: null };
         assertEq((await post('/profiles/start', recovery)).status, 409, 'owner only');
-        assertEq((await post('/profiles/start', recovery, { 'X-BT-Operation-Key': lock.key })).status, 200, 'start without assignment');
+        const headers = { 'X-BT-Operation-Key': lock.key };
+        const preview = await (await post('/profiles/start', {...recovery, preview:true}, headers)).json();
+        assert(preview.cwd && preview.before && !preview.after, 'resolved working directory and assignments');
+        assertEq((await post('/profiles/start', {...recovery, confirmed:{...preview,cwd:'stale'}}, headers)).status,409,'stale confirmation');
+        assertEq((await post('/profiles/start', {...recovery, confirmed:preview}, headers)).status, 200, 'start without assignment');
         assert((await list())[0].alive, 'running again');
       } finally { await stopServer(s); }
     },
