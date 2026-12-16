@@ -1,10 +1,11 @@
 # BT-011 セッションプロファイル
 
 - 版: 1
-- 状態: 草案
+- 状態: 確定
 - 出典: [Issue #277](https://github.com/akiojin/browser-terminal/issues/277)（2026-12-16）の
   [合流の確認とまとめ](https://github.com/akiojin/browser-terminal/issues/277#issuecomment-7760846797)、
-  [合流の確認](https://github.com/akiojin/browser-terminal/issues/277#issuecomment-7760953145)
+  [合流の確認](https://github.com/akiojin/browser-terminal/issues/277#issuecomment-7760953145)、
+  [オーナー判断](https://github.com/akiojin/browser-terminal/issues/277#issuecomment-7762630524)（オーナー承認日: 2026-12-16）
 
 ## 目的と適用範囲
 
