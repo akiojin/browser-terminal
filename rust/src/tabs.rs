@@ -11,8 +11,8 @@
 //! were groups for all holds without one. It can be named and coloured as
 //! any other; it cannot be deleted.
 //!
-//! A group stays when its last tab leaves: it is deleted by asking for it
-//! ([`Layout::ungroup`]), and its tabs then are the default group's.
+//! Non-default groups disappear when their last tab leaves (#272).
+//! Creating or restoring an empty group is not a departure.
 //!
 //! A group remembers the tab of it that was looked at last
 //! ([`Group::last_active`]): where a page lands that goes to the group.
@@ -225,9 +225,19 @@ impl Layout {
         Ok(())
     }
 
-    /// The tabs without `gone` (closed). Its group stays, also when that
-    /// was its last tab.
+    // Only an explicit departure can retire a group. In particular, tidy()
+    // also runs on restore and must preserve groups that were already empty.
+    fn detach(&mut self, leaving: impl Fn(&String) -> bool, destination: Option<&str>) {
+        self.groups.retain_mut(|g| {
+            let was_empty = g.sessions.is_empty();
+            g.sessions.retain(|id| !leaving(id));
+            // A reorder can temporarily remove the destination's only tab.
+            was_empty || !g.sessions.is_empty() || g.id == DEFAULT_GROUP || Some(g.id.as_str()) == destination
+        });
+    }
+
     pub fn without(&mut self, gone: &str) {
+        self.detach(|id| id == gone, None);
         self.order.retain(|s| s != gone);
         self.tidy();
     }
@@ -295,9 +305,7 @@ impl Layout {
             other => other.map(str::to_string),
         };
         let mut next = self.clone();
-        for group in &mut next.groups {
-            group.sessions.retain(|s| s != id);
-        }
+        next.detach(|s| s == id, Some(&target));
         let group = next.groups.iter_mut().find(|g| g.id == target).expect("the group is there");
         let at = match &before {
             Some(before) => group.sessions.iter().position(|s| s == before).expect("the place is in the group"),
@@ -331,10 +339,10 @@ impl Layout {
             Some(first) => next.groups.iter().position(|g| g.sessions.contains(first)).map_or(next.groups.len(), |i| i + 1),
             None => next.groups.len(),
         };
-        for group in &mut next.groups {
-            group.sessions.retain(|s| !chosen.contains(s));
-        }
-        next.groups.insert(at, Group { id: id.clone(), name: clean_name(name), color, collapsed: false, sessions: chosen, last_active: None });
+        // Reserve its position before detaching tabs can remove earlier groups.
+        next.groups.insert(at, Group { id: id.clone(), name: clean_name(name), color, collapsed: false, sessions: vec![], last_active: None });
+        next.detach(|s| chosen.contains(s), None);
+        next.groups.iter_mut().find(|g| g.id == id).expect("new group").sessions = chosen;
         next.tidy();
         let made = next.groups.iter().find(|g| g.id == id).cloned().ok_or(Refused::Invalid)?;
         *self = next;
@@ -508,23 +516,27 @@ mod tests {
     }
 
     #[test]
-    fn a_group_stays_when_its_last_tab_leaves() {
+    fn only_a_non_default_group_losing_its_last_tab_is_removed() {
         let mut l = Layout::new(ids(&["a", "b", "c"]), vec![group("x", "blue", &["b"])]);
         // Moved out of it.
         l.move_tab("b", Some("c"), Into::None).unwrap();
+        assert_eq!(shown(&l), "[default: a b c]");
+        l.group("x".into(), "work", None, &[]).unwrap();
         assert_eq!(shown(&l), "[default: a b c] [x:]");
         // An empty group takes a tab.
         l.move_tab("c", None, Into::Group("x".into())).unwrap();
         assert_eq!(shown(&l), "[default: a b] [x: c]");
-        // Closed.
+        // Reordering the only tab is not a departure.
+        l.move_tab("c", None, Into::AsPlaced).unwrap();
+        assert_eq!(shown(&l), "[default: a b] [x: c]");
         l.without("c");
-        assert_eq!(shown(&l), "[default: a b] [x:]");
-        // The last tab of all: the groups are there, empty.
+        assert_eq!(shown(&l), "[default: a b]");
+        // The default group survives the last close.
         l.without("a");
         l.without("b");
-        assert_eq!(shown(&l), "[default:] [x:]");
+        assert_eq!(shown(&l), "[default:]");
         l.without("nope");
-        assert_eq!(shown(&l), "[default:] [x:]");
+        assert_eq!(shown(&l), "[default:]");
     }
 
     #[test]
@@ -579,9 +591,9 @@ mod tests {
         assert_eq!(shown(&l), "[default: b d] [x: a c] [y:]");
         assert_eq!(l.group("z".into(), "", Some("pink"), &ids(&["a"])).unwrap().color, "pink");
         assert_eq!(shown(&l), "[default: b d] [x: c] [z: a] [y:]");
-        // Of every tab of a group: that group stays, empty.
+        // Moving every member into a new group removes the old one, leaving y untouched.
         l.group("w".into(), "", None, &ids(&["d", "b", "c"])).unwrap();
-        assert_eq!(shown(&l), "[default:] [w: b d c] [x:] [z: a] [y:]");
+        assert_eq!(shown(&l), "[default:] [w: b d c] [z: a] [y:]");
         // What is refused.
         let was = l.clone();
         assert_eq!(l.group("v".into(), "", None, &ids(&["nope"])).unwrap_err(), Refused::NoSuchTab);
