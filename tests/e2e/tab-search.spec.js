@@ -183,7 +183,7 @@ test("the past sessions have the same filter", async ({ page }) => {
   const ids = await open(page);
   // (Something goes into the two that are closed: a session nothing was
   // typed into is not kept — BT-003 FR-82.)
-  for (const id of [ids[1], ids[2]]) expect((await api("POST", "/api/exec", { session: id, command: "x" })).status).toBe(200);
+  for (const id of [ids[1], ids[2]]) expect((await api("POST", "/api/exec", { session: id, expected_session: id, expected_name: await labelOf(id), command: "x" })).status).toBe(200);
   await page.locator(`#tabs .tab[data-id="${ids[1]}"] .tclose`).click();
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
   await page.locator(`#tabs .tab[data-id="${ids[2]}"] .tclose`).click();

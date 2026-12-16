@@ -247,6 +247,7 @@ pub struct Attached {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecOutcome {
     NoSuchSession,
+    TargetMismatch,
     /// The session's shell has exited: there is nothing to type into.
     Exited,
     /// Typed. `seq` is the transcript position at that moment: what the
@@ -583,7 +584,7 @@ pub enum Command {
     Profiles { reply: oneshot::Sender<Vec<String>> },
     Image { session: String, image: u64, reply: oneshot::Sender<Option<Image>> },
     /// `POST /api/exec`: type a command line into a session.
-    Exec { session: String, command: String, reply: oneshot::Sender<ExecOutcome> },
+    Exec { session: String, expected_session: String, expected_name: String, command: String, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
     Commands { session: String, since: u64, reply: oneshot::Sender<Option<CommandsView>> },
@@ -1646,10 +1647,15 @@ impl Core {
     }
 
     /// `POST /api/exec`: type `command` and Enter into the session.
-    fn exec(&mut self, id: &str, command: &str) -> ExecOutcome {
+    fn exec(&mut self, id: &str, expected_session: &str, expected_name: &str, command: &str) -> ExecOutcome {
         let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return ExecOutcome::NoSuchSession };
         if !self.guard.accepts_work() {
             return ExecOutcome::Updating;
+        }
+        // Check and enqueue in one actor turn. A rename cannot interleave
+        // between the comparison and the PTY write (BT-010 FR-16).
+        if id != expected_session || session.user_name.as_deref().unwrap_or(&session.name) != expected_name {
+            return ExecOutcome::TargetMismatch;
         }
         let Some(pty) = session.pty.as_ref().filter(|_| session.alive) else { return ExecOutcome::Exited };
         self.audit(&session.name, "api", command);
@@ -2784,8 +2790,8 @@ impl Core {
             Command::Profiles { reply } => {
                 let _ = reply.send(self.profile_names());
             }
-            Command::Exec { session, command, reply } => {
-                let _ = reply.send(self.exec(&session, &command));
+            Command::Exec { session, expected_session, expected_name, command, reply } => {
+                let _ = reply.send(self.exec(&session, &expected_session, &expected_name, &command));
             }
             Command::Transcript { session, since, reply } => {
                 let _ = reply.send(self.transcript(&session, since));
@@ -3042,8 +3048,8 @@ impl Coordinator {
         self.ask(|reply| Command::Profiles { reply }).await.unwrap_or_default()
     }
 
-    pub async fn exec(&self, session: String, command: String) -> ExecOutcome {
-        self.ask(|reply| Command::Exec { session, command, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
+    pub async fn exec(&self, session: String, expected_session: String, expected_name: String, command: String) -> ExecOutcome {
+        self.ask(|reply| Command::Exec { session, expected_session, expected_name, command, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
     }
 
     pub async fn commands(&self, session: String, since: u64) -> Option<CommandsView> {
@@ -5101,7 +5107,7 @@ mod tests {
         let view = rig.core.commands(&info.id, 0).unwrap();
         assert_eq!(view, CommandsView { session: info.id.clone(), name: "agent".into(), alive: true, integrated: false, commands: vec![] });
         rig.output(0, b"\x1b]133;A\x07$ \x1b]133;B\x07");
-        rig.core.exec(&info.id, "make");
+        rig.core.exec(&info.id, &info.id, &info.name, "make");
         rig.output(0, b"make\r\n\x1b]133;C\x07building\r\n");
         let view = rig.core.commands(&info.id, 0).unwrap();
         assert!(view.integrated);
@@ -5137,7 +5143,7 @@ mod tests {
 
         // The transcript position before the command is what exec answers.
         rig.output(0, b"PS> ");
-        let sent = rig.core.exec(&info.id, "echo hi");
+        let sent = rig.core.exec(&info.id, &info.id, &info.name, "echo hi");
         assert_eq!(sent, ExecOutcome::Sent { session: info.id.clone(), seq: 1 });
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"echo hi\r".to_vec())]);
         rig.output(0, b"echo hi\r\n\x1b[32mhi\x1b[0m\r\nPS> ");
@@ -5157,14 +5163,31 @@ mod tests {
     }
 
     #[test]
+    fn exec_rejects_stale_targets_before_any_pty_write() {
+        let mut rig = rig();
+        let a = rig.core.create(Some("work".into()), None, None).unwrap();
+        let b = rig.core.create(Some("work".into()), None, None).unwrap();
+        assert_eq!(rig.core.exec(&a.id, &b.id, "work", "wrong id"), ExecOutcome::TargetMismatch);
+        rig.core.rename(&a.id, Some("Build".into())).unwrap();
+        rig.core.rename(&a.id, Some("Review".into())).unwrap();
+        for stale in ["work", "Build", "review"] {
+            assert_eq!(rig.core.exec(&a.id, &a.id, stale, "wrong name"), ExecOutcome::TargetMismatch);
+        }
+        assert!(rig.core.sessions[0].untouched);
+        assert!(matches!(rig.core.exec(&a.id, &a.id, "Review", "correct"), ExecOutcome::Sent { .. }));
+        assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"correct\r".to_vec())]);
+        assert!(rig.ops(1, 0).is_empty());
+    }
+
+    #[test]
     fn exec_refuses_a_missing_or_exited_session() {
         let mut rig = rig();
-        assert_eq!(rig.core.exec("nope", "x"), ExecOutcome::NoSuchSession);
+        assert_eq!(rig.core.exec("nope", "nope", "missing", "x"), ExecOutcome::NoSuchSession);
         // An open tab without a shell: the product ended it.
         let info = rig.core.create(None, None, None).unwrap();
         rig.core.quiesce();
         rig.emit(0, PtyEvent::Exited);
-        assert_eq!(rig.core.exec(&info.id, "x"), ExecOutcome::Exited);
+        assert_eq!(rig.core.exec(&info.id, &info.id, &info.name, "x"), ExecOutcome::Exited);
         let view = rig.core.transcript(&info.id, 0.0).unwrap();
         assert!(!view.alive);
         std::thread::sleep(Duration::from_millis(30));
@@ -5172,7 +5195,7 @@ mod tests {
         // A shell that exited on its own closed its tab: no such session.
         let gone = rig.core.create(None, None, None).unwrap();
         rig.emit(1, PtyEvent::Exited);
-        assert_eq!(rig.core.exec(&gone.id, "x"), ExecOutcome::NoSuchSession);
+        assert_eq!(rig.core.exec(&gone.id, &gone.id, &gone.name, "x"), ExecOutcome::NoSuchSession);
     }
 
     #[test]
@@ -5181,7 +5204,7 @@ mod tests {
         let mut rig = p.started();
         let info = rig.core.create(None, None, None).unwrap();
         rig.output(0, b"PS> ");
-        let ExecOutcome::Sent { seq, .. } = rig.core.exec(&info.id, "exit") else { panic!("not sent") };
+        let ExecOutcome::Sent { seq, .. } = rig.core.exec(&info.id, &info.id, &info.name, "exit") else { panic!("not sent") };
         assert_eq!(seq, 1);
         rig.output(0, b"\x1b[33mexit\x1b[0m\r\n");
         rig.emit(0, PtyEvent::Exited);
@@ -5198,7 +5221,7 @@ mod tests {
         assert_eq!(rig.core.transcript(&info.id, 0.0).unwrap().text, text);
         assert_eq!(rig.core.transcript(&info.id, 3.0).unwrap().text, "");
         // Typing is over for good.
-        assert_eq!(rig.core.exec(&info.id, "x"), ExecOutcome::NoSuchSession);
+        assert_eq!(rig.core.exec(&info.id, &info.id, &info.name, "x"), ExecOutcome::NoSuchSession);
 
         // A tab closed by its x is read the same way; one that never
         // printed has nothing, and says so with seq 0.
@@ -5371,7 +5394,7 @@ mod tests {
         assert_eq!(kept(&rig), ["shell-1"]);
         // A command through the API.
         let b = rig.attach_new().session();
-        assert!(matches!(rig.core.exec(&b, "echo hi"), ExecOutcome::Sent { .. }));
+        assert!(matches!(rig.core.exec(&b, &b, "shell-2", "echo hi"), ExecOutcome::Sent { .. }));
         assert!(rig.core.close(&b));
         assert_eq!(kept(&rig), ["shell-2", "shell-1"]);
         // A shell that ended by itself: what it said may be why.
@@ -5869,7 +5892,7 @@ mod tests {
         assert_eq!(a.drain(), [Outbound::Text(UPDATING_MSG.into())]);
         assert_eq!(b.drain(), [Outbound::Text(UPDATING_MSG.into())]);
         rig.core.input(&a.session(), b"too late".to_vec(), true);
-        assert_eq!(rig.core.exec(&a.session(), "dir"), ExecOutcome::Updating);
+        assert_eq!(rig.core.exec(&a.session(), &a.session(), "shell-1", "dir"), ExecOutcome::Updating);
         assert_eq!(rig.core.create(None, None, None), Err(UPDATING_REFUSAL.to_string()));
         assert!(!rig.core.close(&a.session()) && !rig.core.destroy(&b.session()));
         let mut refused = rig.attach_new();

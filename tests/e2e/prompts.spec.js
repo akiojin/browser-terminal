@@ -126,9 +126,9 @@ test("the agent API tells each command of a shell that marks them, with its outp
   await expect.poll(async () => (await commands(info.id)).integrated, { timeout: 30000 }).toBe(true);
   expect((await commands(info.id)).commands.map((c) => [c.n, c.state])).toEqual([[1, "typing"]]);
   // A command is sent; it is over when its entry says so.
-  expect((await api("POST", "/api/exec", { session: info.id, command: "hello there" })).status).toBe(200);
+  expect((await api("POST", "/api/exec", { session: info.id, expected_session: info.id, expected_name: info.user_name ?? info.name, command: "hello there" })).status).toBe(200);
   await expect.poll(async () => (await commands(info.id)).commands.filter((c) => c.state === "done").length, { timeout: 30000 }).toBe(1);
-  expect((await api("POST", "/api/exec", { session: info.id, command: "fail 7" })).status).toBe(200);
+  expect((await api("POST", "/api/exec", { session: info.id, expected_session: info.id, expected_name: info.user_name ?? info.name, command: "fail 7" })).status).toBe(200);
   await expect.poll(async () => (await commands(info.id)).commands.filter((c) => c.state === "done").length, { timeout: 30000 }).toBe(2);
   const all = await commands(info.id);
   expect([all.session, all.name, all.alive, all.integrated]).toEqual([info.id, "agent", true, true]);

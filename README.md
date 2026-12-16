@@ -320,6 +320,14 @@ A program in the terminal can put text on your clipboard (OSC 52 — what `vim` 
 
 All endpoints require the token.
 
+**Migration for `POST /api/exec`** — include `expected_session` and
+`expected_name` with every command. Keep them from the session you chose
+in the creation response or session list. The server checks the destination
+`session` against that ID and the current display name (`user_name` when set,
+otherwise `name`) against that name. Missing or invalid identifiers return
+400. A mismatch returns 409 without sending input. Recheck the intended
+session before retrying.
+
 When creating a session, you can supply an optional `subtitle` alongside the
 fixed session label (`name`). Both the creation response and the session list
 include `subtitle` (`null` when absent). To update just the subtitle, send
@@ -339,10 +347,11 @@ curl -X POST http://127.0.0.1:17337/api/sessions \
 # list sessions
 curl http://127.0.0.1:17337/api/sessions -H "Authorization: Bearer <token>"
 
-# run a command in a session (returns the transcript seq at injection time)
+# Pin the expected ID and name when selecting the session.
+# Use user_name when set, otherwise name. A rename invalidates the old name.
 curl -X POST http://127.0.0.1:17337/api/exec \
   -H "Authorization: Bearer <token>" \
-  -d '{"session":"<id>","command":"echo hello && pwd"}'
+  -d '{"session":"<id>","expected_session":"<selected-id>","expected_name":"<selected-name>","command":"echo hello && pwd"}'
 
 # read new output since a seq (plain text, ANSI stripped)
 curl "http://127.0.0.1:17337/api/transcript?session=<id>&since=<seq>" \

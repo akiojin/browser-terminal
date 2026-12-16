@@ -552,9 +552,18 @@ impl World {
         self.get(&format!("/api/transcript?session={session}&since=0")).json().map(|v| v["text"].as_str().unwrap_or_default().to_string()).unwrap_or_default()
     }
 
+    fn exec_line(&self, session: &str, command: &str) -> Reply {
+        let list = self.get("/api/sessions").json().unwrap();
+        let info = list.as_array().unwrap().iter().find(|s| s["id"] == session).unwrap();
+        let name = info["user_name"].as_str().unwrap_or_else(|| info["name"].as_str().unwrap());
+        self.post("/api/exec", json!({
+            "session": session, "expected_session": session, "expected_name": name, "command": command
+        }))
+    }
+
     /// Type a line into a session and wait until the stub has echoed it.
     fn type_line(&self, session: &str, line: &str) {
-        assert_eq!(self.post("/api/exec", json!({ "session": session, "command": line })).status, 200);
+        assert_eq!(self.exec_line(session, line).status, 200);
         wait_for("the shell's echo", Duration::from_secs(20), || self.transcript(session).contains(&format!("got: {line}")));
     }
 
@@ -806,7 +815,7 @@ impl World {
 
     /// Start a program in a session: its shell has a child from now on.
     fn make_busy(&self, session: &str) {
-        assert_eq!(self.post("/api/exec", json!({ "session": session, "command": "spawn" })).status, 200);
+        assert_eq!(self.exec_line(session, "spawn").status, 200);
         wait_for("the program to run in the session", Duration::from_secs(20), || self.transcript(session).contains("spawned: true"));
     }
 

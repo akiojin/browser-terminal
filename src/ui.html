@@ -8750,11 +8750,13 @@ function leaveClosedTab(sock) {
 // Closing a tab (BT-009 FR-38): the server is asked to close it unless a
 // program runs in it; when one does, the tab is as it was and the user is
 // asked. Only then is it closed whatever runs in it.
-function askClose(label) {
+function askClose(id, label) {
   const dlg = document.getElementById("closedlg");
+  // A second busy response must not replace the pending confirmation.
+  if (dlg.open) return Promise.resolve(false);
   const ask = closeAsk(label, !!pastSupported);
   document.getElementById("closetitle").textContent = ask.title;
-  document.getElementById("closenote").textContent = ask.note;
+  document.getElementById("closenote").textContent = "Session ID " + id + ". " + ask.note;
   return new Promise((resolve) => {
     let answered = false;
     const answer = (yes) => { if (answered) return; answered = true; if (dlg.open) dlg.close(); resolve(yes); };
@@ -8766,11 +8768,16 @@ function askClose(label) {
   });
 }
 async function closeTab(id) {
-  if ((await closeTabNow(id, false)) !== "running") return;
-  const info = sessionList.find((s) => s.id === id);
-  if (!info) return; // (gone meanwhile)
+  // Pin the selected tab before any capability probe, poll or confirmation.
+  // The displayed session may be different, even with the same label.
+  const target = sessionList.find((s) => s.id === id);
+  if (!target || document.getElementById("closedlg").open) return;
+  const targetId = target.id;
+  if ((await closeTabNow(targetId, false)) !== "running") return;
+  const info = sessionList.find((s) => s.id === targetId);
+  if (!info) return;
   const back = document.activeElement;
-  if (await askClose(sessionOptionLabel(info))) await closeTabNow(id, true);
+  if (await askClose(targetId, sessionOptionLabel(info))) await closeTabNow(targetId, true);
   else if (back && back.isConnected && back !== document.body) back.focus({ preventScroll: true });
   else ime.focus({ preventScroll: true });
 }

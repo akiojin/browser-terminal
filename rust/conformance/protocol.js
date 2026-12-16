@@ -619,7 +619,12 @@ const API_CHECKS = [
     id: 'A03', title: 'AT-PTY-1: a command runs with no WebSocket ever attached; its output shows in the transcript',
     async run(ctx) {
       const { s, id } = ctx;
-      const res = await request(s, 'POST', '/api/exec', { body: { session: id, command: AGENT_COMMAND } });
+      const target = { session: id, expected_session: id, expected_name: 'agent-1' };
+      for (const [fields, status] of [[{ session: id }, 400], [{ ...target, expected_session: ctx.other }, 409], [{ ...target, expected_name: 'old' }, 409]]) {
+        const denied = await request(s, 'POST', '/api/exec', { body: { ...fields, command: 'exit' } });
+        assertEq(denied.status, status, 'AC-9: reject missing or mismatched target');
+      }
+      const res = await request(s, 'POST', '/api/exec', { body: { ...target, command: AGENT_COMMAND } });
       assertEq(res.status, 200, 'status');
       const sent = await res.json();
       assertEq(Object.keys(sent), ['ok', 'session', 'seq'], 'keys, in order');
@@ -659,7 +664,7 @@ const API_CHECKS = [
       assertEq((await transcript(s, id, 0)).body.text, all.text, 'since=0 is everything');
       assertEq((await transcript(s, id, 'abc')).body.text, all.text, 'an unusable since is everything');
       const marker = sh("echo ('si'+'nce'+(4+3))");
-      await request(s, 'POST', '/api/exec', { body: { session: id, command: marker } });
+      await request(s, 'POST', '/api/exec', { body: { session: id, expected_session: id, expected_name: 'agent-1', command: marker } });
       let tail = null;
       for (let i = 0; i < 100; i++) {
         tail = (await transcript(s, id, all.seq)).body;
@@ -675,10 +680,10 @@ const API_CHECKS = [
   {
     id: 'A05', title: 'exec: unknown session 404, malformed body 400, exited session 404, its tab being closed (its transcript still answers)',
     async run({ s, other }) {
-      assertEq((await request(s, 'POST', '/api/exec', { body: { session: 'deadbeef', command: 'x' } })).status, 404, 'unknown session');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: 'deadbeef', expected_session: 'deadbeef', expected_name: 'missing', command: 'x' } })).status, 404, 'unknown session');
       assertEq((await request(s, 'POST', '/api/exec', { body: '{not json' })).status, 400, 'bad JSON');
       assertEq((await request(s, 'POST', '/api/sessions', { body: '{not json' })).status, 400, 'bad JSON (sessions)');
-      assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'exit' } })).status, 200, 'exit');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, expected_session: other, expected_name: 'shell-2', command: 'exit' } })).status, 200, 'exit');
       // The exit closes the tab (BT-003 FR-32): no such session any
       // more for exec. Its transcript still answers (BT-006 FR-23; the
       // details are F01).
@@ -688,7 +693,7 @@ const API_CHECKS = [
         if (!past.some((x) => x.id === other)) await sleep(200);
       }
       assert(past.some((x) => x.id === other), 'the session is kept as a past session');
-      assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, command: 'x' } })).status, 404, 'exec into it');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: other, expected_session: other, expected_name: 'shell-2', command: 'x' } })).status, 404, 'exec into it');
       const view = await transcript(s, other);
       assertEq([view.status, view.body.alive], [200, false], 'the transcript of the session whose shell exited');
       return 'the exit closed the tab: exec 404, the transcript still answers, and the session is a past session';
@@ -700,7 +705,7 @@ const API_CHECKS = [
       // A command sent now is logged after everything A05 did: once its
       // line is there, a refused command would be there too.
       const last = sh("echo ('la'+'st')");
-      assertEq((await request(s, 'POST', '/api/exec', { body: { session: id, command: last } })).status, 200, 'the closing command');
+      assertEq((await request(s, 'POST', '/api/exec', { body: { session: id, expected_session: id, expected_name: 'agent-1', command: last } })).status, 200, 'the closing command');
       const got = await pollFor(() => readAudit(s.dir),
         (lines) => lines.some((l) => l.session === 'agent-1' && l.via === 'api' && l.text === AGENT_COMMAND)
           && lines.some((l) => l.session === 'shell-2' && l.via === 'api' && l.text === 'exit')

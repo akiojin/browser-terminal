@@ -56,7 +56,7 @@
 画面とは別に、同じ認証で叩ける小さな API を持つ案：
 
 - `GET /api/transcript?since=<seq>`：まだ読んでいない出力をプレーンテキストで返す。
-- `POST /api/exec`：コマンド文字列を現在のシェルセッションへ投入する。
+- `POST /api/exec`：`session` を `expected_session` と照合し、`expected_name` が現在の表示名（`user_name`、未設定なら `name`）と一致した場合にだけコマンドを投入する（BT-010 FR-16）。
 - 利点：computer control の画面読み取りに頼らず、エージェントがバイト単位で正確に出力を取得できる。Tailscale 等の閉じた経路越しでも使える。
 - 欠点：攻撃面が増える。UI のみ版より認証・監査を厳しくする必要がある。
 
