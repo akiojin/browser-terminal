@@ -376,7 +376,7 @@ immediately. **Release lock…** removes the lock. There is no timeout.
 
 For an agent, send `POST /api/sessions/<id>/lock` with `{"owner":"line A"}`
 and your normal bearer token. Keep the returned `key` private. Send it in
-the `X-BT-Operation-Key` header to rename, close, kill, reopen or delete a
+the `X-BT-Operation-Key` header to run `/api/exec`, rename, close, kill, reopen or delete a
 locked session. Release it with `DELETE /api/sessions/<id>/lock` and the
 same header. A 409 with `code: locked` means stop and report the conflict.
 Agents must never use the page to take over or automatically reacquire a lock.
@@ -387,8 +387,12 @@ Closing a locked tab keeps its protected history even if unused. Protected
 history does not expire. Reopening carries the key to the new session ID.
 An explicit kill discards the session. Lock changes and refusals are audited.
 
-This stage protects destructive operations. Server enforcement for terminal
-input follows in the next stage.
+For WebSocket input, include the operation key for each locked destination
+in the frame, e.g. `{"type":"input","data":"ls\r","keys":{"<session-id>":"<key>"}}`.
+Raw text and binary frames carry no keys. If a destination requires a key
+and it is missing or stale, the server rejects the whole frame, including
+any `also` destinations, and replies `{"type":"input-rejected","code":"locked"}`.
+The connection can still read output. Never retry rejected text automatically.
 
 ### Shell integration (OSC 133)
 

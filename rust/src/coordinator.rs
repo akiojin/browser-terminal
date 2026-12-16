@@ -21,7 +21,7 @@
 //! Multiple sessions: supported. Sessions are a keyed collection and every
 //! command names its session; nothing here assumes there is only one.
 
-use crate::audit::AuditLog;
+use crate::audit::{AuditLog, LineAudit};
 use crate::disk::DiskQueue;
 use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, TicketSession, Token};
 use crate::bell::BellTracker;
@@ -249,6 +249,7 @@ pub struct Attached {
 pub enum ExecOutcome {
     NoSuchSession,
     TargetMismatch,
+    Locked,
     /// The session's shell has exited: there is nothing to type into.
     Exited,
     /// Typed. `seq` is the transcript position at that moment: what the
@@ -540,14 +541,21 @@ pub struct CommandsView {
     pub integrated: bool,
     pub commands: Vec<CommandView>,
 }
+/// One inbound WS frame. Keys are supplied afresh for each destination.
+/// The line buffer belongs to this particular socket (text frames only).
+#[derive(Default)]
+pub struct WsInput {
+    pub data: Vec<u8>,
+    pub auto: bool,
+    pub also: Vec<String>,
+    pub keys: HashMap<String, String>,
+    pub lines: Option<Arc<Mutex<LineAudit>>>,
+}
+
 pub enum Command {
     Attach { target: AttachTarget, client: ClientTx, reply: oneshot::Sender<Option<Attached>> },
     Detach { session: String, client: u64 },
-    Input { session: String, data: Vec<u8> },
-    /// What a page says on its own to the session's program — an answer
-    /// to a query, a focus report: written like input, and nobody typed it
-    /// (BT-003 FR-82).
-    Answer { session: String, data: Vec<u8> },
+    WsInput { session: String, client: u64, input: WsInput },
     Resize { session: String, cols: u16, rows: u16 },
     List { reply: oneshot::Sender<Vec<SessionInfo>> },
     PageList { reply: oneshot::Sender<Option<Vec<SessionInfo>>> },
@@ -580,7 +588,7 @@ pub enum Command {
     Profiles { reply: oneshot::Sender<Vec<String>> },
     Image { session: String, image: u64, reply: oneshot::Sender<Option<Image>> },
     /// `POST /api/exec`: type a command line into a session.
-    Exec { session: String, expected_session: String, expected_name: String, command: String, reply: oneshot::Sender<ExecOutcome> },
+    Exec { session: String, expected_session: String, expected_name: String, command: String, key: Option<String>, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
     Commands { session: String, since: u64, reply: oneshot::Sender<Option<CommandsView>> },
@@ -734,6 +742,11 @@ impl Session {
         }
         self.sizes.push((at, (cols, rows)));
         self.scrollback.mark_size(cols, rows);
+    }
+
+    fn input_activity(&mut self) {
+        self.touch();
+        if let Some(lock) = &mut self.lock { lock.info.last_operation_at = now_rfc3339(); }
     }
 
     /// Input or output just happened.
@@ -1648,7 +1661,7 @@ impl Core {
     }
 
     /// `POST /api/exec`: type `command` and Enter into the session.
-    fn exec(&mut self, id: &str, expected_session: &str, expected_name: &str, command: &str) -> ExecOutcome {
+    fn exec(&mut self, id: &str, expected_session: &str, expected_name: &str, command: &str, key: Option<&str>) -> ExecOutcome {
         let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return ExecOutcome::NoSuchSession };
         if !self.guard.accepts_work() {
             return ExecOutcome::Updating;
@@ -1659,14 +1672,44 @@ impl Core {
             return ExecOutcome::TargetMismatch;
         }
         let Some(pty) = session.pty.as_ref().filter(|_| session.alive) else { return ExecOutcome::Exited };
+        if !self.allow_input(session, key, "api") { return ExecOutcome::Locked; }
         self.audit(&session.name, "api", command);
         pty.send(PtyOp::Write(format!("{command}\r").into_bytes()));
         let outcome = ExecOutcome::Sent { session: session.id.clone(), seq: session.transcript.seq() };
-        self.typed_into(id);
         if let Some(session) = self.session_mut(id) {
-            session.touch();
+            session.input_activity();
         }
+        self.typed_into(id);
         outcome
+    }
+
+    fn allow_input(&self, session: &Session, key: Option<&str>, via: &str) -> bool {
+        let allowed = session.lock.as_ref().map_or(key.is_none(), |lock| lock.accepts(key));
+        if !allowed { self.audit(&session.id, via, "lock denied input"); }
+        allowed
+    }
+
+    /// Check the entire frame before writing any bytes. Ownership can change
+    /// between frames, never between validation and a write in this actor turn.
+    fn ws_input(&mut self, id: &str, client: u64, input: WsInput) {
+        let Some(source) = self.sessions.iter().find(|s| s.id == id) else { return };
+        let Some((_, tx)) = source.clients.iter().find(|(c, _)| *c == client) else { return };
+        let targets = input.also.iter().filter(|other| *other != id);
+        let allowed = |s: &Session| self.allow_input(s, input.keys.get(&s.id).map(String::as_str), "ws");
+        if !allowed(source) || !targets.clone().filter_map(|other| self.sessions.iter().find(|s| s.id == *other)).all(allowed) {
+            let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
+            return;
+        }
+        if let Some(lines) = input.lines {
+            let mut lines = lines.lock().unwrap();
+            for (line, cast) in lines.feed_cast(&String::from_utf8_lossy(&input.data), !input.also.is_empty()) {
+                self.audit(&source.name, if cast { "ws-cast" } else { "ws" }, &line);
+            }
+        }
+        for other in targets {
+            self.input(other, input.data.clone(), true);
+        }
+        self.input(id, input.data, !input.auto);
     }
 
     /// Input from an attached client. `typed`: somebody typed it (or
@@ -1679,7 +1722,7 @@ impl Core {
         let Some(session) = self.session_mut(id) else { return };
         let Some(pty) = session.pty.as_ref() else { return };
         pty.send(PtyOp::Write(data));
-        session.touch();
+        session.input_activity();
         if typed {
             self.typed_into(id);
         }
@@ -2796,8 +2839,7 @@ impl Core {
                 }
             }
             Command::Viewing { session, client, viewing } => self.viewing(&session, client, viewing),
-            Command::Input { session, data } => self.input(&session, data, true),
-            Command::Answer { session, data } => self.input(&session, data, false),
+            Command::WsInput { session, client, input } => self.ws_input(&session, client, input),
             Command::Resize { session, cols, rows } => {
                 if cols > 0 && rows > 0 {
                     if let Some(s) = self.session_mut(&session) {
@@ -2865,8 +2907,8 @@ impl Core {
             Command::Profiles { reply } => {
                 let _ = reply.send(self.profile_names());
             }
-            Command::Exec { session, expected_session, expected_name, command, reply } => {
-                let _ = reply.send(self.exec(&session, &expected_session, &expected_name, &command));
+            Command::Exec { session, expected_session, expected_name, command, key, reply } => {
+                let _ = reply.send(self.exec(&session, &expected_session, &expected_name, &command, key.as_deref()));
             }
             Command::Transcript { session, since, reply } => {
                 let _ = reply.send(self.transcript(&session, since));
@@ -3000,14 +3042,8 @@ impl Coordinator {
         self.send(Command::Viewing { session, client, viewing });
     }
 
-    pub fn input(&self, session: String, data: Vec<u8>) {
-        self.send(Command::Input { session, data });
-    }
-
-    /// What a page says on its own (an answer to a query, a focus
-    /// report): written like input, and not counted as typing.
-    pub fn answer(&self, session: String, data: Vec<u8>) {
-        self.send(Command::Answer { session, data });
+    pub fn ws_input(&self, attached: &Attached, input: WsInput) {
+        self.send(Command::WsInput { session: attached.session.clone(), client: attached.client, input });
     }
 
     pub fn resize(&self, session: String, cols: u16, rows: u16) {
@@ -3099,8 +3135,8 @@ impl Coordinator {
         self.ask(|reply| Command::Profiles { reply }).await.unwrap_or_default()
     }
 
-    pub async fn exec(&self, session: String, expected_session: String, expected_name: String, command: String) -> ExecOutcome {
-        self.ask(|reply| Command::Exec { session, expected_session, expected_name, command, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
+    pub async fn exec(&self, session: String, expected_session: String, expected_name: String, command: String, key: Option<String>) -> ExecOutcome {
+        self.ask(|reply| Command::Exec { session, expected_session, expected_name, command, key, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
     }
 
     pub async fn commands(&self, session: String, since: u64) -> Option<CommandsView> {
@@ -5160,7 +5196,7 @@ mod tests {
         let view = rig.core.commands(&info.id, 0).unwrap();
         assert_eq!(view, CommandsView { session: info.id.clone(), name: "agent".into(), alive: true, integrated: false, commands: vec![] });
         rig.output(0, b"\x1b]133;A\x07$ \x1b]133;B\x07");
-        rig.core.exec(&info.id, &info.id, &info.name, "make");
+        rig.core.exec(&info.id, &info.id, &info.name, "make", None);
         rig.output(0, b"make\r\n\x1b]133;C\x07building\r\n");
         let view = rig.core.commands(&info.id, 0).unwrap();
         assert!(view.integrated);
@@ -5196,7 +5232,7 @@ mod tests {
 
         // The transcript position before the command is what exec answers.
         rig.output(0, b"PS> ");
-        let sent = rig.core.exec(&info.id, &info.id, &info.name, "echo hi");
+        let sent = rig.core.exec(&info.id, &info.id, &info.name, "echo hi", None);
         assert_eq!(sent, ExecOutcome::Sent { session: info.id.clone(), seq: 1 });
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"echo hi\r".to_vec())]);
         rig.output(0, b"echo hi\r\n\x1b[32mhi\x1b[0m\r\nPS> ");
@@ -5220,14 +5256,14 @@ mod tests {
         let mut rig = rig();
         let a = rig.core.create(Some("work".into()), None, None).unwrap();
         let b = rig.core.create(Some("work".into()), None, None).unwrap();
-        assert_eq!(rig.core.exec(&a.id, &b.id, "work", "wrong id"), ExecOutcome::TargetMismatch);
+        assert_eq!(rig.core.exec(&a.id, &b.id, "work", "wrong id", None), ExecOutcome::TargetMismatch);
         rig.core.rename(&a.id, Some("Build".into())).unwrap();
         rig.core.rename(&a.id, Some("Review".into())).unwrap();
         for stale in ["work", "Build", "review"] {
-            assert_eq!(rig.core.exec(&a.id, &a.id, stale, "wrong name"), ExecOutcome::TargetMismatch);
+            assert_eq!(rig.core.exec(&a.id, &a.id, stale, "wrong name", None), ExecOutcome::TargetMismatch);
         }
         assert!(rig.core.sessions[0].untouched);
-        assert!(matches!(rig.core.exec(&a.id, &a.id, "Review", "correct"), ExecOutcome::Sent { .. }));
+        assert!(matches!(rig.core.exec(&a.id, &a.id, "Review", "correct", None), ExecOutcome::Sent { .. }));
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"correct\r".to_vec())]);
         assert!(rig.ops(1, 0).is_empty());
     }
@@ -5235,12 +5271,12 @@ mod tests {
     #[test]
     fn exec_refuses_a_missing_or_exited_session() {
         let mut rig = rig();
-        assert_eq!(rig.core.exec("nope", "nope", "missing", "x"), ExecOutcome::NoSuchSession);
+        assert_eq!(rig.core.exec("nope", "nope", "missing", "x", None), ExecOutcome::NoSuchSession);
         // An open tab without a shell: the product ended it.
         let info = rig.core.create(None, None, None).unwrap();
         rig.core.quiesce();
         rig.emit(0, PtyEvent::Exited);
-        assert_eq!(rig.core.exec(&info.id, &info.id, &info.name, "x"), ExecOutcome::Exited);
+        assert_eq!(rig.core.exec(&info.id, &info.id, &info.name, "x", None), ExecOutcome::Exited);
         let view = rig.core.transcript(&info.id, 0.0).unwrap();
         assert!(!view.alive);
         std::thread::sleep(Duration::from_millis(30));
@@ -5248,7 +5284,7 @@ mod tests {
         // A shell that exited on its own closed its tab: no such session.
         let gone = rig.core.create(None, None, None).unwrap();
         rig.emit(1, PtyEvent::Exited);
-        assert_eq!(rig.core.exec(&gone.id, &gone.id, &gone.name, "x"), ExecOutcome::NoSuchSession);
+        assert_eq!(rig.core.exec(&gone.id, &gone.id, &gone.name, "x", None), ExecOutcome::NoSuchSession);
     }
 
     #[test]
@@ -5257,7 +5293,7 @@ mod tests {
         let mut rig = p.started();
         let info = rig.core.create(None, None, None).unwrap();
         rig.output(0, b"PS> ");
-        let ExecOutcome::Sent { seq, .. } = rig.core.exec(&info.id, &info.id, &info.name, "exit") else { panic!("not sent") };
+        let ExecOutcome::Sent { seq, .. } = rig.core.exec(&info.id, &info.id, &info.name, "exit", None) else { panic!("not sent") };
         assert_eq!(seq, 1);
         rig.output(0, b"\x1b[33mexit\x1b[0m\r\n");
         rig.emit(0, PtyEvent::Exited);
@@ -5274,7 +5310,7 @@ mod tests {
         assert_eq!(rig.core.transcript(&info.id, 0.0).unwrap().text, text);
         assert_eq!(rig.core.transcript(&info.id, 3.0).unwrap().text, "");
         // Typing is over for good.
-        assert_eq!(rig.core.exec(&info.id, &info.id, &info.name, "x"), ExecOutcome::NoSuchSession);
+        assert_eq!(rig.core.exec(&info.id, &info.id, &info.name, "x", None), ExecOutcome::NoSuchSession);
 
         // A tab closed by its x is read the same way; one that never
         // printed has nothing, and says so with seq 0.
@@ -5345,9 +5381,9 @@ mod tests {
         let mut rig = rig();
         let c = rig.attach_new();
         let id = c.session();
-        rig.core.handle(Command::Input { session: id.clone(), data: b"echo hi\r".to_vec() });
+        rig.core.input(&id, b"echo hi\r".to_vec(), true);
         rig.core.handle(Command::Resize { session: id.clone(), cols: 120, rows: 40 });
-        rig.core.handle(Command::Input { session: id.clone(), data: "日本語".as_bytes().to_vec() });
+        rig.core.input(&id, "日本語".as_bytes().to_vec(), true);
         assert_eq!(
             rig.ops(0, 3),
             [
@@ -5365,7 +5401,7 @@ mod tests {
         let id = c.session();
         rig.core.handle(Command::Resize { session: id.clone(), cols: 0, rows: 24 });
         rig.core.handle(Command::Resize { session: id.clone(), cols: 80, rows: 0 });
-        rig.core.handle(Command::Input { session: id, data: b"x".to_vec() });
+        rig.core.input(&id, b"x".to_vec(), true);
         assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"x".to_vec())]);
     }
 
@@ -5373,7 +5409,7 @@ mod tests {
     fn input_for_an_unknown_session_is_dropped() {
         let mut rig = rig();
         rig.attach_new();
-        rig.core.handle(Command::Input { session: "nope".into(), data: b"x".to_vec() });
+        rig.core.input("nope", b"x".to_vec(), true);
         rig.core.handle(Command::Resize { session: "nope".into(), cols: 1, rows: 1 });
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(rig.ops(0, 0), []);
@@ -5415,8 +5451,8 @@ mod tests {
         rig.output(0, b"Shell 7.4\r\nPS> ");
         // What the page says on its own is written to the shell, and is
         // not typing: an answer to a query, a focus report.
-        rig.core.handle(Command::Answer { session: id.clone(), data: b"\x1b[?1;2c".to_vec() });
-        rig.core.handle(Command::Answer { session: id.clone(), data: b"\x1b[I".to_vec() });
+        rig.core.input(&id, b"\x1b[?1;2c".to_vec(), false);
+        rig.core.input(&id, b"\x1b[I".to_vec(), false);
         c.drain();
 
         assert!(rig.core.close(&id));
@@ -5442,12 +5478,12 @@ mod tests {
         let kept = |rig: &Rig| rig.core.list_past().sessions.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         // Typed into by a page.
         let a = rig.attach_new().session();
-        rig.core.handle(Command::Input { session: a.clone(), data: b"ls\r".to_vec() });
+        rig.core.input(&a, b"ls\r".to_vec(), true);
         assert!(rig.core.close(&a));
         assert_eq!(kept(&rig), ["shell-1"]);
         // A command through the API.
         let b = rig.attach_new().session();
-        assert!(matches!(rig.core.exec(&b, &b, "shell-2", "echo hi"), ExecOutcome::Sent { .. }));
+        assert!(matches!(rig.core.exec(&b, &b, "shell-2", "echo hi", None), ExecOutcome::Sent { .. }));
         assert!(rig.core.close(&b));
         assert_eq!(kept(&rig), ["shell-2", "shell-1"]);
         // A shell that ended by itself: what it said may be why.
@@ -5487,7 +5523,7 @@ mod tests {
             (ia, ib) = (rig.attach_new().session(), rig.attach_new().session());
             rig.output(0, b"PS> ");
             rig.output(1, b"PS> ");
-            rig.core.handle(Command::Input { session: ib.clone(), data: b"ls\r".to_vec() });
+            rig.core.input(&ib, b"ls\r".to_vec(), true);
             p.disk.flush();
             let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.index()).unwrap()).unwrap();
             let saved: Vec<(String, serde_json::Value)> =
@@ -5568,7 +5604,7 @@ mod tests {
 
         // Input counts as activity, as output does.
         let c = rig.attach_new();
-        rig.core.handle(Command::Input { session: c.session(), data: b"x".to_vec() });
+        rig.core.input(&c.session(), b"x".to_vec(), true);
         assert!(rig.core.close(&c.session()));
         assert!(rig.core.list_past().sessions[0].last_active_at.is_some());
     }
@@ -5945,7 +5981,7 @@ mod tests {
         assert_eq!(a.drain(), [Outbound::Text(UPDATING_MSG.into())]);
         assert_eq!(b.drain(), [Outbound::Text(UPDATING_MSG.into())]);
         rig.core.input(&a.session(), b"too late".to_vec(), true);
-        assert_eq!(rig.core.exec(&a.session(), &a.session(), "shell-1", "dir"), ExecOutcome::Updating);
+        assert_eq!(rig.core.exec(&a.session(), &a.session(), "shell-1", "dir", None), ExecOutcome::Updating);
         assert_eq!(rig.core.create(None, None, None), Err(UPDATING_REFUSAL.to_string()));
         assert!(!rig.core.close(&a.session()) && !rig.core.destroy(&b.session()));
         let mut refused = rig.attach_new();
@@ -6403,6 +6439,28 @@ mod tests {
         older.as_object_mut().unwrap().remove("groups");
         std::fs::write(p.index(), serde_json::to_string_pretty(&older).unwrap()).unwrap();
         assert_eq!(ids(&p.started().list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
+    }
+
+    #[test]
+    fn session_lock_checks_entire_cast_before_writing() {
+        let mut rig = rig();
+        let mut a = rig.attach_new();
+        let b = rig.attach_new().session();
+        let id = a.session();
+        let client = a.attached.as_ref().unwrap().client;
+        let acquire = Action::Acquire { owner: "agent".into(), api: true };
+        let Ok(Outcome::Key(key, _)) = rig.core.act(&b, None, acquire) else { panic!("acquire") };
+        let cast = |keys| WsInput { data: b"hi".to_vec(), also: vec![b.clone()], keys, ..Default::default() };
+        rig.core.ws_input(&id, client, cast(HashMap::new()));
+        assert!(a.drain().contains(&Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into())));
+        assert_eq!(rig.core.exec(&b, &b, "shell-2", "bad", Some("wrong")), ExecOutcome::Locked);
+        assert!(rig.list().iter().all(|s| rig.core.session_mut(&s.id).unwrap().untouched));
+        rig.core.session_mut(&b).unwrap().lock.as_mut().unwrap().info.last_operation_at.clear();
+        rig.core.ws_input(&id, client, cast(HashMap::from([(b.clone(), key)])));
+        assert!(!rig.core.session_mut(&b).unwrap().lock.as_ref().unwrap().info.last_operation_at.is_empty());
+        for i in 0..2 {
+            assert_eq!(rig.ops(i, 1), [PtyOp::Write(b"hi".to_vec())]);
+        }
     }
 
     #[test]
@@ -7050,7 +7108,7 @@ mod tests {
         a.drain();
         b.drain();
         // Input and output stay with their own session.
-        rig.core.handle(Command::Input { session: b.session(), data: b"for-b".to_vec() });
+        rig.core.input(&b.session(), b"for-b".to_vec(), true);
         assert_eq!(rig.ops(1, 1), [PtyOp::Write(b"for-b".to_vec())]);
         assert_eq!(rig.ops(0, 0), []);
         rig.output(1, b"from-b");
@@ -7067,7 +7125,7 @@ mod tests {
         // The tab is closed; the shell had ended already, so the worker is
         // released without a kill, and input for the session goes nowhere.
         assert!(rig.core.sessions.is_empty());
-        rig.core.handle(Command::Input { session: id.clone(), data: b"x".to_vec() });
+        rig.core.input(&id, b"x".to_vec(), true);
         assert!(!rig.core.destroy(&id));
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(rig.ops(0, 0), []);

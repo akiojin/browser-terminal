@@ -7256,6 +7256,9 @@ function connect() {
           // A shell ended and its tab was closed for it (BT-003 FR-69).
           tabNote("\u201c" + String(msg.name || "A tab") + "\u201d ended: its tab was closed." + (pastSupported ? " It is kept in Past sessions." : ""));
           refreshSessions();
+        } else if (msg.type === "input-rejected" && msg.code === "locked") {
+          tabNote("Input refused. Check the session owner.");
+          refreshSessions();
         } else if (msg.type === "tabs_moved") {
           // A tab was moved (here or in another page): the tabs follow
           // now, not with the next poll of the list (BT-003 FR-61).
@@ -7315,7 +7318,15 @@ function sendInput(data, typed, auto) {
   if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
     const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId).filter((id) => !readOnlySession(sessionList.find((s) => s.id === id))) : [];
-    ws.send(JSON.stringify(also.length ? { type: "input", data, also } : auto && !typed ? { type: "input", data, auto: true } : { type: "input", data }));
+    const frame = { type: "input", data };
+    if (also.length) frame.also = also;
+    else if (auto && !typed) frame.auto = true;
+    for (const id of [sessionId, ...also]) {
+      if (ownsLock(sessionList.find((s) => s.id === id))) {
+        (frame.keys ??= {})[id] = operationCredential(id).key;
+      }
+    }
+    ws.send(JSON.stringify(frame));
     return true;
   }
   // Not sent, and said (Issue #120): there is a session, no connection to
@@ -7530,7 +7541,7 @@ document.addEventListener("keydown", (e) => {
 ime.addEventListener("input", () => {
   // Fallback delivery for keyboards that report key "Unidentified" (Gboard etc.)
   if (composing) return;
-  if (inputGuarded()) { ime.value = ""; return; } // stray switch text (Issue #78)
+  if (inputGuarded() || inputReadOnly()) { ime.value = ""; return; } // stray switch or read-only text
   if (ime.value) {
     // Clear only on a successful send: while disconnected, the text stays
     // in the field and goes out with the next input event after recovery
@@ -7538,13 +7549,15 @@ ime.addEventListener("input", () => {
     if (sendInput(ime.value, true)) { ime.value = ""; if (viewOffset) { viewOffset = 0; requestRender(); } }
   }
 });
-ime.addEventListener("compositionstart", (e) => { composing = true; preeditText = e.data || ""; requestRender(); });
+let compositionOwner;
+ime.addEventListener("compositionstart", (e) => { compositionOwner = inputOwner(); composing = true; preeditText = e.data || ""; requestRender(); });
 ime.addEventListener("compositionupdate", (e) => { preeditText = e.data || ""; requestRender(); });
 ime.addEventListener("compositionend", (e) => {
   composing = false;
   preeditText = "";
   requestRender();
-  if (inputGuarded()) { ime.value = ""; return; } // stray switch text (Issue #78)
+  if (inputGuarded() || inputReadOnly()) { ime.value = ""; return; } // stray switch or read-only text
+  if (compositionOwner !== inputOwner()) { ime.value = ""; return; }
   if (e.data && !sendInput(e.data, true)) {
     ime.value = e.data; // undelivered: the next input event retries it
   } else {
@@ -7580,7 +7593,7 @@ const pasteDlg = document.getElementById("pastedlg");
 const PASTE_SHOWN_LINES = 8;   // of the paste, in the question
 const PASTE_SHOWN_COLS = 160;  // of each line
 function pasteAskFirst(text, lines) {
-  pasteHeld = { text, session: sessionId, gen: attachGen };
+  pasteHeld = { text, session: sessionId, gen: attachGen, owner: inputOwner() };
   document.getElementById("pastetitle").textContent = lines === 1 ? "Paste 1 line and run it?" : "Paste " + lines + " lines?";
   document.getElementById("pastenote").textContent = lines === 1
     ? "The text ends with a line break: the line is run as soon as it is pasted."
@@ -7597,7 +7610,7 @@ function pasteAnswered(send) {
   pasteHeld = null;
   if (pasteDlg.open) pasteDlg.close();
   // For the session that was asked about, and no other.
-  if (send && held && held.session === sessionId && held.gen === attachGen) pasteSend(held.text);
+  if (send && held && held.session === sessionId && held.gen === attachGen && held.owner === inputOwner()) pasteSend(held.text);
   ime.focus({ preventScroll: true });
 }
 document.getElementById("pasteok").onclick = () => pasteAnswered(true);
@@ -7607,7 +7620,7 @@ pasteDlg.addEventListener("click", (ev) => { if (ev.target === pasteDlg) pasteAn
 function pasteIntoTerminal(text) {
   // Resolves nothing: true when the text was sent, false when it waits for
   // an answer (or there was none to send).
-  if (!text) return false;
+  if (!text || inputReadOnly()) return false;
   const lines = term.pasteAsks(text);
   if (lines > 0) { pasteAskFirst(text, lines); return false; }
   pasteSend(text);
@@ -7632,9 +7645,12 @@ async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
     actionNote("Paste failed");
     return;
   }
+  if (inputReadOnly()) return;
+  const gen = attachGen, owner = inputOwner();
   let text = "";
   try {
     text = await navigator.clipboard.readText();
+    if (gen !== attachGen || owner !== inputOwner()) return;
   } catch (err) {
     clipNote(`The browser did not let this page read the clipboard (${(err && err.name) || "error"}). Press ${PASTE_KEY} to paste, or allow clipboard access for this site.`);
     actionNote("Paste failed");
@@ -8351,6 +8367,8 @@ function ownsLock(info) {
   return !!info?.lock && operationCredential(info.id)?.revision === info.lock.revision;
 }
 function readOnlySession(info) { return !!info?.lock && !ownsLock(info); }
+function inputReadOnly() { return readOnlySession(sessionList.find((s) => s.id === sessionId)); }
+function inputOwner() { return sessionList.find((s) => s.id === sessionId)?.lock?.revision; }
 function operationHeaders(id) {
   const info = sessionList.find((s) => s.id === id) || pastList.find((s) => s.id === id);
   const credential = ownsLock(info) && operationCredential(id);
@@ -8399,6 +8417,7 @@ function showLock(info) {
       if (current === previous || (!release && !current)) {
         if (release) operationKeys.delete(info.id);
         else operationKeys.set(info.id, issued);
+        if (info.id === sessionId) ime.value = "";
       }
       if (this.onsubmit === submit) dlg.close();
     } catch {
@@ -9721,7 +9740,9 @@ async function refreshSessions() {
     }
     if (seq < sessionListShown) return false;
     sessionListShown = seq;
+    const previousOwner = inputOwner();
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
+    if (previousOwner !== inputOwner()) ime.value = "";
     if (groups) {
       groupList = groups;
       groupRecent = groupRecent.filter((id) => groupById(id));

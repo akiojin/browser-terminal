@@ -18,7 +18,7 @@ const path = require('path');
 const { chromium } = require('playwright-core');
 const {
   JP_TEXT, sleep, startServer, stopServer, request, assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked,
-  readStore, pollFor, CheckError, POSIX, PROMPT_RE, sh,
+  readStore, wsOpen, readAudit, pollFor, CheckError, POSIX, PROMPT_RE, sh,
 } = require('./lib');
 
 const OUT_DIR = path.join(__dirname, 'out');
@@ -966,6 +966,28 @@ const UI_CHECKS = [
         await owner.waitFor({ timeout: 6000 });
         assert((await owner.innerText()).includes('line A'), 'owner shown');
         assert(await tab.locator('.tclose').isDisabled(), 'read only');
+        const old = await wsOpen(s, { session: id });
+        assert(await old.waitFor(c => c.hello()), 'observer attached');
+        const exec = (key, command) => request(s, 'POST', '/api/exec', {
+          body: { session: id, expected_session: id, expected_name: 'Project', command },
+          headers: key ? { 'X-BT-Operation-Key': key } : {},
+        });
+        const frame = (key, data) => JSON.stringify({ type: 'input', data, keys: { [id]: key } });
+        assertEq((await exec(null, 'echo BADHTTP')).status, 409, 'missing key');
+        assertEq((await exec(key, 'echo APIALLOWED')).status, 200, 'owner HTTP input');
+        old.ws.send(frame(key, 'echo WSALLOWED\r'));
+        assert(await old.waitFor(c => c.plain().includes('WSALLOWED')), 'owner WS input visible');
+        old.input('echo BADTEXT\r');
+        old.ws.send(Buffer.from('echo BADBIN\r'));
+        old.ws.send('echo BADRAW\r');
+        old.ws.send(JSON.stringify({ type: 'input', data: 'echo BADAUTO\r', auto: true }));
+        const rejected = c => c.json().filter(m => m?.type === 'input-rejected' && m.code === 'locked').length;
+        assert(await old.waitFor(c => rejected(c) === 4, 5000), 'text, binary, raw and auto rejected');
+        await page.evaluate(() => {
+          pasteIntoTerminal('echo BADPASTE');
+          ime.value = 'echo BADDRAFT';
+          ime.dispatchEvent(new Event('input'));
+        });
         await tab.click({ button: 'right' });
         await page.click('#tabmenu [data-item="lock"]');
         const dlg = page.locator('#lockdlg');
@@ -976,6 +998,22 @@ const UI_CHECKS = [
         await dlg.locator('button.primary').click();
         await page.waitForFunction(() => document.querySelector('.tab.active .towner')?.textContent.includes('human'));
         assert(await tab.locator('.tclose').isEnabled(), 'human now owns the tab');
+        assertEq((await exec(key, 'echo BADOLD')).status, 409, 'old HTTP input');
+        old.ws.send(frame(key, 'echo BADLATE\r'));
+        assert(await old.waitFor(c => rejected(c) === 5, 5000), 'delayed old connection rejected');
+        await page.evaluate(() => ime.dispatchEvent(new Event('input')));
+        await runInTab(page, "echo ('handoff-ok')", 'handoff-ok');
+        assert(await old.waitFor(c => c.plain().includes('handoff-ok')), 'old connection can still view output');
+        await page.evaluate(() => pasteIntoTerminal('echo PASTEOK'));
+        await page.keyboard.press('Enter');
+        assert(await old.waitFor(c => c.plain().includes('PASTEOK')), 'owner paste delivered');
+        assert(!old.plain().includes('BAD'), 'no denied input or draft reached shell');
+        const audit = readAudit(s.dir);
+        for (const via of ['ws', 'api']) {
+          assert(audit.some(l => l.session === id && l.via === via && l.text === 'lock denied input'), via + ' denial audited');
+        }
+        assert(!audit.some(l => l.raw.includes(key) || l.text.includes('BAD')), 'no keys or denied text logged');
+        old.close();
         const headers = { 'X-BT-Operation-Key': key };
         assertEq((await request(s, 'DELETE', '/sessions/' + id, { headers })).status, 409, 'old key refused');
         await page.click('#new');
