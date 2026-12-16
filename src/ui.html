@@ -8338,13 +8338,22 @@ var sideId = null;           // the session in the side pane (BT-009 FR-33); nul
 const pastErrEl = document.getElementById("pasterr");
 // Operation keys are kept only in this page's memory, never in a URL or web storage.
 const operationKeys = new Map();
+// A same-origin side frame borrows only the credential for its own session.
+// Read it on demand so a takeover or release cannot leave a copy in the pane.
+function paneCredential(frame, id) {
+  return !PANE && frame === sideFrame.contentWindow && id === sideId ? operationKeys.get(id) : undefined;
+}
+function operationCredential(id) {
+  if (!PANE) return operationKeys.get(id);
+  try { return window.parent.paneCredential(window, id); } catch { return undefined; }
+}
 function ownsLock(info) {
-  return !!info?.lock && operationKeys.get(info.id)?.revision === info.lock.revision;
+  return !!info?.lock && operationCredential(info.id)?.revision === info.lock.revision;
 }
 function readOnlySession(info) { return !!info?.lock && !ownsLock(info); }
 function operationHeaders(id) {
   const info = sessionList.find((s) => s.id === id) || pastList.find((s) => s.id === id);
-  const credential = ownsLock(info) && operationKeys.get(id);
+  const credential = ownsLock(info) && operationCredential(id);
   return credential ? { "X-BT-Operation-Key": credential.key } : {};
 }
 function lockLabel(info) {
@@ -8375,6 +8384,7 @@ function showLock(info) {
     event.preventDefault();
     if (save.disabled) return;
     save.disabled = true;
+    const previous = operationKeys.get(info.id);
     const body = { owner: owner.value, reason: reason.value, revision: info.lock?.revision };
     try {
       const path = "/sessions/" + encodeURIComponent(info.id) + (takeover ? "/takeover" : "/lock");
@@ -8384,8 +8394,12 @@ function showLock(info) {
         body: release ? undefined : JSON.stringify(body),
       });
       if (!res.ok) throw new Error("Lock change refused");
-      if (release) operationKeys.delete(info.id);
-      else operationKeys.set(info.id, await res.json());
+      const issued = release ? null : await res.json();
+      const current = operationKeys.get(info.id);
+      if (current === previous || (!release && !current)) {
+        if (release) operationKeys.delete(info.id);
+        else operationKeys.set(info.id, issued);
+      }
       if (this.onsubmit === submit) dlg.close();
     } catch {
       if (this.onsubmit === submit) { error.hidden = false; save.disabled = false; }
@@ -9930,7 +9944,7 @@ async function loadPastPreviews() {
 }
 function renderPast() {
   const shown = filterSessions(pastList, tabsQEl.value);
-  const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList, tabsQEl.value]);
+  const signature = JSON.stringify([pastRetentionDays, armedDeleteId, pastList, pastList.map(ownsLock), tabsQEl.value]);
   if (signature === pastSignature) return;
   pastSignature = signature;
   pastNoteEl.textContent = "Select a session to reopen its history in a new shell. Deleting it removes its history permanently." +
