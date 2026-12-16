@@ -1959,14 +1959,29 @@ impl Core {
         self.close_tab(index, ClosedBy::Exit);
     }
 
+    // Update membership before a save or an early return (including a
+    // discarded untouched tab). Other pages refresh through tabs_moved.
+    fn remove_tab(&mut self, index: usize) -> Session {
+        let mut layout = self.layout();
+        let session = self.sessions.remove(index);
+        self.guard.session_destroyed();
+        let count = layout.groups.len();
+        layout.without(&session.id);
+        let removed_group = layout.groups.len() < count;
+        self.hold(layout);
+        if removed_group {
+            self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
+        }
+        session
+    }
+
     /// Remove a session, close its clients and kill its shell.
     fn destroy(&mut self, id: &str) -> bool {
         if !self.guard.accepts_work() {
             return false; // the set that was confirmed stays as it is
         }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
-        let mut session = self.sessions.remove(index);
-        self.guard.session_destroyed();
+        let mut session = self.remove_tab(index);
         // A killed session must not come back at the next start.
         self.persist_now();
         // A tab left open on a destroyed session would sit silent forever;
@@ -2013,8 +2028,7 @@ impl Core {
     /// Move the session at `index` to the past sessions — or, when
     /// nothing was typed into it and its tab is closed, nowhere.
     fn close_tab(&mut self, index: usize, by: ClosedBy) {
-        let mut session = self.sessions.remove(index);
-        self.guard.session_destroyed();
+        let mut session = self.remove_tab(index);
         let reason = match by {
             ClosedBy::Tab => "tab",
             ClosedBy::Exit => "exit",
@@ -6404,15 +6418,44 @@ mod tests {
         assert_eq!(c.drain().last(), Some(&Outbound::Binary(b"for c".to_vec())));
         assert!(rig.list().iter().all(|s| s.alive));
 
-        // A group whose last tab is closed stays, empty.
+        // Closing the only tab removes its group.
         let g = rig.core.create_group("", None, &[ic.clone()]).unwrap();
         assert!(rig.core.close(&ic));
-        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![ia.clone()]), (g.id.clone(), vec![])]);
+        assert_eq!(shown(&mut rig.core), [(d.clone(), vec![ia.clone()])]);
         // Not while an update is handed over.
         let (reply, _answer) = oneshot::channel();
         rig.core.handle(Command::UpdateProceed { token: None, reply });
         assert_eq!(rig.core.create_group("", None, &[ia.clone()]).unwrap_err(), MoveError::Updating);
         assert_eq!(rig.core.delete_group(&g.id).unwrap_err(), MoveError::Updating);
+    }
+
+    #[test]
+    fn losing_the_last_member_removes_the_group_and_its_saved_state() {
+        for action in ["move", "close", "kill", "exit"] {
+            let p = Persisted::new();
+            let mut rig = p.started();
+            let id = rig.attach_new().session();
+            let mut observer = rig.attach_new();
+            let group = rig.core.create_group("work", Some("red"), &[id.clone()]).unwrap();
+            rig.core.activate(&id).unwrap();
+            rig.core.edit_group(&group.id, None, None, Some(true)).unwrap();
+            let empty = rig.core.create_group("later", None, &[]).unwrap();
+            observer.drain();
+            match action {
+                "move" => { rig.core.move_tab(&id, None, tabs::Into::None).unwrap(); }
+                "close" => assert!(rig.core.close(&id)),
+                "kill" => assert!(rig.core.destroy(&id)),
+                _ => rig.emit(0, PtyEvent::Exited),
+            }
+            assert!(observer.drain().contains(&Outbound::Text(TABS_MOVED_MSG.to_string())), "{action}");
+            let groups = rig.core.list_groups();
+            assert_eq!(groups.len(), 2, "{action}");
+            assert_eq!(groups[0].id, "default");
+            assert_eq!(groups[1], empty);
+            p.disk.flush();
+            drop(rig);
+            assert_eq!(p.started().core.list_groups(), groups, "{action}");
+        }
     }
 
     #[test]

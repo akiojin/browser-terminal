@@ -3765,6 +3765,9 @@ else {
     const list = [{ id: "a", pinned: true }, { id: "b" }, { id: "c" }, { id: "d" }, { id: "e", pinned: true }];
     const row = [g("default", ["a", "b", "c"]), g("x", ["e", "d"])];
     const said = (r) => (r ? r.groups.map((x) => x.id + ":" + x.sessions.join("")).join(" ") + " | " + r.sessions.map((s) => s.id).join("") : "null");
+    const single = [g("default", ["a"]), g("x", ["b"]), g("empty", [])];
+    eq(said(h.rowWithMove(S("a", "b"), single, "b", null, "default")), "default:ab empty: | ab", "move: only the vacated group disappears");
+    eq(said(h.rowWithMove(S("a", "b"), single, "a", null, "x")), "default: x:ba empty: | ba", "move: default survives");
     eq(said(h.rowWithMove(list, row, "c", "b", "default")), "default:acb x:ed | acbed", "move: within its group");
     eq(said(h.rowWithMove(list, row, "b", null, "x")), "default:ac x:edb | acedb", "move: to the end of another group");
     eq(said(h.rowWithMove(list, row, "b", "e", "x")), "default:ac x:ebd | acebd", "move: not in front of a pinned session");

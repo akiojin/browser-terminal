@@ -835,6 +835,95 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U22', title: 'moving the last tab preserves default and removes only vacated groups (#271, #272)',
+    async run({ page }) {
+      let s = await startServer({ api: true });
+      try {
+        const call = async (method, path, body) => {
+          const res = await request(s, method, path, { body });
+          assertEq(res.status, 200, method + ' ' + path);
+          return res.json();
+        };
+        const groups = () => call('GET', '/groups');
+        const { id } = await call('POST', '/api/sessions', {});
+        const make = (name) => call('POST', '/groups', { name });
+        const dest = await make('llmlb');
+        const spare = await make('later');
+        const move = (group) => call('POST', '/sessions/' + id + '/move', { group, before: null });
+        const visit = async () => {
+          await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
+          await attached(page, id);
+        };
+        const headings = async (expected) => {
+          await page.waitForFunction((names) =>
+            JSON.stringify(Array.from(document.querySelectorAll('#tabs .tgroup .tgname'), (e) => e.textContent)) === JSON.stringify(names),
+          expected, { timeout: 8000 });
+        };
+        const menuMove = async (target) => {
+          await page.locator('#tabs .tab.active').click({ button: 'right' });
+          const done = page.waitForResponse((r) => new URL(r.url()).pathname === '/sessions/' + id + '/move');
+          await page.click('#tabmenu [data-item="into:' + target + '"]');
+          assertEq((await done).status(), 200, 'sidebar move');
+        };
+        await visit();
+        const documentBefore = await page.evaluateHandle(() => document);
+        const layout = async () => (await groups()).map((g) => [g.id, g.name, g.sessions]);
+        await headings(['General', 'llmlb', 'later']);
+        await move(dest.id);
+        await headings(['llmlb', 'later']);
+        assertEq(await layout(), [['default', 'General', []], [dest.id, 'llmlb', [id]], [spare.id, 'later', []]], 'API preserves names');
+        await move('default');
+        await headings(['General', 'later']);
+        await call('PATCH', '/groups/default', { name: 'Personal' });
+        // Reuse the old name. A surviving empty group would give two llmlb headings.
+        await page.click('#newgroup');
+        const input = page.locator('#tabs .tginput');
+        await input.fill('llmlb');
+        const named = page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname.startsWith('/groups/'));
+        await input.press('Enter');
+        const target = await (await named).json();
+        assertEq([target.name, target.sessions], ['llmlb', []], 'new empty group survives naming');
+        const other = await call('POST', '/api/sessions', { group: target.id });
+        await headings(['Personal', 'later', 'llmlb']);
+        await menuMove(target.id);
+        await headings(['later', 'llmlb']);
+        assertEq(await layout(), [['default', 'Personal', []], [spare.id, 'later', []], [target.id, 'llmlb', [other.id, id]]], 'sidebar preserves names and members');
+        await menuMove('default');
+        await headings(['Personal', 'later', 'llmlb']);
+        await call('DELETE', '/sessions/' + other.id);
+        await headings(['Personal', 'later']);
+        // Exiting the only shell in a group removes its heading too.
+        const temp = await make('short-lived');
+        const shell = await call('POST', '/api/sessions', { group: temp.id });
+        await headings(['Personal', 'later', 'short-lived']);
+        await page.locator('#tabs .tab[data-id="' + shell.id + '"]').click();
+        await attached(page, shell.id);
+        await page.click('#termwrap');
+        assert(await waitRows(page, (rows) => rows.some((line) => PROMPT_RE.test(line))), 'no prompt before exit');
+        await type(page, 'exit');
+        await attached(page, id);
+        await headings(['Personal', 'later']);
+        const expected = [['default', 'Personal', [id]], [spare.id, 'later', []]];
+        assertEq(await layout(), expected, 'only default and the initially empty group remain');
+        assert(await documentBefore.evaluate((doc) => doc === document), 'sidebar updated without reload');
+        await documentBefore.dispose();
+        const saved = await pollFor(() => readStore(s.dir), (st) =>
+          st.index?.groups?.length === 2 && st.index.groups[1].id === spare.id && st.sessions.length === 1 &&
+          st.store.past_sessions?.some((r) => r.id === shell.id), 10000);
+        assert(saved.ok, 'final layout saved');
+        const { dir, port } = s;
+        await page.goto('about:blank');
+        await stopServer(s, { keep: true });
+        s = await startServer({ dir, port, api: true });
+        await visit();
+        await headings(['Personal', 'later']);
+        assertEq(await layout(), expected, 'restored sidebar');
+      } finally {
+        await stopServer(s);
+      }
+    },
+  },
+  {
     id: 'U19', title: 'the page raised no script errors',
     async run({ pageErrors }) {
       assertEq(pageErrors, [], 'page errors');

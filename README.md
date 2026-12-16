@@ -124,9 +124,10 @@ directly. Humans can of course use it as a plain browser terminal too.
   group on its own), drag it to move the whole group, right-click it to
   name or colour it, to open a new session in it, or to delete it. Deleting
   a group closes no tab — its tabs go to the default group, which can be
-  renamed and recoloured but not deleted. A group stays when its last tab
-  is closed. **+** opens the new session in the group of the session on
-  show.
+  renamed and recoloured but not deleted. Other groups disappear when
+  their last tab moves out, closes or exits. An empty group you create
+  stays available until you use it or delete it. **+** opens a session
+  in the current group.
 - Each group remembers the session that was looked at last in it: opening
   a folded group, or going to a group with **Alt+Shift+↑** / **↓**, lands
   there. A folded group's heading says how many sessions it has, and how

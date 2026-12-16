@@ -4459,7 +4459,8 @@ function rowWithMove(sessions, groups, id, before, into) {
   const at = before === null ? target.sessions.length : target.sessions.indexOf(before);
   if (at < 0) return null;
   target.sessions.splice(at, 0, id);
-  return rowTidy(sessions, next);
+  // Mirror the server's 1 → 0 transition, including same-group reorders.
+  return rowTidy(sessions, next.filter((g) => g.id !== own.id || g.id === DEFAULT_GROUP_ID || g.sessions.length));
 }
 // … after the group `id` was moved to in front of the group `before`
 // (null: to the end).
@@ -9624,6 +9625,7 @@ async function refreshSessions() {
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
     if (groups) {
       groupList = groups;
+      groupRecent = groupRecent.filter((id) => groupById(id));
       groupsKnown = true;
       if (activePending) { const chosen = activePending; activePending = null; if (sessionList.some((s) => s.id === chosen)) noteActive(chosen); }
     }
