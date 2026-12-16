@@ -14,6 +14,7 @@ use uuid::Uuid;
 pub enum Error {
     Invalid,
     Conflict,
+    DuplicateName,
     Missing,
     Unavailable,
 }
@@ -51,6 +52,8 @@ pub struct Definition {
     pub id: String,
     pub name: String,
     pub launch_revision: String,
+    #[serde(default)]
+    launch_hash: Option<[u8; 32]>,
     pub program: Option<String>,
     pub args: Option<Vec<String>>,
     pub cwd: Option<String>,
@@ -67,6 +70,20 @@ fn canonical(name: &str) -> String {
 }
 
 impl Definition {
+    // These checksums never leave the protected file. The launch version
+    // visible to clients is independently random, even after a manual edit.
+    fn launch_hash(&self) -> [u8; 32] {
+        digest(
+            &serde_json::to_vec(&(
+                &self.program,
+                &self.args,
+                &self.unset,
+                self.variables().collect::<Vec<_>>(),
+            ))
+            .unwrap(),
+        )
+    }
+
     fn validate(&self) -> Result<(), Error> {
         if self.id.is_empty()
             || self.launch_revision.is_empty()
@@ -125,6 +142,8 @@ impl Definition {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
+    checksum: Option<[u8; 32]>,
     version: u32,
     revision: u64,
     profiles: Vec<Definition>,
@@ -142,8 +161,7 @@ struct Edit {
     args: Option<Vec<String>>,
     cwd: Option<String>,
     env: Vec<Input>,
-    #[serde(default)]
-    unset: Vec<String>,
+    unset: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +192,47 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 }
 
 impl Catalog {
+    // Called by the serving host only, never by a trial candidate.
     pub fn load(path: &Path) -> Result<Self, Error> {
+        Self::clean_temp(path)?;
+        let mut db = Self::read(path)?;
+        if db.fingerprint.is_some() {
+            let mut checked = db.data.clone();
+            let checksum = checked.checksum.take();
+            if checksum != Some(digest(&serde_json::to_vec(&checked).unwrap())) {
+                for p in &mut checked.profiles {
+                    if p.launch_hash != Some(p.launch_hash()) {
+                        p.launch_revision = Uuid::new_v4().to_string();
+                    }
+                }
+                db.publish(checked)?;
+            }
+        }
+        Ok(db)
+    }
+
+    fn clean_temp(path: &Path) -> Result<(), Error> {
+        let Some(dir) = path.parent() else {
+            return Ok(());
+        };
+        let prefix = format!(
+            "{}.tmp.",
+            path.file_stem().ok_or(Error::Invalid)?.to_string_lossy()
+        );
+        for entry in fs::read_dir(dir).map_err(|_| Error::Unavailable)? {
+            let entry = entry.map_err(|_| Error::Unavailable)?;
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+                continue;
+            };
+            if Uuid::parse_str(suffix).is_ok() && entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                fs::remove_file(entry.path()).map_err(|_| Error::Unavailable)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read(path: &Path) -> Result<Self, Error> {
         let (data, fingerprint) = match fs::read(path) {
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
@@ -182,6 +240,7 @@ impl Catalog {
             {
                 (
                     File {
+                        checksum: None,
                         version: 1,
                         revision: 0,
                         profiles: vec![],
@@ -194,13 +253,11 @@ impl Catalog {
             Ok(bytes) => {
                 let file: File = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
                 let mut ids = HashSet::new();
-                let mut names = HashSet::new();
                 if file.version != 1
                     || file.profiles.iter().any(|p| {
                         p.validate().is_err()
                             || file.deleted.contains_key(&p.id)
                             || !ids.insert(&p.id)
-                            || !names.insert(&p.name)
                     })
                 {
                     return Err(Error::Unavailable);
@@ -247,10 +304,11 @@ impl Catalog {
         };
         let id = edit.id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let name = edit.name.trim().to_owned();
-        if config.contains(&name.as_str())
-            || self.definitions().any(|p| p.id != id && p.name == name)
+        if old.is_none_or(|before| before.name != name)
+            && (config.contains(&name.as_str())
+                || self.definitions().any(|p| p.id != id && p.name == name))
         {
-            return Err(Error::Conflict);
+            return Err(Error::DuplicateName);
         }
         let mut env = vec![];
         for input in edit.env {
@@ -279,8 +337,11 @@ impl Catalog {
             id: id.clone(),
             name,
             launch_revision: Uuid::new_v4().to_string(),
+            launch_hash: None,
             env,
-            unset: edit.unset,
+            unset: edit
+                .unset
+                .unwrap_or_else(|| old.map(|p| p.unset.clone()).unwrap_or_default()),
             program: edit.program,
             args: edit.args,
             cwd: edit.cwd,
@@ -331,10 +392,16 @@ impl Catalog {
     }
 
     fn publish(&mut self, mut next: File) -> Result<(), Error> {
-        if Self::load(&self.path)?.fingerprint != self.fingerprint {
+        Self::clean_temp(&self.path)?;
+        if Self::read(&self.path)?.fingerprint != self.fingerprint {
             return Err(Error::Conflict);
         }
         next.revision = next.revision.checked_add(1).ok_or(Error::Unavailable)?;
+        for p in &mut next.profiles {
+            p.launch_hash = Some(p.launch_hash());
+        }
+        next.checksum = None;
+        next.checksum = Some(digest(&serde_json::to_vec(&next).unwrap()));
         let bytes = serde_json::to_vec(&next).map_err(|_| Error::Unavailable)?;
         let tmp = self.path.with_extension(format!("tmp.{}", Uuid::new_v4()));
         let mut opts = fs::OpenOptions::new();
@@ -384,15 +451,59 @@ mod tests {
             assert_eq!(db.reveal(&id, name), None);
         }
         assert_eq!(db.delete(&id, 0, true), Err(Error::Conflict));
-        db.delete(&id, 1, true).unwrap();
+        db.delete(&id, db.list()["revision"].as_u64().unwrap(), true)
+            .unwrap();
         let mut db = Catalog::load(&path).unwrap();
         assert_eq!(db.deleted_name(&id), Some("project"));
         assert!(db.get(&id).is_none());
         assert!(!fs::read_to_string(&path).unwrap().contains("marker"));
         let next = db
-            .edit(json!({"revision":2,"name":"project","env":[]}), &[])
+            .edit(
+                json!({"revision":db.list()["revision"],"name":"project","env":[]}),
+                &[],
+            )
             .unwrap();
         assert_ne!(next, id);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn external_edit_refreshes_versions_without_breaking_ids() {
+        let path = file();
+        let mut db = Catalog::load(&path).unwrap();
+        let id = db
+            .edit(
+                create(json!([{"name":"A","value":"v","mode":"private"}])),
+                &[],
+            )
+            .unwrap();
+        let other = db
+            .edit(
+                json!({"name":"other","revision":1,"env":[],"unset":["C"]}),
+                &[],
+            )
+            .unwrap();
+        let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        file["profiles"][0]["env"][0]["value"] = json!("new");
+        file["profiles"][1]["name"] = json!("project");
+        fs::write(&path, file.to_string()).unwrap();
+        let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+        fs::write(&tmp, "old").unwrap();
+        let mut changed = Catalog::load(&path).unwrap();
+        assert!(!tmp.exists());
+        assert_ne!(
+            changed.get(&id).unwrap().launch_revision,
+            db.get(&id).unwrap().launch_revision
+        );
+        assert_eq!(
+            changed.get(&other).unwrap().launch_revision,
+            db.get(&other).unwrap().launch_revision
+        );
+        assert_ne!(changed.list()["revision"], db.list()["revision"]);
+        let edit =
+            json!({"id":other,"name":"project","revision":changed.list()["revision"],"env":[]});
+        changed.edit(edit, &["project"]).unwrap();
+        assert_eq!(changed.get(&other).unwrap().unset, ["C"]);
         fs::remove_file(path).unwrap();
     }
 
@@ -403,7 +514,10 @@ mod tests {
         let input = create(
             json!([{"name":"KEY","value":"secret-marker","mode":"private"},{"name":"REGION","value":"public-marker","mode":"visible"}]),
         );
-        assert_eq!(db.edit(input.clone(), &["project"]), Err(Error::Conflict));
+        assert_eq!(
+            db.edit(input.clone(), &["project"]),
+            Err(Error::DuplicateName)
+        );
         let id = db.edit(input.clone(), &[]).unwrap();
         assert_eq!(db.edit(input, &[]), Err(Error::Conflict));
         let mut db = Catalog::load(&path).unwrap();

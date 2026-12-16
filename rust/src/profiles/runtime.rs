@@ -65,6 +65,8 @@ pub struct Binding {
     pub launch_revision: Option<String>,
     pub assignment: Value,
     pub profile_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_pending_reason: Option<String>,
 }
 impl Default for Binding {
     fn default() -> Self {
@@ -73,6 +75,7 @@ impl Default for Binding {
             launch_revision: None,
             assignment: Value::from(0),
             profile_pending: false,
+            profile_pending_reason: None,
         }
     }
 }
@@ -111,6 +114,7 @@ impl Binding {
             launch_revision,
             assignment,
             profile_pending: false,
+            profile_pending_reason: None,
         }
     }
     pub fn initial(launch: Option<&Launch>) -> Self {
@@ -139,6 +143,16 @@ pub fn resolve(
         Choice::Named(n) | Choice::Config(n) => config.iter().find(|p| &p.name == n),
         _ => None,
     };
+    if let (Choice::Named(n), Some(catalog)) = (request, db) {
+        if catalog
+            .definitions()
+            .filter(|p| &p.name == n)
+            .nth(1)
+            .is_some()
+        {
+            return None;
+        }
+    }
     let managed = db.and_then(|d| match request {
         Choice::Named(n) => d.definitions().find(|p| &p.name == n),
         Choice::Managed(id) => d.get(id),

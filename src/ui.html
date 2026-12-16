@@ -6722,7 +6722,7 @@ document.getElementById("histclose").onclick = () => {
   ime.focus({ preventScroll: true });
 };
 let ws = null;
-let inputSocket = null;
+let inputSocket = null, lastHello = null;
 let linkOn = null;        // last setStatus state: true on, false off, null busy
 let currentAlive = false; // the attached session's shell is still running
 function updateControlStates() {
@@ -7188,7 +7188,8 @@ function connect() {
           sessionId = msg.id;
           castSupported = msg.cast === true;
           inputSocket = sock;
-          ime.value = "";
+          if (!lastHello || lastHello.id !== msg.id || lastHello.assignment !== msg.assignment || msg.restored) ime.value = "";
+          lastHello = { id: msg.id, assignment: msg.assignment };
           loadProfiles();
           // (A session somebody asked for here is one they chose: its group remembers it.)
           if (newSessionWanted || activeToSay === msg.id) noteActive(msg.id);
@@ -9879,7 +9880,10 @@ const profileDlg = document.getElementById("profiledlg");
 let catalog = null, profileRead = 0;
 const managedRows = () => catalog?.profiles || [];
 function profileState(s) {
-  if (s.profile_pending) return "Start pending · profile unavailable";
+  if (s.profile_pending) {
+    const reason = {deleted:"profile deleted", missing:"definition missing", unreadable:"cannot read profiles.json", spawn_failed:"shell failed to start"};
+    return "Start pending · " + (reason[s.profile_pending_reason] || "profile unavailable");
+  }
   if (s.profile_ref?.source !== "managed") return "";
   const row = managedRows().find(r => r.id === s.profile_ref.key);
   return row ? row.name : catalog ? "Profile deleted · cannot restart" : "Profile unavailable";
@@ -9908,6 +9912,10 @@ async function profilePost(path, body) {
     method:"POST", headers:{"Content-Type":"application/json", ...(body.session ? operationHeaders(body.session) : {})},
     body:JSON.stringify(body), cache:"no-store"
   });
+  if (res.status === 409) {
+    const conflict = await res.json().catch(() => null);
+    if (conflict?.error === "duplicate_name") throw new Error("This profile name is already in use.");
+  }
   if (!res.ok) throw new Error(res.status === 409 ? "Conflict. Check ownership or reopen the list and review the latest settings." :
     "Request refused. Check the definition and server availability.");
   return res.json();
@@ -9928,15 +9936,19 @@ async function profileList(session) {
   const snapshot = catalog;
   if (!snapshot) profileNode("p", panel, "Managed profiles are unavailable. Check profiles.json and reopen this list.");
   const item = (name, choice) => profileButton(panel, name, async () => {
-    if (!confirm("Start " + session.name + " with " + name + "?")) return;
-    await profilePost("/start", { session:session.id, ...choice });
+    const request = {session:session.id, ...choice};
+    const target = await profilePost("/start", {...request, preview:true});
+    const before = session.profile || target.before?.key || "Default shell";
+    const folder = target.cwd === target.fallback ? target.cwd : target.cwd + "\nIf unavailable, use home: " + target.fallback;
+    if (!panel.isConnected || !confirm("Start " + session.name + "?\n" + before + " → " + (target.name || name) + "\nFolder: " + folder)) return;
+    await profilePost("/start", {...request, confirmed:target});
     profileDlg.close();
     refreshSessions();
   });
   if (session) item("Default shell", {profile_id:null});
   else if (snapshot) profileButton(panel, "New profile", () => profileEdit(snapshot));
   for (const p of managedRows()) {
-    if (session) { item(p.name, {profile_id:p.id}); continue; }
+    if (session) { item(p.name + " · " + p.id.slice(0,8), {profile_id:p.id}); continue; }
     const row = profileNode("div", panel);
     profileButton(row, p.name, () => profileEdit(snapshot, p));
     profileButton(row, "Delete", async () => {
@@ -10095,7 +10107,10 @@ function openProfMenu() {
   };
   item("Default shell", null, "pmdefault");
   for (const name of profileNames) item(name, catalog ? {profile_source:"config", profile:name} : {profile:name}, "");
-  for (const p of managedRows()) item(p.name, {profile_id:p.id}, "");
+  for (const p of managedRows()) {
+    const ambiguous = profileNames.includes(p.name) || managedRows().some(other => other.id !== p.id && other.name === p.name);
+    item(ambiguous ? p.name + " · " + p.id.slice(0,8) : p.name, {profile_id:p.id}, "");
+  }
   profMenu.hidden = false;
   newWithBtn.setAttribute("aria-expanded", "true");
   // Under the button, inside the window.

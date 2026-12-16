@@ -1206,7 +1206,10 @@ impl Core {
             let old = &self.sessions[index];
             let launch = old.binding.choice(old.profile.as_deref()).and_then(|p| self.resolve_profile(&p));
             if old.binding.managed_id().is_some() && launch.is_none() {
+                let reason = self.pending_reason(&old.binding);
                 self.sessions[index].binding.profile_pending = true;
+                self.sessions[index].binding.profile_pending_reason = Some(reason.into());
+                self.audit(&id,"server",&format!("profile: start pending ({reason})"));
                 continue;
             }
             let worker = self.spawn_shell(&id, &cwd, launch.as_ref()).or_else(|_| self.spawn_shell(&id, &self.cfg.home, launch.as_ref()));
@@ -1239,6 +1242,10 @@ impl Core {
                     session.broadcast(&Outbound::Binary(suffix));
                 }
                 Err(e) => {
+                    if session.binding.managed_id().is_some() {
+                        session.binding.profile_pending = true;
+                        session.binding.profile_pending_reason = Some("spawn_failed".into());
+                    }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
                     eprintln!("{line}");
                     self.audit("server", "server", &line);
@@ -1468,6 +1475,7 @@ impl Core {
         if !self.guard.accepts_work() {
             return Err(UPDATING_REFUSAL.to_string());
         }
+        if new.restored.is_none() && new.profile.is_some() { self.reload_catalog(); }
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let should_start = new.restored.as_ref().is_none_or(|r| r.was_alive);
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
@@ -1572,6 +1580,11 @@ impl Core {
             None => Binding::initial(shell),
         };
         binding.profile_pending = should_start && pty.is_none() && binding.managed_id().is_some();
+        if binding.profile_pending {
+            let reason = self.pending_reason(&binding);
+            binding.profile_pending_reason = Some(reason.into());
+            self.audit(&id,"server",&format!("profile: start pending ({reason})"));
+        }
         let mut session = Session {
             binding,
             id,
@@ -1589,7 +1602,10 @@ impl Core {
             // (Numbered apart from every number an earlier run of the
             // server gave out: the history that is restored still names those.)
             images: Images::numbered_apart(),
-            profile: profile.map(|p| p.name.clone()),
+            profile: profile.map(|p| p.name.clone()).or_else(|| match &new.profile {
+                Some(Choice::Managed(id)) => self.catalog.as_ref()?.deleted_name(id).map(str::to_owned),
+                _ => None,
+            }),
             pinned: false,
             color: None,
             group: String::new(),

@@ -1005,9 +1005,11 @@ const UI_CHECKS = [
         await page.locator('#tabs .tab.active .tprofile').filter({hasText:'pending'}).waitFor();
         await page.locator('#tabs .tab.active').click({button:'right'});
         await page.click('#tabmenu [data-item="start"]');
-        page.once('dialog', dialog => dialog.accept());
+        let confirmation;
+        page.once('dialog', dialog => { confirmation = dialog.message(); return dialog.accept(); });
         await d.getByText('Default shell', {exact:true}).click();
         await page.waitForFunction(id => sessionList.some(t => t.id === id && t.alive && t.assignment !== 0 && !t.profile_ref), managed);
+        assert(confirmation.includes('Sandbox → Default shell') && confirmation.includes('Folder: '), 'start preview');
       } finally { await stopServer(s); }
     },
   },
