@@ -205,9 +205,24 @@ pub fn commit(install: &Path, expected: &Selection, candidate: Slot) -> Result<C
     swap(install, expected, &new)
 }
 
-/// The manual rollback (FR-42): the record's two entries change places,
+/// BT-011 FR-18. Earlier builds do not advertise profile support, so never
+/// infer compatibility from the release number. Compare again inside swap.
+pub(super) fn manual_rollback(
+    install: &Path, expected: &Selection, affected: usize, consent: impl FnOnce(&str) -> bool,
+) -> Result<Option<Committed>, CommitError> {
+    let Some(new) = expected.rolled_back() else { return Ok(None) };
+    let warning = format!(
+        "{affected} affected sessions (including Past). A version without profile support may start the default shell. \
+         Saving there may lose profile assignments and their numbers. Even after upgrading again, \
+         assignment may reset to 0 and stale requests with the number omitted may succeed."
+    );
+    if !consent(&warning) { return Ok(None); }
+    swap(install, expected, &new).map(Some)
+}
+
+/// Automatic installation recovery only. The record's two entries change places,
 /// once. `Ok(None)`: there is no previous version to go back to.
-pub fn roll_back(install: &Path) -> Result<Option<Committed>, CommitError> {
+pub(crate) fn roll_back(install: &Path) -> Result<Option<Committed>, CommitError> {
     let current = selection::read(install).map_err(CommitError::Read)?;
     match current.rolled_back() {
         Some(new) => swap(install, &current, &new).map(Some),
@@ -421,6 +436,23 @@ mod tests {
         assert_eq!(won.len(), 1, "{results:?}");
         assert!(results.iter().any(|r| matches!(r, Err(CommitError::Changed { .. } | CommitError::Busy))), "{results:?}");
         assert_eq!(selection::read(&install.0).unwrap(), won[0].selection);
+    }
+
+    #[test]
+    fn manual_profile_rollback_requires_consent_before_swap() {
+        let install = Install::new();
+        let before = selection::read(&install.0).unwrap();
+        let dir = &install.0;
+        for answer in [false, true] {
+            let result = manual_rollback(dir, &before, 3, |warning| {
+                assert!(warning.contains("3 affected") && warning.contains("default shell"));
+                assert!(warning.contains("assignment") && warning.contains("0") && warning.contains("omitted"));
+                assert_eq!(selection::read(dir).unwrap(), before);
+                answer
+            }).unwrap();
+            assert_eq!(result.is_some(), answer);
+            assert_eq!(selection::read(dir).unwrap(), if answer { before.rolled_back().unwrap() } else { before.clone() });
+        }
     }
 
     /// FR-42.

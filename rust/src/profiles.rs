@@ -320,6 +320,16 @@ impl Catalog {
         self.publish(next)
     }
 
+    pub fn prune_deleted(&mut self, referenced: impl Fn(&str) -> bool) -> Result<bool, Error> {
+        if self.data.deleted.keys().all(|id| referenced(id)) {
+            return Ok(false);
+        }
+        let mut next = self.data.clone();
+        next.deleted.retain(|id, _| referenced(id));
+        self.publish(next)?;
+        Ok(true)
+    }
+
     fn publish(&mut self, mut next: File) -> Result<(), Error> {
         if Self::load(&self.path)?.fingerprint != self.fingerprint {
             return Err(Error::Conflict);

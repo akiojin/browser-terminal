@@ -32,6 +32,32 @@ impl Core {
         )
     }
 
+    pub(super) fn prune_deleted_profiles(&mut self) {
+        let Some(db) = self.catalog.as_mut() else {
+            return;
+        };
+        let retained = |id: &str| {
+            self.sessions
+                .iter()
+                .any(|s| s.binding.managed_id() == Some(id))
+                || self
+                    .past
+                    .iter()
+                    .any(|s| s.binding.as_ref().and_then(Binding::managed_id) == Some(id))
+        };
+        match db.prune_deleted(retained) {
+            Ok(true) => {
+                self.broadcast_all(&Outbound::Text(r#"{"type":"profiles_changed"}"#.into()))
+            }
+            Ok(false) => {}
+            Err(_) => self.audit(
+                "server",
+                "server",
+                "could not remove unused profile references",
+            ),
+        }
+    }
+
     fn counts(&self, id: &str) -> [usize; 3] {
         let mut counts = [0; 3];
         for s in &self.sessions {

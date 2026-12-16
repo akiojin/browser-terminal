@@ -578,6 +578,47 @@ async function transcript(s, id, since) {
 
 const API_CHECKS = [
   {
+    id: 'A278', title: 'BT-011: environment isolation, explicit unset and guarded nested starts',
+    async run() {
+      const { spawnSync } = require('child_process');
+      const { RUST_EXE } = require('./lib');
+      const path = require('path');
+      const s = await startServer({ api: true });
+      const post = (p, body) => request(s, 'POST', p, { body });
+      try {
+        const managed = [];
+        for (const [i,name] of ['one','two'].entries()) {
+          const env = [{ name:'BT_PROFILE_ONLY', mode:'private', value:'x'.repeat(i+1) }];
+          if (!i) env.push({ name:'NO_COLOR', mode:'private', value:'x' });
+          const p = await (await post('/profiles', { name, revision:i, env, unset:['BT_CONF_DIR'] })).json();
+          managed.push(p.id);
+        }
+        const sockets = await Promise.all([...managed, null].map(id => wsOpen(s, id ? {session:'new',profile_id:id} : {session:'new'})));
+        await Promise.all(sockets.map(async (socket,i) => {
+          assert(await socket.waitFor(c => c.hello()), 'session attached');
+          const expected = i === 2 ? 0 : i+1;
+          const check = POSIX
+            ? 'test "${#BT_PROFILE_ONLY}" = ' + expected + ' && test "${#NO_COLOR}" = ' + Number(!i) + ' && test ' + (i === 2 ? '-n' : '-z') + ' "$BT_CONF_DIR" && echo IS"OLATED"'
+            : 'if ($env:BT_PROFILE_ONLY.Length -eq ' + expected + ' -and $env:NO_COLOR.Length -eq ' + Number(!i) + ' -and [bool]$env:BT_CONF_DIR -eq $' + (i === 2) + ') { echo (\'IS\'+\'OLATED\') }';
+          socket.input(check + '\r');
+          assert(await socket.waitFor(c => c.plain().includes('ISOLATED')), 'child environment ' + i);
+          socket.close();
+        }));
+        const blocked = path.join(s.dir, 'blocked');
+        const env = {...process.env, BROWSER_TERMINAL_MANAGED:'1', BT_NO_TRAY:'1'};
+        for (const args of [['install','--dir',blocked,'--no-start','--no-autostart','--yes'], ['--config',path.join(blocked,'config.toml')]]) {
+          const out = spawnSync(RUST_EXE, args, {env,encoding:'utf8',timeout:5000,windowsHide:true});
+          assert(out.status !== 0 && out.stderr.includes('unassigned session'), 'nested start refused');
+          assert(!fs.existsSync(blocked), 'no launch files created');
+        }
+        const status = spawnSync(RUST_EXE, ['update','status','--config',path.join(s.dir,'config.toml')], {env,timeout:10000,windowsHide:true});
+        assertEq(status.status,0,'resident update request still available');
+        const bad = await wsOpen(s,{session:'new',profile:'one',profile_id:managed[0]});
+        assert(await bad.waitFor(c => c.closed) && !bad.hello(), 'invalid WS selection');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
     id: 'A277', title: 'BT-011: masked editing, injection, rotation, held restore and explicit recovery',
     async run() {
       let s = await startServer({ api: true });

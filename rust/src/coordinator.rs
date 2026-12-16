@@ -1290,6 +1290,7 @@ impl Core {
         }
         // Retention is evaluated when the store is saved (BT-003 FR-27).
         self.expire_past(chrono::Utc::now());
+        self.prune_deleted_profiles();
         if self.cfg.store.is_none() {
             return;
         }
@@ -1625,7 +1626,7 @@ impl Core {
             session.adopt = restored.adopt.map(Arc::new);
             let mut sb = restored.scrollback;
             let stored = sb.len();
-            let suffix = (restored.marker)(&sb);
+            let suffix = if session.binding.profile_pending { Vec::new() } else { (restored.marker)(&sb) };
             sb.reserve_exact(suffix.len());
             sb.extend_from_slice(&suffix);
             // (The marker is its end: nothing of it has to be read to
@@ -2772,6 +2773,7 @@ impl Core {
             }
         }
         self.restore_executed = true;
+        if !self.saves_blocked && self.cfg.store.is_some() { self.prune_deleted_profiles(); }
         stages::startup_at("restored");
         stages::startup_done();
         // Past sessions that outlived their retention while the server was
@@ -6532,6 +6534,75 @@ mod tests {
         assert!(rig.list().iter().all(|s| rig.core.session_mut(&s.id).unwrap().untouched));
         rig.core.ws_input(&id, client, cast(&b, Json::from("changed")));
         for i in 0..2 { assert_eq!(rig.ops(i, 1), [PtyOp::Write(b"ok".to_vec())]); }
+    }
+
+    #[test]
+    fn deleted_profile_retains_only_referenced_names_and_never_rebinds_by_name() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let path = p.dir.join("profiles.json");
+        rig.core.cfg.profiles_path = Some(path.clone());
+        let edit = |revision| serde_json::json!({"revision":revision,"name":"project",
+            "env":[{"name":"TEST","mode":"private","value":"old-marker"}]});
+        let id = rig.core.manage("/profiles",edit(0),None).unwrap()["id"].clone();
+        let mut make = || rig.core.create(None,Some("project".into()),None).unwrap().id;
+        let (live, stopped, past) = (make(), make(), make());
+        rig.core.session_mut(&stopped).unwrap().alive = false;
+        let acquire = Action::Acquire { owner:"agent".into(),api:true };
+        let Ok(Outcome::Key(key, _)) = rig.core.act(&past, None, acquire) else { panic!("lock") };
+        rig.core.act(&past,Some(&key),Action::Close(false)).unwrap();
+        let delete = serde_json::json!({"id":id,"revision":1,"counts":[1,1,1]});
+        rig.core.manage("/profiles/delete",delete,None).unwrap();
+        assert!(rig.core.session_mut(&live).unwrap().alive);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("old-marker"));
+        assert_ne!(rig.core.manage("/profiles",edit(2),None).unwrap()["id"],id);
+        assert!(rig.core.reopen(&past).is_err());
+        assert!(rig.core.past.iter().any(|s| s.id==past && s.lock.is_some()));
+        rig.core.destroy(&live);
+        rig.core.destroy(&stopped);
+        let name = || Catalog::load(&path).unwrap().deleted_name(id.as_str().unwrap()).map(str::to_owned);
+        assert_eq!(name().as_deref(),Some("project"));
+        assert!(rig.core.delete_past(&past));
+        assert_eq!(name(),None);
+    }
+
+    #[test]
+    fn profile_handover_reads_committed_values_even_without_a_session_store() {
+        let p = Persisted::new();
+        let path = p.dir.join("profiles.json");
+        let mut old = p.rig();
+        old.core.cfg.profiles_path = Some(path.clone());
+        old.core.execute_startup_restore(Some(store::read_store(&p.store())));
+        let mut candidate = rig();
+        candidate.core.cfg.profiles_path = Some(path.clone());
+        let mut broken = rig();
+        broken.core.cfg.profiles_path = Some(path.clone());
+        let edit = |revision, id, value| serde_json::json!({"revision":revision,"id":id,"name":"project",
+            "env":[{"name":"TEST","value":value,"mode":"private"}],"unset":["INHERITED"]});
+        let id = old.core.manage("/profiles",edit(0,Json::Null,"first"),None).unwrap()["id"].clone();
+        let session = old.core.create(None,Some("project".into()),None).unwrap().id;
+        old.core.manage("/profiles",edit(1,id.clone(),"second"),None).unwrap();
+        p.disk.flush();
+        candidate.core.execute_startup_restore(None);
+        candidate.core.create(None,Some("project".into()),None).unwrap();
+        candidate.core.create(None,None,None).unwrap();
+        let spawns = candidate.backend.spawns.lock().unwrap();
+        assert!(spawns[0].spec.env.iter().any(|(k,v)| k=="TEST" && v=="second"));
+        assert_eq!(spawns[0].spec.unset, ["INHERITED"]);
+        assert!(spawns[1].spec.env.iter().all(|(k,_)| k!="TEST" && k!=runtime::MARKER));
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"broken").unwrap();
+        broken.core.execute_startup_restore(None);
+        assert!(broken.core.create(None,Some("project".into()),None).is_err());
+        assert!(broken.core.create(None,Some("alt".into()),None).is_ok());
+        let mut held = p.rig();
+        held.core.cfg.profiles_path = Some(path.clone());
+        held.core.execute_startup_restore(Some(store::read_store(&p.store())));
+        assert!(held.list()[0].binding.profile_pending);
+        assert!(held.backend.spawns.lock().unwrap().is_empty());
+        std::fs::write(&path, good).unwrap();
+        held.core.manage("/profiles/start", serde_json::json!({"session":session,"profile_id":id}),None).unwrap();
+        assert!(held.list()[0].alive && held.list()[0].binding.assignment != 0);
     }
 
     #[test]

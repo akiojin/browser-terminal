@@ -98,6 +98,9 @@ fn main() {
         f.write_all(format!("{} {}\n", std::process::id(), session).as_bytes()).unwrap();
     }
     println!("stub shell for {session}");
+    if std::env::var("BT_PROFILE_TEST").as_deref() == Ok("second") {
+        println!("profile match");
+    }
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim() == "spawn" {
@@ -1185,6 +1188,52 @@ fn two_updates_in_a_row_keep_the_tabs_open() {
 /// Issue #129: open tabs are no reason not to apply. `update apply`, with
 /// tabs open and no ticket, applies — and the tabs are open tabs after it.
 #[test]
+fn profile_rotation_across_real_handover_and_manual_rollback() {
+    let world = World::new();
+    let mut host = world.start_host(&[]);
+    world.wait_serving(OLD);
+    let profile = world.post("/profiles", json!({"revision":0,"name":"project","env":[
+        {"name":"BT_PROFILE_TEST","mode":"private","value":"first"}
+    ]})).json().unwrap();
+    let create = || world.post("/api/sessions", json!({"profile_id":profile["id"]})).json().unwrap();
+    let first = create();
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(first["assignment"], 0);
+    assert_eq!(world.post("/profiles", json!({"revision":1,"id":profile["id"],"name":"project","env":[
+        {"name":"BT_PROFILE_TEST","mode":"private","value":"second"}
+    ]})).status, 200);
+    assert_eq!(world.get("/sessions").json().unwrap()[0]["assignment"], 0);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    assert!(world.cli(&["apply", "--now"], &[]).status.success());
+    let pid = world.wait_serving("0.5.1");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+    let restored = &world.get("/sessions").json().unwrap()[0];
+    assert_eq!(restored["id"], id);
+    assert!(restored["assignment"].is_string());
+    assert_eq!(world.exec_line(id,"stale").status,409);
+    let second = create();
+    for session in [id, second["id"].as_str().unwrap()] {
+        wait_for("new profile in child", Duration::from_secs(20), || world.transcript(session).contains("profile match"));
+    }
+    wait_for("both bindings saved", Duration::from_secs(20), || {
+        let reading = browser_terminal::store::read_store(&world.config_dir.join("sessions.json"));
+        reading.bindings.len() == 2
+    });
+    kill_product(pid);
+    world.wait_nobody_answers();
+    let refusal = world.cli(&["rollback"], &[]);
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stdout).contains("2 affected"), "{refusal:?}");
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    let mut child = Command::new(layout::product_path(&world.install, Slot::B))
+        .args(["update","rollback","--config"]).arg(&world.config)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"ROLLBACK\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(world.selection(), (Slot::A, Some(Slot::B)));
+}
+
+#[test]
 fn an_update_is_applied_with_tabs_open_and_without_a_ticket() {
     let world = World::new();
     let (mut host, before) = world.host_with_two_tabs(&[]);
@@ -1809,6 +1858,8 @@ fn a_candidate_on_trial_changes_nothing_and_starts_no_shell() {
         ("GET", "/sessions".to_string()),
         ("GET", "/past-sessions".to_string()),
         ("GET", "/".to_string()),
+        ("GET", "/profiles/manage".to_string()),
+        ("POST", "/profiles".to_string()),
         ("GET", "/api/sessions".to_string()),
         ("POST", "/api/sessions".to_string()),
         ("POST", "/api/exec".to_string()),

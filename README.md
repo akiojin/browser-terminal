@@ -251,6 +251,8 @@ The config file is `config.toml` in the config directory:
 The launcher (`bt`, `btw.exe`), the install layout with its two slots, and
 the self-update are described in [rust/README.md](rust/README.md).
 
+For a manual rollback, stop the installed host and run `browser-terminal update rollback` with the same config. Review the affected session count before typing `ROLLBACK`. Older versions may start the default shell. Saving there can drop assignments and reset numbers to 0 even after upgrading again, allowing stale commands that omit the number.
+
 ## Configuration
 
 ```toml
