@@ -364,6 +364,32 @@ curl "http://127.0.0.1:17337/api/commands?session=<id>&since=<n>" \
 #     "commands":[{"n":7,"state":"done","exit":0,"command":"cargo test","output":"…","truncated":false}]}
 ```
 
+### Session locks
+
+Locks help people and agents sharing a server avoid accidental changes.
+Everyone with access can still view output and move tabs between groups.
+Right-click a tab and choose **Lock session…** to name the owner. Use a
+separate owner for each agent conversation. **Take over…** shows the ID,
+name, current owner and last operation. Only the person using the page
+should confirm a takeover and give a reason. The old key stops working
+immediately. **Release lock…** removes the lock. There is no timeout.
+
+For an agent, send `POST /api/sessions/<id>/lock` with `{"owner":"line A"}`
+and your normal bearer token. Keep the returned `key` private. Send it in
+the `X-BT-Operation-Key` header to rename, close, kill, reopen or delete a
+locked session. Release it with `DELETE /api/sessions/<id>/lock` and the
+same header. A 409 with `code: locked` means stop and report the conflict.
+Agents must never use the page to take over or automatically reacquire a lock.
+
+The server saves a hash of the key with the session. The page holds its key
+in memory only, so after a reload use the confirmation dialog to take over.
+Closing a locked tab keeps its protected history even if unused. Protected
+history does not expire. Reopening carries the key to the new session ID.
+An explicit kill discards the session. Lock changes and refusals are audited.
+
+This stage protects destructive operations. Server enforcement for terminal
+input follows in the next stage.
+
 ### Shell integration (OSC 133)
 
 A shell that marks its prompts and commands with OSC 133 gets two things: the page marks each prompt's row and `Ctrl+Shift+Up` / `Ctrl+Shift+Down` scroll from prompt to prompt, and `/api/commands` tells an agent when a command it sent has ended and with which exit code (`state` is `typing`, `running` or `done`; poll with `since`). `integrated` is `false` until the shell has said a mark. The product does not touch your shell's configuration; these are examples to put in it:

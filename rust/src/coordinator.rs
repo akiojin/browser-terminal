@@ -41,6 +41,7 @@ use crate::store::{self, PastRecord, StoreReading};
 use crate::tabs::{self, Group, Layout};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
+use crate::session_lock::{Action, Denied, Lock, Outcome};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -281,6 +282,8 @@ pub struct SessionInfo {
     pub name: String,
     pub user_name: Option<String>,
     pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock: Option<crate::session_lock::Info>,
     pub created_at: String,
     pub alive: bool,
     pub cwd: String,
@@ -312,6 +315,8 @@ pub struct PastInfo {
     pub user_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock: Option<crate::session_lock::Info>,
     pub created_at: String,
     pub last_active_at: Option<String>,
     pub closed_at: String,
@@ -546,19 +551,10 @@ pub enum Command {
     Resize { session: String, cols: u16, rows: u16 },
     List { reply: oneshot::Sender<Vec<SessionInfo>> },
     PageList { reply: oneshot::Sender<Option<Vec<SessionInfo>>> },
-    Kill { id: String, reply: oneshot::Sender<bool> },
-    /// Close a tab: end the shell and keep the session as a past session.
-    Close { id: String, reply: oneshot::Sender<bool> },
-    /// Whether a program runs in the session; `None`: no such session.
-    Running { id: String, reply: oneshot::Sender<Option<bool>> },
+    Act { id: String, key: Option<String>, action: Action, reply: oneshot::Sender<Result<Outcome, Denied>> },
     ListPast { reply: oneshot::Sender<PastList> },
     /// What the preview of a past session is made of.
     PastPreview { id: String, reply: oneshot::Sender<Option<crate::preview::Source>> },
-    /// Reopen a past session as a new tab with a fresh shell.
-    Reopen { id: String, reply: oneshot::Sender<Result<SessionInfo, ReopenError>> },
-    /// Remove a past session for good.
-    DeletePast { id: String, reply: oneshot::Sender<bool> },
-    Rename { id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>, reply: oneshot::Sender<Result<SessionInfo, MoveError>> },
     /// Pin a tab or unpin it; give it a colour of its own or take it away (`None`: as it is).
     MarkTab { id: String, pinned: Option<bool>, color: Option<Option<String>>, reply: oneshot::Sender<Result<SessionInfo, MoveError>> },
     /// Move a tab to in front of another one (`None`: to the end).
@@ -634,6 +630,7 @@ struct Session {
     name: String,
     user_name: Option<String>,
     subtitle: Option<String>,
+    lock: Option<Lock>,
     created_at: String,
     alive: bool,
     pty: Option<PtyWorker>,
@@ -778,6 +775,7 @@ impl Session {
             name: self.name.clone(),
             user_name: self.user_name.clone(),
             subtitle: self.subtitle.clone(),
+            lock: self.lock.clone(),
             cwd: self.cwd.clone(),
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
@@ -802,6 +800,7 @@ impl Session {
             name: self.name.clone(),
             user_name: self.user_name.clone(),
             subtitle: self.subtitle.clone(),
+            lock: self.lock.as_ref().map(|l| l.info.clone()),
             created_at: self.created_at.clone(),
             alive: self.alive,
             cwd: self.cwd.clone(),
@@ -916,6 +915,7 @@ struct NewSession {
     id: Option<String>,
     user_name: Option<String>,
     subtitle: Option<String>,
+    lock: Option<Lock>,
     cwd: Option<String>,
     /// The id of the session whose directory it starts in (BT-003 FR-73).
     cwd_of: Option<String>,
@@ -1532,6 +1532,7 @@ impl Core {
             name,
             user_name: new.user_name,
             subtitle: new.subtitle.as_deref().and_then(sanitize_user_name),
+            lock: new.lock,
             created_at: new.created_at.unwrap_or_else(now_rfc3339),
             alive: pty.is_some(),
             pty,
@@ -1981,6 +1982,94 @@ impl Core {
         session
     }
 
+    // The lock decision and the mutation run in one coordinator turn.
+    fn act(&mut self, id: &str, key: Option<&str>, action: Action) -> Result<Outcome, Denied> {
+        if !self.guard.accepts_work() {
+            return Err(Denied::Updating);
+        }
+        let live = self.sessions.iter().position(|s| s.id == id);
+        let past = if live.is_none() { self.past.iter().position(|s| s.id == id) } else { None };
+        let current = if let Some(at) = live {
+            if matches!(action, Action::DeletePast | Action::Reopen) { return Err(Denied::Missing); }
+            self.sessions[at].lock.as_ref()
+        } else if let Some(at) = past {
+            if !matches!(action, Action::DeletePast | Action::Reopen | Action::Release { .. } | Action::Takeover { .. }) {
+                return Err(Denied::Missing);
+            }
+            self.past[at].lock.as_ref()
+        } else {
+            return Err(Denied::Missing);
+        };
+        let via = match action {
+            Action::Acquire { api: true, .. } | Action::Release { api: true } => "api",
+            Action::Acquire { .. } | Action::Release { .. } | Action::Takeover { .. } => "ui",
+            _ => "http",
+        };
+        let allowed = match &action {
+            Action::Acquire { .. } => current.is_none() && key.is_none(),
+            Action::Takeover { revision, .. } => current.is_some_and(|l| l.info.revision == *revision),
+            Action::Release { .. } => current.is_some_and(|l| l.accepts(key)),
+            _ => current.map_or(key.is_none(), |l| l.accepts(key)),
+        };
+        let label = action.label();
+        if !allowed {
+            self.audit(id, via, &format!("lock denied {label}"));
+            return Err(Denied::Locked);
+        }
+        let lock_change = matches!(action, Action::Acquire { .. } | Action::Takeover { .. } | Action::Release { .. });
+        if lock_change {
+            let old = current.map(|l| l.info.owner.as_str());
+            let reason = match &action { Action::Takeover { reason, .. } => reason.as_str(), _ => "" };
+            let (lock, outcome) = match &action {
+                Action::Acquire { owner, .. } | Action::Takeover { owner, .. } => {
+                    let (lock, key) = Lock::issue(owner.clone());
+                    let revision = lock.info.revision.clone();
+                    (Some(lock), Outcome::Key(key, revision))
+                }
+                _ => (None, Outcome::Done),
+            };
+            let new = lock.as_ref().map(|l| l.info.owner.as_str());
+            self.audit(id, via, &format!("lock {label} old={old:?} new={new:?} reason={reason:?}"));
+            if let Some(at) = live {
+                self.sessions[at].lock = lock;
+            } else if let Some(at) = past {
+                Arc::make_mut(&mut self.past[at]).lock = lock;
+            }
+            self.persist_now();
+            self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
+            return Ok(outcome);
+        }
+        if matches!(action, Action::Kill(true) | Action::Close(true)) {
+            let parents = crate::update::process::Parents::now();
+            if self.running_in(id, &|pid| parents.has(pid)) == Some(true) {
+                return Err(Denied::Running);
+            }
+        }
+        if let Some(lock) = live.and_then(|at| self.sessions[at].lock.as_mut()) {
+            lock.info.last_operation_at = now_rfc3339();
+        }
+        match action {
+            Action::Kill(_) => { self.destroy(id); }
+            Action::Close(_) => {
+                if self.sessions.iter().any(|s| s.id == id && s.untouched) {
+                    let parents = crate::update::process::Parents::now();
+                    self.keep_if_running(id, &|pid| parents.has(pid));
+                }
+                self.close(id);
+            }
+            Action::DeletePast => { self.delete_past(id); }
+            Action::Reopen => return self.reopen(id).map(Outcome::Info).map_err(|e| match e {
+                ReopenError::NoSuchSession => Denied::Missing,
+                ReopenError::Updating => Denied::Updating,
+                ReopenError::Shell(message) => Denied::Shell(message),
+            }),
+            Action::Rename { name, subtitle } => return self.edit_labels(id, name, subtitle)
+                .map(Outcome::Info).map_err(|_| Denied::Missing),
+            _ => unreachable!("ownership change already handled"),
+        }
+        Ok(Outcome::Done)
+    }
+
     /// Remove a session, close its clients and kill its shell.
     fn destroy(&mut self, id: &str) -> bool {
         if !self.guard.accepts_work() {
@@ -2047,7 +2136,7 @@ impl Core {
         let said = session.scrollback.base() + session.scrollback.len();
         #[cfg(test)]
         let said = if self.keep_untouched { usize::MAX } else { said };
-        if by == ClosedBy::Tab && session.untouched && said <= UNTOUCHED_KEPT_FROM {
+        if by == ClosedBy::Tab && session.lock.is_none() && session.untouched && said <= UNTOUCHED_KEPT_FROM {
             self.audit(&session.name, "server", &format!("tab closed: nothing was typed, not kept as a past session ({})", session.id));
             // At once: it must not be a tab again after a restart.
             self.persist_now();
@@ -2079,6 +2168,7 @@ impl Core {
             name: session.name.clone(),
             user_name: session.user_name.clone(),
             subtitle: session.subtitle.clone(),
+            lock: session.lock.clone(),
             cwd: session.cwd.clone(),
             created_at: session.created_at.clone(),
             last_active_at: session.last_active.map(rfc3339),
@@ -2110,11 +2200,11 @@ impl Core {
     /// `now` (BT-003 FR-27). This discards kept history without the user
     /// asking, so each one is named in the audit log. Returns how many.
     fn expire_past(&mut self, now: chrono::DateTime<chrono::Utc>) -> usize {
-        if !self.past.iter().any(|p| past_expired(&p.closed_at, now)) {
+        if !self.past.iter().any(|p| p.lock.is_none() && past_expired(&p.closed_at, now)) {
             return 0;
         }
         let (expired, kept): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.past).into_iter().partition(|p| past_expired(&p.closed_at, now));
+            std::mem::take(&mut self.past).into_iter().partition(|p| p.lock.is_none() && past_expired(&p.closed_at, now));
         self.past = kept;
         for dropped in &expired {
             self.past_seq.remove(&dropped.id);
@@ -2159,6 +2249,7 @@ impl Core {
                 name: p.name.clone(),
                 user_name: p.user_name.clone(),
                 subtitle: p.subtitle.clone(),
+                lock: p.lock.as_ref().map(|l| l.info.clone()),
                 created_at: p.created_at.clone(),
                 last_active_at: p.last_active_at.clone(),
                 closed_at: p.closed_at.clone(),
@@ -2217,12 +2308,15 @@ impl Core {
             }
             _ => (None, None),
         };
+        let mut lock = record.lock.clone();
+        if let Some(lock) = &mut lock { lock.info.last_operation_at = now_rfc3339(); }
         let new = NewSession {
             profile: record.profile.clone(),
             name: Some(record.name.clone()),
             id: None,
             user_name: record.user_name.clone(),
             subtitle: record.subtitle.clone(),
+            lock,
             cwd: text(&record.cwd),
             cwd_of: None,
             group: None,
@@ -2615,7 +2709,7 @@ impl Core {
         // The past sessions first: a label one of them holds must not be
         // generated for a new session (reopening gives it back), and its
         // id must not be issued again.
-        for StoredPast { id, name, user_name, subtitle, cwd, created_at, last_active_at, closed_at, scrollback, on_disk } in plan.past {
+        for StoredPast { id, name, user_name, subtitle, lock, cwd, created_at, last_active_at, closed_at, scrollback, on_disk } in plan.past {
             if self.past.iter().any(|p| p.id == id) || plan.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
@@ -2628,6 +2722,7 @@ impl Core {
                 name,
                 user_name,
                 subtitle,
+                lock,
                 cwd: cwd.unwrap_or_default(),
                 created_at: created_at.unwrap_or_default(),
                 last_active_at,
@@ -2643,7 +2738,7 @@ impl Core {
             }));
         }
         let mut restored = 0;
-        for (at, StoredSession { id, name, user_name, subtitle, cwd, created_at, alive, scrollback }) in plan.sessions.into_iter().enumerate() {
+        for (at, StoredSession { id, name, user_name, subtitle, lock, cwd, created_at, alive, scrollback }) in plan.sessions.into_iter().enumerate() {
             if self.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
@@ -2654,6 +2749,7 @@ impl Core {
                 id: Some(id),
                 user_name,
                 subtitle,
+                lock,
                 cwd,
                 cwd_of: None,
                 group: None,
@@ -2723,35 +2819,14 @@ impl Core {
             Command::List { reply } => {
                 let _ = reply.send(self.list());
             }
-            Command::Kill { id, reply } => {
-                let _ = reply.send(self.destroy(&id));
-            }
-            Command::Close { id, reply } => {
-                // (The processes are looked at only for a session nothing was typed into.)
-                if self.sessions.iter().any(|s| s.id == id && s.untouched) {
-                    let parents = crate::update::process::Parents::now();
-                    self.keep_if_running(&id, &|pid| parents.has(pid));
-                }
-                let _ = reply.send(self.close(&id));
-            }
-            Command::Running { id, reply } => {
-                let parents = crate::update::process::Parents::now();
-                let _ = reply.send(self.running_in(&id, &|pid| parents.has(pid)));
+            Command::Act { id, key, action, reply } => {
+                let _ = reply.send(self.act(&id, key.as_deref(), action));
             }
             Command::ListPast { reply } => {
                 let _ = reply.send(self.list_past());
             }
             Command::PastPreview { id, reply } => {
                 let _ = reply.send(self.past_preview(&id));
-            }
-            Command::Reopen { id, reply } => {
-                let _ = reply.send(self.reopen(&id));
-            }
-            Command::DeletePast { id, reply } => {
-                let _ = reply.send(self.delete_past(&id));
-            }
-            Command::Rename { id, name, subtitle, reply } => {
-                let _ = reply.send(self.edit_labels(&id, name, subtitle));
             }
             Command::MarkTab { id, pinned, color, reply } => {
                 let _ = reply.send(self.mark_tab(&id, pinned, color));
@@ -2948,18 +3023,8 @@ impl Coordinator {
         self.ask(|reply| Command::PageList { reply }).await.flatten()
     }
 
-    pub async fn kill(&self, id: String) -> bool {
-        self.ask(|reply| Command::Kill { id, reply }).await.unwrap_or(false)
-    }
-
-    pub async fn close(&self, id: String) -> bool {
-        self.ask(|reply| Command::Close { id, reply }).await.unwrap_or(false)
-    }
-
-    /// Whether a program runs in the session (its shell has a child
-    /// process); `None`: no such session.
-    pub async fn running(&self, id: String) -> Option<bool> {
-        self.ask(|reply| Command::Running { id, reply }).await.flatten()
+    pub async fn act(&self, id: String, key: Option<String>, action: Action) -> Result<Outcome, Denied> {
+        self.ask(|reply| Command::Act { id, key, action, reply }).await.unwrap_or(Err(Denied::Updating))
     }
 
     pub async fn list_past(&self) -> PastList {
@@ -2970,20 +3035,6 @@ impl Coordinator {
     /// past session.
     pub async fn past_preview(&self, id: String) -> Option<crate::preview::Source> {
         self.ask(|reply| Command::PastPreview { id, reply }).await.flatten()
-    }
-
-    pub async fn reopen(&self, id: String) -> Result<SessionInfo, ReopenError> {
-        self.ask(|reply| Command::Reopen { id, reply })
-            .await
-            .unwrap_or_else(|| Err(ReopenError::Shell("the server is shutting down".to_string())))
-    }
-
-    pub async fn delete_past(&self, id: String) -> bool {
-        self.ask(|reply| Command::DeletePast { id, reply }).await.unwrap_or(false)
-    }
-
-    pub async fn edit_labels(&self, id: String, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
-        self.ask(|reply| Command::Rename { id, name, subtitle, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     /// Pin a tab or unpin it, give it a colour of its own or take it away
@@ -3347,6 +3398,7 @@ mod tests {
             name: name.into(),
             user_name: None,
             subtitle: None,
+            lock: None,
             cwd: None,
             created_at: Some("2026-12-01T09:00:00.000+09:00".into()),
             alive,
@@ -4947,6 +4999,7 @@ mod tests {
             name: name.into(),
             user_name: None,
             subtitle: None,
+            lock: None,
             cwd: "/work".into(),
             created_at: "2026-12-01T09:00:00.000+09:00".into(),
             alive: true,
@@ -6350,6 +6403,65 @@ mod tests {
         older.as_object_mut().unwrap().remove("groups");
         std::fs::write(p.index(), serde_json::to_string_pretty(&older).unwrap()).unwrap();
         assert_eq!(ids(&p.started().list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
+    }
+
+    #[test]
+    fn session_lock_keeps_untouched_past_but_kill_discards_it() {
+        let mut rig = rig();
+        rig.core.keep_untouched = false;
+        for kill in [true, false] {
+            let id = rig.attach_new().session();
+            let acquire = Action::Acquire { owner: "line".into(), api: true };
+            let Ok(Outcome::Key(key, revision)) = rig.core.act(&id, None, acquire) else { panic!("acquire") };
+            if kill {
+                rig.core.act(&id, Some(&key), Action::Kill(false)).unwrap();
+            } else {
+                rig.core.act(&id, Some(&key), Action::Close(false)).unwrap();
+                assert_eq!(rig.core.list_past().sessions[0].lock.as_ref().unwrap().owner, "line");
+                let takeover = Action::Takeover { owner: "human".into(), reason: "cleanup".into(), revision };
+                let Ok(Outcome::Key(next, _)) = rig.core.act(&id, None, takeover) else { panic!("past takeover") };
+                assert!(matches!(rig.core.act(&id, Some(&key), Action::DeletePast), Err(Denied::Locked)));
+                rig.core.act(&id, Some(&next), Action::DeletePast).unwrap();
+            }
+            assert!(rig.list().is_empty() && rig.core.list_past().sessions.is_empty());
+        }
+    }
+
+    #[test]
+    fn session_lock_survives_restart_and_protects_past_until_release() {
+        use crate::session_lock::{Action, Denied, Outcome};
+        let p = Persisted::new();
+        let mut rig = p.started();
+        rig.core.keep_untouched = false;
+        let id = rig.attach_new().session();
+        let acquire = Action::Acquire { owner: "line A".into(), api: true };
+        let Ok(Outcome::Key(key, _)) = rig.core.act(&id, None, acquire) else { panic!("acquire") };
+        p.disk.flush();
+        let index = std::fs::read_to_string(p.index()).unwrap();
+        assert!(!index.contains(&key));
+        assert!(index.contains("key_hash"));
+        drop(rig);
+        let mut rig = p.started();
+        assert!(matches!(rig.core.act(&id, None, Action::Kill(false)), Err(Denied::Locked)));
+        let revision = rig.list()[0].lock.as_ref().unwrap().revision.clone();
+        let takeover = Action::Takeover { owner: "human".into(), reason: "handoff".into(), revision };
+        let Ok(Outcome::Key(fresh, _)) = rig.core.act(&id, None, takeover) else { panic!("takeover") };
+        assert!(matches!(rig.core.act(&id, Some(&key), Action::Close(false)), Err(Denied::Locked)));
+        rig.core.act(&id, Some(&fresh), Action::Close(false)).unwrap();
+        p.disk.flush();
+        drop(rig);
+        let mut rig = p.started();
+        let later = chrono::Utc::now() + chrono::Duration::days(365);
+        assert_eq!(rig.core.expire_past(later), 0);
+        assert!(matches!(rig.core.act(&id, None, Action::DeletePast), Err(Denied::Locked)));
+        rig.core.act(&id, Some(&fresh), Action::Release { api: false }).unwrap();
+        assert_eq!(rig.core.expire_past(later), 1);
+        p.disk.flush();
+        let audit = p.audit_lines().join("\n");
+        for field in ["acquire", "takeover", "line A", "human", "handoff", "via=ui", "release", "denied", &id] {
+            assert!(audit.contains(field), "{field}: {audit}");
+        }
+        assert!(!audit.contains(&key) && !audit.contains(&fresh));
     }
 
     #[test]

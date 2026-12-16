@@ -56,6 +56,7 @@ pub mod restore;
 pub mod scrollback;
 pub mod split;
 pub mod server;
+pub mod session_lock;
 pub mod stages;
 pub mod store;
 pub mod tabs;

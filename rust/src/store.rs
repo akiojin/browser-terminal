@@ -47,6 +47,7 @@ pub struct Record {
     pub name: String,
     pub user_name: Option<String>,
     pub subtitle: Option<String>,
+    pub lock: Option<crate::session_lock::Lock>,
     pub cwd: String,
     pub created_at: String,
     pub alive: bool,
@@ -54,13 +55,14 @@ pub struct Record {
 }
 
 /// One past session as it is saved (BT-003 FR-23, FR-28): a session whose
-/// tab was closed. It never changes once it exists, so snapshots share it.
+/// tab was closed. Snapshots share it until a lock change needs a private copy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PastRecord {
     pub id: String,
     pub name: String,
     pub user_name: Option<String>,
     pub subtitle: Option<String>,
+    pub lock: Option<crate::session_lock::Lock>,
     pub cwd: String,
     pub created_at: String,
     /// When the session last saw input or output; `None` when this server
@@ -112,6 +114,8 @@ struct DiskPast<'a> {
     user_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subtitle: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock: Option<&'a crate::session_lock::Lock>,
     cwd: Option<&'a str>,
     created_at: Option<&'a str>,
     last_active_at: Option<&'a str>,
@@ -127,6 +131,8 @@ struct DiskSession<'a> {
     user_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subtitle: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock: Option<&'a crate::session_lock::Lock>,
     cwd: Option<&'a str>,
     created_at: Option<&'a str>,
     alive: bool,
@@ -165,6 +171,7 @@ pub fn serialize_store(records: &[Record], past: &[Arc<PastRecord>]) -> String {
             name: &r.name,
             user_name: r.user_name.as_deref().and_then(non_empty),
             subtitle: r.subtitle.as_deref().and_then(non_empty),
+            lock: r.lock.as_ref(),
             cwd: non_empty(&r.cwd),
             created_at: non_empty(&r.created_at),
             alive: r.alive,
@@ -178,6 +185,7 @@ pub fn serialize_store(records: &[Record], past: &[Arc<PastRecord>]) -> String {
             name: &p.name,
             user_name: p.user_name.as_deref().and_then(non_empty),
             subtitle: p.subtitle.as_deref().and_then(non_empty),
+            lock: p.lock.as_ref(),
             cwd: non_empty(&p.cwd),
             created_at: non_empty(&p.created_at),
             last_active_at: p.last_active_at.as_deref().and_then(non_empty),
@@ -681,6 +689,7 @@ mod tests {
             name: name.into(),
             user_name: None,
             subtitle: None,
+            lock: None,
             cwd: "C:\\work".into(),
             created_at: "2026-12-04T10:00:00.000+09:00".into(),
             alive: true,
@@ -715,6 +724,7 @@ mod tests {
             name: name.into(),
             user_name: None,
             subtitle: None,
+            lock: None,
             cwd: "C:\\work".into(),
             created_at: "2026-12-04T10:00:00.000+09:00".into(),
             last_active_at: Some("2026-12-04T11:00:00.000+09:00".into()),

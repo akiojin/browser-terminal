@@ -953,6 +953,94 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U24', title: 'BT-010: owner, read-only view, explicit UI takeover and invalidation of the old key',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      try {
+        const { id } = await (await request(s, 'POST', '/api/sessions', { body: { name: 'Project' } })).json();
+        const { key } = await (await request(s, 'POST', '/api/sessions/' + id + '/lock', { body: { owner: 'line A' } })).json();
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
+        await attached(page, id);
+        const tab = page.locator('#tabs .tab.active');
+        const owner = tab.locator('.towner');
+        await owner.waitFor({ timeout: 6000 });
+        assert((await owner.innerText()).includes('line A'), 'owner shown');
+        assert(await tab.locator('.tclose').isDisabled(), 'read only');
+        await tab.click({ button: 'right' });
+        await page.click('#tabmenu [data-item="lock"]');
+        const dlg = page.locator('#lockdlg');
+        const summary = await dlg.innerText();
+        for (const field of [id, 'Project', 'line A', 'Last operation']) assert(summary.includes(field), 'confirmation includes ' + field);
+        await dlg.locator('#lockowner').fill('human');
+        await dlg.locator('#lockreason').fill('handoff');
+        await dlg.locator('button.primary').click();
+        await page.waitForFunction(() => document.querySelector('.tab.active .towner')?.textContent.includes('human'));
+        assert(await tab.locator('.tclose').isEnabled(), 'human now owns the tab');
+        const headers = { 'X-BT-Operation-Key': key };
+        assertEq((await request(s, 'DELETE', '/sessions/' + id, { headers })).status, 409, 'old key refused');
+        await page.click('#new');
+        await attached(page, null, id);
+        await page.evaluate((id) => openSide(id), id);
+        await page.waitForFunction((id) => {
+          const pane = document.getElementById('sideframe').contentWindow;
+          return pane.document.querySelector('.tab.active')?.dataset.id === id &&
+            pane.document.querySelector('.tab.active .towner')?.textContent.includes('Owner');
+        }, id, { timeout: 7000 });
+        await page.evaluate(() => closeSide(true));
+        await page.locator('#tabs .tab[data-id="' + id + '"]').click();
+        await attached(page, id);
+        await tab.click({ button: 'right' });
+        await page.click('#tabmenu [data-item="lock"]');
+        await dlg.locator('button.primary').click();
+        await owner.waitFor({ state: 'detached' });
+        assertEq((await openSessions(s))[0].lock, undefined, 'released');
+      } finally {
+        await stopServer(s);
+      }
+    },
+  },
+  {
+    id: 'U25', title: 'a Past takeover arriving after the list enables reopen and delete (#270)',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      const takeover = (url) => url.pathname.endsWith('/takeover');
+      let deliver;
+      const gate = new Promise((resolve) => { deliver = resolve; });
+      try {
+        const { id } = await (await request(s, 'POST', '/api/sessions', { body: {} })).json();
+        const { key } = await (await request(s, 'POST', '/api/sessions/' + id + '/lock', { body: { owner: 'agent' } })).json();
+        const headers = { 'X-BT-Operation-Key': key };
+        assertEq((await request(s, 'POST', '/sessions/' + id + '/close', { headers })).status, 200, 'close locked tab');
+        await page.goto(s.base + '/?token=' + s.token);
+        await page.click('#more');
+        await page.click('#past');
+        const row = page.locator('.prow[data-id="' + id + '"]');
+        await row.locator('.plock').click();
+        await page.route(takeover, async (route) => {
+          const response = await route.fetch();
+          await page.evaluate(() => refreshPast());
+          await gate;
+          await route.fulfill({ response });
+        });
+        await page.fill('#lockowner', 'human');
+        await page.fill('#lockreason', 'restore');
+        await page.click('#lockdlg button.primary');
+        await page.waitForFunction(() => document.querySelector('.prow .pname')?.textContent.includes('human'), null, { timeout: 8000 });
+        assert(await row.locator('.preopen').isDisabled(), 'no key yet');
+        deliver();
+        await page.waitForFunction(() => document.querySelector('.prow .preopen:enabled'), null, { timeout: 8000 });
+        assert(await row.locator('.pdelete').isEnabled(), 'delete enabled');
+        await row.locator('.preopen').click();
+        await attached(page, null);
+        await page.waitForFunction(() => document.querySelector('.tab.active .towner')?.textContent.includes('Owner'));
+      } finally {
+        deliver();
+        await page.unroute(takeover);
+        await stopServer(s);
+      }
+    },
+  },
+  {
     id: 'U19', title: 'the page raised no script errors',
     async run({ pageErrors }) {
       assertEq(pageErrors, [], 'page errors');
