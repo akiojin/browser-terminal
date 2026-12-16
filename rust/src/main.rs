@@ -301,6 +301,9 @@ fn main() {
     browser_terminal::update::cli::answer_update_command();
     autostart::answer_autostart_command();
     browser_terminal::gate::answer_copy_token_command();
+    if std::env::var_os(browser_terminal::profiles::runtime::MARKER).is_some() {
+        fail("Managed profile environment: run install or start the server from an unassigned session or an external terminal.");
+    }
     browser_terminal::installer::run::answer_install_command();
     let args = parse_args().unwrap_or_else(|e| fail(e));
     if let Some(cap) = args.dev_trim_scrollback {
@@ -616,6 +619,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
     let coordinator = Coordinator::start(
         CoreConfig {
+            profiles_path: Some(config_dir.join("profiles.json")),
             shell: pty::shell_command(cfg.shell.as_deref()),
             scrollback_cap: cfg.scrollback_bytes,
             machine: config::resolve_machine_label(&cfg),

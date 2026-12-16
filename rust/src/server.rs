@@ -568,6 +568,29 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         };
     }
 
+    if (method == Method::GET && path == "/profiles/manage")
+        || (method == Method::POST && matches!(path.as_str(), "/profiles" | "/profiles/delete" | "/profiles/reveal" | "/profiles/start"))
+    {
+        use crate::profiles::Error;
+        if !authed { return empty(StatusCode::UNAUTHORIZED); }
+        if !state.ready() { return not_ready(); }
+        let body = if method == Method::POST {
+            let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+            body
+        } else { Value::Null };
+        return match state.coordinator.manage(path, body, operation_key).await {
+            Ok(value) => {
+                let mut response = send_json(StatusCode::OK, &value);
+                response.headers_mut().insert("cache-control", "no-store".parse().unwrap());
+                response
+            }
+            Err(Error::Conflict) => empty(StatusCode::CONFLICT),
+            Err(Error::Invalid) => empty(StatusCode::BAD_REQUEST),
+            Err(Error::Unavailable) => not_ready(),
+            Err(Error::Missing) => empty(StatusCode::FORBIDDEN),
+        };
+    }
+
     // GET /sessions — list sessions (UI-facing)
     // The profiles a tab can be opened with (BT-003 FR-70): their names,
     // in the order of the config. What they start is not said.
@@ -1058,8 +1081,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         // POST /api/sessions — create a session without attaching to it
         if path == "/api/sessions" {
             let name = Some(js_text(body.get("name"))).filter(|n| !n.is_empty());
-            // (A profile is named by a string; anything else names none.)
-            let profile = body.get("profile").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string);
+            let Ok(profile) = crate::profiles::runtime::parse(&body) else { return empty(StatusCode::BAD_REQUEST) };
             // (The session whose directory it starts in: its id, a string.
             // BT-003 FR-73.)
             let cwd_of = body.get("cwd_of").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
@@ -1093,7 +1115,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         let (Some(id), Some(expected), Some(name)) = (required("session"), required("expected_session"), required("expected_name")) else {
             return send_json(StatusCode::BAD_REQUEST, &json!({ "error": "session, expected_session and expected_name are required" }));
         };
-        return match state.coordinator.exec(id.into(), expected.into(), name.into(), js_text(body.get("command")), operation_key).await {
+        return match state.coordinator.exec(id.into(), expected.into(), name.into(), body.get("expected_assignment").cloned(), js_text(body.get("command")), operation_key).await {
             ExecOutcome::Locked => action_response(Err(Denied::Locked)),
             ExecOutcome::TargetMismatch => send_json(StatusCode::CONFLICT, &json!({ "error": "session target mismatch" })),
             ExecOutcome::NoSuchSession => empty(StatusCode::NOT_FOUND),
@@ -1579,7 +1601,11 @@ async fn ws_upgrade(
     }
     let session = query_param(uri.query(), "session");
     let name = query_param(uri.query(), "name").filter(|n| !n.is_empty());
-    let profile = query_param(uri.query(), "profile").filter(|p| !p.is_empty());
+    let mut choice = json!({});
+    for key in ["profile", "profile_id", "profile_source", "env", "unset"] {
+        if let Some(value) = query_param(uri.query(), key) { choice[key] = Value::String(value); }
+    }
+    let profile = crate::profiles::runtime::parse(&choice).unwrap_or(Some(crate::profiles::runtime::Choice::Invalid));
     let cwd_of = query_param(uri.query(), "cwd_of").filter(|s| !s.is_empty());
     let target = match session.as_deref() {
         None | Some("") | Some("new") => {
@@ -1624,7 +1650,7 @@ async fn at(deadline: Option<tokio::time::Instant>) {
 #[derive(Debug, PartialEq)]
 enum ClientFrame {
     Input(Vec<u8>),
-    Keyed { data: Vec<u8>, auto: bool, also: Vec<String>, keys: std::collections::HashMap<String, String> },
+    Keyed { data: Vec<u8>, auto: bool, also: Vec<String>, keys: std::collections::HashMap<String, String>, assignments: Option<std::collections::HashMap<String, Value>> },
     /// Input the page sent on its own — an answer to a query of the
     /// program, a focus report (`"auto": true`; BT-006 FR-11, item 21).
     Answer(Vec<u8>),
@@ -1670,10 +1696,11 @@ fn parse_text_frame(text: &str) -> ClientFrame {
                             }
                             let data = data.as_bytes().to_vec();
                             let auto = ctrl.get("auto").and_then(Value::as_bool) == Some(true);
-                            if let Some(Value::Object(map)) = ctrl.get("keys") {
-                                let keys = map.iter().filter_map(|(id, value)| Some((id.clone(), value.as_str()?.to_owned()))).collect();
+                            if ctrl.get("keys").is_some() || ctrl.get("assignments").is_some() {
+                                let assignments = ctrl.get("assignments").map(|a| serde_json::from_value(a.clone()).unwrap_or_default());
+                                let keys = ctrl.get("keys").and_then(Value::as_object).into_iter().flatten().filter_map(|(id, value)| Some((id.clone(), value.as_str()?.to_owned()))).collect();
                                 if auto { also.clear(); }
-                                ClientFrame::Keyed { data, auto, also, keys }
+                                ClientFrame::Keyed { data, auto, also, keys, assignments }
                             } else if auto {
                                 // (Never to other sessions: nobody typed it.)
                                 ClientFrame::Answer(data)
@@ -1775,6 +1802,11 @@ async fn serve_socket(
     let mut taken = None;
     if let (Some(ResumeRequest { client, since: Some(since) }), AttachTarget::Existing(session)) = (&resume, &target) {
         taken = resumable.take(client, session, *since, &detach).await;
+        if let Some((parked, _)) = &taken {
+            if !coordinator.still_attached(parked.session.clone(), parked.client).await {
+                taken = None;
+            }
+        }
     }
     let mut registration = resume.as_ref().map(|r| resumable.register(&r.client, &detach));
     // Frames to send again (sent on the last connection, never
@@ -1879,7 +1911,7 @@ async fn serve_socket(
                             ClientFrame::Input(data) => WsInput { data, ..Default::default() },
                             ClientFrame::Answer(data) => WsInput { data, auto: true, ..Default::default() },
                             ClientFrame::InputAlso { data, also } => WsInput { data, also, ..Default::default() },
-                            ClientFrame::Keyed { data, auto, also, keys } => WsInput { data, auto, also, keys, lines: None },
+                            ClientFrame::Keyed { data, auto, also, keys, assignments } => WsInput { data, auto, also, keys, assignments, lines: None },
                             ClientFrame::Resize { cols, rows } => { coordinator.resize(attached.session.clone(), cols, rows); continue; }
                             ClientFrame::Ack(seq) => { unacked.ack(seq); continue; }
                             ClientFrame::Ignored => continue,
@@ -2067,7 +2099,7 @@ mod tests {
         const LIVE: usize = 8 << 20; // within the backlog limit: no overflow drop
         let backend = Arc::new(QuietBackend::default());
         let coordinator = Coordinator::start(
-            CoreConfig { profiles: Default::default(),
+            CoreConfig { profiles_path: None, profiles: Default::default(),
                 shell: ShellCommand { program: "shell".into(), args: Vec::new() },
                 scrollback_cap: 2 * REPLAY,
                 machine: "test".into(),
@@ -2188,7 +2220,7 @@ mod tests {
     async fn test_server(api_enabled: bool, ready: bool) -> TestServer {
         let backend = Arc::new(QuietBackend::default());
         let coordinator = Coordinator::start(
-            CoreConfig { profiles: Default::default(),
+            CoreConfig { profiles_path: None, profiles: Default::default(),
                 shell: ShellCommand { program: "shell".into(), args: Vec::new() },
                 scrollback_cap: 4096,
                 machine: "test".into(),
@@ -2688,7 +2720,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"subtitle":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default"}}"#,
+                r#"{{"id":"{id}","name":"agent","user_name":null,"subtitle":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false}}"#,
                 info["created_at"], info["cwd"]
             )
         );

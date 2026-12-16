@@ -564,6 +564,7 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
         command
             .args(&spec.args)
             .current_dir(&spec.cwd);
+        for name in &spec.unset { command.env_remove(name); }
         for name in NOT_INHERITED {
             command.env_remove(name);
         }

@@ -44,6 +44,9 @@ use serde::Serialize;
 use crate::session_lock::{Action, Denied, Lock, Outcome};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use crate::profiles::{Catalog, runtime::{self, Binding, Choice, Launch}};
+use serde_json::Value as Json;
+mod profile_actions;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -231,7 +234,7 @@ pub enum AttachTarget {
     /// that one is in now. BT-003 FR-73.)
     /// (`group`: the group its tab is to be in — Issue #258; `None`, or a
     /// group that is not there: the default group.)
-    New { name: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String> },
+    New { name: Option<String>, profile: Option<Choice>, cwd_of: Option<String>, group: Option<String> },
     Existing(String),
 }
 
@@ -305,6 +308,8 @@ pub struct SessionInfo {
     pub color: Option<String>,
     /// The id of the group its tab is in (BT-003 FR-83; Issue #258).
     pub group: String,
+    #[serde(flatten)]
+    pub binding: Binding,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -416,6 +421,7 @@ struct Hello<'a> {
     /// (BT-006 FR-11, item 17): a page shows what needs it only to a server that
     /// says so.
     cast: bool,
+    assignment: &'a Json,
 }
 
 /// To every page, when histories stop being kept whole and when they
@@ -549,10 +555,13 @@ pub struct WsInput {
     pub auto: bool,
     pub also: Vec<String>,
     pub keys: HashMap<String, String>,
+    pub assignments: Option<HashMap<String, Json>>,
     pub lines: Option<Arc<Mutex<LineAudit>>>,
 }
 
 pub enum Command {
+    StillAttached { id: String, client: u64, reply: oneshot::Sender<bool> },
+    Manage { op: String, body: Json, key: Option<String>, reply: oneshot::Sender<profile_actions::Result> },
     Attach { target: AttachTarget, client: ClientTx, reply: oneshot::Sender<Option<Attached>> },
     Detach { session: String, client: u64 },
     WsInput { session: String, client: u64, input: WsInput },
@@ -581,14 +590,14 @@ pub enum Command {
     /// off — nothing is restored, but the start is complete all the same.
     ExecuteRestore { reading: Option<StoreReading>, reply: oneshot::Sender<usize> },
     /// `POST /api/sessions`: create without attaching.
-    Create { name: Option<String>, subtitle: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
+    Create { name: Option<String>, subtitle: Option<String>, profile: Option<Choice>, cwd_of: Option<String>, group: Option<String>, reply: oneshot::Sender<Result<SessionInfo, String>> },
     /// A person chose the tab in a page: its group remembers it (Issue #258).
     Activate { id: String, reply: oneshot::Sender<Result<(), MoveError>> },
     /// `GET /profiles`: the names a tab can be opened with.
     Profiles { reply: oneshot::Sender<Vec<String>> },
     Image { session: String, image: u64, reply: oneshot::Sender<Option<Image>> },
     /// `POST /api/exec`: type a command line into a session.
-    Exec { session: String, expected_session: String, expected_name: String, command: String, key: Option<String>, reply: oneshot::Sender<ExecOutcome> },
+    Exec { session: String, expected_session: String, expected_name: String, expected_assignment: Option<Json>, command: String, key: Option<String>, reply: oneshot::Sender<ExecOutcome> },
     /// `GET /api/transcript`.
     Transcript { session: String, since: f64, reply: oneshot::Sender<Option<TranscriptView>> },
     Commands { session: String, since: u64, reply: oneshot::Sender<Option<CommandsView>> },
@@ -631,6 +640,7 @@ pub struct CoreConfig {
     pub audit: Option<AuditLog>,
     /// The shells a tab can be opened with besides `shell` (BT-006 FR-28).
     pub profiles: Vec<Profile>,
+    pub profiles_path: Option<PathBuf>,
 }
 
 struct Session {
@@ -653,6 +663,7 @@ struct Session {
     /// The profile it was opened with (BT-003 FR-70): the shell it gets
     /// again when it is restored. `None`: the shell of `+`.
     profile: Option<String>,
+    binding: Binding,
     /// Its tab is pinned (BT-003 FR-77), and the colour of its own (FR-78).
     pinned: bool,
     color: Option<String>,
@@ -792,8 +803,9 @@ impl Session {
             cwd: self.cwd.clone(),
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
-            alive: self.alive || self.stopped_by_product,
-            profile: self.profile.clone(),
+            alive: self.alive || self.stopped_by_product || self.binding.profile_pending,
+            binding: Some(self.binding.clone()),
+            profile: self.profile.clone().filter(|_| self.binding.managed_id().is_none()),
             pinned: self.pinned,
             color: self.color.clone(),
             untouched: self.untouched,
@@ -819,6 +831,7 @@ impl Session {
             cwd: self.cwd.clone(),
             unseen: self.unseen,
             bell: self.bell,
+            binding: self.binding.clone(),
             profile: self.profile.clone(),
             title: self.title.clone(),
             pinned: self.pinned,
@@ -923,7 +936,8 @@ struct Restored {
 #[derive(Default)]
 struct NewSession {
     /// The profile to start it with; `None`: the shell of `+`.
-    profile: Option<String>,
+    profile: Option<Choice>,
+    binding: Option<Binding>,
     name: Option<String>,
     id: Option<String>,
     user_name: Option<String>,
@@ -985,6 +999,8 @@ pub struct Core {
     groups: Vec<Group>,
     /// While a store is restored: the profile each of its sessions was
     /// opened with, by the session's id.
+    catalog: Option<Catalog>,
+    restored_bindings: HashMap<String, Binding>,
     restored_profiles: std::collections::HashMap<String, String>,
     session_counter: u64,
     next_client: u64,
@@ -1036,6 +1052,8 @@ impl Core {
             past_seq: HashMap::new(),
             past_sizes: HashMap::new(),
             groups: Vec::new(),
+            catalog: None,
+            restored_bindings: Default::default(),
             restored_profiles: Default::default(),
             session_counter: 0,
             next_client: 0,
@@ -1178,18 +1196,25 @@ impl Core {
             return;
         }
         self.guard.resume();
+        self.reload_catalog();
         self.updating.store(false, Ordering::Release);
         for index in 0..self.sessions.len() {
             if !std::mem::take(&mut self.sessions[index].stopped_by_product) || self.sessions[index].alive {
                 continue;
             }
             let (id, cwd) = (self.sessions[index].id.clone(), PathBuf::from(&self.sessions[index].cwd));
-            let profile = self.sessions[index].profile.clone();
-            let worker = self.spawn_shell(&id, &cwd, profile.as_deref()).or_else(|_| self.spawn_shell(&id, &self.cfg.home, profile.as_deref()));
+            let old = &self.sessions[index];
+            let launch = old.binding.choice(old.profile.as_deref()).and_then(|p| self.resolve_profile(&p));
+            if old.binding.managed_id().is_some() && launch.is_none() {
+                self.sessions[index].binding.profile_pending = true;
+                continue;
+            }
+            let worker = self.spawn_shell(&id, &cwd, launch.as_ref()).or_else(|_| self.spawn_shell(&id, &self.cfg.home, launch.as_ref()));
             let cap = self.cfg.scrollback_cap;
             let session = &mut self.sessions[index];
             match worker {
                 Ok(worker) => {
+                    session.apply_launch(launch.as_ref());
                     session.pty = Some(worker);
                     session.alive = true;
                     // What follows is a new shell's output: say so, in the
@@ -1403,8 +1428,8 @@ impl Core {
 
     /// Start a session's shell: the one of its profile, or — with none, or
     /// with one the config does not have — the shell of `+`.
-    fn spawn_shell(&self, id: &str, cwd: &Path, profile: Option<&str>) -> std::io::Result<PtyWorker> {
-        let shell = profile.and_then(|name| self.cfg.profiles.iter().find(|p| p.name == name)).map_or(&self.cfg.shell, |p| &p.shell);
+    fn spawn_shell(&self, id: &str, cwd: &Path, launch: Option<&Launch>) -> std::io::Result<PtyWorker> {
+        let shell = launch.map_or(&self.cfg.shell, |l| &l.profile.shell);
         let spec = SpawnSpec {
             program: shell.program.clone(),
             args: shell.args.clone(),
@@ -1412,7 +1437,10 @@ impl Core {
             // The session's id: a command line tool run inside this shell
             // can tell that it is in a session an update would end
             // (BT-004 FR-19).
-            env: vec![("TERM".to_string(), "xterm-256color".to_string()), (SESSION_ID_ENV.to_string(), id.to_string())],
+            env: launch.into_iter().flat_map(|l| l.env.iter().cloned()).chain([
+                ("TERM".to_string(), "xterm-256color".to_string()), (SESSION_ID_ENV.to_string(), id.to_string()),
+            ]).collect(),
+            unset: launch.map(|l| l.unset.clone()).unwrap_or_default(),
             cols: INITIAL_COLS,
             rows: INITIAL_ROWS,
         };
@@ -1439,21 +1467,21 @@ impl Core {
         if !self.guard.accepts_work() {
             return Err(UPDATING_REFUSAL.to_string());
         }
-        // The profile (BT-003 FR-70). A new tab is opened with one the
-        // config has, or not at all; a tab that is restored and whose
-        // profile is no longer there is still a tab: it gets the shell of +.
+        let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
+        let should_start = new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
-        let profile = match new.profile.clone() {
-            None => None,
-            Some(wanted) => match self.cfg.profiles.iter().find(|p| p.name == wanted).cloned() {
-                Some(profile) => Some(profile),
-                None if new.restored.is_none() => return Err(format!("{NO_SUCH_PROFILE}{wanted}")),
-                None => {
-                    profile_gone = Some(wanted);
-                    None
-                }
-            },
-        };
+        if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
+            let name = match wanted {
+                Choice::Config(n) | Choice::Named(n) => n.as_str(),
+                _ => "invalid selection",
+            };
+            if new.restored.is_none() || missing && new.binding.is_none() {
+                return Err(format!("{NO_SUCH_PROFILE}{name}"));
+            }
+            if !missing && should_start { profile_gone = Some(name.to_string()); }
+        }
+        let profile = launch.as_ref().map(|l| &l.profile);
         // Where another session is now (BT-003 FR-73): of a session that
         // is there, or not at all.
         let beside = match new.cwd_of.as_deref() {
@@ -1510,12 +1538,11 @@ impl Core {
             .map(PathBuf::from)
             .or_else(|| profile.as_ref().and_then(|p| p.cwd.clone()))
             .unwrap_or_else(|| home.clone());
-        let shell = profile.as_ref().map(|p| p.name.clone());
-        let shell = shell.as_deref();
+        let shell = launch.as_ref();
 
         let mut pty = None;
         let mut cwd = start_cwd.clone();
-        if new.restored.as_ref().is_none_or(|r| r.was_alive) {
+        if !missing && should_start {
             let spawned = if new.restored.is_some() {
                 stages::startup_timed("restore_shells", || self.spawn_shell(&id, &start_cwd, shell))
             } else {
@@ -1524,9 +1551,6 @@ impl Core {
             match spawned {
                 Ok(worker) => pty = Some(worker),
                 Err(e) => {
-                    if new.restored.is_none() {
-                        return Err(format!("spawn shell failed: {e}"));
-                    }
                     // A restored session whose cwd vanished gets one retry
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
@@ -1536,11 +1560,19 @@ impl Core {
                             cwd = home;
                         }
                     }
+                    if new.restored.is_none() && pty.is_none() { return Err(format!("spawn shell failed: {e}")); }
                 }
             }
         }
 
+        let mut binding = match new.binding {
+            Some(saved) if pty.is_some() => saved.applied(shell),
+            Some(saved) => saved,
+            None => Binding::initial(shell),
+        };
+        binding.profile_pending = should_start && pty.is_none() && binding.managed_id().is_some();
         let mut session = Session {
+            binding,
             id,
             name,
             user_name: new.user_name,
@@ -1556,7 +1588,7 @@ impl Core {
             // (Numbered apart from every number an earlier run of the
             // server gave out: the history that is restored still names those.)
             images: Images::numbered_apart(),
-            profile: profile.as_ref().map(|p| p.name.clone()),
+            profile: profile.map(|p| p.name.clone()),
             pinned: false,
             color: None,
             group: String::new(),
@@ -1643,13 +1675,13 @@ impl Core {
 
     /// `POST /api/sessions`: a session nobody is attached to.
     #[cfg(test)]
-    fn create(&mut self, name: Option<String>, profile: Option<String>, cwd_of: Option<String>) -> Result<SessionInfo, String> {
+    fn create(&mut self, name: Option<String>, profile: Option<Choice>, cwd_of: Option<String>) -> Result<SessionInfo, String> {
         self.create_in(name, None, profile, cwd_of, None)
     }
 
     /// … in the group `group` (`None`: the default group). A group that is
     /// not there is said: nothing is made.
-    fn create_in(&mut self, name: Option<String>, subtitle: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
+    fn create_in(&mut self, name: Option<String>, subtitle: Option<String>, profile: Option<Choice>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
         if let Some(wanted) = &group {
             self.tidy_groups();
             if !self.groups.iter().any(|g| g.id == *wanted) {
@@ -1695,6 +1727,15 @@ impl Core {
         let Some(source) = self.sessions.iter().find(|s| s.id == id) else { return };
         let Some((_, tx)) = source.clients.iter().find(|(c, _)| *c == client) else { return };
         let targets = input.also.iter().filter(|other| *other != id);
+        if targets.clone().any(|other| {
+            let target = self.sessions.iter().find(|s| s.id == *other);
+            let expected = input.assignments.as_ref().and_then(|a| a.get(other));
+            target.is_some_and(|s| !s.binding.accepts(expected))
+                || input.assignments.is_some() && !target.is_some_and(|s| s.alive)
+        }) {
+            let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"assignment_mismatch"}"#.into()));
+            return;
+        }
         let allowed = |s: &Session| self.allow_input(s, input.keys.get(&s.id).map(String::as_str), "ws");
         if !allowed(source) || !targets.clone().filter_map(|other| self.sessions.iter().find(|s| s.id == *other)).all(allowed) {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
@@ -1872,6 +1913,7 @@ impl Core {
             history_from,
             history_stopped,
             cast: true,
+            assignment: &session.binding.assignment,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -2206,7 +2248,8 @@ impl Core {
         };
         self.past_sizes.insert(session.id.clone(), (end - scrollback.len() as u64, std::mem::take(&mut session.sizes)));
         self.past.push(Arc::new(PastRecord {
-            profile: session.profile.clone(),
+            binding: Some(session.binding.clone()),
+            profile: session.profile.clone().filter(|_| session.binding.managed_id().is_none()),
             id: session.id.clone(),
             name: session.name.clone(),
             user_name: session.user_name.clone(),
@@ -2354,7 +2397,8 @@ impl Core {
         let mut lock = record.lock.clone();
         if let Some(lock) = &mut lock { lock.info.last_operation_at = now_rfc3339(); }
         let new = NewSession {
-            profile: record.profile.clone(),
+            profile: record.binding.clone().unwrap_or_default().choice(record.profile.as_deref()),
+            binding: None,
             name: Some(record.name.clone()),
             id: None,
             user_name: record.user_name.clone(),
@@ -2650,6 +2694,7 @@ impl Core {
             return 0;
         }
         let mut restored = 0;
+        self.reload_catalog();
         let mut migrate = false;
         if let Some(reading) = reading {
             let report = |core: &Core, line: store::OutcomeLine| {
@@ -2683,6 +2728,7 @@ impl Core {
             let plan = std::mem::take(&mut reading.plan);
             let planned = plan.sessions.len();
             let on_disk = std::mem::take(&mut reading.on_disk);
+            self.restored_bindings = std::mem::take(&mut reading.bindings);
             self.restored_profiles = std::mem::take(&mut reading.profiles);
             restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk, reading.tab_order));
             self.restored_profiles.clear();
@@ -2760,6 +2806,7 @@ impl Core {
                 self.session_counter = self.session_counter.max(n);
             }
             self.past.push(Arc::new(PastRecord {
+                binding: self.restored_bindings.remove(&id),
                 profile: self.restored_profiles.remove(&id),
                 id,
                 name,
@@ -2786,8 +2833,10 @@ impl Core {
                 continue;
             }
             let on_disk = on_disk.get(at).copied().filter(|on_disk| on_disk.saved);
+            let binding = self.restored_bindings.remove(&id);
             let new = NewSession {
-                profile: self.restored_profiles.remove(&id),
+                profile: binding.clone().unwrap_or_default().choice(self.restored_profiles.remove(&id).as_deref()),
+                binding,
                 name: Some(name),
                 id: Some(id),
                 user_name,
@@ -2805,7 +2854,7 @@ impl Core {
                 // exited — and is saved that way from now on. Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
-                if alive && !session.alive {
+                if alive && !session.alive && !session.binding.profile_pending {
                     let line = format!(
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
@@ -2907,8 +2956,15 @@ impl Core {
             Command::Profiles { reply } => {
                 let _ = reply.send(self.profile_names());
             }
-            Command::Exec { session, expected_session, expected_name, command, key, reply } => {
-                let _ = reply.send(self.exec(&session, &expected_session, &expected_name, &command, key.as_deref()));
+            Command::Exec { session, expected_session, expected_name, expected_assignment, command, key, reply } => {
+                let mismatch = self.sessions.iter().find(|s| s.id == session).is_some_and(|s| !s.binding.accepts(expected_assignment.as_ref()));
+                let _ = reply.send(if mismatch { ExecOutcome::TargetMismatch } else { self.exec(&session, &expected_session, &expected_name, &command, key.as_deref()) });
+            }
+            Command::StillAttached { id, client, reply } => {
+                let _ = reply.send(self.sessions.iter().any(|s| s.id == id && s.clients.iter().any(|(c, _)| *c == client)));
+            }
+            Command::Manage { op, body, key, reply } => {
+                let _ = reply.send(self.manage(&op, body, key.as_deref()));
             }
             Command::Transcript { session, since, reply } => {
                 let _ = reply.send(self.transcript(&session, since));
@@ -3120,7 +3176,7 @@ impl Coordinator {
         done
     }
 
-    pub async fn create(&self, name: Option<String>, subtitle: Option<String>, profile: Option<String>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
+    pub async fn create(&self, name: Option<String>, subtitle: Option<String>, profile: Option<Choice>, cwd_of: Option<String>, group: Option<String>) -> Result<SessionInfo, String> {
         self.ask(|reply| Command::Create { name, subtitle, profile, cwd_of, group, reply })
             .await
             .unwrap_or_else(|| Err("the server is shutting down".to_string()))
@@ -3131,12 +3187,20 @@ impl Coordinator {
         self.ask(|reply| Command::Image { session, image, reply }).await.flatten()
     }
 
+    pub async fn still_attached(&self, id: String, client: u64) -> bool {
+        self.ask(|reply| Command::StillAttached { id, client, reply }).await.unwrap_or(false)
+    }
+
+    pub async fn manage(&self, op: String, body: Json, key: Option<String>) -> profile_actions::Result {
+        self.ask(|reply| Command::Manage { op, body, key, reply }).await.unwrap_or(Err(crate::profiles::Error::Unavailable))
+    }
+
     pub async fn profiles(&self) -> Vec<String> {
         self.ask(|reply| Command::Profiles { reply }).await.unwrap_or_default()
     }
 
-    pub async fn exec(&self, session: String, expected_session: String, expected_name: String, command: String, key: Option<String>) -> ExecOutcome {
-        self.ask(|reply| Command::Exec { session, expected_session, expected_name, command, key, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
+    pub async fn exec(&self, session: String, expected_session: String, expected_name: String, expected_assignment: Option<Json>, command: String, key: Option<String>) -> ExecOutcome {
+        self.ask(|reply| Command::Exec { session, expected_session, expected_name, expected_assignment, command, key, reply }).await.unwrap_or(ExecOutcome::NoSuchSession)
     }
 
     pub async fn commands(&self, session: String, since: u64) -> Option<CommandsView> {
@@ -3263,6 +3327,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let backend = Arc::new(FakeBackend::default());
         let cfg = CoreConfig {
+            profiles_path: None,
             shell: ShellCommand { program: "shell.exe".into(), args: vec!["-NoLogo".into()] },
             scrollback_cap: cap,
             machine: "test-machine".into(),
@@ -3456,7 +3521,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true,"assignment":0}}"#
             )
         );
         assert_eq!(id.len(), 8);
@@ -3471,6 +3536,7 @@ mod tests {
         assert_eq!(
             spawns[0].spec,
             SpawnSpec {
+                unset: vec![],
                 program: "shell.exe".into(),
                 args: vec!["-NoLogo".into()],
                 cwd: PathBuf::from("/home/test"),
@@ -6231,9 +6297,12 @@ mod tests {
         assert!(!rig.core.updating_flag().load(Ordering::Acquire));
         assert_eq!(rig.backend.spawns.lock().unwrap().len(), 2);
         assert_eq!(rig.list().into_iter().map(|s| (s.id, s.alive)).collect::<Vec<_>>(), [(id.clone(), true)]);
+        assert_eq!(a.drain(), [Outbound::Close]);
+        rig.core.ws_input(&id, a.attached.as_ref().unwrap().client, WsInput { data: b"stale".to_vec(), ..Default::default() });
+        let mut a = rig.attach_to(&id);
         let got = a.drain();
-        assert_eq!(got[0], Outbound::Binary(crate::restore::restore_suffix(b"PS> work\r\n")), "{got:?}");
-        assert_eq!(got[1], Outbound::Text(RESUMED_MSG.into()));
+        assert!(matches!(&got[0], Outbound::Text(h) if h.contains("\"assignment\":0")));
+        assert!(matches!(&got[1], Outbound::Binary(b) if b.ends_with(&crate::restore::restore_suffix(b"PS> work\r\n"))));
         // The fresh shell serves the same tab.
         rig.core.input(&id, b"dir\r".to_vec(), true);
         assert_eq!(rig.ops(1, 1), [PtyOp::Write(b"dir\r".to_vec())]);
@@ -6439,6 +6508,59 @@ mod tests {
         older.as_object_mut().unwrap().remove("groups");
         std::fs::write(p.index(), serde_json::to_string_pretty(&older).unwrap()).unwrap();
         assert_eq!(ids(&p.started().list()), ["aaaa1111", "bbbb2222", "cccc3333"]);
+    }
+
+    #[test]
+    fn assignment_checks_every_target_before_any_write() {
+        let mut rig = rig();
+        let mut a = rig.attach_new();
+        let b = rig.attach_new().session();
+        let id = a.session();
+        let client = a.attached.as_ref().unwrap().client;
+        let cast = |target: &str, n: Json| WsInput {
+            data: b"ok".to_vec(), also: vec![target.to_owned()],
+            assignments: Some(HashMap::from([(target.to_owned(), n)])), ..Default::default()
+        };
+        rig.core.session_mut(&b).unwrap().binding.assignment = Json::from("changed");
+        for (target, n) in [("gone", Json::from(0)), (&b, Json::from(0)), (&b, Json::from("changed"))] {
+            rig.core.session_mut(&b).unwrap().alive = n != "changed";
+            rig.core.ws_input(&id, client, cast(target, n));
+            assert!(a.drain().contains(&Outbound::Text(r#"{"type":"input-rejected","code":"assignment_mismatch"}"#.into())));
+        }
+        rig.core.session_mut(&b).unwrap().alive = true;
+        rig.core.ws_input(&id, client, WsInput { also: vec![b.clone()], ..Default::default() });
+        assert!(rig.list().iter().all(|s| rig.core.session_mut(&s.id).unwrap().untouched));
+        rig.core.ws_input(&id, client, cast(&b, Json::from("changed")));
+        for i in 0..2 { assert_eq!(rig.ops(i, 1), [PtyOp::Write(b"ok".to_vec())]); }
+    }
+
+    #[test]
+    fn config_baseline_and_rollback_do_not_reuse_assignments() {
+        let p = Persisted::new();
+        let mut first = p.started();
+        let id = first.core.create(None, Some("alt".into()), None).unwrap().id;
+        p.disk.flush();
+        let mut legacy: Json = serde_json::from_slice(&std::fs::read(p.index()).unwrap()).unwrap();
+        legacy["sessions"][0].as_object_mut().unwrap().remove("binding");
+        std::fs::write(p.index(), legacy.to_string()).unwrap();
+        let mut base = p.started();
+        assert_eq!(base.list()[0].binding.assignment, 0);
+        base.core.persist_now();
+        p.disk.flush();
+        let saved = std::fs::read(p.index()).unwrap();
+        let mut seen = vec![];
+        for change in ["program", "args", "args"] {
+            std::fs::write(p.index(), &saved).unwrap();
+            let mut rig = p.rig();
+            let shell = &mut rig.core.cfg.profiles[0].shell;
+            if change == "program" { shell.program.push('2'); } else { shell.args.push("new".into()); }
+            rig.core.execute_startup_restore(Some(store::read_store(&p.store())));
+            let binding = rig.core.session_mut(&id).unwrap().binding.clone();
+            assert!(!binding.accepts(None) && !binding.accepts(Some(&Json::from(0))));
+            assert!(!seen.contains(&binding.assignment));
+            seen.push(binding.assignment);
+            p.disk.flush();
+        }
     }
 
     #[test]
@@ -7051,7 +7173,7 @@ mod tests {
         let wire = serde_json::to_value(&rig.list()[1]).unwrap();
         assert_eq!(wire["title"], "other");
         // (Behind it: the pin and the colour of the tab — BT-003 FR-77, FR-78.)
-        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other","pinned":false,"color":null,"group":"default"}"#));
+        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false}"#));
     }
 
     // --- review hardening: counter, ids, worker release, backlog -------------

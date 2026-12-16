@@ -313,7 +313,7 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
         si.lpAttributeList = list_ptr;
 
         let mut cmd = wide(OsStr::new(&command_line(&spec.program, &spec.args)));
-        let env = environment_block(std::env::vars_os(), &spec.env);
+        let env = environment_block(std::env::vars_os().filter(|(name, _)| !spec.unset.iter().any(|s| s.to_uppercase() == name.to_string_lossy().to_uppercase())), &spec.env);
         let cwd = wide(spec.cwd.as_os_str());
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let created = CreateProcessW(
@@ -484,7 +484,7 @@ mod tests {
             program: format!("{}\\System32\\cmd.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())),
             args: args.iter().map(|s| s.to_string()).collect(),
             cwd: std::env::temp_dir(),
-            env: vec![("BT_PTY_TEST".into(), "from-env-block".into())],
+            unset: vec![], env: vec![("BT_PTY_TEST".into(), "from-env-block".into())],
             cols: 80,
             rows: 24,
         }

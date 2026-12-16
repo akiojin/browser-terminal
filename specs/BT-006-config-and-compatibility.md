@@ -195,6 +195,13 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
      `GET /profiles`、`/ws` の問い合わせ `profile`、`POST /api/sessions` の本文の
      `profile`、`GET /sessions` の各要素の `profile`。`/profiles` を持たないサーバーに
      対して、UI は一覧のボタンを出さない。
+     BT-011 第1段から、認証済みページで `GET /profiles/manage`、`POST /profiles`、
+     `POST /profiles/{reveal,delete,start}` を使用し、変更通知は `profiles_changed` とする。
+     作成時の `profile_id`、`profile_source` と不正指定の拒否は BT-011 FR-7 に従う。
+     一覧と作成結果に `profile_ref`、`launch_revision`、`assignment`、`profile_pending`、
+     hello に `assignment` を追加する。HTTP 入力の `expected_assignment`、
+     一斉入力の `assignments`（宛先 ID ごとの番号）を照合する。不一致は HTTP 409、
+     WS では `input-rejected` の `assignment_mismatch` とする。
   11. コマンドの一覧（版 12。Issue #178。規則は BT-003 FR-71）：
      `GET /api/commands?session=<id>[&since=<n>]`。エージェント API のほかの経路と
      同じ扱い（`api_enabled`、認証、起動直後と更新の途中の 503）。`/api/sessions`・
@@ -593,6 +600,7 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
 ### プロファイル（版 11。Issue #176。Issue #170 の不足一覧 A4、2026-12-12 オーナー決定）
 
 - FR-28: config.toml は、名前つきのシェルの一覧（プロファイル）を持てる。
+  ページで編集する管理定義は別の `profiles.json` に保存し、環境・変更の反映・起動制限は BT-011 FR-1〜7 に従う。
 
   ```toml
   [[profiles]]

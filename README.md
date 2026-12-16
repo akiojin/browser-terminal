@@ -209,8 +209,7 @@ This tool exposes a shell. It is built to be safe by default:
   browser needs no token. The cookie counts only for the server's own
   page, not for the API. Change `token` in the config and restart: every
   browser is asked again.
-- **sudo is yours to type.** The server never stores, handles or injects
-  passwords. If a command asks for a sudo password, the PTY presents the
+- **sudo is yours to type.** The server does not save or inject interactive sudo passwords. If a command asks for a sudo password, the PTY presents the
   prompt and a human types the password at the terminal, as usual.
 - **Audit log.** Every command line submitted (via the UI or the API) is
   appended with a timestamp to `audit.log` next to the config file.
@@ -277,7 +276,9 @@ persist_sessions = true   # restore sessions after a server restart
 # cwd = "C:\\work"         # optional start directory
 ```
 
-The agent API opens a session with a profile by its name: `POST /api/sessions` with `{"profile": "Ubuntu"}`. Only names from the config can be asked for.
+The agent API opens a session with a profile by its name: `POST /api/sessions` with `{"profile": "Ubuntu"}`. Use a unique name, `{"profile_source":"config","profile":"Ubuntu"}` for a config entry, or `{"profile_id":"<managed-id>"}` for a managed profile. Omit the selection for the default shell. The API cannot edit definitions or supply environment overrides.
+
+Managed profiles store environment values in `profiles.json` next to the config. Protect this file like your token. Only the selected child process receives the overrides. Programs can print values into terminal history, Past sessions and transcripts. Run install and start the server from an unassigned session or external terminal. Older installers or modified environments can pass profile values to the server.
 
 To open a tab where another one is, right-click the tab and choose *New tab in this directory*. The agent API does the same with `{"cwd_of": "<session id>"}` (it can go together with `profile`).
 
@@ -319,6 +320,8 @@ A program in the terminal can put text on your clipboard (OSC 52 — what `vim` 
 ## Agent API (when `api_enabled = true`)
 
 All endpoints require the token.
+
+Keep the selected session’s `assignment` and pass it unchanged as `expected_assignment` to `POST /api/exec`. Only the initial number 0 may be omitted. On HTTP 409, verify the target again before sending any input.
 
 **Migration for `POST /api/exec`** — include `expected_session` and
 `expected_name` with every command. Keep them from the session you chose

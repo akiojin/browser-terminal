@@ -15,10 +15,10 @@ const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
 const RESTORE_BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b[?1;66;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25h\x1b7\x1b[r\x1b8';
 const RESTORE_MARKER = RESTORE_BOUNDARY +
   '\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n';
-const HELLO_KEYS = ['type', 'id', 'name', 'user_name', 'machine', 'alive', 'restored', 'cwd', 'replay_bytes', 'replay_from', 'history_from', 'history_stopped', 'cast'];
+const HELLO_KEYS = ['type', 'id', 'name', 'user_name', 'machine', 'alive', 'restored', 'cwd', 'replay_bytes', 'replay_from', 'history_from', 'history_stopped', 'cast', 'assignment'];
 // (`cast`: the server takes input for other tabs along with this one's — BT-006 FR-11, item 17.)
 // (`unseen`, `bell`: what a tab nobody is looking at has to say — BT-003 FR-68. `profile`: the profile the tab was opened with — FR-70. `title`: the title the program gave its terminal — FR-72. `pinned`, `color`: a tab that is pinned, and its colour — FR-77, FR-78.)
-const SESSION_KEYS = ['id', 'name', 'user_name', 'subtitle', 'created_at', 'alive', 'cwd', 'unseen', 'bell', 'profile', 'title', 'pinned', 'color', 'group'];
+const SESSION_KEYS = ['id', 'name', 'user_name', 'subtitle', 'created_at', 'alive', 'cwd', 'unseen', 'bell', 'profile', 'title', 'pinned', 'color', 'group', 'profile_ref', 'launch_revision', 'assignment', 'profile_pending'];
 // One audit log line: local RFC 3339 time, session label, origin, text.
 const AUDIT_LINE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\tsession=[^\t]+\tvia=(ws|api|server)\t[^\t\r\n]*$/;
 
@@ -577,6 +577,56 @@ async function transcript(s, id, since) {
 }
 
 const API_CHECKS = [
+  {
+    id: 'A277', title: 'BT-011: masked editing, injection, rotation, held restore and explicit recovery',
+    async run() {
+      let s = await startServer({ api: true });
+      const post = (p, body, headers) => request(s, 'POST', p, { body, headers });
+      const restart = async () => {
+        const { dir, port } = s;
+        await stopServer(s, { keep: true });
+        s = await startServer({ dir, port });
+      };
+      const list = async () => (await request(s, 'GET', '/api/sessions')).json();
+      try {
+        for (const body of [{ profile: '' }, { profile: 7 }, { profile_id: 'missing' }, { env: {} }, { profile_id: null, profile: null }]) {
+          assertEq((await post('/api/sessions', body)).status, 400, 'invalid profile');
+        }
+        const edit = { revision: 0, name: 'Project', env: [{ name: 'BT_TEST_VAR', value: 'privateMarker', mode: 'private' }] };
+        const made = await post('/profiles', edit);
+        assertEq(made.status, 200, 'edit');
+        const { id } = await made.json();
+        assertEq((await post('/profiles', edit)).status, 409, 'stale editor');
+        assert(!(await (await request(s, 'GET', '/profiles/manage')).text()).includes('privateMarker'), 'masked');
+        assertEq((await post('/profiles/reveal', { id, name: 'BT_TEST_VAR' })).status, 403, 'private');
+        const session = await (await post('/api/sessions', { profile_id: id })).json();
+        assertEq(session.profile_ref.key, id, 'id binding');
+        const ws = await wsOpen(s, { session: session.id });
+        assert(await ws.waitFor(c => c.hello()), 'attached');
+        ws.input((POSIX ? 'test "${#BT_TEST_VAR}" = 13 && echo PRO"FILEOK"' : 'if ($env:BT_TEST_VAR.Length -eq 13) { echo (\'PRO\'+\'FILEOK\') }') + '\r');
+        assert(await ws.waitFor(c => c.plain().includes('PROFILEOK')), 'injected');
+        ws.close();
+        const send = expected_assignment => post('/api/exec', { session: session.id, expected_session: session.id, expected_name: session.name, expected_assignment, command: 'echo hi' });
+        assertEq((await post('/profiles', { ...edit, id, revision: 1, env: [] })).status, 200, 'rotated');
+        assertEq((await send(0)).status, 200, 'still applied');
+        await restart();
+        const [next] = await list();
+        assert(next.assignment && next.assignment !== 0, 'assignment changed');
+        assertEq((await send(0)).status, 409, 'stale assignment');
+        assertEq((await send()).status, 409, 'missing assignment');
+        assertEq((await send(next.assignment)).status, 200, 'fresh assignment');
+        const lock = await (await post('/api/sessions/' + session.id + '/lock', { owner: 'test' })).json();
+        assertEq((await post('/profiles/delete', { id, revision: 2, counts: [1,0,0] })).status, 200, 'delete');
+        await restart();
+        const [held] = await list();
+        assert(held.profile_pending && !held.alive, 'held');
+        const recovery = { session: session.id, profile_id: null };
+        assertEq((await post('/profiles/start', recovery)).status, 409, 'owner only');
+        assertEq((await post('/profiles/start', recovery, { 'X-BT-Operation-Key': lock.key })).status, 200, 'start without assignment');
+        assert((await list())[0].alive, 'running again');
+      } finally { await stopServer(s); }
+    },
+  },
   {
     id: 'A01', title: 'agent API token: header or query for GET; header or body `token` for POST (not the query)',
     async run({ s }) {

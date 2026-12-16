@@ -27,7 +27,7 @@ pub mod unix;
 pub const NOT_INHERITED: &[&str] = &["NO_COLOR"];
 
 /// What to start, and how.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -35,8 +35,15 @@ pub struct SpawnSpec {
     /// Variables set on top of this process's environment (which is
     /// inherited without [`NOT_INHERITED`]).
     pub env: Vec<(String, String)>,
+    pub unset: Vec<String>,
     pub cols: u16,
     pub rows: u16,
+}
+
+impl std::fmt::Debug for SpawnSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnSpec").field("cols", &self.cols).field("rows", &self.rows).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
