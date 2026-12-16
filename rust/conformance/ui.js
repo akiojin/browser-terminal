@@ -18,7 +18,7 @@ const path = require('path');
 const { chromium } = require('playwright-core');
 const {
   JP_TEXT, sleep, startServer, stopServer, request, assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked,
-  readStore, wsOpen, readAudit, pollFor, CheckError, POSIX, PROMPT_RE, sh,
+  readStore, wsOpen, readAudit, pollFor, CheckError, POSIX, PROMPT_RE, sh, streamLines,
 } = require('./lib');
 
 const OUT_DIR = path.join(__dirname, 'out');
@@ -1036,10 +1036,40 @@ const UI_CHECKS = [
         await page.evaluate(async () => { window.finishPaste('STALE_CAST'); await window.pasteDone; });
         assert(!await page.evaluate(() => window.leaked), 'pending cast paste was sent after restart');
         assert(removed, 'unchanged assignment, restarted target no longer selected');
+        // The dialog closes when the PTY is created. The login shell can
+        // still be initializing. Stay on A and ignore B's pre-restart prompt.
+        const waitTarget = async (pattern, description) => {
+          const start = Date.now();
+          let marker = -1;
+          do {
+            const res = await request(s, 'GET', '/api/transcript?session=' + b);
+            assertEq(res.status, 200, 'target transcript');
+            const {alive, text} = await res.json();
+            assert(alive, 'restarted target exited before ' + description);
+            const lines = streamLines(text);
+            marker = lines.lastIndexOf(RESTORE_LINE);
+            if (marker >= 0 && lines.slice(marker + 1).some(line => pattern.test(line))) return Date.now() - start;
+            const rejected = await page.evaluate(() => window.castRejected);
+            assert(!rejected, 'input-rejected: ' + rejected);
+            await sleep(100);
+          } while (Date.now() - start < 30000);
+          throw new CheckError(marker < 0 ? 'no restart marker in target transcript' :
+            'no ' + description + ' in target transcript after restart');
+        };
+        const promptMs = await waitTarget(PROMPT_RE, 'shell prompt');
+        await page.evaluate(() => {
+          ws.addEventListener('message', ({data}) => {
+            if (typeof data !== 'string' || !data.startsWith('{')) return;
+            const msg = JSON.parse(data);
+            if (msg.type === 'input-rejected') window.castRejected = msg.code || 'unknown';
+          });
+        });
         await typeRaw(page, 'echo FRESH_CAST');
+        await waitTarget(/^FRESH_CAST$/, 'fresh cast output');
         await page.locator('#tabs .tab[data-id="' + b + '"]').click();
         await attached(page, b);
-        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast reaches restarted shell');
+        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast output missing from rendered tab');
+        return 'target prompt observed after ' + promptMs + ' ms, fresh cast rendered';
       } finally { await stopServer(s); }
     },
   },
