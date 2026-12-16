@@ -6,6 +6,8 @@ pub type Result = std::result::Result<Json, Error>;
 
 impl Session {
     pub(super) fn apply_launch(&mut self, launch: Option<&Launch>) {
+        self.confirmation = uuid::Uuid::new_v4().to_string();
+        self.cwd_tracked = false;
         self.binding = self.binding.applied(launch);
         self.profile = launch.map(|l| l.profile.name.clone());
         for (_, tx) in self.clients.drain(..) {
@@ -94,6 +96,9 @@ impl Core {
             return Err(Error::Unavailable);
         }
         self.reload_catalog();
+        if op == "/profiles/restart" {
+            return self.plan_launch(&body, key, true).map(|p| p.preview);
+        }
         if op == "/profiles/start" {
             return self.start_held(&body, key);
         }
@@ -135,62 +140,47 @@ impl Core {
         Ok(result)
     }
 
-    fn start_held(&mut self, body: &Json, key: Option<&str>) -> Result {
-        let id = body["session"].as_str().ok_or(Error::Invalid)?;
-        let i = self
-            .sessions
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or(Error::Missing)?;
-        let s = &self.sessions[i];
-        if !s.binding.profile_pending || !self.allow_input(s, key, "profile-start") {
-            return Err(Error::Conflict);
-        }
-        if body.get("profile_id").is_none() && body.get("profile").is_none() {
-            return Err(Error::Invalid);
-        }
-        let launch = runtime::parse(body)?
-            .map(|p| self.resolve_profile(&p).ok_or(Error::Invalid))
-            .transpose()?;
-        let changed = s.binding.profile_ref.as_ref() != launch.as_ref().map(|l| &l.reference);
-        let mut cwd = launch
-            .as_ref()
-            .filter(|_| changed)
-            .and_then(|l| l.profile.cwd.clone())
-            .unwrap_or_else(|| PathBuf::from(&s.cwd));
-        if !cwd.is_dir() {
-            cwd = self.cfg.home.clone();
-        }
-        let preview = json!({
-            "before":s.binding.profile_ref, "after":launch.as_ref().map(|l|&l.reference),
-            "name":launch.as_ref().map(|l|&l.profile.name),
-            "launch_revision":launch.as_ref().map(|l|&l.revision), "cwd":cwd,
-            "fallback":self.cfg.home, "assignment":s.binding.assignment
-        });
+    pub(super) fn start_held(&mut self, body: &Json, key: Option<&str>) -> Result {
+        let restart::Plan {
+            index,
+            launch,
+            mut cwd,
+            preview,
+        } = self.plan_launch(body, key, false)?;
         if body["preview"] == true {
             return Ok(preview);
         }
-        if body
-            .get("confirmed")
-            .is_some_and(|expected| *expected != preview)
-        {
-            return Err(Error::Conflict);
-        }
+        let id = self.sessions[index].id.clone();
+        self.recovery.prepare(&id).map_err(|_| Error::Unavailable)?;
+        let generation = uuid::Uuid::new_v4();
         let worker = self
-            .spawn_shell(id, &cwd, launch.as_ref())
+            .spawn_shell(&id, generation, &cwd, launch.as_ref())
             .or_else(|err| {
                 if cwd == self.cfg.home {
                     return Err(err);
                 }
                 cwd = self.cfg.home.clone();
-                self.spawn_shell(id, &cwd, launch.as_ref())
+                self.spawn_shell(&id, generation, &cwd, launch.as_ref())
             })
             .map_err(|_| Error::Unavailable)?;
-        let session = &mut self.sessions[i];
+        if self.recovery.mark(&id, false).is_err() {
+            worker.kill();
+            return Err(Error::Unavailable);
+        }
+        let session = &mut self.sessions[index];
+        session.generation = generation;
         session.apply_launch(launch.as_ref());
         session.cwd = cwd.to_string_lossy().into_owned();
         session.pty = Some(worker);
         session.alive = true;
+        session.away.clear();
+        session.osc7 = Osc7Tracker::default();
+        session.titles = TitleTracker::default();
+        session.title.clear();
+        session.bells = BellTracker::default();
+        session.commands.shell_restarted();
+        session.images.restart();
+        session.sized(INITIAL_COLS, INITIAL_ROWS);
         let suffix = restore_suffix(&session.scrollback);
         session.scrollback.append_marker(&suffix);
         session
@@ -199,7 +189,7 @@ impl Core {
         session.restored_replay = true;
         session.restored_pending_seal = true;
         self.guard.creation_accepted();
-        self.audit(id, "server", "profile: started held session");
+        self.audit(&id, "server", "profile: started shell");
         self.persist_now();
         self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.into()));
         Ok(json!({"ok":true}))

@@ -569,7 +569,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     if (method == Method::GET && path == "/profiles/manage")
-        || (method == Method::POST && matches!(path.as_str(), "/profiles" | "/profiles/delete" | "/profiles/reveal" | "/profiles/start"))
+        || (method == Method::POST && matches!(path.as_str(), "/profiles" | "/profiles/delete" | "/profiles/reveal" | "/profiles/start" | "/profiles/restart"))
     {
         use crate::profiles::Error;
         if !authed { return empty(StatusCode::UNAUTHORIZED); }

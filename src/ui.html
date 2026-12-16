@@ -9650,6 +9650,7 @@ function tabMenuFor(el, x, y) {
     items.push({ key: "pin", label: info.pinned ? "Unpin tab" : "Pin tab", run: () => markTab(id, { pinned: !info.pinned }) });
     items.push({ colors: tabColorName(info, null) || "none", none: true, run: (color) => markTab(id, { color }) });
   }
+  if (info?.alive && !info.restarting && !readOnlySession(info)) items.push({key:"restart", label:"Restart or change profile…", run:() => profileList(info)});
   if (info?.profile_pending && !readOnlySession(info)) items.push({key:"start", label:"Start with profile…", run:() => profileList(info)});
   if (info) items.push({ key: "lock", label: lockLabel(info), run: () => showLock(info) });
   if (info && !readOnlySession(info) && "subtitle" in info) {
@@ -9880,13 +9881,15 @@ const profileDlg = document.getElementById("profiledlg");
 let catalog = null, profileRead = 0;
 const managedRows = () => catalog?.profiles || [];
 function profileState(s) {
+  if (s.restarting) return "Restarting…";
   if (s.profile_pending) {
-    const reason = {deleted:"profile deleted", missing:"definition missing", unreadable:"cannot read profiles.json", spawn_failed:"shell failed to start"};
+    const reason = {restart_interrupted:"restart interrupted", recovery_unreadable:"unreadable restart record", deleted:"profile deleted", missing:"definition missing", unreadable:"cannot read profiles.json", spawn_failed:"shell failed to start"};
     return "Start pending · " + (reason[s.profile_pending_reason] || "profile unavailable");
   }
   if (s.profile_ref?.source !== "managed") return "";
   const row = managedRows().find(r => r.id === s.profile_ref.key);
-  return row ? row.name : catalog ? "Profile deleted · cannot restart" : "Profile unavailable";
+  if (!row) return catalog ? "Profile deleted · choose another to restart" : "Profile unavailable";
+  return s.alive && row.launch_revision !== s.launch_revision ? "Changed · " + row.name : row.name;
 }
 function profileNode(tag, parent, text) {
   const el = document.createElement(tag);
@@ -9911,7 +9914,7 @@ async function profilePost(path, body) {
   const res = await fetchWithin("/profiles" + path + authQuery(), {
     method:"POST", headers:{"Content-Type":"application/json", ...(body.session ? operationHeaders(body.session) : {})},
     body:JSON.stringify(body), cache:"no-store"
-  });
+  }, path === "/restart" ? 60000 : undefined);
   if (res.status === 409) {
     const conflict = await res.json().catch(() => null);
     if (conflict?.error === "duplicate_name") throw new Error("This profile name is already in use.");
@@ -9929,7 +9932,9 @@ function profilePage(title) {
   if (!profileDlg.open) profileDlg.showModal();
 }
 async function profileList(session) {
-  profilePage(session ? "Start pending session · " + (session.user_name || session.name) : "Session profiles");
+  const live = session?.alive;
+  const path = live ? "/restart" : "/start";
+  profilePage(session ? (live ? "Restart session · " : "Start pending session · ") + (session.user_name || session.name) : "Session profiles");
   const panel = profileNode("section", profileDlg);
   await loadProfiles();
   if (!panel.isConnected) return;
@@ -9937,11 +9942,20 @@ async function profileList(session) {
   if (!snapshot) profileNode("p", panel, "Managed profiles are unavailable. Check profiles.json and reopen this list.");
   const item = (name, choice) => profileButton(panel, name, async () => {
     const request = {session:session.id, ...choice};
-    const target = await profilePost("/start", {...request, preview:true});
+    const target = await profilePost(path, {...request, preview:true});
     const before = session.profile || target.before?.key || "Default shell";
     const folder = target.cwd === target.fallback ? target.cwd : target.cwd + "\nIf unavailable, use home: " + target.fallback;
-    if (!panel.isConnected || !confirm("Start " + session.name + "?\n" + before + " → " + (target.name || name) + "\nFolder: " + folder)) return;
-    await profilePost("/start", {...request, confirmed:target});
+    const warning = {
+      disabled:"Session changes will not persist after server restart.",
+      blocked:"Session saving is blocked. This assignment will not persist after server restart."
+    }[target.persistence];
+    const impact = live ? "This stops the shell and interrupts running work." : "";
+    const ref = p => p ? p.source + " · " + p.key : "Default shell";
+    const prompt = [(live ? "Restart " : "Start ") + target.label + " (" + session.id + ")?",
+      before + " → " + (target.name || name), ref(target.before) + " → " + ref(target.after),
+      "Folder: " + folder, impact, warning].filter(Boolean).join("\n");
+    if (!panel.isConnected || !confirm(prompt)) return;
+    await profilePost(path, {...request, confirmed:target});
     profileDlg.close();
     refreshSessions();
   });

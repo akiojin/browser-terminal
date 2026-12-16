@@ -953,6 +953,72 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U27', title: 'BT-011: apply edits in place, discard a delayed paste and change assignment',
+    async run({ page }) {
+      const s = await startServer({ api:true, config:['persist_sessions = false'] });
+      try {
+        const post = (path, body) => request(s, 'POST', path, {body});
+        const profile = {name:'Work', revision:0, env:[]};
+        const {id} = await (await post('/profiles', profile)).json();
+        const seat = await (await post('/api/sessions', {profile_id:id})).json();
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + seat.id);
+        await attached(page, seat.id);
+        assertEq((await post('/profiles', {...profile, id, revision:1,
+          env:[{name:'BT_ROTATE', value:'synthetic', mode:'private'}]})).status, 200, 'edit');
+        const tab = page.locator('#tabs .tab.active');
+        await tab.locator('.tprofile').filter({hasText:'Changed'}).waitFor();
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, 'clipboard', {configurable:true,
+            value:{readText:()=>new Promise(resolve => window.finishPaste = resolve)}});
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function (data) {
+            if (String(data).includes('STALE_PASTE')) window.leaked = true;
+            return send.call(this, data);
+          };
+          pasteFromClipboard();
+        });
+        for (const choice of [/^Work ·/, /^Default shell$/]) {
+          await tab.click({button:'right'});
+          await page.click('#tabmenu [data-item="restart"]');
+          const prev = await page.evaluate(() => lastHello.assignment);
+          let prompt;
+          page.once('dialog', d => { prompt = d.message(); return d.accept(); });
+          await page.locator('#profiledlg').getByText(choice).click();
+          await page.waitForFunction(([id, prev]) => sessionId === id && ws && inputSocket === ws &&
+            lastHello.assignment !== prev && sessionList.some(s => s.id === id && s.assignment === lastHello.assignment),
+            [seat.id, prev]);
+          assert(prompt.includes(seat.id) && prompt.includes('running') && prompt.includes('not persist'), 'restart impact');
+          assert(!(await tab.innerText()).includes('Changed'), 'updated');
+          if (choice.test('Work ·')) {
+            await page.evaluate(async () => { window.finishPaste('STALE_PASTE'); await Promise.resolve(); });
+            assert(!await page.evaluate(() => window.leaked), 'old clipboard discarded');
+          }
+        }
+        assert(!await tab.locator('.tprofile').count(), 'unassigned');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
+    id: 'U28', title: 'BT-011: show unreadable restart evidence and explicitly resume a held tab',
+    async run({ page }) {
+      const file = 'restart-pending.json';
+      const s = await startServer({restore:true, prepare:dir => fs.writeFileSync(path.join(dir, file), 'broken')});
+      try {
+        const id = 'c0ffee01';
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
+        const tab = page.locator('#tabs .tab.active');
+        await tab.locator('.tprofile').filter({hasText:'unreadable restart record'}).waitFor();
+        assertEq(fs.readFileSync(path.join(s.dir, file), 'utf8'), JSON.stringify([id]), 'held');
+        await tab.click({button:'right'});
+        await page.click('#tabmenu [data-item="start"]');
+        page.once('dialog', dialog => dialog.accept());
+        await page.locator('#profiledlg').getByText('Default shell', {exact:true}).click();
+        await page.waitForFunction(id => sessionList.some(t => t.id === id && t.alive && !t.profile_pending), id);
+        assertEq(fs.readFileSync(path.join(s.dir, file), 'utf8'), '[]', 'released');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
     id: 'U26', title: 'BT-011: edit, reveal only on request, seal, select and delete a managed profile',
     async run({ page }) {
       let s = await startServer({ api: true });
