@@ -2396,6 +2396,11 @@ impl Core {
         }
         let position = self.past.iter().position(|p| p.id == id).ok_or(ReopenError::NoSuchSession)?;
         let record = self.past[position].clone();
+        // Reopen replays saved history, but launches a new shell outside the
+        // startup restore batch. Never reuse a cached managed environment.
+        if record.binding.as_ref().and_then(Binding::managed_id).is_some() {
+            self.reload_catalog();
+        }
         let text = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
         // Where the store has the session's whole history (Issue #140),
         // what is read is its end — what memory held when the tab was
@@ -3734,6 +3739,51 @@ mod tests {
         let next = rig.attach_new();
         assert_eq!(rig.list()[3].name, "shell-4");
         drop((plus, next));
+    }
+
+    fn managed_past_fixture() -> (Persisted, Rig, SessionInfo) {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        rig.core.cfg.profiles_path = Some(p.dir.join("profiles.json"));
+        let edit = serde_json::json!({"revision":0, "name":"project", "env":[
+            {"name":"TEST_VALUE","mode":"private","value":"before"}
+        ]});
+        rig.core.manage("/profiles", edit, None).unwrap();
+        let info = rig.core.create(None, Some("project".into()), None).unwrap();
+        rig.output(0, b"kept\r\n");
+        assert!(rig.core.close(&info.id));
+        (p, rig, info)
+    }
+
+    #[test]
+    fn managed_past_reopen_applies_external_edits_without_a_list_refresh() {
+        let (p, mut rig, original) = managed_past_fixture();
+        let path = p.dir.join("profiles.json");
+        let mut data: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data["profiles"][0]["env"][0]["value"] = Json::from("after");
+        std::fs::write(&path, data.to_string()).unwrap();
+
+        let reopened = rig.core.reopen(&original.id).unwrap();
+        let spawns = rig.backend.spawns.lock().unwrap();
+        assert!(spawns[1].spec.env.iter().any(|(k, v)| k == "TEST_VALUE" && v == "after"));
+        assert_ne!(reopened.id, original.id);
+        assert_eq!(reopened.binding.assignment, 0);
+        assert_ne!(reopened.binding.launch_revision, original.binding.launch_revision);
+    }
+
+    #[test]
+    fn managed_past_reopen_rejects_unreadable_definitions_and_keeps_history() {
+        let (p, mut rig, original) = managed_past_fixture();
+        let path = p.dir.join("profiles.json");
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(matches!(rig.core.reopen(&original.id), Err(ReopenError::Shell(_))));
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
+        assert!(rig.list().is_empty());
+        assert_eq!(rig.core.past[0].id, original.id);
+        assert!(rig.core.past_history(&rig.core.past[0]).starts_with(b"kept"));
+        std::fs::write(path, saved).unwrap();
+        assert!(rig.core.reopen(&original.id).is_ok());
     }
 
     #[test]
