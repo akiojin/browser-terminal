@@ -999,6 +999,51 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U29', title: 'BT-011: restarting a cast target with the same assignment invalidates a pending paste',
+    async run({ page }) {
+      const s = await startServer({api:true});
+      try {
+        const create = async () => (await (await request(s, 'POST', '/api/sessions', {body:{}})).json()).id;
+        const a = await create(), b = await create();
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + a);
+        await attached(page, a);
+        const menu = async (id, item) => {
+          await page.locator('#tabs .tab[data-id="' + id + '"]').click({button:'right'});
+          await page.click('#tabmenu [data-item="' + item + '"]');
+        };
+        await menu(a, 'cast');
+        await menu(b, 'cast');
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, 'clipboard', {configurable:true,
+            value:{readText:()=>new Promise(resolve => window.finishPaste = resolve)}});
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function (data) {
+            if (String(data).includes('STALE_CAST')) window.leaked = true;
+            return send.call(this, data);
+          };
+          window.pasteDone = pasteFromClipboard();
+        });
+        await menu(b, 'restart');
+        page.once('dialog', d => d.accept());
+        await page.locator('#profiledlg').getByText('Default shell', {exact:true}).click();
+        await page.locator('#profiledlg').waitFor({state:'hidden'});
+        const removed = await page.evaluate(async ([a,b]) => {
+          await refreshSessions();
+          return sessionId === a && sessionList.find(s => s.id === b)?.assignment === 0 && !castIds.has(b);
+        }, [a,b]);
+        // Re-selecting the same ID cannot legitimize the previous clipboard read.
+        if (removed) await menu(b, 'cast');
+        await page.evaluate(async () => { window.finishPaste('STALE_CAST'); await window.pasteDone; });
+        assert(!await page.evaluate(() => window.leaked), 'pending cast paste was sent after restart');
+        assert(removed, 'unchanged assignment, restarted target no longer selected');
+        await typeRaw(page, 'echo FRESH_CAST');
+        await page.locator('#tabs .tab[data-id="' + b + '"]').click();
+        await attached(page, b);
+        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast reaches restarted shell');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
     id: 'U28', title: 'BT-011: show unreadable restart evidence and explicitly resume a held tab',
     async run({ page }) {
       const file = 'restart-pending.json';

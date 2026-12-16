@@ -7351,6 +7351,8 @@ function sendInput(data, typed, auto) {
     const frame = { type: "input", data };
     if (also.length) {
       frame.also = also;
+      // Send even an empty map: an unmarked target may restart in flight.
+      frame.cast_revisions = Object.fromEntries(sessionList.filter(s => also.includes(s.id) && s.cast_revision).map(s => [s.id, s.cast_revision]));
       frame.assignments = Object.fromEntries(also.map(id => [id, sessionList.find(s => s.id === id)?.assignment ?? 0]));
     }
     else if (auto && !typed) frame.auto = true;
@@ -8403,7 +8405,7 @@ function readOnlySession(info) { return !!info?.lock && !ownsLock(info); }
 function inputReadOnly() { return readOnlySession(sessionList.find((s) => s.id === sessionId)); }
 function inputOwner() {
   const s = sessionList.find(s => s.id === sessionId);
-  return JSON.stringify([attachGen, sessionId, s?.lock?.revision, s?.assignment, [...castIds]]);
+  return JSON.stringify([attachGen, sessionId, s?.lock?.revision, s?.assignment, [...castIds].map(id => [id, sessionList.find(t => t.id === id)?.cast_revision])]);
 }
 function operationHeaders(id) {
   const info = sessionList.find((s) => s.id === id) || pastList.find((s) => s.id === id);
@@ -9781,7 +9783,8 @@ async function refreshSessions() {
     sessionListShown = seq;
     const previousOwner = inputOwner();
     for (const id of castIds) {
-      if (sessionList.find(s => s.id === id)?.assignment !== list?.find(s => s.id === id)?.assignment) castIds.delete(id);
+      const before = sessionList.find(s => s.id === id), after = list?.find(s => s.id === id);
+      if (before?.assignment !== after?.assignment || before?.cast_revision !== after?.cast_revision) castIds.delete(id);
     }
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
     if (previousOwner !== inputOwner()) ime.value = "";

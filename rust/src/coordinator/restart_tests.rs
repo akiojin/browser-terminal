@@ -504,3 +504,132 @@ fn same_assignment_keeps_cwd_and_drops_old_socket_even_without_a_lock() {
         assert!(replay.try_recv().unwrap().is_err());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_batch_programs_pass_restart_preflight() {
+    let p = Persisted::new();
+    let mut r = setup(&p, false);
+    let id = r.attach_new().session();
+    for name in ["tool.cmd", "tool.BAT"] {
+        let path = p.dir.join(name);
+        std::fs::write(&path, b"@echo off\r\n").unwrap();
+        r.core.cfg.shell.program = path.to_string_lossy().into_owned();
+        assert!(
+            r.core
+                .manage(
+                    "/profiles/restart",
+                    json!({"session":id,"profile_id":null,"preview":true}),
+                    None
+                )
+                .is_ok(),
+            "{name}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_app_execution_alias_passes_restart_preflight_when_installed() {
+    use std::os::windows::fs::MetadataExt;
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let apps = PathBuf::from(local).join("Microsoft").join("WindowsApps");
+    let Some(alias) = ["winget.exe", "wt.exe", "python.exe", "bash.exe", "wsl.exe"]
+        .iter()
+        .map(|name| apps.join(name))
+        .find(|p| {
+            p.symlink_metadata()
+                .is_ok_and(|m| m.file_attributes() & 0x400 != 0)
+        })
+    else {
+        return;
+    };
+    let p = Persisted::new();
+    let mut r = setup(&p, false);
+    let id = r.attach_new().session();
+    r.core.cfg.shell.program = alias.to_string_lossy().into_owned();
+    assert!(
+        r.core
+            .manage(
+                "/profiles/restart",
+                json!({"session":id,"profile_id":null,"preview":true}),
+                None
+            )
+            .is_ok(),
+        "{alias:?}"
+    );
+}
+
+#[test]
+fn empty_store_repairs_damaged_record_only_when_store_is_readable() {
+    for readable in [true, false] {
+        let p = Persisted::new();
+        if readable {
+            store::save_store(&p.store(), &[]).unwrap();
+        } else {
+            std::fs::write(p.store(), b"broken store").unwrap();
+        }
+        let file = p.dir.join("restart-pending.json");
+        std::fs::write(&file, b"broken").unwrap();
+        let mut r = setup(&p, true);
+        if readable {
+            assert_eq!(std::fs::read(&file).unwrap(), b"[]");
+            assert!(p
+                .files()
+                .iter()
+                .any(|name| name.starts_with("restart-pending.corrupt-")));
+            let id = r.attach_new().session();
+            p.disk.flush();
+            drop(r);
+            assert!(setup(&p, true).core.session_mut(&id).unwrap().alive);
+        } else {
+            assert_eq!(std::fs::read(&file).unwrap(), b"broken");
+        }
+        assert!(p
+            .audit_lines()
+            .iter()
+            .any(|line| line.contains("restart-pending.json")));
+    }
+}
+
+#[test]
+fn in_flight_cast_cannot_cross_a_same_assignment_restart() {
+    let p = Persisted::new();
+    let mut r = setup(&p, false);
+    let mut a = r.attach_new();
+    let b = r.attach_new().session();
+    let mut body = json!({"session":b,"profile_id":null,"preview":true});
+    body["confirmed"] = r
+        .core
+        .manage("/profiles/restart", body.clone(), None)
+        .unwrap();
+    body["preview"] = json!(false);
+    let (reply, mut answer) = oneshot::channel();
+    r.core.begin_restart(body, None, reply);
+    r.emit(1, PtyEvent::Exited);
+    assert!(answer.try_recv().unwrap().is_ok());
+    let target = r.core.session_mut(&b).unwrap().info();
+    assert_eq!(target.binding.assignment, 0);
+    let frame = |versions| WsInput {
+        data: b"cast".to_vec(),
+        also: vec![b.clone()],
+        assignments: Some(HashMap::from([(b.clone(), json!(0))])),
+        cast_revisions: Some(versions),
+        ..Default::default()
+    };
+    let client = a.attached.as_ref().unwrap().client;
+    r.core.ws_input(&a.session(), client, frame(HashMap::new()));
+    assert!(a.drain().contains(&Outbound::Text(
+        r#"{"type":"input-rejected","code":"assignment_mismatch"}"#.into()
+    )));
+    r.core.ws_input(
+        &a.session(),
+        client,
+        frame(HashMap::from([(b.clone(), target.cast_revision.unwrap())])),
+    );
+    for i in [0, 2] {
+        assert_eq!(r.ops(i, 1), [PtyOp::Write(b"cast".to_vec())]);
+    }
+}

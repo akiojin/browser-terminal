@@ -7,6 +7,7 @@ pub type Result = std::result::Result<Json, Error>;
 impl Session {
     pub(super) fn apply_launch(&mut self, launch: Option<&Launch>) {
         self.confirmation = uuid::Uuid::new_v4().to_string();
+        self.cast_revision = Some(uuid::Uuid::new_v4().to_string());
         self.cwd_tracked = false;
         self.binding = self.binding.applied(launch);
         self.profile = launch.map(|l| l.profile.name.clone());

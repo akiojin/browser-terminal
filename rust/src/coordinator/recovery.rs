@@ -14,7 +14,7 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
-    pub(super) fn read(store: &Path, plan: &RestorePlan) -> Self {
+    pub(super) fn read(store: &Path, plan: &RestorePlan, readable: bool) -> Self {
         let path = store.with_file_name("restart-pending.json");
         let mut state = Self {
             path: Some(path.clone()),
@@ -32,10 +32,18 @@ impl Recovery {
                     .collect();
                 // Without a restore source there are no IDs to reconstruct.
                 // Never turn unreadable evidence into an empty list in that case.
-                state.repair_required = state.ids.is_empty() || state.rebuild().is_err();
+                state.repair_required = !readable || state.rebuild().is_err();
             }
         }
         state
+    }
+
+    pub(super) fn diagnostic(&self) -> Option<&'static str> {
+        self.damaged.then_some(if self.repair_required {
+            "restart-pending.json unreadable; unable to reconstruct pending IDs, original retained"
+        } else {
+            "restart-pending.json unreadable; original archived, pending IDs rebuilt from the session store"
+        })
     }
 
     fn load(path: &Path) -> io::Result<BTreeSet<String>> {

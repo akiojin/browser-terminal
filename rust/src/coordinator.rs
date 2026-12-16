@@ -314,6 +314,8 @@ pub struct SessionInfo {
     pub binding: Binding,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub restarting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_revision: Option<String>,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -560,6 +562,7 @@ pub struct WsInput {
     pub also: Vec<String>,
     pub keys: HashMap<String, String>,
     pub assignments: Option<HashMap<String, Json>>,
+    pub cast_revisions: Option<HashMap<String, String>>,
     pub lines: Option<Arc<Mutex<LineAudit>>>,
 }
 
@@ -672,6 +675,8 @@ struct Session {
     generation: uuid::Uuid,
     // UI confirmation must expire even if a restart kept the same assignment.
     confirmation: String,
+    // Ephemeral cast target identity. The persistent assignment can stay unchanged.
+    cast_revision: Option<String>,
     restarting: bool,
     /// Its tab is pinned (BT-003 FR-77), and the colour of its own (FR-78).
     pinned: bool,
@@ -846,6 +851,7 @@ impl Session {
             bell: self.bell,
             binding: self.binding.clone(),
             restarting: self.restarting,
+            cast_revision: self.cast_revision.clone(),
             profile: self.profile.clone(),
             title: self.title.clone(),
             pinned: self.pinned,
@@ -1616,6 +1622,7 @@ impl Core {
             generation,
             confirmation: uuid::Uuid::new_v4().to_string(),
             restarting: false,
+            cast_revision: None,
             id,
             name,
             user_name: new.user_name,
@@ -1776,7 +1783,8 @@ impl Core {
         if source.restarting || source.binding.profile_pending || targets.clone().any(|other| {
             let target = self.sessions.iter().find(|s| s.id == *other);
             let expected = input.assignments.as_ref().and_then(|a| a.get(other));
-            target.is_some_and(|s| s.restarting || !s.binding.accepts(expected))
+            target.is_some_and(|s| s.restarting || !s.binding.accepts(expected)
+                || input.cast_revisions.as_ref().is_some_and(|versions| versions.get(other) != s.cast_revision.as_ref()))
                 || input.assignments.is_some() && !target.is_some_and(|s| s.alive)
         }) {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"assignment_mismatch"}"#.into()));
@@ -2782,7 +2790,10 @@ impl Core {
             }
             // (Taken, not copied: the histories are in memory once.)
             let plan = std::mem::take(&mut reading.plan);
-            self.recovery = recovery::Recovery::read(&reading.path, &plan);
+            self.recovery = recovery::Recovery::read(&reading.path, &plan, reading.source != store::Source::None);
+            if let Some(message) = self.recovery.diagnostic() {
+                self.audit("server", "server", message);
+            }
             let planned = plan.sessions.len();
             let on_disk = std::mem::take(&mut reading.on_disk);
             self.restored_bindings = std::mem::take(&mut reading.bindings);

@@ -60,13 +60,55 @@ fn usable(path: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn app_execution_alias(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+        },
+    };
+    // GetBinaryTypeW cannot inspect an App Execution Alias. Read its tag
+    // without following the link or launching the application.
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000001B;
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    if wide.iter().any(|&c| c == b'*' as u16 || c == b'?' as u16) {
+        return false;
+    }
+    // SAFETY: the path is terminated and the output is read only on success.
+    unsafe {
+        let mut data = std::mem::MaybeUninit::<WIN32_FIND_DATAW>::uninit();
+        let handle = FindFirstFileW(wide.as_ptr(), data.as_mut_ptr());
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        FindClose(handle);
+        let data = data.assume_init();
+        data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && data.dwReserved0 == IO_REPARSE_TAG_APPEXECLINK
+    }
+}
+
 fn executable(program: &str, cwd: &Path, launch: Option<&Launch>) -> bool {
     let path = Path::new(program);
     let check = |mut p: PathBuf| {
         if cfg!(windows) && p.extension().is_none() {
             p.set_extension("exe");
         }
-        p.is_file() && usable(&p)
+        #[cfg(windows)]
+        {
+            if p.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+            }) {
+                return p.is_file();
+            }
+            (p.is_file() && usable(&p)) || app_execution_alias(&p)
+        }
+        #[cfg(unix)]
+        {
+            p.is_file() && usable(&p)
+        }
     };
     if path.components().count() > 1 {
         return check(cwd.join(path));
