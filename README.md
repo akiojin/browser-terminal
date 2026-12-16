@@ -278,6 +278,10 @@ persist_sessions = true   # restore sessions after a server restart
 
 The agent API opens a session with a profile by its name: `POST /api/sessions` with `{"profile": "Ubuntu"}`. Use a unique name, `{"profile_source":"config","profile":"Ubuntu"}` for a config entry, or `{"profile_id":"<managed-id>"}` for a managed profile. Omit the selection for the default shell. The API cannot edit definitions or supply environment overrides.
 
+Open **Settings → Session profiles** to create a profile, then use the menu beside **+** to open a session with it. Config entries are read-only. New variables are write-only by default. You can reveal a revealable variable individually. Making it write-only is permanent. Remove and recreate it with a new value to choose again. **Set empty** supplies an empty string, **Remove** restores normal inheritance and **Exclude from child** removes an inherited variable. Select WSL forwarding individually.
+
+Editing a definition affects future launches. Deleting it leaves running processes and their credentials intact. Revoke credentials with their issuer. A missing managed profile pauses startup on restore. Right-click the tab and choose **Start with profile…** to select another profile or the default shell. A locked tab requires the owner's key.
+
 Managed profiles store environment values in `profiles.json` next to the config. Protect this file like your token. Only the selected child process receives the overrides. Programs can print values into terminal history, Past sessions and transcripts. Run install and start the server from an unassigned session or external terminal. Older installers or modified environments can pass profile values to the server.
 
 To open a tab where another one is, right-click the tab and choose *New tab in this directory*. The agent API does the same with `{"cwd_of": "<session id>"}` (it can go together with `profile`).
