@@ -48,6 +48,7 @@ enum Verb {
     Check,
     Apply,
     Cancel,
+    Rollback,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,8 +74,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
         Some("check") => Verb::Check,
         Some("apply") => Verb::Apply,
         Some("cancel") => Verb::Cancel,
+        Some("rollback") => Verb::Rollback,
         Some(other) => return Err(format!("unknown update command: {other}")),
-        None => return Err("update needs a command: status, check, apply or cancel".to_string()),
+        None => return Err("update needs a command: status, check, apply, cancel or rollback".to_string()),
     };
     let mut command = Command { verb, config: None, ticket: None, accept_store_format: false, now: false, confirm: false };
     while let Some(flag) = it.next() {
@@ -242,10 +244,39 @@ fn stage_only(cfg: &Config) -> (Vec<String>, i32) {
     }
 }
 
+fn rollback(dir: &std::path::Path) -> Result<String, String> {
+    use std::io::Write;
+    use crate::store;
+    let (install, slot) = crate::install::current_install().ok_or("rollback requires an installed copy")?;
+    let busy = "stop the host and finish any update before rollback";
+    let _trial = super::lock::begin_trial(&install).ok().flatten().ok_or(busy)?;
+    let _host = super::lock::become_host(&install).ok().flatten().ok_or(busy)?;
+    let current = bt_install::selection::read(&install).map_err(|_| "cannot read selection")?;
+    if slot != current.confirmed() { return Err("run the confirmed version".into()); }
+    let previous = current.previous().ok_or("no previous version")?;
+    if !bt_install::layout::product_path(&install, previous).is_file() {
+        return Err("previous version is missing".into());
+    }
+    let reading = store::read_store(&store::store_path(dir));
+    if reading.failure.is_some() { return Err("cannot reliably count affected sessions".into()); }
+    let affected = reading.bindings.values().filter(|b| b.profile_ref.is_some() || b.assignment != 0).count();
+    let swapped = super::permit::manual_rollback(&install, &current, affected, |warning| {
+        println!("{warning}");
+        print!("Switch to slot {previous}? Type ROLLBACK to confirm: ");
+        let mut line = String::new();
+        std::io::stdout().flush().is_ok() && std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "ROLLBACK"
+    }).map_err(|e| e.to_string())?;
+    swapped.map(|_| format!("selected slot {previous}")).ok_or_else(|| "rollback cancelled".into())
+}
+
 fn run(command: &Command) -> (Vec<String>, i32) {
     let cfg_path = command.config.clone().unwrap_or_else(config::default_config_path);
     // Asking never creates a config.
     let cfg = match config::load_existing(&cfg_path) {
+        Ok(loaded) if command.verb == Verb::Rollback => return match rollback(&loaded.dir) {
+            Ok(message) => (vec![message], 0),
+            Err(message) => (vec![message], EXIT_FAILED),
+        },
         Ok(loaded) => loaded.cfg,
         Err(e) => return (vec![format!("cannot read the config {}: {e}", cfg_path.display())], EXIT_FAILED),
     };
@@ -262,6 +293,7 @@ fn run(command: &Command) -> (Vec<String>, i32) {
             let body = json!({ "mode": mode, "own_session": own_session, "accept_store_format": command.accept_store_format });
             ("POST", "/update/apply", Some(body), Duration::from_secs(600))
         }
+        Verb::Rollback => unreachable!("handled locally"),
         Verb::Cancel => ("POST", "/update/cancel", Some(json!({})), Duration::from_secs(30)),
     };
     let first = match ask(&cfg, method, path, body.as_ref(), timeout) {

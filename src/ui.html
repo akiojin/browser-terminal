@@ -711,6 +711,18 @@
                   border: 1px solid var(--err-border); }
   #errreconnect:hover { background: var(--err-btn-hover); }
   .grow { flex: 1; }
+  #profiledlg { width:min(610px,90vw); max-height:84vh; overflow:auto; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  #profiledlg::backdrop { background:var(--backdrop); }
+  #profiledlg :is(header,footer,section>div,fieldset) { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+  #profiledlg section { display:grid; gap:10px; margin-top:12px; min-width:0; }
+  #profiledlg fieldset { min-width:0; border:1px solid var(--border); border-radius:6px; }
+  #profiledlg :is(input,select) { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:5px; padding:7px; min-width:0; }
+  #profiledlg input:not([type=checkbox]) { flex:1 1 155px; }
+  #profiledlg button { max-width:100%; overflow-wrap:anywhere; white-space:normal; }
+  #profiledlg p { margin:0; font-size:13px; color:var(--muted); }
+  #profiledlg [role=alert] { position:sticky; top:0; color:var(--accent); background:var(--panel); }
+  #profiledlg [hidden] { display:none; }
+  #profiledlg .primary { background:var(--accent); color:var(--accent-ink); }
 </style>
 </head>
 <body>
@@ -762,7 +774,9 @@
 </aside>
 <div id="sideshade" hidden></div>
 <div id="profmenu" role="menu" aria-label="Profiles" hidden></div>
+<dialog id="profiledlg" aria-label="Session profiles"></dialog>
 <div id="setpanel" role="dialog" aria-label="Settings" hidden>
+  <div class="setrow"><button id="manageprofiles" type="button">Session profiles…</button></div>
   <div class="setrow"><span id="setthemelabel">Theme</span>
     <span class="setopts" role="radiogroup" aria-labelledby="setthemelabel">
       <button type="button" role="radio" data-theme-pick="dark">Dark</button>
@@ -6708,6 +6722,7 @@ document.getElementById("histclose").onclick = () => {
   ime.focus({ preventScroll: true });
 };
 let ws = null;
+let inputSocket = null, lastHello = null;
 let linkOn = null;        // last setStatus state: true on, false off, null busy
 let currentAlive = false; // the attached session's shell is still running
 function updateControlStates() {
@@ -7081,7 +7096,7 @@ function connect() {
   dropSocket();
   const q = new URLSearchParams(token ? { token } : {});
   q.set("session", sessionId || "new");
-  if (!sessionId && newProfile) q.set("profile", newProfile);
+  if (!sessionId && newProfile) for (const [k,v] of Object.entries(newProfile)) q.set(k,v);
   if (!sessionId && newCwdOf) q.set("cwd_of", newCwdOf);
   if (!sessionId && newGroup) q.set("group", newGroup);
   // The count belongs to one session, and to the screen as it is now.
@@ -7092,6 +7107,7 @@ function connect() {
   let numbered = false;
   const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?" + q);
   ws = sock;
+  inputSocket = null;
   sock.binaryType = "arraybuffer";
   // Fresh decoder per connection: a shared one would leak an unfinished
   // multi-byte sequence from the previous connection into this replay.
@@ -7144,6 +7160,8 @@ function connect() {
         // what this page has not seen yet. The screen stays as it is.
         numbered = true;
         streamAcked = streamSeq;
+        inputSocket = sock;
+        loadProfiles();
         if (streamDecoder) decoder = streamDecoder;
         inputGuardUntil = 0;
         resetRecovery();
@@ -7169,6 +7187,10 @@ function connect() {
           errorAlertArmed = false;
           sessionId = msg.id;
           castSupported = msg.cast === true;
+          inputSocket = sock;
+          if (!lastHello || lastHello.id !== msg.id || lastHello.assignment !== msg.assignment || msg.restored) ime.value = "";
+          lastHello = { id: msg.id, assignment: msg.assignment };
+          loadProfiles();
           // (A session somebody asked for here is one they chose: its group remembers it.)
           if (newSessionWanted || activeToSay === msg.id) noteActive(msg.id);
           activeToSay = null;
@@ -7259,6 +7281,13 @@ function connect() {
         } else if (msg.type === "input-rejected" && msg.code === "locked") {
           tabNote("Input refused. Check the session owner.");
           refreshSessions();
+        } else if (msg.type === "profiles_changed") {
+          loadProfiles();
+        } else if (msg.type === "input-rejected" && msg.code === "assignment_mismatch") {
+          tabNote("Input refused. Check the target profiles before typing again.");
+          castIds.clear();
+          paintCast();
+          refreshSessions();
         } else if (msg.type === "tabs_moved") {
           // A tab was moved (here or in another page): the tabs follow
           // now, not with the next poll of the list (BT-003 FR-61).
@@ -7312,6 +7341,7 @@ var castSupported = false;
 // so that a session into which nothing else went counts as one nobody
 // typed into (BT-003 FR-82); a server that does not know it reads past it.
 function sendInput(data, typed, auto) {
+  if (ws !== inputSocket) return false;
   if (readOnlySession(sessionList.find((s) => s.id === sessionId))) return false;
   if (typed) sayTyped = true; // (its echo is not read out: BT-009 FR-42)
   if (typed && boxSel) boxClear(); // (as a selection goes when something is typed)
@@ -7319,7 +7349,10 @@ function sendInput(data, typed, auto) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId).filter((id) => !readOnlySession(sessionList.find((s) => s.id === id))) : [];
     const frame = { type: "input", data };
-    if (also.length) frame.also = also;
+    if (also.length) {
+      frame.also = also;
+      frame.assignments = Object.fromEntries(also.map(id => [id, sessionList.find(s => s.id === id)?.assignment ?? 0]));
+    }
     else if (auto && !typed) frame.auto = true;
     for (const id of [sessionId, ...also]) {
       if (ownsLock(sessionList.find((s) => s.id === id))) {
@@ -7664,7 +7697,7 @@ async function pasteFromClipboard() { // Paste button / Ctrl+Shift+V path
 // whatever has the focus, and goes to the shell once. Not taken: a paste
 // into another field of the page (the tab's name), which is that field's.
 document.addEventListener("paste", (e) => {
-  if (tabsDlg.open || !moreMenu.hidden || !profMenu.hidden || !tabMenu.hidden || !setPanel.hidden) return;
+  if (profileDlg.open || tabsDlg.open || !moreMenu.hidden || !profMenu.hidden || !tabMenu.hidden || !setPanel.hidden) return;
   if (pasteDlg.open) { e.preventDefault(); return; } // a paste is being asked about: not a second one
   const target = e.target;
   const field = target && target !== ime && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ""));
@@ -8368,7 +8401,10 @@ function ownsLock(info) {
 }
 function readOnlySession(info) { return !!info?.lock && !ownsLock(info); }
 function inputReadOnly() { return readOnlySession(sessionList.find((s) => s.id === sessionId)); }
-function inputOwner() { return sessionList.find((s) => s.id === sessionId)?.lock?.revision; }
+function inputOwner() {
+  const s = sessionList.find(s => s.id === sessionId);
+  return JSON.stringify([attachGen, sessionId, s?.lock?.revision, s?.assignment, [...castIds]]);
+}
 function operationHeaders(id) {
   const info = sessionList.find((s) => s.id === id) || pastList.find((s) => s.id === id);
   const credential = ownsLock(info) && operationCredential(id);
@@ -8515,7 +8551,7 @@ function renderTabs() {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, s.lock?.revision, ownsLock(s), sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
+  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, profileState(s), s.lock?.revision, ownsLock(s), sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -8598,7 +8634,8 @@ function renderTabs() {
       if (parts.user) { part("tsep", " · "); part("tuser", parts.user); }
       else part("ttitle", parts.title);
     }
-    if (parts.state) part("tstate", parts.state);
+    if (parts.state && !s.profile_pending) part("tstate", parts.state);
+    if (profileState(s)) part("towner tprofile", profileState(s));
     if (s.lock) part("towner", (ownsLock(s) ? "Owner · " : "Read only · ") + s.lock.owner);
     const closeEl = document.createElement("button");
     closeEl.className = "tclose";
@@ -9613,6 +9650,7 @@ function tabMenuFor(el, x, y) {
     items.push({ key: "pin", label: info.pinned ? "Unpin tab" : "Pin tab", run: () => markTab(id, { pinned: !info.pinned }) });
     items.push({ colors: tabColorName(info, null) || "none", none: true, run: (color) => markTab(id, { color }) });
   }
+  if (info?.profile_pending && !readOnlySession(info)) items.push({key:"start", label:"Start with profile…", run:() => profileList(info)});
   if (info) items.push({ key: "lock", label: lockLabel(info), run: () => showLock(info) });
   if (info && !readOnlySession(info) && "subtitle" in info) {
     items.push({ key: "rename", label: "Edit name and subtitle…", run: () => editSession(info) });
@@ -9741,6 +9779,9 @@ async function refreshSessions() {
     if (seq < sessionListShown) return false;
     sessionListShown = seq;
     const previousOwner = inputOwner();
+    for (const id of castIds) {
+      if (sessionList.find(s => s.id === id)?.assignment !== list?.find(s => s.id === id)?.assignment) castIds.delete(id);
+    }
     sessionList = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
     if (previousOwner !== inputOwner()) ime.value = "";
     if (groups) {
@@ -9833,14 +9874,215 @@ function runTabKey(action, fromPane) {
 // + itself opens what it always opened.
 const newWithBtn = document.getElementById("newwith");
 const profMenu = document.getElementById("profmenu");
+// BT-011: only this editor ever asks for a stored value. Never cache one
+// in the session list, a persisted preference, or a form restored by history.
+const profileDlg = document.getElementById("profiledlg");
+let catalog = null, profileRead = 0;
+const managedRows = () => catalog?.profiles || [];
+function profileState(s) {
+  if (s.profile_pending) {
+    const reason = {deleted:"profile deleted", missing:"definition missing", unreadable:"cannot read profiles.json", spawn_failed:"shell failed to start"};
+    return "Start pending · " + (reason[s.profile_pending_reason] || "profile unavailable");
+  }
+  if (s.profile_ref?.source !== "managed") return "";
+  const row = managedRows().find(r => r.id === s.profile_ref.key);
+  return row ? row.name : catalog ? "Profile deleted · cannot restart" : "Profile unavailable";
+}
+function profileNode(tag, parent, text) {
+  const el = document.createElement(tag);
+  if (text) el.textContent = text;
+  parent.appendChild(el);
+  return el;
+}
+function profileButton(parent, text, action) {
+  const b = profileNode("button", parent, text);
+  b.type = "button";
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await action(); }
+    catch (err) {
+      const note = profileDlg.querySelector('[role="alert"]');
+      if (note && b.isConnected) note.textContent = err.message;
+    } finally { if (b.isConnected) b.disabled = false; }
+  };
+  return b;
+}
+async function profilePost(path, body) {
+  const res = await fetchWithin("/profiles" + path + authQuery(), {
+    method:"POST", headers:{"Content-Type":"application/json", ...(body.session ? operationHeaders(body.session) : {})},
+    body:JSON.stringify(body), cache:"no-store"
+  });
+  if (res.status === 409) {
+    const conflict = await res.json().catch(() => null);
+    if (conflict?.error === "duplicate_name") throw new Error("This profile name is already in use.");
+  }
+  if (!res.ok) throw new Error(res.status === 409 ? "Conflict. Check ownership or reopen the list and review the latest settings." :
+    "Request refused. Check the definition and server availability.");
+  return res.json();
+}
+function profilePage(title) {
+  profileDlg.replaceChildren();
+  const top = profileNode("header", profileDlg);
+  profileNode("strong", top, title);
+  profileButton(top, "Close", () => profileDlg.close());
+  profileNode("div", profileDlg).setAttribute("role","alert");
+  if (!profileDlg.open) profileDlg.showModal();
+}
+async function profileList(session) {
+  profilePage(session ? "Start pending session · " + (session.user_name || session.name) : "Session profiles");
+  const panel = profileNode("section", profileDlg);
+  await loadProfiles();
+  if (!panel.isConnected) return;
+  const snapshot = catalog;
+  if (!snapshot) profileNode("p", panel, "Managed profiles are unavailable. Check profiles.json and reopen this list.");
+  const item = (name, choice) => profileButton(panel, name, async () => {
+    const request = {session:session.id, ...choice};
+    const target = await profilePost("/start", {...request, preview:true});
+    const before = session.profile || target.before?.key || "Default shell";
+    const folder = target.cwd === target.fallback ? target.cwd : target.cwd + "\nIf unavailable, use home: " + target.fallback;
+    if (!panel.isConnected || !confirm("Start " + session.name + "?\n" + before + " → " + (target.name || name) + "\nFolder: " + folder)) return;
+    await profilePost("/start", {...request, confirmed:target});
+    profileDlg.close();
+    refreshSessions();
+  });
+  if (session) item("Default shell", {profile_id:null});
+  else if (snapshot) profileButton(panel, "New profile", () => profileEdit(snapshot));
+  for (const p of managedRows()) {
+    if (session) { item(p.name + " · " + p.id.slice(0,8), {profile_id:p.id}); continue; }
+    const row = profileNode("div", panel);
+    profileButton(row, p.name, () => profileEdit(snapshot, p));
+    profileButton(row, "Delete", async () => {
+      const [live, stopped, past] = p.counts;
+      if (!confirm("Delete " + p.name + "? " + live + " running, " + stopped + " stopped, " + past +
+        " past. Running programs retain their values. Future starts will be blocked. Revoke credentials with their issuer.")) return;
+      await profilePost("/delete", {id:p.id,revision:snapshot.revision,counts:p.counts});
+      await profileList();
+    });
+  }
+  for (const name of profileNames) {
+    if (session) item(name + " (config)", {profile_source:"config",profile:name});
+    else profileNode("p",panel,name + " · config.toml (read only)");
+  }
+}
+function profileEdit(snapshot, p = {}) {
+  profilePage(p.id ? "Edit profile" : "New profile");
+  const panel = profileNode("section", profileDlg);
+  function field(parent, label, value = "", type = "text") {
+    const input = profileNode("input",parent);
+    input.type = type;
+    input.setAttribute("aria-label",label);
+    input.placeholder = label;
+    input.autocomplete = type === "password" ? "new-password" : "off";
+    input.spellcheck = false;
+    input.value = value || "";
+    return input;
+  }
+  const name = field(panel,"Profile name",p.name);
+  const program = field(panel,"Shell program (optional)",p.program);
+  const args = field(panel,"Arguments as JSON, e.g. [\"-l\"]",p.args && JSON.stringify(p.args));
+  const cwd = field(panel,"Working directory (optional)",p.cwd);
+  profileNode("strong",panel,"Environment");
+  profileNode("p",panel,"Stored on the server. Programs can print values into history and transcripts. Making a variable write-only is permanent.");
+  const rows = profileNode("section",panel);
+  const wslNote = profileNode("p",panel);
+  const wslStatus = () => { wslNote.textContent = rows.querySelector("input:checked") ? "" : "No variables selected for WSL."; };
+  function variable(v = {}) {
+    const row = profileNode("fieldset",rows);
+    const key = field(row,"Variable name",v.name);
+    key.readOnly = !!v.name;
+    const select = (label, choices) => {
+      const el = profileNode("select",row);
+      el.setAttribute("aria-label",label);
+      for (const [value,text] of choices) profileNode("option",el,text).value = value;
+      return el;
+    };
+    const action = select("Action", [...(v.mode ? [["keep","Keep"]] : []), ["set","Set value"], ["unset","Exclude from child"]]);
+    if (v.unset) action.value = "unset";
+    const mode = select("Visibility", [["private","Write-only"], ...(v.mode === "private" ? [] : [["visible","Revealable"]])]);
+    mode.value = v.mode || "private";
+    const value = field(row,"Variable value","","password");
+    const label = profileNode("label",row,"WSL ");
+    const wsl = field(label,"Pass to WSL","","checkbox");
+    wsl.checked = !!v.wsl;
+    wsl.onchange = wslStatus;
+    let entered = false, generation = 0;
+    value.oninput = () => { entered = true; };
+    const empty = profileButton(row,"Set empty", () => { value.value = ""; entered = true; value.placeholder = "Empty string"; });
+    const reveal = v.mode === "visible" && profileButton(row,"Reveal",async () => {
+      if (value.type === "text") { reset(); return; }
+      const turn = ++generation;
+      const data = await profilePost("/reveal",{id:p.id,name:v.name});
+      if (!row.isConnected || turn !== generation) return;
+      value.type = "text";
+      value.value = data.value;
+      reveal.textContent = "Hide";
+    });
+    function reset() {
+      generation++;
+      const keep = action.value === "keep", unset = action.value === "unset";
+      value.type = "password";
+      value.value = "";
+      entered = false;
+      value.placeholder = keep ? "••••••••" : "Variable value";
+      value.disabled = keep;
+      value.hidden = label.hidden = mode.hidden = unset;
+      empty.hidden = keep || unset;
+      mode.disabled = v.mode === "private";
+      if (unset) wsl.checked = false;
+      if (reveal) { reveal.hidden = !keep || mode.value !== "visible"; reveal.textContent = "Reveal"; }
+      wslStatus();
+    }
+    action.onchange = reset;
+    mode.onchange = () => { if (action.value === "keep") reset(); };
+    profileButton(row,"Remove",() => { row.remove(); wslStatus(); });
+    row.collect = body => {
+      if (action.value === "unset") { body.unset.push(key.value); return; }
+      const entry = {name:key.value,mode:mode.value,wsl:wsl.checked};
+      if (!v.mode) entry.fresh = true;
+      if (action.value === "set") {
+        if (!entered) throw new Error("Enter a value or choose Set empty.");
+        entry.value = value.value;
+      }
+      body.env.push(entry);
+    };
+    reset();
+  }
+  for (const v of p.env || []) variable(v);
+  for (const k of p.unset || []) variable({name:k,unset:true});
+  wslStatus();
+  profileButton(panel,"Add variable", () => variable());
+  const buttons = profileNode("footer",panel);
+  profileButton(buttons,"Back", () => profileList());
+  profileButton(buttons,"Save",async () => {
+    const body = {revision:snapshot.revision,id:p.id,name:name.value,program:program.value || null,cwd:cwd.value || null,env:[],unset:[]};
+    if (args.value) {
+      try { body.args = JSON.parse(args.value); } catch { throw new Error("Use a JSON array for shell arguments."); }
+    }
+    for (const row of rows.children) row.collect(body);
+    await profilePost("",body);
+    if (panel.isConnected) await profileList();
+  }).className = "primary";
+  name.focus();
+}
+profileDlg.onclose = () => { if (profileDlg.open) return; profileDlg.replaceChildren(); ime.focus({preventScroll:true}); };
+document.getElementById("manageprofiles").onclick = () => { closeSettings(false); profileList(); };
+window.addEventListener("focus", () => loadProfiles());
+
 let profileNames = [];
 async function loadProfiles() {
+  const turn = ++profileRead;
   try {
+    const info = await fetchWithin("/profiles/manage" + authQuery(), {cache:"no-store"});
+    const data = info.ok ? await info.json() : null;
+    if (turn !== profileRead) return;
+    catalog = data;
+    renderTabs();
     const res = await fetchWithin("/profiles" + authQuery());
     const list = res.ok ? await res.json() : [];
     profileNames = Array.isArray(list) ? list.map((p) => (p && typeof p.name === "string" ? p.name : "")).filter(Boolean) : [];
   } catch (_) { /* (a server without profiles, or one that did not answer: the list is as it was) */ }
-  newWithBtn.hidden = profileNames.length === 0;
+  if (turn !== profileRead) return;
+  newWithBtn.hidden = !profileNames.length && !managedRows().length;
   if (newWithBtn.hidden) closeProfMenu(false);
 }
 function closeProfMenu(refocus) {
@@ -9859,12 +10101,16 @@ function openProfMenu() {
     b.textContent = text;
     b.title = text;
     if (cls) b.className = cls;
-    if (profile) b.dataset.profile = profile;
+    if (profile) b.dataset.profile = text;
     b.onclick = () => { closeProfMenu(false); openNewSession(profile); ime.focus({ preventScroll: true }); };
     profMenu.appendChild(b);
   };
   item("Default shell", null, "pmdefault");
-  for (const name of profileNames) item(name, name, "");
+  for (const name of profileNames) item(name, catalog ? {profile_source:"config", profile:name} : {profile:name}, "");
+  for (const p of managedRows()) {
+    const ambiguous = profileNames.includes(p.name) || managedRows().some(other => other.id !== p.id && other.name === p.name);
+    item(ambiguous ? p.name + " · " + p.id.slice(0,8) : p.name, {profile_id:p.id}, "");
+  }
   profMenu.hidden = false;
   newWithBtn.setAttribute("aria-expanded", "true");
   // Under the button, inside the window.
@@ -9876,7 +10122,7 @@ function openProfMenu() {
 newWithBtn.onclick = async () => {
   if (!profMenu.hidden) { closeProfMenu(true); return; }
   await loadProfiles(); // (the config may have been changed and the server started again)
-  if (profileNames.length) openProfMenu();
+  if (profileNames.length || managedRows().length) openProfMenu();
 };
 profMenu.addEventListener("keydown", (e) => {
   const items = Array.from(profMenu.children), at = items.indexOf(document.activeElement);

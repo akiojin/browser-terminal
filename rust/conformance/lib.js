@@ -104,7 +104,7 @@ function writePosixHome(home) {
 // check can assert that no shorter list was ever served.
 async function startServer({
   restore = false, api = false, dir = null, port = null, shell = POSIX_SHELL, envShell = POSIX_SHELL,
-  config = [], rawConfig = null, prepare = null, cwd = null, wait = true,
+  config = [], rawConfig = null, prepare = null, cwd = null, wait = true, executable = RUST_EXE,
 } = {}) {
   const fresh = dir === null;
   if (fresh) {
@@ -156,7 +156,7 @@ async function startServer({
   // own (CREATE_NO_WINDOW) — the one interruptServer sends Ctrl+C to.
   // (Taken before the process exists: anything it starts is younger.)
   const spawnedAt = Date.now();
-  const child = spawn(RUST_EXE, ['--config', cfgPath], { env, cwd: cwd || dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const child = spawn(executable, ['--config', cfgPath], { env, cwd: cwd || dir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });

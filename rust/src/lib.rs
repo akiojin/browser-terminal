@@ -51,6 +51,7 @@ pub mod resume;
 pub mod perf;
 pub mod plain;
 pub mod preview;
+pub mod profiles;
 pub mod pty;
 pub mod restore;
 pub mod scrollback;

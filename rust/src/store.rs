@@ -72,6 +72,7 @@ pub struct PastRecord {
     pub closed_at: String,
     /// The profile its tab was opened with; none: the shell of `+`.
     pub profile: Option<String>,
+    pub binding: Option<crate::profiles::runtime::Binding>,
     /// The history — empty while it is `on_disk`.
     pub scrollback: Vec<u8>,
     /// The history is in a file of the split store, and is read when the
@@ -362,6 +363,7 @@ pub struct StoreReading {
     pub groups: Vec<crate::tabs::Group>,
     /// The profile each session was opened with, by its id (none in format 1).
     pub profiles: std::collections::HashMap<String, String>,
+    pub bindings: std::collections::HashMap<String, crate::profiles::runtime::Binding>,
     /// The open sessions whose tab is pinned or has a colour of its own
     /// (BT-003 FR-79), by the session's id: (pinned, colour).
     pub tab_marks: std::collections::HashMap<String, (bool, Option<String>)>,
@@ -418,6 +420,7 @@ pub fn read_store(path: &Path) -> StoreReading {
         split_set_aside: false,
         tab_order: read.tab_order,
         groups: read.groups,
+        bindings: read.bindings,
         profiles: read.profiles,
         tab_marks: read.tab_marks,
         untouched: read.untouched,
@@ -489,6 +492,7 @@ fn read_one(path: &Path) -> StoreReading {
         // (A store of format 1 does not say the order of the tabs.)
         tab_order: false,
         groups: Vec::new(),
+        bindings: Default::default(),
         profiles: Default::default(),
         tab_marks: Default::default(),
         untouched: Default::default(),
@@ -719,7 +723,7 @@ mod tests {
     }
 
     fn past(id: &str, name: &str, scrollback: &[u8]) -> Arc<PastRecord> {
-        Arc::new(PastRecord { profile: None,
+        Arc::new(PastRecord { binding: None, profile: None,
             id: id.into(),
             name: name.into(),
             user_name: None,

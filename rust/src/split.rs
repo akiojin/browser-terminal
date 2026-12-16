@@ -174,6 +174,8 @@ struct IndexSession {
     /// shell of `+`. A version that knows no profiles reads past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    binding: Option<crate::profiles::runtime::Binding>,
     /// The tab is pinned (BT-003 FR-77), and the colour of its own
     /// (FR-78). A tab without them is written as it always was; a version
     /// that knows neither reads past them.
@@ -226,6 +228,8 @@ struct IndexPast {
     closed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    binding: Option<crate::profiles::runtime::Binding>,
     history: PastRef,
 }
 
@@ -853,6 +857,7 @@ pub struct SplitReading {
     /// The profile each session — open or past — was opened with, by the
     /// session's id; one that is not here had the shell of `+`.
     pub profiles: HashMap<String, String>,
+    pub bindings: HashMap<String, crate::profiles::runtime::Binding>,
     /// The open sessions whose tab is pinned or has a colour of its own
     /// (BT-003 FR-79), by the session's id: (pinned, colour).
     pub tab_marks: HashMap<String, (bool, Option<String>)>,
@@ -880,6 +885,7 @@ fn load_index(path: &Path) -> Result<Option<Index>, IndexFailure> {
 pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, IndexFailure> {
     let Some(index) = load_index(index)? else { return Ok(None) };
     let mut plan = RestorePlan::default();
+    let mut bindings = HashMap::new();
     let mut profiles = HashMap::new();
     let mut tab_marks = HashMap::new();
     let mut untouched = std::collections::HashSet::new();
@@ -915,6 +921,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             }
         };
         on_disk.push(disk);
+        if let Some(binding) = s.binding { bindings.insert(s.id.clone(), binding); }
         if let Some(profile) = s.profile.filter(|p| !p.is_empty()) {
             profiles.insert(s.id.clone(), profile);
         }
@@ -953,6 +960,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             alt_entry: p.history.alt_entry,
             held_end: p.history.held_end,
         };
+        if let Some(binding) = p.binding { bindings.insert(p.id.clone(), binding); }
         if let Some(profile) = p.profile.filter(|p| !p.is_empty()) {
             profiles.insert(p.id.clone(), profile);
         }
@@ -970,7 +978,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
             on_disk: Some(on_disk),
         });
     }
-    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, groups: index.groups, profiles, tab_marks, untouched, problems }))
+    Ok(Some(SplitReading { plan, on_disk, migrated_from: index.migrated_from, tab_order: index.tab_order, groups: index.groups, bindings, profiles, tab_marks, untouched, problems }))
 }
 
 /// One open tab in a save: who it is, and what of its history the save
@@ -987,6 +995,7 @@ pub struct OpenSave {
     pub alive: bool,
     /// The profile the tab was opened with; none: the shell of `+`.
     pub profile: Option<String>,
+    pub binding: Option<crate::profiles::runtime::Binding>,
     /// The tab is pinned; the colour of its own (BT-003 FR-79).
     pub pinned: bool,
     pub color: Option<String>,
@@ -1739,6 +1748,7 @@ impl Writer {
                 cwd: Some(open.cwd.clone()).filter(|s| !s.is_empty()),
                 created_at: Some(open.created_at.clone()).filter(|s| !s.is_empty()),
                 alive: open.alive,
+                binding: open.binding.clone(),
                 profile: open.profile.clone().filter(|s| !s.is_empty()),
                 pinned: open.pinned,
                 color: open.color.clone().filter(|c| crate::tabs::COLORS.contains(&c.as_str())),
@@ -1821,6 +1831,7 @@ impl Writer {
                 created_at: Some(p.created_at.clone()).filter(|s| !s.is_empty()),
                 last_active_at: p.last_active_at.clone().filter(|s| !s.is_empty()),
                 closed_at: Some(p.closed_at.clone()).filter(|s| !s.is_empty()),
+                binding: p.binding.clone(),
                 profile: p.profile.clone().filter(|s| !s.is_empty()),
                 history,
             });
@@ -1940,7 +1951,7 @@ mod tests {
     }
 
     fn open(id: &str, start: u64, from: u64, bytes: &[u8]) -> OpenSave {
-        OpenSave { profile: None, pinned: false, color: None, untouched: false,
+        OpenSave { binding: None, profile: None, pinned: false, color: None, untouched: false,
             id: id.into(),
             name: format!("shell-{id}"),
             user_name: None,
@@ -1960,7 +1971,7 @@ mod tests {
     }
 
     fn past(id: &str, bytes: &[u8]) -> Arc<PastRecord> {
-        Arc::new(PastRecord { profile: None,
+        Arc::new(PastRecord { binding: None, profile: None,
             id: id.into(),
             name: format!("shell-{id}"),
             user_name: Some("build".into()),

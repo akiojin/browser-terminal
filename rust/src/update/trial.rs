@@ -118,7 +118,7 @@ pub fn pty_probe(backend: &dyn PtyBackend, timeout: Duration) -> bool {
     } else {
         ("/bin/sh".to_string(), vec!["-c".into(), format!("echo {PTY_MARK}")])
     };
-    let spec = SpawnSpec { program, args, cwd: std::env::temp_dir(), env: Vec::new(), cols: 80, rows: 24 };
+    let spec = SpawnSpec { program, args, cwd: std::env::temp_dir(), env: Vec::new(), unset: vec![], cols: 80, rows: 24 };
     let (seen, events) = std::sync::mpsc::channel::<PtyEvent>();
     let seen = std::sync::Mutex::new(seen);
     let sink = Box::new(move |event: PtyEvent| {

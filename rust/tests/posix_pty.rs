@@ -25,7 +25,7 @@ fn sh_spec(script: &str) -> SpawnSpec {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
         cwd: std::env::temp_dir(),
-        env: vec![("BT_PTY_TEST".into(), "from-env".into()), ("TERM".into(), "xterm-256color".into())],
+        unset: vec![], env: vec![("BT_PTY_TEST".into(), "from-env".into()), ("TERM".into(), "xterm-256color".into())],
         cols: 80,
         rows: 24,
     }

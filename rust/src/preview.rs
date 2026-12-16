@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     fn record(scrollback: &[u8]) -> Arc<PastRecord> {
-        Arc::new(PastRecord { profile: None,
+        Arc::new(PastRecord { binding: None, profile: None,
             id: "aaaa1111".into(),
             name: "shell-1".into(),
             user_name: None,
@@ -310,7 +310,7 @@ mod tests {
         // …and with the place the store keeps of it (the tab's last save).
         let mut closed = (*record(&stream)).clone();
         closed.closed = Some(crate::split::Closed {
-            last: crate::split::OpenSave { profile: None, pinned: false, color: None, untouched: false,
+            last: crate::split::OpenSave { binding: None, profile: None, pinned: false, color: None, untouched: false,
                 id: "aaaa1111".into(),
                 name: "shell-1".into(),
                 user_name: None,

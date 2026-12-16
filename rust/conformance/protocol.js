@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const {
   UI_HTML, JP_TEXT, RESTORE_HISTORY, POSIX, sh, sleep, startServer, stopServer, request, wsOpen, stripAnsi,
-  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, streamLines, readAudit, pollFor,
+  assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked, streamLines, readAudit, pollFor, readStore,
 } = require('./lib');
 
 const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
@@ -15,10 +15,10 @@ const EXIT_NOTE = '\r\n\x1b[33m[process exited]\x1b[0m\r\n';
 const RESTORE_BOUNDARY = '\x07\x1b\\\x1b[?2026l\x1b]7373;bt;keep-screen\x07\x1b[?1049l\x1b[?1;66;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25h\x1b7\x1b[r\x1b8';
 const RESTORE_MARKER = RESTORE_BOUNDARY +
   '\r\n\x1b[33m--- session restored after restart; the previous shell and its programs ended ---\x1b[0m\r\n';
-const HELLO_KEYS = ['type', 'id', 'name', 'user_name', 'machine', 'alive', 'restored', 'cwd', 'replay_bytes', 'replay_from', 'history_from', 'history_stopped', 'cast'];
+const HELLO_KEYS = ['type', 'id', 'name', 'user_name', 'machine', 'alive', 'restored', 'cwd', 'replay_bytes', 'replay_from', 'history_from', 'history_stopped', 'cast', 'assignment'];
 // (`cast`: the server takes input for other tabs along with this one's — BT-006 FR-11, item 17.)
 // (`unseen`, `bell`: what a tab nobody is looking at has to say — BT-003 FR-68. `profile`: the profile the tab was opened with — FR-70. `title`: the title the program gave its terminal — FR-72. `pinned`, `color`: a tab that is pinned, and its colour — FR-77, FR-78.)
-const SESSION_KEYS = ['id', 'name', 'user_name', 'subtitle', 'created_at', 'alive', 'cwd', 'unseen', 'bell', 'profile', 'title', 'pinned', 'color', 'group'];
+const SESSION_KEYS = ['id', 'name', 'user_name', 'subtitle', 'created_at', 'alive', 'cwd', 'unseen', 'bell', 'profile', 'title', 'pinned', 'color', 'group', 'profile_ref', 'launch_revision', 'assignment', 'profile_pending'];
 // One audit log line: local RFC 3339 time, session label, origin, text.
 const AUDIT_LINE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\tsession=[^\t]+\tvia=(ws|api|server)\t[^\t\r\n]*$/;
 
@@ -577,6 +577,106 @@ async function transcript(s, id, since) {
 }
 
 const API_CHECKS = [
+  {
+    id: 'A278', title: 'BT-011: environment isolation, explicit unset and guarded nested starts',
+    async run() {
+      const { spawnSync } = require('child_process');
+      const { RUST_EXE } = require('./lib');
+      const path = require('path');
+      const s = await startServer({ api: true });
+      const post = (p, body) => request(s, 'POST', p, { body });
+      try {
+        const managed = [];
+        for (const [i,name] of ['one','two'].entries()) {
+          const env = [{ name:'BT_PROFILE_ONLY', mode:'private', value:'x'.repeat(i+1) }];
+          if (!i) env.push({ name:'NO_COLOR', mode:'private', value:'x' });
+          const p = await (await post('/profiles', { name, revision:i, env, unset:['BT_CONF_DIR'] })).json();
+          managed.push(p.id);
+        }
+        const sockets = await Promise.all([...managed, null].map(id => wsOpen(s, id ? {session:'new',profile_id:id} : {session:'new'})));
+        await Promise.all(sockets.map(async (socket,i) => {
+          assert(await socket.waitFor(c => c.hello()), 'session attached');
+          const expected = i === 2 ? 0 : i+1;
+          const check = POSIX
+            ? 'test "${#BT_PROFILE_ONLY}" = ' + expected + ' && test "${#NO_COLOR}" = ' + Number(!i) + ' && test ' + (i === 2 ? '-n' : '-z') + ' "$BT_CONF_DIR" && echo IS"OLATED"'
+            : 'if ($env:BT_PROFILE_ONLY.Length -eq ' + expected + ' -and $env:NO_COLOR.Length -eq ' + Number(!i) + ' -and [bool]$env:BT_CONF_DIR -eq $' + (i === 2) + ') { echo (\'IS\'+\'OLATED\') }';
+          socket.input(check + '\r');
+          assert(await socket.waitFor(c => c.plain().includes('ISOLATED')), 'child environment ' + i);
+          socket.close();
+        }));
+        const blocked = path.join(s.dir, 'blocked');
+        const env = {...process.env, BROWSER_TERMINAL_MANAGED:'1', BT_NO_TRAY:'1'};
+        for (const args of [['install','--dir',blocked,'--no-start','--no-autostart','--yes'], ['--config',path.join(blocked,'config.toml')]]) {
+          const out = spawnSync(RUST_EXE, args, {env,encoding:'utf8',timeout:5000,windowsHide:true});
+          assert(out.status !== 0 && out.stderr.includes('unassigned session'), 'nested start refused');
+          assert(!fs.existsSync(blocked), 'no launch files created');
+        }
+        const status = spawnSync(RUST_EXE, ['update','status','--config',path.join(s.dir,'config.toml')], {env,timeout:10000,windowsHide:true});
+        assertEq(status.status,0,'resident update request still available');
+        const bad = await wsOpen(s,{session:'new',profile:'one',profile_id:managed[0]});
+        assert(await bad.waitFor(c => c.closed) && !bad.hello(), 'invalid WS selection');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
+    id: 'A277', title: 'BT-011: masked editing, injection, rotation, held restore and explicit recovery',
+    async run() {
+      let s = await startServer({ api: true });
+      const post = (p, body, headers) => request(s, 'POST', p, { body, headers });
+      const restart = async () => {
+        const { dir, port } = s;
+        await stopServer(s, { keep: true });
+        s = await startServer({ dir, port });
+      };
+      const list = async () => (await request(s, 'GET', '/api/sessions')).json();
+      try {
+        for (const body of [{ profile: '' }, { profile: 7 }, { profile_id: 'missing' }, { env: {} }, { profile_id: null, profile: null }]) {
+          assertEq((await post('/api/sessions', body)).status, 400, 'invalid profile');
+        }
+        const edit = { revision: 0, name: 'Project', env: [{ name: 'BT_TEST_VAR', value: 'privateMarker', mode: 'private' }] };
+        const made = await post('/profiles', edit);
+        assertEq(made.status, 200, 'edit');
+        const { id } = await made.json();
+        assertEq((await post('/profiles', edit)).status, 409, 'stale editor');
+        assert(!(await (await request(s, 'GET', '/profiles/manage')).text()).includes('privateMarker'), 'masked');
+        assertEq((await post('/profiles/reveal', { id, name: 'BT_TEST_VAR' })).status, 403, 'private');
+        const session = await (await post('/api/sessions', { profile_id: id })).json();
+        assertEq(session.profile_ref.key, id, 'id binding');
+        const ws = await wsOpen(s, { session: session.id });
+        assert(await ws.waitFor(c => c.hello()), 'attached');
+        ws.input((POSIX ? 'test "${#BT_TEST_VAR}" = 13 && echo PRO"FILEOK"' : 'if ($env:BT_TEST_VAR.Length -eq 13) { echo (\'PRO\'+\'FILEOK\') }') + '\r');
+        assert(await ws.waitFor(c => c.plain().includes('PROFILEOK')), 'injected');
+        ws.close();
+        const send = expected_assignment => post('/api/exec', { session: session.id, expected_session: session.id, expected_name: session.name, expected_assignment, command: 'echo hi' });
+        assertEq((await post('/profiles', { ...edit, id, revision: 1, env: [] })).status, 200, 'rotated');
+        assertEq((await send(0)).status, 200, 'still applied');
+        assert((await pollFor(() => readStore(s.dir), r => r.sessions.some(t => t.id === session.id && t.binding))).ok, 'initial binding saved');
+        await restart();
+        const [next] = await list();
+        assert(next.assignment && next.assignment !== 0, 'assignment changed');
+        assertEq((await send(0)).status, 409, 'stale assignment');
+        assertEq((await send()).status, 409, 'missing assignment');
+        assertEq((await send(next.assignment)).status, 200, 'fresh assignment');
+        const lock = await (await post('/api/sessions/' + session.id + '/lock', { owner: 'test' })).json();
+        assertEq((await post('/profiles/delete', { id, revision: 2, counts: [1,0,0] })).status, 200, 'delete');
+        assert(lock.key, 'lock acquired');
+        // stopServer kills the process without waiting for the disk queue.
+        assert((await pollFor(() => readStore(s.dir), r => r.sessions.some(t => t.id === session.id && t.lock && t.binding.assignment === next.assignment))).ok, 'lock and applied assignment saved');
+        await restart();
+        const [held] = await list();
+        assert(held.profile_pending && !held.alive, 'held');
+        assertEq(held.profile_pending_reason, 'deleted', 'specific reason for hold');
+        const recovery = { session: session.id, profile_id: null };
+        assertEq((await post('/profiles/start', recovery)).status, 409, 'owner only');
+        const headers = { 'X-BT-Operation-Key': lock.key };
+        const preview = await (await post('/profiles/start', {...recovery, preview:true}, headers)).json();
+        assert(preview.cwd && preview.before && !preview.after, 'resolved working directory and assignments');
+        assertEq((await post('/profiles/start', {...recovery, confirmed:{...preview,cwd:'stale'}}, headers)).status,409,'stale confirmation');
+        assertEq((await post('/profiles/start', {...recovery, confirmed:preview}, headers)).status, 200, 'start without assignment');
+        assert((await list())[0].alive, 'running again');
+      } finally { await stopServer(s); }
+    },
+  },
   {
     id: 'A01', title: 'agent API token: header or query for GET; header or body `token` for POST (not the query)',
     async run({ s }) {

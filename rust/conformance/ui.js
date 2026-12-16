@@ -953,6 +953,67 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U26', title: 'BT-011: edit, reveal only on request, seal, select and delete a managed profile',
+    async run({ page }) {
+      let s = await startServer({ api: true });
+      try {
+        const { id } = await (await request(s, 'POST', '/api/sessions', { body: {} })).json();
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
+        await attached(page, id);
+        const open = async () => {
+          await page.click('#settings');
+          await page.click('#manageprofiles');
+        };
+        const d = page.locator('#profiledlg');
+        await open();
+        await d.getByText('New profile', {exact:true}).click();
+        await d.getByLabel('Profile name').fill('Sandbox');
+        await d.getByText('Add variable').click();
+        await d.getByLabel('Variable name').fill('BT_TEST');
+        const mode = d.getByLabel('Visibility');
+        assertEq(await mode.inputValue(), 'private', 'write-only by default');
+        await mode.selectOption('visible');
+        const value = d.getByLabel('Variable value');
+        await value.fill('uiTestValue');
+        assertEq(await value.getAttribute('type'), 'password', 'masked entry');
+        await d.getByText('Save', {exact:true}).click();
+        await d.getByText('Sandbox', {exact:true}).click();
+        assertEq(await value.inputValue(), '', 'no saved value on open');
+        await d.getByText('Reveal', {exact:true}).click();
+        await page.waitForFunction(() => document.querySelector('#profiledlg input[aria-label="Variable value"]').value === 'uiTestValue');
+        await mode.selectOption('private');
+        await d.getByText('Save', {exact:true}).click();
+        await d.getByText('Sandbox', {exact:true}).click();
+        assert(await mode.isDisabled() && !(await d.getByText('Reveal', {exact:true}).count()), 'cannot unseal');
+        assert(!await page.evaluate(() => JSON.stringify(localStorage).includes('uiTestValue')), 'no persistent copy');
+        await page.keyboard.press('Escape');
+        await page.click('#newwith');
+        await page.click('#profmenu [data-profile="Sandbox"]');
+        await page.waitForFunction(() => sessionList.some(t => t.id === sessionId && t.profile_ref?.source === 'managed'));
+        await open();
+        page.once('dialog', dialog => dialog.accept());
+        await d.getByText('Delete', {exact:true}).click();
+        await page.keyboard.press('Escape');
+        await page.locator('#tabs .tab.active .tprofile').filter({hasText:'deleted'}).waitFor();
+        const managed = await page.evaluate(() => sessionId);
+        assert((await pollFor(() => readStore(s.dir), r => r.sessions.some(t => t.id === managed && t.binding))).ok, 'managed session saved');
+        const { dir, port } = s;
+        await page.goto('about:blank');
+        await stopServer(s, {keep:true});
+        s = await startServer({dir,port});
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + managed);
+        await page.locator('#tabs .tab.active .tprofile').filter({hasText:'pending'}).waitFor();
+        await page.locator('#tabs .tab.active').click({button:'right'});
+        await page.click('#tabmenu [data-item="start"]');
+        let confirmation;
+        page.once('dialog', dialog => { confirmation = dialog.message(); return dialog.accept(); });
+        await d.getByText('Default shell', {exact:true}).click();
+        await page.waitForFunction(id => sessionList.some(t => t.id === id && t.alive && t.assignment !== 0 && !t.profile_ref), managed);
+        assert(confirmation.includes('Sandbox → Default shell') && confirmation.includes('Folder: '), 'start preview');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
     id: 'U24', title: 'BT-010: owner, read-only view, explicit UI takeover and invalidation of the old key',
     async run({ page }) {
       const s = await startServer({ api: true });
