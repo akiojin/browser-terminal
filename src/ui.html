@@ -147,6 +147,10 @@
            border: 1px solid var(--accent); border-radius: 6px; padding: 5px 10px; line-height: 1.3;
            width: 220px; }
   #renameinput:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #profileview { flex: 0 1 158px; min-width: 80px; height: 30px; padding: 0 6px; font: inherit;
+    font-size: 12.5px; text-overflow: ellipsis; background: var(--btn-bg); color: var(--text); border: 1px solid var(--btn-border); border-radius: 6px; }
+  #viewhidden { color: var(--accent); white-space: nowrap; padding: 4px 6px; }
+  .tab .texception { color: var(--accent); font-size: 11px; }
   #new { flex: none; background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
   /* Profiles (BT-009 FR-25): beside +, the list of the shells a tab can be opened with. */
   #create:has(#newwith:not([hidden])) #new { border-radius: 6px 0 0 6px; }
@@ -734,6 +738,7 @@
       <button id="new" title="New session (Alt+Shift+T)" aria-label="New session" aria-keyshortcuts="Alt+Shift+T">+</button>
       <button id="newwith" hidden aria-haspopup="menu" aria-expanded="false" title="New session with a profile" aria-label="New session with a profile">&#9662;</button>
     </div>
+    <button id="viewhidden" hidden aria-live="polite"></button>
     <span id="curname" hidden></span>
     <input id="renameinput" hidden aria-label="session name" maxlength="80" placeholder="Session name" title="Enter: set the name (empty clears it). Esc: leave it as it was.">
     <span class="grow"></span>
@@ -4379,6 +4384,28 @@ function tabKeyTarget(ids, at, dir) {
 var DEFAULT_GROUP_ID = "default";
 // The groups that have a heading: all of them — but the default group
 // only while it has sessions.
+// Views are local projections. Keep groupList and sessionList intact for
+// ordered moves, search, deletion counts and the other windows.
+function viewOf(s) {
+  const ref = s.profile_ref;
+  return !ref ? "none" : ref.source === "config" ? "config:" + ref.key : ref.key;
+}
+function viewChoice(view) {
+  if (view === "all" || view === "none") return null;
+  return view.startsWith("config:") ? {profile_source:"config", profile:view.slice(7)} : {profile_id:view};
+}
+function profileScope(sessions, groups, view, exception = null) {
+  if (view === "all") return {sessions, groups};
+  const visible = sessions.filter(s => s.id === exception || viewOf(s) === view);
+  const ids = new Set(visible.map(s => s.id));
+  const shown = [];
+  for (const group of groups) {
+    const members = group.sessions.filter(id => ids.has(id));
+    if (members.length || (!group.sessions.length && group.id !== DEFAULT_GROUP_ID))
+      shown.push({...group, sessions:members});
+  }
+  return {sessions:visible, groups:shown};
+}
 function groupsShown(groups) {
   return (groups || []).filter((g) => g && Array.isArray(g.sessions) && (g.id !== DEFAULT_GROUP_ID || g.sessions.length > 0));
 }
@@ -4934,15 +4961,83 @@ let newProfile = null; // the profile the new session is asked for with (BT-009 
 let newCwdOf = null;   // the session in whose directory the new one is asked to start (BT-009 FR-35); null: where every tab starts
 let newGroup = null;   // the group the new one is asked to be made in (BT-009 FR-49); null: the default group
 if (newSessionWanted) sessionId = null;
-// The session this browser showed last (in any of its tabs): where a page
-// opened without a session goes, while that session is still open.
-const LAST_SESSION_KEY = "bt_last_session";
-function lastShownSession(list) {
-  let last = null;
-  try { last = localStorage.getItem(LAST_SESSION_KEY); } catch (e) { /* storage unavailable */ }
-  if (!last || !Array.isArray(list)) return null;
-  return list.some((s) => s && s.alive && s.id === last) ? last : null;
+// The session last shown by this view in this window.
+const viewPicker = document.createElement("select");
+viewPicker.id = "profileview";
+viewPicker.setAttribute("aria-label", "Profile view and new session default");
+const hiddenTabs = document.getElementById("viewhidden");
+const viewLast = new Map();
+function viewRead(key) {
+  try { return sessionStorage.getItem(key); } catch { return null; }
 }
+function viewSave(key, value) {
+  if (!PANE) try { sessionStorage.setItem(key, value); } catch { /* private window */ }
+}
+let profileView = PANE ? "all" : params.get("view") || viewRead("bt_view") || "all";
+viewSave("bt_view", profileView);
+if (newSessionWanted) newProfile = viewChoice(profileView);
+function inView(s) { return profileView === "all" || viewOf(s) === profileView; }
+function viewLanding(list) {
+  const last = viewLast.get(profileView) || viewRead("bt_view_last:" + profileView);
+  return list.find(s => s.id === last)?.id || list[0]?.id || null;
+}
+function rememberView() {
+  if (!PANE && sessionId && viewLast.get(profileView) !== sessionId &&
+      sessionList.some(s => s.id === sessionId && inView(s))) {
+    viewLast.set(profileView, sessionId);
+    viewSave("bt_view_last:" + profileView, sessionId);
+  }
+}
+function viewAvailable() {
+  const choice = viewChoice(profileView);
+  return !choice || (choice.profile_id ? managedRows().some(p => p.id === choice.profile_id) :
+    profileNames.includes(choice.profile));
+}
+function paintView() {
+  if (PANE) return;
+  const choices = [["all","All sessions"],["none","Unassigned"]];
+  for (const name of profileNames) choices.push(["config:" + name, name + " (config)"]);
+  for (const p of managedRows()) {
+    const ambiguous = choices.some(([,label]) => label === p.name);
+    choices.push([p.id, ambiguous ? p.name + " · " + p.id.slice(0,8) : p.name]);
+  }
+  const unavailable = !viewAvailable();
+  if (unavailable) choices.push([profileView,"Unavailable"]);
+  const signature = JSON.stringify(choices);
+  if (viewPicker.dataset.choices !== signature) {
+    viewPicker.dataset.choices = signature;
+    viewPicker.replaceChildren(...choices.map(([value,label]) => new Option(label,value)));
+  }
+  viewPicker.value = profileView;
+  if (choices.length === 2) viewPicker.remove();
+  else if (!viewPicker.isConnected) document.getElementById("create").before(viewPicker);
+  viewPicker.title = "Profile view and new session default: " + viewPicker.selectedOptions[0].text;
+  const plus = document.getElementById("new");
+  plus.disabled = unavailable;
+  plus.title = unavailable ? "Select an available profile first" : "New session (Alt+Shift+T)";
+  const hidden = sessionList.filter(s => !inView(s) && s.id !== sessionId);
+  const alerts = hidden.filter(s => tabSays(s));
+  hiddenTabs.hidden = !hidden.length;
+  hiddenTabs.textContent = hidden.length + " hidden" + (alerts.length ? " · " + alerts.length + (alerts.some(s => s.bell) ? " 🔔" : " new") : "");
+  hiddenTabs.title = hiddenTabs.textContent + " — search all tabs";
+}
+hiddenTabs.onclick = () => document.getElementById("alltabs").click();
+viewPicker.onchange = () => {
+  rememberView();
+  profileView = viewPicker.value;
+  viewSave("bt_view", profileView);
+  const url = new URL(location.href);
+  url.searchParams.set("view", profileView);
+  const to = viewLanding(sessionList.filter(inView));
+  if (to) url.searchParams.set("session", to);
+  else url.searchParams.delete("session");
+  history.replaceState(null, "", url);
+  if (to) switchToSession(to, false);
+  else { newSessionWanted = false; showNoSession(); }
+  renderTabs();
+  ime.focus({preventScroll:true});
+};
+
 
 // --- perf instrumentation (only with ?perf=1) -------------------------------
 // Off unless the URL carries perf=1 (or the tab latched it, see below):
@@ -6956,6 +7051,7 @@ async function fallbackAttach() {
     // still open — and when none is, show no session rather than start a
     // shell nobody asked for (the tab would come right back).
     const gone = forId && !list.some((s) => s && s.id === forId);
+    list = list.filter(inView);
     if (gone && pastSupported !== false) {
       const answered = await refreshPast();
       if (gen !== attachGen) return;
@@ -6974,8 +7070,8 @@ async function fallbackAttach() {
       }
     }
     // No session of its own (the page was opened without one): the one
-    // this browser showed last, else the first that is open.
-    sessionId = (!forId && lastShownSession(list)) || pickRecoverySession(list, forId);
+    // this window showed last in this view, else its first open session.
+    sessionId = (!forId && viewLanding(list)) || pickRecoverySession(list, forId);
     paintHistoryBar();
     if (!sessionId && !newSessionWanted) {
       // None is open: say so, with the past sessions on offer if the
@@ -7072,6 +7168,7 @@ function showNoSession() {
   dropSocket();
   resetRecovery();
   sessionId = null;
+  activeToSay = null;
   streamSession = null;
   currentLabel = "";
   currentUserName = null;
@@ -7195,7 +7292,7 @@ function connect() {
           if (newSessionWanted || activeToSay === msg.id) noteActive(msg.id);
           activeToSay = null;
           newSessionWanted = false; newProfile = null; newCwdOf = null; newGroup = null; // the one asked for is this one
-          if (!PANE) try { localStorage.setItem(LAST_SESSION_KEY, msg.id); } catch (e) { /* storage unavailable */ }
+          rememberView();
           // The numbering (if any) belongs to this session from here on.
           streamSession = numbered ? msg.id : null;
           currentLabel = msg.name || "";
@@ -7316,6 +7413,12 @@ function connect() {
           // Asked for a session while the server was handing over.
           noteUpdating();
         } else if (msg.type === "error") {
+          if (newSessionWanted && newProfile && msg.code === "session_create_failed") {
+            newSessionWanted = false; // Never retry a rejected creation as a different profile.
+            showNoSession();
+            renderTabs();
+            loadProfiles();
+          }
           if (msg.code === "no_such_session" || msg.message === "no such session") deadSession = true;
           applyErrorBar(errorBarAfterEvent(lastErrorText, msg, { alert: errorAlertArmed }));
           setStatus("error: " + msg.message, false);
@@ -7347,7 +7450,7 @@ function sendInput(data, typed, auto) {
   if (typed && boxSel) boxClear(); // (as a selection goes when something is typed)
   if (olderAsked) { olderAsked = false; requestRender(); } // something is typed: the band asked for over a screen without history goes
   if (ws && ws.readyState === WebSocket.OPEN) {
-    const also = typed && castSupported && data ? castTargets(castIds, sessionList, sessionId).filter((id) => !readOnlySession(sessionList.find((s) => s.id === id))) : [];
+    const also = typed && castSupported && data ? castTargets(castIds, sessionList.filter(castEligible), sessionId) : [];
     const frame = { type: "input", data };
     if (also.length) {
       frame.also = also;
@@ -8529,6 +8632,9 @@ async function fetchWithin(url, options, ms) {
 }
 
 function renderTabs() {
+  rememberView();
+  paintView();
+  const scope = profileScope(sessionList, groupList, profileView, sessionId);
   if (tabsDlg && tabsDlg.open) renderTabPicker(false); // (the list of the tabs shows the same sessions)
   if (actionBar) paintSplitControl();
   if (typeof sideKeep === "function") sideKeep();  // (the side pane shows one of them)
@@ -8553,7 +8659,7 @@ function renderTabs() {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, profileState(s), s.lock?.revision, ownsLock(s), sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
+  const signature = JSON.stringify([profileView, sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, viewOf(s), profileState(s), s.lock?.revision, ownsLock(s), sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -8568,20 +8674,20 @@ function renderTabs() {
   tabsEl.textContent = "";
   // One tab stop for the whole list (the arrow keys move between rows):
   // the active tab, or the first one while no session is attached.
-  const stopId = sessionList.some((s) => s.id === sessionId) ? sessionId : (sessionList[0] && sessionList[0].id);
+  const stopId = sessionList.some((s) => s.id === sessionId) ? sessionId : scope.sessions[0]?.id;
   // The rows (BT-009 FR-46): the heading of a group, then its sessions —
   // one group with sessions is a plain list, without a heading; of a
   // folded group only the session on show is listed.
-  const headed = !!groupNaming && groupList.some((g) => g.id === groupNaming);
+  const headed = profileView !== "all" || (!!groupNaming && groupList.some((g) => g.id === groupNaming));
   const plain = !headed && groupsPlain(groupList);
   const byId = new Map(sessionList.map((s) => [s.id, s]));
   tabsEl.classList.toggle("plain", plain);
   // (A server without groups makes none.)
   document.getElementById("newgroup").hidden = groupsOff;
-  for (const row of sideRows(sessionList, groupList, sessionId, headed)) {
+  for (const row of sideRows(scope.sessions, scope.groups, sessionId, headed)) {
     const group = row.group ? groupById(row.group) : null;
     if (!row.id) {
-      if (group) tabsEl.appendChild(groupChip(group));
+      if (group) tabsEl.appendChild(groupChip(scope.groups.find(g => g.id === group.id)));
       continue;
     }
     const s = byId.get(row.id);
@@ -8637,7 +8743,11 @@ function renderTabs() {
       else part("ttitle", parts.title);
     }
     if (parts.state && !s.profile_pending) part("tstate", parts.state);
-    if (profileState(s)) part("towner tprofile", profileState(s));
+    if (!inView(s)) {
+      const actual = s.profile_ref ? s.profile || s.profile_ref.key : "Unassigned";
+      part("towner texception", "Outside view · " + actual + (s.profile_ref?.source === "config" ? " (config)" : ""));
+    }
+    if (profileState(s) && (inView(s) || profileState(s) !== s.profile)) part("towner tprofile", profileState(s));
     if (s.lock) part("towner", (ownsLock(s) ? "Owner · " : "Read only · ") + s.lock.owner);
     const closeEl = document.createElement("button");
     closeEl.className = "tclose";
@@ -8682,12 +8792,25 @@ function tabSays(s) {
 const TAB_MARK_SAID = { bell: "the bell rang", output: "new output" };
 // The bar that says where what is typed goes (BT-009 FR-39), and the
 // frame of the terminal while it goes to more than one tab.
+function castEligible(s) {
+  return s && s.alive && inView(s) && !readOnlySession(s);
+}
+function outsideView() {
+  return sessionList.some(s => s.id === sessionId && !inView(s));
+}
 function paintCast() {
+  const exception = outsideView();
+  let removed = 0;
   // A tab that is gone, or whose shell has ended, is of the set no more.
   for (const id of Array.from(castIds)) {
     const s = sessionList.find((x) => x.id === id);
-    if (!s || !s.alive) castIds.delete(id);
+    if (exception || !castEligible(s)) {
+      if (s && (exception || !inView(s))) removed++;
+      castIds.delete(id);
+    }
   }
+  if (removed) tabNote(exception ? "Outside this view. Multi-tab input cleared." :
+    removed + " hidden tab(s) removed from multi-tab input.");
   const bar = document.getElementById("castbar");
   const v = castSupported ? castSaid(castIds, sessionList, sessionId) : { show: false, on: false, text: "" };
   const was = bar.offsetHeight;
@@ -8700,7 +8823,9 @@ function paintCast() {
 }
 // Marks the tabs `ids` (or takes their marks away).
 function castMark(ids, on) {
-  const marked = castMarked(castIds, ids, on);
+  if (outsideView()) return;
+  const allowed = new Set(sessionList.filter(castEligible).map(s => s.id));
+  const marked = castMarked(castIds, ids.filter(id => allowed.has(id)), on);
   if (marked.refused) { progNote("No more than " + CAST_SET_MAX + " tabs can be typed into together: nothing was marked.", 7000); return; }
   castIds = marked.set;
   paintTabMarks();
@@ -8738,7 +8863,7 @@ function paintTabMarks() {
     if (el.dataset.plainTitle === undefined) el.dataset.plainTitle = el.title;
     let mark = "";
     if (group.collapsed) {
-      const marks = group.sessions.map((id) => tabSays(byId.get(id)));
+      const marks = group.sessions.map(id => byId.get(id)).filter(s => s && inView(s)).map(tabSays);
       mark = marks.includes("bell") ? "bell" : marks.includes("output") ? "output" : "";
     }
     put(el, mark, el.dataset.plainTitle + (mark ? " — " + TAB_MARK_SAID[mark] + " in it" : ""));
@@ -8832,15 +8957,15 @@ function noteActive(id) {
 }
 // The groups with the sessions that are there, as the list has them now.
 function liveGroups() {
-  const have = new Set(sessionList.map((s) => s.id));
+  const have = new Set(sessionList.filter(inView).map((s) => s.id));
   return groupList.map((g) => Object.assign({}, g, { sessions: g.sessions.filter((id) => have.has(id)) }));
 }
 // The session shown when the one on show, `id`, is closed (BT-009 FR-49).
 function nextAfterClose(id) {
   // (A session no group names — a server from before the default group — is one to go to as well.)
-  return (groupList.length ? tabAfterCloseIn(liveGroups(), id, groupRecent) : null) || tabAfterClose(sessionList, id);
+  return (groupList.length ? tabAfterCloseIn(liveGroups(), id, groupRecent) : null) || tabAfterClose(sessionList.filter(inView), id);
 }
-function switchToSession(id) {
+function switchToSession(id, chosen = true) {
   if (!id || id === sessionId || PANE) return;
   if (id === sideId) closeSide(false); // (one session is not shown twice: it comes to the left)
   // Activating a session: nothing typed around the switch may reach it
@@ -8856,25 +8981,30 @@ function switchToSession(id) {
   // (One that was left again before its attach settled was chosen all the same: said now.)
   if (activeToSay && activeToSay !== id) noteActive(activeToSay);
   const group = groupOf(id);
-  if (group) group.last_active = id;
-  activeToSay = id;
+  if (chosen && group) group.last_active = id;
+  activeToSay = chosen ? id : null;
   paintHistoryBar();
   renderTabs();
   sideChosen(); // (a session was chosen — with the pointer, a key or a menu: the sidebar that lies over the terminal is put away)
 }
 function openNewSession(profile, cwdOf, group) {
   if (PANE) return;
+  if (profile === undefined && !viewAvailable()) { tabNote("Select an available profile first."); return; }
   // A new session in this page: its tab appears and becomes the active one.
-  // (`profile`: the name of the profile to open it with; none: the shell of +.
+  // (`profile`: undefined uses the view, null the default shell, an object the explicit choice.
   // `cwdOf`: the id of the session in whose directory it starts; none:
   // where every tab starts. `group`: the id of the group it is made in;
   // none: the group of the session on show — BT-009 FR-49 — and, with no
   // session on show, the default group.)
+  if (cwdOf && profile?.profile_id && !managedRows().some(p=>p.id === profile.profile_id)) {
+    tabNote("Cannot open this directory. The original managed profile is unavailable.");
+    return;
+  }
   const here = groupOf(sessionId);
   if (activeToSay) { noteActive(activeToSay); activeToSay = null; } // (as when another session is gone to)
   armInputGuard();
   showScreen(null);
-  newProfile = profile || null;
+  newProfile = profile === undefined ? viewChoice(profileView) : profile;
   newCwdOf = cwdOf || null;
   newGroup = group || (here ? here.id : null);
   sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
@@ -8948,7 +9078,6 @@ async function closeTabNow(id, sure) {
       return;
     }
     const wasActive = id === sessionId;
-    const next = wasActive ? nextAfterClose(id) : null;
     // The connection to the session stays up while the answer is waited
     // for (Issue #120): let go first, as it used to be, a request that got
     // no answer left the page with a session nothing reached any more —
@@ -8993,6 +9122,7 @@ async function closeTabNow(id, sure) {
       return;
     }
     if (stillHere) {
+      const next = nextAfterClose(id);
       if (next) switchToSession(next);
       else showNoSession();
     }
@@ -9516,7 +9646,7 @@ function toggleGroup(group, land) {
   // been in the group since this one last heard.)
   if (!group || groupRename) return;
   const id = group.id;
-  const go = group.collapsed && land !== false && !group.sessions.includes(sessionId);
+  const go = group.collapsed && land !== false && (!group.sessions.includes(sessionId) || outsideView());
   return editGroup(id, { collapsed: !group.collapsed }).then(() => {
     const now = go ? liveGroups().find((g) => g.id === id) : null;
     if (!now || now.collapsed || now.sessions.includes(sessionId)) return;
@@ -9528,9 +9658,9 @@ function newSessionIn(id) {
   // A new session in the group `id` (BT-009 FR-49): the group opens, and
   // the page shows the session.
   const group = groupById(id);
-  if (!group) return;
+  if (!group || !viewAvailable()) return;
   if (group.collapsed) editGroup(id, { collapsed: false });
-  openNewSession(null, null, id);
+  openNewSession(undefined, null, id);
   ime.focus({ preventScroll: true });
 }
 async function markTab(id, change) {
@@ -9555,6 +9685,10 @@ async function editGroup(id, change) {
   await refreshSessions();
 }
 async function ungroup(id) {
+  const group = groupById(id);
+  if (!group) return;
+  const hidden = group.sessions.filter(key => !sessionList.some(s => s.id === key && (inView(s) || key === sessionId))).length;
+  if (!confirm("Delete " + groupSaid(group) + "? " + group.sessions.length + " tabs total, " + hidden + " hidden by this view. All tabs stay open.")) return;
   await rowRequest("DELETE", "/groups/" + encodeURIComponent(id), undefined, "delete the group");
   await refreshSessions();
 }
@@ -9598,8 +9732,8 @@ function endGroupRename(commit) {
 }
 // The group's item for typing into its tabs at once (BT-009 FR-39).
 function castGroupItem(group) {
-  const ids = group.sessions.filter((id) => sessionList.some((s) => s.id === id && s.alive));
-  if (!castSupported || !ids.length) return [];
+  const ids = group.sessions.filter(id => sessionList.some(s => s.id === id && castEligible(s)));
+  if (!castSupported || outsideView() || !ids.length) return [];
   const all = ids.every((id) => castIds.has(id));
   return [{ key: "cast", label: all ? "Stop typing into the group" : "Type into all tabs of the group", run: () => { castMark(ids, !all); ime.focus({ preventScroll: true }); } }];
 }
@@ -9613,7 +9747,7 @@ function tabMenuFor(el, x, y) {
       { key: "rename", label: "Name the group…", run: () => beginGroupRename(group.id) },
       { colors: group.color, run: (color) => editGroup(group.id, { color }) },
       { key: "fold", label: group.collapsed ? "Expand" : "Collapse", run: () => toggleGroup(groupById(group.id)) },
-      { key: "newin", label: "New session in this group", run: () => newSessionIn(group.id) },
+      ...(viewAvailable() ? [{ key: "newin", label: "New session in this group", run: () => newSessionIn(group.id) }] : []),
       ...castGroupItem(group),
     ];
     // (The default group is always there: it is not deleted.)
@@ -9638,12 +9772,18 @@ function tabMenuFor(el, x, y) {
   if (id === sideId) items.push({ key: "side", label: "Close the side pane", run: () => closeSide(true) });
   else if (sidePaneCan(sessionList, sessionId, id)) items.push({ key: "side", label: "Show to the side", run: () => openSide(id) });
   // Typing into several tabs at once (BT-009 FR-39): this tab is of the set, or not.
-  if (castSupported && sessionList.some((s) => s.id === id && s.alive)) {
+  if (castSupported && !outsideView() && sessionList.some(s => s.id === id && castEligible(s))) {
     const marked = castIds.has(id);
     items.push({ key: "cast", label: marked ? "Stop typing into this tab" : "Type into this tab too", run: () => { castMark([id], !marked); ime.focus({ preventScroll: true }); } });
   }
-  // A new tab where this one is (BT-009 FR-35, FR-49): the shell of +, in this tab's directory — and in this tab's group.
-  items.push({ key: "here", label: "New tab in this directory", run: () => { openNewSession(null, id, own ? own.id : null); ime.focus({ preventScroll: true }); } });
+  // Capture the source assignment at the click. Explicit null bypasses the window default.
+  items.push({ key: "here", label: "New tab in this directory", run: () => {
+    const source = sessionList.find(s => s.id === id);
+    if (!source) return;
+    const ref = source.profile_ref;
+    openNewSession(ref?.source === "managed" ? {profile_id:ref.key} : null, id, groupOf(id)?.id);
+    ime.focus({ preventScroll: true });
+  } });
   // Pinned first in its group, and a colour of its own (BT-009 FR-44) — with a server that holds them.
   // (After the items there were: the menu begins as it did.)
   const info = sessionList.find((s) => s.id === id);
@@ -9816,7 +9956,12 @@ async function refreshSessions() {
 // closed elsewhere, and the cwd label follows `cd` in the shell even
 // when the shell does not emit OSC 7 (the server reads the cwd from the
 // OS in that case).
-setInterval(() => { refreshSessions(); if (pastSupported !== false) refreshPast(); }, 5000);
+setInterval(() => {
+  refreshSessions();
+  if (pastSupported !== false) refreshPast();
+  // An empty view has no socket to deliver profiles_changed.
+  if (!PANE && !ws) loadProfiles();
+}, 5000);
 document.getElementById("new").onclick = () => { openNewSession(); ime.focus({ preventScroll: true }); };
 // --- the keys for the tabs (BT-009 FR-29) -----------------------------------
 // Wherever the focus is in the page — the terminal, the row of tabs, the
@@ -9868,14 +10013,15 @@ function runTabKey(action, fromPane) {
   if (action !== "prev" && action !== "next") return;
   // The tabs of the list, as they are listed — whatever their group
   // (those of a folded group are not) — also while the sidebar is hidden.
-  const ids = sideRows(sessionList, groupList, sessionId).filter((row) => row.id).map((row) => row.id);
+  const scope = profileScope(sessionList, groupList, profileView);
+  const ids = sideRows(scope.sessions, scope.groups, sessionId, profileView !== "all").filter((row) => row.id).map((row) => row.id);
   const to = tabKeyTarget(ids, sessionId, action === "prev" ? -1 : 1);
   if (to && to !== sessionId) { switchToSession(to); ime.focus({ preventScroll: true }); }
 }
 // --- profiles (BT-009 FR-25) -------------------------------------------------
 // The config can name shells (BT-006 FR-28). When it does, a small button
 // beside + lists them: the shell of + first, then the profiles by name.
-// + itself opens what it always opened.
+// + follows the window view. An explicit Default shell bypasses it.
 const newWithBtn = document.getElementById("newwith");
 const profMenu = document.getElementById("profmenu");
 // BT-011: only this editor ever asks for a stored value. Never cache one
@@ -10093,12 +10239,14 @@ async function loadProfiles() {
     const data = info.ok ? await info.json() : null;
     if (turn !== profileRead) return;
     catalog = data;
-    renderTabs();
     const res = await fetchWithin("/profiles" + authQuery());
     const list = res.ok ? await res.json() : [];
+    if (turn !== profileRead) return;
     profileNames = Array.isArray(list) ? list.map((p) => (p && typeof p.name === "string" ? p.name : "")).filter(Boolean) : [];
   } catch (_) { /* (a server without profiles, or one that did not answer: the list is as it was) */ }
   if (turn !== profileRead) return;
+  renderTabs();
+  layoutHeader();
   newWithBtn.hidden = !profileNames.length && !managedRows().length;
   if (newWithBtn.hidden) closeProfMenu(false);
 }
@@ -10575,7 +10723,7 @@ const defaultWidth = (foldOrder.length + 1) * iconWidth;
 const headerReserve = 150;
 function layoutHeader() {
   if (PANE) return;
-  const width = Math.max(iconWidth, Math.min(defaultWidth, window.innerWidth - headerReserve));
+  const width = Math.max(iconWidth, Math.min(defaultWidth, window.innerWidth - headerReserve - (viewPicker.isConnected ? 160 : 0) - hiddenTabs.offsetWidth));
   actionBar.style.width = width + "px";
   foldOrder.forEach((id, i) => {
     const folded = width < defaultWidth - i * iconWidth;
