@@ -804,7 +804,7 @@ impl Session {
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
             alive: self.alive || self.stopped_by_product || self.binding.profile_pending,
-            binding: Some(self.binding.clone()),
+            binding: (self.binding != Binding::default()).then(|| self.binding.clone()),
             profile: self.profile.clone().filter(|_| self.binding.managed_id().is_none()),
             pinned: self.pinned,
             color: self.color.clone(),
@@ -2248,7 +2248,7 @@ impl Core {
         };
         self.past_sizes.insert(session.id.clone(), (end - scrollback.len() as u64, std::mem::take(&mut session.sizes)));
         self.past.push(Arc::new(PastRecord {
-            binding: Some(session.binding.clone()),
+            binding: (session.binding != Binding::default()).then(|| session.binding.clone()),
             profile: session.profile.clone().filter(|_| session.binding.managed_id().is_none()),
             id: session.id.clone(),
             name: session.name.clone(),
