@@ -65,6 +65,8 @@ pub struct Binding {
     pub launch_revision: Option<String>,
     pub assignment: Value,
     pub profile_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_pending_reason: Option<String>,
 }
 impl Default for Binding {
     fn default() -> Self {
@@ -73,6 +75,7 @@ impl Default for Binding {
             launch_revision: None,
             assignment: Value::from(0),
             profile_pending: false,
+            profile_pending_reason: None,
         }
     }
 }
@@ -111,6 +114,7 @@ impl Binding {
             launch_revision,
             assignment,
             profile_pending: false,
+            profile_pending_reason: None,
         }
     }
     pub fn initial(launch: Option<&Launch>) -> Self {
@@ -139,6 +143,16 @@ pub fn resolve(
         Choice::Named(n) | Choice::Config(n) => config.iter().find(|p| &p.name == n),
         _ => None,
     };
+    if let (Choice::Named(n), Some(catalog)) = (request, db) {
+        if catalog
+            .definitions()
+            .filter(|p| &p.name == n)
+            .nth(1)
+            .is_some()
+        {
+            return None;
+        }
+    }
     let managed = db.and_then(|d| match request {
         Choice::Named(n) => d.definitions().find(|p| &p.name == n),
         Choice::Managed(id) => d.get(id),
@@ -178,27 +192,34 @@ pub fn resolve(
         .map(|(k, v, _)| (k.to_owned(), v.to_owned()))
         .collect();
     env.push((MARKER.into(), "1".into()));
-    if cfg!(windows)
-        && std::path::Path::new(&shell.program)
-            .file_name()?
-            .to_string_lossy()
-            .eq_ignore_ascii_case("wsl.exe")
-    {
-        // Rebuild WSLENV, never inheriting permission for an unselected override.
-        let mut names: Vec<String> = std::env::var("WSLENV")
-            .unwrap_or_default()
+    if cfg!(windows) {
+        // The selected shell can itself start wsl. Never inherit permission
+        // to forward an unselected override, even in that second hop.
+        let base =
+            if let Some((_, value, _)) = p.variables().find(|(k, _, _)| canonical(k) == "WSLENV") {
+                value.to_owned()
+            } else if p.unset.iter().any(|k| canonical(k) == "WSLENV") {
+                String::new()
+            } else {
+                std::env::var("WSLENV").unwrap_or_default()
+            };
+        let mut names: Vec<String> = base
             .split(':')
             .filter(|s| {
                 let name = canonical(s.split('/').next().unwrap_or(""));
-                !name.is_empty() && !p.variables().any(|(k, _, _)| canonical(k) == name)
+                !name.is_empty()
+                    && name != MARKER
+                    && !p.variables().any(|(k, _, _)| canonical(k) == name)
+                    && !p.unset.iter().any(|k| canonical(k) == name)
             })
             .map(str::to_owned)
             .collect();
         names.extend(
             p.variables()
-                .filter(|v| v.2)
+                .filter(|v| v.2 && canonical(v.0) != "WSLENV")
                 .map(|(k, _, _)| format!("{k}/u")),
         );
+        names.push(format!("{MARKER}/u"));
         env.retain(|(k, _)| canonical(k) != "WSLENV");
         env.push(("WSLENV".into(), names.join(":")));
     }
@@ -213,6 +234,31 @@ pub fn resolve(
         env,
         unset: p.unset.clone(),
     })
+}
+
+#[test]
+#[cfg(windows)]
+fn wsl_environment_includes_only_opt_ins_and_the_managed_marker() {
+    let path = std::env::temp_dir().join(format!("bt-wsl-{}.json", Uuid::new_v4()));
+    let mut db = Catalog::load(&path).unwrap();
+    let id = db
+        .edit(
+            serde_json::json!({
+                "revision":0, "name":"linux", "program":"wsl", "unset":["WSLENV"],
+                "env":[{"name":"PUBLIC","mode":"private","value":"test","wsl":true},
+                       {"name":"LOCAL","mode":"private","value":"test"}]
+            }),
+            &[],
+        )
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let shell = ShellCommand {
+        program: "default".into(),
+        args: vec![],
+    };
+    let launch = resolve(&Choice::Managed(id), &[], Some(&db), &shell).unwrap();
+    let list = launch.env.iter().find(|(k, _)| k == "WSLENV").unwrap();
+    assert_eq!(list.1, format!("PUBLIC/u:{MARKER}/u"));
 }
 
 fn sha2_hash(bytes: &[u8]) -> impl std::fmt::LowerHex {
