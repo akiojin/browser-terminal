@@ -1372,8 +1372,19 @@ const UI_CHECKS = [
         await waitTarget(/^FRESH_CAST$/, 'fresh cast output');
         await page.locator('#tabs .tab[data-id="' + b + '"]').click();
         await attached(page, b);
-        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast output missing from rendered tab');
-        return 'target prompt observed after ' + promptMs + ' ms, fresh cast rendered';
+        // B's first attach ends with replay_end. The UI seals the replay
+        // into scrollback (#53), so a live repaint or a transient frame
+        // before the seal must not be required to see this command's output.
+        await page.waitForFunction(() => term.scrollback.some(row => term.rowText(row) === 'FRESH_CAST'),
+          null, { timeout: 30000 });
+        await page.locator('#termwrap').hover();
+        const pixels = await page.evaluate(() => {
+          const row = term.scrollback.findIndex(r => term.rowText(r) === 'FRESH_CAST');
+          return Math.ceil((term.scrollback.length - row + 2) * lineH);
+        });
+        await page.mouse.wheel(0, -pixels);
+        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast missing from rendered scrollback');
+        return 'target prompt observed after ' + promptMs + ' ms, fresh cast rendered from scrollback';
       } finally { await stopServer(s); }
     },
   },
