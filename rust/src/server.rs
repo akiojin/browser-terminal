@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use crate::session_lock::{Action, Denied, Outcome};
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
-use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, MoveError, Outbound};
+use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, MoveError, Outbound, WsInput};
 use crate::perf::{perf_line, PerfLog, MAX_PERF_BODY_BYTES};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -1093,7 +1093,8 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         let (Some(id), Some(expected), Some(name)) = (required("session"), required("expected_session"), required("expected_name")) else {
             return send_json(StatusCode::BAD_REQUEST, &json!({ "error": "session, expected_session and expected_name are required" }));
         };
-        return match state.coordinator.exec(id.into(), expected.into(), name.into(), js_text(body.get("command"))).await {
+        return match state.coordinator.exec(id.into(), expected.into(), name.into(), js_text(body.get("command")), operation_key).await {
+            ExecOutcome::Locked => action_response(Err(Denied::Locked)),
             ExecOutcome::TargetMismatch => send_json(StatusCode::CONFLICT, &json!({ "error": "session target mismatch" })),
             ExecOutcome::NoSuchSession => empty(StatusCode::NOT_FOUND),
             ExecOutcome::Updating => updating(),
@@ -1623,6 +1624,7 @@ async fn at(deadline: Option<tokio::time::Instant>) {
 #[derive(Debug, PartialEq)]
 enum ClientFrame {
     Input(Vec<u8>),
+    Keyed { data: Vec<u8>, auto: bool, also: Vec<String>, keys: std::collections::HashMap<String, String> },
     /// Input the page sent on its own — an answer to a query of the
     /// program, a focus report (`"auto": true`; BT-006 FR-11, item 21).
     Answer(Vec<u8>),
@@ -1667,7 +1669,12 @@ fn parse_text_frame(text: &str) -> ClientFrame {
                                 }
                             }
                             let data = data.as_bytes().to_vec();
-                            if ctrl.get("auto").and_then(Value::as_bool) == Some(true) {
+                            let auto = ctrl.get("auto").and_then(Value::as_bool) == Some(true);
+                            if let Some(Value::Object(map)) = ctrl.get("keys") {
+                                let keys = map.iter().filter_map(|(id, value)| Some((id.clone(), value.as_str()?.to_owned()))).collect();
+                                if auto { also.clear(); }
+                                ClientFrame::Keyed { data, auto, also, keys }
+                            } else if auto {
                                 // (Never to other sessions: nobody typed it.)
                                 ClientFrame::Answer(data)
                             } else if also.is_empty() {
@@ -1758,7 +1765,7 @@ async fn serve_socket(
 ) {
     // What this connection is typing, for the audit log: completed lines
     // of TEXT-frame input (binary frames are not recorded — BT-006 FR-9).
-    let mut typed = LineAudit::default();
+    let lines = audit.map(|_| Arc::new(std::sync::Mutex::new(LineAudit::default())));
     let detach = {
         let coordinator = coordinator.clone();
         move |parked: &Parked| coordinator.detach(parked.session.clone(), parked.client)
@@ -1867,49 +1874,22 @@ async fn serve_socket(
                 let Some(Ok(msg)) = incoming else { break };
                 let Some(attached) = &attached else { continue };
                 match msg {
-                    Message::Text(text) => match parse_text_frame(text.as_str()) {
-                        ClientFrame::Input(data) => {
-                            if let Some(audit) = &audit {
-                                // `data` is the frame's text (or its "data" string): valid UTF-8.
-                                // (A line of which a part went to other sessions too says so.)
-                                for (line, cast) in typed.feed_cast(&String::from_utf8_lossy(&data), false) {
-                                    audit.record(&attached.name, if cast { "ws-cast" } else { "ws" }, &line);
-                                }
-                            }
-                            coordinator.input(attached.session.clone(), data)
-                        }
-                        // What the page said on its own: to the shell like
-                        // input (and to the audit log as it always went).
-                        ClientFrame::Answer(data) => {
-                            if let Some(audit) = &audit {
-                                for (line, cast) in typed.feed_cast(&String::from_utf8_lossy(&data), false) {
-                                    audit.record(&attached.name, if cast { "ws-cast" } else { "ws" }, &line);
-                                }
-                            }
-                            coordinator.answer(attached.session.clone(), data)
-                        }
-                        // The same to the sessions it names (one that is
-                        // not there, or whose shell has ended, takes none).
-                        ClientFrame::InputAlso { data, also } => {
-                            if let Some(audit) = &audit {
-                                for (line, _) in typed.feed_cast(&String::from_utf8_lossy(&data), true) {
-                                    audit.record(&attached.name, "ws-cast", &line);
-                                }
-                            }
-                            for id in also.into_iter().filter(|id| *id != attached.session) {
-                                coordinator.input(id, data.clone());
-                            }
-                            coordinator.input(attached.session.clone(), data)
-                        }
-                        ClientFrame::Resize { cols, rows } => coordinator.resize(attached.session.clone(), cols, rows),
-                        ClientFrame::Ack(seq) => unacked.ack(seq),
-                        ClientFrame::Ignored => {}
-                    },
-                    // A binary frame is raw input (decoded as UTF-8, like
-                    // the Node server's data.toString('utf8')).
+                    Message::Text(text) => {
+                        let mut input = match parse_text_frame(text.as_str()) {
+                            ClientFrame::Input(data) => WsInput { data, ..Default::default() },
+                            ClientFrame::Answer(data) => WsInput { data, auto: true, ..Default::default() },
+                            ClientFrame::InputAlso { data, also } => WsInput { data, also, ..Default::default() },
+                            ClientFrame::Keyed { data, auto, also, keys } => WsInput { data, auto, also, keys, lines: None },
+                            ClientFrame::Resize { cols, rows } => { coordinator.resize(attached.session.clone(), cols, rows); continue; }
+                            ClientFrame::Ack(seq) => { unacked.ack(seq); continue; }
+                            ClientFrame::Ignored => continue,
+                        };
+                        input.lines = lines.clone();
+                        coordinator.ws_input(attached, input);
+                    }
                     Message::Binary(data) => {
-                        let text = String::from_utf8_lossy(&data).into_owned();
-                        coordinator.input(attached.session.clone(), text.into_bytes());
+                        let data = String::from_utf8_lossy(&data).into_owned().into_bytes();
+                        coordinator.ws_input(attached, WsInput { data, ..Default::default() });
                     }
                     Message::Close(_) => { end = End::Closed; break }
                     Message::Ping(_) | Message::Pong(_) => {}
