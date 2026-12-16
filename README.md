@@ -232,9 +232,11 @@ The page that asks says where the token is found on this machine: the
 tray's **Copy token**, `browser-terminal copy-token`, or the `token` value
 in the config file, whose path it shows. A browser is asked once.
 
-Opening the page starts no session by itself: it shows a session that is
-open already — the one this browser showed last, if that is still open —
-or says that none is open. A session starts when you ask for one: the `+`
+Opening the page without a session ID starts no session. It shows the last tab
+you viewed in this window’s selected view. If that tab is unavailable, it tries
+the last tab shown in this browser, then the first open tab in the view.
+Only tabs in the selected view qualify. If none match, the page stays empty.
+A session starts when you ask for one: the `+`
 button, or the page opened with `?session=new`. (So the tray's "Open in
 browser" can be used as often as you like; it adds no sessions.)
 
@@ -269,7 +271,7 @@ persist_sessions = true   # restore sessions after a server restart
 # audit_log = "audit.log" # path (relative to the config directory)
 
 # Profiles: more shells to open a tab with, by name. With any, a small
-# button beside "+" lists them ("+" itself opens `shell`, as always).
+# button beside "+" lists them. The top-left view sets the default for "+".
 # [[profiles]]
 # name = "Ubuntu"
 # program = "wsl.exe"
@@ -284,6 +286,22 @@ Open **Settings → Session profiles** to create a profile, then use the menu be
 
 Editing a definition affects future launches. Deleting it leaves running processes and their credentials intact. Revoke credentials with their issuer. A missing managed profile pauses startup on restore. Right-click the tab and choose **Start with profile…** to select another profile or the default shell. A locked tab requires the owner's key.
 
+**Choose a view for each window.** The top-left selector appears when you have a profile and stays visible when you hide the sidebar. It filters the tabs and sets the default for **+**, **Alt+Shift+T** and **New session in this group**.
+
+| View | Tabs shown | New sessions |
+| --- | --- | --- |
+| All sessions (initial) | All | Default shell |
+| Unassigned | Tabs without a profile | Default shell |
+| A profile | Tabs assigned to it | That profile |
+
+Use the arrow next to **+** to override the default once, including **Default shell** for an unassigned session. If the selected profile becomes **Unavailable**, choose another view to re-enable **+**. If the last profile is deleted while **Unassigned** is selected, you can still switch back to **All sessions** to see the remaining tabs. API requests with an omitted or null profile still use the default shell.
+
+Each window remembers its view and last tab per view across reloads. A view with no matching tabs opens an empty screen. Bookmark the URL after switching views. The `view` parameter takes precedence over the saved view and accepts `all`, `none`, a managed profile ID, or `config:Ubuntu` for a config entry named Ubuntu.
+
+The hidden-tab count shows new output and bells. Click it to search all tabs. Opening a hidden tab from search or a direct link shows its actual assignment under **Outside view** and keeps your creation default. Switching views removes hidden targets from multi-tab input. Opening an outside tab clears all marks.
+
+Groups can mix profiles. Filters preserve membership, order, folded state and the group's last selection. Empty groups you created stay visible. Moving tabs uses the full order, and deleting a group shows how many of its tabs are hidden. Navigation and closing a tab stay within the view.
+
 **Apply changes to a running session.** A **Changed** label means the profile's launch settings have changed. Right-click the tab, choose **Restart or change profile…**, then select the same profile to apply the edits, a different profile, or **Default shell** to remove the assignment. Check the session ID, old and new assignments, and folder before confirming. Restarting stops running work. The session keeps its ID, history, group and lock. Only the lock owner can restart a locked session.
 
 The same profile keeps the current directory. A different profile uses its configured folder if set, otherwise the current directory. An unavailable folder falls back to home. If the program or home fallback is unusable, or saving fails before shutdown, the old shell keeps running. Wait for an update handover to finish before restarting.
@@ -294,7 +312,7 @@ With persistence disabled or session saving blocked, assignment changes last onl
 
 Managed profiles store environment values in `profiles.json` next to the config. Protect this file like your token. Only the selected child process receives the overrides. Programs can print values into terminal history, Past sessions and transcripts. Run install and start the server from an unassigned session or external terminal. Older installers or modified environments can pass profile values to the server.
 
-To open a tab where another one is, right-click the tab and choose *New tab in this directory*. The agent API does the same with `{"cwd_of": "<session id>"}` (it can go together with `profile`).
+**New tab in this directory** opens a tab in the source tab’s folder and group, regardless of the selected view. A managed source uses the latest definition of the same profile ID. This starts another agent if that profile runs one. Creation fails if the profile is unavailable. Config and unassigned sources open an unassigned default shell. In the agent API, use `{"cwd_of": "<session id>"}` for the folder and specify the profile separately.
 
 Every key, and how keys written by earlier versions are treated, is in
 [specs/BT-006](specs/BT-006-config-and-compatibility.md).

@@ -3712,13 +3712,28 @@ else {
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
   let h = null;
   try {
-    h = new Function(html.slice(hBegin, hEnd) + "\nreturn { DEFAULT_GROUP_ID, groupsShown, groupsPlain, sideRows, groupLanding, tabAfterCloseIn, groupKeyTarget, rowTidy, rowWithMove, rowWithGroupMove, sideDropTab, groupExited, sideWidthFrom, sideOpenFrom };")();
+    h = new Function(html.slice(hBegin, hEnd) + "\nreturn { profileScope, viewOf, viewChoice, DEFAULT_GROUP_ID, groupsShown, groupsPlain, sideRows, groupLanding, tabAfterCloseIn, groupKeyTarget, rowTidy, rowWithMove, rowWithGroupMove, sideDropTab, groupExited, sideWidthFrom, sideOpenFrom };")();
   } catch (e) { failures++; console.log("FAIL: the helpers for the sidebar are not there: " + e.message); }
   if (h) {
     const g = (id, sessions, more) => Object.assign({ id, name: id.toUpperCase(), color: "blue", collapsed: false, sessions, last_active: null }, more || {});
     const S = (...ids) => ids.map((id) => ({ id, alive: true }));
     const text = (rows) => rows.map((r) => (r.id ? r.id : "[" + r.group + "]")).join(" ");
     eq(h.DEFAULT_GROUP_ID, "default", "sidebar: the id of the default group");
+    const seats = S("a","b","c");
+    seats[0].profile_ref = {source:"managed",key:"work"};
+    seats[1].profile_ref = {source:"config",key:"work"};
+    const mixed = [g("default", ["b"]),g("project", ["a","c"],{collapsed:true,last_active:"c"}),g("empty",[])];
+    const original = JSON.stringify(mixed);
+    const scope = h.profileScope(seats, mixed, "work");
+    eq(scope.sessions.map(s=>s.id).join(), "a", "view matches source and key");
+    eq(scope.groups.map(g=>g.id).join(), "project,empty", "only genuinely empty groups survive");
+    eq(h.groupLanding(scope.groups[0]), "a", "hidden last_active cannot be a landing target");
+    eq(h.profileScope(seats,mixed,"none","b").sessions.map(s=>s.id).join(), "b,c", "only current exception added");
+    eq(JSON.stringify(mixed), original, "view does not mutate shared groups");
+    eq(JSON.stringify(h.viewChoice("config:work")), JSON.stringify({profile_source:"config",profile:"work"}), "config assignment");
+    eq(h.viewChoice("none"), null, "explicit unassigned");
+    eq(h.viewChoice("all"), null, "all creates unassigned");
+    eq(h.viewChoice("work").profile_id, "work", "managed by stable ID");
 
     // Which groups have a heading: all of them, but the default group while it is empty.
     const two = [g("default", ["a"]), g("x", ["b", "c"])];

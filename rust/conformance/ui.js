@@ -999,6 +999,310 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U30', title: 'BT-011 AC-12: window-local profile views, creation defaults and exceptions',
+    async run({page}) {
+      const s = await startServer({api:true});
+      let other;
+      try {
+        const post = async (path, body) => (await request(s,'POST',path,{body})).json();
+        const url = s.base + '/?token=' + s.token;
+        await page.goto(url);
+        const view = page.locator('#profileview');
+        await page.waitForFunction(() => groupsKnown);
+        assert(await view.isHidden(), 'no selector without profiles');
+        const work = await post('/profiles', {name:'Work',revision:0,env:[]});
+        const home = await post('/profiles', {name:'Home',revision:1,env:[]});
+        await page.reload();
+        const popup = page.waitForEvent('popup');
+        await page.evaluate(url => { window.open(url, '_blank'); },url + '&view=' + home.id);
+        other = await popup;
+        await view.selectOption(work.id);
+        await other.waitForFunction(id => document.querySelector('#profileview')?.value === id,home.id);
+        const create = async (p,key) => {
+          const old = await p.evaluate(() => sessionId);
+          await p.click('#new');
+          const id = await attached(p,null,old);
+          await p.waitForFunction(([id,key]) => sessionList.some(t=>t.id===id && t.profile_ref?.key===key),[id,key]);
+          return id;
+        };
+        const a = await create(page,work.id), b = await create(other,home.id);
+        await page.locator('#viewhidden').filter({hasText:'1 hidden'}).waitFor();
+        assertEq(await page.locator('#tabs .tab').count(),1,'work only');
+        await page.click('#sidetoggle');
+        assert(await view.isVisible(),'view survives hiding sidebar');
+        await page.click('#sidetoggle');
+        await page.goto(url + '&session=' + b);
+        await attached(page,b);
+        await page.locator('.tab.active .texception').filter({hasText:'Home'}).waitFor();
+        assertEq(await view.inputValue(),work.id,'direct link keeps default');
+        const c = await create(page,work.id);
+        await page.keyboard.press('Alt+Shift+ArrowLeft');
+        await attached(page,a);
+        await page.keyboard.press('Alt+Shift+ArrowRight');
+        await attached(page,c);
+        await view.selectOption('none');
+        await page.waitForFunction(()=>!sessionId && !ws);
+        assertEq(await page.locator('#tabs .tab').count(),0,'no automatic creation');
+        await view.selectOption(work.id);
+        await attached(page,c);
+        await page.reload();
+        await attached(page,c);
+        assertEq(await view.inputValue(),work.id,'reload');
+        await view.selectOption('none');
+        await view.selectOption(work.id);
+        await attached(page,c);
+        await page.goto(url + '&view=' + home.id);
+        await attached(page,b);
+        await view.selectOption(work.id);
+        await attached(page,c);
+        assertEq(new URL(page.url()).searchParams.get('view'),work.id,'updated bookmark');
+        assertEq(await other.locator('#profileview').inputValue(),home.id,'independent windows');
+        for (const body of [{},{profile:null},{profile_id:null}]) assertEq((await post('/api/sessions',body)).profile_ref,null,'API independent');
+        assert(a !== c, 'created two separate work tabs');
+      } finally { await other?.close(); await stopServer(s); }
+    },
+  },
+  {
+    id: 'U31', title: 'BT-011 AC-12: mixed groups, cast pruning, hidden output and full ordering',
+    async run({page}) {
+      const s = await startServer({api:true});
+      try {
+        const post = async (path, body) => (await request(s,'POST',path,{body})).json();
+        const {id:key} = await post('/profiles',{name:'Dev',revision:0,env:[]});
+        const {id:g} = await post('/groups',{name:'Mixed'});
+        const {id:empty} = await post('/groups',{name:'Empty'});
+        const add = async (name,profile_id) => (await post('/api/sessions',{group:g,name,profile_id})).id;
+        const a = await add('alpha',key), x = await add('outside',null), b = await add('beta',key);
+        const getGroup = async () => (await (await request(s,'GET','/groups')).json()).find(t=>t.id===g);
+        const group = page.locator('.tgroup[data-group="' + g + '"]');
+        const tab = id => page.locator('#tabs .tab[data-id="' + id + '"]');
+        const menu = async (el,item) => {
+          await el.click({button:'right'});
+          await page.click('#tabmenu [data-item="' + item + '"]');
+        };
+        const view = page.locator('#profileview');
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + x);
+        await attached(page,x);
+        assert(await waitRows(page,r=>r.some(l=>PROMPT_RE.test(l))), 'outside ready');
+        await tab(a).click();
+        await attached(page,a);
+        await menu(group,'cast');
+        await page.waitForFunction(()=>castIds.size===3);
+        await view.selectOption(key);
+        assertEq(await page.evaluate(()=>[...castIds]),[a,b],'hidden target removed');
+        assert((await page.innerText('#tabnote')).includes('hidden'), 'cast warning');
+        await post('/api/exec',{session:x,expected_session:x,expected_name:'outside',command:'echo NOTICE'});
+        await page.locator('#viewhidden').filter({hasText:'new'}).waitFor({timeout:15000});
+        await page.click('#viewhidden');
+        await page.fill('#tabsq','outside');
+        await page.press('#tabsq','Enter');
+        await attached(page,x);
+        assertEq(await page.evaluate(()=>castIds.size),0,'exception clears entire cast');
+        const socket = page.waitForEvent('websocket', ws => new URL(ws.url()).searchParams.get('session') === a);
+        await tab(a).click();
+        await attached(page,a);
+        const sender = await socket;
+        await page.waitForFunction(()=>inputSocket === ws && !inputGuarded());
+        await menu(group,'cast');
+        assertEq(await page.evaluate(()=>[...castIds]),[a,b],'group cast is scoped');
+        const bar = await page.innerText('#casttext');
+        assert(bar.includes('alpha') && bar.includes('beta') && !bar.includes('outside'),'visible cast recipients');
+        const sent = sender.waitForEvent('framesent', ({payload}) => {
+          if (typeof payload !== 'string' || !payload.startsWith('{')) return false;
+          const frame = JSON.parse(payload);
+          return frame.type === 'input' && frame.data === ' ';
+        });
+        await page.keyboard.press('Space');
+        assertEq(JSON.parse((await sent).payload).also,[b],'WS frame includes only the other in-scope tab');
+        await page.keyboard.press('Backspace');
+        await page.click('#caststop');
+        const fold = page.waitForResponse(r=>r.request().method()==='PATCH' && r.url().includes('/groups/'+g));
+        await menu(group,'fold');
+        await fold;
+        await page.waitForFunction(()=>document.querySelector('.tgroup.collapsed'));
+        const folded = await getGroup();
+        assert(folded.collapsed, 'fold persisted');
+        await view.selectOption('none');
+        await attached(page,x);
+        await view.selectOption(key);
+        await attached(page,a);
+        assertEq(await getGroup(),folded,'view change leaves shared group intact');
+        await group.click();
+        await tab(b).waitFor();
+        const moved = page.waitForResponse(r=>r.url().includes('/sessions/'+a+'/move'));
+        await tab(a).press('Control+Shift+ArrowDown');
+        await moved;
+        await view.selectOption('all');
+        assertEq((await getGroup()).sessions,[x,a,b],'keyboard step uses full order');
+        await view.selectOption(key);
+        let prompt;
+        page.once('dialog',d=>{prompt=d.message();return d.dismiss();});
+        await menu(group,'ungroup');
+        assert(prompt.includes('3 tabs total') && prompt.includes('1 hidden'),'delete reports actual and hidden counts');
+        const {id:other} = await post('/profiles',{name:'Other',revision:1,env:[]});
+        await page.reload();
+        await view.selectOption(other);
+        assert(!await group.count(),'no heading when all members are hidden');
+        assert(await page.locator('.tgroup[data-group="'+empty+'"]').isVisible(),'genuinely empty group stays');
+        assertEq((await getGroup()).sessions,[x,a,b],'no group deletion');
+      } finally {await stopServer(s);}
+    },
+  },
+  {
+    id: 'U32', title: 'BT-011 AC-12: directory creation inherits only managed IDs and uses the latest launch',
+    async run({page}) {
+      const program = POSIX ? '/bin/bash' : 'powershell.exe';
+      const args = label => POSIX ? ['-c','echo '+label+'; exec /bin/bash -l'] :
+        ['-NoProfile','-NoExit','-Command','Write-Output '+label];
+      const s = await startServer({api:true,config:['[[profiles]]','name="Agent"',
+        'program='+JSON.stringify(program),'args='+JSON.stringify(args('CONFIG_AGENT'))]});
+      try {
+        const post = async (path,body) => (await request(s,'POST',path,{body})).json();
+        const profile = {name:'Project',program,args:args('FIRST_AGENT'),revision:0,env:[],cwd:s.dir};
+        const {id:key} = await post('/profiles',profile);
+        const managed = await post('/api/sessions',{profile_id:key});
+        const cfg = await post('/api/sessions',{profile:'Agent',profile_source:'config'});
+        const plain = await post('/api/sessions',{});
+        const base = s.base + '/?token=' + s.token;
+        await page.goto(base + '&view=config:Agent&session=' + managed.id);
+        await attached(page,managed.id);
+        assert(await waitRows(page,lines=>lines.includes('FIRST_AGENT')),'first program');
+        const next = await post('/profiles',{...profile,id:key,revision:1,cwd:null,args:args('SECOND_AGENT')});
+        assertEq(next.id,key,'same definition');
+        const here = async source => {
+          await page.locator('#tabs .tab[data-id="'+source.id+'"]').click({button:'right'});
+          await page.click('#tabmenu [data-item="here"]');
+          const id = await attached(page,null,source.id);
+          await page.waitForFunction(id=>sessionList.some(t=>t.id===id),id);
+          const created = await page.evaluate(id=>sessionList.find(t=>t.id===id),id);
+          assertEq(created.cwd,source.cwd,'source cwd');
+          return created;
+        };
+        assertEq((await here(managed)).profile_ref.key,key,'same managed ID');
+        assert(await waitRows(page,lines=>lines.includes('SECOND_AGENT')),'new managed program');
+        for (const src of [cfg,plain]) {
+          await page.goto(base + '&view=' + key + '&session=' + src.id);
+          await attached(page,src.id);
+          assertEq((await here(src)).profile_ref,null,'ordinary shell');
+          const lines = await waitRows(page,rows=>rows.some(line=>PROMPT_RE.test(line)));
+          assert(lines && !lines.includes('CONFIG_AGENT') && !lines.includes('SECOND_AGENT'),'no agent launched');
+        }
+        const prior = await page.evaluate(()=>sessionId);
+        await page.click('#newwith');
+        await page.click('#profmenu .pmdefault');
+        await page.waitForFunction(id=>sessionId!==id && sessionList.some(t=>t.id===sessionId && !t.profile_ref),prior);
+        await page.locator('#profileview').selectOption('config:Agent');
+        await page.click('#new');
+        const id = await attached(page,null,cfg.id);
+        await page.waitForFunction(id=>sessionList.some(t=>t.id===id && t.profile_ref?.source==='config'),id);
+        assert(await waitRows(page,lines=>lines.includes('CONFIG_AGENT')),'config default');
+      } finally {await stopServer(s);}
+    },
+  },
+  {
+    id: 'U33', title: 'BT-011 AC-12: group creation defaults, scoped close and unavailable view recovery',
+    async run({page}) {
+      const s = await startServer({api:true});
+      try {
+        const post = async (path,body) => (await request(s,'POST',path,{body})).json();
+        const {id:key} = await post('/profiles',{name:'Dev',revision:0,env:[]});
+        const {id:g} = await post('/groups',{name:'Build'});
+        await post('/api/sessions',{});
+        await page.goto(s.base + '/?token=' + s.token + '&view=' + key);
+        const view = page.locator('#profileview');
+        await page.waitForFunction(id=>document.querySelector('#profileview')?.value===id && groupsKnown,key);
+        const group = page.locator('.tgroup[data-group="'+g+'"]');
+        await group.click({button:'right'});
+        await page.click('#tabmenu [data-item="newin"]');
+        const id = await attached(page,null);
+        await page.waitForFunction(([id,g,key])=>sessionList.some(t=>t.id===id && t.group===g && t.profile_ref?.key===key),[id,g,key]);
+        await page.click('#new');
+        const next = await attached(page,null,id);
+        await page.locator('#tabs .tab.active[data-id="'+next+'"] .tclose').click();
+        await attached(page,id);
+        const db = await (await request(s,'GET','/profiles/manage')).json();
+        assert((await post('/profiles/delete',{id:key,revision:db.revision,counts:db.profiles[0].counts})).ok,'deleted');
+        await page.waitForFunction(()=>document.querySelector('#new').disabled);
+        assert(await view.isVisible() && (await view.locator('option:checked').innerText()).includes('Unavailable'),'last profile unavailable');
+        await page.locator('#tabs .tab.active').click({button:'right'});
+        await page.click('#tabmenu [data-item="here"]');
+        assert((await page.innerText('#tabnote')).includes('unavailable'),'missing managed source refused');
+        await page.keyboard.press('Alt+Shift+t');
+        assertEq(await page.evaluate(()=>sessionId),id,'shortcut blocked');
+        await page.locator('#tabs .tab.active .tclose').click();
+        await page.waitForFunction(()=>!sessionId && !ws);
+        assertEq(await page.locator('#tabs .tab').count(),0,'no landing outside view');
+        await view.selectOption('all');
+        assert(await view.isHidden() && await page.locator('#new').isEnabled(),'recover after deletion');
+        await attached(page,null);
+      } finally {await stopServer(s);}
+    },
+  },
+  {
+    id: 'U34', title: 'BT-011 FR-19: leave Unassigned after the last definition is deleted',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      try {
+        const post = async (path, body) => (await request(s, 'POST', path, { body })).json();
+        const { id } = await post('/profiles', { name: 'Project', revision: 0, env: [] });
+        const managed = await post('/api/sessions', { profile_id: id });
+        const plain = await post('/api/sessions', {});
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + managed.id);
+        await attached(page, managed.id);
+        const view = page.locator('#profileview');
+        await view.selectOption('none');
+        await attached(page, plain.id);
+        await page.waitForFunction(() => inputSocket && inputSocket === ws);
+        assert((await post('/profiles/delete', { id, revision: 1, counts: [1,0,0] })).ok, 'delete last profile');
+        await page.waitForFunction(() => catalog?.profiles.length === 0);
+        assert(await view.isVisible(), 'Unassigned must still offer All sessions');
+        await page.reload();
+        await attached(page, plain.id);
+        await page.locator('#viewhidden').filter({ hasText: '1 hidden' }).waitFor();
+        assertEq(await view.inputValue(), 'none', 'still filtered on reload');
+        await view.selectOption('all');
+        await page.locator('#tabs .tab[data-id="' + managed.id + '"]').waitFor();
+        assertEq(await page.locator('#tabs .tab').count(), 2, 'both sessions visible');
+        assert(await view.isHidden(), 'no selector needed once back in All sessions');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
+    id: 'U35', title: 'BT-003 FR-36: bare URL restores the browser’s last tab within the window view',
+    async run({ page }) {
+      const s = await startServer({ api: true });
+      const context = await page.context().browser().newContext();
+      try {
+        const post = async (path, body) => (await request(s, 'POST', path, { body })).json();
+        const first = await post('/api/sessions', {});
+        const second = await post('/api/sessions', {});
+        const third = await post('/api/sessions', {});
+        const url = s.base + '/?token=' + s.token;
+        const visit = async (p, query, expected, reason) => {
+          await p.goto(url + query);
+          assertEq(await attached(p, null), expected, reason);
+          await p.waitForFunction(() => inputSocket && inputSocket === ws && sessionList.some(s => s.id === sessionId));
+        };
+        const initial = await context.newPage();
+        await visit(initial, '&session=' + third.id, third.id, 'initial third session');
+        await initial.close();
+        const back = await context.newPage();
+        await visit(back, '', third.id, 'new page restores third session');
+        const other = await context.newPage();
+        await visit(other, '&session=' + second.id, second.id, 'other window changes browser history');
+        await visit(back, '', third.id, 'window memory wins');
+        const { id } = await post('/profiles', { name: 'Project', revision: 0, env: [] });
+        const managed = await post('/api/sessions', { profile_id: id });
+        await visit(other, '&session=' + managed.id, managed.id, 'browser last is outside Unassigned');
+        const filtered = await context.newPage();
+        await visit(filtered, '&view=none', first.id, 'outside browser last excluded');
+        await visit(other, '&session=' + second.id, second.id, 'browser last in scope');
+        await visit(await context.newPage(), '&view=none', second.id, 'browser last in scope wins over first');
+        assertEq((await openSessions(s)).length, 4, 'opening a page never creates sessions');
+      } finally { await context.close(); await stopServer(s); }
+    },
+  },
+  {
     id: 'U29', title: 'BT-011: restarting a cast target with the same assignment invalidates a pending paste',
     async run({ page }) {
       const s = await startServer({api:true});
@@ -1068,8 +1372,19 @@ const UI_CHECKS = [
         await waitTarget(/^FRESH_CAST$/, 'fresh cast output');
         await page.locator('#tabs .tab[data-id="' + b + '"]').click();
         await attached(page, b);
-        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast output missing from rendered tab');
-        return 'target prompt observed after ' + promptMs + ' ms, fresh cast rendered';
+        // B's first attach ends with replay_end. The UI seals the replay
+        // into scrollback (#53), so a live repaint or a transient frame
+        // before the seal must not be required to see this command's output.
+        await page.waitForFunction(() => term.scrollback.some(row => term.rowText(row) === 'FRESH_CAST'),
+          null, { timeout: 30000 });
+        await page.locator('#termwrap').hover();
+        const pixels = await page.evaluate(() => {
+          const row = term.scrollback.findIndex(r => term.rowText(r) === 'FRESH_CAST');
+          return Math.ceil((term.scrollback.length - row + 2) * lineH);
+        });
+        await page.mouse.wheel(0, -pixels);
+        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast missing from rendered scrollback');
+        return 'target prompt observed after ' + promptMs + ' ms, fresh cast rendered from scrollback';
       } finally { await stopServer(s); }
     },
   },
