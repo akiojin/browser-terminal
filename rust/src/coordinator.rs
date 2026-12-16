@@ -47,6 +47,8 @@ use std::path::{Path, PathBuf};
 use crate::profiles::{Catalog, runtime::{self, Binding, Choice, Launch}};
 use serde_json::Value as Json;
 mod profile_actions;
+mod restart;
+mod recovery;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -310,6 +312,10 @@ pub struct SessionInfo {
     pub group: String,
     #[serde(flatten)]
     pub binding: Binding,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restarting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_revision: Option<String>,
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -556,6 +562,7 @@ pub struct WsInput {
     pub also: Vec<String>,
     pub keys: HashMap<String, String>,
     pub assignments: Option<HashMap<String, Json>>,
+    pub cast_revisions: Option<HashMap<String, String>>,
     pub lines: Option<Arc<Mutex<LineAudit>>>,
 }
 
@@ -603,8 +610,9 @@ pub enum Command {
     Commands { session: String, since: u64, reply: oneshot::Sender<Option<CommandsView>> },
     Older { session: String, before: u64, reply: oneshot::Sender<Option<OlderView>> },
     Whole { session: String, reply: oneshot::Sender<Option<WholeView>> },
-    PtyOutput { id: String, data: Waiting },
-    PtyExited { id: String },
+    RestartSaved { generation: uuid::Uuid, saved: bool },
+    PtyOutput { id: String, generation: uuid::Uuid, data: Waiting },
+    PtyExited { id: String, generation: uuid::Uuid },
     /// A client's connection broke and its place is kept, or it is back.
     Viewing { session: String, client: u64, viewing: bool },
     /// A request to apply an update: the ticket for the sessions as they
@@ -664,6 +672,12 @@ struct Session {
     /// again when it is restored. `None`: the shell of `+`.
     profile: Option<String>,
     binding: Binding,
+    generation: uuid::Uuid,
+    // UI confirmation must expire even if a restart kept the same assignment.
+    confirmation: String,
+    // Ephemeral cast target identity. The persistent assignment can stay unchanged.
+    cast_revision: Option<String>,
+    restarting: bool,
     /// Its tab is pinned (BT-003 FR-77), and the colour of its own (FR-78).
     pinned: bool,
     color: Option<String>,
@@ -804,7 +818,11 @@ impl Session {
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
             alive: self.alive || self.stopped_by_product || self.binding.profile_pending,
-            binding: (self.binding != Binding::default()).then(|| self.binding.clone()),
+            binding: if self.restarting {
+                Some(restart::interrupted(self.binding.clone(), "restart_interrupted"))
+            } else {
+                (self.binding != Binding::default()).then(|| self.binding.clone())
+            },
             profile: self.profile.clone().filter(|_| self.binding.managed_id().is_none()),
             pinned: self.pinned,
             color: self.color.clone(),
@@ -832,6 +850,8 @@ impl Session {
             unseen: self.unseen,
             bell: self.bell,
             binding: self.binding.clone(),
+            restarting: self.restarting,
+            cast_revision: self.cast_revision.clone(),
             profile: self.profile.clone(),
             title: self.title.clone(),
             pinned: self.pinned,
@@ -999,6 +1019,8 @@ pub struct Core {
     groups: Vec<Group>,
     /// While a store is restored: the profile each of its sessions was
     /// opened with, by the session's id.
+    restart: Option<restart::Restart>,
+    recovery: recovery::Recovery,
     catalog: Option<Catalog>,
     restored_bindings: HashMap<String, Binding>,
     restored_profiles: std::collections::HashMap<String, String>,
@@ -1052,6 +1074,8 @@ impl Core {
             past_seq: HashMap::new(),
             past_sizes: HashMap::new(),
             groups: Vec::new(),
+            restart: None,
+            recovery: Default::default(),
             catalog: None,
             restored_bindings: Default::default(),
             restored_profiles: Default::default(),
@@ -1106,6 +1130,10 @@ impl Core {
     /// turn to Quiescing are this one call; the save and the end of the
     /// shells follow from it, one event at a time.
     fn update_proceed(&mut self, token: Option<&Token>, reply: oneshot::Sender<HandoverStep>) {
+        if self.restart.is_some() {
+            let _ = reply.send(HandoverStep::AlreadyUnderWay);
+            return;
+        }
         // Without a ticket nothing is compared (BT-004 FR-22).
         let proceed = match token {
             Some(token) => self.guard.proceed(token),
@@ -1212,11 +1240,13 @@ impl Core {
                 self.audit(&id,"server",&format!("profile: start pending ({reason})"));
                 continue;
             }
-            let worker = self.spawn_shell(&id, &cwd, launch.as_ref()).or_else(|_| self.spawn_shell(&id, &self.cfg.home, launch.as_ref()));
+            let generation = uuid::Uuid::new_v4();
+            let worker = self.spawn_shell(&id, generation, &cwd, launch.as_ref()).or_else(|_| self.spawn_shell(&id, generation, &self.cfg.home, launch.as_ref()));
             let cap = self.cfg.scrollback_cap;
             let session = &mut self.sessions[index];
             match worker {
                 Ok(worker) => {
+                    session.generation = generation;
                     session.apply_launch(launch.as_ref());
                     session.pty = Some(worker);
                     session.alive = true;
@@ -1436,7 +1466,7 @@ impl Core {
 
     /// Start a session's shell: the one of its profile, or — with none, or
     /// with one the config does not have — the shell of `+`.
-    fn spawn_shell(&self, id: &str, cwd: &Path, launch: Option<&Launch>) -> std::io::Result<PtyWorker> {
+    fn spawn_shell(&self, id: &str, generation: uuid::Uuid, cwd: &Path, launch: Option<&Launch>) -> std::io::Result<PtyWorker> {
         let shell = launch.map_or(&self.cfg.shell, |l| &l.profile.shell);
         let spec = SpawnSpec {
             program: shell.program.clone(),
@@ -1460,9 +1490,9 @@ impl Core {
                 PtyEvent::Output(data) => {
                     // (On the shell's reader thread: the shell waits with it.)
                     waiting.pause_for_room(OUTPUT_WAITING_BYTES, OUTPUT_WAITING_PAUSE);
-                    Command::PtyOutput { id: id.clone(), data: waiting.hold(data) }
+                    Command::PtyOutput { id: id.clone(), generation, data: waiting.hold(data) }
                 }
-                PtyEvent::Exited => Command::PtyExited { id: id.clone() },
+                PtyEvent::Exited => Command::PtyExited { id: id.clone(), generation },
             };
             let _ = events.send(cmd);
         });
@@ -1477,7 +1507,8 @@ impl Core {
         }
         if new.restored.is_none() && new.profile.is_some() { self.reload_catalog(); }
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
-        let should_start = new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
+        let should_start = !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
         if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
@@ -1549,13 +1580,14 @@ impl Core {
             .unwrap_or_else(|| home.clone());
         let shell = launch.as_ref();
 
+        let generation = uuid::Uuid::new_v4();
         let mut pty = None;
         let mut cwd = start_cwd.clone();
         if !missing && should_start {
             let spawned = if new.restored.is_some() {
-                stages::startup_timed("restore_shells", || self.spawn_shell(&id, &start_cwd, shell))
+                stages::startup_timed("restore_shells", || self.spawn_shell(&id, generation, &start_cwd, shell))
             } else {
-                self.spawn_shell(&id, &start_cwd, shell)
+                self.spawn_shell(&id, generation, &start_cwd, shell)
             };
             match spawned {
                 Ok(worker) => pty = Some(worker),
@@ -1564,7 +1596,7 @@ impl Core {
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
                     if start_cwd != home {
-                        if let Ok(worker) = self.spawn_shell(&id, &home, shell) {
+                        if let Ok(worker) = self.spawn_shell(&id, generation, &home, shell) {
                             pty = Some(worker);
                             cwd = home;
                         }
@@ -1579,14 +1611,18 @@ impl Core {
             Some(saved) => saved,
             None => Binding::initial(shell),
         };
-        binding.profile_pending = should_start && pty.is_none() && binding.managed_id().is_some();
-        if binding.profile_pending {
+        binding.profile_pending = interrupted || (should_start && pty.is_none() && binding.managed_id().is_some());
+        if binding.profile_pending && !interrupted {
             let reason = self.pending_reason(&binding);
             binding.profile_pending_reason = Some(reason.into());
             self.audit(&id,"server",&format!("profile: start pending ({reason})"));
         }
         let mut session = Session {
             binding,
+            generation,
+            confirmation: uuid::Uuid::new_v4().to_string(),
+            restarting: false,
+            cast_revision: None,
             id,
             name,
             user_name: new.user_name,
@@ -1717,7 +1753,7 @@ impl Core {
         }
         // Check and enqueue in one actor turn. A rename cannot interleave
         // between the comparison and the PTY write (BT-010 FR-16).
-        if id != expected_session || session.user_name.as_deref().unwrap_or(&session.name) != expected_name {
+        if session.restarting || id != expected_session || session.user_name.as_deref().unwrap_or(&session.name) != expected_name {
             return ExecOutcome::TargetMismatch;
         }
         let Some(pty) = session.pty.as_ref().filter(|_| session.alive) else { return ExecOutcome::Exited };
@@ -1744,10 +1780,11 @@ impl Core {
         let Some(source) = self.sessions.iter().find(|s| s.id == id) else { return };
         let Some((_, tx)) = source.clients.iter().find(|(c, _)| *c == client) else { return };
         let targets = input.also.iter().filter(|other| *other != id);
-        if targets.clone().any(|other| {
+        if source.restarting || source.binding.profile_pending || targets.clone().any(|other| {
             let target = self.sessions.iter().find(|s| s.id == *other);
             let expected = input.assignments.as_ref().and_then(|a| a.get(other));
-            target.is_some_and(|s| !s.binding.accepts(expected))
+            target.is_some_and(|s| s.restarting || !s.binding.accepts(expected)
+                || input.cast_revisions.as_ref().is_some_and(|versions| versions.get(other) != s.cast_revision.as_ref()))
                 || input.assignments.is_some() && !target.is_some_and(|s| s.alive)
         }) {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"assignment_mismatch"}"#.into()));
@@ -1778,6 +1815,7 @@ impl Core {
             return; // Quiescing: input is refused (BT-004 FR-9)
         }
         let Some(session) = self.session_mut(id) else { return };
+        if session.restarting { return; }
         let Some(pty) = session.pty.as_ref() else { return };
         pty.send(PtyOp::Write(data));
         session.input_activity();
@@ -1979,9 +2017,11 @@ impl Core {
         }
     }
 
-    fn pty_output(&mut self, id: &str, data: Vec<u8>) {
+    fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>) {
+        // Ignore console teardown (including OSC 7) once we have committed to stopping.
+        if self.restart.as_ref().is_some_and(|r| r.stopping(generation)) { return; }
         let cap = self.cfg.scrollback_cap;
-        let Some(session) = self.session_mut(id) else { return };
+        let Some(session) = self.session_mut(id).filter(|s| s.generation == generation) else { return };
         if session.stopped_by_product {
             // The handover ended this shell after the final save. What a
             // console still writes while it is torn down (ConPTY repaints
@@ -2133,6 +2173,7 @@ impl Core {
             let new = lock.as_ref().map(|l| l.info.owner.as_str());
             self.audit(id, via, &format!("lock {label} old={old:?} new={new:?} reason={reason:?}"));
             if let Some(at) = live {
+                self.restart_owner_changed(id);
                 self.sessions[at].lock = lock;
             } else if let Some(at) = past {
                 Arc::make_mut(&mut self.past[at]).lock = lock;
@@ -2141,6 +2182,7 @@ impl Core {
             self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
             return Ok(outcome);
         }
+        if live.is_some_and(|at| self.sessions[at].restarting) { return Err(Denied::Updating); }
         if matches!(action, Action::Kill(true) | Action::Close(true)) {
             let parents = crate::update::process::Parents::now();
             if self.running_in(id, &|pid| parents.has(pid)) == Some(true) {
@@ -2748,6 +2790,10 @@ impl Core {
             }
             // (Taken, not copied: the histories are in memory once.)
             let plan = std::mem::take(&mut reading.plan);
+            self.recovery = recovery::Recovery::read(&reading.path, &plan, reading.source != store::Source::None);
+            if let Some(message) = self.recovery.diagnostic() {
+                self.audit("server", "server", message);
+            }
             let planned = plan.sessions.len();
             let on_disk = std::mem::take(&mut reading.on_disk);
             self.restored_bindings = std::mem::take(&mut reading.bindings);
@@ -2856,7 +2902,14 @@ impl Core {
                 continue;
             }
             let on_disk = on_disk.get(at).copied().filter(|on_disk| on_disk.saved);
-            let binding = self.restored_bindings.remove(&id);
+            let mut binding = self.restored_bindings.remove(&id);
+            if let Some(reason) = self.recovery.reason(&id).filter(|_| alive) {
+                let mut saved = binding.unwrap_or_default();
+                if saved.profile_ref.is_none() {
+                    saved.profile_ref = self.restored_profiles.get(&id).cloned().map(runtime::Reference::Config);
+                }
+                binding = Some(restart::interrupted(saved,reason));
+            }
             let new = NewSession {
                 profile: binding.clone().unwrap_or_default().choice(self.restored_profiles.remove(&id).as_deref()),
                 binding,
@@ -2987,7 +3040,11 @@ impl Core {
                 let _ = reply.send(self.sessions.iter().any(|s| s.id == id && s.clients.iter().any(|(c, _)| *c == client)));
             }
             Command::Manage { op, body, key, reply } => {
-                let _ = reply.send(self.manage(&op, body, key.as_deref()));
+                if op == "/profiles/restart" && body["preview"] != true {
+                    self.begin_restart(body, key.as_deref(), reply);
+                } else {
+                    let _ = reply.send(self.manage(&op, body, key.as_deref()));
+                }
             }
             Command::Transcript { session, since, reply } => {
                 let _ = reply.send(self.transcript(&session, since));
@@ -3001,8 +3058,15 @@ impl Core {
             Command::Whole { session, reply } => {
                 let _ = reply.send(self.whole(&session));
             }
-            Command::PtyOutput { id, data } => self.pty_output(&id, data.take()),
-            Command::PtyExited { id } => self.pty_exited(&id),
+            Command::RestartSaved { generation, saved } => self.restart_saved(generation, saved),
+            Command::PtyOutput { id, generation, data } => {
+                self.pty_output(&id, generation, data.take());
+            }
+            Command::PtyExited { id, generation } => {
+                if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
+                    self.pty_exited(&id);
+                }
+            }
             Command::UpdateTicket { reply } => {
                 let _ = reply.send(self.ticket());
             }
@@ -3341,6 +3405,8 @@ mod tests {
             self.attached.as_ref().expect("attached").session.clone()
         }
     }
+
+    mod restart_tests { include!("coordinator/restart_tests.rs"); }
 
     fn rig_with_cap(cap: usize) -> Rig {
         rig_with(cap, None, None)

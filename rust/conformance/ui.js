@@ -18,7 +18,7 @@ const path = require('path');
 const { chromium } = require('playwright-core');
 const {
   JP_TEXT, sleep, startServer, stopServer, request, assert, assertEq, runChecks, checkIssue73, markerCommand, readMarked,
-  readStore, wsOpen, readAudit, pollFor, CheckError, POSIX, PROMPT_RE, sh,
+  readStore, wsOpen, readAudit, pollFor, CheckError, POSIX, PROMPT_RE, sh, streamLines,
 } = require('./lib');
 
 const OUT_DIR = path.join(__dirname, 'out');
@@ -950,6 +950,147 @@ const UI_CHECKS = [
         await page.unroute(past);
         await stopServer(s);
       }
+    },
+  },
+  {
+    id: 'U27', title: 'BT-011: apply edits in place, discard a delayed paste and change assignment',
+    async run({ page }) {
+      const s = await startServer({ api:true, config:['persist_sessions = false'] });
+      try {
+        const post = (path, body) => request(s, 'POST', path, {body});
+        const profile = {name:'Work', revision:0, env:[]};
+        const {id} = await (await post('/profiles', profile)).json();
+        const seat = await (await post('/api/sessions', {profile_id:id})).json();
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + seat.id);
+        await attached(page, seat.id);
+        assertEq((await post('/profiles', {...profile, id, revision:1,
+          env:[{name:'BT_ROTATE', value:'synthetic', mode:'private'}]})).status, 200, 'edit');
+        const tab = page.locator('#tabs .tab.active');
+        await tab.locator('.tprofile').filter({hasText:'Changed'}).waitFor();
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, 'clipboard', {configurable:true,
+            value:{readText:()=>new Promise(resolve => window.finishPaste = resolve)}});
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function (data) {
+            if (String(data).includes('STALE_PASTE')) window.leaked = true;
+            return send.call(this, data);
+          };
+          pasteFromClipboard();
+        });
+        for (const choice of [/^Work ·/, /^Default shell$/]) {
+          await tab.click({button:'right'});
+          await page.click('#tabmenu [data-item="restart"]');
+          const prev = await page.evaluate(() => lastHello.assignment);
+          let prompt;
+          page.once('dialog', d => { prompt = d.message(); return d.accept(); });
+          await page.locator('#profiledlg').getByText(choice).click();
+          await page.waitForFunction(([id, prev]) => sessionId === id && ws && inputSocket === ws &&
+            lastHello.assignment !== prev && sessionList.some(s => s.id === id && s.assignment === lastHello.assignment),
+            [seat.id, prev]);
+          assert(prompt.includes(seat.id) && prompt.includes('running') && prompt.includes('not persist'), 'restart impact');
+          assert(!(await tab.innerText()).includes('Changed'), 'updated');
+          if (choice.test('Work ·')) {
+            await page.evaluate(async () => { window.finishPaste('STALE_PASTE'); await Promise.resolve(); });
+            assert(!await page.evaluate(() => window.leaked), 'old clipboard discarded');
+          }
+        }
+        assert(!await tab.locator('.tprofile').count(), 'unassigned');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
+    id: 'U29', title: 'BT-011: restarting a cast target with the same assignment invalidates a pending paste',
+    async run({ page }) {
+      const s = await startServer({api:true});
+      try {
+        const create = async () => (await (await request(s, 'POST', '/api/sessions', {body:{}})).json()).id;
+        const a = await create(), b = await create();
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + a);
+        await attached(page, a);
+        const menu = async (id, item) => {
+          await page.locator('#tabs .tab[data-id="' + id + '"]').click({button:'right'});
+          await page.click('#tabmenu [data-item="' + item + '"]');
+        };
+        await menu(a, 'cast');
+        await menu(b, 'cast');
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, 'clipboard', {configurable:true,
+            value:{readText:()=>new Promise(resolve => window.finishPaste = resolve)}});
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function (data) {
+            if (String(data).includes('STALE_CAST')) window.leaked = true;
+            return send.call(this, data);
+          };
+          window.pasteDone = pasteFromClipboard();
+        });
+        await menu(b, 'restart');
+        page.once('dialog', d => d.accept());
+        await page.locator('#profiledlg').getByText('Default shell', {exact:true}).click();
+        await page.locator('#profiledlg').waitFor({state:'hidden'});
+        const removed = await page.evaluate(async ([a,b]) => {
+          await refreshSessions();
+          return sessionId === a && sessionList.find(s => s.id === b)?.assignment === 0 && !castIds.has(b);
+        }, [a,b]);
+        // Re-selecting the same ID cannot legitimize the previous clipboard read.
+        if (removed) await menu(b, 'cast');
+        await page.evaluate(async () => { window.finishPaste('STALE_CAST'); await window.pasteDone; });
+        assert(!await page.evaluate(() => window.leaked), 'pending cast paste was sent after restart');
+        assert(removed, 'unchanged assignment, restarted target no longer selected');
+        // The dialog closes when the PTY is created. The login shell can
+        // still be initializing. Stay on A and ignore B's pre-restart prompt.
+        const waitTarget = async (pattern, description) => {
+          const start = Date.now();
+          let marker = -1;
+          do {
+            const res = await request(s, 'GET', '/api/transcript?session=' + b);
+            assertEq(res.status, 200, 'target transcript');
+            const {alive, text} = await res.json();
+            assert(alive, 'restarted target exited before ' + description);
+            const lines = streamLines(text);
+            marker = lines.lastIndexOf(RESTORE_LINE);
+            if (marker >= 0 && lines.slice(marker + 1).some(line => pattern.test(line))) return Date.now() - start;
+            const rejected = await page.evaluate(() => window.castRejected);
+            assert(!rejected, 'input-rejected: ' + rejected);
+            await sleep(100);
+          } while (Date.now() - start < 30000);
+          throw new CheckError(marker < 0 ? 'no restart marker in target transcript' :
+            'no ' + description + ' in target transcript after restart');
+        };
+        const promptMs = await waitTarget(PROMPT_RE, 'shell prompt');
+        await page.evaluate(() => {
+          ws.addEventListener('message', ({data}) => {
+            if (typeof data !== 'string' || !data.startsWith('{')) return;
+            const msg = JSON.parse(data);
+            if (msg.type === 'input-rejected') window.castRejected = msg.code || 'unknown';
+          });
+        });
+        await typeRaw(page, 'echo FRESH_CAST');
+        await waitTarget(/^FRESH_CAST$/, 'fresh cast output');
+        await page.locator('#tabs .tab[data-id="' + b + '"]').click();
+        await attached(page, b);
+        assert(await waitRows(page, lines => lines.includes('FRESH_CAST')), 'fresh cast output missing from rendered tab');
+        return 'target prompt observed after ' + promptMs + ' ms, fresh cast rendered';
+      } finally { await stopServer(s); }
+    },
+  },
+  {
+    id: 'U28', title: 'BT-011: show unreadable restart evidence and explicitly resume a held tab',
+    async run({ page }) {
+      const file = 'restart-pending.json';
+      const s = await startServer({restore:true, prepare:dir => fs.writeFileSync(path.join(dir, file), 'broken')});
+      try {
+        const id = 'c0ffee01';
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
+        const tab = page.locator('#tabs .tab.active');
+        await tab.locator('.tprofile').filter({hasText:'unreadable restart record'}).waitFor();
+        assertEq(fs.readFileSync(path.join(s.dir, file), 'utf8'), JSON.stringify([id]), 'held');
+        await tab.click({button:'right'});
+        await page.click('#tabmenu [data-item="start"]');
+        page.once('dialog', dialog => dialog.accept());
+        await page.locator('#profiledlg').getByText('Default shell', {exact:true}).click();
+        await page.waitForFunction(id => sessionList.some(t => t.id === id && t.alive && !t.profile_pending), id);
+        assertEq(fs.readFileSync(path.join(s.dir, file), 'utf8'), '[]', 'released');
+      } finally { await stopServer(s); }
     },
   },
   {

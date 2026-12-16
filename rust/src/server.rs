@@ -569,7 +569,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     if (method == Method::GET && path == "/profiles/manage")
-        || (method == Method::POST && matches!(path.as_str(), "/profiles" | "/profiles/delete" | "/profiles/reveal" | "/profiles/start"))
+        || (method == Method::POST && matches!(path.as_str(), "/profiles" | "/profiles/delete" | "/profiles/reveal" | "/profiles/start" | "/profiles/restart"))
     {
         use crate::profiles::Error;
         if !authed { return empty(StatusCode::UNAUTHORIZED); }
@@ -1651,7 +1651,7 @@ async fn at(deadline: Option<tokio::time::Instant>) {
 #[derive(Debug, PartialEq)]
 enum ClientFrame {
     Input(Vec<u8>),
-    Keyed { data: Vec<u8>, auto: bool, also: Vec<String>, keys: std::collections::HashMap<String, String>, assignments: Option<std::collections::HashMap<String, Value>> },
+    Keyed { data: Vec<u8>, auto: bool, also: Vec<String>, keys: std::collections::HashMap<String, String>, assignments: Option<std::collections::HashMap<String, Value>>, cast_revisions: Option<std::collections::HashMap<String, String>> },
     /// Input the page sent on its own — an answer to a query of the
     /// program, a focus report (`"auto": true`; BT-006 FR-11, item 21).
     Answer(Vec<u8>),
@@ -1697,11 +1697,12 @@ fn parse_text_frame(text: &str) -> ClientFrame {
                             }
                             let data = data.as_bytes().to_vec();
                             let auto = ctrl.get("auto").and_then(Value::as_bool) == Some(true);
-                            if ctrl.get("keys").is_some() || ctrl.get("assignments").is_some() {
+                            if ctrl.get("keys").is_some() || ctrl.get("assignments").is_some() || ctrl.get("cast_revisions").is_some() {
+                                let cast_revisions = ctrl.get("cast_revisions").map(|a| serde_json::from_value(a.clone()).unwrap_or_default());
                                 let assignments = ctrl.get("assignments").map(|a| serde_json::from_value(a.clone()).unwrap_or_default());
                                 let keys = ctrl.get("keys").and_then(Value::as_object).into_iter().flatten().filter_map(|(id, value)| Some((id.clone(), value.as_str()?.to_owned()))).collect();
                                 if auto { also.clear(); }
-                                ClientFrame::Keyed { data, auto, also, keys, assignments }
+                                ClientFrame::Keyed { data, auto, also, keys, assignments, cast_revisions }
                             } else if auto {
                                 // (Never to other sessions: nobody typed it.)
                                 ClientFrame::Answer(data)
@@ -1912,7 +1913,7 @@ async fn serve_socket(
                             ClientFrame::Input(data) => WsInput { data, ..Default::default() },
                             ClientFrame::Answer(data) => WsInput { data, auto: true, ..Default::default() },
                             ClientFrame::InputAlso { data, also } => WsInput { data, also, ..Default::default() },
-                            ClientFrame::Keyed { data, auto, also, keys, assignments } => WsInput { data, auto, also, keys, assignments, lines: None },
+                            ClientFrame::Keyed { data, auto, also, keys, assignments, cast_revisions } => WsInput { data, auto, also, keys, assignments, cast_revisions, lines: None },
                             ClientFrame::Resize { cols, rows } => { coordinator.resize(attached.session.clone(), cols, rows); continue; }
                             ClientFrame::Ack(seq) => { unacked.ack(seq); continue; }
                             ClientFrame::Ignored => continue,

@@ -284,6 +284,14 @@ Open **Settings → Session profiles** to create a profile, then use the menu be
 
 Editing a definition affects future launches. Deleting it leaves running processes and their credentials intact. Revoke credentials with their issuer. A missing managed profile pauses startup on restore. Right-click the tab and choose **Start with profile…** to select another profile or the default shell. A locked tab requires the owner's key.
 
+**Apply changes to a running session.** A **Changed** label means the profile's launch settings have changed. Right-click the tab, choose **Restart or change profile…**, then select the same profile to apply the edits, a different profile, or **Default shell** to remove the assignment. Check the session ID, old and new assignments, and folder before confirming. Restarting stops running work. The session keeps its ID, history, group and lock. Only the lock owner can restart a locked session.
+
+The same profile keeps the current directory. A different profile uses its configured folder if set, otherwise the current directory. An unavailable folder falls back to home. If the program or home fallback is unusable, or saving fails before shutdown, the old shell keeps running. Wait for an update handover to finish before restarting.
+
+With persistence disabled or session saving blocked, assignment changes last only until the server stops. When saving is blocked, bt leaves the store untouched and records only pending session IDs in `restart-pending.json` beside it. If that file is unreadable, bt holds all sessions that would start automatically and tries to preserve the damaged file and rebuild the list. Check directory permissions and free space if recovery fails.
+
+**Resume an interrupted restart.** A **Start pending** tab waits for you, even after a server restart or update. Right-click it and choose **Start with profile…** to review and start that session. After a takeover, the new owner must do this. Other pending sessions stay on hold.
+
 Managed profiles store environment values in `profiles.json` next to the config. Protect this file like your token. Only the selected child process receives the overrides. Programs can print values into terminal history, Past sessions and transcripts. Run install and start the server from an unassigned session or external terminal. Older installers or modified environments can pass profile values to the server.
 
 To open a tab where another one is, right-click the tab and choose *New tab in this directory*. The agent API does the same with `{"cwd_of": "<session id>"}` (it can go together with `profile`).
