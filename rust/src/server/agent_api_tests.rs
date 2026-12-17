@@ -149,7 +149,9 @@ async fn single_close_validates_the_request_before_looking_up_the_tab() {
     let id = seat["id"].as_str().unwrap();
     let close = format!("/api/sessions/{id}/close");
     for (suffix, body) in [
-        ("", "{"), ("", "null"), ("", "[]"), ("", r#"{"force":true}"#),
+        ("", "{"), ("", "null"), ("", "[]"), ("", "[true]"), ("", r#"{"force":true}"#),
+        ("", r#"{"close_running":false,"close_running":true}"#),
+        ("", r#"{"close_running":true,"close_running":false}"#),
         ("", r#"{"close_running":null}"#), ("", r#"{"close_running":"true"}"#),
         ("", r#"{"close_running":1}"#), ("", r#"{"close_running":true,"extra":1}"#),
         ("?unless=running", FORCE), ("?unless=typo", ""), ("?unless=", ""),

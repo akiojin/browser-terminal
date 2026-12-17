@@ -299,14 +299,14 @@ async fn next_data(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
     }
 }
 
-/// A request body as JSON (`readJsonBody`): an empty body is `{}`.
-/// `None`: unreadable or not JSON — the caller answers 400.
-async fn read_json_body(req: Request) -> Option<Value> {
+/// As in readJsonBody, an empty body is an empty object.
+async fn json_bytes(req: Request) -> Option<Bytes> {
     let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await.ok()?;
-    if bytes.is_empty() {
-        return Some(json!({}));
-    }
-    serde_json::from_slice(&bytes).ok()
+    Some(if bytes.is_empty() { Bytes::from_static(b"{}") } else { bytes })
+}
+
+async fn read_json_body(req: Request) -> Option<Value> {
+    serde_json::from_slice(&json_bytes(req).await?).ok()
 }
 
 /// The agent API's gate (`apiGuard`), in the Node server's order: disabled
@@ -469,13 +469,18 @@ fn shared_agent_path<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
 /// An empty request uses the safe default. Do not let a typo or two
 /// conflicting instructions silently select a destructive operation.
 async fn agent_close(req: Request, query: Option<&str>) -> Option<Close> {
-    let body = read_json_body(req).await?;
-    let object = body.as_object()?;
-    let close_running = match object.len() {
-        0 => false,
-        1 => object.get("close_running")?.as_bool()?,
-        _ => return None,
-    };
+    // Deserialize directly so duplicate fields cannot overwrite each
+    // other. Serde also accepts positional arrays for structs, which the
+    // API does not allow.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Options {
+        #[serde(default)]
+        close_running: bool,
+    }
+    let body = json_bytes(req).await?;
+    if !body.trim_ascii_start().starts_with(b"{") { return None; }
+    let Options { close_running } = serde_json::from_slice(&body).ok()?;
     let mut unless = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .filter(|(key, _)| key == "unless");
     if let Some((_, value)) = unless.next() {

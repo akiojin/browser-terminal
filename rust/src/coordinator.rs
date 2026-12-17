@@ -2135,6 +2135,14 @@ impl Core {
 
     // The lock decision and the mutation run in one coordinator turn.
     fn act(&mut self, id: &str, key: Option<&str>, action: Action) -> Result<Outcome, Denied> {
+        // Take a process snapshot only for operations that need it.
+        let parents = std::cell::LazyCell::new(crate::update::process::Parents::now);
+        self.act_with_children(id, key, action, &|pid| parents.has(pid))
+    }
+
+    fn act_with_children(
+        &mut self, id: &str, key: Option<&str>, action: Action, has_child: &dyn Fn(u32) -> bool,
+    ) -> Result<Outcome, Denied> {
         if !self.guard.accepts_work() {
             return Err(Denied::Updating);
         }
@@ -2196,11 +2204,10 @@ impl Core {
         if live.is_some_and(|at| self.sessions[at].restarting) { return Err(Denied::Updating); }
         // BT-003 FR-76. Check in this actor turn, after the current owner
         // and restart state, without relying on a prior HTTP listing.
-        if matches!(action, Action::Kill(true) | Action::Close(Close::Ui { unless_running: true } | Close::Api { close_running: false })) {
-            let parents = crate::update::process::Parents::now();
-            if self.running_in(id, &|pid| parents.has(pid)) == Some(true) {
-                return Err(Denied::Running);
-            }
+        let guarded = matches!(action, Action::Kill(true)
+            | Action::Close(Close::Ui { unless_running: true } | Close::Api { close_running: false }));
+        if guarded && self.running_in(id, has_child) == Some(true) {
+            return Err(Denied::Running);
         }
         if let Some(lock) = live.and_then(|at| self.sessions[at].lock.as_mut()) {
             lock.info.last_operation_at = now_rfc3339();
@@ -2209,8 +2216,7 @@ impl Core {
             Action::Kill(_) => { self.destroy(id); }
             Action::Close(mode) => {
                 if self.sessions.iter().any(|s| s.id == id && s.untouched) {
-                    let parents = crate::update::process::Parents::now();
-                    self.keep_if_running(id, &|pid| parents.has(pid));
+                    self.keep_if_running(id, has_child);
                 }
                 self.close(id);
                 if let Close::Api { close_running } = mode {
@@ -6961,6 +6967,39 @@ mod tests {
         assert_eq!(info.user_name.as_deref(), Some("Build"));
         assert_eq!(info.subtitle.as_deref(), Some("Review"));
         assert!(matches!(rejected, Err(MoveError::Updating)));
+    }
+
+    #[test]
+    fn agent_close_checks_the_current_owner_before_restart_and_running() {
+        let mut rig = rig();
+        let id = rig.attach_new().session();
+        let core = &mut rig.core;
+        let close = || Action::Close(Close::Api { close_running: false });
+        let explicit = || Action::Close(Close::Api { close_running: true });
+        let busy = |_: u32| true;
+        assert!(matches!(core.act("absent", None, explicit()), Err(Denied::Missing)));
+        assert!(matches!(core.act(&id, None, explicit()), Err(Denied::Locked)));
+        let Ok(Outcome::Key(key, revision)) = core.act(&id, None,
+            Action::Acquire { owner: "first".into(), api: true }) else { panic!("lock") };
+        let take = Action::Takeover { owner: "second".into(), reason: "handoff".into(), revision };
+        let Ok(Outcome::Key(current, _)) = core.act(&id, None, take) else { panic!("handoff") };
+        core.session_mut(&id).unwrap().restarting = true;
+        let before = core.list();
+        for action in [close(), explicit()] {
+            assert!(matches!(core.act_with_children(&id, Some(&key), action, &busy), Err(Denied::Locked)));
+        }
+        for action in [close(), explicit()] {
+            assert!(matches!(core.act_with_children(&id, Some(&current), action, &busy), Err(Denied::Updating)));
+        }
+        assert_eq!(core.list(), before);
+        core.session_mut(&id).unwrap().restarting = false;
+        assert!(matches!(core.act_with_children(&id, Some(&current), close(), &busy), Err(Denied::Running)));
+        assert!(core.list_past().sessions.is_empty());
+        assert!(core.act_with_children(&id, Some(&current), explicit(), &busy).is_ok());
+        assert_eq!(core.list_past().sessions[0].id, id);
+        let (reply, _answer) = oneshot::channel();
+        core.handle(Command::UpdateProceed { token: None, reply });
+        assert!(matches!(core.act("absent", None, close()), Err(Denied::Updating)));
     }
 
     #[test]
