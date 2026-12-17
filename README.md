@@ -300,7 +300,9 @@ Each window remembers its view and last tab per view across reloads. A view with
 
 The hidden-tab count shows new output and bells. Click it to search all tabs. Opening a hidden tab from search or a direct link shows its actual assignment under **Outside view** and keeps your creation default. Switching views removes hidden targets from multi-tab input. Opening an outside tab clears all marks.
 
-Groups can mix profiles. Filters preserve membership, order, folded state and the group's last selection. Empty groups you created stay visible. Moving tabs uses the full order, and deleting a group shows how many of its tabs are hidden. Navigation and closing a tab stay within the view.
+Groups can mix profiles. Filters preserve membership, order, folded state and the group's last selection. Empty groups you created stay visible. Moving tabs uses the full order. **Delete group** closes every tab in the group, including hidden tabs. Check the total, hidden count and number of tabs running programs before confirming. If any locked tab needs a key, nothing closes. Take over or release those locks first. **Ungroup** keeps tabs open and moves them to the default group. Neither action is available for the default group. Navigation and closing a tab stay within the view.
+
+For scripts, `DELETE /groups/:id` now works only on empty groups (409 otherwise). To keep tabs open, use `POST /groups/:id/ungroup`. To close them, review `GET /groups/:id/delete-preview` and send its single-use `confirmation` within five minutes to `POST /groups/:id/close` with any required operation `keys` indexed by session ID in the JSON body. After a refusal, review a fresh preview.
 
 **Apply changes to a running session.** A **Changed** label means the profile's launch settings have changed. Right-click the tab, choose **Restart or change profile…**, then select the same profile to apply the edits, a different profile, or **Default shell** to remove the assignment. Check the session ID, old and new assignments, and folder before confirming. Restarting stops running work. The session keeps its ID, history, group and lock. Only the lock owner can restart a locked session.
 

@@ -1135,10 +1135,11 @@ const UI_CHECKS = [
         await view.selectOption('all');
         assertEq((await getGroup()).sessions,[x,a,b],'keyboard step uses full order');
         await view.selectOption(key);
-        let prompt;
-        page.once('dialog',d=>{prompt=d.message();return d.dismiss();});
-        await menu(group,'ungroup');
+        await menu(group,'deleteGroup');
+        await page.locator('#closedlg').waitFor();
+        const prompt = await page.innerText('#closenote');
         assert(prompt.includes('3 tabs total') && prompt.includes('1 hidden'),'delete reports actual and hidden counts');
+        await page.click('#closeno');
         const {id:other} = await post('/profiles',{name:'Other',revision:1,env:[]});
         await page.reload();
         await view.selectOption(other);

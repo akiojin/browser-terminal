@@ -9022,31 +9022,45 @@ function openNewSession(profile, cwdOf, group) {
   paintHistoryBar();
   renderTabs();
 }
+let closedTabPending = null;
 function leaveClosedTab(sock) {
   // The server said the attached session's tab was closed. `sock` is the
   // connection it said so on: a message of an older connection is void.
   if (ws !== sock || !sessionId) return;
   // (A pane shows no other session: the outer page takes the pane away.)
   if (PANE) { toOuter({ type: "closed", id: sessionId }); showNoSession(); return; }
-  const id = sessionId;
-  const next = nextAfterClose(id);
-  sessionList = sessionList.filter((s) => s.id !== id);
-  if (next && next !== id) switchToSession(next);
-  else showNoSession();
-  renderTabs();
+  // A group close sends the same frame as a single close. Invalidate older
+  // polls and wait for both lists before selecting any neighbour.
+  const own = liveGroups().find(g => g.sessions.includes(sessionId));
+  closedTabPending = { id: sessionId, group: own?.id, index: own?.sessions.indexOf(sessionId) };
+  dropSocket();
+  sessionListShown = ++sessionListSeq;
   refreshSessions();
   refreshPast();
+}
+function landAfterClose() {
+  const pending = closedTabPending;
+  closedTabPending = null;
+  if (sessionId !== pending.id || ws) return;
+  const own = liveGroups().find(g => g.id === pending.group);
+  const next = own?.sessions[Math.min(pending.index, own.sessions.length - 1)] || nextAfterClose(pending.id);
+  if (next && next !== pending.id) switchToSession(next);
+  else showNoSession();
 }
 // Closing a tab (BT-009 FR-38): the server is asked to close it unless a
 // program runs in it; when one does, the tab is as it was and the user is
 // asked. Only then is it closed whatever runs in it.
 function askClose(id, label) {
+  const ask = closeAsk(label, !!pastSupported);
+  return confirmClose(ask.title, "Session ID " + id + ". " + ask.note, "Close the tab");
+}
+function confirmClose(title, note, button) {
   const dlg = document.getElementById("closedlg");
   // A second busy response must not replace the pending confirmation.
   if (dlg.open) return Promise.resolve(false);
-  const ask = closeAsk(label, !!pastSupported);
-  document.getElementById("closetitle").textContent = ask.title;
-  document.getElementById("closenote").textContent = "Session ID " + id + ". " + ask.note;
+  document.getElementById("closetitle").textContent = title;
+  document.getElementById("closenote").textContent = note;
+  document.getElementById("closeyes").textContent = button;
   return new Promise((resolve) => {
     let answered = false;
     const answer = (yes) => { if (answered) return; answered = true; if (dlg.open) dlg.close(); resolve(yes); };
@@ -9413,7 +9427,8 @@ async function rowRequest(method, path, body, what, tail) {
       try { data = await res.json(); } catch (e) { /* no body to read */ }
       return { ok: true, status, data };
     }
-    if (status !== 404 && status !== 409) {
+    if (status === 409) return { ok: false, status, data: await res.json().catch(() => null) };
+    if (status !== 404) {
       why = status === 503 ? "the server is starting or being updated (503)" : "the server answered " + status;
     }
   } catch (e) {
@@ -9696,12 +9711,51 @@ async function editGroup(id, change) {
   await refreshSessions();
 }
 async function ungroup(id) {
-  const group = groupById(id);
-  if (!group) return;
-  const hidden = group.sessions.filter(key => !sessionList.some(s => s.id === key && (inView(s) || key === sessionId))).length;
-  if (!confirm("Delete " + groupSaid(group) + "? " + group.sessions.length + " tabs total, " + hidden + " hidden by this view. All tabs stay open.")) return;
-  await rowRequest("DELETE", "/groups/" + encodeURIComponent(id), undefined, "delete the group");
+  await rowRequest("POST", "/groups/" + encodeURIComponent(id) + "/ungroup", undefined, "ungroup the tabs");
   await refreshSessions();
+}
+async function deleteGroup(id) {
+  const group = groupById(id);
+  if (!group || id === DEFAULT_GROUP_ID) return;
+  const path = "/groups/" + encodeURIComponent(id);
+  const preview = await rowRequest("GET", path + "/delete-preview", undefined, "check the group");
+  const data = preview.data;
+  if (!preview.ok || !Array.isArray(data?.sessions) || !data.confirmation) {
+    applyErrorBar("Could not verify this group. Nothing was deleted.");
+    await refreshSessions();
+    return;
+  }
+  const ids = data.sessions;
+  let result;
+  if (ids.length) {
+    const visible = new Set(sessionList.filter(s => inView(s) || s.id === sessionId).map(s => s.id));
+    const hidden = ids.filter(key => !visible.has(key)).length;
+    const note = ids.length + (ids.length === 1 ? " tab total" : " tabs total") + ", " + hidden +
+      " hidden by this view. Tabs with programs running: " + data.running +
+      ". All programs in these tabs will stop. New tabs without input may be discarded unless locked. " +
+      "Reopening from Past sessions puts tabs in the default group. The group name, color and order cannot be restored.";
+    if (!await confirmClose("Delete " + (data.name || groupSaid(group)) + " and close all its tabs?", note, "Close all and delete group")) return;
+    const keys = {};
+    for (const key of ids) {
+      const credential = operationCredential(key);
+      if (credential) keys[key] = credential.key;
+    }
+    result = await rowRequest("POST", path + "/close", { confirmation: data.confirmation, keys }, "close the group");
+  } else {
+    result = await rowRequest("DELETE", path, undefined, "delete the empty group");
+  }
+  await refreshSessions();
+  refreshPast();
+  if (result.status === 409) {
+    const why = result.data;
+    const names = (why?.sessions || []).map(key => {
+      const s = sessionList.find(s => s.id === key);
+      return s ? sessionOptionLabel(s) + " (" + key + ")" : key;
+    }).join(", ");
+    if (why?.code === "locked") applyErrorBar("Nothing closed. Take over or release these locked tabs first: " + names);
+    else if (why?.code === "restarting") applyErrorBar("Nothing closed. Wait for these tabs to restart: " + names);
+    else applyErrorBar("The group changed or confirmation expired. Review it again.");
+  }
 }
 function beginGroupRename(id) {
   // The name is typed where it is shown: in the group's label.
@@ -9764,7 +9818,8 @@ function tabMenuFor(el, x, y) {
     // (The default group is always there: it is not deleted.)
     if (group.id !== DEFAULT_GROUP_ID) {
       const rest = groupById(DEFAULT_GROUP_ID);
-      items.push({ key: "ungroup", label: "Delete the group (its tabs stay open" + (rest ? ", in " + groupSaid(rest) : "") + ")", run: () => ungroup(group.id) });
+      items.push({ key: "deleteGroup", label: "Delete group and close all tabs…", run: () => deleteGroup(group.id) });
+      items.push({ key: "ungroup", label: "Ungroup (keep tabs open" + (rest ? ", in " + groupSaid(rest) : "") + ")", run: () => ungroup(group.id) });
     }
     openTabMenu(x, y, "Group " + groupSaid(group), items, el);
     return true;
@@ -9945,6 +10000,7 @@ async function refreshSessions() {
       groupsKnown = true;
       if (activePending) { const chosen = activePending; activePending = null; if (sessionList.some((s) => s.id === chosen)) noteActive(chosen); }
     }
+    if (closedTabPending && (groups || groupsOff)) landAfterClose();
     forgetScreens(new Set(sessionList.map((s) => s.id)));
     renderTabs();
     const cur = sessionList.find((s) => s.id === sessionId);

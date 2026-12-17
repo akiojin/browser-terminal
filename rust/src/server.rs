@@ -688,15 +688,20 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     //   GET    /groups           the groups, in their order (the default group among them)
     //   POST   /groups           {sessions?, name?, color?} → the new group
     //   PATCH  /groups/:id       {name?, color?, collapsed?} → the group
-    //   DELETE /groups/:id       delete it (its tabs stay open, in the default group)
+    //   DELETE /groups/:id       empty only; preview + close or ungroup for populated groups
     //   POST   /groups/:id/move  {before_group} (or {before}: a tab of that group) → the list of sessions
     // 404: no such group (or, creating one, a session without a tab).
     // 409: the place is gone; the default group is not deleted. 400: not a
     // name, a colour or a list of tabs.
     if path == "/groups" || path.starts_with("/groups/") {
+        use crate::coordinator::group_close::{Operation, Refusal};
+        let preview = path_id(&path, "/groups/", "/delete-preview").filter(|_| method == Method::GET);
+        let close = path_id(&path, "/groups/", "/close").filter(|_| method == Method::POST);
+        let ungroup = path_id(&path, "/groups/", "/ungroup").filter(|_| method == Method::POST);
         let moved = path_id(&path, "/groups/", "/move");
         let one = path_id(&path, "/groups/", "");
         let known = (path == "/groups" && (method == Method::GET || method == Method::POST))
+            || preview.is_some() || close.is_some() || ungroup.is_some()
             || (moved.is_some() && method == Method::POST)
             || (one.is_some() && (method == Method::PATCH || method == Method::DELETE));
         if known {
@@ -706,14 +711,38 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             if !state.ready() {
                 return not_ready();
             }
+            if preview.is_some() || close.is_some() || ungroup.is_some() || method == Method::DELETE {
+                let (id, op) = if let Some(id) = preview {
+                    (id, Operation::Preview)
+                } else if let Some(id) = ungroup {
+                    (id, Operation::Ungroup)
+                } else if let Some(id) = close {
+                    #[derive(serde::Deserialize)]
+                    struct CloseGroup {
+                        #[serde(default)]
+                        confirmation: String,
+                        #[serde(default)]
+                        keys: std::collections::HashMap<String, String>,
+                    }
+                    let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
+                    let Ok(CloseGroup { confirmation, keys }) = serde_json::from_value(body) else { return empty(StatusCode::BAD_REQUEST) };
+                    (id, Operation::Close { confirmation, keys })
+                } else {
+                    (one.unwrap_or_default(), Operation::DeleteEmpty)
+                };
+                let conflict = |body: Value| send_json(StatusCode::CONFLICT, &body);
+                return match state.coordinator.group_action(id, op).await {
+                    Ok(data) => not_stored(send_json(StatusCode::OK, &data)),
+                    Err(Refusal::Row(MoveError::Conflict)) => conflict(json!({"code":"default_group"})),
+                    Err(Refusal::Row(why)) => row_refused(why),
+                    Err(Refusal::Required(count)) => conflict(json!({"code":"confirmation_required","count":count})),
+                    Err(Refusal::Stale) => conflict(json!({"code":"confirmation_stale"})),
+                    Err(Refusal::Restarting(ids)) => conflict(json!({"code":"restarting","sessions":ids})),
+                    Err(Refusal::Locked(ids)) => conflict(json!({"code":"locked","sessions":ids})),
+                };
+            }
             if method == Method::GET {
                 return send_json(StatusCode::OK, &state.coordinator.groups().await);
-            }
-            if method == Method::DELETE {
-                return match state.coordinator.delete_group(one.unwrap_or_default()).await {
-                    Ok(()) => send_json(StatusCode::OK, &json!({ "ok": true })),
-                    Err(why) => row_refused(why),
-                };
             }
             let Some(body) = read_json_body(req).await else { return empty(StatusCode::BAD_REQUEST) };
             let Some(body) = body.as_object() else { return empty(StatusCode::BAD_REQUEST) };
@@ -3033,11 +3062,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_delete_requires_a_fresh_confirmation() {
+        let server = test_server(true, true).await;
+        let auth = "Authorization: Bearer t\r\n";
+        let parse = |s: String| serde_json::from_str::<Value>(&s).unwrap();
+        let a = parse(server.post("/api/sessions", "{}").await.1);
+        let g = parse(server.post("/groups", &json!({"name":"batch","sessions":[a["id"]]}).to_string()).await.1);
+        let base = format!("/groups/{}", g["id"].as_str().unwrap());
+        let preview = format!("{base}/delete-preview");
+        let close = format!("{base}/close");
+        server.ready.store(false, Ordering::Release);
+        assert_eq!(server.get(&preview).await.0, 503);
+        assert_eq!(server.post(&close, "{}").await.0, 503);
+        server.ready.store(true, Ordering::Release);
+        let (status, head, body) = server.exchange("GET", &preview, auth, "").await;
+        assert_eq!(status, 200);
+        assert!(head.to_lowercase().contains("cache-control: no-store"));
+        let ticket = parse(body);
+        assert_eq!(ticket["sessions"], json!([a["id"]]));
+        assert_eq!(ticket["running"], 0);
+        assert_eq!(ticket["name"], "batch");
+        for path in ["close", "ungroup"] {
+            assert_eq!(parse(server.post(&format!("/groups/default/{path}"), "{}").await.1)["code"], "default_group");
+        }
+        let _ = server.post("/api/sessions", &json!({"group":g["id"]}).to_string()).await;
+        for body in [json!({}), json!({"confirmation": ticket["confirmation"]})] {
+            let (status, why) = server.post(&close, &body.to_string()).await;
+            assert_eq!(status, 409);
+            assert_eq!(parse(why), json!({"code":"confirmation_stale"}));
+        }
+        let locked = a["id"].as_str().unwrap();
+        let key = parse(server.post(&format!("/api/sessions/{locked}/lock"), r#"{"owner":"agent"}"#).await.1)["key"].clone();
+        let stale = parse(server.get(&preview).await.1);
+        let (status, why) = server.post(&close, &json!({"confirmation":stale["confirmation"]}).to_string()).await;
+        assert_eq!(status, 409);
+        assert_eq!(parse(why), json!({"code":"locked","sessions":[locked]}));
+        let submit = |ticket: &Value| json!({"confirmation":ticket["confirmation"],"keys":{(locked):key}}).to_string();
+        assert_eq!(parse(server.post(&close, &submit(&stale)).await.1)["code"], "confirmation_stale");
+        let fresh = parse(server.get(&preview).await.1);
+        assert_eq!(fresh["sessions"].as_array().unwrap().len(), 2);
+        let body = submit(&fresh);
+        let (first, second) = tokio::join!(server.post(&close, &body), server.post(&close, &body));
+        let mut replies = [first, second];
+        replies.sort_by_key(|r| r.0);
+        assert_eq!(replies[0], (200, r#"{"ok":true}"#.to_string()));
+        assert_eq!(replies[1].0, 404); // common checks precede token validation
+
+        assert_eq!(server.get(&preview).await.0, 404);
+        assert_eq!(server.get("/sessions").await.1, "[]");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tabs_are_grouped_over_http() {
         // BT-003 FR-63 to FR-65.
         let server = test_server(true, true).await;
         let auth = "Authorization: Bearer t\r\n";
-        for (method, path) in [("GET", "/groups"), ("POST", "/groups"), ("PATCH", "/groups/abc"), ("DELETE", "/groups/abc"), ("POST", "/groups/abc/move"), ("POST", "/sessions/abc/active")] {
+        for (method, path) in [("GET", "/groups"), ("POST", "/groups"), ("PATCH", "/groups/abc"), ("DELETE", "/groups/abc"), ("POST", "/groups/abc/move"), ("GET", "/groups/abc/delete-preview"), ("POST", "/groups/abc/close"), ("POST", "/groups/abc/ungroup"), ("POST", "/sessions/abc/active")] {
             assert_eq!(server.status(method, path, "", "{}").await, 401, "{method} {path}: the token first");
         }
         let mut ids = Vec::new();
@@ -3141,9 +3221,12 @@ mod tests {
         let now: Value = serde_json::from_str(&server.get("/groups").await.1).unwrap();
         assert_eq!((&now[0]["sessions"], &now[0]["last_active"]), (&json!([a, c, b, e]), &json!(c)));
 
-        // Deleted: the tabs are all still there, in the default group —
-        // which is not deleted.
-        assert_eq!(server.status("DELETE", &format!("/groups/{g}"), auth, "").await, 200);
+        let path = format!("/groups/{g}");
+        let (status, refused) = server.request("DELETE", &path, auth, "").await;
+        assert_eq!(status, 409);
+        assert_eq!(serde_json::from_str::<Value>(&refused).unwrap(), json!({"code":"confirmation_required","count":4}));
+        assert_eq!(serde_json::from_str::<Value>(&server.get("/groups").await.1).unwrap(), now);
+        assert_eq!(server.post(&format!("{path}/ungroup"), "").await.0, 200);
         assert_eq!(server.status("DELETE", &format!("/groups/{g}"), auth, "").await, 404);
         assert_eq!(server.status("DELETE", "/groups/default", auth, "").await, 409);
         assert_eq!(server.get("/groups").await.1, format!("[{}]", default(&[&d, &a, &c, &b, &e])));
