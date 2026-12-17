@@ -2006,6 +2006,8 @@ async fn serve_socket(
 
 #[cfg(test)]
 mod tests {
+    mod agent_api { include!("server/agent_api_tests.rs"); }
+
     use super::*;
 
     /// The name a history is saved under is made of the tab's name: what
