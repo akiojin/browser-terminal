@@ -1,4 +1,4 @@
-//! Installing, and the switch from the Node version (BT-007, version 2).
+//! Installing, and the switch from the Node version (BT-007, version 5).
 //!
 //! The installer is the product itself: [`run`] is `browser-terminal
 //! install`, a first install or the switch — one procedure of seven steps
@@ -12,6 +12,8 @@
 //!   cut off goes on (FR-9, FR-12), and what a failure puts back (FR-11);
 //! * [`node`] — the Node version, from outside: its command line and what
 //!   its `status` says (FR-6);
+//! * [`session`] — whether stopping that server would cut off this
+//!   installer (FR-9, FR-10);
 //! * [`quiet`] — "the store has stopped changing" (FR-10, 2);
 //! * [`backup`] — a copy of the store outside the config directory
 //!   (FR-10, 3; FR-18).
@@ -34,6 +36,7 @@ pub mod progress;
 pub mod quiet;
 pub mod registrations;
 pub mod run;
+mod session;
 pub mod upgrade;
 
 #[cfg(test)]

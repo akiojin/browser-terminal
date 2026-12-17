@@ -228,6 +228,13 @@ impl Parents {
         Parents { all }
     }
 
+    /// The parent number in the ToolHelp snapshot. As with `has`, a
+    /// caller tracing ancestry must check for reuse of this number.
+    #[cfg(windows)]
+    pub(crate) fn parent_of(&self, child: u32) -> Option<u32> {
+        self.all.iter().find_map(|(&parent, children)| children.contains(&child).then_some(parent))
+    }
+
     /// Whether the process `pid` has a child process. Process 0 is nobody's.
     ///
     /// Windows keeps the parent's NUMBER with a process, also after the
