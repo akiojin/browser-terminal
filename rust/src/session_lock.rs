@@ -37,14 +37,22 @@ impl Lock {
     }
 }
 
+/// The page opts into the running check. The agent must opt out explicitly
+/// and prove it owns a current lock, even if the shell is idle.
+#[derive(Clone, Copy)]
+pub enum Close {
+    Ui { unless_running: bool },
+    Api { close_running: bool },
+}
+
 pub enum Action {
     Acquire { owner: String, api: bool },
     Takeover { owner: String, reason: String, revision: String },
     Release { api: bool },
-    Rename { name: Option<Option<String>>, subtitle: Option<Option<String>> },
+    Rename { name: Option<Option<String>>, subtitle: Option<Option<String>>, api: bool },
     Kill(bool),
-    Close(bool),
-    Reopen,
+    Close(Close),
+    Reopen { api: bool },
     DeletePast,
 }
 
@@ -57,7 +65,7 @@ impl Action {
             Self::Rename { .. } => "rename",
             Self::Kill(_) => "kill",
             Self::Close(_) => "close",
-            Self::Reopen => "reopen",
+            Self::Reopen { .. } => "reopen",
             Self::DeletePast => "delete-past",
         }
     }

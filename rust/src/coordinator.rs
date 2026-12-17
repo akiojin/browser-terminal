@@ -41,7 +41,7 @@ use crate::store::{self, PastRecord, StoreReading};
 use crate::tabs::{self, Group, Layout};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
-use crate::session_lock::{Action, Denied, Lock, Outcome};
+use crate::session_lock::{Action, Close, Denied, Lock, Outcome};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use crate::profiles::{Catalog, runtime::{self, Binding, Choice, Launch}};
@@ -2141,10 +2141,10 @@ impl Core {
         let live = self.sessions.iter().position(|s| s.id == id);
         let past = if live.is_none() { self.past.iter().position(|s| s.id == id) } else { None };
         let current = if let Some(at) = live {
-            if matches!(action, Action::DeletePast | Action::Reopen) { return Err(Denied::Missing); }
+            if matches!(action, Action::DeletePast | Action::Reopen { .. }) { return Err(Denied::Missing); }
             self.sessions[at].lock.as_ref()
         } else if let Some(at) = past {
-            if !matches!(action, Action::DeletePast | Action::Reopen | Action::Release { .. } | Action::Takeover { .. }) {
+            if !matches!(action, Action::DeletePast | Action::Reopen { .. } | Action::Release { .. } | Action::Takeover { .. }) {
                 return Err(Denied::Missing);
             }
             self.past[at].lock.as_ref()
@@ -2152,14 +2152,15 @@ impl Core {
             return Err(Denied::Missing);
         };
         let via = match action {
-            Action::Acquire { api: true, .. } | Action::Release { api: true } => "api",
+            Action::Acquire { api: true, .. } | Action::Release { api: true }
+            | Action::Rename { api: true, .. } | Action::Close(Close::Api { .. }) | Action::Reopen { api: true } => "api",
             Action::Acquire { .. } | Action::Release { .. } | Action::Takeover { .. } => "ui",
             _ => "http",
         };
         let allowed = match &action {
             Action::Acquire { .. } => current.is_none() && key.is_none(),
             Action::Takeover { revision, .. } => current.is_some_and(|l| l.info.revision == *revision),
-            Action::Release { .. } => current.is_some_and(|l| l.accepts(key)),
+            Action::Release { .. } | Action::Close(Close::Api { close_running: true }) => current.is_some_and(|l| l.accepts(key)),
             _ => current.map_or(key.is_none(), |l| l.accepts(key)),
         };
         let label = action.label();
@@ -2193,7 +2194,9 @@ impl Core {
             return Ok(outcome);
         }
         if live.is_some_and(|at| self.sessions[at].restarting) { return Err(Denied::Updating); }
-        if matches!(action, Action::Kill(true) | Action::Close(true)) {
+        // BT-003 FR-76. Check in this actor turn, after the current owner
+        // and restart state, without relying on a prior HTTP listing.
+        if matches!(action, Action::Kill(true) | Action::Close(Close::Ui { unless_running: true } | Close::Api { close_running: false })) {
             let parents = crate::update::process::Parents::now();
             if self.running_in(id, &|pid| parents.has(pid)) == Some(true) {
                 return Err(Denied::Running);
@@ -2204,21 +2207,31 @@ impl Core {
         }
         match action {
             Action::Kill(_) => { self.destroy(id); }
-            Action::Close(_) => {
+            Action::Close(mode) => {
                 if self.sessions.iter().any(|s| s.id == id && s.untouched) {
                     let parents = crate::update::process::Parents::now();
                     self.keep_if_running(id, &|pid| parents.has(pid));
                 }
                 self.close(id);
+                if let Close::Api { close_running } = mode {
+                    self.audit(id, "api", &format!("close close_running={close_running}"));
+                }
             }
             Action::DeletePast => { self.delete_past(id); }
-            Action::Reopen => return self.reopen(id).map(Outcome::Info).map_err(|e| match e {
-                ReopenError::NoSuchSession => Denied::Missing,
-                ReopenError::Updating => Denied::Updating,
-                ReopenError::Shell(message) => Denied::Shell(message),
-            }),
-            Action::Rename { name, subtitle } => return self.edit_labels(id, name, subtitle)
-                .map(Outcome::Info).map_err(|_| Denied::Missing),
+            Action::Reopen { api } => {
+                let info = self.reopen(id).map_err(|e| match e {
+                    ReopenError::NoSuchSession => Denied::Missing,
+                    ReopenError::Updating => Denied::Updating,
+                    ReopenError::Shell(message) => Denied::Shell(message),
+                })?;
+                if api { self.audit(id, "api", &format!("reopen new_id={}", info.id)); }
+                return Ok(Outcome::Info(info));
+            }
+            Action::Rename { name, subtitle, api } => {
+                let info = self.edit_labels(id, name, subtitle).map_err(|_| Denied::Missing)?;
+                if api { self.audit(id, "api", "rename"); }
+                return Ok(Outcome::Info(info));
+            }
             _ => unreachable!("ownership change already handled"),
         }
         Ok(Outcome::Done)
@@ -2503,8 +2516,13 @@ impl Core {
         self.past.remove(position);
         self.past_seq.remove(id);
         self.past_sizes.remove(id);
+        // A reopen uses the restore path, but is not part of a startup
+        // batch. Place it now, even without a store. Its group may put
+        // it before another tab, so the old index no longer identifies it.
+        let reopened = self.sessions[index].id.clone();
+        self.tidy_groups();
         self.persist_now();
-        Ok(self.sessions[index].info())
+        Ok(self.sessions.iter().find(|s| s.id == reopened).expect("reopened session").info())
     }
 
     /// Remove a past session for good (BT-003 FR-26) — the one operation
@@ -5821,6 +5839,33 @@ mod tests {
     }
 
     #[test]
+    fn reopening_returns_the_new_default_tab_even_when_another_group_follows() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let first = rig.attach_new().session();
+        let other = rig.attach_new().session();
+        rig.core.create_group("other", None, std::slice::from_ref(&other)).unwrap();
+        let Ok(Outcome::Key(key, _)) = rig.core.act(&first, None,
+            Action::Acquire { owner: "line".into(), api: true }) else { panic!("acquire") };
+        rig.core.act(&first, Some(&key), Action::Close(Close::Api { close_running: true })).unwrap();
+        let reopen = || Action::Reopen { api: true };
+        *rig.backend.fail_all.lock().unwrap() = true;
+        assert!(matches!(rig.core.act(&first, Some(&key), reopen()), Err(Denied::Shell(_))));
+        assert_eq!(rig.list().len(), 1);
+        assert!(matches!(rig.core.act(&first, None, reopen()), Err(Denied::Locked)));
+        assert!(!p.audit_lines().iter().any(|line| line.contains("reopen new_id=")));
+        *rig.backend.fail_all.lock().unwrap() = false;
+        let Ok(Outcome::Info(info)) = rig.core.act(&first, Some(&key), reopen()) else { panic!("reopen") };
+        assert_ne!(info.id, other);
+        assert_ne!(info.id, first);
+        assert_eq!(info.group, tabs::DEFAULT_GROUP);
+        assert_eq!(info.lock.as_ref().unwrap().owner, "line");
+        let list = rig.list();
+        assert_eq!(list[0], info);
+        assert_eq!(list[1].id, other);
+    }
+
+    #[test]
     fn reopening_gives_the_history_a_marker_a_fresh_shell_and_a_new_id() {
         let mut rig = rig();
         let c = rig.attach_new();
@@ -6682,7 +6727,7 @@ mod tests {
         rig.core.session_mut(&stopped).unwrap().alive = false;
         let acquire = Action::Acquire { owner:"agent".into(),api:true };
         let Ok(Outcome::Key(key, _)) = rig.core.act(&past, None, acquire) else { panic!("lock") };
-        rig.core.act(&past,Some(&key),Action::Close(false)).unwrap();
+        rig.core.act(&past,Some(&key),Action::Close(Close::Ui { unless_running: false })).unwrap();
         let delete = serde_json::json!({"id":id,"revision":1,"counts":[1,1,1]});
         rig.core.manage("/profiles/delete",delete,None).unwrap();
         assert!(rig.core.session_mut(&live).unwrap().alive);
@@ -6856,7 +6901,7 @@ mod tests {
             if kill {
                 rig.core.act(&id, Some(&key), Action::Kill(false)).unwrap();
             } else {
-                rig.core.act(&id, Some(&key), Action::Close(false)).unwrap();
+                rig.core.act(&id, Some(&key), Action::Close(Close::Ui { unless_running: false })).unwrap();
                 assert_eq!(rig.core.list_past().sessions[0].lock.as_ref().unwrap().owner, "line");
                 let takeover = Action::Takeover { owner: "human".into(), reason: "cleanup".into(), revision };
                 let Ok(Outcome::Key(next, _)) = rig.core.act(&id, None, takeover) else { panic!("past takeover") };
@@ -6886,8 +6931,8 @@ mod tests {
         let revision = rig.list()[0].lock.as_ref().unwrap().revision.clone();
         let takeover = Action::Takeover { owner: "human".into(), reason: "handoff".into(), revision };
         let Ok(Outcome::Key(fresh, _)) = rig.core.act(&id, None, takeover) else { panic!("takeover") };
-        assert!(matches!(rig.core.act(&id, Some(&key), Action::Close(false)), Err(Denied::Locked)));
-        rig.core.act(&id, Some(&fresh), Action::Close(false)).unwrap();
+        assert!(matches!(rig.core.act(&id, Some(&key), Action::Close(Close::Ui { unless_running: false })), Err(Denied::Locked)));
+        rig.core.act(&id, Some(&fresh), Action::Close(Close::Ui { unless_running: false })).unwrap();
         p.disk.flush();
         drop(rig);
         let mut rig = p.started();

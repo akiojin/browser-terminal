@@ -8,10 +8,9 @@
 //! (BT-003 FR-30: `GET /past-sessions`, `POST /sessions/:id/close`,
 //! `POST /past-sessions/:id/reopen`, `DELETE /past-sessions/:id`, and
 //! FR-58: `GET /past-sessions/:id/preview` — an
-//! addition the Node server does not have), and the agent API
-//! (`/api/sessions`, `/api/exec`, `/api/transcript`) when the config has
-//! `api_enabled = true`. Everything else answers 404, as does the agent
-//! API while it is disabled.
+//! addition the Node server does not have), and the agent API (BT-006
+//! FR-11 item 23) when the config has `api_enabled = true`. Only the
+//! method/path pairs in `shared_agent_path` reuse page handlers.
 //!
 //! Until the restore at start has been executed, everything that shows or
 //! touches sessions answers 503 (BT-003 FR-10, FR-12): a 200 with the
@@ -21,7 +20,7 @@
 use crate::coordinator::Attached;
 use crate::resume::{valid_client_id, Parked, Registration, Resumable, Unacked};
 use std::collections::VecDeque;
-use crate::session_lock::{Action, Denied, Outcome};
+use crate::session_lock::{Action, Close, Denied, Outcome};
 use crate::audit::{AuditLog, LineAudit};
 use crate::config::{authorized, Config};
 use crate::coordinator::{client_channel_in, AttachTarget, BacklogDir, MAX_CLIENT_BACKLOG_BYTES, Coordinator, ExecOutcome, MoveError, Outbound, WsInput};
@@ -443,6 +442,48 @@ fn session_path_id(path: &str) -> Option<String> {
     path_id(path, "/sessions/", "")
 }
 
+/// BT-006 FR-11 item 23. Only these operations have a page equivalent.
+/// In particular, sharing an id prefix must not expose takeover, kill,
+/// group confirmation/close, or profile management to an agent.
+fn shared_agent_path<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+    let page = path.strip_prefix("/api/")?;
+    let mut parts = page.split('/');
+    let resource = parts.next()?;
+    let id = parts.next();
+    let action = parts.next();
+    if id == Some("") || parts.next().is_some() { return None; }
+    match (method.as_str(), resource, id, action) {
+        ("GET", "groups" | "past-sessions" | "profiles", None, None)
+        | ("POST", "groups", None, None)
+        | ("PATCH", "groups" | "sessions", Some(_), None)
+        | ("DELETE", "groups", Some(_), None)
+        | ("POST", "groups", Some(_), Some("move" | "ungroup"))
+        | ("POST", "sessions", Some(_), Some("move" | "close"))
+        | ("GET", "sessions", Some(_), Some("history.txt"))
+        | ("GET", "past-sessions", Some(_), Some("preview"))
+        | ("POST", "past-sessions", Some(_), Some("reopen")) => path.strip_prefix("/api"),
+        _ => None,
+    }
+}
+
+/// An empty request uses the safe default. Do not let a typo or two
+/// conflicting instructions silently select a destructive operation.
+async fn agent_close(req: Request, query: Option<&str>) -> Option<Close> {
+    let body = read_json_body(req).await?;
+    let object = body.as_object()?;
+    let close_running = match object.len() {
+        0 => false,
+        1 => object.get("close_running")?.as_bool()?,
+        _ => return None,
+    };
+    let mut unless = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .filter(|(key, _)| key == "unless");
+    if let Some((_, value)) = unless.next() {
+        if close_running || value != "running" || unless.next().is_some() { return None; }
+    }
+    Some(Close::Api { close_running })
+}
+
 /// Every request but the WebSocket upgrade. The answer is made by
 /// [`answer`]; before it goes, what the request's body still holds is read
 /// out ([`read_out`]).
@@ -592,7 +633,16 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         };
     }
 
-    // GET /sessions — list sessions (UI-facing)
+    // Authentication above used the original path (no page cookies for
+    // /api). Keep the agent origin for lock checks and audit records.
+    let api = path.starts_with("/api/");
+    let path = if let Some(page) = shared_agent_path(&method, &path) {
+        if let Some(code) = api_guard(&state, authed) { return empty(code); }
+        page.to_owned()
+    } else {
+        path
+    };
+
     // The profiles a tab can be opened with (BT-003 FR-70): their names,
     // in the order of the config. What they start is not said.
     if method == Method::GET && path == "/profiles" {
@@ -684,7 +734,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         }
     }
 
-    // The groups of tabs (BT-003 FR-63 to FR-65, FR-83; UI-facing).
+    // The groups of tabs (BT-003 FR-63 to FR-65, FR-83).
     //   GET    /groups           the groups, in their order (the default group among them)
     //   POST   /groups           {sessions?, name?, color?} → the new group
     //   PATCH  /groups/:id       {name?, color?, collapsed?} → the group
@@ -787,7 +837,6 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
     }
 
     // BT-010. The agent surface deliberately has no takeover route.
-    let api = path.starts_with("/api/");
     let prefix = if api { "/api/sessions/" } else { "/sessions/" };
     let takeover = !api && path.ends_with("/takeover");
     if let Some(id) = path_id(&path, prefix, if takeover { "/takeover" } else { "/lock" }) {
@@ -876,7 +925,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             // Preserve the legacy empty-body rename, but a subtitle alone leaves the name intact.
             let name = (body.contains_key("name") || (!marks && subtitle.is_none())).then_some(name);
             if name.is_some() || subtitle.is_some() {
-                match state.coordinator.act(id.clone(), operation_key, Action::Rename { name, subtitle }).await {
+                match state.coordinator.act(id.clone(), operation_key, Action::Rename { name, subtitle, api }).await {
                     Ok(Outcome::Info(info)) => answer = Some(info),
                     result => return action_response(result),
                 }
@@ -1079,8 +1128,16 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             PastRoute::List => send_json(StatusCode::OK, &state.coordinator.list_past().await),
             // The last lines of a past session, without opening it.
             PastRoute::Preview(id) => past_preview(&state, id).await,
-            PastRoute::Close(id) => action_response(state.coordinator.act(id, operation_key, Action::Close(unless_running)).await),
-            PastRoute::Reopen(id) => action_response(state.coordinator.act(id, operation_key, Action::Reopen).await),
+            PastRoute::Close(id) => {
+                let mode = if api {
+                    let Some(mode) = agent_close(req, query).await else { return empty(StatusCode::BAD_REQUEST) };
+                    mode
+                } else {
+                    Close::Ui { unless_running }
+                };
+                action_response(state.coordinator.act(id, operation_key, Action::Close(mode)).await)
+            }
+            PastRoute::Reopen(id) => action_response(state.coordinator.act(id, operation_key, Action::Reopen { api }).await),
             PastRoute::Delete(id) => action_response(state.coordinator.act(id, operation_key, Action::DeletePast).await),
         };
     }
