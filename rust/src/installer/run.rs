@@ -31,7 +31,7 @@
 use super::node::{self, NodeInstall, Server, Verb};
 use super::progress::{self, Initial, Next, NodeAfterFailure, OnFailure, Reached, Record, Seen};
 use super::registrations::{self, Found};
-use super::{backup, embedded, place, probe, quiet};
+use super::{backup, embedded, place, probe, quiet, session};
 use crate::autostart::{self, Place};
 use crate::update::process::{self, ProcessId};
 use super::upgrade;
@@ -157,8 +157,8 @@ impl Machine {
             Ok(reply) => {
                 let answer = reply.json().filter(|_| reply.status == 200);
                 let version = answer.as_ref().and_then(|a| a["version"].as_str());
-                match (version, answer.as_ref().and_then(|a| a["pid"].as_u64())) {
-                    (Some(version), Some(pid)) => Answerer::Product { pid: pid as u32, version: version.to_string() },
+                match (version, answer.as_ref().and_then(response_pid)) {
+                    (Some(version), Some(pid)) => Answerer::Product { pid, version: version.to_string() },
                     _ => Answerer::Stranger,
                 }
             }
@@ -175,7 +175,21 @@ impl Machine {
         match self.answerer() {
             Answerer::Nobody => Who::Nobody,
             Answerer::Product { pid, version } if version == crate::update::build::version() => Who::Rust(pid),
-            _ => Who::Other,
+            Answerer::Product { pid, .. } => Who::Other(Some(pid)),
+            Answerer::Stranger => Who::Other(None),
+        }
+    }
+
+    /// Only for refusing a switch. If the version does not report a pid,
+    /// look for the actual listeners, regardless of how they were started.
+    fn in_node_session(&self, who: Who) -> bool {
+        match who {
+            Who::Other(Some(pid)) => session::hosted_by(&[pid]),
+            Who::Other(None) => config::load_existing(&self.config_file)
+                .ok()
+                .and_then(|loaded| session::listeners(loaded.cfg.port).ok())
+                .is_some_and(|pids| session::hosted_by(&pids)),
+            _ => false,
         }
     }
 
@@ -213,21 +227,24 @@ impl Machine {
         registrations::inspect(&self.place, dir, &self.task)
     }
 
-    fn observe(&self, dir: &Path) -> Result<Seen, String> {
-        let (who, found) = (self.who(), self.registered(dir)?);
-        Ok(Seen { node_running: who == Who::Other, rust_serving: matches!(who, Who::Rust(_)), node_registered: found.node_registered(), entry_registered: found.entry })
+    fn observe(&self, dir: &Path, who: Who) -> Result<Seen, String> {
+        let found = self.registered(dir)?;
+        Ok(Seen { node_running: matches!(who, Who::Other(_)), rust_serving: matches!(who, Who::Rust(_)), node_registered: found.node_registered(), entry_registered: found.entry })
     }
+}
+
+fn response_pid(answer: &serde_json::Value) -> Option<u32> {
+    u32::try_from(answer["pid"].as_u64()?).ok().filter(|&pid| pid != 0)
 }
 
 /// What answers on the configured port, by what it says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Answerer {
     Nobody,
-    /// It answers `/version` to the config's token with a version and a
-    /// process: a Rust product, by its own word.
+    /// A version and pid from `/version`: the Rust product or a Node
+    /// version from v0.4.0-rc.23 on.
     Product { pid: u32, version: String },
-    /// Anything else: the Node version (which names no process), or
-    /// something that only listens.
+    /// Anything else, including older Node versions and bare listeners.
     Stranger,
 }
 
@@ -247,8 +264,8 @@ enum Who {
     Nobody,
     /// The Rust version of this build, as this process.
     Rust(u32),
-    /// Something else: the Node version, or anything.
-    Other,
+    /// Something else (usually Node), and its pid if it gave one.
+    Other(Option<u32>),
 }
 
 fn say(line: impl std::fmt::Display) {
@@ -762,8 +779,9 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
     if !status.config_present || status.port != loaded.cfg.port {
         return Err(format!("the Node version does not use the config {} (it says port {}). {nothing}", machine.config_file.display(), status.port));
     }
-    let node_running = match (status.server, machine.who()) {
-        (Server::Running, Who::Other) => true,
+    let who = machine.who();
+    let node_running = match (status.server, who) {
+        (Server::Running, Who::Other(_)) => true,
         (Server::Stopped, Who::Nobody) => false,
         (_, Who::Rust(pid)) => return Err(format!("the Rust version already serves on the port (pid {pid}); there is nothing to switch. {nothing}")),
         (server, who) => return Err(format!("the Node version says its server is {server:?}, but on the port there is {who:?}. {nothing}")),
@@ -774,6 +792,9 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
     }
     if found.entry {
         return Err(format!("the fixed entry of {} is already registered for the login; there is nothing to switch. {nothing}", options.dir.display()));
+    }
+    if machine.in_node_session(who) {
+        return Err(session::warning(&node.tree, false));
     }
     Ok(Initial { node_tree: node.tree.clone(), config: machine.config_file.clone(), node_running, node_registered: found.node_registered() })
 }
@@ -795,6 +816,10 @@ fn consent(options: &Options, sessions: &[String]) -> Result<(), String> {
         println!("not been written for {} s and keeps a copy of it first; if the Node version is ended before its", quiet::QUIET_FOR.as_secs());
         println!("last save is through, what changed after that copy is lost.");
     }
+    println!("If you run this in a session hosted by the Node version of bt, stopping it will disconnect this terminal and interrupt the switch.");
+    println!("To resume, run the same command again from a local terminal outside bt.");
+    println!("Node 版 bt のセッション内で実行すると、このターミナルが切断され、切り替えが途中で止まります。");
+    println!("中断した場合は、bt の外のローカルターミナルから同じコマンドを再実行すると、続きから再開できます。");
     println!("Leave the sessions alone until the switch is done.");
     if options.yes {
         return Ok(());
@@ -871,12 +896,7 @@ fn runs_node_server(command_line: &str, trees: &[PathBuf]) -> bool {
 #[cfg(unix)]
 fn end_node_on_the_port(node: &NodeInstall, machine: &Machine) -> Result<u32, String> {
     let loaded = config::load_existing(&machine.config_file).map_err(|e| format!("the config: {}", e.without_content()))?;
-    let listed = std::process::Command::new("lsof")
-        .args(["-nP", &format!("-iTCP:{}", loaded.cfg.port), "-sTCP:LISTEN", "-t"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("who holds the port cannot be found out (lsof): {e}"))?;
-    let holders: Vec<u32> = String::from_utf8_lossy(&listed.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect();
+    let holders = session::listeners(loaded.cfg.port)?;
     let mut trees = vec![node.tree.clone()];
     if let Ok(resolved) = std::fs::canonicalize(&node.tree) {
         if resolved != node.tree {
@@ -928,12 +948,26 @@ fn advance(dir: &Path, record: &mut Record, reached: Reached) -> Result<(), Stri
     Ok(())
 }
 
+/// Refusing to kill our own terminal leaves the switch as it is. Only
+/// a failed step calls for recovery (FR-11).
+enum SwitchError {
+    InNodeSession,
+    Failed(String),
+}
+
+impl From<String> for SwitchError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
 /// Steps 2 to 7, from wherever the record and the machine are.
-fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut Record) -> Result<(), String> {
+fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut Record) -> Result<(), SwitchError> {
     let dir = options.dir.as_path();
     // (Every step moves on; the bound only ends a run that does not.)
     for _ in 0..16 {
-        let seen = machine.observe(dir)?;
+        let who = machine.who();
+        let seen = machine.observe(dir, who)?;
         match progress::next(record.reached, seen) {
             Next::Place => {
                 fail_at("place")?;
@@ -952,6 +986,9 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
             Next::StopNode => {
                 fail_at("stop")?;
                 if seen.node_running {
+                    if machine.in_node_session(who) {
+                        return Err(SwitchError::InNodeSession);
+                    }
                     let reading = store::read_store(&store::store_path(&machine.config_dir()));
                     let sessions: Vec<String> = reading.plan.sessions.iter().map(|s| s.user_name.clone().unwrap_or_else(|| s.name.clone())).collect();
                     consent(options, &sessions)?;
@@ -987,7 +1024,7 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
                 }
                 let left = machine.registered(dir)?;
                 if left.node_registered() {
-                    return Err(format!("the Node version's `autostart off` left a registration: {}", left.node.join("; ")));
+                    return Err(format!("the Node version's `autostart off` left a registration: {}", left.node.join("; ")).into());
                 }
                 say("step 6: the Node version is no longer registered for the login");
                 die_at("unregistered");
@@ -1002,7 +1039,7 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
             Next::Confirm => {
                 advance(dir, record, Reached::Switching)?;
                 fail_at("confirm")?;
-                let Who::Rust(pid) = machine.who() else { return Err("the Rust version stopped answering before the switch was confirmed".to_string()) };
+                let Who::Rust(pid) = machine.who() else { return Err("the Rust version stopped answering before the switch was confirmed".to_string().into()) };
                 advance(dir, record, Reached::Done)?;
                 say(format!("step 7: done. The Rust version serves (pid {pid}) and starts at login."));
                 return Ok(());
@@ -1010,7 +1047,7 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
             Next::Nothing => return Ok(()),
         }
     }
-    Err("the switch does not come to an end; the record is kept as it is".to_string())
+    Err("the switch does not come to an end; the record is kept as it is".to_string().into())
 }
 
 /// After a failure (FR-11): back to how things were, where that is still
@@ -1030,10 +1067,10 @@ fn recover(node: &NodeInstall, machine: &Machine, record: &Record) -> String {
     }
     match wanted {
         NodeAfterFailure::LeaveStopped => told.push("The Node version was not running at the beginning and was not started.".to_string()),
-        NodeAfterFailure::EnsureRunning if machine.who() == Who::Other => told.push("The Node version is running, as at the beginning.".to_string()),
+        NodeAfterFailure::EnsureRunning if matches!(machine.who(), Who::Other(_)) => told.push("The Node version is running, as at the beginning.".to_string()),
         NodeAfterFailure::EnsureRunning => {
             let started = run_node(node, Verb::Start);
-            let answers = started.is_ok() && until(Duration::from_secs(60), Duration::from_millis(500), || machine.who() == Who::Other);
+            let answers = started.is_ok() && until(Duration::from_secs(60), Duration::from_millis(500), || matches!(machine.who(), Who::Other(_)));
             told.push(match (started, answers) {
                 (Ok(_), true) => "The Node version was started again and answers.".to_string(),
                 (Ok(_), false) => "The Node version was started again but does NOT answer; start it by hand.".to_string(),
@@ -1061,6 +1098,9 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
             return Ok(());
         }
         Some(record) => {
+            if machine.in_node_session(machine.who()) {
+                return Err(session::warning(&node.tree, true));
+            }
             say(format!("going on with the switch that was begun (it got as far as {:?})", record.reached));
             record
         }
@@ -1097,13 +1137,23 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
             ));
             Ok(())
         }
-        Err(why) => Err(format!("{why}\n{}", recover(&node, machine, &record))),
+        Err(SwitchError::InNodeSession) => Err(session::warning(&node.tree, true)),
+        Err(SwitchError::Failed(why)) => Err(format!("{why}\n{}", recover(&node, machine, &record))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_or_invalid_pid_never_names_an_ancestor() {
+        use serde_json::json;
+        for value in [json!({}), json!({"pid": 0}), json!({"pid": -1}), json!({"pid": 4_294_967_298_u64}), json!({"pid": "2"})] {
+            assert_eq!(response_pid(&value), None);
+        }
+        assert_eq!(response_pid(&json!({"pid": 42})), Some(42));
+    }
 
     fn parsed(args: &[&str]) -> Result<Options, String> {
         parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), PathBuf::from("default dir"))

@@ -1155,7 +1155,7 @@ built binary itself.
   status` from a command line finds nobody.
 - The first check's delay and the interval are provisional.
 
-## Installing, and the switch from the Node version (BT-007 v3)
+## Installing, and the switch from the Node version (BT-007 v5)
 
 The installer is the product itself (`src/installer/`). The binary of a
 release carries the launcher's entries (`build.rs` builds `bt` / `btw` from
@@ -1223,9 +1223,23 @@ and what the installer says names what it found: only where nothing says
 "Rust version" is `--from-node` mentioned. A registration for the login
 that starts another install's entry is called that, not "the Node version".
 
-**The switch** (`--from-node <the Node version's git clone>`) is the seven
-steps of BT-007 FR-9. The config directory and `sessions.json` are used as
-they are; nothing is copied into another format.
+**Run the switch from a terminal outside bt**, such as Terminal.app on
+macOS, PowerShell on Windows, or a separate SSH connection. Stopping Node
+disconnects its terminals and can end the installer before Rust starts.
+If this happens, open a terminal outside bt and **run the same command
+again** with the same install directory and Node tree. Use absolute paths
+if you change directories. The installer resumes from `switch.json`.
+
+The switch (`--from-node <the Node version's git clone>`) uses the existing
+config directory and `sessions.json` and follows the seven steps of
+BT-007 FR-9. Before placing files, on resuming, and before
+asking for consent in step 4, the installer checks whether the Node server
+is an ancestor of the installer. It uses the pid from `/version` or, for
+older versions, the processes listening on the configured port. A match
+stops the installer with exit code 1, even with `--yes`. Node keeps running
+and any existing progress is preserved. The check can miss a session if
+the process chain has been broken or cannot be read, so the consent
+message always explains how to resume.
 
 1. **Check** — the tree has `src/tray.js`, its `status` is understood and
    names this config and port, who answers on the port, what is registered
@@ -1317,6 +1331,8 @@ what it always writes).
 
 ### By hand
 
+Use a terminal outside bt for these steps too.
+
 The same steps in the same order, should the installer not be usable: check
 `node src/tray.js status`; create `<install>\slots\a\`, put the product
 there as `browser-terminal.exe`, put `bt.exe` and `btw.exe` (built from
@@ -1351,6 +1367,7 @@ then `…\slots\a\browser-terminal.exe autostart on`.
 |---|---|
 | A first install places, registers and serves; again: nothing changes. Refused where the Node version is registered or serving | BT-001, BT-005 FR-8 |
 | The switch: the Rust version serves the Node version's sessions under their ids, the registration is the entry's alone, the Node tree is byte for byte, the store's copy is outside the config directory | FR-9, AC-7, AC-11, AC-14 |
+| The serving Node process launches the installer, with and without a pid in its response. The installer refuses, even with `--yes`. Running outside the session shows the disconnection and recovery notice and completes the switch. | AC-21, AC-22 |
 | The look changes nothing in the config directory while the Node version serves; a store that cannot be read stops the switch untouched | AC-4 |
 | A failure at each of steps 2 – 5 (six points): the Node version answers again, registered as it was; stopped at the beginning: not started; step 1: nothing changed | FR-11, AC-5 |
 | The installer killed after each step (nine points) and run again completes; between the halves of step 6 nothing is registered; machine down there: Rust is started, then registered | FR-12, AC-6, AC-13 |

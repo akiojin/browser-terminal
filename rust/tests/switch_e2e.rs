@@ -1,4 +1,4 @@
-//! `browser-terminal install`, end to end (BT-007 version 2; Windows, macOS).
+//! `browser-terminal install`, end to end (BT-007 version 5; Windows, macOS).
 //!
 //! The installer is the product binary of this build, with the launcher
 //! entries it carries. The Node version is a stand-in (`tests/node-stub`):
@@ -233,7 +233,7 @@ impl World {
     fn who(&self) -> Who {
         let Some(answer) = self.request("/version").and_then(|reply| reply.json()) else { return Who::Nobody };
         match (answer["version"].as_str(), answer["pid"].as_u64()) {
-            (Some(NODE_VERSION), None) => Who::Node,
+            (Some(NODE_VERSION), _) => Who::Node,
             (Some(version), Some(pid)) => {
                 assert_eq!(version, browser_terminal::VERSION);
                 self.note(pid as u32);
@@ -450,6 +450,103 @@ fn a_first_install_refuses_where_the_node_version_is_registered_or_serving() {
 
 // ---- the switch ----
 
+/// AC-22: give the recovery instructions while the user can still decline.
+fn assert_switch_notice(notice: &str) {
+    assert!(notice.contains("切断") && notice.contains("途中で止まります"), "{notice}");
+    assert!(notice.contains("ローカルターミナル") && notice.contains("同じコマンドを再実行") && notice.contains("続きから再開"), "{notice}");
+}
+
+/// AC-21: the installer is a descendant of the real process serving on
+/// the configured port. Start it with a relative script path, as a user
+/// running `node src/server.js` would.
+fn switch_inside_node(reports_pid: bool) {
+    use std::io::{BufRead, BufReader, Write};
+    let world = World::with_node_data();
+    world.node(&["autostart", "on"]);
+    let registration = world.run_value();
+    let mut node = Command::new("node");
+    node.current_dir(&world.node_tree)
+        .arg("src/server.js")
+        .arg("--config")
+        .arg(world.config())
+        .arg(PRODUCT)
+        .args(["install", "--dir"])
+        .arg(&world.install)
+        .arg("--from-node")
+        .arg(&world.node_tree)
+        .envs(world.env())
+        .env_remove("NODE_STUB_REPORT_PID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    if reports_pid {
+        node.env("NODE_STUB_REPORT_PID", "1");
+    }
+    let mut server = node.spawn().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    wait_for("the Node parent", Duration::from_secs(10), || world.node_server().is_some());
+    let original = world.node_server().unwrap();
+    let version = world.request("/version").unwrap().json().unwrap();
+    assert_eq!(version["pid"].as_u64(), reports_pid.then_some(server.id() as u64));
+    let before = tree(&world.config_dir);
+    let mut inside = |mode: &str, recorded: bool| {
+        writeln!(server.stdin.as_mut().unwrap(), "{mode}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).expect("the Node parent must survive to report the result");
+        assert_eq!(reply["code"], 1, "{reply}");
+        let err = reply["stderr"].as_str().unwrap();
+        let out = reply["stdout"].as_str().unwrap();
+        if mode == "no-lsof" && !reports_pid {
+            assert_switch_notice(out.split_once("Type yes").expect("consent prompt").0);
+            assert!(err.contains("not confirmed"), "{err}");
+        } else {
+            assert!(err.contains("ローカルターミナルから実行してください") && err.contains("切断") && err.contains("outside bt"), "{err}");
+            assert!(err.contains(world.node_tree.to_string_lossy().as_ref()), "{err}");
+            assert_eq!(err.contains("続きから再開"), recorded, "{err}");
+            assert_eq!(err.contains("何も変更していません"), !recorded, "{err}");
+            assert!(!err.contains("The placed files stay") && !out.contains("Type yes"), "{reply}");
+        }
+        assert!(!err.contains(&world.token) && !out.contains(&world.token));
+        assert_eq!(world.node_server(), Some(original));
+        world.assert_node_as_before(&registration);
+        assert_eq!(tree(&world.config_dir), before);
+        assert!(!world.install.join("backups").exists());
+        out.to_owned()
+    };
+    inside("interactive", false);
+    inside("yes", false);
+    assert!(!world.install.exists());
+
+    // First detected at step 4. No recovery, no backup or stop, and
+    // the record stays at step 3. Retry inside the same session.
+    assert!(inside("late", true).contains("step 3:"));
+    let record = world.record().unwrap();
+    assert_eq!(record.reached, Reached::Planned);
+    assert!(record.backup.is_none());
+    assert!(!inside("yes", true).contains("going on with the switch"));
+    // Without lsof only the server reporting its own pid is detectable.
+    // Otherwise the prompt must explain how to resume before asking.
+    #[cfg(target_os = "macos")]
+    inside("no-lsof", true);
+    assert_eq!(world.record(), Some(record));
+
+    // The same command outside the session completes the switch.
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    server.wait().unwrap();
+    world.assert_switched();
+}
+
+#[test]
+fn switching_inside_a_node_session_is_refused_even_without_a_reported_pid() {
+    switch_inside_node(false);
+}
+
+#[test]
+fn switching_inside_a_node_session_is_refused_with_a_reported_pid() {
+    switch_inside_node(true);
+}
+
 #[test]
 fn the_switch_takes_over_the_port_the_sessions_and_the_login_and_leaves_the_node_tree_alone() {
     let world = World::with_node_data();
@@ -466,6 +563,8 @@ fn the_switch_takes_over_the_port_the_sessions_and_the_login_and_leaves_the_node
     // FR-10: the sessions were shown and the loss was named.
     assert!(said.contains("  - build") && said.contains("  - shell-2"), "{said}");
     assert!(said.contains(if cfg!(windows) { "without a final save" } else { "what changed after that copy is lost" }), "{said}");
+    assert_switch_notice(said.split_once("the store is copied to").expect("store backup").0);
+    assert!(!said.contains("Type yes"), "{said}");
 
     // AC-11: the Node version's files, byte for byte.
     assert_eq!(tree(&world.node_tree), node_tree_before);
@@ -555,6 +654,8 @@ fn without_consent_the_node_version_is_not_stopped() {
     let (code, said) = world.install(&["--from-node", &tree_arg], &[]);
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("not confirmed; the Node version was not stopped"), "{said}");
+    let (notice, _) = said.split_once("Type yes").unwrap();
+    assert_switch_notice(notice);
     world.assert_node_as_before(&registration);
     assert_eq!(fs::read_to_string(world.store()).unwrap(), STORE);
 }
@@ -655,16 +756,27 @@ fn a_server_the_node_versions_stop_misses_is_ended_and_the_older_agent_is_set_as
 #[test]
 fn something_else_on_the_port_is_never_ended() {
     let world = World::with_node_data();
-    // Not the Node version: a listener of this test's own, which answers
-    // nothing. (The Node version's `status` calls that "running".)
-    let _held = TcpListener::bind(("127.0.0.1", world.port)).unwrap();
+    // A sibling of the installer: a listener in the test process itself
+    // would be an ancestor, so the switch would be refused at step 1.
+    // The Node version's `status` calls any listener "running".
+    let mut other = Command::new("node")
+        .args(["-e", "require('http').createServer((req, res) => res.end('unrelated')).listen(+process.argv[1], '127.0.0.1');
+                       process.stdin.on('end', () => process.exit(0)).resume();"])
+        .arg(world.port.to_string())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let answers = || world.request("/version").is_some_and(|reply| reply.body == b"unrelated");
+    wait_for("the unrelated listener", Duration::from_secs(10), answers);
     world.node(&["autostart", "on"]);
     let registration = world.run_value();
     let (code, said) = world.switch(&[]);
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("is not the server of"), "{said}");
     assert_eq!(world.run_value(), registration);
-    assert!(_held.local_addr().is_ok());
+    assert!(answers());
+    drop(other.stdin.take());
+    assert!(other.wait().unwrap().success());
 }
 
 /// FR-10: a Node version that does not give up the port is a failure

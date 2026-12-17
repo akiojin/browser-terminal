@@ -6,6 +6,7 @@ api-ms-win-core-synch-l1-2-0.dll
 bcryptprimitives.dll
 comctl32.dll
 gdi32.dll
+iphlpapi.dll
 kernel32.dll
 msimg32.dll
 ntdll.dll
