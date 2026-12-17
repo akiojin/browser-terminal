@@ -46,6 +46,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use crate::profiles::{Catalog, runtime::{self, Binding, Choice, Launch}};
 use serde_json::Value as Json;
+pub mod group_close;
 mod profile_actions;
 mod restart;
 mod recovery;
@@ -589,8 +590,8 @@ pub enum Command {
     GroupCreate { name: String, color: Option<String>, sessions: Vec<String>, reply: oneshot::Sender<Result<Group, MoveError>> },
     /// Change a group's name, colour or folding (`None`: as it is).
     GroupEdit { id: String, name: Option<String>, color: Option<String>, collapsed: Option<bool>, reply: oneshot::Sender<Result<Group, MoveError>> },
-    /// Take a group apart: its tabs stay, in no group.
-    GroupDelete { id: String, reply: oneshot::Sender<Result<(), MoveError>> },
+    /// Preview, delete an empty group, close its tabs, or ungroup them.
+    GroupAction { id: String, op: group_close::Operation, reply: oneshot::Sender<Result<Json, group_close::Refusal>> },
     /// Move a group, all of it, to in front of a tab (`None`: to the end).
     GroupMove { id: String, before: Option<String>, before_group: Option<String>, reply: oneshot::Sender<Result<Vec<SessionInfo>, MoveError>> },
     /// The executing half of the restore at start. `None`: persistence is
@@ -1004,6 +1005,7 @@ pub struct Core {
     /// The past sessions (closed tabs), oldest close first. Kept and
     /// saved; never restored on their own (BT-003 FR-21).
     past: Vec<Arc<PastRecord>>,
+    confirmations: group_close::Confirmations,
     /// The transcript number of each past session closed in this run
     /// (see [`Core::transcript`]). Not saved: after a restart a past
     /// session's history is entry 1, as a restored session's is.
@@ -1043,6 +1045,8 @@ pub struct Core {
     /// (the tests of FR-82 itself switch this off).
     #[cfg(test)]
     keep_untouched: bool,
+    #[cfg(test)]
+    save_count: usize,
     /// [`StoreTarget::resync`], as the last snapshot saw it.
     resync_seen: u64,
     /// Histories are not kept whole (the disk is short of space), as the
@@ -1071,6 +1075,7 @@ impl Core {
             events,
             sessions: Vec::new(),
             past: Vec::new(),
+            confirmations: group_close::Confirmations::default(),
             past_seq: HashMap::new(),
             past_sizes: HashMap::new(),
             groups: Vec::new(),
@@ -1087,6 +1092,8 @@ impl Core {
             saves_blocked: false,
             #[cfg(test)]
             keep_untouched: false,
+            #[cfg(test)]
+            save_count: 0,
             resync_seen: 0,
             history_stopped: false,
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
@@ -1331,6 +1338,8 @@ impl Core {
         if self.cfg.store.is_none() {
             return;
         }
+        #[cfg(test)]
+        { self.save_count += 1; }
         self.watch_valve();
         // The store holds each shell's directory as it is now (the Node
         // server's `sessionRecords` asks the same way).
@@ -2173,6 +2182,7 @@ impl Core {
             let new = lock.as_ref().map(|l| l.info.owner.as_str());
             self.audit(id, via, &format!("lock {label} old={old:?} new={new:?} reason={reason:?}"));
             if let Some(at) = live {
+                self.confirmations.lock_changed(id);
                 self.restart_owner_changed(id);
                 self.sessions[at].lock = lock;
             } else if let Some(at) = past {
@@ -2268,10 +2278,12 @@ impl Core {
     /// nothing was typed into it and its tab is closed, nowhere.
     fn close_tab(&mut self, index: usize, by: ClosedBy) {
         let mut session = self.remove_tab(index);
-        let reason = match by {
-            ClosedBy::Tab => "tab",
-            ClosedBy::Exit => "exit",
-        };
+        self.record_closed(&mut session, by);
+        self.persist_now();
+        self.finish_closed(session, by);
+    }
+
+    fn record_closed(&mut self, session: &mut Session, by: ClosedBy) {
         // A new session nothing was typed into, closed by its tab: what it
         // holds is what its shell said when it started, and that is not
         // kept (BT-003 FR-82, Issue #248). A shell that ended by itself is
@@ -2282,13 +2294,6 @@ impl Core {
         let said = if self.keep_untouched { usize::MAX } else { said };
         if by == ClosedBy::Tab && session.lock.is_none() && session.untouched && said <= UNTOUCHED_KEPT_FROM {
             self.audit(&session.name, "server", &format!("tab closed: nothing was typed, not kept as a past session ({})", session.id));
-            // At once: it must not be a tab again after a restart.
-            self.persist_now();
-            session.broadcast(&Outbound::Text(json(&ClosedMsg { kind: "closed", reason })));
-            session.broadcast(&Outbound::Close);
-            if let Some(pty) = session.pty.take() {
-                pty.kill();
-            }
             return;
         }
         if by == ClosedBy::Exit {
@@ -2322,9 +2327,13 @@ impl Core {
             on_disk: None,
             closed,
         }));
-        // At once: after a restart this session must be a past session,
-        // not a tab again.
-        self.persist_now();
+    }
+
+    fn finish_closed(&mut self, mut session: Session, by: ClosedBy) {
+        let reason = match by {
+            ClosedBy::Tab => "tab",
+            ClosedBy::Exit => "exit",
+        };
         // The page is told why its socket closes, so it moves to another
         // tab instead of trying to get this session back.
         session.broadcast(&Outbound::Text(json(&ClosedMsg { kind: "closed", reason })));
@@ -2655,11 +2664,6 @@ impl Core {
 
     fn edit_group(&mut self, id: &str, name: Option<&str>, color: Option<&str>, collapsed: Option<bool>) -> Result<Group, MoveError> {
         self.change_row(|row| row.edit(id, name, color, collapsed))
-    }
-
-    /// Delete a group. Its tabs stay open: they are the default group's then.
-    fn delete_group(&mut self, id: &str) -> Result<(), MoveError> {
-        self.change_row(|row| row.ungroup(id))
     }
 
     /// Move the group `id` to in front of the group `before_group` — or of
@@ -3010,8 +3014,8 @@ impl Core {
             Command::GroupEdit { id, name, color, collapsed, reply } => {
                 let _ = reply.send(self.edit_group(&id, name.as_deref(), color.as_deref(), collapsed));
             }
-            Command::GroupDelete { id, reply } => {
-                let _ = reply.send(self.delete_group(&id));
+            Command::GroupAction { id, op, reply } => {
+                let _ = reply.send(self.group_action(&id, op));
             }
             Command::GroupMove { id, before, before_group, reply } => {
                 let _ = reply.send(self.move_group(&id, before.as_deref(), before_group.as_deref()));
@@ -3239,10 +3243,6 @@ impl Coordinator {
 
     pub async fn edit_group(&self, id: String, name: Option<String>, color: Option<String>, collapsed: Option<bool>) -> Result<Group, MoveError> {
         self.ask(|reply| Command::GroupEdit { id, name, color, collapsed, reply }).await.unwrap_or(Err(MoveError::Updating))
-    }
-
-    pub async fn delete_group(&self, id: String) -> Result<(), MoveError> {
-        self.ask(|reply| Command::GroupDelete { id, reply }).await.unwrap_or(Err(MoveError::Updating))
     }
 
     pub async fn move_group(&self, id: String, before: Option<String>, before_group: Option<String>) -> Result<Vec<SessionInfo>, MoveError> {
@@ -6932,6 +6932,136 @@ mod tests {
     }
 
     #[test]
+    fn group_delete_is_atomic_and_checks_the_snapshot_before_keys() {
+        use group_close::{Operation::*, Refusal::*};
+        let p = Persisted::new();
+        let mut rig = p.started();
+        rig.core.keep_untouched = false;
+        let a = rig.attach_new().session();
+        let b = rig.attach_new().session();
+        let c = rig.attach_new().session();
+        let mut outside = rig.attach_new();
+        let d = outside.session();
+        let core = &mut rig.core;
+        let g = core.create_group("work", None, &[a.clone(), b.clone(), c.clone()]).unwrap().id;
+        let preview = |core: &mut Core| core.group_action(&g, Preview).unwrap()["confirmation"].as_str().unwrap().to_owned();
+        let close = |ticket: String| Close { confirmation: ticket, keys: HashMap::new() };
+        let before = preview(core);
+        core.move_tab(&c, None, tabs::Into::Group("default".into())).unwrap();
+        core.move_tab(&d, None, tabs::Into::Group(g.clone())).unwrap();
+        assert_eq!(core.group_action(&g, close(before)), Err(Stale));
+        core.move_tab(&d, None, tabs::Into::Group("default".into())).unwrap();
+        core.move_tab(&c, None, tabs::Into::Group(g.clone())).unwrap();
+        let before = preview(core);
+        core.session_mut(&a).unwrap().generation = uuid::Uuid::new_v4();
+        assert_eq!(core.group_action(&g, close(before)), Err(Stale));
+        let acquire = || Action::Acquire { owner: "line".into(), api: true };
+        let Ok(Outcome::Key(old, revision)) = core.act(&b, None, acquire()) else { panic!() };
+        let Ok(Outcome::Key(kc, _)) = core.act(&c, None, acquire()) else { panic!() };
+        let before = preview(core);
+        let Ok(Outcome::Key(kb, _)) = core.act(&b, None, Action::Takeover { owner:"new".into(), reason:"test".into(), revision }) else { panic!() };
+        core.activate(&a).unwrap();
+        core.edit_group(&g, None, None, Some(true)).unwrap();
+        let row = core.list_groups();
+        let saves = core.save_count;
+        outside.drain();
+        core.session_mut(&c).unwrap().restarting = true;
+        assert_eq!(core.group_action(&g, close(before)), Err(Stale));
+        let ticket = preview(core);
+        assert_eq!(core.group_action(&g, close(ticket.clone())), Err(Restarting(vec![c.clone()])));
+        core.session_mut(&c).unwrap().restarting = false;
+        assert_eq!(core.group_action(&g, close(ticket)), Err(Stale));
+        let confirmation = preview(core);
+        let keys = HashMap::from([(b.clone(), old.clone())]);
+        assert_eq!(core.group_action(&g, Close { confirmation, keys }), Err(Locked(vec![b.clone(),c.clone()])));
+        assert_eq!(core.list_groups(), row);
+        assert!(core.past.is_empty() && core.sessions.len() == 4 && core.sessions.iter().all(|s| s.alive));
+        assert!(outside.drain().is_empty());
+        assert_eq!(core.save_count, saves);
+        let audit = p.audit_lines().join("\n");
+        assert!(audit.contains("lock denied group close") && audit.contains(&b) && audit.contains(&c));
+        assert!(!audit.contains(&old) && !audit.contains(&kb) && !audit.contains(&kc));
+        let confirmation = preview(core);
+        let keys = HashMap::from([(b.clone(), kb), (c.clone(), kc)]);
+        core.group_action(&g, Close { confirmation, keys }).unwrap();
+        assert_eq!(core.save_count, saves + 1);
+        assert_eq!(outside.drain(), [Outbound::Text(TABS_MOVED_MSG.to_string())]);
+        p.disk.flush();
+        drop(rig);
+        let mut rig = p.started();
+        assert_eq!(rig.list().iter().map(|s| &s.id).collect::<Vec<_>>(), [&d]);
+        assert_eq!(rig.core.list_groups().len(), 1);
+        assert_eq!(rig.core.past.len(), 2);
+        assert!(rig.core.past.iter().all(|s| s.lock.is_some() && (s.id == b || s.id == c)));
+    }
+
+    #[test]
+    fn group_delete_honours_pending_and_input_history_even_when_saving_is_blocked() {
+        use group_close::{Operation::*, Refusal::*};
+        for blocked in [false, true] {
+            let p = Persisted::new();
+            let mut rig = strict(p.started());
+            let typed = rig.attach_new().session();
+            let pending = rig.attach_new().session();
+            let fresh = rig.attach_new().session();
+            let g = rig.core.create_group("mixed", None, &[typed.clone(), pending.clone(), fresh.clone()]).unwrap();
+            let other = rig.core.create_group("empty", None, &[]).unwrap();
+            let core = &mut rig.core;
+            core.input(&typed, b"ls\r".to_vec(), true);
+            let held = core.session_mut(&pending).unwrap();
+            held.binding.profile_pending = true;
+            held.alive = false;
+            held.untouched = false; // restored history
+            held.pty.take();
+            core.persist_now();
+            p.disk.flush();
+            core.saves_blocked = blocked;
+            let preview = |core: &mut Core| Close {
+                confirmation: core.group_action(&g.id, Preview).unwrap()["confirmation"].as_str().unwrap().into(),
+                keys: HashMap::new(),
+            };
+            let cross = preview(core);
+            assert_eq!(core.group_action(&other.id, cross), Err(Stale));
+            assert!(core.session_mut(&pending).unwrap().binding.profile_pending);
+            let op = preview(core);
+            core.group_action(&g.id, op).unwrap();
+            assert_eq!(rig.backend.spawns.lock().unwrap().len(), 3);
+            assert!(core.sessions.is_empty());
+            assert_eq!(core.past.len(), 2);
+            assert!(core.past.iter().all(|s| s.id == typed || s.id == pending));
+            if blocked {
+                assert_eq!(p.saved().len(), 3);
+            } else {
+                p.disk.flush();
+                drop(rig);
+                let mut restored = p.started();
+                assert!(restored.list().is_empty());
+                assert_eq!(restored.core.past.len(), 2);
+                assert_eq!(restored.core.reopen(&typed).unwrap().group, "default");
+                assert_eq!(restored.core.list_groups()[1].id, other.id);
+            }
+        }
+    }
+
+    #[test]
+    fn group_delete_ungroup_keeps_locks_and_default_selection() {
+        use group_close::Operation::*;
+        let mut rig = rig();
+        let a = rig.attach_new().session();
+        let b = rig.attach_new().session();
+        let c = rig.attach_new().session();
+        let core = &mut rig.core;
+        core.activate(&a).unwrap();
+        let g = core.create_group("locked", None, &[b.clone(),c.clone()]).unwrap();
+        let Ok(Outcome::Key(key, _)) = core.act(&b,None,Action::Acquire { owner:"agent".into(), api:true }) else { panic!() };
+        core.group_action(&g.id, Ungroup).unwrap();
+        assert_eq!(core.list_groups()[0].sessions, [a.clone(), b.clone(), c]);
+        assert_eq!(core.list_groups()[0].last_active.as_ref(), Some(&a));
+        assert!(core.session_mut(&b).unwrap().lock.as_ref().unwrap().accepts(Some(&key)));
+        assert!(core.sessions.iter().all(|s| s.alive));
+    }
+
+    #[test]
     fn tabs_are_grouped_every_page_is_told_and_no_session_is_touched() {
         // BT-003 FR-63 to FR-65.
         let mut rig = rig();
@@ -6965,7 +7095,7 @@ mod tests {
         assert_eq!(rig.core.move_tab(&ia, Some(&ic), tabs::Into::None).unwrap_err(), MoveError::Conflict);
         assert_eq!(rig.core.edit_group(&g.id, None, Some("mauve"), None).unwrap_err(), MoveError::Invalid);
         assert_eq!(rig.core.create_group("", None, &["nope".to_string()]).unwrap_err(), MoveError::NoSuchTab);
-        assert_eq!(rig.core.delete_group(&d).unwrap_err(), MoveError::Conflict, "the default group is not deleted");
+        assert_eq!(rig.core.group_action(&d, group_close::Operation::DeleteEmpty).unwrap_err(), group_close::Refusal::Row(MoveError::Conflict), "the default group is not deleted");
         assert_eq!(rig.core.move_group(&g.id, Some("nope"), None).unwrap_err(), MoveError::NoSuchPlace);
         assert_eq!(rig.core.move_group(&g.id, None, Some("nope")).unwrap_err(), MoveError::NoSuchPlace);
         assert_eq!(a.drain(), []);
@@ -6978,11 +7108,11 @@ mod tests {
         assert_eq!(a.drain(), [told.clone(), told.clone()]);
 
         // A tab that is closed leaves its group; the group is deleted
-        // and every tab is still there, in the default group.
+        // by ungrouping and every remaining tab is in the default group.
         assert!(rig.core.close(&ib));
         assert_eq!(shown(&mut rig.core)[1].1, [ia.clone(), ic.clone()]);
-        rig.core.delete_group(&g.id).unwrap();
-        assert_eq!(rig.core.delete_group(&g.id).unwrap_err(), MoveError::NoSuchGroup);
+        rig.core.group_action(&g.id, group_close::Operation::Ungroup).unwrap();
+        assert_eq!(rig.core.group_action(&g.id, group_close::Operation::DeleteEmpty).unwrap_err(), group_close::Refusal::Row(MoveError::NoSuchGroup));
         assert_eq!(shown(&mut rig.core), [(d.clone(), vec![ia.clone(), ic.clone()])]);
         assert_eq!(ids(&rig.list()), [ia.clone(), ic.clone()]);
         // No session was touched by any of it: the shells of the start,
@@ -7001,7 +7131,9 @@ mod tests {
         let (reply, _answer) = oneshot::channel();
         rig.core.handle(Command::UpdateProceed { token: None, reply });
         assert_eq!(rig.core.create_group("", None, &[ia.clone()]).unwrap_err(), MoveError::Updating);
-        assert_eq!(rig.core.delete_group(&g.id).unwrap_err(), MoveError::Updating);
+        let op = group_close::Operation::Close { confirmation: String::new(), keys: HashMap::new() };
+        assert_eq!(rig.core.group_action(&g.id, op), Err(group_close::Refusal::Row(MoveError::Updating)));
+        assert_eq!(rig.core.group_action(&g.id, group_close::Operation::DeleteEmpty).unwrap_err(), group_close::Refusal::Row(MoveError::Updating));
     }
 
     #[test]
@@ -7062,8 +7194,8 @@ mod tests {
         // The default group renamed; an empty group: kept too.
         rig.core.edit_group("default", Some("Inbox"), Some("red"), None).unwrap();
         let empty = rig.core.create_group("later", None, &[]).unwrap();
-        // Deleted: its tabs are the default group's.
-        rig.core.delete_group(&g.id).unwrap();
+        // Ungrouped: its tabs are the default group's.
+        rig.core.group_action(&g.id, group_close::Operation::Ungroup).unwrap();
         p.disk.flush();
         drop(rig);
         let mut rig = p.started();

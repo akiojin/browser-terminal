@@ -553,11 +553,12 @@ const MAIN_CHECKS = [
       assertEq((await request(s, 'DELETE', `/groups/${g}`, { auth: 'none' })).status, 401, 'no token');
       assertEq(told(), [0, 0, 0, 0].map(() => before + 9), 'nothing more was said');
       // A tab of the group is closed: it is in the group no more, and the
-      // group remembers it no more. The group is deleted: its tabs are all
+      // group remembers it no more. After ungrouping its tabs are all
       // still there, in the default group.
       await request(s, 'DELETE', `/sessions/${d}`);
       assertEq([(await groups())[1].sessions, (await groups())[1].last_active], [[a, c], null], 'without the closed tab');
-      assertEq((await request(s, 'DELETE', `/groups/${g}`)).status, 200, 'deleted');
+      assertEq((await request(s, 'DELETE', `/groups/${g}`)).status, 409, 'nonempty group requires confirmation');
+      assertEq((await request(s, 'POST', `/groups/${g}/ungroup`)).status, 200, 'ungrouped');
       assertEq((await request(s, 'DELETE', `/groups/${g}`)).status, 404, 'it is gone');
       assertEq([await groups(), await order()], [[{ ...general, sessions: [b, a, c], last_active: b }], [b, a, c]], 'the default group, every tab');
       // No session was touched: each is alive, attached, and its shell answers.

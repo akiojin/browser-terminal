@@ -8,15 +8,15 @@
 //    tabs are added from the menu and by dragging, and dragged out again;
 //  - the group is folded, coloured — and all of it is still so after the
 //    page is loaded again and after the server was stopped and started;
-//  - deleting a group closes no tab: they are the default group's, which
+//  - ungrouping closes no tab: they are the default group's, which
 //    is not deleted, has no heading while empty and is still moved to;
 //  - + makes the session in the group of the one on show, a heading's menu
 //    in its group, the API where it says (or in the default group);
 //  - a folded group says how many sessions it has and how many have ended;
 //    opened — and with the keys for the groups — the page lands where the
 //    group was left, a restart of the server notwithstanding;
-//  - closing the last tab of a group goes to the group used last; an
-//    emptied group stays;
+//  - closing the last tab of a group goes to the group used last; the
+//    emptied group disappears;
 //  - a group is dragged whole by its heading; Esc gives a drag up; a group
 //    deleted under a drag and a change the server cannot be asked for
 //    leave the list as the server has it;
@@ -89,8 +89,7 @@ test.afterEach(async () => {
   for (const s of await sessions()) {
     await fetch(`${base}/sessions/${s.id}`, { method: "DELETE", headers: AUTH });
   }
-  // A group stays when its last tab is closed: the ones a test made are
-  // deleted, and the default group is as a new store has it.
+  // Clean up explicitly created empty groups.
   for (const g of await groups()) {
     if (g.id !== "default") await api("DELETE", `/groups/${g.id}`);
   }
@@ -171,7 +170,7 @@ async function down(el, part) {
   return { x: box.x + box.width / 2, y: box.y + box.height * part };
 }
 
-test("one group is a plain list; a group is made, named, filled, folded and coloured; it is kept over a reload and a restart; deleting it closes no tab", async ({ page }) => {
+test("one group is a plain list; a group is made, named, filled, folded and coloured; it is kept over a reload and a restart; ungrouping it closes no tab", async ({ page }) => {
   test.setTimeout(150000);
   const [a, b, c, d] = await make(4);
   await open(page, a, 4);
@@ -263,7 +262,7 @@ test("one group is a plain list; a group is made, named, filled, folded and colo
   await expect(page.locator("#ime")).toBeFocused();
   await expect.poll(serverLast).toEqual({ General: null, build: d });
 
-  // Deleted from the heading's menu: every tab is still there, in the
+  // Ungrouped from the heading's menu: every tab is still there, in the
   // default group — and one group is a plain list again.
   await chip(page, g).click({ button: "right" });
   await menu(page, "ungroup").click();
@@ -300,7 +299,7 @@ test("grouping touches no session: the shells are the ones they were and the pag
   await drag(page, chip(page, g), await down(chip(page, "default"), 0.2));
   await page.mouse.up();
   await expect.poll(serverOrder).toEqual([a, c, b]);
-  await api("DELETE", `/groups/${g}`);
+  await api("POST", `/groups/${g}/ungroup`);
   await expect(page.locator("#tabs .tgroup")).toHaveCount(0);
 
   expect((await sessions()).map((s) => [s.id, s.created_at, s.alive]).sort()).toEqual(was.sort());
@@ -333,6 +332,7 @@ test("the default group is named and coloured, is not deleted, has no heading wh
   await chip(page, "default").click({ button: "right" });
   await expect(menu(page, "rename")).toBeVisible();
   await expect(menu(page, "ungroup")).toHaveCount(0);
+  await expect(menu(page, "deleteGroup")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await chip(page, g).click({ button: "right" });
   await expect(menu(page, "ungroup")).toBeVisible();
@@ -354,7 +354,7 @@ test("the default group is named and coloured, is not deleted, has no heading wh
   await expect.poll(serverGroups).toEqual([["Inbox", "pink", false, [b]], ["work", "blue", false, [a]]]);
   await expect.poll(() => pageRow(page)).toEqual(["[Inbox]", b + "*", "[work]", a + "*"]);
 
-  // The other group deleted: its tabs are the default group's.
+  // The other group ungrouped: its tabs are the default group's.
   await chip(page, g).click({ button: "right" });
   await menu(page, "ungroup").click();
   await expect.poll(serverGroups).toEqual([["Inbox", "pink", false, [b, a]]]);
@@ -532,12 +532,12 @@ test("the keys go through all tabs whatever their group; the keys for the groups
   await expect(tab(page, c)).toBeVisible();
 
   // The last tab of a group is closed: the page goes to the group it was
-  // in before, where that was left. The emptied group stays.
+  // in before, where that was left. The emptied group disappears.
   await tab(page, e).click();
   await expect.poll(active).toBe(e);
   await tab(page, e).locator(".tclose").click();
   await expect.poll(active).toBe(d);
-  await expect(chip(page, y)).toBeVisible();
+  await expect(chip(page, y)).toHaveCount(0);
   // Closed in a group with others: the next one of the group, else the one before.
   await tab(page, d).locator(".tclose").click();
   await expect.poll(active).toBe(c);
@@ -545,23 +545,24 @@ test("the keys go through all tabs whatever their group; the keys for the groups
   await expect.poll(active, "the group used last that has sessions").toBe(b);
   await tab(page, b).locator(".tclose").click();
   await expect.poll(active).toBe(a);
-  expect(await serverGroups()).toEqual([["General", "grey", false, [a]], ["x", "green", false, []], ["y", "blue", false, []]]);
-  await expect.poll(() => pageRow(page)).toEqual(["[General]", a + "*", "[x]", "[y]"]);
+  expect(await serverGroups()).toEqual([["General", "grey", false, [a]]]);
+  await expect.poll(() => pageRow(page)).toEqual([a]);
 
   // The last tab of all: no session — and + makes one in the default group.
   await tab(page, a).locator(".tclose").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(0);
   await expect(page.locator("#term")).toContainText("No open session");
-  await expect.poll(() => pageRow(page), "the empty groups keep their headings; the empty default group has none").toEqual(["[x]", "[y]"]);
+  await expect.poll(() => pageRow(page)).toEqual([]);
   await page.locator("#new").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
   await expect.poll(async () => (await groups())[0].sessions.length).toBe(1);
-  expect((await groups()).map((g) => g.sessions.length)).toEqual([1, 0, 0]);
-  // An emptied group is deleted from its menu.
-  await chip(page, y).click({ button: "right" });
-  await menu(page, "ungroup").click();
-  await expect(chip(page, y)).toHaveCount(0);
-  expect((await groups()).map((g) => g.name)).toEqual(["General", "x"]);
+  expect((await groups()).map((g) => g.sessions.length)).toEqual([1]);
+  const empty = await group([], "unused");
+  await chip(page, empty).click({button:"right"});
+  await menu(page, "deleteGroup").click();
+  await expect(chip(page, empty)).toHaveCount(0);
+  await expect(page.locator("#closedlg")).toBeHidden();
+  expect((await groups()).map((g) => g.name)).toEqual(["General"]);
 });
 
 test("a group is dragged whole by its heading; a tab is dropped into a folded group and into an empty one", async ({ page }) => {
@@ -615,11 +616,11 @@ test("a group is dragged whole by its heading; a tab is dropped into a folded gr
   await expect(chip(page, z)).toBeVisible();
   await drag(page, tab(page, e), await down(chip(page, z), 0.9));
   await page.mouse.up();
-  await expect.poll(async () => (await groups()).map((g) => g.sessions)).toEqual([[c], [], [a, b, d], [e]]);
-  await expect.poll(() => pageRow(page)).toEqual(["[General]", c + "*", "[y]", "[x]", "[z]", e + "*"]);
+  await expect.poll(async () => (await groups()).map((g) => g.sessions)).toEqual([[c], [a, b, d], [e]]);
+  await expect.poll(() => pageRow(page)).toEqual(["[General]", c + "*", "[x]", "[z]", e + "*"]);
 });
 
-test("a drag given up, a group deleted under a drag and a change the server cannot be asked for leave the list as the server has it; a group whose tabs are all closed stays", async ({ page }) => {
+test("a drag given up, a group deleted under a drag and a change the server cannot be asked for leave the list as the server has it; the last close removes the group", async ({ page }) => {
   const [a, b, c] = await make(3);
   const g = await group([a, b], "pair");
   await open(page, c, 3);
@@ -641,7 +642,7 @@ test("a drag given up, a group deleted under a drag and a change the server cann
   // tabs are the default group's, and the drop puts the tab among them —
   // nothing is said.
   await drag(page, tab(page, c), await down(tab(page, b), 0.2));
-  await api("DELETE", `/groups/${g}`);
+  await api("POST", `/groups/${g}/ungroup`);
   await expect(page.locator("#tabs .tgroup")).toHaveCount(0);
   // (The headings are gone and the tabs have closed up: the place again.)
   const place = await down(tab(page, b), 0.2);
@@ -657,7 +658,7 @@ test("a drag given up, a group deleted under a drag and a change the server cann
   await expect(chip(page, h)).toBeVisible();
   await drag(page, chip(page, h), await down(chip(page, "default"), 0.2));
   await expect(page.locator("#tabmark")).toBeVisible();
-  await api("DELETE", `/groups/${h}`);
+  await api("POST", `/groups/${h}/ungroup`);
   await expect(page.locator("#tabmark")).toBeHidden();
   await page.mouse.up();
   await page.waitForTimeout(300);
@@ -682,13 +683,13 @@ test("a drag given up, a group deleted under a drag and a change the server cann
   await expect.poll(() => pageRow(page)).toEqual(["[General]", c + "*", "[kept]", b + "*", a + "*"]);
   await page.unroute("**/sessions/*/move*");
 
-  // The tabs of a group closed one by one: the group stays, empty, until it is deleted.
+  // The tabs of a group closed one by one: the group goes with its last tab.
   await tab(page, a).locator(".tclose").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(2);
   await tab(page, b).locator(".tclose").click();
   await expect(page.locator("#tabs .tab")).toHaveCount(1);
-  await expect(chip(page, k)).toBeVisible();
-  expect(await serverGroups()).toEqual([["General", "grey", false, [c]], ["kept", "blue", false, []]]);
+  await expect(chip(page, k)).toHaveCount(0);
+  expect(await serverGroups()).toEqual([["General", "grey", false, [c]]]);
 });
 
 test("another page shows a group as soon as it is made, changed or deleted — and stays on the session it shows", async ({ page, context }) => {
@@ -936,4 +937,102 @@ test("a server without groups shows a plain list and offers none; its tabs are d
   await page.mouse.up();
   await expect.poll(serverOrder).toEqual([c, a, b]);
   await expect.poll(() => pageOrder(page)).toEqual([c, a, b]);
+});
+
+test("group deletion confirms the whole group and updates both windows", async ({page, context}) => {
+  const [a,b,c] = await make(3);
+  const id = await group([a,b], "Cleanup");
+  const other = await context.newPage();
+  await open(page, a, 3);
+  await open(other, b, 3);
+  for (const [win, side] of [[page,b], [other,c]]) {
+    await tab(win, side).click({button:"right"});
+    await menu(win,"side").click();
+    await expect(win.locator("#sidepane")).toBeVisible();
+  }
+  async function ask() {
+    await chip(page, id).click({button:"right"});
+    await menu(page, "deleteGroup").click({timeout:3000});
+    await expect(page.locator("#closetitle")).toContainText("Cleanup");
+    await expect(page.locator("#closenote")).toContainText("2 tabs");
+    await expect(page.locator("#closenote")).toContainText("0 hidden");
+    await expect(page.locator("#closenote")).toContainText("running");
+    await expect(page.locator("#closeno")).toBeFocused();
+  }
+  await ask();
+  await page.keyboard.press("Escape");
+  expect(await serverOrder()).toHaveLength(3);
+  await ask();
+  // A closed frame alone cannot tell this window whether a neighbour survived.
+  // Hold the groups response while letting the session list arrive.
+  const connections = [];
+  other.on("websocket", socket => connections.push(new URL(socket.url()).searchParams.get("session")));
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  await other.route(/\/groups(?:\?|$)/, async route => { await waiting; await route.continue(); });
+  const refreshed = other.waitForResponse(r => new URL(r.url()).pathname === "/sessions");
+  await page.locator("#closeyes").click();
+  await refreshed;
+  expect(connections).toEqual([]);
+  release();
+  await expect.poll(serverOrder).toEqual([c]);
+  for (const win of [page,other]) {
+    await expect(chip(win,id)).toHaveCount(0);
+    await expect(tab(win,c)).toHaveClass(/active/);
+    await expect(win.locator("#sidepane")).toBeHidden();
+  }
+  expect(connections).not.toContain(a);
+});
+
+test("group deletion refuses missing keys and succeeds after takeover without release", async ({page}) => {
+  const [a,b,c] = await make(3);
+  const id = await group([a,b], "Protected");
+  const lock = await api("POST", "/api/sessions/" + b + "/lock", {owner:"worker"});
+  expect(lock.ok).toBeTruthy();
+  await open(page, a, 3);
+  async function confirm() {
+    await chip(page,id).click({button:"right"});
+    await menu(page,"deleteGroup").click();
+    await page.locator("#closeyes").click();
+  }
+  await confirm();
+  await expect(page.locator("#errtext")).toContainText(b);
+  expect((await sessions()).filter(s => s.alive)).toHaveLength(3);
+  await tab(page,b).click({button:"right"});
+  await menu(page,"lock").click();
+  await page.fill("#lockowner","me");
+  await page.fill("#lockreason","cleanup");
+  await page.click("#lockdlg .primary");
+  await expect(page.locator("#lockdlg")).toBeHidden();
+  const request = page.waitForRequest(r => new URL(r.url()).pathname === "/groups/" + id + "/close");
+  await confirm();
+  const sent = await request;
+  expect(Object.keys(sent.postDataJSON().keys)).toEqual([b]);
+  expect(sent.url().includes(sent.postDataJSON().keys[b])).toBe(false);
+  await expect.poll(serverOrder).toEqual([c]);
+});
+
+test("group deletion counts a hidden running program and respects the filtered window", async ({page,context}) => {
+  const profile = await (await api("POST","/profiles",{name:"Filter",revision:0,env:[]})).json();
+  const [outside,hidden] = await make(2);
+  const {id:visible} = await (await api("POST","/api/sessions",{profile_id:profile.id})).json();
+  const id = await group([visible, hidden], "Mixed");
+  await open(page,visible,3);
+  const other = await context.newPage();
+  await open(other,hidden,3);
+  await page.selectOption("#profileview",profile.id);
+  await expect(tab(page,hidden)).toHaveCount(0);
+  const info = (await sessions()).find(s => s.id === hidden);
+  const command = process.platform === "win32" ? "ping.exe -n 30 127.0.0.1" : "sleep 30";
+  const ran = await api("POST","/api/exec",{session:hidden,expected_session:hidden,expected_name:info.name,command});
+  expect(ran.ok).toBe(true);
+  await expect.poll(async () => (await (await api("GET","/groups/"+id+"/delete-preview")).json()).running, {timeout:12000}).toBe(1);
+  await chip(page,id).click({button:"right"});
+  await menu(page,"deleteGroup").click();
+  await expect(page.locator("#closenote")).toContainText("2 tabs total, 1 hidden");
+  await expect(page.locator("#closenote")).toContainText("programs running: 1");
+  await page.click("#closeyes");
+  await expect.poll(serverOrder).toEqual([outside]);
+  await expect(tab(other,outside)).toHaveClass(/active/);
+  await expect(page.locator("#tabs .tab")).toHaveCount(0);
 });

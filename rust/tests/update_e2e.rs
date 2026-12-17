@@ -1305,6 +1305,32 @@ fn the_order_of_the_tabs_is_kept_across_an_update() {
     assert_eq!(world.tab_order(), [build, third, logs]);
 }
 
+/// BT-003 AC-73: a deleted group does not reappear during handover.
+#[test]
+fn group_delete_survives_an_update() {
+    let world = World::new();
+    let (mut host, _) = world.host_with_two_tabs(&[]);
+    let tabs = world.tab_order();
+    world.type_line(&tabs[0], "keep history");
+    let made = world.post("/groups", json!({"name":"done", "sessions":tabs}));
+    let id = made.json().unwrap()["id"].as_str().unwrap().to_owned();
+    let preview = world.get(&format!("/groups/{id}/delete-preview")).json().unwrap();
+    let close = world.post(&format!("/groups/{id}/close"), json!({"confirmation":preview["confirmation"]}));
+    assert_eq!(close.status, 200);
+    assert!(world.tab_order().is_empty());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let applied = world.cli(&["apply"], &[]);
+    assert!(applied.status.success(), "{}", host.output());
+    world.wait_serving("0.5.1");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+    assert!(world.tab_order().is_empty());
+    let groups = world.get("/groups").json().unwrap();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["id"], "default");
+    let past = world.get("/past-sessions").json().unwrap();
+    assert!(past["sessions"].as_array().unwrap().iter().any(|s| s["id"] == tabs[0]));
+}
+
 /// Issues #169, #258; BT-003 FR-66, FR-84: the groups of tabs — who is in
 /// them, their names, colours and folding, where they stand, and the tab
 /// of each that was looked at last — are what they were after an update,
@@ -1347,8 +1373,8 @@ fn the_groups_of_tabs_are_kept_across_an_update() {
     assert_eq!(world.get("/groups").json().unwrap(), groups, "{}", world.trial_log());
     assert_eq!(world.tab_order(), order);
     assert_eq!(world.shell_starts(), 6);
-    // And the new version deletes the group: its tabs stay, in the default group.
-    let apart = world.request("DELETE", &format!("/groups/{group}"), None).unwrap();
+    // And the new version ungroups the tabs: its tabs stay, in the default group.
+    let apart = world.request("POST", &format!("/groups/{group}/ungroup"), None).unwrap();
     assert_eq!(apart.status, 200, "{}", String::from_utf8_lossy(&apart.body));
     assert_eq!(
         world.get("/groups").json().unwrap(),
