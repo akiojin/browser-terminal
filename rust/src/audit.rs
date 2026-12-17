@@ -4,13 +4,15 @@
 //! to the config's `audit_log` path):
 //!
 //! ```text
-//! <local RFC 3339 time>\tsession=<label>\tvia=<ws|api|server>\t<text>\n
+//! <local RFC 3339 time>\tsession=<label or id>\tvia=<ws|api|server|ui|http>\t<text>\n
 //! ```
 //!
-//! What is recorded is what the Node server records: every completed input
+//! Events include every completed input
 //! line typed over a WebSocket TEXT frame (`via=ws`; binary frames are not
 //! recorded), every agent API command (`via=api`), the outcome of the
 //! restore at start and a session closed by the server (`via=server`).
+//! Lock events and agent edits, closes and reopens use session IDs
+//! (BT-010 FR-14, BT-006 FR-11 item 23).
 
 use crate::disk::DiskQueue;
 use std::io::Write;
