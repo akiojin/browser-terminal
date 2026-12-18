@@ -2,7 +2,7 @@
 //! and the splice history stay in memory, including across a host crash.
 use super::picture_input::{input, Guide};
 use super::*;
-use browser_terminal::supervisor::replay::{Birth, Decoder, Memory, Point};
+use browser_terminal::supervisor::replay::{Birth, Decoder, Loss, Memory, Point};
 use std::sync::Mutex;
 
 const TEXT_LIMIT: usize = 9 * 1024 * 1024;
@@ -65,6 +65,7 @@ struct Envelope {
     size: usize,
     cache: Option<Cache>,
     lost: u64,
+    loss: Option<Loss>,
     pending: usize,
     proof: [u8; 32],
 }
@@ -132,14 +133,24 @@ impl Capture {
     fn snapshot(&self, offset: Option<u64>) -> io::Result<(Envelope, Option<Point>, Vec<u8>)> {
         let cooked = self.reader.as_ref().and_then(Decoder::checkpoint);
         let lost = self.backlog.lost(self.birth);
-        let from = if self.reader.is_some() {
+        let published = if self.reader.is_some() {
             self.published.out
         } else {
-            offset.unwrap_or(self.published.raw)
+            self.published.raw
         };
-        // Never send a suffix after a loss or publish a partial decoder
-        // state. A host decoder may read ahead, but not release that input.
-        let bytes = if lost != 0 || (self.reader.is_some() && cooked.is_none()) {
+        let loss = self.backlog.loss(self.birth, published)?;
+        let from = if let Some(gap) = loss {
+            gap.resume
+        } else if self.reader.is_some() {
+            published
+        } else {
+            offset.unwrap_or(published)
+        };
+        // A raw decoder can read ahead but cannot release a partial OSC.
+        let bytes = if self.reader.is_some() && cooked.is_none() {
+            if loss.is_some() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             vec![]
         } else {
             self.backlog
@@ -159,6 +170,7 @@ impl Capture {
                 size: bytes.len(),
                 cache,
                 lost,
+                loss,
                 pending: self.backlog.pending(self.birth),
                 proof: [0; 32],
             },
@@ -175,18 +187,25 @@ pub fn transfer(
     capture: &Mutex<Capture>,
     offset: &mut Option<u64>,
 ) -> io::Result<()> {
-    let (mut packet, cooked, bytes) = capture.lock().unwrap().snapshot(*offset)?;
-    packet.proof = packet.published.proof(packet.from, &bytes);
+    let (mut packet, cooked, bytes) = loop {
+        let snapshot = capture.lock().unwrap().snapshot(*offset);
+        match snapshot {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            other => break other?,
+        }
+    };
+    packet.proof = match packet.loss {
+        Some(loss) => packet.published.loss_proof(loss, &bytes),
+        None => packet.published.proof(packet.from, &bytes),
+    };
     write_frame(s, &packet)?;
     if packet.cache.is_some() {
         write_frame(s, &cooked)?;
     }
     s.write_all(&bytes)?;
-    let receipt: Option<(Point, [u8; 32])> = frame(s)?;
-    if packet.lost != 0 {
-        return require(receipt.is_none(), "receipt across a gap");
-    }
-    let (ack, proof) = receipt.ok_or_else(|| io::Error::other("missing receipt"))?;
+    let (ack, proof): (Point, [u8; 32]) = frame(s)?;
     require(proof == packet.proof, "wrong transfer receipt")?;
     ack.advance(&packet.published)?;
     let through = if packet.cache.is_some() {
@@ -198,7 +217,8 @@ pub fn transfer(
         ack.out
     } else {
         require(
-            ack.raw == packet.published.raw || ack.raw == packet.seen as u64,
+            (packet.loss.is_none() && ack.raw == packet.published.raw)
+                || ack.raw == packet.seen as u64,
             "wrong raw receipt",
         )?;
         ack.raw
@@ -208,7 +228,7 @@ pub fn transfer(
     if ack.raw != c.published.raw {
         let birth = c.birth;
         require(
-            c.backlog.lost(birth) == 0 && c.backlog.release(birth, through),
+            c.backlog.lost(birth) == packet.lost && c.backlog.accept(birth, packet.loss, through),
             "stale backlog receipt",
         )?;
     }
@@ -229,6 +249,7 @@ pub struct Receiver {
     raw_transferred: usize,
     cooked_transferred: usize,
     exact: Option<bool>,
+    losses: Vec<Loss>,
 }
 impl Receiver {
     pub fn receive(
@@ -274,33 +295,58 @@ impl Receiver {
             }
         }
         let cooked: Option<Point> = if on_holder { frame(s)? } else { None };
-        if env.lost != 0 {
-            require(env.size == 0, "payload across a gap")?;
+        let mut bytes = vec![0; env.size];
+        s.read_exact(&mut bytes)?;
+        if let Some(loss) = env.loss {
             let start = if on_holder {
                 env.published.out
             } else {
                 env.published.raw
             };
-            let end = start
-                .checked_add(env.lost)
-                .ok_or_else(|| io::Error::other("invalid gap"))?;
-            // Decline the transfer. The holder keeps draining and reporting
-            // the gap without advancing the published point.
-            write_frame(s, &None::<Point>)?;
-            let held = json!({"phase":"held","seen":env.seen,"raw_safe":env.published.raw,
-                "out":env.published.out,"resumed_from":self.resumed_from,"lost":env.lost,
-                "gap":[start,end],"unit":if on_holder {"converted"} else {"raw"},
-                "pending":env.pending,"raw_transferred":self.raw_transferred,
-                "cooked_transferred":self.cooked_transferred});
-            self.previous = Some(env.published);
-            return Ok(held);
+            require(
+                loss.from == start
+                    && start < loss.evicted_to
+                    && loss.evicted_to <= loss.resume
+                    && env.from == loss.resume
+                    && env.size != 0
+                    && loss.evicted_to.checked_add(env.pending as u64)
+                        == loss.resume.checked_add(env.size as u64)
+                    && env.published.loss_proof(loss, &bytes) == env.proof,
+                "invalid loss or payload",
+            )?;
+            if on_holder {
+                let actual = cooked
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("partial loss receipt"))?;
+                actual.advance(&env.published)?;
+                require(
+                    loss.resume.checked_add(env.size as u64) == Some(actual.out)
+                        && actual
+                            .tail
+                            .ends_with(&bytes[bytes.len().saturating_sub(actual.tail.len())..]),
+                    "wrong converted suffix",
+                )?;
+                self.out = loss.resume;
+            } else {
+                self.reader = Some(Decoder::after_loss(
+                    *birth.as_bytes(),
+                    &env.published,
+                    loss,
+                )?);
+            }
+            // Announce once, before import and before any release. The lab
+            // records positions only, never a fragment of terminal data.
+            record(
+                &dir.join("loss-0.json"),
+                &json!({"birth":birth,"unit":if on_holder {"converted"}else{"raw"},
+                "gap":[loss.from,loss.resume],"lost":loss.resume-loss.from}),
+            )?;
+            self.losses.push(loss);
         }
-        let mut bytes = vec![0; env.size];
-        s.read_exact(&mut bytes)?;
         let (next, cache) = if let Some(reader) = &mut self.reader {
             require(
                 env.from.checked_add(env.size as u64) == Some(env.seen as u64)
-                    && env.published.proof(env.from, &bytes) == env.proof,
+                    && (env.loss.is_some() || env.published.proof(env.from, &bytes) == env.proof),
                 "non-contiguous raw sample",
             )?;
             self.raw_transferred += bytes.len();
@@ -309,11 +355,13 @@ impl Receiver {
             self.out += converted.len() as u64;
             (reader.checkpoint(), cache(reader, env.origin, &guide))
         } else {
-            require(env.from == env.published.out, "wrong converted offset")?;
-            if let Some(point) = &cooked {
-                point.verify_append(&env.published, &bytes, &env.proof)?;
-            } else {
-                require(bytes.is_empty(), "partial converted data")?;
+            if env.loss.is_none() {
+                require(env.from == env.published.out, "wrong converted offset")?;
+                if let Some(point) = &cooked {
+                    point.verify_append(&env.published, &bytes, &env.proof)?;
+                } else {
+                    require(bytes.is_empty(), "partial converted data")?;
+                }
             }
             self.history.update(&bytes);
             self.out += bytes.len() as u64;
@@ -327,11 +375,12 @@ impl Receiver {
                 && (partial || (self.out == point.out && point.raw == env.seen as u64)),
             "image history discontinuity",
         )?;
-        write_frame(s, &Some((&point, env.proof)))?;
+        write_frame(s, &(&point, env.proof))?;
         let phase = match env.seen {
             0 => "idle",
             n if n == guide.first && !partial => "first",
             n if n == guide.half && partial => "partial",
+            n if n == guide.end && !partial && !self.losses.is_empty() => "recovered",
             n if n == guide.end && !partial => "complete",
             _ => "reading",
         };
@@ -362,9 +411,14 @@ impl Receiver {
         } else {
             json!(std::process::id())
         };
+        let gap = self.losses.last();
+        let skipped = gap.map_or(0, |g| g.resume - g.evicted_to);
         let receipt = json!({"phase":phase,"seen":env.seen,"raw_safe":point.raw,"out":point.out,
             "origin":env.origin,"last_id":point.last_id,"partial":partial,"cached":cache.count,
-            "pixels_ok":cache.valid,"missing_first":cache.missing_first,"exact":self.exact,"digest":digest,"lost":env.lost,"resumed_from":self.resumed_from,
+            "pixels_ok":cache.valid,"missing_first":cache.missing_first,"exact":self.exact,"digest":digest,"evicted":env.lost,"resumed_from":self.resumed_from,
+            "unit":if on_holder {"converted"} else {"raw"},"gap":gap.map(|g|[g.from,g.resume]),
+            "lost":gap.map_or(0,|g|g.resume-g.from),"skipped":skipped,"notices":self.losses.len(),
+            "input_hold":gap.map(|_|"unproven terminal state after output loss"),
             "pending":env.pending,"cooked_transferred":self.cooked_transferred,
             "raw_transferred":self.raw_transferred,"host_rss":os::resources()?.0,"extractor_pid":extractor_pid});
         self.previous = Some(point);
