@@ -1,0 +1,106 @@
+//! One real PTY for the per-seat limit. Nine in a single holder to reach
+//! the area limit without any seat exceeding its own limit a second time.
+use super::*;
+use browser_terminal::supervisor::replay::{Birth, Decoder, Memory};
+use std::sync::{Arc, Mutex};
+
+const SEAT: usize = 8 * 1024 * 1024;
+
+// Only the bytes between '~' and '|' count. Neither marker occurs in the
+// shell banner, the counter records or the fixed printable payload.
+pub fn emit(out: &mut impl Write, seat: usize, step: usize) -> io::Result<()> {
+    let size = match (step, seat) {
+        (0, 0) => SEAT - 1,
+        (1 | 2, 0) | (4, 7) | (5 | 6, 8) => 1,
+        (3, 1..=6) => SEAT,
+        (3, 7) => SEAT - 1,
+        _ => return Ok(()),
+    };
+    let mut bytes = vec![b'x'; size];
+    if step == 0 {
+        bytes[..4].copy_from_slice(b"ABCD");
+    }
+    out.write_all(b"~")?;
+    out.write_all(&bytes)?;
+    out.write_all(b"|")?;
+    out.flush()
+}
+
+#[derive(Default)]
+pub struct Area {
+    memory: Memory,
+    seats: Vec<Birth>,
+    read: u64,
+    reported: u64,
+}
+impl Area {
+    pub fn sample(&mut self) -> Option<Value> {
+        if self.read == self.reported {
+            return None;
+        }
+        self.reported = self.read;
+        let m = &self.memory;
+        let first = self.seats[0];
+        let seats: Vec<_> = self.seats.iter().map(|id| m.pending(*id)).collect();
+        let lost: u64 = self.seats.iter().map(|id| m.lost(*id)).sum();
+        let gap = m.read(first, 0, 0).err().map(|g| [g.from, g.to]);
+        let oldest = m.read(first, lost, 1).ok();
+        let correct = b"ABCD"
+            .get(lost as usize)
+            .is_some_and(|b| oldest.as_deref() == Some(&[*b]));
+        Some(
+            json!({"read":self.read,"pending":seats.iter().sum::<usize>(),"seats":seats,
+            "lost":lost,"gap":gap,"oldest_correct":correct}),
+        )
+    }
+}
+
+pub struct Meter {
+    birth: Birth,
+    area: Arc<Mutex<Area>>,
+    inside: bool,
+    raw: u64,
+    decoder: Option<Decoder>,
+}
+impl Meter {
+    pub fn new(area: &Arc<Mutex<Area>>, birth: Birth, on_holder: bool) -> Self {
+        area.lock().unwrap().seats.push(birth);
+        Self {
+            birth,
+            area: area.clone(),
+            inside: false,
+            raw: 0,
+            decoder: on_holder.then(|| Decoder::new(birth, 1 << 42)),
+        }
+    }
+    pub fn bytes(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let delimiter = if self.inside { b'|' } else { b'~' };
+            let end = bytes
+                .iter()
+                .position(|b| *b == delimiter)
+                .unwrap_or(bytes.len());
+            if self.inside && end > 0 {
+                let raw = &bytes[..end];
+                let cooked;
+                let payload = if let Some(decoder) = &mut self.decoder {
+                    cooked = decoder
+                        .feed(self.raw, raw)
+                        .expect("contiguous pressure sample");
+                    &cooked[..]
+                } else {
+                    raw
+                };
+                let mut area = self.area.lock().unwrap();
+                area.memory.push(self.birth, payload);
+                area.read += raw.len() as u64;
+                self.raw += raw.len() as u64;
+            }
+            if end == bytes.len() {
+                break;
+            }
+            self.inside = !self.inside;
+            bytes = &bytes[end + 1..];
+        }
+    }
+}

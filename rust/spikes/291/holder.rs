@@ -9,7 +9,22 @@ pub fn counter() -> ! {
     let mut out = io::stdout().lock();
     #[cfg(target_os = "macos")]
     let mut emit = env::var_os("BT_COMPARISON_PICTURE").is_some();
+    #[cfg(target_os = "macos")]
+    let pressure = env::var("BT_COMPARISON_PRESSURE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    #[cfg(target_os = "macos")]
+    let mut step = 0;
     for n in 1..=3600 {
+        #[cfg(target_os = "macos")]
+        if let Some(seat) = pressure {
+            if step < 7 && Path::new(&format!("load-{step}")).is_file() {
+                if pressure::emit(&mut out, seat, step).is_err() {
+                    break;
+                }
+                step += 1;
+            }
+        }
         #[cfg(target_os = "macos")]
         if emit && Path::new("send-first").is_file() {
             if picture::emit(&mut out).is_err() {
@@ -122,10 +137,20 @@ struct Seat {
 }
 
 impl Seat {
-    fn start(dir: &Path, images: bool, _first: bool) -> io::Result<Self> {
+    fn start(
+        dir: &Path,
+        images: bool,
+        _first: bool,
+        #[cfg(target_os = "macos")] pressure: Option<(&Arc<Mutex<pressure::Area>>, usize)>,
+    ) -> io::Result<Self> {
         let birth = Uuid::new_v4();
         let mut vars = vec![];
         let probe = dir.join("probe-images").is_file();
+        #[cfg(target_os = "macos")]
+        let meter = pressure.map(|(area, index)| {
+            vars.push(("BT_COMPARISON_PRESSURE".to_owned(), index.to_string()));
+            Mutex::new(pressure::Meter::new(area, *birth.as_bytes(), images))
+        });
         #[cfg(target_os = "macos")]
         let capture = if _first && probe {
             vars.push(("BT_COMPARISON_PICTURE".to_owned(), "1".to_owned()));
@@ -192,6 +217,10 @@ impl Seat {
                 if let (Some(c), PtyEvent::Output(bytes)) = (&image, &e) {
                     c.lock().unwrap().bytes(bytes);
                 }
+                #[cfg(target_os = "macos")]
+                if let (Some(m), PtyEvent::Output(bytes)) = (&meter, &e) {
+                    m.lock().unwrap().bytes(bytes);
+                }
                 out.lock().unwrap().event(e)
             })
         };
@@ -211,7 +240,9 @@ impl Seat {
             shell,
             worker: Mutex::new(Some(PtyWorker::start(pty))),
             output,
-            _images: (images && !probe).then(image_replay).transpose()?,
+            _images: (images && !probe && !dir.join("probe-pressure").is_file())
+                .then(image_replay)
+                .transpose()?,
             #[cfg(target_os = "macos")]
             capture,
         })
@@ -297,8 +328,21 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     ready["slot"] = intent["slot"].clone();
     record(&dir.join(format!("ready-{i}.json")), &ready)?;
     let n = if plan.by_seat { 1 } else { plan.seats };
+    #[cfg(target_os = "macos")]
+    let pressure = dir
+        .join("probe-pressure")
+        .is_file()
+        .then(|| Arc::new(Mutex::new(pressure::Area::default())));
     let seats = (0..n)
-        .map(|j| Seat::start(dir, plan.images == "holder", i == 0 && j == 0))
+        .map(|j| {
+            Seat::start(
+                dir,
+                plan.images == "holder",
+                i == 0 && j == 0,
+                #[cfg(target_os = "macos")]
+                pressure.as_ref().map(|area| (area, j)),
+            )
+        })
         .collect::<io::Result<Vec<_>>>()?;
     // Never wait for an IPC read or a blocked PTY input to start draining.
     // The quit request is durable even if the host dies right after writing it.
@@ -324,6 +368,13 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(target_os = "macos")]
     let pause = dir.join("pause-before-save");
     let reason = loop {
+        #[cfg(target_os = "macos")]
+        if let Some(area) = &pressure {
+            let sample = area.lock().unwrap().sample();
+            if let Some(sample) = sample {
+                record(&dir.join("pressure.json"), &sample)?;
+            }
+        }
         #[cfg(target_os = "macos")]
         if !complete
             && seats[0]
