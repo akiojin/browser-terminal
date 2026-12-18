@@ -622,6 +622,50 @@ fn comparison_stop_start_and_quit_while_stopped() {
     }
 }
 
+// Exercise the boundary before coordinator.shutdown() can start the
+// final save. Delay the holders' first read until the writer is dead.
+#[cfg(target_os = "macos")]
+#[test]
+fn comparison_quit_survives_loss_before_final_save() {
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "host");
+        fs::write(lab.dir.join("pause-before-save"), []).unwrap();
+        let mut host = lab.launch();
+        let pid = lab.world.wait_serving(OLD);
+        let before = lab.sample(pid, 0);
+        let writer = &before[0]["host"];
+        assert!(!lab.dir.join("quit").exists());
+        lab.world.pick("quit");
+        wait_for(
+            "host at final save boundary",
+            Duration::from_secs(10),
+            || lab.read("before-save").is_some() || !identity(writer).is_running(),
+        );
+        assert_eq!(lab.read("before-save").as_ref(), Some(writer));
+        assert_eq!(lab.read("quit").as_ref(), Some(writer));
+        assert!(identity(writer).kill());
+        host.child.wait().unwrap();
+        assert!(!identity(writer).is_running());
+        for row in &before {
+            assert!(identity(&row["holder"]).is_running());
+        }
+        fs::remove_file(lab.dir.join("pause-before-save")).unwrap();
+        wait_for("read Quit after host loss", Duration::from_secs(15), || {
+            stopped(&before)
+        });
+        assert_eq!(lab.read("quit").as_ref(), Some(writer));
+        for i in 0..lab.count() {
+            let end = lab.read(&format!("ended-{i}.json")).unwrap();
+            assert_eq!(end["reason"], "quit");
+            assert_eq!(end["drained"], true);
+        }
+        println!(
+            "BT291_QUIT {}",
+            json!({"by_seat":by_seat,"record_before_save":true,"host_gone_before_read":true,"drained":2})
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[path = "picture_test.rs"]
 mod picture_test;
