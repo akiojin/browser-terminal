@@ -509,6 +509,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_loss_does_not_publish_a_notice_or_advance_the_backlog() {
+        let id = Uuid::new_v4();
+        let birth = *id.as_bytes();
+        let dir = env::temp_dir().join(format!("bt291-{id}"));
+        fs::create_dir(&dir).unwrap();
+        record(&dir.join("probe-images"), &input().0).unwrap();
+        let mut capture = Capture::open(&dir, birth, false).unwrap();
+        capture.bytes(b"~dropped\x1b[0mkept");
+        capture.backlog.evict_prefix(birth, 10).unwrap();
+        let row = json!({"seats":[{"birth":id}]});
+        let retained = capture.backlog.pending(birth);
+        for corrupt in ["interval", "payload", "seen"] {
+            let (mut packet, _, mut bytes) = capture.snapshot(None).unwrap();
+            assert_eq!(bytes, b"kept");
+            packet.proof = packet.published.loss_proof(packet.loss.unwrap(), &bytes);
+            match corrupt {
+                "interval" => packet.loss.as_mut().unwrap().evicted_to -= 1,
+                "payload" => bytes[0] ^= 1,
+                "seen" => packet.seen += 1,
+                _ => unreachable!(),
+            }
+            let (mut host, mut holder) = os::Link::pair().unwrap();
+            write_frame(&mut holder, &packet).unwrap();
+            holder.write_all(&bytes).unwrap();
+            let mut receiver = Receiver::default();
+            assert!(receiver.receive(&mut host, &dir, &row, false).is_err());
+            drop(host);
+            assert_eq!(holder.read(&mut [0]).unwrap(), 0);
+            assert_eq!(capture.backlog.pending(birth), retained);
+            assert!(!dir.join("loss-0.json").exists(), "{corrupt}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_second_partial_osc_after_loss_is_read_once_and_not_released_early() {
         let id = Uuid::new_v4();
         let birth = *id.as_bytes();
