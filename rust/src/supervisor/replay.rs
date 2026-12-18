@@ -1,0 +1,398 @@
+//! Volatile output and image-safe splice points (BT-003 FR-87..89).
+//! The caller owns a single data area. No persistence or input authority
+//! is implied by acknowledging a transfer between two memory buffers.
+use crate::image::Images;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+
+pub type Birth = [u8; 16];
+const TAIL: usize = 64 * 1024;
+const VERSION: u8 = 1;
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Gap {
+    pub from: u64,
+    pub to: u64,
+}
+
+#[derive(Default)]
+struct Stream {
+    bytes: VecDeque<u8>,
+    start: u64,
+    lost: u64,
+}
+
+/// An append is charged in wire bytes, so raw OSC payloads also consume
+/// the budget until a receiver can resume without them. Adjacent writes
+/// to the same seat share an age record.
+pub struct Memory {
+    per_seat: usize,
+    per_area: usize,
+    used: usize,
+    seats: HashMap<Birth, Stream>,
+    order: VecDeque<(Birth, usize)>,
+}
+impl Default for Memory {
+    fn default() -> Self {
+        Self::with_limits(8 * 1024 * 1024, 64 * 1024 * 1024)
+    }
+}
+impl Memory {
+    fn with_limits(per_seat: usize, per_area: usize) -> Self {
+        assert!(per_seat > 0 && per_seat <= per_area);
+        Self {
+            per_seat,
+            per_area,
+            used: 0,
+            seats: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+    fn remove(&mut self, seat: Birth, mut n: usize, loss: bool) {
+        if n == 0 {
+            return;
+        }
+        let s = self.seats.get_mut(&seat).unwrap();
+        s.bytes.drain(..n);
+        s.start += n as u64;
+        if loss {
+            s.lost += n as u64;
+        }
+        self.used -= n;
+        // Retire the same bytes from the area-wide FIFO.
+        let mut i = 0;
+        while n > 0 {
+            let (id, count) = &mut self.order[i];
+            if *id != seat {
+                i += 1;
+                continue;
+            }
+            let take = n.min(*count);
+            *count -= take;
+            n -= take;
+            if *count == 0 {
+                self.order.remove(i);
+            }
+        }
+    }
+    pub fn push(&mut self, seat: Birth, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let old = self.seats.entry(seat).or_default().bytes.len();
+        let discard = bytes.len().saturating_sub(self.per_seat);
+        let bytes = &bytes[discard..];
+        self.remove(
+            seat,
+            (old + bytes.len()).saturating_sub(self.per_seat),
+            true,
+        );
+        while self.used + bytes.len() > self.per_area {
+            let (oldest, count) = self.order[0];
+            self.remove(
+                oldest,
+                count.min(self.used + bytes.len() - self.per_area),
+                true,
+            );
+        }
+        let s = self.seats.get_mut(&seat).unwrap();
+        s.start += discard as u64;
+        s.lost += discard as u64;
+        s.bytes.extend(bytes);
+        self.used += bytes.len();
+        match self.order.back_mut() {
+            Some((id, n)) if *id == seat => *n += bytes.len(),
+            _ => self.order.push_back((seat, bytes.len())),
+        }
+    }
+    pub fn lost(&self, seat: Birth) -> u64 {
+        self.seats.get(&seat).map_or(0, |s| s.lost)
+    }
+    pub fn read(&self, seat: Birth, from: u64, limit: usize) -> Result<Vec<u8>, Gap> {
+        let Some(s) = self.seats.get(&seat) else {
+            return if from == 0 {
+                Ok(vec![])
+            } else {
+                Err(Gap { from: 0, to: from })
+            };
+        };
+        let end = s.start + s.bytes.len() as u64;
+        if from < s.start {
+            return Err(Gap { from, to: s.start });
+        }
+        if from > end {
+            return Err(Gap {
+                from: end,
+                to: from,
+            });
+        }
+        Ok(s.bytes
+            .range((from - s.start) as usize..)
+            .take(limit)
+            .copied()
+            .collect())
+    }
+    /// Release only bytes covered by this seat's verified transfer.
+    pub fn release(&mut self, seat: Birth, through: u64) -> bool {
+        let Some(s) = self.seats.get(&seat) else {
+            return false;
+        };
+        if through < s.start || through - s.start > s.bytes.len() as u64 {
+            return false;
+        }
+        self.remove(seat, (through - s.start) as usize, false);
+        true
+    }
+}
+
+/// The image part of a v1 recovery record. Only the tail of converted
+/// history crosses IPC here. No raw file, decoder or cache is serialized.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Point {
+    version: u8,
+    birth: Birth,
+    pub raw: u64,
+    pub out: u64,
+    pub last_id: u64,
+    pub tail: Vec<u8>,
+    digest: [u8; 32],
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unverifiable PTY output position",
+    )
+}
+impl Point {
+    fn hash(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update([self.version])
+            .chain_update(self.birth)
+            .chain_update(self.raw.to_le_bytes())
+            .chain_update(self.out.to_le_bytes())
+            .chain_update(self.last_id.to_le_bytes())
+            .chain_update(&self.tail)
+            .finalize()
+            .into()
+    }
+    pub fn verify(&self, birth: Birth) -> io::Result<()> {
+        if self.version != VERSION
+            || self.birth != birth
+            || self.last_id >= 1 << 52
+            || self.tail.len() as u64 != self.out.min(TAIL as u64)
+            || self.hash() != self.digest
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    /// Only a proved overlap can be spliced. Do not guess across a hole.
+    pub fn suffix(&self, previous: &Self) -> io::Result<&[u8]> {
+        previous.verify(self.birth)?;
+        self.verify(previous.birth)?;
+        let delta = self.out.checked_sub(previous.out).ok_or_else(invalid)?;
+        if self.raw < previous.raw
+            || self.last_id < previous.last_id
+            || delta > self.tail.len() as u64
+            || (self.raw == previous.raw && self.digest != previous.digest)
+        {
+            return Err(invalid());
+        }
+        let split = self.tail.len() - delta as usize;
+        if (split == 0 && previous.out != 0) || !previous.tail.ends_with(&self.tail[..split]) {
+            return Err(invalid());
+        }
+        Ok(&self.tail[split..])
+    }
+}
+
+pub struct Decoder {
+    birth: Birth,
+    raw: u64,
+    out: u64,
+    images: Images,
+    tail: VecDeque<u8>,
+}
+impl Decoder {
+    pub fn new(birth: Birth, after: u64) -> Self {
+        Self {
+            birth,
+            raw: 0,
+            out: 0,
+            images: Images::numbered_after(after),
+            tail: VecDeque::new(),
+        }
+    }
+    pub fn resume(birth: Birth, point: &Point) -> io::Result<Self> {
+        point.verify(birth)?;
+        Ok(Self {
+            birth,
+            raw: point.raw,
+            out: point.out,
+            images: Images::numbered_after(point.last_id),
+            tail: point.tail.clone().into(),
+        })
+    }
+    pub fn feed(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if offset != self.raw {
+            return Err(invalid());
+        }
+        self.raw = self
+            .raw
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(invalid)?;
+        let cooked = self.images.lift(bytes);
+        self.out = self
+            .out
+            .checked_add(cooked.len() as u64)
+            .ok_or_else(invalid)?;
+        let keep = cooked.len().min(TAIL);
+        self.tail
+            .drain(..(self.tail.len() + keep).saturating_sub(TAIL));
+        self.tail.extend(&cooked[cooked.len() - keep..]);
+        Ok(())
+    }
+    pub fn checkpoint(&self) -> Option<Point> {
+        let mut p = Point {
+            version: VERSION,
+            birth: self.birth,
+            raw: self.raw,
+            out: self.out,
+            last_id: self.images.boundary()?,
+            tail: self.tail.iter().copied().collect(),
+            digest: [0; 32],
+        };
+        p.digest = p.hash();
+        Some(p)
+    }
+    pub fn image(&self, id: u64) -> Option<&[u8]> {
+        self.images.get(id).map(|i| i.bytes.as_slice())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seat_and_area_limits_drop_only_the_oldest_unsaved_bytes() {
+        let mut m = Memory::with_limits(6, 8);
+        let (a, b) = ([1; 16], [2; 16]);
+        m.push(a, b"abcd");
+        m.push(b, b"ABC");
+        m.push(a, b"efg");
+        assert_eq!(m.lost(a), 2);
+        assert_eq!(m.read(a, 0, 100), Err(Gap { from: 0, to: 2 }));
+        assert_eq!(m.read(a, 2, 100).unwrap(), b"cdefg");
+        assert_eq!(m.read(b, 0, 2).unwrap(), b"AB");
+        assert!(!m.release(b, 4));
+        assert!(m.release(b, 2));
+        m.push(b, b"DE");
+        assert_eq!(m.lost(b), 0);
+        assert_eq!(m.read(b, 2, 100).unwrap(), b"CDE");
+        m.push(a, b"0123456789");
+        assert_eq!(m.read(a, 11, 100).unwrap(), b"456789");
+        assert_eq!(m.lost(a), 11);
+        assert_eq!(m.lost(b), 1);
+        assert_eq!(m.read(b, 3, 100).unwrap(), b"DE");
+        assert!(!m.release(a, 1));
+        assert!(!m.release([3; 16], 0));
+    }
+
+    #[test]
+    fn restart_after_half_an_image_does_not_reissue_the_previous_reference() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let png = include_bytes!("../../../assets/tray-icon.png");
+        let osc = format!("\x1b]1337;File=inline=1:{}\x07", STANDARD.encode(png));
+        let id = [7; 16];
+        let mut reader = Decoder::new(id, 1 << 42);
+        reader.feed(0, osc.as_bytes()).unwrap();
+        let before = reader.checkpoint().unwrap();
+        let bytes = format!("{osc}end");
+        reader.feed(before.raw, &bytes.as_bytes()[..40]).unwrap();
+        assert!(reader.checkpoint().is_none());
+        let mut after = Decoder::resume(id, &before).unwrap();
+        assert!(after.feed(0, bytes.as_bytes()).is_err());
+        after.feed(before.raw, bytes.as_bytes()).unwrap();
+        let end = after.checkpoint().unwrap();
+        assert_eq!(end.last_id, before.last_id + 1);
+        assert_eq!(end.raw, before.raw + bytes.len() as u64);
+        assert_eq!(end.out, 2 * before.out + 3);
+        assert!(end.tail.ends_with(b"end"));
+        assert!(end.tail.starts_with(&before.tail));
+        assert!(after.image(before.last_id).is_none());
+        assert_eq!(after.image(end.last_id).unwrap(), png);
+    }
+
+    #[test]
+    fn checkpoints_reject_unknown_versions_wrong_birth_and_unverifiable_history() {
+        let birth = [5; 16];
+        let mut d = Decoder::new(birth, 1 << 42);
+        d.feed(0, &vec![b'a'; 70000]).unwrap();
+        let p = d.checkpoint().unwrap();
+        assert_eq!(p.tail.len(), 65536);
+        assert!(Decoder::resume([6; 16], &p).is_err());
+        for tamper in 0..5 {
+            let mut bad = p.clone();
+            match tamper {
+                0 => bad.version += 1,
+                1 => bad.tail[0] ^= 1,
+                2 => bad.out += 1,
+                3 => bad.raw += 1,
+                _ => bad.last_id += 1,
+            }
+            assert!(Decoder::resume(birth, &bad).is_err());
+        }
+        let mut next = Decoder::resume(birth, &p).unwrap();
+        next.feed(p.raw, b"abc").unwrap();
+        let q = next.checkpoint().unwrap();
+        assert_eq!(q.suffix(&p).unwrap(), b"abc");
+        assert!(p.suffix(&q).is_err());
+        assert_eq!(q.suffix(&q).unwrap(), b"");
+        let mut other = Decoder::new(birth, 1 << 42);
+        other.feed(0, &vec![b'b'; 70001]).unwrap();
+        assert!(other.checkpoint().unwrap().suffix(&p).is_err());
+    }
+
+    #[test]
+    fn comparison_budgets_admit_the_exact_limit_and_report_the_first_missing_byte() {
+        const SEAT: usize = 8 * 1024 * 1024;
+        let chunk = vec![0; SEAT - 1];
+        let mut area = Memory::default();
+        for n in 0..8 {
+            let seat = [n; 16];
+            area.push(seat, &chunk);
+            assert_eq!(area.lost(seat), 0);
+            area.push(seat, &[n]);
+            assert_eq!(area.lost(seat), 0);
+            assert_eq!(area.read(seat, (SEAT - 1) as u64, 1).unwrap(), [n]);
+        }
+        assert_eq!(area.used, 64 * 1024 * 1024);
+        area.push([8; 16], b"x");
+        assert_eq!(area.read([0; 16], 0, 1), Err(Gap { from: 0, to: 1 }));
+        area.push([2; 16], b"y");
+        assert_eq!(area.lost([2; 16]), 1);
+        assert_eq!(area.lost([1; 16]), 0);
+        assert_eq!(area.used, 64 * 1024 * 1024);
+        assert!(area.release([2; 16], SEAT as u64 + 1));
+        assert_eq!(area.used, 56 * 1024 * 1024);
+        assert_eq!(area.read([2; 16], SEAT as u64 + 1, 10).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_missing_overlap_or_partial_escape_cannot_be_a_resume_point() {
+        let mut d = Decoder::new([9; 16], 1 << 42);
+        d.feed(0, b"x").unwrap();
+        let p = d.checkpoint().unwrap();
+        d.feed(1, b"\x1b").unwrap();
+        assert!(d.checkpoint().is_none());
+        d.feed(2, b"]1337;File=inline=1:").unwrap();
+        assert!(d.checkpoint().is_none());
+        let mut other = Decoder::resume([9; 16], &p).unwrap();
+        other.feed(1, &vec![b'y'; 65536]).unwrap();
+        assert!(other.checkpoint().unwrap().suffix(&p).is_err());
+    }
+}
