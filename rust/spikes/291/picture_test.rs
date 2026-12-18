@@ -34,6 +34,25 @@ fn comparison_image_extraction() {
     }
 }
 
+fn check_screen(p: &Value, boundary: &Value, text: usize) {
+    let mut terminal = Command::new("node")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/291/screen.cjs"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        terminal.stdin.take().unwrap(),
+        &json!({
+            "digest":p["digest"],"origin":p["origin"],"boundary":boundary,"text":text
+        }),
+    )
+    .unwrap();
+    assert!(
+        terminal.wait().unwrap().success(),
+        "replayed screen mismatch"
+    );
+}
+
 fn measure(by_seat: bool, extract: &str, fault: &str) {
     let lab = Lab::new(by_seat, 2, extract);
     let mark = |name: &str| fs::write(lab.dir.join(name), []).unwrap();
@@ -126,22 +145,7 @@ fn measure(by_seat: bool, extract: &str, fault: &str) {
         );
         assert_eq!(p["raw_safe"], guide.end);
         assert_eq!(p["exact"], true);
-        let mut terminal = Command::new("node")
-            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/291/screen.cjs"))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        serde_json::to_writer(
-            terminal.stdin.take().unwrap(),
-            &json!({
-                "digest":p["digest"],"origin":p["origin"],"boundary":first["picture"]["out"]
-            }),
-        )
-        .unwrap();
-        assert!(
-            terminal.wait().unwrap().success(),
-            "replayed screen mismatch"
-        );
+        check_screen(p, &first["picture"]["out"], 0);
         let expected_raw = if extract == "holder" {
             0
         } else if fault == "host" {
@@ -320,6 +324,8 @@ fn absent_output(by_seat: bool, extract: &str, text: usize, limit: usize) {
             .chain_update(picture_input::text(text))
             .finalize();
         assert_eq!(p["digest"], format!("{expected:x}"));
+        assert_eq!(p["exact"], true);
+        check_screen(p, &committed["out"], text);
         assert_eq!(p["last_id"], origin + 3);
         assert_eq!(p["out"], prefix.len() + suffix.len() + text);
         assert_eq!(p["raw_safe"], guide.end);
