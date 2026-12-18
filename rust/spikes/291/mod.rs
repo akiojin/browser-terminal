@@ -360,6 +360,24 @@ pub fn quit() {
     }
 }
 
+// Keep this observation independent of quit(): the test must fail if
+// recording the request moves to the far side of coordinator.shutdown().
+#[cfg(target_os = "macos")]
+pub async fn before_final_save() {
+    let Some(dir) = ACTIVE.get() else {
+        return;
+    };
+    let pause = dir.join("pause-before-save");
+    if !pause.is_file() {
+        return;
+    }
+    let _ = record(&dir.join("before-save"), &ProcessId::current());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while pause.is_file() && Instant::now() < deadline && !dir.join("abort").exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Run the same interrupted OSC on either side of IPC. Throw away the
 /// decoder halfway through conversion and replay from the last safe byte.
 /// Retain the image cache through the resource sample.

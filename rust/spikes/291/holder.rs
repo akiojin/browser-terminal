@@ -320,6 +320,9 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let mut turn = 1;
     #[cfg(target_os = "macos")]
     let mut complete = false;
+    let quit = dir.join("quit");
+    #[cfg(target_os = "macos")]
+    let pause = dir.join("pause-before-save");
     let reason = loop {
         #[cfg(target_os = "macos")]
         if !complete
@@ -362,7 +365,13 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 break "close";
             }
         }
-        if dir.join("quit").is_file() {
+        // The pre-save fault test lets the first poll of the request
+        // happen only after the driver has observed the writer's death.
+        #[cfg(target_os = "macos")]
+        let poll_quit = !pause.is_file();
+        #[cfg(windows)]
+        let poll_quit = true;
+        if poll_quit && quit.is_file() {
             break "quit";
         }
         if dir.join("abort").exists() || !dir.exists() {

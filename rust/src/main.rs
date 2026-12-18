@@ -1047,6 +1047,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // at a time), takes the final snapshot of the sessions, and answers
     // only after the shells have been killed. (On trial there are no
     // sessions and nothing is saved: the restore was never executed.)
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, target_os = "macos"))]
+    comparison::before_final_save().await;
     coordinator.shutdown().await;
     // The clients have been queued the note and the close. Give the socket
     // tasks the time to deliver them — and what a client had not read yet
