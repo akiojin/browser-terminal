@@ -34,6 +34,25 @@ fn comparison_image_extraction() {
     }
 }
 
+fn check_screen(p: &Value, boundary: &Value, text: usize) {
+    let mut terminal = Command::new("node")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/291/screen.cjs"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        terminal.stdin.take().unwrap(),
+        &json!({
+            "digest":p["digest"],"origin":p["origin"],"boundary":boundary,"text":text
+        }),
+    )
+    .unwrap();
+    assert!(
+        terminal.wait().unwrap().success(),
+        "replayed screen mismatch"
+    );
+}
+
 fn measure(by_seat: bool, extract: &str, fault: &str) {
     let lab = Lab::new(by_seat, 2, extract);
     let mark = |name: &str| fs::write(lab.dir.join(name), []).unwrap();
@@ -126,22 +145,7 @@ fn measure(by_seat: bool, extract: &str, fault: &str) {
         );
         assert_eq!(p["raw_safe"], guide.end);
         assert_eq!(p["exact"], true);
-        let mut terminal = Command::new("node")
-            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/291/screen.cjs"))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        serde_json::to_writer(
-            terminal.stdin.take().unwrap(),
-            &json!({
-                "digest":p["digest"],"origin":p["origin"],"boundary":first["picture"]["out"]
-            }),
-        )
-        .unwrap();
-        assert!(
-            terminal.wait().unwrap().success(),
-            "replayed screen mismatch"
-        );
+        check_screen(p, &first["picture"]["out"], 0);
         let expected_raw = if extract == "holder" {
             0
         } else if fault == "host" {
@@ -233,6 +237,147 @@ fn comparison_wrong_picture_position_holds() {
     lab.world.pick("quit");
     assert_eq!(again.exit_code(Duration::from_secs(20)), Some(0));
     wait_for("quit after retry", Duration::from_secs(10), || {
+        stopped(&before)
+    });
+}
+
+// Same mixed stream in both placements. The first image is committed,
+// the second has started and the third is emitted entirely without a host.
+#[test]
+fn comparison_absent_output() {
+    const SEAT: usize = 8 * 1024 * 1024;
+    for text in [64 * 1024 + 1, SEAT - 4096, SEAT + 65537] {
+        for by_seat in [true, false] {
+            for extract in ["host", "holder"] {
+                absent_output(by_seat, extract, text, SEAT);
+            }
+        }
+    }
+}
+
+fn absent_output(by_seat: bool, extract: &str, text: usize, limit: usize) {
+    use sha2::{Digest, Sha256};
+    let lab = Lab::new(by_seat, 2, extract);
+    let mut guide = picture_input::input().0;
+    guide.end += text;
+    guide.text = text;
+    let mark = |name: &str| fs::write(lab.dir.join(name), []).unwrap();
+    fs::write(
+        lab.dir.join("probe-images"),
+        serde_json::to_vec(&guide).unwrap(),
+    )
+    .unwrap();
+    let mut host = lab.launch();
+    let pid = lab.world.wait_serving(OLD);
+    let before = lab.sample(pid, 0);
+    mark("send-first");
+    let first = picture(&lab, pid, "first");
+    mark("send-half");
+    let mid = picture(&lab, pid, "partial");
+    let committed = &first["picture"];
+    assert_eq!(mid["picture"]["raw_safe"], guide.first);
+    assert_eq!(mid["picture"]["out"], committed["out"]);
+    assert!(identity(&before[0]["host"]).kill());
+    host.child.wait().unwrap();
+    assert!(lab.world.who().is_none());
+    mark("send-rest");
+    wait_for(
+        "drain mixed output without a host",
+        Duration::from_secs(30),
+        || lab.dir.join("wire-complete").exists(),
+    );
+    let away = lab.read("wire-complete").unwrap();
+    assert!(lab.world.who().is_none());
+    let mut next = lab.launch();
+    let new_pid = lab.world.wait_serving(OLD);
+    assert_ne!(pid, new_pid);
+    let origin = committed["origin"].as_u64().unwrap();
+    let reference = |i: u64| {
+        format!(
+            "\x1b]7373;bt;image;{};256;256;auto;auto;1;0\x07",
+            origin + i
+        )
+    };
+    let prefix = format!("~before{}between", reference(1));
+    let suffix = format!("{}next{}after", reference(2), reference(3));
+    assert_eq!(committed["out"], prefix.len());
+    let raw = extract == "host";
+    let start = if raw { guide.first } else { prefix.len() };
+    let advanced = if raw {
+        guide.end - guide.first
+    } else {
+        suffix.len() + text
+    };
+    let lost = advanced.saturating_sub(limit);
+    let phase = if lost == 0 { "complete" } else { "held" };
+    let end = picture(&lab, new_pid, phase);
+    let p = &end["picture"];
+    assert_eq!(p["seen"], guide.end);
+    assert_eq!(p["lost"], lost);
+    assert_eq!(p["resumed_from"], prefix.len());
+    assert_eq!(away["pending"], advanced.min(limit));
+    assert_eq!(away["lost"], lost);
+    if lost == 0 {
+        let expected = Sha256::new()
+            .chain_update(&prefix)
+            .chain_update(&suffix)
+            .chain_update(picture_input::text(text))
+            .finalize();
+        assert_eq!(p["digest"], format!("{expected:x}"));
+        assert_eq!(p["exact"], true);
+        check_screen(p, &committed["out"], text);
+        assert_eq!(p["last_id"], origin + 3);
+        assert_eq!(p["out"], prefix.len() + suffix.len() + text);
+        assert_eq!(p["raw_safe"], guide.end);
+        assert_eq!(p["pixels_ok"], true);
+        assert_eq!(p["cached"], if raw { 2 } else { 3 });
+        assert_eq!(p["raw_transferred"], if raw { advanced } else { 0 });
+        assert_eq!(p["cooked_transferred"], if raw { 0 } else { advanced });
+    } else {
+        assert_eq!(p["gap"], json!([start, start + lost]));
+        assert_eq!(p["unit"], if raw { "raw" } else { "converted" });
+        assert_eq!(p["raw_safe"], guide.first);
+        assert_eq!(p["out"], prefix.len());
+        assert_eq!(p["raw_transferred"], 0);
+        assert_eq!(p["cooked_transferred"], 0);
+    }
+    // Observe the NEXT packet, after the holder received the decision.
+    wait_for(
+        "continue after receipt or hold",
+        Duration::from_secs(8),
+        || {
+            lab.read("link-0.json").is_some_and(|v| {
+                v["host"]["pid"] == new_pid
+                    && v["seats"][0]["seq"].as_u64() > end["seats"][0]["seq"].as_u64()
+                    && v["picture"]["pending"] == if lost == 0 { 0 } else { limit }
+            })
+        },
+    );
+    let after = lab.sample(new_pid, 0);
+    check_progress(&before, &after);
+    let again = &after[0]["picture"];
+    for key in [
+        "phase",
+        "digest",
+        "out",
+        "raw_safe",
+        "lost",
+        "gap",
+        "raw_transferred",
+        "cooked_transferred",
+    ] {
+        assert_eq!(again[key], p[key], "{key}");
+    }
+    println!(
+        "BT291_BACKLOG {}",
+        json!({"by_seat":by_seat,"extract":extract,"text":text,
+        "phase":phase,"advanced":advanced,"lost":lost,"gap":p["gap"],"pending":away["pending"],
+        "rss_before":mid["rss"],"rss_away":away["rss"],"rss_after":end["rss"],
+        "raw_transferred":p["raw_transferred"],"cooked_transferred":p["cooked_transferred"]})
+    );
+    lab.world.pick("quit");
+    assert_eq!(next.exit_code(Duration::from_secs(20)), Some(0));
+    wait_for("backlog workers", Duration::from_secs(15), || {
         stopped(&before)
     });
 }

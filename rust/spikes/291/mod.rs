@@ -12,6 +12,8 @@ mod os;
 mod picture;
 #[cfg(target_os = "macos")]
 mod picture_input;
+#[cfg(target_os = "macos")]
+mod pressure;
 
 use browser_terminal::{
     image::Images,
@@ -37,7 +39,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const RUN: &str = "BT_DEBUG_SUPERVISOR_RUN";
 const HOLDER: &str = "--comparison-holder";
 const PROBE: &str = "--comparison-capabilities";
@@ -57,7 +59,11 @@ impl Plan {
         let plan: Self = read(&dir.join("plan.json"))?;
         require(
             dir.file_name() == Some(plan.run.to_string().as_ref())
-                && (1..=4).contains(&plan.seats)
+                && ((1..=4).contains(&plan.seats)
+                    || (cfg!(target_os = "macos")
+                        && !plan.by_seat
+                        && plan.seats == 9
+                        && dir.join("probe-pressure").is_file()))
                 && matches!(plan.images.as_str(), "holder" | "host"),
             "invalid experiment",
         )?;
@@ -290,7 +296,10 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut receiver = picture::Receiver::default();
     let mut retained = vec![];
-    if plan.images == "host" && !dir.join("probe-images").is_file() {
+    if plan.images == "host"
+        && !dir.join("probe-images").is_file()
+        && !dir.join("probe-pressure").is_file()
+    {
         for _ in 0..if plan.by_seat { 1 } else { plan.seats } {
             retained.push(image_replay()?);
         }
@@ -357,6 +366,24 @@ pub fn quit() {
         if let Err(e) = record(&dir.join("quit"), &ProcessId::current()) {
             eprintln!("comparison: shutdown request: {e}");
         }
+    }
+}
+
+// Keep this observation independent of quit(): the test must fail if
+// recording the request moves to the far side of coordinator.shutdown().
+#[cfg(target_os = "macos")]
+pub async fn before_final_save() {
+    let Some(dir) = ACTIVE.get() else {
+        return;
+    };
+    let pause = dir.join("pause-before-save");
+    if !pause.is_file() {
+        return;
+    }
+    let _ = record(&dir.join("before-save"), &ProcessId::current());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while pause.is_file() && Instant::now() < deadline && !dir.join("abort").exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

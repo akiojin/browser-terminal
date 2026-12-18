@@ -110,6 +110,9 @@ impl Memory {
     pub fn lost(&self, seat: Birth) -> u64 {
         self.seats.get(&seat).map_or(0, |s| s.lost)
     }
+    pub fn pending(&self, seat: Birth) -> usize {
+        self.seats.get(&seat).map_or(0, |s| s.bytes.len())
+    }
     pub fn read(&self, seat: Birth, from: u64, limit: usize) -> Result<Vec<u8>, Gap> {
         let Some(s) = self.seats.get(&seat) else {
             return if from == 0 {
@@ -157,8 +160,25 @@ pub struct Point {
     pub raw: u64,
     pub out: u64,
     pub last_id: u64,
+    #[serde(with = "tail_bytes")]
     pub tail: Vec<u8>,
     digest: [u8; 32],
+}
+
+// One point must fit the lab's 128 KiB control frame for arbitrary
+// terminal bytes. Never serialize the backlog into the control frame.
+mod tail_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(tail: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(tail))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(D::Error::custom)
+    }
 }
 
 fn invalid() -> io::Error {
@@ -190,23 +210,54 @@ impl Point {
         }
         Ok(())
     }
-    /// Only a proved overlap can be spliced. Do not guess across a hole.
-    pub fn suffix(&self, previous: &Self) -> io::Result<&[u8]> {
+    /// Check a decoder receipt. This alone does not prove the contents
+    /// of a transfer larger than the verification tail.
+    pub fn advance(&self, previous: &Self) -> io::Result<u64> {
         previous.verify(self.birth)?;
         self.verify(previous.birth)?;
         let delta = self.out.checked_sub(previous.out).ok_or_else(invalid)?;
         if self.raw < previous.raw
             || self.last_id < previous.last_id
-            || delta > self.tail.len() as u64
             || (self.raw == previous.raw && self.digest != previous.digest)
         {
             return Err(invalid());
         }
-        let split = self.tail.len() - delta as usize;
-        if (split == 0 && previous.out != 0) || !previous.tail.ends_with(&self.tail[..split]) {
+        let overlap = (self.tail.len() as u64).saturating_sub(delta) as usize;
+        if !previous.tail.ends_with(&self.tail[..overlap]) {
             return Err(invalid());
         }
-        Ok(&self.tail[split..])
+        Ok(delta)
+    }
+    /// Only a proved overlap can be spliced. Do not guess across a hole.
+    pub fn suffix(&self, previous: &Self) -> io::Result<&[u8]> {
+        let delta = self.advance(previous)?;
+        if delta > self.tail.len() as u64 || (delta == self.tail.len() as u64 && previous.out != 0)
+        {
+            return Err(invalid());
+        }
+        Ok(&self.tail[self.tail.len() - delta as usize..])
+    }
+    /// Bind the entire binary payload to the published checkpoint and
+    /// its offset. Authentication is supplied by the enclosing IPC link.
+    pub fn proof(&self, offset: u64, bytes: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.digest)
+            .chain_update(offset.to_le_bytes())
+            .chain_update(bytes)
+            .finalize()
+            .into()
+    }
+    /// A converted payload may span many tails. Require every byte from
+    /// the previous committed position, even when no old tail survives.
+    pub fn verify_append(&self, previous: &Self, bytes: &[u8], proof: &[u8; 32]) -> io::Result<()> {
+        let keep = bytes.len().min(TAIL);
+        if self.advance(previous)? != bytes.len() as u64
+            || !self.tail.ends_with(&bytes[bytes.len() - keep..])
+            || previous.proof(previous.out, bytes) != *proof
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
 }
 
@@ -237,7 +288,7 @@ impl Decoder {
             tail: point.tail.clone().into(),
         })
     }
-    pub fn feed(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    pub fn feed(&mut self, offset: u64, bytes: &[u8]) -> io::Result<Vec<u8>> {
         if offset != self.raw {
             return Err(invalid());
         }
@@ -254,7 +305,7 @@ impl Decoder {
         self.tail
             .drain(..(self.tail.len() + keep).saturating_sub(TAIL));
         self.tail.extend(&cooked[cooked.len() - keep..]);
-        Ok(())
+        Ok(cooked)
     }
     pub fn checkpoint(&self) -> Option<Point> {
         let mut p = Point {
@@ -380,6 +431,33 @@ mod tests {
         assert!(area.release([2; 16], SEAT as u64 + 1));
         assert_eq!(area.used, 56 * 1024 * 1024);
         assert_eq!(area.read([2; 16], SEAT as u64 + 1, 10).unwrap(), b"");
+    }
+
+    #[test]
+    fn verified_transfer_covers_the_bytes_before_the_verification_tail() {
+        let birth = [8; 16];
+        for size in [TAIL - 1, TAIL, TAIL + 1, 3 * TAIL] {
+            let mut decoder = Decoder::new(birth, 1 << 42);
+            decoder.feed(0, b"anchor").unwrap();
+            let before = decoder.checkpoint().unwrap();
+            let mut bytes = vec![0xff; size];
+            decoder.feed(before.raw, &bytes).unwrap();
+            let after = decoder.checkpoint().unwrap();
+            let proof = before.proof(before.out, &bytes);
+            after.verify_append(&before, &bytes, &proof).unwrap();
+            assert!(after.verify_append(&before, &bytes[1..], &proof).is_err());
+            let wrong = before.proof(before.out + 1, &bytes);
+            assert!(after.verify_append(&before, &bytes, &wrong).is_err());
+            bytes[0] ^= 1;
+            assert!(after.verify_append(&before, &bytes, &proof).is_err());
+            bytes[size - 1] ^= 1;
+            let bad_tail = before.proof(before.out, &bytes);
+            assert!(after.verify_append(&before, &bytes, &bad_tail).is_err());
+            let frame = serde_json::to_vec(&after).unwrap();
+            assert!(frame.len() < 128 * 1024);
+            let copy: Point = serde_json::from_slice(&frame).unwrap();
+            assert!(copy.suffix(&after).unwrap().is_empty());
+        }
     }
 
     #[test]

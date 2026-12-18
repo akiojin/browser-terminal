@@ -5,7 +5,8 @@ use super::*;
 use browser_terminal::supervisor::replay::{Birth, Decoder, Memory, Point};
 use std::sync::Mutex;
 
-const LIMIT: usize = 2 * 1024 * 1024;
+const TEXT_LIMIT: usize = 9 * 1024 * 1024;
+const LIMIT: usize = 2 * 1024 * 1024 + TEXT_LIMIT;
 
 /// Runs below the shell, on the PTY. Hold the second OSC open until the
 /// driver has observed the decoder and killed the intended process.
@@ -20,6 +21,12 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
             thread::sleep(Duration::from_millis(20));
         }
         out.write_all(&part)?;
+        out.flush()?;
+    }
+    let guide: Guide = read(Path::new("probe-images"))?;
+    require(guide.text <= TEXT_LIMIT, "oversized text probe")?;
+    if guide.text != 0 {
+        out.write_all(&super::picture_input::text(guide.text))?;
         out.flush()?;
     }
     Ok(())
@@ -47,8 +54,8 @@ fn cache(decoder: &Decoder, origin: u64, guide: &Guide) -> Cache {
     }
 }
 
-// Only this envelope and its raw payload travel over the authenticated
-// connection. Neither is included in a public trace or the link file.
+// Keep each Point in a separate bounded frame. Binary payloads carry
+// either raw or converted bytes, never both. None go into trace files.
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     published: Point,
@@ -56,9 +63,10 @@ struct Envelope {
     seen: usize,
     from: u64,
     size: usize,
-    cooked: Option<Point>,
     cache: Option<Cache>,
     lost: u64,
+    pending: usize,
+    proof: [u8; 32],
 }
 
 pub struct Capture {
@@ -67,10 +75,10 @@ pub struct Capture {
     seen: usize,
     origin: u64,
     published: Point,
-    // In the holder variant the incremental reader survives a disconnect.
-    // In the host variant Memory keeps the raw suffix until handoff.
+    // Both placements charge unacknowledged bytes against the same limit.
+    // Offsets are in the stream actually retained, independent of the tail.
     reader: Option<Decoder>,
-    raw: Memory,
+    backlog: Memory,
 }
 impl Capture {
     pub fn open(dir: &Path, birth: Birth, on_holder: bool) -> io::Result<Self> {
@@ -91,7 +99,7 @@ impl Capture {
             origin,
             published: reader.checkpoint().unwrap(),
             reader: on_holder.then_some(reader),
-            raw: Memory::default(),
+            backlog: Memory::default(),
         })
     }
     pub fn bytes(&mut self, mut bytes: &[u8]) {
@@ -106,27 +114,38 @@ impl Capture {
         }
         let part = &bytes[..bytes.len().min(self.guide.end - self.seen)];
         if let Some(reader) = &mut self.reader {
-            reader
+            let converted = reader
                 .feed(self.seen as u64, part)
                 .expect("contiguous bounded PTY sample");
+            self.backlog.push(self.birth, &converted);
         } else {
-            self.raw.push(self.birth, part);
+            self.backlog.push(self.birth, part);
         }
         self.seen += part.len();
     }
     pub fn complete(&self) -> bool {
         self.seen == self.guide.end
     }
-    fn snapshot(&self, offset: Option<u64>) -> io::Result<(Envelope, Vec<u8>)> {
-        let from = offset.unwrap_or(self.published.raw);
-        let bytes = if self.reader.is_none() {
-            self.raw
-                .read(self.birth, from, LIMIT)
-                .map_err(|_| io::Error::other("missing unconverted image bytes"))?
-        } else {
-            vec![]
-        };
+    pub fn stats(&self, rss: u64) -> Value {
+        json!({"rss":rss,"pending":self.backlog.pending(self.birth),"lost":self.backlog.lost(self.birth)})
+    }
+    fn snapshot(&self, offset: Option<u64>) -> io::Result<(Envelope, Option<Point>, Vec<u8>)> {
         let cooked = self.reader.as_ref().and_then(Decoder::checkpoint);
+        let lost = self.backlog.lost(self.birth);
+        let from = if self.reader.is_some() {
+            self.published.out
+        } else {
+            offset.unwrap_or(self.published.raw)
+        };
+        // Never send a suffix after a loss or publish a partial decoder
+        // state. A host decoder may read ahead, but not release that input.
+        let bytes = if lost != 0 || (self.reader.is_some() && cooked.is_none()) {
+            vec![]
+        } else {
+            self.backlog
+                .read(self.birth, from, LIMIT)
+                .map_err(|_| io::Error::other("invalid backlog offset"))?
+        };
         let cache = self
             .reader
             .as_ref()
@@ -138,38 +157,59 @@ impl Capture {
                 seen: self.seen,
                 from,
                 size: bytes.len(),
-                cooked,
                 cache,
-                lost: self.raw.lost(self.birth),
+                lost,
+                pending: self.backlog.pending(self.birth),
+                proof: [0; 32],
             },
+            cooked,
             bytes,
         ))
     }
 }
 
 /// The PTY pump never holds its lock across IPC. A broken connection
-/// discards its tentative offset. A new owner starts at published.raw.
+/// discards its tentative offset. A new owner starts at the published point.
 pub fn transfer(
     s: &mut os::Link,
     capture: &Mutex<Capture>,
     offset: &mut Option<u64>,
 ) -> io::Result<()> {
-    let (packet, bytes) = capture.lock().unwrap().snapshot(*offset)?;
+    let (mut packet, cooked, bytes) = capture.lock().unwrap().snapshot(*offset)?;
+    packet.proof = packet.published.proof(packet.from, &bytes);
     write_frame(s, &packet)?;
+    if packet.cache.is_some() {
+        write_frame(s, &cooked)?;
+    }
     s.write_all(&bytes)?;
-    let ack: Point = frame(s)?;
-    let mut c = capture.lock().unwrap();
-    ack.suffix(&c.published)?;
-    if let Some(actual) = packet.cooked {
+    let receipt: Option<(Point, [u8; 32])> = frame(s)?;
+    if packet.lost != 0 {
+        return require(receipt.is_none(), "receipt across a gap");
+    }
+    let (ack, proof) = receipt.ok_or_else(|| io::Error::other("missing receipt"))?;
+    require(proof == packet.proof, "wrong transfer receipt")?;
+    ack.advance(&packet.published)?;
+    let through = if packet.cache.is_some() {
+        let actual = cooked.as_ref().unwrap_or(&packet.published);
         require(
-            ack.raw == actual.raw && ack.suffix(&actual)?.is_empty(),
+            ack.raw == actual.raw && ack.suffix(actual)?.is_empty(),
             "wrong cooked receipt",
         )?;
-    } else if ack.raw != c.published.raw {
+        ack.out
+    } else {
+        require(
+            ack.raw == packet.published.raw || ack.raw == packet.seen as u64,
+            "wrong raw receipt",
+        )?;
+        ack.raw
+    };
+    let mut c = capture.lock().unwrap();
+    // The PTY may have advanced (and evicted bytes) during IPC.
+    if ack.raw != c.published.raw {
         let birth = c.birth;
         require(
-            c.reader.is_none() && ack.raw == packet.seen as u64 && c.raw.release(birth, ack.raw),
-            "wrong raw receipt",
+            c.backlog.lost(birth) == 0 && c.backlog.release(birth, through),
+            "stale backlog receipt",
         )?;
     }
     c.published = ack;
@@ -183,10 +223,12 @@ pub fn transfer(
 pub struct Receiver {
     reader: Option<Decoder>,
     previous: Option<Point>,
-    // Only the short, transformed history, never the raw OSC.
-    history: Vec<u8>,
+    history: Sha256,
+    out: u64,
     resumed_from: u64,
     raw_transferred: usize,
+    cooked_transferred: usize,
+    exact: Option<bool>,
 }
 impl Receiver {
     pub fn receive(
@@ -207,8 +249,9 @@ impl Receiver {
         require(
             env.size <= LIMIT
                 && env.seen <= guide.end
-                && env.cache.is_some() == on_holder
-                && env.lost == 0,
+                && guide.end <= LIMIT
+                && guide.text <= TEXT_LIMIT
+                && env.cache.is_some() == on_holder,
             "inconsistent image sample",
         )?;
         if let Some(prior) = &self.previous {
@@ -218,34 +261,73 @@ impl Receiver {
             )?;
         } else {
             self.resumed_from = env.published.out;
-            self.history.clone_from(&env.published.tail);
+            // In this fixture the old host disappears just after image 1.
+            // Do not invent a missing prefix for any other crash point.
+            require(
+                env.published.tail.len() as u64 == env.published.out,
+                "missing initial history",
+            )?;
+            self.history.update(&env.published.tail);
+            self.out = env.published.out;
             if !on_holder {
                 self.reader = Some(Decoder::resume(*birth.as_bytes(), &env.published)?);
             }
         }
+        let cooked: Option<Point> = if on_holder { frame(s)? } else { None };
+        if env.lost != 0 {
+            require(env.size == 0, "payload across a gap")?;
+            let start = if on_holder {
+                env.published.out
+            } else {
+                env.published.raw
+            };
+            let end = start
+                .checked_add(env.lost)
+                .ok_or_else(|| io::Error::other("invalid gap"))?;
+            // Decline the transfer. The holder keeps draining and reporting
+            // the gap without advancing the published point.
+            write_frame(s, &None::<Point>)?;
+            let held = json!({"phase":"held","seen":env.seen,"raw_safe":env.published.raw,
+                "out":env.published.out,"resumed_from":self.resumed_from,"lost":env.lost,
+                "gap":[start,end],"unit":if on_holder {"converted"} else {"raw"},
+                "pending":env.pending,"raw_transferred":self.raw_transferred,
+                "cooked_transferred":self.cooked_transferred});
+            self.previous = Some(env.published);
+            return Ok(held);
+        }
+        let mut bytes = vec![0; env.size];
+        s.read_exact(&mut bytes)?;
         let (next, cache) = if let Some(reader) = &mut self.reader {
             require(
-                env.from.checked_add(env.size as u64) == Some(env.seen as u64),
+                env.from.checked_add(env.size as u64) == Some(env.seen as u64)
+                    && env.published.proof(env.from, &bytes) == env.proof,
                 "non-contiguous raw sample",
             )?;
-            let mut bytes = vec![0; env.size];
-            s.read_exact(&mut bytes)?;
             self.raw_transferred += bytes.len();
-            reader.feed(env.from, &bytes)?;
+            let converted = reader.feed(env.from, &bytes)?;
+            self.history.update(&converted);
+            self.out += converted.len() as u64;
             (reader.checkpoint(), cache(reader, env.origin, &guide))
         } else {
-            require(env.size == 0, "unexpected raw data")?;
-            (env.cooked, env.cache.unwrap())
+            require(env.from == env.published.out, "wrong converted offset")?;
+            if let Some(point) = &cooked {
+                point.verify_append(&env.published, &bytes, &env.proof)?;
+            } else {
+                require(bytes.is_empty(), "partial converted data")?;
+            }
+            self.history.update(&bytes);
+            self.out += bytes.len() as u64;
+            self.cooked_transferred += bytes.len();
+            (cooked, env.cache.unwrap())
         };
         let partial = next.is_none();
         let point = next.unwrap_or_else(|| env.published.clone());
-        self.history
-            .extend_from_slice(point.suffix(&env.published)?);
         require(
-            self.history.len() <= LIMIT && self.history.len() as u64 == point.out,
+            self.out <= LIMIT as u64
+                && (partial || (self.out == point.out && point.raw == env.seen as u64)),
             "image history discontinuity",
         )?;
-        write_frame(s, &point)?;
+        write_frame(s, &Some((&point, env.proof)))?;
         let phase = match env.seen {
             0 => "idle",
             n if n == guide.first && !partial => "first",
@@ -265,8 +347,16 @@ impl Receiver {
             reference(2),
             reference(3)
         );
-        let exact = self.history == expected.as_bytes();
-        let digest = format!("{:x}", Sha256::digest(&self.history));
+        let hash = self.history.clone().finalize();
+        if phase == "complete" && self.exact.is_none() {
+            self.exact = Some(
+                hash == Sha256::new()
+                    .chain_update(expected)
+                    .chain_update(super::picture_input::text(guide.text))
+                    .finalize(),
+            );
+        }
+        let digest = format!("{hash:x}");
         let extractor_pid = if on_holder {
             row["holder"]["pid"].clone()
         } else {
@@ -274,7 +364,8 @@ impl Receiver {
         };
         let receipt = json!({"phase":phase,"seen":env.seen,"raw_safe":point.raw,"out":point.out,
             "origin":env.origin,"last_id":point.last_id,"partial":partial,"cached":cache.count,
-            "pixels_ok":cache.valid,"missing_first":cache.missing_first,"exact":exact,"digest":digest,"lost":env.lost,"resumed_from":self.resumed_from,
+            "pixels_ok":cache.valid,"missing_first":cache.missing_first,"exact":self.exact,"digest":digest,"lost":env.lost,"resumed_from":self.resumed_from,
+            "pending":env.pending,"cooked_transferred":self.cooked_transferred,
             "raw_transferred":self.raw_transferred,"host_rss":os::resources()?.0,"extractor_pid":extractor_pid});
         self.previous = Some(point);
         Ok(receipt)
