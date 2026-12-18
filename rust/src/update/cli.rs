@@ -257,15 +257,27 @@ fn rollback(dir: &std::path::Path) -> Result<String, String> {
     if !bt_install::layout::product_path(&install, previous).is_file() {
         return Err("previous version is missing".into());
     }
-    let reading = store::read_store(&store::store_path(dir));
+    // A different install can use this store even when both of our
+    // install locks are free. Keep ownership through consent and swap.
+    let dir = crate::supervisor::data_dir(dir)?;
+    let writer = crate::supervisor::Writer::default();
+    writer.acquire(&dir)?;
+    crate::supervisor::check(&dir)?;
+    let reading = store::read_store(&store::store_path(&dir));
     if reading.failure.is_some() { return Err("cannot reliably count affected sessions".into()); }
     let affected = reading.bindings.values().filter(|b| b.profile_ref.is_some() || b.assignment != 0).count();
+    let mut deferred = None;
     let swapped = super::permit::manual_rollback(&install, &current, affected, |warning| {
         println!("{warning}");
         print!("Switch to slot {previous}? Type ROLLBACK to confirm: ");
         let mut line = String::new();
-        std::io::stdout().flush().is_ok() && std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "ROLLBACK"
+        if std::io::stdout().flush().is_err() || std::io::stdin().read_line(&mut line).is_err() || line.trim() != "ROLLBACK" {
+            return false;
+        }
+        deferred = crate::supervisor::check(&dir).err();
+        deferred.is_none()
     }).map_err(|e| e.to_string())?;
+    if let Some(why) = deferred { return Err(why); }
     swapped.map(|_| format!("selected slot {previous}")).ok_or_else(|| "rollback cancelled".into())
 }
 

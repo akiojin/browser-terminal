@@ -1197,3 +1197,36 @@ fn the_cleanup_leaves_a_later_process_with_a_seen_number_alone() {
     assert_eq!(world.who(), Who::Rust(pid), "this machine's product was ended by another machine's cleanup");
     assert!(product.is_running());
 }
+
+/// BT-007 FR-27: even an interrupted upgrade must not select a build that
+/// cannot account for possible holders, or stop the serving instance.
+#[test]
+fn supervisor_state_blocks_install_before_selection_or_stop() {
+    let (world, _, old_pid) = World::with_installed(OLDER);
+    let selection = selection::read(&world.install).unwrap();
+    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    for args in [&["--no-start"][..], &["--yes"][..]] {
+        let (code, said) = world.install(args, &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-committed")]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("supervisor"), "{said}");
+        assert_eq!(world.serving(), Some((OLDER.to_string(), old_pid)));
+        assert_eq!(selection::read(&world.install).unwrap(), selection);
+    }
+}
+
+/// A plan made before the interruption is no authority to stop Node now.
+#[test]
+fn supervisor_state_on_resume_leaves_node_and_the_store_untouched() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "planned")]);
+    assert_eq!(code, Some(97), "{said}");
+    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    let before = tree(&world.config_dir);
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "stopping-node")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("supervisor"), "{said}");
+    assert_eq!(tree(&world.config_dir), before);
+    world.assert_node_as_before(&registration);
+}

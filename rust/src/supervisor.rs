@@ -1,0 +1,163 @@
+//! The first rollout of PTY retention (BT-001 FR-16/17).
+//!
+//! Reserve `pty-supervisor/` in the data directory. A retaining writer must
+//! publish it BEFORE creating the first holder and keep it until all holders,
+//! their descendants and outstanding records have been accounted for. This
+//! version has no common protocol with any holder. Even an empty directory,
+//! a partial activation or an orphan record therefore defers the whole restore.
+//! Looking only at the store would miss unsaved seats and persistence-off runs.
+
+use crate::update::{journal, process::ProcessId};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const STATE: &str = "pty-supervisor";
+const LOCK: &str = "bt-writer.lock";
+const OWNER: &str = "bt-writer.json";
+
+/// Resolve once so an alias cannot redirect subsequent store operations
+/// away from the lock. A bare relative --config has an empty parent.
+pub fn data_dir(dir: &Path) -> Result<PathBuf, String> {
+    dir.join(".")
+        .canonicalize()
+        .map_err(|e| format!("cannot locate the data writer directory: {e}"))
+}
+
+/// Read-only, including during a trial. Only a positively absent state
+/// permits this version's legacy restore. Never follow or remove a link.
+pub fn check(dir: &Path) -> Result<(), String> {
+    let path = dir.join(STATE);
+    let reason = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && dir.is_dir() => return Ok(()),
+        Err(e) => format!("cannot check PTY supervisor state: {e}"),
+        Ok(_) => "this version cannot verify PTY supervisor state".to_owned(),
+    };
+    Err(format!(
+        "restore deferred: {reason} at {}. Use the version that enabled PTY retention to check the sessions and complete shutdown before retrying. Do not delete the records.",
+        path.display()
+    ))
+}
+
+/// A final, read-only restore result for this serving (BT-003 FR-10/86).
+/// Even an empty list can mean a hold: the store may be unavailable or
+/// omit seats. Discard the plan, including all history and lock material.
+#[derive(Default)]
+pub struct RestoreHold(OnceLock<Vec<serde_json::Value>>);
+
+impl RestoreHold {
+    pub fn record(&self, why: &str, reading: Option<&crate::store::StoreReading>) {
+        eprintln!("{why}");
+        self.0.get_or_init(|| {
+            reading
+                .into_iter()
+                .flat_map(|r| &r.plan.sessions)
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "user_name": s.user_name,
+                        "restore_pending": true,
+                        "alive": null,
+                    })
+                })
+                .collect()
+        });
+    }
+
+    pub fn sessions(&self) -> Option<&[serde_json::Value]> {
+        self.0.get().map(Vec::as_slice)
+    }
+}
+
+/// The resident owns this across tray Stop/Start and failed handovers.
+/// A trial can share the cell, but cannot fill it before Commit.
+#[derive(Default)]
+pub struct Writer {
+    held: OnceLock<(PathBuf, File)>,
+}
+
+impl Writer {
+    /// `dir` is the resolved store directory, independent of the configured
+    /// port, config file name, executable and install's host/trial locks.
+    /// Lock failure refuses startup. After success the caller must check
+    /// supervisor state separately, keeping ownership even during a hold.
+    pub fn acquire(&self, dir: &Path) -> Result<(), String> {
+        if let Some((held, _)) = self.held.get() {
+            if held != dir {
+                return Err(
+                    "restore deferred: the writer's data directory changed; quit and start again"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+
+        let path = dir.join(LOCK);
+        let failed =
+            |e: io::Error| format!("cannot take the data writer lock {}: {e}", path.display());
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let file = options.open(&path).map_err(failed)?;
+        if !file.metadata().map_err(failed)?.is_file() {
+            return Err(failed(io::Error::other("not a regular file")));
+        }
+        let description = dir.join(OWNER);
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(failed(e)),
+            Err(fs::TryLockError::WouldBlock) => {
+                let who = owner(&description)
+                    .ok()
+                    .flatten()
+                    .filter(ProcessId::is_running)
+                    .map_or_else(|| "unknown PID".into(), |id| format!("PID {}", id.pid));
+                return Err(format!(
+                    "another data writer ({who}) holds {}. Quit that instance explicitly before retrying.",
+                    path.display()
+                ));
+            }
+        }
+        // Windows prevents other processes from reading an exclusively
+        // locked file. Keep the advisory identity separate on both systems.
+        // An existing unrecognized file could even be a user's --config.
+        // A diagnostic failure must never decide ownership.
+        if owner(&description).is_ok() {
+            let identity =
+                serde_json::to_vec(&ProcessId::current()).expect("numeric process identity");
+            let _ = journal::write_atomically(&description, &identity);
+        }
+        self.held
+            .set((dir.to_owned(), file))
+            .map_err(|_| "the data writer was already acquired".to_owned())
+    }
+}
+
+/// Only for the message on contention. Stale metadata never grants access,
+/// prevents a restart or authorizes stopping another process.
+fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_file() || m.len() > 256 => {
+            return Err(io::Error::other("unrecognized writer description"))
+        }
+        Ok(_) => {}
+    }
+    let id = serde_json::from_reader(File::open(path)?.take(256))?;
+    Ok(Some(id))
+}

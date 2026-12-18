@@ -451,6 +451,12 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
             ));
         }
     }
+    // BT-007 FR-27. A fresh machine may have no data directory yet.
+    // Even --no-start can replace the selection for the next login.
+    let area = machine.config_dir();
+    if area.try_exists().map_err(|e| format!("cannot check the data directory: {e}"))? {
+        crate::supervisor::check(&area)?;
+    }
     // Who answers on the port is looked at only where something is to be
     // started. What answers and is not this install's product is never
     // ended, and what is said about it fits what it is (FR-20, FR-26).
@@ -671,6 +677,8 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
         // once it does.
         keep_store(dir, machine, "before-upgrade")?;
 
+        // A consent prompt and a backup may have taken time.
+        crate::supervisor::check(&machine.config_dir())?;
         fail_at("upgrade-commit")?;
         let committed = permit::commit(dir, &beside.record, beside.slot).map_err(|e| format!("{e}. The install is as it was."))?;
         say(format!("the selection record names slot {} now, and slot {} as the version before", committed.selection.confirmed(), beside.record.confirmed()));
@@ -691,6 +699,7 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
                 consent_to_restart(options, version, &sessions_served(machine)?)?;
                 keep_store(dir, machine, "before-upgrade")?;
             }
+            crate::supervisor::check(&machine.config_dir())?;
             stop_ours(process, version, machine)?;
             say(format!("version {version} is stopped and the port is free"));
             die_at("upgrade-stopped");
@@ -725,6 +734,9 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
 /// fixed entry and seen to answer. Returns what to say.
 fn take_back(dir: &Path, machine: &Machine, old: &str, former: Option<(Selection, Selection)>, was_serving: bool, why: String) -> String {
     let new = crate::update::build::version();
+    if let Err(blocked) = crate::supervisor::check(&machine.config_dir()) {
+        return format!("{why}. Rollback deferred. {blocked}");
+    }
     let back = match former {
         Some((committed, former)) => permit::restore(dir, &committed, &former).map(|_| ()),
         // (A run before this one replaced the record: its two entries
@@ -992,6 +1004,7 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
                     let reading = store::read_store(&store::store_path(&machine.config_dir()));
                     let sessions: Vec<String> = reading.plan.sessions.iter().map(|s| s.user_name.clone().unwrap_or_else(|| s.name.clone())).collect();
                     consent(options, &sessions)?;
+                    crate::supervisor::check(&machine.config_dir())?;
                     stop_node(dir, node, machine, record)?;
                 } else {
                     say("step 4: the Node version is not running; it stays stopped");
@@ -1121,6 +1134,9 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
             record
         }
     };
+    // Also on resume after Plan. Avoid recovery starting a legacy
+    // process against an area with unverified PTY holders.
+    crate::supervisor::check(&machine.config_dir())?;
     match steps(options, &node, machine, &mut record) {
         Ok(()) => {
             if let Some(copy) = &record.backup {
@@ -1138,7 +1154,10 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
             Ok(())
         }
         Err(SwitchError::InNodeSession) => Err(session::warning(&node.tree, true)),
-        Err(SwitchError::Failed(why)) => Err(format!("{why}\n{}", recover(&node, machine, &record))),
+        Err(SwitchError::Failed(why)) => {
+            crate::supervisor::check(&machine.config_dir())?;
+            Err(format!("{why}\n{}", recover(&node, machine, &record)))
+        }
     }
 }
 

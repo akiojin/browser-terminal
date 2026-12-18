@@ -82,6 +82,8 @@ pub struct AppState {
     /// Set once the restore at start has been executed. Sessions are not
     /// served before that.
     pub ready: Arc<AtomicBool>,
+    /// A completed hold serves only the page and its read-only list.
+    pub pending: Arc<crate::supervisor::RestoreHold>,
     pub audit: Option<AuditLog>,
     /// Where `POST /perf` appends; `None`: the route answers 500, as an
     /// unwritable file does.
@@ -161,7 +163,7 @@ impl Drop for OpenSocket {
 
 impl AppState {
     fn ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.ready.load(Ordering::Acquire) && self.pending.sessions().is_none()
     }
 
     fn on_trial(&self) -> bool {
@@ -546,6 +548,28 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             }
         }
         return updating();
+    }
+
+    // Never dispatch to the coordinator or updater during a hold. Keep
+    // the ordinary gate, page and version routes (and their auth rules).
+    if let Some(sessions) = state.pending.sessions() {
+        let page = method == Method::GET && matches!(path.as_str(), "/" | "/version");
+        let gate = method == Method::POST && path == crate::gate::GATE_ROUTE;
+        if !page && !gate {
+            if path.starts_with("/api/") && !state.cfg.api_enabled {
+                return empty(StatusCode::NOT_FOUND);
+            }
+            if !authed {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            if method == Method::GET && path == "/sessions" {
+                let mut response = not_stored(send_json(StatusCode::OK, &sessions));
+                // Also signal a hold with zero recoverable names.
+                response.headers_mut().insert("x-bt-restore-pending", header::HeaderValue::from_static("1"));
+                return response;
+            }
+            return not_ready();
+        }
     }
 
     // ---- Updates (BT-002 FR-11): the host is asked, the host does it ----
@@ -2228,6 +2252,7 @@ mod tests {
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
             resumable: Resumable::default(),
+            pending: Arc::default(),
             trial: None,
             update: None,
             config_path: None,
@@ -2352,6 +2377,7 @@ mod tests {
             backlog: BacklogDir::temporary(),
             sockets: Sockets::default(),
             resumable: Resumable::default(),
+            pending: Arc::default(),
             trial: None,
             update: None,
             config_path: Some(dir.join("config.toml")),

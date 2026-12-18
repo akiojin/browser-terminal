@@ -34,9 +34,9 @@
 //!
 //! The start, in order (BT-003 FR-7, FR-10, FR-20):
 //!
-//! 1. read the config and the session store — reading only: the restore is
-//!    planned, nothing is started, moved or written;
-//! 2. bind the listener (a start that cannot bind has changed nothing);
+//! 1. read the config and bind (a start that cannot bind leaves no lock);
+//! 2. claim the data directory, check for holders, then read the store.
+//!    A trial plans read-only and takes ownership only after Commit;
 //! 3. serve — sessions answer 503 for now;
 //! 4. execute the restore, once: move an unusable store aside, start the
 //!    shells, record the outcome in the audit log;
@@ -67,7 +67,7 @@ use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, Service
 use browser_terminal::update::resident::{HandoverRequest, UpdateHost, LAUNCHER_COMPAT};
 use browser_terminal::update::trial::{Candidate, Ending, TrialState};
 use browser_terminal::update::{build, handover, lock, now_ms, trial};
-use browser_terminal::{autostart, config, install, launcher_swap, pty, scrollback, store, tray};
+use browser_terminal::{autostart, config, install, launcher_swap, pty, scrollback, store, supervisor, tray};
 use bt_install::layout;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
@@ -353,6 +353,7 @@ fn reside(args: Args) {
 /// locks it holds there, and the tray. The server can stop and start
 /// again in between (the tray's Stop and Start).
 struct Resident {
+    writer: Arc<supervisor::Writer>,
     cfg_path: PathBuf,
     installed: Option<Installed>,
     /// `--trial`: the candidate this process starts as. Taken by the
@@ -444,6 +445,7 @@ fn enter(args: &Args) -> Resident {
     let install_dir = installed.as_ref().map(|installed| installed.dir.clone());
     let (tray, picks) = Service::new(cfg_path.clone(), install_dir, autostart::Place::for_this_build());
     Resident {
+        writer: Arc::default(),
         cfg_path,
         installed,
         started_as_candidate: candidate.is_some(),
@@ -558,21 +560,23 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         eprintln!("created config at {}", cfg_path.display());
     }
     let cfg = loaded.cfg;
+    // Keep the user's spelling for logs (including Windows short names).
+    // Lock and access the session data through the same resolved directory.
     let config_dir = loaded.dir;
+    let area = match supervisor::data_dir(&config_dir) {
+        Ok(dir) => dir,
+        Err(why) if again => {
+            eprintln!("not started: {why}");
+            return Served::Paused;
+        }
+        Err(why) => fail_on_trial(&why, &why),
+    };
     // (Issue #124) How long the stages of the first read take: asked for
     // by the environment, written to perf.log in the config directory.
     if stages::asked_for(std::env::var(stages::ENV).ok().as_deref()) {
         stages::enable(&config_dir);
     }
     stages::startup_at("config_loaded");
-
-    // Everything that can refuse the start happens BEFORE anything is
-    // changed: read the store and plan the restore (reading only), then
-    // bind. Only then are files moved and shells started — an exit from
-    // there on goes through `shutdown`.
-    let store_file = store::store_path(&config_dir);
-    let reading = cfg.persist_sessions.then(|| store::read_store(&store_file));
-    stages::startup_at("store_planned");
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     // A candidate is started the moment its predecessor has let go of the
@@ -591,15 +595,36 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     };
     let mut port_hold = Some(port_hold);
 
+    // Bind first so a refused bind still changes nothing. A different
+    // port can share this store: never use a plan read before ownership.
+    let writer = resident.writer.clone();
+    let checked = if on_trial { supervisor::check(&area) } else { writer.acquire(&area) };
+    if let Err(why) = checked {
+        if again {
+            eprintln!("not started: {why}");
+            return Served::Paused;
+        }
+        fail_on_trial(&why, &why);
+    }
+    // A trial must refuse an incompatible handover. An owner can instead
+    // show the hold, without ever giving a restore plan to the coordinator.
+    let pending = Arc::new(supervisor::RestoreHold::default());
+    let deferred = if on_trial { None } else { supervisor::check(&area).err() };
+    let store_file = store::store_path(&area);
+    let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
+    if let Some(why) = deferred {
+        pending.record(&why, reading.as_ref());
+    }
+    stages::startup_at("store_planned");
+
     // Where the output of a client that stopped reading waits (BT-006
     // FR-25). What a server that did not get to stop (a crash, a kill)
     // left there is removed: its connections are gone, nobody can ask for
-    // it. A running server's files — one started with another config file
-    // in this directory — are told apart by the lock it holds, and stay.
+    // it. A running older server's own backlog lock still protects its files.
     // Only after the bind — a start that is refused changes nothing. A
     // candidate on trial removes nothing: that waits for the commit.
     let backlog = BacklogDir::in_config_dir(&config_dir);
-    if !on_trial {
+    if !on_trial && pending.sessions().is_none() {
         backlog.remove_orphans();
     }
 
@@ -619,7 +644,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
     let coordinator = Coordinator::start(
         CoreConfig {
-            profiles_path: Some(config_dir.join("profiles.json")),
+            profiles_path: Some(area.join("profiles.json")),
             shell: pty::shell_command(cfg.shell.as_deref()),
             scrollback_cap: cfg.scrollback_bytes,
             machine: config::resolve_machine_label(&cfg),
@@ -697,9 +722,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let (coordinator, ready, backlog) = (coordinator.clone(), ready.clone(), backlog.clone());
         let (store_file, persist) = (store_file.clone(), cfg.persist_sessions);
         let trial_lock = trial_lock.clone();
+        let data_dir = area.clone();
+        let display_dir = config_dir.clone();
+        let writer = writer.clone();
+        let pending = pending.clone();
         tokio::spawn(async move {
             let trial_run = candidate.clone();
-            let ending = tokio::task::spawn_blocking(move || trial_run.run()).await;
+            let trial_dir = data_dir.clone();
+            let ending = tokio::task::spawn_blocking(move || trial_run.run(&trial_dir)).await;
             match ending {
                 Ok(Ending::Committed(committed)) => {
                     let (install_dir, run_id) = (candidate.install.clone(), candidate.order.run_id.clone());
@@ -721,11 +751,33 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     if let Ok(Some(host)) = lock::become_host(&install_dir) {
                         std::mem::forget(host);
                     }
+                    // Commit stands even when this process cannot serve.
+                    // Stay closed: no orphan fallback or empty final save.
+                    if !on_disk {
+                        let why = "committed but the selection could not be flushed; restore deferred";
+                        fail_on_trial(why, why);
+                    }
+                    writer.acquire(&data_dir).unwrap_or_else(|why| fail_on_trial(&why, &why));
                     build::die_at("candidate:before-restore");
+                    let deferred = supervisor::check(&data_dir).err();
                     // The predecessor is gone: what it saved last is what
                     // is restored. Exactly once.
-                    let reading = persist.then(|| store::read_store(&store_file));
-                    if coordinator.begin_restore(reading).await.is_ok() {
+                    let reading = persist.then(|| store::read_for_restore(&store_file, &display_dir));
+                    if let Some(why) = deferred {
+                        pending.record(&why, reading.as_ref());
+                        trial::log(&install_dir, &why);
+                        // End trial mode so the page can explain the hold.
+                        // Keep the session and update endpoints closed.
+                        state.open_service();
+                        drop(trial_lock.lock().unwrap().take());
+                        if let Ok(mut journal) = Journal::open(&install_dir, &stamp()) {
+                            let _ = journal.update(&run_id, now_ms(), |run| {
+                                run.phase = Phase::Closed;
+                                run.service_outcome = ServiceOutcome::Failed;
+                                run.detail = Some(why);
+                            });
+                        }
+                    } else if coordinator.begin_restore(reading).await.is_ok() {
                         backlog.remove_orphans();
                         ready.store(true, Ordering::Release);
                         state.open_service();
@@ -744,7 +796,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 }
             }
         });
-    } else {
+    } else if pending.sessions().is_none() {
         if !again {
             keep_house();
         }
@@ -761,6 +813,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 }
             }
         });
+    } else {
+        drop(reading);
     }
 
     let (handover_tx, mut handover_rx) = tokio::sync::mpsc::channel::<HandoverRequest>(1);
@@ -781,6 +835,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         ui: args.ui.clone().map(UiSource::File).unwrap_or_else(UiSource::default_for_build),
         version,
         ready,
+        pending: pending.clone(),
         audit: Some(audit),
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
         backlog: backlog.clone(),
@@ -800,14 +855,20 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         Arc::new(Serving { cfg: cfg.clone(), coordinator: coordinator.clone(), update: update_host.filter(|host| host.is_host) });
     let tray_task = tokio::spawn({
         let (tray, serving_now, ready, trial_state) = (resident.tray.clone(), serving_now.clone(), state.ready.clone(), trial_state.clone());
+        let pending = pending.clone();
         let icon_wanted = cfg.tray_enabled && !tray::switched_off();
         async move {
             while trial_state.as_ref().is_some_and(|trial| trial.on_trial()) {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
-            let can_update = serving_now.update.is_some();
-            tray.serving(can_update);
-            if let Some(host) = &serving_now.update {
+            let held = pending.sessions().is_some();
+            let can_update = !held && serving_now.update.is_some();
+            if held {
+                tray.restore_pending();
+            } else {
+                tray.serving(can_update);
+            }
+            if let Some(host) = serving_now.update.as_ref().filter(|_| can_update) {
                 // With or without the icon: what the item says is also
                 // what a pick is answered with. An update that is
                 // announced — by a pick or by the command line — is
@@ -926,23 +987,40 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // shell for every tab again, and the outcome on record.
                 eprintln!("update: not applied: {why}");
                 resident.tray.not_applied();
+                // We kept the writer lock throughout the failed handover.
+                // Recheck before update_resume can restart any shell.
+                writer.acquire(&area).unwrap_or_else(|why| fail(why));
+                let deferred = supervisor::check(&area).err();
+                if let Some(reason) = &deferred {
+                    let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
+                    pending.record(reason, reading.as_ref());
+                    resident.tray.restore_pending();
+                }
                 let (listener, hold) =
                     bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
                 port_hold = Some(hold);
                 serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
-                coordinator.update_resume().await;
+                if deferred.is_none() {
+                    coordinator.update_resume().await;
+                    println!("update: service resumed as v{version}");
+                }
                 let (install_dir, run_id) = (installed.dir.clone(), request.run_id);
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(mut journal) = Journal::open(&install_dir, &stamp()) {
                         let _ = journal.update(&run_id, now_ms(), |run| {
                             run.phase = Phase::Closed;
-                            run.service_outcome = ServiceOutcome::Running;
-                            run.recovery_outcome = RecoveryOutcome::Recovered;
+                            if let Some(reason) = deferred {
+                                run.service_outcome = ServiceOutcome::Failed;
+                                run.recovery_outcome = RecoveryOutcome::Failed;
+                                run.detail = Some(format!("{why}\n{reason}"));
+                            } else {
+                                run.service_outcome = ServiceOutcome::Running;
+                                run.recovery_outcome = RecoveryOutcome::Recovered;
+                            }
                         });
                     }
                 })
                 .await;
-                println!("update: service resumed as v{version}");
             }
         }
     };
@@ -996,6 +1074,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // The orphan rule (FR-31): nobody serves. The trial is
                 // over — the lock and the port are given back — and the
                 // confirmed version is started and waited for.
+                // Never send an unverified data directory back to an
+                // older binary which might not recognize retention.
+                if let Err(why) = supervisor::check(&area) {
+                    trial::log(&installed.dir, &format!("return deferred: {why}"));
+                    return Served::Exit(1);
+                }
                 drop(trial_lock.lock().unwrap().take());
                 let outcome = match trial::return_to_confirmed(&installed.dir, &candidate_args, &address, &cfg.token) {
                     Ok(pid) => format!("the confirmed version answers again (pid {pid})"),

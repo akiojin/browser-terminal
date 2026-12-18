@@ -241,7 +241,7 @@ impl Candidate {
 
     /// From serving on trial to the commit — or to giving up. Blocks; run
     /// it on a thread of its own.
-    pub fn run(&self) -> Ending {
+    pub fn run(&self, data_dir: &Path) -> Ending {
         let pause = Duration::from_millis(50);
         let gave_up = |why: String, predecessor_gone: bool| Ending::GaveUp { why, predecessor_gone };
 
@@ -287,6 +287,13 @@ impl Candidate {
             std::thread::sleep(pause);
         }
         build::die_at("candidate:before-commit");
+
+        // Ready was a read-only snapshot. A different writer can have
+        // activated retention since then. Do not commit an incompatible
+        // candidate (FR-46/47), or acquire the data lock on trial.
+        if let Err(why) = crate::supervisor::check(data_dir) {
+            return gave_up(why, true);
+        }
 
         // Commit (FR-28): the selection record, compared and replaced.
         let expected = match selection::parse(permit.expected_selection.as_bytes()) {
@@ -366,13 +373,13 @@ mod tests {
         let candidate = candidate(&install, gone());
         permit::issue(&install.0, &permit_for(&candidate, &before)).unwrap();
         let started = Instant::now();
-        let Ending::Committed(committed) = candidate.run() else { panic!() };
+        let Ending::Committed(committed) = candidate.run(&install.0) else { panic!() };
         // Not before it has lived on for the confirmation time.
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert_eq!(committed.selection, before.committed(Slot::C).unwrap());
         assert_eq!(selection_of(&install), committed.selection);
         // The permit was used up.
-        assert!(matches!(candidate.run(), Ending::GaveUp { predecessor_gone: true, .. }));
+        assert!(matches!(candidate.run(&install.0), Ending::GaveUp { predecessor_gone: true, .. }));
     }
 
     /// AC-5, FR-31: no permit and the predecessor is gone — nothing is
@@ -381,7 +388,7 @@ mod tests {
     fn a_predecessor_that_died_without_a_permit_is_not_succeeded() {
         let install = Install::new();
         let before = selection_of(&install);
-        match candidate(&install, gone()).run() {
+        match candidate(&install, gone()).run(&install.0) {
             Ending::GaveUp { why, predecessor_gone: true } => assert!(why.contains("without a handover permit"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -395,14 +402,14 @@ mod tests {
         // Without a permit: the candidate waits, then gives up; the
         // predecessor is still there, so there is nothing to bring back.
         let alive = ProcessId::current();
-        match candidate(&install, alive).run() {
+        match candidate(&install, alive).run(&install.0) {
             Ending::GaveUp { why, predecessor_gone: false } => assert!(why.contains("no handover permit"), "{why}"),
             other => panic!("{other:?}"),
         }
         // With a permit, but the predecessor does not leave: not confirmed.
         let candidate = candidate(&install, alive);
         permit::issue(&install.0, &permit_for(&candidate, &before)).unwrap();
-        match candidate.run() {
+        match candidate.run(&install.0) {
             Ending::GaveUp { why, predecessor_gone: false } => assert!(why.contains("the predecessor is still running"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -418,7 +425,7 @@ mod tests {
         permit::issue(&install.0, &permit_for(&candidate, &before)).unwrap();
         // Somebody rolls back in between.
         let changed = permit::roll_back(&install.0).unwrap().unwrap().selection;
-        match candidate.run() {
+        match candidate.run(&install.0) {
             Ending::GaveUp { why, .. } => assert!(why.contains("nothing was committed"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -436,7 +443,7 @@ mod tests {
         let expired = Permit { expires_at_ms: now_ms() - 1, ..permit_for(&candidate, &before) };
         for (permit, text) in [(other_process, "another process"), (expired, "expired")] {
             permit::issue(&install.0, &permit).unwrap();
-            match candidate.run() {
+            match candidate.run(&install.0) {
                 Ending::GaveUp { why, .. } => assert!(why.contains(text), "{why}"),
                 other => panic!("{other:?}"),
             }

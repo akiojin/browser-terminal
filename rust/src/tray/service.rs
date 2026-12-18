@@ -132,7 +132,7 @@ impl Service {
     /// [`Service::applying`].)
     pub fn announced(&self, notice: Option<&resident::Notice>) {
         self.change(|state| match (notice, &state.update) {
-            (Some(_), Update::Unavailable) => {}
+            (Some(_), Update::Unavailable | Update::RestorePending) => {}
             (Some(notice), _) => state.update = Update::Announced { version: notice.version.clone(), seconds: notice.seconds },
             (None, Update::Announced { version, .. }) => state.update = Update::Available(version.clone()),
             (None, _) => {}
@@ -188,6 +188,16 @@ impl Service {
         self.change(|state| {
             state.serving = true;
             state.update = if can_update { Update::UpToDate } else { Update::Unavailable };
+        });
+    }
+
+    /// Keep Open, Stop and Quit available while explaining why sessions
+    /// cannot be used. An update check must not overwrite the reason.
+    pub fn restore_pending(&self) {
+        self.read_settings();
+        self.change(|state| {
+            state.serving = true;
+            state.update = Update::RestorePending;
         });
     }
 
@@ -336,7 +346,7 @@ impl Service {
                         self.check(serving, Asked::ByUser).await;
                         Ok(())
                     }
-                    Update::Unavailable | Update::Checking | Update::Applying(_) => Ok(()),
+                    Update::Unavailable | Update::RestorePending | Update::Checking | Update::Applying(_) => Ok(()),
                 },
                 None => Ok(()),
             },
