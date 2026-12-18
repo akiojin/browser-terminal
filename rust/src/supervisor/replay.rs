@@ -383,6 +383,33 @@ mod tests {
     }
 
     #[test]
+    fn verified_transfer_covers_the_bytes_before_the_verification_tail() {
+        let birth = [8; 16];
+        for size in [TAIL - 1, TAIL, TAIL + 1, 3 * TAIL] {
+            let mut decoder = Decoder::new(birth, 1 << 42);
+            decoder.feed(0, b"anchor").unwrap();
+            let before = decoder.checkpoint().unwrap();
+            let mut bytes = vec![0xff; size];
+            decoder.feed(before.raw, &bytes).unwrap();
+            let after = decoder.checkpoint().unwrap();
+            let proof = before.proof(before.out, &bytes);
+            after.verify_append(&before, &bytes, &proof).unwrap();
+            assert!(after.verify_append(&before, &bytes[1..], &proof).is_err());
+            let wrong = before.proof(before.out + 1, &bytes);
+            assert!(after.verify_append(&before, &bytes, &wrong).is_err());
+            bytes[0] ^= 1;
+            assert!(after.verify_append(&before, &bytes, &proof).is_err());
+            bytes[size - 1] ^= 1;
+            let bad_tail = before.proof(before.out, &bytes);
+            assert!(after.verify_append(&before, &bytes, &bad_tail).is_err());
+            let frame = serde_json::to_vec(&after).unwrap();
+            assert!(frame.len() < 128 * 1024);
+            let copy: Point = serde_json::from_slice(&frame).unwrap();
+            assert!(copy.suffix(&after).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn a_missing_overlap_or_partial_escape_cannot_be_a_resume_point() {
         let mut d = Decoder::new([9; 16], 1 << 42);
         d.feed(0, b"x").unwrap();
