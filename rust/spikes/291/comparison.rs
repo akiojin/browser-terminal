@@ -432,23 +432,9 @@ fn close_one(blocked: bool) {
 // even been launched yet. Both samples must come from the existing PTYs.
 fn while_absent(lab: &Lab, rows: &[Value]) {
     assert!(!identity(&rows[0]["host"]).is_running());
-    let sample = |turn: usize| {
-        fs::write(lab.dir.join(format!("sample-{turn}")), []).unwrap();
-        let mut out = Vec::new();
-        for i in 0..lab.count() {
-            let name = format!("away-{turn}-{i}.json");
-            wait_for(
-                "output evidence in the host's absence",
-                Duration::from_secs(5),
-                || lab.read(&name).is_some(),
-            );
-            out.push(lab.read(&name).unwrap());
-        }
-        out
-    };
-    let first = sample(1);
+    let first = away_sample(lab, 1);
     std::thread::sleep(Duration::from_millis(700));
-    let second = sample(2);
+    let second = away_sample(lab, 2);
     check_progress(&first, &second);
     println!("BT291_AWAY {}", json!({"first":first,"second":second}));
     assert!(lab.world.who().is_none());
@@ -601,4 +587,56 @@ fn comparison_external_job_and_process_tree() {
             json!({"by_seat":by_seat,"external_job":true,"ambient":host["ambient"],"tree":true})
         );
     }
+}
+
+#[test]
+fn comparison_stop_start_and_quit_while_stopped() {
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "host");
+        let mut host = lab.launch();
+        let pid = lab.world.wait_serving(OLD);
+        let before = lab.sample(pid, 0);
+        lab.world.pick("stop");
+        lab.world.wait_nobody_answers();
+        assert!(!lab.dir.join("quit").exists());
+        let mid = away_sample(&lab, 1);
+        std::thread::sleep(Duration::from_millis(700));
+        check_progress(&mid, &away_sample(&lab, 2));
+        lab.world.pick("start");
+        assert_eq!(lab.world.wait_serving(OLD), pid);
+        check_progress(&before, &lab.sample(pid, 0));
+        lab.world.pick("stop");
+        lab.world.wait_nobody_answers();
+        lab.world.pick("quit");
+        assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+        wait_for(
+            "Quit from the paused tray to release every PTY",
+            Duration::from_secs(12),
+            || stopped(&before),
+        );
+        for i in 0..lab.count() {
+            let end = lab.read(&format!("ended-{i}.json")).unwrap();
+            assert_eq!(end["reason"], "quit");
+            assert_eq!(end["drained"], true);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "picture_test.rs"]
+mod picture_test;
+
+fn away_sample(lab: &Lab, turn: usize) -> Vec<Value> {
+    fs::write(lab.dir.join(format!("sample-{turn}")), []).unwrap();
+    let mut out = Vec::new();
+    for i in 0..lab.count() {
+        let name = format!("away-{turn}-{i}.json");
+        wait_for(
+            "output evidence in the host's absence",
+            Duration::from_secs(5),
+            || lab.read(&name).is_some(),
+        );
+        out.push(lab.read(&name).unwrap());
+    }
+    out
 }

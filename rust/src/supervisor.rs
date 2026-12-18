@@ -161,3 +161,8 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
     let id = serde_json::from_reader(File::open(path)?.take(256))?;
     Ok(Some(id))
 }
+
+// BT-003 FR-87..89. Exercise the retention primitives without authorizing
+// the product to adopt a seat before the rollout gates have been met.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub mod replay;
