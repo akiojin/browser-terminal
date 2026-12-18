@@ -154,10 +154,12 @@ impl Seat {
         let birth = Uuid::new_v4();
         let mut vars = vec![];
         let probe = dir.join("probe-images").is_file();
-        let wire = (_first && dir.join("probe-wire").is_file()).then(|| {
-            vars.push(("BT_COMPARISON_WIRE".into(), "1".into()));
-            Arc::new(Mutex::new(wire::Capture::new(images)))
-        });
+        let wire = (_first && dir.join("probe-wire").is_file())
+            .then(|| {
+                vars.push(("BT_COMPARISON_WIRE".into(), "1".into()));
+                wire::Capture::new(dir, images).map(|c| Arc::new(Mutex::new(c)))
+            })
+            .transpose()?;
         #[cfg(target_os = "macos")]
         let meter = pressure.map(|(area, index)| {
             vars.push(("BT_COMPARISON_PRESSURE".to_owned(), index.to_string()));
@@ -313,6 +315,7 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
     )?;
     #[cfg(target_os = "macos")]
     let mut offset = None;
+    let mut wire_offset = 0;
     loop {
         let (rss, handles) = os::resources()?;
         let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
@@ -322,8 +325,9 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             "seats":rows,"image_replay":plan.images=="holder"}),
         )?;
         if let Some(w) = &seats[0].wire {
-            let packet = w.lock().unwrap().packet();
+            let (packet, bytes) = w.lock().unwrap().packet(&mut wire_offset);
             write_frame(s, &packet)?;
+            s.write_all(&bytes)?;
         }
         #[cfg(target_os = "macos")]
         if let Some(c) = &seats[0].capture {

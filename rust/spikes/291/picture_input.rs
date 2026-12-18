@@ -57,6 +57,7 @@ pub fn input() -> (Guide, [Vec<u8>; 3]) {
 
 // Keep image 2 interrupted. The lost mode change must not be inferred
 // from the later redraw. Leave enough text to exceed the verification tail.
+#[cfg(target_os = "macos")]
 pub fn cut_input() -> (Guide, [Vec<u8>; 3]) {
     let (mut guide, mut parts) = input();
     let rest = &mut parts[2];

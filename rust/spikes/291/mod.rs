@@ -10,7 +10,6 @@ mod os;
 mod os;
 #[cfg(target_os = "macos")]
 mod picture;
-#[cfg(target_os = "macos")]
 mod picture_input;
 #[cfg(target_os = "macos")]
 mod pressure;
@@ -40,7 +39,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PROTOCOL: u32 = 4;
+const PROTOCOL: u32 = 5;
 const RUN: &str = "BT_DEBUG_SUPERVISOR_RUN";
 const HOLDER: &str = "--comparison-holder";
 const PROBE: &str = "--comparison-capabilities";

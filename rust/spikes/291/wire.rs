@@ -3,6 +3,18 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+fn workload(dir: &Path) -> io::Result<Option<usize>> {
+    let path = dir.join("probe-large");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let n = fs::read_to_string(path)?
+        .parse::<usize>()
+        .map_err(io::Error::other)?;
+    require(n <= 9 * 1024 * 1024, "oversized text probe")?;
+    Ok(Some(n))
+}
+
 fn sample() -> (Vec<u8>, Vec<u8>) {
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, 1, 1);
@@ -35,12 +47,23 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
             }
         }
     }
-    let (_, osc) = sample();
-    let (left, right) = osc.split_at(osc.len() / 2);
+    let text = workload(Path::new("."))?;
+    let [first, left, right] = if text.is_some() {
+        picture_input::input().1
+    } else {
+        let (_, mut osc) = sample();
+        let right = osc.split_off(osc.len() / 2);
+        [vec![], osc, right]
+    };
     out.write_all(b"~L")?;
     out.flush()?;
     thread::sleep(Duration::from_millis(150));
-    out.write_all(left)?;
+    if !first.is_empty() {
+        out.write_all(&first)?;
+        out.flush()?;
+        thread::sleep(Duration::from_millis(250));
+    }
+    out.write_all(&left)?;
     out.flush()?;
     fs::write("wire-half", [])?;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -48,7 +71,12 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
         require(Instant::now() < deadline, "wire timeout")?;
         thread::sleep(Duration::from_millis(20));
     }
-    out.write_all(right)?;
+    out.write_all(&right)?;
+    if let Some(len) = text {
+        out.write_all(&picture_input::text(len))?;
+        out.flush()?;
+        thread::sleep(Duration::from_millis(250));
+    }
     out.write_all(b"R~")?;
     out.flush()
 }
@@ -58,18 +86,48 @@ pub struct Extractor {
     images: Images,
     converted: Vec<u8>,
     consumed: usize,
+    raw: Vec<u8>,
+    last: Option<(usize, Value)>,
 }
 impl Extractor {
-    fn observe(&mut self, bytes: &[u8]) -> Value {
-        let (png, osc) = sample();
+    fn observe(&mut self, bytes: &[u8], text: Option<usize>) -> Value {
+        if let Some((n, last)) = &self.last {
+            if *n == bytes.len() {
+                return last.clone();
+            }
+        }
         self.feed(bytes);
         let marker = b"\x1b]7373;bt;image;";
-        json!({"extractor":std::process::id(),"size":bytes.len(),
+        let refs = self
+            .converted
+            .windows(marker.len())
+            .filter(|w| *w == marker)
+            .count();
+        let result = if let Some(n) = text {
+            let (guide, parts) = picture_input::input();
+            let expected = parts.concat();
+            let pixels = guide.hashes.iter().enumerate().all(|(i, hash)| {
+                self.images
+                    .get(i as u64 + 1)
+                    .is_some_and(|img| format!("{:x}", Sha256::digest(&*img.bytes)) == *hash)
+            });
+            let exact = bytes.starts_with(&expected);
+            json!({"extractor":std::process::id(),"size":bytes.len(),"large":true,
+                "prefix": bytes==&expected[..guide.half], "first":bytes==&expected[..guide.first],
+                "images_intact":exact,"intact":exact && bytes[guide.end..]==picture_input::text(n),
+                "pixels":pixels,"references":refs,"converted":self.converted.len(),
+                "duplicate":self.images.get(4).is_some()})
+        } else {
+            let (png, osc) = sample();
+            json!({"extractor":std::process::id(),"size":bytes.len(),
             "osc_prefix":bytes.windows(7).any(|w| w==b"\x1b]1337;"),
             "intact":bytes.windows(osc.len()).any(|w|w==osc),
             "pixels":self.images.get(1).is_some_and(|i|*i.bytes==png),
-            "references":self.converted.windows(marker.len()).filter(|w|*w==marker).count(),
+            "references":refs,
             "duplicate":self.images.get(2).is_some()})
+        };
+        self.last = Some((bytes.len(), result.clone()));
+        result
     }
     fn feed(&mut self, bytes: &[u8]) {
         self.converted
@@ -80,8 +138,14 @@ impl Extractor {
         let packet: Packet = frame(s)?;
         let mut result = match packet.payload {
             Payload::Result(row) if on_holder => row,
-            Payload::Raw(data) if !on_holder && (self.consumed..=LIMIT).contains(&data.len()) => {
-                self.observe(&data)
+            Payload::Raw(len) if !on_holder && len <= LIMIT - self.raw.len() => {
+                let mut data = std::mem::take(&mut self.raw);
+                let start = data.len();
+                data.resize(start + len, 0);
+                s.read_exact(&mut data[start..])?;
+                let result = self.observe(&data, packet.text);
+                self.raw = data;
+                result
             }
             _ => return Err(io::Error::other("invalid image probe")),
         };
@@ -92,38 +156,44 @@ impl Extractor {
 }
 
 // Distinct control frame. Raw bytes are never part of a link record.
-const LIMIT: usize = 8192;
+// Bounded measuring instrument, independent of the replay FIFO. Send
+// only actual new PTY bytes outside the bounded metadata frame.
+const LIMIT: usize = 12 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 enum Payload {
-    Raw(Vec<u8>),
+    Raw(usize),
     Result(Value),
 }
 #[derive(Serialize, Deserialize)]
 pub struct Packet {
+    text: Option<usize>,
     started: bool,
     complete: bool,
     payload: Payload,
 }
 
 pub struct Capture {
+    text: Option<usize>,
     data: Vec<u8>,
     start: Option<usize>,
     pub complete: bool,
     extractor: Option<Extractor>,
 }
 impl Capture {
-    pub fn new(on_holder: bool) -> Self {
-        Self {
+    pub fn new(dir: &Path, on_holder: bool) -> io::Result<Self> {
+        Ok(Self {
+            text: workload(dir)?,
             data: vec![],
             start: None,
             complete: false,
             extractor: on_holder.then(Extractor::default),
-        }
+        })
     }
     pub fn push(&mut self, bytes: &[u8]) {
         if self.complete {
             return;
         }
+        let previous = self.data.len().saturating_sub(1);
         self.data
             .extend_from_slice(&bytes[..bytes.len().min(LIMIT - self.data.len())]);
         if self.start.is_none() {
@@ -134,8 +204,9 @@ impl Capture {
             }
         }
         let start = self.start.unwrap();
-        if let Some(end) = self.data[start..].windows(2).position(|w| w == b"R~") {
-            self.data.truncate(start + end);
+        let scan = previous.max(start);
+        if let Some(end) = self.data[scan..].windows(2).position(|w| w == b"R~") {
+            self.data.truncate(scan + end);
             self.complete = true;
         }
         let end = self.end_index();
@@ -152,18 +223,26 @@ impl Capture {
             self.data.len()
         }
     }
-    pub fn packet(&mut self) -> Packet {
+    pub fn packet(&mut self, offset: &mut usize) -> (Packet, Vec<u8>) {
         let start = self.start.unwrap_or(self.data.len());
         let end = self.end_index();
         let data = &self.data[start..end];
-        let payload = match &mut self.extractor {
-            Some(observer) => Payload::Result(observer.observe(data)),
-            None => Payload::Raw(data.to_vec()),
+        let (payload, bytes) = match &mut self.extractor {
+            Some(observer) => (Payload::Result(observer.observe(data, self.text)), vec![]),
+            None => {
+                let part = data[*offset..].to_vec();
+                *offset = data.len();
+                (Payload::Raw(part.len()), part)
+            }
         };
-        Packet {
-            started: self.start.is_some(),
-            complete: self.complete,
-            payload,
-        }
+        (
+            Packet {
+                text: self.text,
+                started: self.start.is_some(),
+                complete: self.complete,
+                payload,
+            },
+            bytes,
+        )
     }
 }
