@@ -34,6 +34,26 @@ SPEC と実装が食い違う場合は、どちらが正しいかを Issue で�
 | BT-010 | セッションロック | 持ち主、操作キー、保護対象、引き継ぎ、監査、対象の固定 |
 | BT-011 | セッションプロファイル | 定義と秘密値、起動時の割当、入力照合、再起動と更新、ウィンドウ別の絞り込み |
 
+## PTY を本体から分離する場合の読み方（Issue #291）
+
+[設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+[オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）に基づき、Windows と macOS の Rust 版を対象に
+次の 4 点を確定した。保持側は PTY とその入出力を持つプロセス、本体はブラウザーや
+API の要求を受ける bt を指す。席の ID はシェルを起動し直しても変わらないため、
+同じ作業の継続は PTY の起動番号も照合して判定する。
+
+| 項目 | 確定内容 | 参照先 |
+|---|---|---|
+| 本体不在中の作業継続 | 同じログイン中は本体の不在時間を理由に作業を止めない。本体を起動せずに席の一覧と停止を使える | [BT-005](BT-005-tray-and-autostart.md) FR-19・22、[BT-006](BT-006-config-and-compatibility.md) FR-30 |
+| トレイの Stop | 接続受付だけを止め、稼働席数と作業が続くことを表示する。Quit、Ctrl+C、Ctrl+Break、SIGTERM、SIGHUP、前面起動した端末の窓を閉じる操作、ログアウト、OS 終了では全終了する | [BT-005](BT-005-tray-and-autostart.md) FR-19〜21 |
+| `src/ui.html` の自動再接続 | 予告なしの切断から時間上限なしで同じ席の同じ起動にだけ戻る。切断中・復帰直後に終了した場合は別席を自動選択しない | [BT-009](BT-009-rendering.md) FR-50〜52 |
+| 保持の自動有効化 | 条件が揃えば自動で有効にする。利用者の明示設定は不要。有効化時に本体不在中も作業が続くことを示す | [BT-001](BT-001-launcher-and-startup.md) FR-16、[BT-005](BT-005-tray-and-autostart.md) FR-19、[BT-006](BT-006-config-and-compatibility.md) FR-1 |
+
+[BT-001](BT-001-launcher-and-startup.md) FR-16〜17 の有効化前の検査と二重起動防止は、
+保持側を認識できる版から適用する。保持を使わない席の復元は従来どおりとする。
+構成、画像の抽出場所、出力保持の製品上限、提供範囲は
+[BT-008](BT-008-conformance-and-verification.md) FR-17〜21 の実測を経て決める。
+
 ## 出典
 
 - 設計書 v0.2（2026-12-04 本人承認）。設計者議論（Claude／ChatGPT／Claude Code／Codex／
