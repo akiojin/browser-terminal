@@ -395,3 +395,6 @@ fn absent_output(by_seat: bool, extract: &str, text: usize, limit: usize) {
         stopped(&before)
     });
 }
+
+#[path = "cut_test.rs"]
+mod cut_test;
