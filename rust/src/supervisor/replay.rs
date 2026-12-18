@@ -461,6 +461,44 @@ mod tests {
     }
 
     #[test]
+    fn loss_reports_evicted_and_unusable_bytes_once_even_across_reads() {
+        let id = [7; 16];
+        for (prefix, fragment) in [
+            (&b"\x1b]1337;File=inline=1:abc"[..], &b"DEF\x1b\\"[..]),
+            (b"\x1b]7373;bt;image;2", b"2;256;256\x07"),
+            (b"\x1b[38;5;", b"45m"),
+            (&"彩".as_bytes()[..1], &"彩".as_bytes()[1..]),
+            (b"hello ", b""),
+        ] {
+            let mut m = Memory::with_limits(fragment.len() + 4, 128);
+            let data = [prefix, fragment, b"safe"].concat();
+            m.push(id, &data);
+            let loss = m.loss(id, 0).unwrap().unwrap();
+            assert_eq!(loss.evicted_to, prefix.len() as u64);
+            assert_eq!(loss.resume, (prefix.len() + fragment.len()) as u64);
+            assert_eq!(m.read(id, loss.resume, 100).unwrap(), b"safe");
+            m.push(id, b"x");
+            assert!(!m.accept(id, Some(loss), data.len() as u64));
+            let fresh = m.loss(id, 0).unwrap().unwrap();
+            assert!(m.accept(id, Some(fresh), data.len() as u64));
+            assert_eq!(m.read(id, data.len() as u64, 10).unwrap(), b"x");
+            assert_eq!(m.loss(id, data.len() as u64).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn incomplete_control_waits_for_a_proven_boundary_without_dropping_new_output() {
+        let mut m = Memory::with_limits(8, 8);
+        let seat = [1; 16];
+        m.push(seat, b"\x1b]0;a");
+        m.push(seat, b"bcdefgh\x1b");
+        assert!(m.loss(seat, 0).is_err());
+        m.push(seat, b"\\ok");
+        let loss = m.loss(seat, 0).unwrap().unwrap();
+        assert_eq!(m.read(seat, loss.resume, 10).unwrap(), b"ok");
+    }
+
+    #[test]
     fn a_missing_overlap_or_partial_escape_cannot_be_a_resume_point() {
         let mut d = Decoder::new([9; 16], 1 << 42);
         d.feed(0, b"x").unwrap();

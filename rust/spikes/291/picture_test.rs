@@ -246,7 +246,7 @@ fn comparison_wrong_picture_position_holds() {
 #[test]
 fn comparison_absent_output() {
     const SEAT: usize = 8 * 1024 * 1024;
-    for text in [64 * 1024 + 1, SEAT - 4096, SEAT + 65537] {
+    for text in [SEAT - 4096, 64 * 1024 + 1, SEAT + 65537] {
         for by_seat in [true, false] {
             for extract in ["host", "holder"] {
                 absent_output(by_seat, extract, text, SEAT);
@@ -309,11 +309,11 @@ fn absent_output(by_seat: bool, extract: &str, text: usize, limit: usize) {
         suffix.len() + text
     };
     let lost = advanced.saturating_sub(limit);
-    let phase = if lost == 0 { "complete" } else { "held" };
+    let phase = if lost == 0 { "complete" } else { "recovered" };
     let end = picture(&lab, new_pid, phase);
     let p = &end["picture"];
     assert_eq!(p["seen"], guide.end);
-    assert_eq!(p["lost"], lost);
+    assert_eq!(p["evicted"], lost);
     assert_eq!(p["resumed_from"], prefix.len());
     assert_eq!(away["pending"], advanced.min(limit));
     assert_eq!(away["lost"], lost);
@@ -334,12 +334,26 @@ fn absent_output(by_seat: bool, extract: &str, text: usize, limit: usize) {
         assert_eq!(p["raw_transferred"], if raw { advanced } else { 0 });
         assert_eq!(p["cooked_transferred"], if raw { 0 } else { advanced });
     } else {
-        assert_eq!(p["gap"], json!([start, start + lost]));
+        // The retained raw tail can begin inside image 3. Its remaining
+        // base64 and terminator must not be rendered as terminal text.
+        let kept_text = text.min(limit);
+        let safe = if text < limit { 5 + text } else { kept_text };
+        let skipped = limit - safe;
+        let mut expected = Sha256::new().chain_update(&prefix);
+        if text < limit {
+            expected.update(b"after");
+        }
+        expected.update(&picture_input::text(text)[text - kept_text..]);
+        assert_eq!(p["digest"], format!("{:x}", expected.finalize()));
+        assert_eq!(p["gap"], json!([start, start + lost + skipped]));
+        assert_eq!(p["lost"], lost + skipped);
+        assert_eq!(p["skipped"], skipped);
+        assert_eq!(p["notices"], 1);
+        assert_eq!(p["input_hold"], "unproven terminal state after output loss");
         assert_eq!(p["unit"], if raw { "raw" } else { "converted" });
-        assert_eq!(p["raw_safe"], guide.first);
-        assert_eq!(p["out"], prefix.len());
-        assert_eq!(p["raw_transferred"], 0);
-        assert_eq!(p["cooked_transferred"], 0);
+        assert_eq!(p["raw_safe"], guide.end);
+        assert_eq!(p["raw_transferred"], if raw { safe } else { 0 });
+        assert_eq!(p["cooked_transferred"], if raw { 0 } else { safe });
     }
     // Observe the NEXT packet, after the holder received the decision.
     wait_for(
@@ -349,7 +363,7 @@ fn absent_output(by_seat: bool, extract: &str, text: usize, limit: usize) {
             lab.read("link-0.json").is_some_and(|v| {
                 v["host"]["pid"] == new_pid
                     && v["seats"][0]["seq"].as_u64() > end["seats"][0]["seq"].as_u64()
-                    && v["picture"]["pending"] == if lost == 0 { 0 } else { limit }
+                    && v["picture"]["pending"] == 0
             })
         },
     );
@@ -371,7 +385,7 @@ fn absent_output(by_seat: bool, extract: &str, text: usize, limit: usize) {
     println!(
         "BT291_BACKLOG {}",
         json!({"by_seat":by_seat,"extract":extract,"text":text,
-        "phase":phase,"advanced":advanced,"lost":lost,"gap":p["gap"],"pending":away["pending"],
+        "phase":phase,"advanced":advanced,"evicted":lost,"lost":p["lost"],"skipped":p["skipped"],"gap":p["gap"],"pending":away["pending"],"remaining":again["pending"],
         "rss_before":mid["rss"],"rss_away":away["rss"],"rss_after":end["rss"],
         "raw_transferred":p["raw_transferred"],"cooked_transferred":p["cooked_transferred"]})
     );
