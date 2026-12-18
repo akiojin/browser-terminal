@@ -80,6 +80,14 @@ struct Envelope {
     proof: [u8; 32],
 }
 
+/// Only the connected raw decoder knows this much. Never publish or
+/// retire a partial sequence, even if an earlier loss was reported.
+#[derive(Clone, Copy)]
+pub struct ReadAhead {
+    next: u64,
+    loss: Option<Loss>,
+}
+
 pub struct Capture {
     cut: Option<String>,
     birth: Birth,
@@ -187,7 +195,7 @@ impl Capture {
     pub fn stats(&self, rss: u64) -> Value {
         json!({"rss":rss,"pending":self.backlog.pending(self.birth),"lost":self.backlog.lost(self.birth)})
     }
-    fn snapshot(&self, offset: Option<u64>) -> io::Result<(Envelope, Option<Point>, Vec<u8>)> {
+    fn snapshot(&self, ahead: Option<ReadAhead>) -> io::Result<(Envelope, Option<Point>, Vec<u8>)> {
         let cooked = self.reader.as_ref().and_then(Decoder::checkpoint);
         let lost = self.backlog.lost(self.birth);
         let published = if self.reader.is_some() {
@@ -195,13 +203,13 @@ impl Capture {
         } else {
             self.published.raw
         };
-        let loss = self.backlog.loss(self.birth, published)?;
-        let from = if let Some(gap) = loss {
-            gap.resume
-        } else if self.reader.is_some() {
-            published
+        let mut loss = self.backlog.loss(self.birth, published)?;
+        let from = if let Some(cursor) = ahead {
+            require(cursor.loss == loss, "eviction during partial transfer")?;
+            loss = None;
+            cursor.next
         } else {
-            offset.unwrap_or(published)
+            loss.map_or(published, |gap| gap.resume)
         };
         // A raw decoder can read ahead but cannot release a partial OSC.
         let bytes = if self.reader.is_some() && cooked.is_none() {
@@ -242,16 +250,15 @@ impl Capture {
 pub fn transfer(
     s: &mut os::Link,
     capture: &Mutex<Capture>,
-    offset: &mut Option<u64>,
+    ahead: &mut Option<ReadAhead>,
 ) -> io::Result<()> {
-    let (mut packet, cooked, bytes) = loop {
-        let snapshot = capture.lock().unwrap().snapshot(*offset);
-        match snapshot {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20))
-            }
-            other => break other?,
+    let snapshot = capture.lock().unwrap().snapshot(*ahead);
+    let (mut packet, cooked, bytes) = match snapshot {
+        // Keep polling the seats even when no safe byte has arrived yet.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            return write_frame(s, &None::<Envelope>);
         }
+        other => other?,
     };
     packet.proof = match packet.loss {
         Some(loss) => packet.published.loss_proof(loss, &bytes),
@@ -274,23 +281,26 @@ pub fn transfer(
         ack.out
     } else {
         require(
-            (packet.loss.is_none() && ack.raw == packet.published.raw)
-                || ack.raw == packet.seen as u64,
+            ack.raw == packet.published.raw || ack.raw == packet.seen as u64,
             "wrong raw receipt",
         )?;
         ack.raw
     };
     let mut c = capture.lock().unwrap();
+    let loss = packet.loss.or_else(|| ahead.and_then(|cursor| cursor.loss));
     // The PTY may have advanced (and evicted bytes) during IPC.
     if ack.raw != c.published.raw {
         let birth = c.birth;
         require(
-            c.backlog.lost(birth) == packet.lost && c.backlog.accept(birth, packet.loss, through),
+            c.backlog.lost(birth) == packet.lost && c.backlog.accept(birth, loss, through),
             "stale backlog receipt",
         )?;
     }
+    *ahead = (packet.cache.is_none() && ack.raw < packet.seen as u64).then_some(ReadAhead {
+        next: packet.seen as u64,
+        loss,
+    });
     c.published = ack;
-    *offset = Some(packet.seen as u64);
     Ok(())
 }
 
@@ -316,7 +326,11 @@ impl Receiver {
         row: &Value,
         on_holder: bool,
     ) -> io::Result<Value> {
-        let mut env: Envelope = frame(s)?;
+        let Some(mut env) = frame::<Option<Envelope>>(s)? else {
+            return Ok(
+                json!({"phase":"waiting","input_hold":"waiting for a safe boundary after output loss"}),
+            );
+        };
         if dir.join("bad-position").is_file() {
             // Fault injection at the receive boundary, never in the holder.
             env.published.out ^= 1;
