@@ -60,6 +60,7 @@ pub mod server;
 pub mod session_lock;
 pub mod stages;
 pub mod store;
+pub mod supervisor;
 pub mod tabs;
 pub mod transcript;
 pub mod title;

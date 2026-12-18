@@ -253,6 +253,18 @@ The config file is `config.toml` in the config directory:
 The launcher (`bt`, `btw.exe`), the install layout with its two slots, and
 the self-update are described in [rust/README.md](rust/README.md).
 
+Run one server per config directory. Even with different ports or config
+file names, two servers would restore the same work and overwrite each
+other's saves. Use separate directories for separate instances. Older
+builds launched directly can bypass the writer lock and run a job twice.
+If the directory is busy, quit the instance holding it before retrying.
+Do not remove the lock file.
+
+This build checks for PTY supervisor state before restoring sessions. It
+does not yet keep shells alive across server restarts. If it defers a
+restore, use the version that enabled retention to inspect the sessions
+and finish shutdown. Keep the `pty-supervisor` directory intact.
+
 For a manual rollback, stop the installed host and run `browser-terminal update rollback` with the same config. Review the affected session count before typing `ROLLBACK`. Older versions may start the default shell. Saving there can drop assignments and reset numbers to 0 even after upgrading again, allowing stale commands that omit the number.
 
 ## Configuration
