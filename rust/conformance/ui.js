@@ -1390,6 +1390,28 @@ const UI_CHECKS = [
     },
   },
   {
+    id: 'U36', title: 'BT-003 FR-86: unverified supervisor state holds the saved tabs without input or fallback',
+    async run({ page }) {
+      const s = await startServer({ restore: true, prepare: dir => fs.mkdirSync(path.join(dir, 'pty-supervisor')) });
+      try {
+        const id = 'c0ffee01';
+        await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
+        const held = page.locator('#restorehold');
+        await held.waitFor({state:'visible', timeout:5000});
+        const message = await held.innerText();
+        for (const part of ['supervisor', 'restored-tab', id, 'Quit', 'restart']) {
+          assert(message.includes(part), 'hold should explain ' + part + ': ' + message);
+        }
+        await page.keyboard.press('Escape');
+        assert(await held.isVisible(), 'cannot dismiss the hold and type');
+        assert(await page.evaluate(() => ws === null), 'no automatic attach');
+        for (const session of [id, 'new']) {
+          assertEq((await wsOpen(s, { session })).rejected, 503, 'blocked WebSocket ' + session);
+        }
+      } finally { await stopServer(s); }
+    },
+  },
+  {
     id: 'U28', title: 'BT-011: show unreadable restart evidence and explicitly resume a held tab',
     async run({ page }) {
       const file = 'restart-pending.json';

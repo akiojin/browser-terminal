@@ -39,7 +39,7 @@ impl Area {
             .unwrap()
             .port();
         fs::write(&path, format!(
-            "port = {port}\nbind = '127.0.0.1'\ntoken = '{TOKEN}'\ntray_enabled = false\npersist_sessions = {persist}\n"
+            "port = {port}\nbind = '127.0.0.1'\ntoken = '{TOKEN}'\ntray_enabled = false\napi_enabled = true\npersist_sessions = {persist}\n"
         )).unwrap();
         (path, port)
     }
@@ -158,11 +158,37 @@ fn even_a_partial_holder_record_blocks_restore_without_touching_the_store() {
     fs::write(&store, b"would be quarantined").unwrap();
     for persist in [true, false] {
         let (config, port) = dir.config("config.toml", persist);
-        let refused = start(&config).wait(port, false);
-        assert!(
-            refused.contains("supervisor") && refused.contains("restore"),
-            "{refused}"
-        );
+        let mut host = start(&config);
+        host.wait(port, true);
+        let ask = |method, path, token| {
+            local::request(
+                &format!("127.0.0.1:{port}"),
+                method,
+                path,
+                token,
+                None,
+                Duration::from_secs(3),
+            )
+            .unwrap()
+        };
+        assert_eq!(ask("GET", "/sessions", "wrong").status, 401);
+        assert_eq!(ask("GET", "/version", TOKEN).status, 200);
+        let list = ask("GET", "/sessions", TOKEN);
+        assert_eq!(list.json().unwrap(), serde_json::json!([]));
+        for (method, path) in [
+            ("POST", "/api/sessions"),
+            ("POST", "/api/exec"),
+            ("POST", "/profiles/start"),
+            ("POST", "/update/apply"),
+            ("POST", "/perf"),
+            ("DELETE", "/sessions/abcd1234"),
+        ] {
+            assert_eq!(ask(method, path, TOKEN).status, 503, "{method} {path}");
+        }
+        // Even with an unreadable store, the held instance owns the area.
+        let (second, other) = dir.config("two.toml", false);
+        assert!(start(&second).wait(other, false).contains("writer"));
+        drop(host);
         assert_eq!(fs::read(&store).unwrap(), b"would be quarantined");
         assert_eq!(fs::read(state.join("activation.json")).unwrap(), b"{");
         assert!(!dir.0.join("sessions.index.json").exists());
@@ -197,8 +223,18 @@ fn a_dangling_link_is_not_proof_that_holder_state_is_absent() {
     let dir = Area::new();
     let (config, port) = dir.config("config.toml", true);
     std::os::unix::fs::symlink("missing", dir.0.join("pty-supervisor")).unwrap();
-    let refused = start(&config).wait(port, false);
-    assert!(refused.contains("supervisor"), "{refused}");
+    let mut host = start(&config);
+    host.wait(port, true);
+    let answer = local::request(
+        &format!("127.0.0.1:{port}"),
+        "POST",
+        "/api/sessions",
+        TOKEN,
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(answer.status, 503);
 }
 
 /// X06: the audit trail must use the config directory as supplied, even

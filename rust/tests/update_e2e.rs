@@ -2548,9 +2548,28 @@ fn supervisor_state_also_blocks_the_previous_version_with_saved_tabs() {
     place_product(&broken, b"invalid executable");
     selection::write(&world.install, &Selection::new(Slot::B, Some(Slot::A)).unwrap()).unwrap();
     fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
-    let mut previous = world.start_host(&[]);
-    assert_eq!(previous.exit_code(Duration::from_secs(30)), Some(1), "{}", previous.output());
-    wait_for("previous version's diagnostic", Duration::from_secs(5), || previous.output().contains("supervisor"));
+    fs::remove_file(&picks).unwrap();
+    let shown = world.root.join("held menu.txt");
+    let mut previous = world.start_host(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+                                         ("BT_DEBUG_TRAY_SHOWN", shown.to_str().unwrap())]);
+    wait_for("the previous version's read-only list", Duration::from_secs(30), || {
+        previous.child.try_wait().unwrap().is_some() || world.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
+    });
+    assert!(previous.child.try_wait().unwrap().is_none(), "{}", previous.output());
+    let list = world.get("/sessions").json().unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), saved.len());
+    for row in rows {
+        assert!(saved.contains_key(row["id"].as_str().unwrap()));
+        assert_eq!(row["restore_pending"], true);
+        assert_ne!(row["alive"], true);
+    }
+    assert_eq!(world.post("/api/sessions", json!({})).status, 503);
+    wait_for("the reason in the tray", Duration::from_secs(5), || {
+        said_by_the_update_item(&shown).iter().any(|line| line.contains("Restore on hold") && line.contains("supervisor"))
+    });
+    world.pick("quit");
+    assert_eq!(previous.exit_code(Duration::from_secs(30)), Some(0), "{}", previous.output());
     assert_eq!(world.shell_starts(), 2);
     assert_eq!(world.stored(), saved);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
