@@ -89,3 +89,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+# Issue #291. Neither the default build nor the release includes the experiment.
+[features]
+spike291 = []
+
+[[example]]
+name = "supervisor291"
+path = "spikes/291/main.rs"
+required-features = ["spike291"]

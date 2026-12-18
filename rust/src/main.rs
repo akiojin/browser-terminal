@@ -680,6 +680,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         })
         .await
         .unwrap_or(false);
+        #[cfg(feature = "spike291")]
+        let pty_ok = pty_ok && (!browser_terminal::spike291::enabled() || browser_terminal::spike291::probe());
         let state = Arc::new(TrialState::new(
             &candidate.order,
             candidate.process,

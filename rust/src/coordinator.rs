@@ -1191,6 +1191,15 @@ impl Core {
     fn final_saved(&mut self, saved: bool) {
         match self.guard.final_save(saved) {
             Some(FinalSave::Saved) => {
+                #[cfg(feature = "spike291")]
+                if crate::spike291::enabled() {
+                    // The old host stays read-only until commit or rollback.
+                    // Commit requires its death. Rollback keeps this connection.
+                    if let Some(reply) = self.handover_reply.take() {
+                        let _ = reply.send(HandoverStep::Saved);
+                    }
+                    return;
+                }
                 self.audit("server", "server", "update: final save complete, waiting for shells to exit");
                 // Saved: now the shells end (FR-13). The tabs stay tabs.
                 self.quiesce();
@@ -1476,6 +1485,14 @@ impl Core {
     /// Start a session's shell: the one of its profile, or — with none, or
     /// with one the config does not have — the shell of `+`.
     fn spawn_shell(&self, id: &str, generation: uuid::Uuid, cwd: &Path, launch: Option<&Launch>) -> std::io::Result<PtyWorker> {
+        #[cfg(feature = "spike291")]
+        if crate::spike291::enabled() {
+            return Err(std::io::Error::other("single-seat trial: no replacement shell"));
+        }
+        self.spawn_on(self.backend.as_ref(), id, generation, cwd, launch)
+    }
+
+    fn spawn_on(&self, backend: &dyn PtyBackend, id: &str, generation: uuid::Uuid, cwd: &Path, launch: Option<&Launch>) -> std::io::Result<PtyWorker> {
         let shell = launch.map_or(&self.cfg.shell, |l| &l.profile.shell);
         let spec = SpawnSpec {
             program: shell.program.clone(),
@@ -1505,7 +1522,7 @@ impl Core {
             };
             let _ = events.send(cmd);
         });
-        Ok(PtyWorker::start(self.backend.spawn(&spec, sink)?))
+        Ok(PtyWorker::start(backend.spawn(&spec, sink)?))
     }
 
     /// Create a session (`createSession` in `src/server.js`). Returns its
@@ -1593,11 +1610,31 @@ impl Core {
         let mut pty = None;
         let mut cwd = start_cwd.clone();
         if !missing && should_start {
-            let spawned = if new.restored.is_some() {
-                stages::startup_timed("restore_shells", || self.spawn_shell(&id, generation, &start_cwd, shell))
-            } else {
+            let spawn = || {
+                #[cfg(feature = "spike291")]
+                if crate::spike291::enabled() {
+                    use sha2::{Digest, Sha256};
+                    let saved = new.restored.as_ref();
+                    let start = saved.and_then(|s| s.on_disk).map_or(0, |d| d.start);
+                    let bytes = saved.map_or(&[][..], |s| s.scrollback.as_slice());
+                    let cp = crate::spike291::Checkpoint {
+                        restore: saved.is_some(), id: id.clone(), start,
+                        end: start + bytes.len() as u64,
+                        digest: format!("{:x}", Sha256::digest(bytes)),
+                        lock: new.lock.as_ref().map(|l| l.info.revision.clone()),
+                        binding: serde_json::to_value(new.binding.clone().unwrap_or_else(|| Binding::initial(shell))).unwrap(),
+                    };
+                    let remote = self.spawn_on(&cp, &id, generation, &start_cwd, shell);
+                    if let (Some(_), Err(e)) = (saved, &remote) {
+                        // Do not save an exited tab over an uncertain live seat.
+                        eprintln!("291: refused restore: {e}");
+                        std::process::exit(75);
+                    }
+                    return remote;
+                }
                 self.spawn_shell(&id, generation, &start_cwd, shell)
             };
+            let spawned = if new.restored.is_some() { stages::startup_timed("restore_shells", spawn) } else { spawn() };
             match spawned {
                 Ok(worker) => pty = Some(worker),
                 Err(e) => {
@@ -1615,7 +1652,12 @@ impl Core {
             }
         }
 
+        #[cfg(feature = "spike291")]
+        let continuing = crate::spike291::enabled() && pty.is_some() && new.restored.is_some();
+        #[cfg(not(feature = "spike291"))]
+        let continuing = false;
         let mut binding = match new.binding {
+            Some(saved) if continuing => saved,
             Some(saved) if pty.is_some() => saved.applied(shell),
             Some(saved) => saved,
             None => Binding::initial(shell),
@@ -1687,7 +1729,7 @@ impl Core {
             session.adopt = restored.adopt.map(Arc::new);
             let mut sb = restored.scrollback;
             let stored = sb.len();
-            let suffix = if session.binding.profile_pending { Vec::new() } else { (restored.marker)(&sb) };
+            let suffix = if continuing || session.binding.profile_pending { Vec::new() } else { (restored.marker)(&sb) };
             sb.reserve_exact(suffix.len());
             sb.extend_from_slice(&suffix);
             // (The marker is its end: nothing of it has to be read to
@@ -1711,8 +1753,8 @@ impl Core {
             // replay, where the fresh shell's ConPTY resize repaint would
             // overwrite it; the first attach is told to seal the replay
             // into its scrollback (Issue #53).
-            session.restored_pending_seal = session.alive;
-            session.restored_replay = true;
+            session.restored_pending_seal = session.alive && !continuing;
+            session.restored_replay = !continuing;
             // The agent API reads the restored history as entry 1.
             let transcript_limit = self.cfg.scrollback_cap.saturating_mul(4);
             stages::startup_timed("restore_transcript", || session.transcript.seed(&session.scrollback, transcript_limit));
@@ -2182,6 +2224,10 @@ impl Core {
             let new = lock.as_ref().map(|l| l.info.owner.as_str());
             self.audit(id, via, &format!("lock {label} old={old:?} new={new:?} reason={reason:?}"));
             if let Some(at) = live {
+                #[cfg(feature = "spike291")]
+                if crate::spike291::enabled() {
+                    crate::spike291::lock(lock.as_ref().map(|l| l.info.revision.clone())).map_err(|_| Denied::Updating)?;
+                }
                 self.confirmations.lock_changed(id);
                 self.restart_owner_changed(id);
                 self.sessions[at].lock = lock;
@@ -2537,6 +2583,12 @@ impl Core {
         // an update, right before the close (BT-002 FR-32).
         let handing_over = self.guard.state() == GuardState::Saved;
         for mut session in std::mem::take(&mut self.sessions) {
+            #[cfg(feature = "spike291")]
+            if crate::spike291::enabled() {
+                session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
+                session.broadcast(&Outbound::Close);
+                continue; // Drop the IPC proxy, leave the real worker alive.
+            }
             if handing_over {
                 session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
             } else {

@@ -73,3 +73,7 @@ pub mod width_table;
 pub const VERSION: &str = env!("BT_VERSION");
 /// The commit this was built from (`unknown` outside the release build).
 pub const BUILD_COMMIT: &str = env!("BT_BUILD_COMMIT");
+
+#[cfg(feature = "spike291")]
+#[path = "../spikes/291/link.rs"]
+pub mod spike291;

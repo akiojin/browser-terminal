@@ -28,6 +28,7 @@ pub const NOT_INHERITED: &[&str] = &["NO_COLOR"];
 
 /// What to start, and how.
 #[derive(Clone, PartialEq)]
+#[cfg_attr(feature = "spike291", derive(serde::Serialize, serde::Deserialize))]
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
