@@ -99,6 +99,13 @@ pub struct Images {
 }
 
 impl Images {
+    /// Restarting a decoder here cannot reinterpret a partial OSC as
+    /// text. This says nothing about terminal or UTF-8 decoder state.
+    #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+    pub(crate) fn boundary(&self) -> Option<u64> {
+        (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
+    }
+
     /// A session's images, numbered from `after` + 1. (The numbers of
     /// one run of the server must not be those of the run before: the
     /// history that was restored still refers to that run's images, which

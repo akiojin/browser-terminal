@@ -346,6 +346,8 @@ fn reside(args: Args) {
             }
             Served::Paused => {
                 if !runtime.block_on(while_stopped(&mut resident)) {
+                    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+                    comparison::quit();
                     resident.tray.close();
                     std::process::exit(0);
                 }
