@@ -29,4 +29,6 @@ jobs:
           workspaces: rust
       - name: Compare disposable installs through the fixed entry
         working-directory: rust
-        run: cargo test --locked --features supervisor-lab --test update_e2e comparison:: -- --test-threads=1 --nocapture
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e
+          comparison:: -- --test-threads=1 --nocapture
