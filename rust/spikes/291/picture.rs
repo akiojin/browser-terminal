@@ -489,3 +489,67 @@ impl Receiver {
         Ok(receipt)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_partial_osc_after_loss_is_read_once_and_not_released_early() {
+        let id = Uuid::new_v4();
+        let birth = *id.as_bytes();
+        let dir = env::temp_dir().join(format!("bt291-{id}"));
+        fs::create_dir(&dir).unwrap();
+        record(&dir.join("probe-images"), &input().0).unwrap();
+        let mut capture = Capture::open(&dir, birth, false).unwrap();
+        capture.bytes(b"~\x1b[38;5;");
+        capture.backlog.evict_prefix(birth, 5).unwrap();
+        let capture = Mutex::new(capture);
+        let mut receiver = Receiver::default();
+        let mut offset = None;
+        let row = json!({"seats":[{"birth":id}]});
+        let (mut host, mut holder) = os::Link::pair().unwrap();
+        let mut exchange = || {
+            thread::scope(|scope| {
+                let send = scope.spawn(|| transfer(&mut holder, &capture, &mut offset));
+                let r = receiver.receive(&mut host, &dir, &row, false).unwrap();
+                send.join().unwrap().unwrap();
+                r
+            })
+        };
+        let waiting = exchange();
+        assert_eq!(waiting["phase"], "waiting");
+        assert!(waiting["input_hold"].is_string());
+        assert!(!dir.join("loss-0.json").exists());
+        capture.lock().unwrap().bytes(b"45mok\x1b]0;");
+        let retained = capture.lock().unwrap().backlog.pending(birth);
+        let first = exchange();
+        assert_eq!(first["notices"], 1);
+        assert_eq!(first["partial"], true);
+        assert_eq!(first["raw_safe"], 0);
+        // No receipt has advanced the published position. A *different*
+        // owner would still have to start with this loss and suffix.
+        assert!(capture
+            .lock()
+            .unwrap()
+            .snapshot(None)
+            .unwrap()
+            .0
+            .loss
+            .is_some());
+        let repeat = exchange();
+        assert_eq!(repeat["notices"], 1);
+        assert_eq!(repeat["raw_transferred"], first["raw_transferred"]);
+        assert_eq!(capture.lock().unwrap().backlog.pending(birth), retained);
+        capture.lock().unwrap().bytes(b"more\x07after");
+        let end = exchange();
+        assert_eq!(end["partial"], false);
+        assert_eq!(end["notices"], 1);
+        assert_eq!(
+            end["digest"],
+            format!("{:x}", Sha256::digest(b"ok\x1b]0;more\x07after"))
+        );
+        assert_eq!(capture.lock().unwrap().backlog.pending(birth), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
