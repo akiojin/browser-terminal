@@ -2532,6 +2532,32 @@ fn the_page_keeps_its_tabs_when_the_update_fails() {
     assert_eq!(world.selection(), (Slot::A, None));
 }
 
+/// The predecessor already owns the writer lock. A failed trial may
+/// return the port to it, but it must recheck before restarting shells.
+#[test]
+fn supervisor_state_also_holds_the_predecessor_after_a_failed_handover() {
+    let world = World::new();
+    let picks = world.picks();
+    let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    let pid = world.who().unwrap().1;
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    wait_for("the old version to report a hold", Duration::from_secs(60), || {
+        world.request("GET", "/sessions", None).ok().and_then(|r| r.json())
+            .is_some_and(|v| v[0]["restore_pending"] == true)
+    });
+    assert_eq!(world.who(), Some((OLD.to_string(), pid)));
+    assert_eq!(world.selection(), (Slot::A, None));
+    assert_eq!(world.post("/api/sessions", json!({})).status, 503);
+    let saved = world.store_stamp();
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(30)), Some(0), "{}", host.output());
+    assert_eq!(world.store_stamp(), saved);
+    assert_eq!(world.shell_starts(), before.len());
+}
+
 /// BT-001 FR-7/16: OS refusal of the confirmed executable makes the
 /// launcher try the previous version. It, too, checks before restoring.
 #[test]
@@ -2542,6 +2568,7 @@ fn supervisor_state_also_blocks_the_previous_version_with_saved_tabs() {
     world.pick("quit");
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
     let saved = world.stored();
+    let stamp = world.store_stamp();
     assert!(!saved.is_empty());
     let broken = layout::product_path(&world.install, Slot::B);
     fs::create_dir_all(broken.parent().unwrap()).unwrap();
@@ -2571,6 +2598,7 @@ fn supervisor_state_also_blocks_the_previous_version_with_saved_tabs() {
     world.pick("quit");
     assert_eq!(previous.exit_code(Duration::from_secs(30)), Some(0), "{}", previous.output());
     assert_eq!(world.shell_starts(), 2);
+    assert_eq!(world.store_stamp(), stamp);
     assert_eq!(world.stored(), saved);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
 }

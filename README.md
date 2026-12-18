@@ -261,9 +261,12 @@ If the directory is busy, quit the instance holding it before retrying.
 Do not remove the lock file.
 
 This build checks for PTY supervisor state before restoring sessions. It
-does not yet keep shells alive across server restarts. If it defers a
-restore, use the version that enabled retention to inspect the sessions
-and finish shutdown. Keep the `pty-supervisor` directory intact.
+does not yet keep shells alive across server restarts. If it cannot verify
+the supervisor, the tray shows **Restore on hold**. Open the page to see
+which saved tabs are on hold. Unsaved work may also be running. The server
+accepts no terminal input and starts no shells. Quit this server, use the
+version that enabled retention to inspect the sessions and finish shutdown,
+then restart and reload the page. Keep the `pty-supervisor` directory intact.
 
 For a manual rollback, stop the installed host and run `browser-terminal update rollback` with the same config. Review the affected session count before typing `ROLLBACK`. Older versions may start the default shell. Saving there can drop assignments and reset numbers to 0 even after upgrading again, allowing stale commands that omit the number.
 

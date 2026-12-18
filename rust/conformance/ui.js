@@ -1392,7 +1392,8 @@ const UI_CHECKS = [
   {
     id: 'U36', title: 'BT-003 FR-86: unverified supervisor state holds the saved tabs without input or fallback',
     async run({ page }) {
-      const s = await startServer({ restore: true, prepare: dir => fs.mkdirSync(path.join(dir, 'pty-supervisor')) });
+      const prepare = dir => fs.mkdirSync(path.join(dir, 'pty-supervisor'));
+      let s = await startServer({ restore: true, prepare });
       try {
         const id = 'c0ffee01';
         await page.goto(s.base + '/?token=' + s.token + '&session=' + id);
@@ -1408,6 +1409,24 @@ const UI_CHECKS = [
         for (const session of [id, 'new']) {
           assertEq((await wsOpen(s, { session })).rejected, 503, 'blocked WebSocket ' + session);
         }
+        // Simulate a completed shutdown by the compatible version in this fixture.
+        await stopServer(s, {keep:true});
+        fs.rmdirSync(path.join(s.dir, 'pty-supervisor'));
+        s = await startServer({dir:s.dir, port:s.port});
+        await page.click('#heldreload');
+        await attached(page, id);
+        assertEq((await request(s, 'GET', '/sessions').then(r => r.json())).map(t => t.id), [id], 'same tab after retry');
+      } finally { await stopServer(s); }
+
+      // The tray opens the bare URL. With no store to list, the page
+      // must still show why it cannot offer a fresh shell.
+      s = await startServer({ prepare, config: ['persist_sessions = false'] });
+      try {
+        await page.goto(s.base + '/?token=' + s.token);
+        const held = page.locator('#restorehold');
+        await held.waitFor({state:'visible', timeout:5000});
+        assert((await held.innerText()).includes('No saved tab list'), 'hold without persistence');
+        assert(await page.evaluate(() => ws === null), 'no fallback');
       } finally { await stopServer(s); }
     },
   },

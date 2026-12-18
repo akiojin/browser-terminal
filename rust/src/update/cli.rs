@@ -262,6 +262,7 @@ fn rollback(dir: &std::path::Path) -> Result<String, String> {
     let dir = crate::supervisor::data_dir(dir)?;
     let writer = crate::supervisor::Writer::default();
     writer.acquire(&dir)?;
+    crate::supervisor::check(&dir)?;
     let reading = store::read_store(&store::store_path(&dir));
     if reading.failure.is_some() { return Err("cannot reliably count affected sessions".into()); }
     let affected = reading.bindings.values().filter(|b| b.profile_ref.is_some() || b.assignment != 0).count();

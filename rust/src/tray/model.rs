@@ -81,6 +81,8 @@ pub enum Update {
     /// This copy cannot update itself (it is not an installed copy), or
     /// the server is stopped: there is nobody to ask.
     Unavailable,
+    /// The page can explain the hold, but no update may begin.
+    RestorePending,
     /// Nothing newer is known. Picking the item asks the channel now.
     UpToDate,
     /// The user asked, and the channel has nothing newer: said until the
@@ -146,7 +148,7 @@ pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(10 *
 /// is being asked, and not while an update is announced or applied: the
 /// item says that, and goes on saying it.
 pub fn can_check(update: &Update) -> bool {
-    !matches!(update, Update::Checking | Update::Announced { .. } | Update::Applying(_))
+    !matches!(update, Update::RestorePending | Update::Checking | Update::Announced { .. } | Update::Applying(_))
 }
 
 /// What is known after the channel was asked. `state` and `version` are
@@ -222,6 +224,7 @@ pub fn items(state: &State) -> Vec<Item> {
                 ItemId::Update => {
                     let current = &state.version;
                     match &state.update {
+                        Update::RestorePending => (format!("Restore on hold — PTY supervisor unverified (v{current})"), false, None),
                         Update::Unavailable => (format!("Check for updates (v{current})"), false, None),
                         Update::UpToDate => (format!("Check for updates (v{current})"), true, None),
                         Update::Checking => (format!("Checking for updates… (v{current})"), false, None),

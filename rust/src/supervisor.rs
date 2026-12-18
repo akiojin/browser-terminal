@@ -40,6 +40,37 @@ pub fn check(dir: &Path) -> Result<(), String> {
     ))
 }
 
+/// A final, read-only restore result for this serving (BT-003 FR-10/86).
+/// Even an empty list can mean a hold: the store may be unavailable or
+/// omit seats. Discard the plan, including all history and lock material.
+#[derive(Default)]
+pub struct RestoreHold(OnceLock<Vec<serde_json::Value>>);
+
+impl RestoreHold {
+    pub fn record(&self, why: &str, reading: Option<&crate::store::StoreReading>) {
+        eprintln!("{why}");
+        self.0.get_or_init(|| {
+            reading
+                .into_iter()
+                .flat_map(|r| &r.plan.sessions)
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "user_name": s.user_name,
+                        "restore_pending": true,
+                        "alive": null,
+                    })
+                })
+                .collect()
+        });
+    }
+
+    pub fn sessions(&self) -> Option<&[serde_json::Value]> {
+        self.0.get().map(Vec::as_slice)
+    }
+}
+
 /// The resident owns this across tray Stop/Start and failed handovers.
 /// A trial can share the cell, but cannot fill it before Commit.
 #[derive(Default)]
@@ -50,6 +81,8 @@ pub struct Writer {
 impl Writer {
     /// `dir` is the resolved store directory, independent of the configured
     /// port, config file name, executable and install's host/trial locks.
+    /// Lock failure refuses startup. After success the caller must check
+    /// supervisor state separately, keeping ownership even during a hold.
     pub fn acquire(&self, dir: &Path) -> Result<(), String> {
         if let Some((held, _)) = self.held.get() {
             if held != dir {
@@ -58,7 +91,7 @@ impl Writer {
                         .into(),
                 );
             }
-            return check(dir);
+            return Ok(());
         }
 
         let path = dir.join(LOCK);
@@ -99,7 +132,6 @@ impl Writer {
                 ));
             }
         }
-        check(dir)?;
         // Windows prevents other processes from reading an exclusively
         // locked file. Keep the advisory identity separate on both systems.
         // An existing unrecognized file could even be a user's --config.

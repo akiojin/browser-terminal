@@ -606,8 +606,15 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
         fail_on_trial(&why, &why);
     }
+    // A trial must refuse an incompatible handover. An owner can instead
+    // show the hold, without ever giving a restore plan to the coordinator.
+    let pending = Arc::new(supervisor::RestoreHold::default());
+    let deferred = if on_trial { None } else { supervisor::check(&area).err() };
     let store_file = store::store_path(&area);
     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
+    if let Some(why) = deferred {
+        pending.record(&why, reading.as_ref());
+    }
     stages::startup_at("store_planned");
 
     // Where the output of a client that stopped reading waits (BT-006
@@ -617,7 +624,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // Only after the bind — a start that is refused changes nothing. A
     // candidate on trial removes nothing: that waits for the commit.
     let backlog = BacklogDir::in_config_dir(&config_dir);
-    if !on_trial {
+    if !on_trial && pending.sessions().is_none() {
         backlog.remove_orphans();
     }
 
@@ -718,6 +725,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let data_dir = area.clone();
         let display_dir = config_dir.clone();
         let writer = writer.clone();
+        let pending = pending.clone();
         tokio::spawn(async move {
             let trial_run = candidate.clone();
             let trial_dir = data_dir.clone();
@@ -751,10 +759,25 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     }
                     writer.acquire(&data_dir).unwrap_or_else(|why| fail_on_trial(&why, &why));
                     build::die_at("candidate:before-restore");
+                    let deferred = supervisor::check(&data_dir).err();
                     // The predecessor is gone: what it saved last is what
                     // is restored. Exactly once.
                     let reading = persist.then(|| store::read_for_restore(&store_file, &display_dir));
-                    if coordinator.begin_restore(reading).await.is_ok() {
+                    if let Some(why) = deferred {
+                        pending.record(&why, reading.as_ref());
+                        trial::log(&install_dir, &why);
+                        // End trial mode so the page can explain the hold.
+                        // Keep the session and update endpoints closed.
+                        state.open_service();
+                        drop(trial_lock.lock().unwrap().take());
+                        if let Ok(mut journal) = Journal::open(&install_dir, &stamp()) {
+                            let _ = journal.update(&run_id, now_ms(), |run| {
+                                run.phase = Phase::Closed;
+                                run.service_outcome = ServiceOutcome::Failed;
+                                run.detail = Some(why);
+                            });
+                        }
+                    } else if coordinator.begin_restore(reading).await.is_ok() {
                         backlog.remove_orphans();
                         ready.store(true, Ordering::Release);
                         state.open_service();
@@ -773,7 +796,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 }
             }
         });
-    } else {
+    } else if pending.sessions().is_none() {
         if !again {
             keep_house();
         }
@@ -790,6 +813,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 }
             }
         });
+    } else {
+        drop(reading);
     }
 
     let (handover_tx, mut handover_rx) = tokio::sync::mpsc::channel::<HandoverRequest>(1);
@@ -810,6 +835,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         ui: args.ui.clone().map(UiSource::File).unwrap_or_else(UiSource::default_for_build),
         version,
         ready,
+        pending: pending.clone(),
         audit: Some(audit),
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
         backlog: backlog.clone(),
@@ -829,14 +855,20 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         Arc::new(Serving { cfg: cfg.clone(), coordinator: coordinator.clone(), update: update_host.filter(|host| host.is_host) });
     let tray_task = tokio::spawn({
         let (tray, serving_now, ready, trial_state) = (resident.tray.clone(), serving_now.clone(), state.ready.clone(), trial_state.clone());
+        let pending = pending.clone();
         let icon_wanted = cfg.tray_enabled && !tray::switched_off();
         async move {
             while trial_state.as_ref().is_some_and(|trial| trial.on_trial()) {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
-            let can_update = serving_now.update.is_some();
-            tray.serving(can_update);
-            if let Some(host) = &serving_now.update {
+            let held = pending.sessions().is_some();
+            let can_update = !held && serving_now.update.is_some();
+            if held {
+                tray.restore_pending();
+            } else {
+                tray.serving(can_update);
+            }
+            if let Some(host) = serving_now.update.as_ref().filter(|_| can_update) {
                 // With or without the icon: what the item says is also
                 // what a pick is answered with. An update that is
                 // announced — by a pick or by the command line — is
@@ -958,23 +990,37 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // We kept the writer lock throughout the failed handover.
                 // Recheck before update_resume can restart any shell.
                 writer.acquire(&area).unwrap_or_else(|why| fail(why));
+                let deferred = supervisor::check(&area).err();
+                if let Some(reason) = &deferred {
+                    let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
+                    pending.record(reason, reading.as_ref());
+                    resident.tray.restore_pending();
+                }
                 let (listener, hold) =
                     bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
                 port_hold = Some(hold);
                 serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
-                coordinator.update_resume().await;
+                if deferred.is_none() {
+                    coordinator.update_resume().await;
+                    println!("update: service resumed as v{version}");
+                }
                 let (install_dir, run_id) = (installed.dir.clone(), request.run_id);
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(mut journal) = Journal::open(&install_dir, &stamp()) {
                         let _ = journal.update(&run_id, now_ms(), |run| {
                             run.phase = Phase::Closed;
-                            run.service_outcome = ServiceOutcome::Running;
-                            run.recovery_outcome = RecoveryOutcome::Recovered;
+                            if let Some(reason) = deferred {
+                                run.service_outcome = ServiceOutcome::Failed;
+                                run.recovery_outcome = RecoveryOutcome::Failed;
+                                run.detail = Some(format!("{why}\n{reason}"));
+                            } else {
+                                run.service_outcome = ServiceOutcome::Running;
+                                run.recovery_outcome = RecoveryOutcome::Recovered;
+                            }
                         });
                     }
                 })
                 .await;
-                println!("update: service resumed as v{version}");
             }
         }
     };
