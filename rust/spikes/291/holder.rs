@@ -1,0 +1,368 @@
+use super::*;
+use browser_terminal::pty::{self, PtyEvent, PtyWorker, SpawnSpec};
+use browser_terminal::update::process::created_at;
+use std::sync::{Arc, Mutex};
+
+/// A real program under the test shell. No input, no user commands, no
+/// startup files. A hard deadline also bounds a broken test's lifetime.
+pub fn counter() -> ! {
+    let mut out = io::stdout().lock();
+    for n in 1..=3600 {
+        if writeln!(out, "@{}:{n:08};", std::process::id())
+            .and_then(|_| out.flush())
+            .is_err()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    std::process::exit(0)
+}
+
+#[derive(Default)]
+struct Output {
+    pending: Vec<u8>,
+    shell_ready: bool,
+    seq: u64,
+    child: Option<ProcessId>,
+    gaps: u64,
+    bytes: u64,
+    eof: bool,
+    writing: Option<Instant>,
+    tail: Vec<u8>,
+}
+impl Output {
+    fn event(&mut self, event: PtyEvent) {
+        let PtyEvent::Output(bytes) = event else {
+            self.eof = true;
+            return;
+        };
+        self.bytes += bytes.len() as u64;
+        self.tail.extend_from_slice(&bytes);
+        const MARK: &[u8] = b"BT291_SHELL";
+        self.shell_ready |= self.tail.windows(MARK.len()).any(|w| w == MARK);
+        self.tail.drain(..self.tail.len().saturating_sub(256));
+        // PTY reads may split any digit. Ignore terminal setup, cursor
+        // commands and CR/LF. Only complete counter records advance seq.
+        for byte in bytes {
+            match byte {
+                b'@' => self.pending = vec![byte],
+                b'0'..=b'9' | b':' if !self.pending.is_empty() && self.pending.len() < 24 => {
+                    self.pending.push(byte)
+                }
+                b';' if !self.pending.is_empty() => {
+                    let text = std::str::from_utf8(&self.pending[1..]).unwrap();
+                    if let Some((pid, n)) = text
+                        .split_once(':')
+                        .and_then(|(p, n)| Some((p.parse::<u32>().ok()?, n.parse::<u64>().ok()?)))
+                    {
+                        let child = self.child.get_or_insert_with(|| ProcessId {
+                            pid,
+                            created: created_at(pid).unwrap_or(0),
+                        });
+                        if child.pid != pid || n != self.seq + 1 {
+                            self.gaps += 1;
+                        }
+                        self.seq = n;
+                    }
+                    self.pending.clear();
+                }
+                _ => self.pending.clear(),
+            }
+        }
+    }
+}
+
+// Observe the real blocking call, not merely the length of its queue.
+// The kill and EOF paths must remain independent of this write.
+#[cfg(windows)]
+struct Tracked(Box<dyn pty::Pty>, Arc<Mutex<Output>>);
+#[cfg(windows)]
+impl pty::Pty for Tracked {
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.1.lock().unwrap().writing = Some(Instant::now());
+        let result = self.0.write(data);
+        self.1.lock().unwrap().writing = None;
+        result
+    }
+    fn kill(&mut self) {
+        self.0.kill();
+    }
+    fn kill_handle(&self) -> pty::KillHandle {
+        self.0.kill_handle()
+    }
+    fn end_handle(&self) -> pty::EndHandle {
+        self.0.end_handle()
+    }
+    fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+    fn resize(&mut self, c: u16, r: u16) -> io::Result<()> {
+        self.0.resize(c, r)
+    }
+}
+
+struct Seat {
+    birth: Uuid,
+    shell: ProcessId,
+    worker: Mutex<Option<PtyWorker>>,
+    output: Arc<Mutex<Output>>,
+    _images: Option<Images>,
+}
+
+impl Seat {
+    fn start(dir: &Path, images: bool) -> io::Result<Self> {
+        #[cfg(windows)]
+        let (program, args) = (
+            format!(
+                r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
+                env::var("SystemRoot").map_err(io::Error::other)?
+            ),
+            vec![
+                "-NoProfile",
+                "-NoLogo",
+                "-NonInteractive",
+                "-Command",
+                // Let the child inherit the same console. Avoid PowerShell's
+                // command discovery and native output conversion.
+                "[Console]::WriteLine('BT291_SHELL'); \
+                 $p = New-Object System.Diagnostics.ProcessStartInfo; \
+                 $p.FileName = $env:BT_COMPARISON_EXE; $p.Arguments = '--comparison-counter'; \
+                 $p.UseShellExecute = $false; [Diagnostics.Process]::Start($p).WaitForExit()",
+            ],
+        );
+        #[cfg(unix)]
+        let (program, args) = (
+            "/bin/sh".to_owned(),
+            vec![
+                "-c",
+                r#"echo BT291_SHELL; "$BT_COMPARISON_EXE" --comparison-counter; exit $?"#,
+            ],
+        );
+        let exe = env::current_exe()?.to_string_lossy().into_owned();
+        // Windows PowerShell 5.1's .NET paths use ordinary drive syntax.
+        #[cfg(windows)]
+        let exe = exe
+            .strip_prefix(r"\\?\")
+            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(&exe)
+            .to_owned();
+        let spec = SpawnSpec {
+            program,
+            args: args.into_iter().map(str::to_owned).collect(),
+            cwd: dir.into(),
+            env: vec![("BT_COMPARISON_EXE".into(), exe)],
+            unset: vec![],
+            cols: 100,
+            rows: 30,
+        };
+        let output = Arc::new(Mutex::new(Output::default()));
+        let sink = {
+            let out = output.clone();
+            Box::new(move |e| out.lock().unwrap().event(e))
+        };
+        #[cfg(unix)]
+        let pty = pty::native_backend().spawn(&spec, sink)?;
+        #[cfg(windows)]
+        let pty = pty::conpty::comparison_seat(&spec, sink)?;
+        let pid = pty.pid();
+        let shell = ProcessId {
+            pid,
+            created: created_at(pid).ok_or_else(|| io::Error::other("missing shell identity"))?,
+        };
+        #[cfg(windows)]
+        let pty = Box::new(Tracked(pty, output.clone()));
+        Ok(Self {
+            birth: Uuid::new_v4(),
+            shell,
+            worker: Mutex::new(Some(PtyWorker::start(pty))),
+            output,
+            _images: images.then(image_replay).transpose()?,
+        })
+    }
+    fn kill(&self) {
+        if let Some(worker) = self.worker.lock().unwrap().as_ref() {
+            worker.kill();
+        }
+    }
+    fn drain(&self) -> bool {
+        if let Some(worker) = self.worker.lock().unwrap().take() {
+            worker.end();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let finished = {
+                let out = self.output.lock().unwrap();
+                out.eof && out.writing.is_none() && out.child.is_none_or(|p| !p.is_running())
+            };
+            if finished && !self.shell.is_running() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+    fn snapshot(&self) -> Value {
+        let out = self.output.lock().unwrap();
+        let tail = b"\x1b[?9001l\x1b[?1004l";
+        json!({"birth":self.birth,"shell":self.shell,"counter":out.child,"seq":out.seq,"shell_ready":out.shell_ready,
+               "gaps":out.gaps,"bytes":out.bytes,"eof":out.eof,
+               "writing_ms":out.writing.map_or(0,|t|t.elapsed().as_millis()),
+               "tail":out.tail.windows(tail.len()).any(|s|s==tail)})
+    }
+}
+
+fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) -> io::Result<()> {
+    let hello: Hello = frame(s)?;
+    let owner: ProcessId = read(&dir.parent().unwrap().join("bt-writer.json"))?;
+    let key: String = read(&dir.join("pty-supervisor/key"))?;
+    let holder = ProcessId::current();
+    require(
+        hello.version == PROTOCOL
+            && hello.run == plan.run
+            && hello.key == key
+            && hello.holder == holder
+            && owner == hello.owner
+            && owner.pid == peer
+            && owner.is_running(),
+        "wrong comparison owner",
+    )?;
+    loop {
+        let (rss, handles) = os::resources()?;
+        let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
+        write_frame(
+            s,
+            &json!({"run":plan.run,"holder":holder,"rss":rss,"handles":handles,
+            "seats":rows,"image_replay":plan.images=="holder"}),
+        )?;
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Result<()> {
+    let intent: Value = read(&dir.join(format!("intent-{i}.json")))?;
+    let digest = hash(&env::current_exe()?)?;
+    require(
+        intent["digest"] == digest
+            && intent["version"] == build::version()
+            && intent["protocol"] == PROTOCOL
+            && intent["run"] == json!(plan.run),
+        "wrong executable or plan",
+    )?;
+    ready["digest"] = json!(digest);
+    ready["version"] = json!(build::version());
+    ready["protocol"] = json!(PROTOCOL);
+    ready["slot"] = intent["slot"].clone();
+    record(&dir.join(format!("ready-{i}.json")), &ready)?;
+    let n = if plan.by_seat { 1 } else { plan.seats };
+    let seats = (0..n)
+        .map(|_| Seat::start(dir, plan.images == "holder"))
+        .collect::<io::Result<Vec<_>>>()?;
+    // Never wait for an IPC read or a blocked PTY input to start draining.
+    // The quit request is durable even if the host dies right after writing it.
+    let seats = Arc::new(seats);
+    let serving = seats.clone();
+    #[cfg(unix)]
+    let operation = plan.run;
+    let plan = plan.clone();
+    let root = dir.to_owned();
+    let server = thread::spawn(move || {
+        os::serve(plan.run, i, |s, pid| {
+            let _ = stream(s, pid, &root, &plan, &serving);
+        })
+    });
+    let end = Instant::now() + Duration::from_secs(300);
+    let mut closed = false;
+    #[cfg(windows)]
+    let mut filled = false;
+    let mut turn = 1;
+    let reason = loop {
+        #[cfg(windows)]
+        if i == 0 && !filled && !closed && dir.join("fill-first").is_file() {
+            let worker = seats[0].worker.lock().unwrap();
+            worker
+                .as_ref()
+                .unwrap()
+                .send(pty::PtyOp::Write(vec![b'x'; 8 * 1024 * 1024]));
+            filled = true;
+        }
+        if turn <= 2 && dir.join(format!("sample-{turn}")).is_file() {
+            let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
+            record(
+                &dir.join(format!("away-{turn}-{i}.json")),
+                &json!({"holder":ProcessId::current(),"seats":rows}),
+            )?;
+            turn += 1;
+        }
+        if i == 0 && !closed && dir.join("close-first").is_file() {
+            seats[0].kill();
+            if !seats[0].drain() {
+                break "seat timeout";
+            }
+            record(&dir.join("closed.json"), &seats[0].snapshot())?;
+            closed = true;
+            if seats.len() == 1 {
+                break "close";
+            }
+        }
+        if dir.join("quit").is_file() {
+            break "quit";
+        }
+        if dir.join("abort").exists() || !dir.exists() {
+            break "abort";
+        }
+        if server.is_finished() {
+            break "server error";
+        }
+        if Instant::now() > end {
+            break "timeout";
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    for seat in seats.iter() {
+        seat.kill();
+    }
+    let mut drained = true;
+    for seat in seats.iter() {
+        drained &= seat.drain();
+    }
+    let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
+    #[cfg(unix)]
+    os::cleanup(operation, i);
+    if reason == "server error" {
+        server
+            .join()
+            .map_err(|_| io::Error::other("IPC thread panicked"))??;
+    }
+    if reason == "abort" {
+        return Ok(());
+    }
+    record(
+        &dir.join(format!("ended-{i}.json")),
+        &json!({"reason":reason,"drained":drained,"seats":rows}),
+    )?;
+    require(
+        drained && matches!(reason, "quit" | "close"),
+        "incomplete shutdown",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shell_progress_can_be_distinguished_from_counter_progress() {
+        let mut out = Output::default();
+        for b in b"\x1b[?9001hBT291_SHELL\r\n" {
+            out.event(PtyEvent::Output(vec![*b]));
+        }
+        assert!(out.shell_ready);
+        assert_eq!(out.seq, 0);
+        let pid = std::process::id();
+        for b in format!("@{pid}:00000001;\r\n@{pid}:00000003;").bytes() {
+            out.event(PtyEvent::Output(vec![b]));
+        }
+        assert_eq!(out.child, Some(ProcessId::current()));
+        assert_eq!((out.seq, out.gaps), (3, 1));
+    }
+}

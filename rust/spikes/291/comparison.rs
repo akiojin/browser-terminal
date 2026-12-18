@@ -1,0 +1,604 @@
+//! BT-008 FR-17/18. The driver starts only the fixed entry. In particular,
+//! it cannot rescue the experiment by starting a holder of its own.
+use super::*;
+
+struct Lab {
+    world: World,
+    dir: PathBuf,
+    run: String,
+    seats: usize,
+    by_seat: bool,
+}
+
+impl Lab {
+    fn new(by_seat: bool, seats: usize, images: &str) -> Self {
+        let world = World::new();
+        let run = uuid::Uuid::new_v4().to_string();
+        let dir = world.config_dir.join(&run);
+        fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(
+            dir.join("plan.json"),
+            json!({
+                "run":run,"by_seat":by_seat,"seats":seats,"images":images
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Self {
+            world,
+            dir,
+            run,
+            seats,
+            by_seat,
+        }
+    }
+
+    fn count(&self) -> usize {
+        if self.by_seat {
+            self.seats
+        } else {
+            1
+        }
+    }
+
+    fn launch(&self) -> Host {
+        self.world.start_host(&[
+            ("BT_DEBUG_SUPERVISOR_RUN", &self.run),
+            ("BT_DEBUG_TRAY_PICKS", self.world.picks().to_str().unwrap()),
+        ])
+    }
+
+    fn read(&self, name: &str) -> Option<Value> {
+        serde_json::from_slice(&fs::read(self.dir.join(name)).ok()?).ok()
+    }
+
+    fn sample(&self, pid: u32, first: usize) -> Vec<Value> {
+        let until = Instant::now() + Duration::from_secs(if cfg!(windows) { 45 } else { 15 });
+        loop {
+            let mut records = Vec::new();
+            let mut last = None;
+            for i in first..self.count() {
+                let Some(row) = self.read(&format!("link-{i}.json")) else {
+                    break;
+                };
+                if row["host"]["pid"] != pid
+                    || !row["seats"].as_array().is_some_and(|seats| {
+                        !seats.is_empty()
+                            && seats.iter().all(|s| s["seq"].as_u64().unwrap_or(0) >= 3)
+                    })
+                {
+                    last = Some(row);
+                    break;
+                }
+                records.push(row);
+            }
+            let i = first + records.len();
+            if i == self.count() {
+                let mut host = self.read(&format!("host-{pid}.json")).unwrap();
+                assert_eq!(host["process"]["pid"], pid);
+                host["exe"] = json!("<install>/slots/<slot>/browser-terminal");
+                for (i, row) in (first..self.count()).zip(&records) {
+                    let mut ready = self.read(&format!("ready-{i}.json")).unwrap();
+                    assert!(ready["exe"].as_str().unwrap().contains("holders"));
+                    ready["exe"] = json!("<install>/holders/<digest>/browser-terminal");
+                    let result = self.read(&format!("result-{i}.json")).unwrap();
+                    let intent = self.read(&format!("intent-{i}.json")).unwrap();
+                    assert_eq!(result["started"], row["holder"]);
+                    assert_eq!(row["host"], host["process"]);
+                    assert_eq!(intent["run"], row["run"]);
+                    // Whitelist only observations, never upload the fixture,
+                    // its launch environment, its IPC key or the config.
+                    println!(
+                        "BT291_TRACE {}",
+                        json!({"host":host,"intent":intent,"relay":result["mediator"],
+                        "ready":ready,"sample":row})
+                    );
+                }
+                return records;
+            }
+            let exited = last.as_ref().is_some_and(|r| {
+                r["host"]["pid"] == pid
+                    && r["seats"].as_array().is_some_and(|seats| {
+                        seats
+                            .iter()
+                            .any(|s| s["eof"] == true && s["seq"].as_u64().unwrap_or(0) < 3)
+                    })
+            });
+            assert!(
+                !exited && Instant::now() < until && !self.dir.join("error.json").exists(),
+                "missing counter for host {pid} holder {i}, host recorded {}, relay recorded {}, ready {}, error {:?}, disconnect {:?}, last sample {last:?}",
+                self.dir.join(format!("host-{pid}.json")).exists(),
+                self.dir.join(format!("result-{i}.json")).exists(),
+                self.dir.join(format!("ready-{i}.json")).exists(),
+                self.read("error.json"), self.read(&format!("disconnected-{i}.json"))
+            );
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        // A failed assertion must also release the independent processes.
+        let _ = fs::write(self.dir.join("abort"), []);
+        // SIGKILL leaves the Unix socket behind. Remove only this run's
+        // private endpoints, without recursively deleting any directory.
+        #[cfg(target_os = "macos")]
+        for i in 0..self.count() {
+            let path = PathBuf::from(format!("/tmp/bt291-{}-{i}", self.run));
+            let _ = fs::remove_file(path.join("socket"));
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+fn identity(v: &Value) -> ProcessId {
+    serde_json::from_value(v.clone()).unwrap()
+}
+
+fn check_progress(before: &[Value], after: &[Value]) {
+    assert_eq!(before.len(), after.len());
+    for (a, b) in before.iter().zip(after) {
+        assert_eq!(a["holder"], b["holder"]);
+        assert_eq!(
+            a["seats"].as_array().unwrap().len(),
+            b["seats"].as_array().unwrap().len()
+        );
+        for (x, y) in a["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(b["seats"].as_array().unwrap())
+        {
+            assert_eq!(x["shell"], y["shell"]);
+            assert_eq!(x["birth"], y["birth"]);
+            assert_eq!(x["counter"], y["counter"]);
+            assert_eq!(y["gaps"], 0);
+            assert!(identity(&y["counter"]).is_running());
+            assert!(identity(&y["shell"]).is_running());
+            assert!(
+                x["seq"].as_u64().unwrap() < y["seq"].as_u64().unwrap(),
+                "{x} -> {y}"
+            );
+        }
+    }
+}
+
+fn stopped(rows: &[Value]) -> bool {
+    rows.iter().all(|r| {
+        !identity(&r["holder"]).is_running()
+            && r["seats"].as_array().unwrap().iter().all(|s| {
+                !identity(&s["shell"]).is_running() && !identity(&s["counter"]).is_running()
+            })
+    })
+}
+
+#[test]
+fn comparison_fixed_entry() {
+    for seats in [1, 3] {
+        for by_seat in [true, false] {
+            for images in ["host", "holder"] {
+                let lab = Lab::new(by_seat, seats, images);
+                let mut host = lab.launch();
+                let pid = lab.world.wait_serving(OLD);
+                let rows = lab.sample(pid, 0);
+                let mut rss = 0;
+                let mut handles = 0;
+                let mut n = 0;
+                for (i, r) in rows.iter().enumerate() {
+                    let result = lab.read(&format!("result-{i}.json")).unwrap();
+                    let ready = lab.read(&format!("ready-{i}.json")).unwrap();
+                    let intent = lab.read(&format!("intent-{i}.json")).unwrap();
+                    assert_eq!(intent["host"]["pid"], pid);
+                    assert_eq!(result["started"], r["holder"]);
+                    assert_eq!(ready["process"], r["holder"]);
+                    assert_eq!(ready["console"], false);
+                    assert_eq!(ready["digest"], intent["digest"]);
+                    assert_ne!(ready["parent"], pid);
+                    assert!(!identity(&result["mediator"]).is_running());
+                    assert!(ready["exe"].as_str().unwrap().contains("holders"));
+                    for seat in r["seats"].as_array().unwrap() {
+                        assert_eq!(seat["shell_ready"], true);
+                        assert_eq!(seat["gaps"], 0);
+                        assert!(identity(&seat["counter"]).is_running());
+                    }
+                    assert_eq!(r["images"], images);
+                    assert_eq!(r["image_replay"], true);
+                    rss += r["rss"].as_u64().unwrap();
+                    handles += r["handles"].as_u64().unwrap();
+                    n += r["seats"].as_array().unwrap().len();
+                }
+                assert_eq!(n, seats);
+                assert!(rss > 0 && handles > 0);
+                let t = Instant::now();
+                lab.world.pick("quit");
+                wait_for(
+                    "all PTYs and holders to exit",
+                    Duration::from_secs(20),
+                    || stopped(&rows),
+                );
+                let elapsed = t.elapsed().as_millis();
+                assert_eq!(
+                    host.exit_code(Duration::from_secs(20)),
+                    Some(0),
+                    "{}",
+                    host.output()
+                );
+                for i in 0..rows.len() {
+                    let receipt = lab.read(&format!("ended-{i}.json")).unwrap();
+                    assert_eq!(receipt["reason"], "quit");
+                    assert_eq!(receipt["drained"], true);
+                }
+                println!(
+                    "BT291 {}",
+                    json!({"by_seat":by_seat,"seats":seats,"images":images,"holders":rows.len(),"connections":rows.len(),"rss_bytes":rss,"handles":handles,"quit_ms":elapsed})
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn comparison_one_holder_loss() {
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 3, "host");
+        let mut host = lab.launch();
+        let pid = lab.world.wait_serving(OLD);
+        let rows = lab.sample(pid, 0);
+        let target = identity(&rows[0]["holder"]);
+        let image = browser_terminal::update::process::image_path(target.pid).unwrap();
+        assert!(image
+            .canonicalize()
+            .unwrap()
+            .starts_with(lab.world.install.canonicalize().unwrap().join("holders")));
+        assert!(target.kill());
+        wait_for("lost PTYs to disappear", Duration::from_secs(15), || {
+            stopped(&rows[..1])
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        check_progress(&rows[1..], &lab.sample(pid, 1));
+        assert_eq!(lab.world.who().unwrap().1, pid);
+        let lost = rows[0]["seats"].as_array().unwrap().len();
+        assert_eq!(lost, if by_seat { 1 } else { 3 });
+        println!(
+            "BT291 {}",
+            json!({"by_seat":by_seat,"lost":lost,"continued":3-lost})
+        );
+        lab.world.pick("quit");
+        assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+        wait_for("survivors to exit", Duration::from_secs(15), || {
+            stopped(&rows)
+        });
+    }
+}
+
+#[test]
+fn comparison_rebind_and_updates() {
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "holder");
+        let mut initial = lab.launch();
+        let pid = lab.world.wait_serving(OLD);
+        let mut rows = lab.sample(pid, 0);
+        // Disappear without asking any holder to stop. The subsequent
+        // fixed entry must actually acquire the writer lock AND the port.
+        assert!(identity(&rows[0]["host"]).kill());
+        initial.child.wait().unwrap();
+        while_absent(&lab, &rows);
+        let _host = lab.launch();
+        let mut previous = lab.world.wait_serving(OLD);
+        assert_ne!(pid, previous);
+        let now = lab.sample(previous, 0);
+        check_progress(&rows, &now);
+        rows = now;
+        for (version, slot) in [("0.5.1", Slot::B), ("0.5.2", Slot::C)] {
+            lab.world.releases.publish(version, Wrong::Nothing);
+            let (code, answer) = lab.world.apply();
+            assert_eq!(code, 202, "{answer}");
+            let next = lab.world.wait_serving(version);
+            assert_ne!(next, previous);
+            assert_eq!(lab.world.selection().0, slot);
+            let now = lab.sample(next, 0);
+            check_progress(&rows, &now);
+            rows = now;
+            previous = next;
+        }
+        // A is free again. Exercise the actual operation Windows refuses
+        // on an in-use executable, even when the third update is not run.
+        let a = layout::product_path(&lab.world.install, Slot::A);
+        if a.exists() {
+            fs::remove_file(&a).unwrap();
+        }
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        place_product(&a, &versioned("0.5.3"));
+        lab.world.pick("quit");
+        wait_for(
+            "the second successor and all holders to end",
+            Duration::from_secs(20),
+            || stopped(&rows) && lab.world.who().is_none(),
+        );
+        println!(
+            "BT291 {}",
+            json!({"by_seat":by_seat,"rebound":true,"commits":2,"reused":"a"})
+        );
+    }
+}
+
+#[test]
+fn comparison_refuses_a_damaged_copy_before_start() {
+    let lab = Lab::new(true, 1, "host");
+    let source = layout::product_path(&lab.world.install, Slot::A);
+    let digest = sha256_hex(&fs::read(source).unwrap());
+    let copy = lab
+        .world
+        .install
+        .join("holders")
+        .join(digest)
+        .join(layout::PRODUCT_FILE);
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, b"damaged").unwrap();
+    let mut host = lab.launch();
+    lab.world.wait_serving(OLD);
+    assert_eq!(
+        lab.read("error.json"),
+        Some(json!("holder digest mismatch"))
+    );
+    assert_eq!(fs::read(copy).unwrap(), b"damaged");
+    assert!(!lab.dir.join("intent-0.json").exists());
+    lab.world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+}
+
+#[test]
+fn comparison_close_one_seat_during_output() {
+    close_one(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn comparison_close_one_seat_with_a_blocked_write() {
+    close_one(true);
+}
+
+fn close_one(blocked: bool) {
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "host");
+        let mut host = lab.launch();
+        let pid = lab.world.wait_serving(OLD);
+        let before = lab.sample(pid, 0);
+        let ended = &before[0]["seats"][0];
+        let unaffected = if by_seat {
+            &before[1]["seats"][0]
+        } else {
+            &before[0]["seats"][1]
+        };
+        if blocked {
+            fs::write(lab.dir.join("fill-first"), []).unwrap();
+            wait_for(
+                "one blocked write observed for at least 250ms",
+                Duration::from_secs(15),
+                || {
+                    lab.read("link-0.json")
+                        .is_some_and(|v| v["seats"][0]["writing_ms"].as_u64().unwrap_or(0) >= 250)
+                },
+            );
+        }
+        fs::write(lab.dir.join("close-first"), []).unwrap();
+        wait_for(
+            "EOF and release of the first seat",
+            Duration::from_secs(15),
+            || lab.dir.join("closed.json").exists(),
+        );
+        let receipt = lab.read("closed.json").unwrap();
+        assert_eq!(receipt["birth"], ended["birth"]);
+        assert_eq!(receipt["eof"], true);
+        assert_eq!(receipt["writing_ms"], 0);
+        assert_eq!(receipt["gaps"], 0);
+        assert!(!identity(&ended["shell"]).is_running());
+        assert!(!identity(&ended["counter"]).is_running());
+        #[cfg(windows)]
+        assert_eq!(receipt["tail"], true, "missing final ConPTY bytes");
+        wait_for(
+            "the second counter to advance",
+            Duration::from_secs(10),
+            || {
+                let Some(link) = lab.read(if by_seat {
+                    "link-1.json"
+                } else {
+                    "link-0.json"
+                }) else {
+                    return false;
+                };
+                let second = &link["seats"][if by_seat { 0 } else { 1 }];
+                second["birth"] == unaffected["birth"]
+                    && second["counter"] == unaffected["counter"]
+                    && second["gaps"] == 0
+                    && second["seq"].as_u64() > unaffected["seq"].as_u64()
+            },
+        );
+        lab.world.pick("quit");
+        assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+        wait_for("the rest to end", Duration::from_secs(20), || {
+            stopped(&before)
+        });
+    }
+}
+
+// Triggered only after the actual host is gone. The next host has not
+// even been launched yet. Both samples must come from the existing PTYs.
+fn while_absent(lab: &Lab, rows: &[Value]) {
+    assert!(!identity(&rows[0]["host"]).is_running());
+    let sample = |turn: usize| {
+        fs::write(lab.dir.join(format!("sample-{turn}")), []).unwrap();
+        let mut out = Vec::new();
+        for i in 0..lab.count() {
+            let name = format!("away-{turn}-{i}.json");
+            wait_for(
+                "output evidence in the host's absence",
+                Duration::from_secs(5),
+                || lab.read(&name).is_some(),
+            );
+            out.push(lab.read(&name).unwrap());
+        }
+        out
+    };
+    let first = sample(1);
+    std::thread::sleep(Duration::from_millis(700));
+    let second = sample(2);
+    check_progress(&first, &second);
+    println!("BT291_AWAY {}", json!({"first":first,"second":second}));
+    assert!(lab.world.who().is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "uses the logged-in user's GUI launchd domain with a temporary, uniquely labelled job"]
+fn comparison_launch_agent_group() {
+    struct Agent(String);
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            let _ = Command::new("launchctl")
+                .args(["bootout", &self.0])
+                .output();
+        }
+    }
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "host");
+        let world = &lab.world;
+        let name = format!("com.browser-terminal.comparison.{}", lab.run);
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let file = lab.dir.join("agent.plist");
+        let mut vars: BTreeMap<_, _> = world.env().into_iter().collect();
+        vars.insert("BT_DEBUG_SUPERVISOR_RUN".into(), lab.run.clone());
+        vars.insert(
+            "BT_DEBUG_TRAY_PICKS".into(),
+            world.picks().to_string_lossy().into_owned(),
+        );
+        vars.insert(
+            "TMPDIR".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+        let launch = json!({"Label":name,"RunAtLoad":true,"ProgramArguments":[world.install.join(CONSOLE_ENTRY),"--config",world.config],
+            "WorkingDirectory":world.root,"EnvironmentVariables":vars});
+        fs::write(&file, launch.to_string()).unwrap();
+        assert!(Command::new("plutil")
+            .args(["-convert", "xml1"])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success());
+        let ran = Command::new("launchctl")
+            .args(["bootstrap", &domain])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let agent = Agent(format!("{domain}/{name}"));
+        let pid = world.wait_serving(OLD);
+        let before = lab.sample(pid, 0);
+        let process = identity(&before[0]["host"]);
+        let group = unsafe { libc::getpgid(pid as i32) };
+        assert_eq!(
+            group, pid as i32,
+            "only the dedicated group leader can be targeted"
+        );
+        assert!(group > 1 && group != unsafe { libc::getpgrp() } && process.is_running());
+        for (i, r) in before.iter().enumerate() {
+            let ready = lab.read(&format!("ready-{i}.json")).unwrap();
+            assert_eq!(ready["process"], r["holder"]);
+            assert_ne!(ready["group"], group);
+        }
+        assert_eq!(unsafe { libc::killpg(group, libc::SIGKILL) }, 0);
+        wait_for(
+            "launchd's test host to exit",
+            Duration::from_secs(15),
+            || !process.is_running(),
+        );
+        drop(agent);
+        while_absent(&lab, &before);
+        let mut after = lab.launch();
+        check_progress(&before, &lab.sample(world.wait_serving(OLD), 0));
+        world.pick("quit");
+        assert_eq!(after.exit_code(Duration::from_secs(20)), Some(0));
+        wait_for("agent holders", Duration::from_secs(15), || {
+            stopped(&before)
+        });
+        println!(
+            "BT291 {}",
+            json!({"by_seat":by_seat,"launch_agent":true,"group_killed":true,"continued":2})
+        );
+    }
+}
+
+/// BT-008 FR-18.1. The test owns this *outer* Job. The PowerShell wrapper
+/// waits at ReadLine until it has been assigned, before starting bt.
+#[cfg(windows)]
+#[test]
+fn comparison_external_job_and_process_tree() {
+    use browser_terminal::update::{job::OwnJob, verdict::JOB_KILL_ON_CLOSE};
+    use std::os::windows::io::AsRawHandle;
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "host");
+        let w = &lab.world;
+        let outer = OwnJob::create(JOB_KILL_ON_CLOSE).unwrap();
+        let mut wrapper=Command::new("powershell.exe")
+            .args(["-NoProfile","-NoLogo","-NonInteractive","-Command",
+                "if ([Console]::ReadLine() -eq 'run') { & $env:BT_TEST_ENTRY --config $env:BT_TEST_CONFIG }"])
+            .envs(w.env()).env("BT_DEBUG_SUPERVISOR_RUN",&lab.run)
+            .env("BT_TEST_ENTRY",w.install.join(CONSOLE_ENTRY))
+            .env("BT_TEST_CONFIG",&w.config)
+            .stdin(Stdio::piped()).spawn().unwrap();
+        outer.assign(wrapper.as_raw_handle()).unwrap();
+        writeln!(wrapper.stdin.take().unwrap(), "run").unwrap();
+        let pid = w.wait_serving(OLD);
+        let before = lab.sample(pid, 0);
+        let host = lab.read(&format!("host-{pid}.json")).unwrap();
+        assert_eq!(host["ambient"]["in_job"], true);
+        drop(outer);
+        let _ = wrapper.wait();
+        w.wait_nobody_answers();
+        while_absent(&lab, &before);
+        let mut next = lab.launch();
+        let new_pid = w.wait_serving(OLD);
+        let resumed = lab.sample(new_pid, 0);
+        check_progress(&before, &resumed);
+        let process = identity(&resumed[0]["host"]);
+        assert!(process.is_running() && process.pid == new_pid);
+        assert_eq!(
+            browser_terminal::update::process::image_path(new_pid)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            layout::product_path(&w.install, Slot::A)
+                .canonicalize()
+                .unwrap()
+        );
+        let killed = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &new_pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(killed.status.success(), "{killed:?}");
+        let _ = next.child.wait();
+        assert!(!process.is_running());
+        std::thread::sleep(Duration::from_millis(700));
+        let mut final_host = lab.launch();
+        check_progress(&resumed, &lab.sample(w.wait_serving(OLD), 0));
+        w.pick("quit");
+        assert_eq!(final_host.exit_code(Duration::from_secs(20)), Some(0));
+        wait_for("all outside the test Job", Duration::from_secs(15), || {
+            stopped(&resumed)
+        });
+        println!(
+            "BT291 {}",
+            json!({"by_seat":by_seat,"external_job":true,"ambient":host["ambient"],"tree":true})
+        );
+    }
+}

@@ -1,0 +1,43 @@
+name: PTY supervisor comparison
+on:
+  pull_request:
+    paths:
+      - 'rust/spikes/291/**'
+      - 'rust/src/pty/**'
+      - 'rust/src/main.rs'
+      - 'rust/src/supervisor.rs'
+      - 'rust/tests/update_e2e.rs'
+      - '.github/workflows/supervisor-comparison.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Check counter framing
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --bin browser-terminal comparison::
+      - name: Check startup and shutdown in both PTY layouts
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e
+          comparison::comparison_close_one_seat_during_output -- --exact --nocapture
+      - name: Compare disposable installs through the fixed entry
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e
+          comparison:: -- --test-threads=1 --nocapture --skip comparison_close_one_seat_during_output

@@ -73,8 +73,14 @@ pub struct ConPtyBackend;
 
 impl PtyBackend for ConPtyBackend {
     fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
-        spawn(spec, sink).map(|pty| Box::new(pty) as Box<dyn Pty>)
+        spawn(spec, sink, false).map(|pty| Box::new(pty) as Box<dyn Pty>)
     }
+}
+
+/// BT-008 FR-18. Only the comparison workload gets a Job per PTY.
+#[cfg(all(feature = "supervisor-lab", debug_assertions))]
+pub fn comparison_seat(spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+    spawn(spec, sink, true).map(|pty| Box::new(pty) as Box<dyn Pty>)
 }
 
 /// The pseudo console handle, closed exactly once. Stored as an integer so
@@ -99,15 +105,23 @@ impl Drop for PseudoConsole {
 }
 
 /// The shell's process handle.
-struct Process(isize);
+struct Process {
+    handle: isize,
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    seat: Mutex<Option<crate::update::job::OwnJob>>,
+}
 
 impl Process {
     fn handle(&self) -> HANDLE {
-        self.0 as HANDLE
+        self.handle as HANDLE
     }
 
     /// End the process. Harmless when it has already exited.
     fn terminate(&self) {
+        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+        if self.seat.lock().unwrap().take().is_some() {
+            return; // Closing this seat's Job also terminates its descendants.
+        }
         unsafe { TerminateProcess(self.handle(), 1) };
     }
 }
@@ -244,7 +258,7 @@ pub fn environment_block(
     block
 }
 
-fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
+fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty> {
     unsafe {
         let mut in_read: HANDLE = std::ptr::null_mut();
         let mut in_write: HANDLE = std::ptr::null_mut();
@@ -316,13 +330,16 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
         let env = environment_block(std::env::vars_os().filter(|(name, _)| !spec.unset.iter().any(|s| s.to_uppercase() == name.to_string_lossy().to_uppercase())), &spec.env);
         let cwd = wide(spec.cwd.as_os_str());
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+        let flags = if _isolate { flags | windows_sys::Win32::System::Threading::CREATE_SUSPENDED } else { flags };
         let created = CreateProcessW(
             std::ptr::null(),
             cmd.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             0, // bInheritHandles = FALSE
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            flags,
             env.as_ptr() as *const c_void,
             cwd.as_ptr(),
             &si.StartupInfo,
@@ -333,8 +350,34 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<ConPty> {
         if created == 0 {
             return Err(create_err);
         }
+        // Assign before the first instruction so even the first child
+        // belongs to this seat. A failed assignment starts nothing.
+        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+        let seat = if _isolate {
+            let assigned = crate::update::job::OwnJob::create(crate::update::verdict::JOB_KILL_ON_CLOSE)
+                .and_then(|job| {
+                    job.assign(pi.hProcess)?;
+                    if windows_sys::Win32::System::Threading::ResumeThread(pi.hThread) == u32::MAX {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(job)
+                });
+            match assigned {
+                Ok(job) => Some(job),
+                Err(e) => {
+                    TerminateProcess(pi.hProcess, 1);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                    return Err(e);
+                }
+            }
+        } else { None };
         CloseHandle(pi.hThread);
-        let process = Arc::new(Process(pi.hProcess as isize));
+        let process = Arc::new(Process {
+            handle: pi.hProcess as isize,
+            #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+            seat: Mutex::new(seat),
+        });
         let pid = pi.dwProcessId;
 
         // The shell is running now. If a thread below cannot be started the

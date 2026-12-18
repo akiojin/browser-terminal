@@ -1,0 +1,374 @@
+//! BT-008 FR-17/18. Instrumented builds only. A synthetic, finite workload
+//! under a disposable install, isolated from ordinary tabs and their store.
+//! Holders have no general-purpose spawn, input, or network interface.
+mod holder;
+#[cfg(target_os = "macos")]
+#[path = "mac.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod os;
+
+use browser_terminal::{
+    image::Images,
+    install,
+    update::{
+        build,
+        journal::write_atomically,
+        process::ProcessId,
+        spawn::{self, SelfRecord},
+    },
+};
+use bt_install::{layout, selection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const PROTOCOL: u32 = 1;
+const RUN: &str = "BT_DEBUG_SUPERVISOR_RUN";
+const HOLDER: &str = "--comparison-holder";
+const PROBE: &str = "--comparison-capabilities";
+static ACTIVE: OnceLock<PathBuf> = OnceLock::new();
+static START: OnceLock<Value> = OnceLock::new();
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    run: Uuid,
+    by_seat: bool,
+    seats: usize,
+    images: String,
+}
+impl Plan {
+    fn load(dir: &Path) -> io::Result<Self> {
+        let plan: Self = read(&dir.join("plan.json"))?;
+        require(
+            dir.file_name() == Some(plan.run.to_string().as_ref())
+                && (1..=4).contains(&plan.seats)
+                && matches!(plan.images.as_str(), "holder" | "host"),
+            "invalid experiment",
+        )?;
+        Ok(plan)
+    }
+    fn count(&self) -> usize {
+        if self.by_seat {
+            self.seats
+        } else {
+            1
+        }
+    }
+}
+
+fn require(ok: bool, what: &str) -> io::Result<()> {
+    ok.then_some(())
+        .ok_or_else(|| io::Error::other(what.to_owned()))
+}
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+fn record(path: &Path, v: &impl Serialize) -> io::Result<()> {
+    write_atomically(path, &serde_json::to_vec(v)?)
+}
+fn hash(exe: &Path) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut fs::File::open(exe)?, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+fn write_frame(s: &mut impl Write, v: &impl Serialize) -> io::Result<()> {
+    let b = serde_json::to_vec(v)?;
+    s.write_all(&(b.len() as u32).to_le_bytes())?;
+    s.write_all(&b)
+}
+fn frame<T: serde::de::DeserializeOwned>(s: &mut impl Read) -> io::Result<T> {
+    let mut n = [0; 4];
+    s.read_exact(&mut n)?;
+    let n = u32::from_le_bytes(n) as usize;
+    require(n <= 128 * 1024, "oversized comparison message")?;
+    let mut bytes = vec![0; n];
+    s.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn startup() -> Value {
+    let r = SelfRecord::take();
+    // Never serialize the SelfRecord itself: its environment includes
+    // everything the test runner inherited.
+    json!({"process":r.process,"parent":r.parent_pid,"ambient":r.job,"console":r.has_console,
+           "group":r.process_group,"session":r.session,"exe":env::current_exe().ok(),
+           "launcher": install::LaunchInfo::from_env().map(|l|l.launcher_version)})
+}
+
+pub fn internal() {
+    let mut args = env::args_os().skip(1);
+    match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some(PROBE) => {
+            println!("{} {PROTOCOL}", build::version());
+            std::process::exit(0);
+        }
+        Some(HOLDER) => {
+            // The relay starts the verified copy in the lab directory.
+            let result = (|| -> io::Result<()> {
+                let dir = env::current_dir()?;
+                let i: usize = args
+                    .next()
+                    .and_then(|v| v.to_str()?.parse().ok())
+                    .ok_or_else(|| io::Error::other("missing holder id"))?;
+                let plan = Plan::load(&dir)?;
+                require(i < plan.count(), "unknown holder")?;
+                if let Err(e) = holder::run(&dir, i, &plan, startup()) {
+                    let _ = record(&dir.join("error.json"), &e.to_string());
+                    return Err(e);
+                }
+                Ok(())
+            })();
+            std::process::exit(if result.is_ok() { 0 } else { 1 })
+        }
+        Some("--comparison-counter") => holder::counter(),
+        _ => {
+            if env::var_os(RUN).is_some() {
+                let _ = START.set(startup());
+            }
+        }
+    }
+}
+
+// A digest is immutable. Never overwrite a copy (including one in use),
+// and never execute a file that differed even before our capability probe.
+fn copy_of(install: &Path, exe: &Path, digest: &str) -> io::Result<PathBuf> {
+    let parent = install.join("holders").join(digest);
+    fs::create_dir_all(&parent)?;
+    let target = parent.join(layout::PRODUCT_FILE);
+    if !target.try_exists()? {
+        let tmp = parent.join(Uuid::new_v4().to_string());
+        fs::copy(exe, &tmp)?;
+        let publish = fs::hard_link(&tmp, &target);
+        fs::remove_file(tmp)?;
+        publish?;
+    }
+    require(
+        target.symlink_metadata()?.is_file() && hash(&target)? == digest,
+        "holder digest mismatch",
+    )?;
+    let answer = std::process::Command::new(&target).arg(PROBE).output()?;
+    require(
+        answer.status.success()
+            && String::from_utf8_lossy(&answer.stdout).trim()
+                == format!("{} {PROTOCOL}", build::version()),
+        "holder protocol mismatch",
+    )?;
+    Ok(target)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    run: Uuid,
+    version: u32,
+    owner: ProcessId,
+    holder: ProcessId,
+    key: String,
+}
+
+fn supervise(dir: &Path, plan: &Plan) -> io::Result<()> {
+    let (install, slot) =
+        install::current_install().ok_or_else(|| io::Error::other("expected installed product"))?;
+    require(
+        selection::read(&install).is_ok_and(|s| s.confirmed() == slot),
+        "unconfirmed slot",
+    )?;
+    let me = ProcessId::current();
+    let mut start = START.get().cloned().unwrap_or_default();
+    start["slot"] = json!(slot.name());
+    start["job"] = json!(browser_terminal::update::job::ambient());
+    record(&dir.join(format!("host-{}.json", me.pid)), &start)?;
+    let state = dir.join("pty-supervisor");
+    // A partial activation never permits rebuilding a missing holder.
+    let new = match fs::create_dir(&state) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+    if new {
+        let exe = env::current_exe()?;
+        let digest = hash(&exe)?;
+        let copy = copy_of(&install, &exe, &digest)?;
+        // Only the lab gets these files. Neither the credentials nor a
+        // snapshot of the user's environment go in the launch records.
+        record(&state.join("key"), &Uuid::new_v4().to_string())?;
+        for i in 0..plan.count() {
+            let spec = spawn::Spec {
+                program: copy.to_string_lossy().into_owned(),
+                args: vec![HOLDER.into(), i.to_string()],
+                env: env::vars()
+                    .filter(|(k, _)| {
+                        matches!(
+                            k.to_ascii_uppercase().as_str(),
+                            "PATH"
+                                | "SYSTEMROOT"
+                                | "WINDIR"
+                                | "SYSTEMDRIVE"
+                                | "TEMP"
+                                | "TMP"
+                                | "TMPDIR"
+                                | "LANG"
+                                | "USERPROFILE"
+                                | "COMSPEC"
+                                | "PSMODULEPATH"
+                                | "LOCALAPPDATA"
+                                | "APPDATA"
+                        )
+                    })
+                    .collect(),
+                current_dir: dir.to_string_lossy().into_owned(),
+            };
+            let intent = json!({"host":me,"run":plan.run,"digest":digest,"version":build::version(),"protocol":PROTOCOL,"slot":slot.name(),"args":spec.args});
+            record(&dir.join(format!("intent-{i}.json")), &intent)?;
+            let path = dir.join(format!("result-{i}.json"));
+            match spawn::start_successor(&exe, &spec, &state.join(format!("relay-{i}"))) {
+                Ok(reply) => record(&path, &reply)?,
+                Err(e) => {
+                    record(&path, &json!({"error":e.to_string()}))?;
+                    return Err(io::Error::other(e.to_string()));
+                }
+            }
+        }
+    }
+    for i in 0..plan.count() {
+        let result: spawn::RelayResult = read(&dir.join(format!("result-{i}.json")))?;
+        let holder = result
+            .started
+            .ok_or_else(|| io::Error::other("missing holder"))?;
+        let hello = Hello {
+            run: plan.run,
+            version: PROTOCOL,
+            owner: me,
+            holder,
+            key: read(&state.join("key"))?,
+        };
+        let dir = dir.to_owned();
+        let plan = plan.clone();
+        thread::spawn(move || {
+            if let Err(e) = observe(&dir, i, &plan, hello) {
+                if !dir.join("quit").exists() {
+                    let _ = record(&dir.join(format!("disconnected-{i}.json")), &e.to_string());
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
+    let end = Instant::now() + Duration::from_secs(40);
+    let mut link = loop {
+        require(hello.holder.is_running(), "holder exited")?;
+        match os::connect(plan.run, i, hello.holder.pid) {
+            Ok(link) => break link,
+            Err(_) if Instant::now() < end => thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e),
+        }
+    };
+    write_frame(&mut link, &hello)?;
+    let mut retained = vec![];
+    if plan.images == "host" {
+        for _ in 0..if plan.by_seat { 1 } else { plan.seats } {
+            retained.push(image_replay()?);
+        }
+    }
+    loop {
+        let mut row: Value = frame(&mut link)?;
+        require(
+            row["holder"] == json!(hello.holder) && row["run"] == json!(plan.run),
+            "wrong holder",
+        )?;
+        row["host"] = json!(hello.owner);
+        row["images"] = json!(plan.images);
+        if plan.images == "host" {
+            row["image_replay"] = json!(!retained.is_empty());
+        }
+        record(&dir.join(format!("link-{i}.json")), &row)?;
+    }
+}
+
+// The lab is a separate workload, never a proxy for a user's sessions.
+// Called exclusively with the writer lock, never by a trial.
+pub fn owned(area: &Path) {
+    let Some(run) = env::var(RUN).ok().and_then(|v| Uuid::parse_str(&v).ok()) else {
+        return;
+    };
+    if ACTIVE.get().is_some() {
+        return;
+    }
+    let dir = area.join(run.to_string());
+    // No diagnostics on disk until the disposable fixture is known.
+    // In particular, a stale debug environment must never create a
+    // directory next to a real configuration file.
+    if !dir.canonicalize().is_ok_and(|p| p == dir)
+        || !env::temp_dir()
+            .canonicalize()
+            .is_ok_and(|tmp| dir.starts_with(tmp))
+        || !area
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.to_string_lossy().starts_with("bt 更新 e2e-"))
+    {
+        eprintln!("comparison: expected disposable test directory");
+        return;
+    }
+    let result = (|| -> io::Result<()> {
+        let plan = Plan::load(&dir)?;
+        supervise(&dir, &plan)?;
+        let _ = ACTIVE.set(dir.clone());
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!("comparison: {e}");
+        let _ = record(&dir.join("error.json"), &e.to_string());
+        let _ = fs::write(dir.join("abort"), []);
+    }
+}
+
+pub fn quit() {
+    if let Some(dir) = ACTIVE.get() {
+        if let Err(e) = record(&dir.join("quit"), &ProcessId::current()) {
+            eprintln!("comparison: shutdown request: {e}");
+        }
+    }
+}
+
+/// Run the same interrupted OSC on either side of IPC. Throw away the
+/// decoder halfway through conversion and replay from the last safe byte.
+/// Retain the image cache through the resource sample.
+fn image_replay() -> io::Result<Images> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec();
+    png.resize(256 * 1024, 0);
+    let raw = format!("\x1b]1337;File=inline=1:{}\x07after", STANDARD.encode(&png));
+    let mut interrupted = Images::default();
+    require(
+        interrupted
+            .lift(&raw.as_bytes()[..raw.len() / 2])
+            .is_empty(),
+        "partial image escaped",
+    )?;
+    drop(interrupted);
+    let mut again = Images::default();
+    let mut out = vec![];
+    for bytes in raw.as_bytes().chunks(4093) {
+        out.extend(again.lift(bytes));
+    }
+    require(
+        out == b"\x1b]7373;bt;image;1;1;1;auto;auto;1;0\x07after"
+            && again.get(1).is_some_and(|v| *v.bytes == png),
+        "image replay mismatch",
+    )?;
+    Ok(again)
+}

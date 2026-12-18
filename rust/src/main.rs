@@ -75,6 +75,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+#[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+#[path = "../spikes/291/mod.rs"]
+mod comparison;
+
 struct Args {
     config: Option<PathBuf>,
     ui: Option<PathBuf>,
@@ -294,6 +298,8 @@ fn answer_version() {
 
 fn main() {
     browser_terminal::stages::process_started();
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    comparison::internal();
     answer_version();
     answer_launch_probe();
     browser_terminal::installer::probe::answer_switch_probe();
@@ -610,6 +616,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // show the hold, without ever giving a restore plan to the coordinator.
     let pending = Arc::new(supervisor::RestoreHold::default());
     let deferred = if on_trial { None } else { supervisor::check(&area).err() };
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    if !on_trial && deferred.is_none() { comparison::owned(&area); }
     let store_file = store::store_path(&area);
     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
     if let Some(why) = deferred {
@@ -760,6 +768,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     writer.acquire(&data_dir).unwrap_or_else(|why| fail_on_trial(&why, &why));
                     build::die_at("candidate:before-restore");
                     let deferred = supervisor::check(&data_dir).err();
+                    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+                    if deferred.is_none() { comparison::owned(&data_dir); }
                     // The predecessor is gone: what it saved last is what
                     // is restored. Exactly once.
                     let reading = persist.then(|| store::read_for_restore(&store_file, &display_dir));
@@ -1024,6 +1034,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
         }
     };
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    if matches!(stop, Stop::Asked(Ok(()))) { comparison::quit(); }
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
     tray_task.abort();
 
