@@ -1,0 +1,45 @@
+//! Fixed test program input. Real PNGs with distinct contents, a BEL and
+//! an ST terminator. No filesystem access or terminal escape fixtures on disk.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Guide {
+    pub first: usize,
+    pub half: usize,
+    pub end: usize,
+    pub hashes: [String; 3],
+}
+
+pub fn input() -> (Guide, [Vec<u8>; 3]) {
+    let png = |color| {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 256, 256);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_compression(png::Compression::NoCompression);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[color, 33, 166, 255].repeat(256 * 256))
+            .unwrap();
+        file
+    };
+    let images = [png(32), png(96), png(224)];
+    let hashes = images
+        .each_ref()
+        .map(|v| format!("{:x}", Sha256::digest(v)));
+    let [a, b, c] = images.map(|v| STANDARD.encode(v));
+    let (left, right) = b.split_at(b.len() / 2);
+    // '~' is the start marker in the counter's otherwise numeric stream.
+    let first = format!("~before\x1b]1337;File=inline=1:{a}\x07between").into_bytes();
+    let half = format!("\x1b]1337;File=inline=1:{left}").into_bytes();
+    let rest = format!("{right}\x1b\\next\x1b]1337;File=inline=1:{c}\x07after").into_bytes();
+    let guide = Guide {
+        first: first.len(),
+        half: first.len() + half.len(),
+        end: first.len() + half.len() + rest.len(),
+        hashes,
+    };
+    (guide, [first, half, rest])
+}

@@ -8,6 +8,10 @@ mod os;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
+#[cfg(target_os = "macos")]
+mod picture;
+#[cfg(target_os = "macos")]
+mod picture_input;
 
 use browser_terminal::{
     image::Images,
@@ -33,7 +37,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const RUN: &str = "BT_DEBUG_SUPERVISOR_RUN";
 const HOLDER: &str = "--comparison-holder";
 const PROBE: &str = "--comparison-capabilities";
@@ -277,8 +281,10 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
         }
     };
     write_frame(&mut link, &hello)?;
+    #[cfg(target_os = "macos")]
+    let mut receiver = picture::Receiver::default();
     let mut retained = vec![];
-    if plan.images == "host" {
+    if plan.images == "host" && !dir.join("probe-images").is_file() {
         for _ in 0..if plan.by_seat { 1 } else { plan.seats } {
             retained.push(image_replay()?);
         }
@@ -293,6 +299,10 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
         row["images"] = json!(plan.images);
         if plan.images == "host" {
             row["image_replay"] = json!(!retained.is_empty());
+        }
+        #[cfg(target_os = "macos")]
+        if i == 0 && dir.join("probe-images").is_file() {
+            row["picture"] = receiver.receive(&mut link, dir, &row, plan.images == "holder")?;
         }
         record(&dir.join(format!("link-{i}.json")), &row)?;
     }

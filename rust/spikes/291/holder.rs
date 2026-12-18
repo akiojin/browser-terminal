@@ -7,7 +7,16 @@ use std::sync::{Arc, Mutex};
 /// startup files. A hard deadline also bounds a broken test's lifetime.
 pub fn counter() -> ! {
     let mut out = io::stdout().lock();
+    #[cfg(target_os = "macos")]
+    let mut emit = env::var_os("BT_COMPARISON_PICTURE").is_some();
     for n in 1..=3600 {
+        #[cfg(target_os = "macos")]
+        if emit && Path::new("send-first").is_file() {
+            if picture::emit(&mut out).is_err() {
+                break;
+            }
+            emit = false;
+        }
         if writeln!(out, "@{}:{n:08};", std::process::id())
             .and_then(|_| out.flush())
             .is_err()
@@ -108,10 +117,26 @@ struct Seat {
     worker: Mutex<Option<PtyWorker>>,
     output: Arc<Mutex<Output>>,
     _images: Option<Images>,
+    #[cfg(target_os = "macos")]
+    capture: Option<Arc<Mutex<picture::Capture>>>,
 }
 
 impl Seat {
-    fn start(dir: &Path, images: bool) -> io::Result<Self> {
+    fn start(dir: &Path, images: bool, _first: bool) -> io::Result<Self> {
+        let birth = Uuid::new_v4();
+        let mut vars = vec![];
+        let probe = dir.join("probe-images").is_file();
+        #[cfg(target_os = "macos")]
+        let capture = if _first && probe {
+            vars.push(("BT_COMPARISON_PICTURE".to_owned(), "1".to_owned()));
+            Some(Arc::new(Mutex::new(picture::Capture::open(
+                dir,
+                *birth.as_bytes(),
+                images,
+            )?)))
+        } else {
+            None
+        };
         #[cfg(windows)]
         let (program, args) = (
             format!(
@@ -147,11 +172,12 @@ impl Seat {
             .filter(|s| s.as_bytes().get(1) == Some(&b':'))
             .unwrap_or(&exe)
             .to_owned();
+        vars.push(("BT_COMPARISON_EXE".into(), exe));
         let spec = SpawnSpec {
             program,
             args: args.into_iter().map(str::to_owned).collect(),
             cwd: dir.into(),
-            env: vec![("BT_COMPARISON_EXE".into(), exe)],
+            env: vars,
             unset: vec![],
             cols: 100,
             rows: 30,
@@ -159,7 +185,15 @@ impl Seat {
         let output = Arc::new(Mutex::new(Output::default()));
         let sink = {
             let out = output.clone();
-            Box::new(move |e| out.lock().unwrap().event(e))
+            #[cfg(target_os = "macos")]
+            let image = capture.clone();
+            Box::new(move |e| {
+                #[cfg(target_os = "macos")]
+                if let (Some(c), PtyEvent::Output(bytes)) = (&image, &e) {
+                    c.lock().unwrap().bytes(bytes);
+                }
+                out.lock().unwrap().event(e)
+            })
         };
         #[cfg(unix)]
         let pty = pty::native_backend().spawn(&spec, sink)?;
@@ -173,11 +207,13 @@ impl Seat {
         #[cfg(windows)]
         let pty = Box::new(Tracked(pty, output.clone()));
         Ok(Self {
-            birth: Uuid::new_v4(),
+            birth,
             shell,
             worker: Mutex::new(Some(PtyWorker::start(pty))),
             output,
-            _images: images.then(image_replay).transpose()?,
+            _images: (images && !probe).then(image_replay).transpose()?,
+            #[cfg(target_os = "macos")]
+            capture,
         })
     }
     fn kill(&self) {
@@ -227,6 +263,8 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             && owner.is_running(),
         "wrong comparison owner",
     )?;
+    #[cfg(target_os = "macos")]
+    let mut offset = None;
     loop {
         let (rss, handles) = os::resources()?;
         let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
@@ -235,6 +273,10 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             &json!({"run":plan.run,"holder":holder,"rss":rss,"handles":handles,
             "seats":rows,"image_replay":plan.images=="holder"}),
         )?;
+        #[cfg(target_os = "macos")]
+        if let Some(c) = &seats[0].capture {
+            picture::transfer(s, c, &mut offset)?;
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -256,7 +298,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     record(&dir.join(format!("ready-{i}.json")), &ready)?;
     let n = if plan.by_seat { 1 } else { plan.seats };
     let seats = (0..n)
-        .map(|_| Seat::start(dir, plan.images == "holder"))
+        .map(|j| Seat::start(dir, plan.images == "holder", i == 0 && j == 0))
         .collect::<io::Result<Vec<_>>>()?;
     // Never wait for an IPC read or a blocked PTY input to start draining.
     // The quit request is durable even if the host dies right after writing it.
@@ -276,7 +318,19 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(windows)]
     let mut filled = false;
     let mut turn = 1;
+    #[cfg(target_os = "macos")]
+    let mut complete = false;
     let reason = loop {
+        #[cfg(target_os = "macos")]
+        if !complete
+            && seats[0]
+                .capture
+                .as_ref()
+                .is_some_and(|c| c.lock().unwrap().complete())
+        {
+            record(&dir.join("wire-complete"), &true)?;
+            complete = true;
+        }
         #[cfg(windows)]
         if i == 0 && !filled && !closed && dir.join("fill-first").is_file() {
             let worker = seats[0].worker.lock().unwrap();

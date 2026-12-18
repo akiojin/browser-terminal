@@ -1,6 +1,9 @@
 //! BT-008 FR-17: crash the process which actually has a partial OSC.
 use super::*;
 
+#[path = "picture_input.rs"]
+mod picture_input;
+
 fn picture(lab: &Lab, pid: u32, phase: &str) -> Value {
     let mut last = None;
     let until = Instant::now() + Duration::from_secs(12);
@@ -37,7 +40,12 @@ fn comparison_image_extraction() {
 fn measure(by_seat: bool, extract: &str, fault: &str) {
     let lab = Lab::new(by_seat, 2, extract);
     let mark = |name: &str| fs::write(lab.dir.join(name), []).unwrap();
-    mark("probe-images");
+    let guide = picture_input::input().0;
+    fs::write(
+        lab.dir.join("probe-images"),
+        serde_json::to_vec(&guide).unwrap(),
+    )
+    .unwrap();
     let mut host = lab.launch();
     let mut pid = lab.world.wait_serving(OLD);
     let before = lab.sample(pid, 0);
@@ -48,6 +56,16 @@ fn measure(by_seat: bool, extract: &str, fault: &str) {
     mark("send-half");
     let mid = picture(&lab, pid, "partial");
     assert_eq!(mid["picture"]["partial"], true);
+    assert_eq!(mid["picture"]["seen"], guide.half);
+    assert_eq!(first["picture"]["raw_safe"], guide.first);
+    assert_eq!(
+        mid["picture"]["extractor_pid"],
+        if extract == "host" {
+            json!(pid)
+        } else {
+            before[0]["holder"]["pid"].clone()
+        }
+    );
     assert_eq!(mid["picture"]["last_id"], first["picture"]["last_id"]);
     assert_eq!(mid["picture"]["raw_safe"], first["picture"]["raw_safe"]);
     assert_eq!(mid["picture"]["out"], first["picture"]["out"]);
@@ -104,6 +122,7 @@ fn measure(by_seat: bool, extract: &str, fault: &str) {
                 3
             }
         );
+        assert_eq!(p["raw_safe"], guide.end);
         assert_eq!(p["exact"], true);
         assert_eq!(p["pixels_ok"], true);
         assert_eq!(p["partial"], false);
@@ -116,6 +135,15 @@ fn measure(by_seat: bool, extract: &str, fault: &str) {
             } else {
                 json!(0)
             }
+        );
+        wait_for(
+            "counter output after the last image",
+            Duration::from_secs(5),
+            || {
+                lab.read("link-0.json").is_some_and(|v| {
+                    v["seats"][0]["seq"].as_u64() > before[0]["seats"][0]["seq"].as_u64()
+                })
+            },
         );
         check_progress(&before, &lab.sample(pid, 0));
         println!(
