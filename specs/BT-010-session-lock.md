@@ -1,8 +1,9 @@
 # BT-010 セッションロック
 
 - 版: 3
-- 状態: 草案
-- 版 3 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)
+- 状態: 確定
+- 版 3 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+  [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 出典: 2026-12-14 の本人提案（セッションを特定の AI にロックし、人間や他の AI が
   触れないようにする。ただし引き継ぎ＝奪う例外を設ける）。設計者相談
   （Codex／GPT-6.3 Astra・reasoning xhigh と Claude Code の2ラウンド：

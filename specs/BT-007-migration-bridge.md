@@ -1,8 +1,9 @@
 # BT-007 移行
 
 - 版: 6
-- 状態: 草案
-- 版 6 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)
+- 状態: 確定
+- 版 6 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+  [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 改訂: 版 3 で、Rust 版の別の版が入っている導入先をインストーラーが自分の版へ
   上げる経路を加えた（「既存の Rust 導入を上げる」FR-19〜FR-26、AC-15〜AC-20。
   Issue #127。実機で、自己更新の適用部分を持たない 0.5.0 から上がる正規の経路が

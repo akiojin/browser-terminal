@@ -1,8 +1,9 @@
 # BT-008 適合性と検証
 
 - 版: 2
-- 状態: 草案
-- 版 2 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)
+- 状態: 確定
+- 版 2 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+  [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 出典: 設計書 v0.2 §10（および §12 のスパイクで決める未決事項）
 
 ## 目的

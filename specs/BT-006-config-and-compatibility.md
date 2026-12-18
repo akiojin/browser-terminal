@@ -1,8 +1,9 @@
 # BT-006 設定と互換
 
 - 版: 27
-- 状態: 草案
-- 版 27 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)
+- 状態: 確定
+- 版 27 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+  [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 版 26 の出典: [Issue #229 の設計合意](https://github.com/akiojin/browser-terminal/issues/229#issuecomment-7801438938)
   （2026-12-17。[公開範囲](https://github.com/akiojin/browser-terminal/issues/229#issuecomment-7801355926)と
   [単席のクローズ・監査の規則](https://github.com/akiojin/browser-terminal/issues/229#issuecomment-7801408420)）。
@@ -50,6 +51,11 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
 ### 互換を維持するもの
 
 - FR-1: 設定ファイル形式（config.toml）を現行と互換に保つ。
+  PTY の保持は BT-001 FR-16 の条件が揃えば自動で有効になる。利用者の明示設定は
+  不要で、`config.toml` に有効化のための項目を追加しない。自動有効化と本体不在中の
+  作業継続を BT-005 FR-19 に従って表示する。
+  `persist_sessions` はセッションの永続化を制御し、PTY の保持の可否には影響しない。
+  永続化が無効な場合の未保存出力は BT-003 FR-88 に従いメモリだけに保持する。
 - FR-2: 設定ディレクトリを現行と同じにする。
 - FR-3: ポートは 17337 とする。
 - FR-4: トークンの仕組みを現行と互換に保つ。
@@ -858,6 +864,9 @@ API の操作を人によるタブの選択として記録しない。覚えて�
 
 - AC-1: 現行 Node 版が使っていた設定ディレクトリと config.toml を、そのまま
   Rust 版が読んで起動する。ポートは 17337、トークンは既存のものが使える。
+  - BT-001 FR-16 の条件を満たす環境で、既存の `config.toml` を変更せずに保持が
+    自動で有効になり、BT-005 FR-19 の案内が表示される。`persist_sessions = false`
+    でも同じ動作となり、未保存出力はディスクに書き込まれない。
 - AC-2: 型の合わない値を含む config.toml でも起動し、その値は既定に落ちる。
 - AC-3: チャネル切替で config.toml を書き換えた後、対象行以外（コメントと
   改行コードを含む）がバイト一致である。

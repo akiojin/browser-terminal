@@ -1,8 +1,9 @@
 # BT-004 セッションガード
 
 - 版: 3
-- 状態: 草案
-- 版 3 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)
+- 状態: 確定
+- 版 3 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+  [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 出典: 設計書 v0.2 §7。版 2 は Issue #129 の本文とコメント（2026-12-09 の
   オーナー判断）、Issue #81（2026-12-05）
 - 改訂: 版 2 で、更新の適用は開いているタブ／セッションの終了を前提にしない

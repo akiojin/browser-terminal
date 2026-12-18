@@ -1,8 +1,9 @@
 # BT-003 セッション永続化と復元
 
 - 版: 36
-- 状態: 草案
-- 版 36 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)
+- 状態: 確定
+- 版 36 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+  [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 版 35 の出典: [Issue #229 の設計合意](https://github.com/akiojin/browser-terminal/issues/229#issuecomment-7801438938)
   （2026-12-17。エージェント API からの単席のクローズと再オープン）。
 - 版 34 の出典: Issue #283（2026-12-17 オーナー決定 A と往復 1 の合流記録）。

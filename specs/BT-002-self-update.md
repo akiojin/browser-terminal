@@ -1,8 +1,9 @@
 # BT-002 自己更新
 
 - 版: 4
-- 状態: 草案
-- 版 4 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)
+- 状態: 確定
+- 版 4 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
+  [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 出典: 設計書 v0.2 §6・§8（署名付きマニフェスト、配布とチャネル、rc catch-up の廃止、
   旧版が自分の取引を閉じられること）、§3（更新チャネル）、§4.1（CLI と Coordinator）、
   §2（更新中の信号）
