@@ -44,7 +44,7 @@ temp directory and a free port.
 | `coordinator` | Single-owner actor. All session state lives here and changes serially; HTTP/WS handlers and PTY threads only send it commands. Decides message order: `hello` → replay as one binary message → `replay_end` (restored sessions, first attach only). |
 | `outbox` | One client's outgoing queue. A client that stops reading is neither dropped nor does it lose anything: up to 16 MiB of live output wait in memory, the rest in a file of its own under `backlog/` in the config directory, and all of it is delivered in order once it reads again (BT-006 FR-25). What it is sent on attach waits in memory, whatever its size. |
 | `pty` | The `Pty` / `PtyBackend` traits and `PtyWorker` (blocking PTY calls on a dedicated thread). Killing a shell bypasses the worker's queue, so a blocked write cannot delay it. `pty::conpty` is the Windows implementation: ConPTY called directly, creation flags 0, `ClosePseudoConsole` after the shell exits and a drain to EOF (spike S5). `pty::unix` is the Linux / macOS implementation (see "POSIX" below). |
-| `server` | axum HTTP + WS: `GET /`, `GET /sessions`, `GET /version`, `DELETE`/`PATCH /sessions/:id`, `/ws`, and the agent API (`/api/sessions`, `/api/exec`, `/api/transcript`) when `api_enabled = true`. |
+| `server` | axum HTTP and WebSocket handlers for the page and the [agent API](#agent-api-and-audit-log-bt-006) when `api_enabled = true`. |
 | `config` | `config.toml` (lenient reading, same directory as the Node server) and the token check. |
 | `scrollback` | The replay trimming algorithm, ported from `src/scrollback.js`, and the cut of what is KEPT (the store, the history): the same, except that an alt-screen span under the target is kept from its entry (BT-003 FR-37; reading a store never cuts). `History` is a session's history as its output arrives: the parser's state at its end is carried along, so the cut is found from the new bytes and the history is not read again (BT-003 NFR-4). Its `replay` is what a page is sent: the replay cut, and the screen a marker kept (`KEEP_SCREEN`, `kept_screen`; BT-003 FR-42) as its entry and its tail. |
 | `restore` | `plan_restore`: the pure half of a restore (BT-003 FR-7). |
@@ -108,9 +108,10 @@ The store keeps two things apart:
 - **Past sessions** (`past_sessions`) — sessions whose tab was closed, by
   its × or because its shell exited. The name, cwd, timestamps and
   scrollback tail are kept. They are never restored on their own and get
-  no shell. A new session into which nothing was typed (no key, no paste,
-  no `/api/exec`) is not kept when its tab is closed: there is nothing in
-  it but what its shell said at its start.
+  no shell. Closing a fresh, unlocked tab with no input and at most 16 KiB
+  of startup output normally discards it. A lock, a running child process,
+  a shell that exited on its own or a reopened history keeps the record
+  (BT-003 FR-82, BT-010 FR-9).
 
 **A shell that exits closes its tab** (the user's `exit`, the program
 ending, a crash): the session becomes a past session, exactly as with the
@@ -143,12 +144,13 @@ These five, and the `closed` message, are an addition to the Node server's
 protocol; the routes go through the coordinator, take the token and answer
 503 until the restore has been executed. `DELETE /sessions/:id` is
 unchanged (the session ends and is not kept); the page does not use it
-against this server. For the agent API a session whose shell exited is
-gone: `/api/exec` and `/api/transcript` answer 404 (410 remains the answer
-for an open tab without a shell).
+against this server. After the shell exits, `/api/exec` returns 404 and
+`/api/transcript` still serves the retained record. An open tab without
+a shell returns 410 for input.
 
-A past session is kept for `PAST_RETENTION_DAYS` (`src/restore.rs`: 90
-days) after it was closed — by age alone, there is no cap on their number.
+An unlocked past session is kept for `PAST_RETENTION_DAYS` (`src/restore.rs`, 90
+days) after it was closed. Locked records are exempt while the lock holds.
+There is no cap on their number.
 Retention is evaluated whenever the store is saved and once at start; each
 removal is an audit line. Close, exit, reopen and delete are saved at once.
 
@@ -209,12 +211,76 @@ that unanswered ones do not pile up. Tests: `tests/e2e/close.spec.js`.
 
 ## Agent API and audit log (BT-006)
 
-With `api_enabled = true`: `GET /api/sessions`, `POST /api/sessions`
-(`{name?}`), `POST /api/exec` (`{session, expected_session, expected_name, command}` → `{ok, session, seq}`)
-and `GET /api/transcript?session=<id>&since=<seq>`. The token goes in the
-`Authorization` header, in the query string (GET) or as `token` in the body
-(POST). Disabled, every route answers 404 (a malformed POST body: 400), as
-with the Node server.
+Set `api_enabled = true` and send `Authorization: Bearer <token>` on every
+request. A bare token in the header also works. Page cookies never grant
+API access. The normal checks run in order — disabled (404), missing or
+invalid token (401), then startup restore pending (503). The update trial
+gate runs first and refuses all agent operations.
+
+All routes accept `?token=` except `POST /api/sessions` and `POST /api/exec`.
+Only those two accept a body `token`. For Node compatibility they parse the
+body before the normal checks, so malformed JSON returns 400 and JSON
+`null` returns 500 even with the API disabled.
+
+| Method and path | Request and result |
+|---|---|
+| `GET /api/sessions` | Open tabs in order. Each has a string `group` ID, initially `"default"` unless specified. |
+| `POST /api/sessions` | Create a tab. Optional `name`, `subtitle`, `profile` or `profile_id`, `profile_source`, `cwd_of` and `group`. Returns the new session. |
+| `POST /api/exec` | Send a command using the target checks below. Returns `{ok, session, seq}`. |
+| `GET /api/commands` | `?session=<id>[&since=<n>]` returns the open tab's shell integration records. |
+| `GET /api/transcript` | `?session=<id>[&since=<seq>]` returns plain output for open and past sessions. |
+| `POST /api/sessions/:id/lock` | Supply `{"owner":"line A"}` for an unlocked open tab. Save the returned `key` and `revision`. |
+| `DELETE /api/sessions/:id/lock` | Release the lock on an open or past session with its operation key. |
+| `GET /api/groups` | Ordered groups including empty groups, their member IDs and `last_active`. |
+| `POST /api/groups` | Create a group with optional `name`, `color` and `sessions` (tab IDs). |
+| `PATCH /api/groups/:id` | Set `name`, `color` or `collapsed`. Returns the updated group. |
+| `DELETE /api/groups/:id` | Delete an empty group. A nonempty group returns 409 with `code: confirmation_required` and `count`. |
+| `POST /api/groups/:id/move` | Move before `before_group` (group ID) or `before` (tab ID), or to the end with `null`. Returns the session list. |
+| `POST /api/groups/:id/ungroup` | Move members to the default group in order and dissolve the group. No tab closes. |
+| `PATCH /api/sessions/:id` | Edit `name`, `subtitle`, `pinned` or `color`. Returns the updated session. |
+| `POST /api/sessions/:id/move` | Move before tab `before` or to the end. Set `group` to an ID or `null` for default. Omit it to follow the placement. |
+| `POST /api/sessions/:id/close` | Close a single tab under the conditions below. |
+| `GET /api/past-sessions` | Retention period and records, newest closed first. |
+| `GET /api/past-sessions/:id/preview` | Up to six nonblank lines without starting a shell. |
+| `POST /api/past-sessions/:id/reopen` | Open in the default group with a new ID and assignment 0. A failed launch leaves the record intact. |
+| `GET /api/profiles` | Config names only, in config order, as `[{"name":"…"}]`. |
+| `GET /api/sessions/:id/history.txt` | Stream an open tab's plain history or request just the end with `?tail=<bytes>` (up to 4 MiB). |
+
+The default group rejects deletion and dissolution with 409 `default_group`.
+Only the page records a human's active tab. Group deletion previews and
+bulk close, killing a session, deleting past records, taking over a lock,
+managing profiles and loading raw history for rendering remain UI-only.
+
+**Selecting a profile.** Creation can also select a managed definition
+by unique name or by `profile_id`, even though the list omits managed
+definitions. An ambiguous name returns 400. To select the config entry
+in that case, send `{"profile":"build","profile_source":"config"}`.
+
+**Target and ownership.** For `POST /api/exec`, send `session` and
+`expected_session` with the same ID, `expected_name` with the current
+`user_name` (falling back to `name`), `command` and `expected_assignment`
+with the exact `assignment` from the list. Only assignment 0 permits
+omission. If the target changes, inspect the tab before sending more input.
+
+On a locked session send `X-BT-Operation-Key: <key>` for input, edits to
+the name or subtitle, close, reopen and lock release. A missing or stale
+key returns 409 `locked`. Sending an old key after release also fails.
+Reading, moving tabs and changing just the pin or color require no key.
+The lock stays with the past record and follows it on reopen.
+
+**Closing a tab.** First end your program normally and check for the shell
+prompt. An empty body, `{}` or `{"close_running":false}` returns 409
+`{"running":true}` if the shell has a child process. A program started
+directly by a profile or replacing its shell with `exec` can run without
+children and escape detection. Do not automatically retry with an override.
+
+Only a deliberate `{"close_running":true}` with the current lock's key
+allows closing a detected running program. This option requires an active
+lock even on an idle tab. Never lock another line's tab to close it.
+`?unless=running` explicitly requests the default check. Combining it with
+the override, repeating it, giving it another value or sending an invalid
+body returns 400. A successful close returns `{"ok":true}`. A discarded
+unused tab has no record to reopen.
 
 `GET /api/transcript` also answers for a past session (BT-006 FR-23, Issue
 #82): `alive` is false and `text` is the kept scrollback, stripped — so an
@@ -224,13 +290,13 @@ one in the run that closed it, 1 after a restart, 0 when there is no
 history. A deleted or reopened past session is 404, and `/api/exec` is 404
 for a past session as before.
 
-`audit.log` (or the config's `audit_log` path) gets one line per event,
-`<local time>\tsession=<label>\tvia=<ws|api|server>\t<text>`: every input
-line completed in a WebSocket text frame, every API command, the restore
-outcome of each start, and a session closed by a server shutdown. These
-are the events the Node server records; it writes no line for a start as
-such or for a session being created or deleted, and neither does this
-server.
+`audit.log` (or the configured `audit_log` path) records completed WebSocket
+text input lines, API commands, restore and shutdown events, and lock
+operations. Name and subtitle edits, close and reopen log lock refusals
+as `via=api` for agents and `via=http` for the page. Successful agent
+operations in this set each log one `via=api` line with the target ID,
+the action and, where applicable, the close override flag or the new ID.
+These records omit keys, tokens, the request body and the edited text.
 
 ## No idle timeout; a client that stops reading; /perf
 

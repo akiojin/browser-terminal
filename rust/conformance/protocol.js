@@ -579,6 +579,93 @@ async function transcript(s, id, since) {
 
 const API_CHECKS = [
   {
+    id: 'A229', title: 'a running tab can only be explicitly closed by its lock owner; audit identifies the requesting surface',
+    async run() {
+      const s = await startServer({ api: true });
+      try {
+        const { id, name } = await (await request(s, 'POST', '/api/sessions', { body: {} })).json();
+        const tab = '/sessions/' + id;
+        const past = '/past-sessions/' + id;
+        const close = (body, headers) => request(s, 'POST', '/api' + tab + '/close', { body, headers });
+        const explicit = { close_running: true };
+        const viewer = await wsOpen(s, { session: id });
+        assert(await viewer.waitFor(c => c.hello()), 'viewer attached');
+        // The child emits a marker that is absent from the command's echo.
+        const command = "node -e \"console.log('RUN'+'NING229');setTimeout(()=>{},60000)\"";
+        assertEq((await request(s, 'POST', '/api/exec', { body: {
+          session: id, expected_session: id, expected_name: name, command,
+        } })).status, 200, 'start a child');
+        assert(await viewer.waitFor(c => c.plain().includes('RUNNING229')), 'child started');
+        viewer.close();
+        const guarded = async (headers) => {
+          const res = await close({}, headers);
+          assertEq(res.status, 409, 'default close while running');
+          assertEq(await res.json(), { running: true }, 'running refusal');
+        };
+        await guarded();
+        assertEq(await (await close(explicit)).json(), { code: 'locked' }, 'explicit close needs a lock');
+        const { key } = await (await request(s, 'POST', '/api' + tab + '/lock', { body: { owner: 'A229' } })).json();
+        const headers = { 'X-BT-Operation-Key': key };
+        await guarded(headers);
+        const edit = { name: 'secretName229', subtitle: 'secretNote229' };
+        for (const prefix of ['', '/api']) {
+          assertEq((await request(s, 'PATCH', prefix + tab, { body: edit })).status, 409, 'rename needs key');
+          assertEq((await request(s, 'POST', prefix + tab + '/close')).status, 409, 'close needs key');
+        }
+        assertEq((await request(s, 'PATCH', '/api' + tab, { body: edit, headers })).status, 200, 'owner rename');
+        assertEq((await close(explicit, headers)).status, 200, 'explicit owner close');
+        for (const prefix of ['', '/api']) {
+          assertEq((await request(s, 'POST', prefix + past + '/reopen')).status, 409, 'reopen needs key');
+        }
+        const reopened = await (await request(s, 'POST', '/api' + past + '/reopen', { headers })).json();
+        assert(reopened.id && reopened.id !== id, 'new tab');
+        const audit = await pollFor(() => readAudit(s.dir), rows => rows.some(r =>
+          r.session === id && r.via === 'api' && r.text.includes('reopen') && r.text.includes(reopened.id)));
+        assert(audit.ok, 'audit identifies the reopened tab');
+        const actions = audit.value.filter(r => r.session === id);
+        for (const label of ['rename', 'close', 'reopen']) {
+          for (const via of ['http', 'api']) {
+            assert(actions.some(r => r.via === via && r.text === 'lock denied ' + label), via + ' denied ' + label);
+          }
+          assertEq(actions.filter(r => r.via === 'api' && r.text.startsWith(label)).length, 1, label + ' success');
+        }
+        assert(actions.some(r => r.text.includes('close_running=true')), 'explicit close recorded');
+        for (const value of [key, s.token, edit.name, edit.subtitle]) {
+          assert(!actions.some(r => r.raw.includes(value)), 'audit excludes secrets and labels');
+        }
+      } finally { await stopServer(s); }
+    },
+  },
+  {
+    id: 'A229P', title: 'the agent only lists config names, even when a managed definition has the same name',
+    async run() {
+      const program = POSIX ? '/bin/bash' : 'powershell.exe';
+      let s = await startServer({ api: true });
+      try {
+        const managed = await request(s, 'POST', '/profiles', { body: { revision: 0, name: 'Same',
+          env: [{ name: 'PRIVATE229', value: 'secret', mode: 'private' }] } });
+        assertEq(managed.status, 200, 'managed definition');
+        const { dir, port } = s;
+        await stopServer(s, { keep: true });
+        // A hand-edited config can introduce an otherwise prohibited name conflict.
+        for (const name of ['Zulu', 'Same']) {
+          fs.appendFileSync(require('path').join(dir, 'config.toml'),
+            '\n[[profiles]]\nname="' + name + '"\nprogram="' + program + '"\n');
+        }
+        s = await startServer({ dir, port });
+        const listed = await request(s, 'GET', '/api/profiles');
+        assertEq(listed.status, 200, 'list config names');
+        const names = await listed.json();
+        assertEq(names, [{ name: 'Zulu' }, { name: 'Same' }], 'only names in config order');
+        assertEq(names, await (await request(s, 'GET', '/profiles')).json(), 'same list as UI');
+        const create = body => request(s, 'POST', '/api/sessions', { body });
+        assertEq((await create({ profile: 'Same' })).status, 400, 'ambiguous name');
+        const seat = await (await create({ profile: 'Same', profile_source: 'config' })).json();
+        assertEq(seat.profile_ref, { source: 'config', key: 'Same' }, 'explicit source');
+      } finally { await stopServer(s); }
+    },
+  },
+  {
     id: 'A278', title: 'BT-011: environment isolation, explicit unset and guarded nested starts',
     async run() {
       const { spawnSync } = require('child_process');
