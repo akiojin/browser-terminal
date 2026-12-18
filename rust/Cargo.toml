@@ -92,7 +92,7 @@ windows-sys = { version = "0.59", features = [
 
 # Issue #291. Neither the default build nor the release includes the experiment.
 [features]
-spike291 = []
+spike291 = ["windows-sys/Win32_System_IO"]
 
 [[example]]
 name = "supervisor291"

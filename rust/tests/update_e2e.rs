@@ -2449,3 +2449,55 @@ fn the_page_keeps_its_tabs_when_the_update_fails() {
     assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD));
     assert_eq!(world.selection(), (Slot::A, None));
 }
+
+/// #291 lab. Build the supervisor example before selecting this test.
+#[cfg(all(feature = "spike291", target_os = "macos"))]
+#[test]
+#[ignore]
+fn spike291_commit_and_abort_keep_the_original_pty() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Sidecar(Child);
+    impl Drop for Sidecar {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    for fault in ["", "candidate:ready"] {
+        let world = World::new();
+        let dir = PathBuf::from("/tmp").join(format!("bt291-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("secret"), uuid::Uuid::new_v4().to_string()).unwrap();
+        let helper = Path::new(PRODUCT).parent().unwrap().join("examples/supervisor291");
+        let mut sidecar = Sidecar(Command::new(helper).envs(world.env()).env("BT291_DIR", &dir)
+            .stdin(Stdio::null()).spawn().unwrap());
+        wait_for("supervisor ready", Duration::from_secs(5), || dir.join("socket").exists());
+        let host = world.start_host(&[("BT291_DIR", dir.to_str().unwrap()), ("BT_DEBUG_UPDATE_DIE_AT", fault)]);
+        let old = world.wait_serving(OLD);
+        let id = world.create_session("experiment");
+        world.type_line(&id, "before");
+        let snapshot = world.sessions();
+        world.releases.publish("0.5.1", Wrong::Nothing);
+        let (status, answer) = world.apply();
+        assert_eq!((status, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+        if fault.is_empty() {
+            let new = world.wait_serving("0.5.1");
+            assert_ne!(old, new);
+            assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+            println!("commit {old} -> {new}");
+        } else {
+            wait_for("resumed", Duration::from_secs(60), || host.output().contains("update: service resumed as v0.5.0"));
+            assert_eq!(world.wait_serving(OLD), old);
+            assert_eq!(world.selection(), (Slot::A, None));
+            println!("candidate died, old host {old} resumed");
+        }
+        assert_eq!(world.sessions(), snapshot);
+        world.type_line(&id, "after");
+        assert_eq!(world.shell_starts(), 1);
+        assert_eq!(world.markers(), [0]);
+        assert_eq!(world.post(&format!("/sessions/{id}/close"), json!({})).status, 200);
+        wait_for("supervisor shutdown", Duration::from_secs(6), || sidecar.0.try_wait().ok().flatten().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
