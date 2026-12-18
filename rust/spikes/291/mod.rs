@@ -14,6 +14,7 @@ mod picture;
 mod picture_input;
 #[cfg(target_os = "macos")]
 mod pressure;
+mod wire;
 
 use browser_terminal::{
     image::Images,
@@ -39,7 +40,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 const RUN: &str = "BT_DEBUG_SUPERVISOR_RUN";
 const HOLDER: &str = "--comparison-holder";
 const PROBE: &str = "--comparison-capabilities";
@@ -296,7 +297,9 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut receiver = picture::Receiver::default();
     let mut retained = vec![];
+    let mut wire = (i == 0 && dir.join("probe-wire").is_file()).then(wire::Extractor::default);
     if plan.images == "host"
+        && wire.is_none()
         && !dir.join("probe-images").is_file()
         && !dir.join("probe-pressure").is_file()
     {
@@ -314,6 +317,9 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
         row["images"] = json!(plan.images);
         if plan.images == "host" {
             row["image_replay"] = json!(!retained.is_empty());
+        }
+        if let Some(w) = &mut wire {
+            row["wire"] = w.receive(&mut link, plan.images == "holder")?;
         }
         #[cfg(target_os = "macos")]
         if i == 0 && dir.join("probe-images").is_file() {

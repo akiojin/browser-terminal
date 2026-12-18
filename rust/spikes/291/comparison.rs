@@ -771,6 +771,18 @@ fn comparison_away_memory_limits() {
 // consume OSC 1337 instead of forwarding it to either image extractor.
 #[test]
 fn comparison_platform_image_wire() {
+    #[cfg(windows)]
+    {
+        let ver = Command::new("cmd.exe")
+            .args(["/d", "/c", "ver"])
+            .output()
+            .unwrap();
+        assert!(ver.status.success());
+        println!(
+            "BT291_WIRE_OS {}",
+            String::from_utf8_lossy(&ver.stdout).trim()
+        );
+    }
     for by_seat in [true, false] {
         for extract in ["host", "holder"] {
             let lab = Lab::new(by_seat, 1, extract);
@@ -793,8 +805,12 @@ fn comparison_platform_image_wire() {
                         .is_some_and(|v| v["wire"]["started"] == true)
                 },
             );
+            // Let the renderer deliver the first half if it forwards partial OSCs.
+            std::thread::sleep(Duration::from_millis(350));
             let mid = lab.read("link-0.json").unwrap();
             assert_ne!(mid["wire"]["complete"], true);
+            #[cfg(target_os = "macos")]
+            assert_eq!(mid["wire"]["osc_prefix"], true);
             assert!(identity(&before[0]["host"]).kill());
             host.child.wait().unwrap();
             assert!(lab.world.who().is_none());

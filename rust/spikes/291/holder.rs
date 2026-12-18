@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 /// startup files. A hard deadline also bounds a broken test's lifetime.
 pub fn counter() -> ! {
     let mut out = io::stdout().lock();
+    let mut probe_wire = env::var_os("BT_COMPARISON_WIRE").is_some();
     #[cfg(target_os = "macos")]
     let mut emit = env::var_os("BT_COMPARISON_PICTURE").is_some();
     #[cfg(target_os = "macos")]
@@ -16,6 +17,12 @@ pub fn counter() -> ! {
     #[cfg(target_os = "macos")]
     let mut step = 0;
     for n in 1..=3600 {
+        if probe_wire && Path::new("send-wire").is_file() {
+            if wire::emit(&mut out).is_err() {
+                break;
+            }
+            probe_wire = false;
+        }
         #[cfg(target_os = "macos")]
         if let Some(seat) = pressure {
             if step < 7 && Path::new(&format!("load-{step}")).is_file() {
@@ -132,6 +139,7 @@ struct Seat {
     worker: Mutex<Option<PtyWorker>>,
     output: Arc<Mutex<Output>>,
     _images: Option<Images>,
+    wire: Option<Arc<Mutex<wire::Capture>>>,
     #[cfg(target_os = "macos")]
     capture: Option<Arc<Mutex<picture::Capture>>>,
 }
@@ -146,6 +154,10 @@ impl Seat {
         let birth = Uuid::new_v4();
         let mut vars = vec![];
         let probe = dir.join("probe-images").is_file();
+        let wire = (_first && dir.join("probe-wire").is_file()).then(|| {
+            vars.push(("BT_COMPARISON_WIRE".into(), "1".into()));
+            Arc::new(Mutex::new(wire::Capture::new(images)))
+        });
         #[cfg(target_os = "macos")]
         let meter = pressure.map(|(area, index)| {
             vars.push(("BT_COMPARISON_PRESSURE".to_owned(), index.to_string()));
@@ -210,9 +222,13 @@ impl Seat {
         let output = Arc::new(Mutex::new(Output::default()));
         let sink = {
             let out = output.clone();
+            let probe = wire.clone();
             #[cfg(target_os = "macos")]
             let image = capture.clone();
             Box::new(move |e| {
+                if let (Some(w), PtyEvent::Output(bytes)) = (&probe, &e) {
+                    w.lock().unwrap().push(bytes);
+                }
                 #[cfg(target_os = "macos")]
                 if let (Some(c), PtyEvent::Output(bytes)) = (&image, &e) {
                     c.lock().unwrap().bytes(bytes);
@@ -240,9 +256,10 @@ impl Seat {
             shell,
             worker: Mutex::new(Some(PtyWorker::start(pty))),
             output,
-            _images: (images && !probe && !dir.join("probe-pressure").is_file())
+            _images: (images && wire.is_none() && !probe && !dir.join("probe-pressure").is_file())
                 .then(image_replay)
                 .transpose()?,
+            wire,
             #[cfg(target_os = "macos")]
             capture,
         })
@@ -304,6 +321,10 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             &json!({"run":plan.run,"holder":holder,"rss":rss,"handles":handles,
             "seats":rows,"image_replay":plan.images=="holder"}),
         )?;
+        if let Some(w) = &seats[0].wire {
+            let packet = w.lock().unwrap().packet();
+            write_frame(s, &packet)?;
+        }
         #[cfg(target_os = "macos")]
         if let Some(c) = &seats[0].capture {
             picture::transfer(s, c, &mut offset)?;
@@ -367,7 +388,17 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let quit = dir.join("quit");
     #[cfg(target_os = "macos")]
     let pause = dir.join("pause-before-save");
+    let mut wire_ended = false;
     let reason = loop {
+        if !wire_ended
+            && seats[0]
+                .wire
+                .as_ref()
+                .is_some_and(|w| w.lock().unwrap().complete)
+        {
+            record(&dir.join("wire-ended"), &true)?;
+            wire_ended = true;
+        }
         #[cfg(target_os = "macos")]
         if let Some(area) = &pressure {
             let sample = area.lock().unwrap().sample();
