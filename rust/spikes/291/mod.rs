@@ -8,7 +8,6 @@ mod os;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
-#[cfg(target_os = "macos")]
 mod picture;
 mod picture_input;
 #[cfg(target_os = "macos")]
@@ -293,7 +292,6 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
         }
     };
     write_frame(&mut link, &hello)?;
-    #[cfg(target_os = "macos")]
     let mut receiver = picture::Receiver::default();
     let mut retained = vec![];
     let mut wire = (i == 0 && dir.join("probe-wire").is_file()).then(wire::Extractor::default);
@@ -320,7 +318,6 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
         if let Some(w) = &mut wire {
             row["wire"] = w.receive(&mut link, plan.images == "holder")?;
         }
-        #[cfg(target_os = "macos")]
         if i == 0 && dir.join("probe-images").is_file() {
             row["picture"] = receiver.receive(&mut link, dir, &row, plan.images == "holder")?;
         }

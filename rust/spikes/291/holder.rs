@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 pub fn counter() -> ! {
     let mut out = io::stdout().lock();
     let mut probe_wire = env::var_os("BT_COMPARISON_WIRE").is_some();
-    #[cfg(target_os = "macos")]
     let mut emit = env::var_os("BT_COMPARISON_PICTURE").is_some();
     #[cfg(target_os = "macos")]
     let pressure = env::var("BT_COMPARISON_PRESSURE")
@@ -32,7 +31,6 @@ pub fn counter() -> ! {
                 step += 1;
             }
         }
-        #[cfg(target_os = "macos")]
         if emit && Path::new("send-first").is_file() {
             if picture::emit(&mut out).is_err() {
                 break;
@@ -140,7 +138,6 @@ struct Seat {
     output: Arc<Mutex<Output>>,
     _images: Option<Images>,
     wire: Option<Arc<Mutex<wire::Capture>>>,
-    #[cfg(target_os = "macos")]
     capture: Option<Arc<Mutex<picture::Capture>>>,
 }
 
@@ -165,7 +162,6 @@ impl Seat {
             vars.push(("BT_COMPARISON_PRESSURE".to_owned(), index.to_string()));
             Mutex::new(pressure::Meter::new(area, *birth.as_bytes(), images))
         });
-        #[cfg(target_os = "macos")]
         let capture = if _first && probe {
             vars.push(("BT_COMPARISON_PICTURE".to_owned(), "1".to_owned()));
             Some(Arc::new(Mutex::new(picture::Capture::open(
@@ -225,13 +221,11 @@ impl Seat {
         let sink = {
             let out = output.clone();
             let probe = wire.clone();
-            #[cfg(target_os = "macos")]
             let image = capture.clone();
             Box::new(move |e| {
                 if let (Some(w), PtyEvent::Output(bytes)) = (&probe, &e) {
                     w.lock().unwrap().push(bytes);
                 }
-                #[cfg(target_os = "macos")]
                 if let (Some(c), PtyEvent::Output(bytes)) = (&image, &e) {
                     c.lock().unwrap().bytes(bytes);
                 }
@@ -262,7 +256,6 @@ impl Seat {
                 .then(image_replay)
                 .transpose()?,
             wire,
-            #[cfg(target_os = "macos")]
             capture,
         })
     }
@@ -313,7 +306,6 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             && owner.is_running(),
         "wrong comparison owner",
     )?;
-    #[cfg(target_os = "macos")]
     let mut offset = None;
     let mut wire_offset = 0;
     loop {
@@ -329,7 +321,6 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             write_frame(s, &packet)?;
             s.write_all(&bytes)?;
         }
-        #[cfg(target_os = "macos")]
         if let Some(c) = &seats[0].capture {
             picture::transfer(s, c, &mut offset)?;
         }
@@ -387,7 +378,6 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(windows)]
     let mut filled = false;
     let mut turn = 1;
-    #[cfg(target_os = "macos")]
     let mut complete = false;
     let quit = dir.join("quit");
     #[cfg(target_os = "macos")]
@@ -410,7 +400,6 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 record(&dir.join("pressure.json"), &sample)?;
             }
         }
-        #[cfg(target_os = "macos")]
         if !complete
             && seats[0]
                 .capture
@@ -418,7 +407,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 .is_some_and(|c| c.lock().unwrap().complete())
         {
             let capture = seats[0].capture.as_ref().unwrap().lock().unwrap();
-            let stats = capture.stats(os::resources()?.0);
+            let stats = capture.stats(os::resources()?.0)?;
             drop(capture);
             record(&dir.join("wire-complete"), &stats)?;
             complete = true;

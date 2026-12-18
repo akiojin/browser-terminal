@@ -28,7 +28,7 @@ fn sample() -> (Vec<u8>, Vec<u8>) {
     (png, osc.into_bytes())
 }
 
-pub fn emit(out: &mut impl Write) -> io::Result<()> {
+pub fn enable_vt() -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Console::*;
@@ -47,6 +47,11 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+pub fn emit(out: &mut impl Write) -> io::Result<()> {
+    enable_vt()?;
     let text = workload(Path::new("."))?;
     let [first, left, right] = if text.is_some() {
         picture_input::input().1

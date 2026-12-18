@@ -11,6 +11,10 @@ const LIMIT: usize = 2 * 1024 * 1024 + TEXT_LIMIT;
 /// Runs below the shell, on the PTY. Hold the second OSC open until the
 /// driver has observed the decoder and killed the intended process.
 pub fn emit(out: &mut impl Write) -> io::Result<()> {
+    let observed = Path::new("probe-observed").is_file();
+    if observed {
+        wire::enable_vt()?;
+    }
     let cut = Path::new("probe-cut").is_file();
     for (gate, part) in ["send-first", "send-half", "send-rest"]
         .into_iter()
@@ -23,11 +27,20 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
         }
         out.write_all(&part)?;
         out.flush()?;
+        if observed && gate == "send-half" {
+            fs::write("wrote-half", [])?;
+        }
     }
     let guide: Guide = read(Path::new("probe-images"))?;
     require(guide.text <= TEXT_LIMIT, "oversized text probe")?;
     if guide.text != 0 {
         out.write_all(&super::picture_input::text(guide.text))?;
+        out.flush()?;
+    }
+    if observed {
+        // The printable delimiter is outside the base64/text alphabets.
+        thread::sleep(Duration::from_millis(250));
+        out.write_all(b"~")?;
         out.flush()?;
     }
     if cut {
@@ -95,6 +108,8 @@ pub struct ReadAhead {
 }
 
 pub struct Capture {
+    observed: bool,
+    ended: bool,
     cut: Option<String>,
     birth: Birth,
     guide: Guide,
@@ -119,6 +134,8 @@ impl Capture {
         let origin = (1u64 << 41) + (Uuid::new_v4().as_u128() as u64 % (1 << 48));
         let reader = Decoder::new(birth, origin);
         Ok(Self {
+            observed: dir.join("probe-observed").is_file(),
+            ended: false,
             cut: if dir.join("probe-cut").is_file() {
                 Some(fs::read_to_string(dir.join("probe-cut"))?)
             } else {
@@ -134,8 +151,12 @@ impl Capture {
         })
     }
     pub fn bytes(&mut self, mut bytes: &[u8]) {
-        let end = self.guide.end + if self.cut.is_some() { 4 } else { 0 };
-        if self.seen == end {
+        let end = if self.observed {
+            LIMIT
+        } else {
+            self.guide.end + if self.cut.is_some() { 4 } else { 0 }
+        };
+        if self.seen == end || self.ended {
             return;
         }
         if self.seen == 0 {
@@ -143,6 +164,13 @@ impl Capture {
                 return;
             };
             bytes = &bytes[start..];
+        }
+        if self.observed {
+            let skip = usize::from(self.seen == 0);
+            if let Some(n) = bytes[skip..].iter().position(|b| *b == b'~') {
+                bytes = &bytes[..skip + n];
+                self.ended = bytes.len() <= end - self.seen;
+            }
         }
         let part = &bytes[..bytes.len().min(end - self.seen)];
         if let Some(reader) = &mut self.reader {
@@ -196,10 +224,53 @@ impl Capture {
         self.backlog.evict_prefix(self.birth, count)
     }
     pub fn complete(&self) -> bool {
-        self.seen >= self.guide.end
+        if self.observed {
+            self.ended
+        } else {
+            self.seen >= self.guide.end
+        }
     }
-    pub fn stats(&self, rss: u64) -> Value {
-        json!({"rss":rss,"pending":self.backlog.pending(self.birth),"lost":self.backlog.lost(self.birth)})
+    pub fn stats(&self, rss: u64) -> io::Result<Value> {
+        let mut stats = json!({"rss":rss,"pending":self.backlog.pending(self.birth),"lost":self.backlog.lost(self.birth)});
+        if self.observed {
+            // Sample RSS before taking the verification copy. Only counts
+            // and a digest leave the fixture. The text is what the PTY
+            // actually supplied, including any inserted cursor controls.
+            let (packet, cooked, bytes) = self.snapshot(None)?;
+            let advanced = if self.reader.is_some() {
+                cooked
+                    .ok_or_else(|| io::Error::other("incomplete final image"))?
+                    .out
+                    - self.published.out
+            } else {
+                self.seen as u64 - self.published.raw
+            };
+            let mut expected = Sha256::new().chain_update(&self.published.tail);
+            if self.reader.is_none() && packet.loss.is_none() {
+                let [_, half, rest] = input().1;
+                let images = [half, rest].concat();
+                require(
+                    bytes.starts_with(&images),
+                    "ConPTY rewrote the image sequence",
+                )?;
+                let reference = |n: u64| {
+                    format!(
+                        "\x1b]7373;bt;image;{};256;256;auto;auto;1;0\x07",
+                        self.origin + n
+                    )
+                };
+                expected.update(format!("{}next{}after", reference(2), reference(3)));
+                expected.update(&bytes[images.len()..]);
+            } else {
+                // The lossy workloads retain only text after the last
+                // damaged image. The receiver must not emit a reference.
+                expected.update(&bytes);
+            }
+            stats["observed"] = json!(self.seen);
+            stats["advanced"] = json!(advanced);
+            stats["expected"] = json!(format!("{:x}", expected.finalize()));
+        }
+        Ok(stats)
     }
     fn snapshot(&self, ahead: Option<ReadAhead>) -> io::Result<(Envelope, Option<Point>, Vec<u8>)> {
         let cooked = self.reader.as_ref().and_then(Decoder::checkpoint);
@@ -512,7 +583,7 @@ impl Receiver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
