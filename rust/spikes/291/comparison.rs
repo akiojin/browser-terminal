@@ -76,6 +76,7 @@ impl Lab {
                 Instant::now() < until,
                 "no verified holder connection for host {pid}, got {records:?}, log {:?}",
                 self.read("error.json")
+                    .or_else(|| self.read("disconnected-0.json"))
             );
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -86,6 +87,14 @@ impl Drop for Lab {
     fn drop(&mut self) {
         // A failed assertion must also release the independent processes.
         let _ = fs::write(self.dir.join("abort"), []);
+        // SIGKILL leaves the Unix socket behind. Remove only this run's
+        // private endpoints, without recursively deleting any directory.
+        #[cfg(target_os = "macos")]
+        for i in 0..self.count() {
+            let path = PathBuf::from(format!("/tmp/bt291-{}-{i}", self.run));
+            let _ = fs::remove_file(path.join("socket"));
+            let _ = fs::remove_dir(path);
+        }
     }
 }
 
@@ -109,6 +118,9 @@ fn check_progress(before: &[Value], after: &[Value]) {
         {
             assert_eq!(x["shell"], y["shell"]);
             assert_eq!(x["birth"], y["birth"]);
+            assert_eq!(x["counter"], y["counter"]);
+            assert_eq!(y["gaps"], 0);
+            assert!(identity(&y["counter"]).is_running());
             assert!(identity(&y["shell"]).is_running());
             assert!(
                 x["seq"].as_u64().unwrap() < y["seq"].as_u64().unwrap(),
@@ -121,11 +133,9 @@ fn check_progress(before: &[Value], after: &[Value]) {
 fn stopped(rows: &[Value]) -> bool {
     rows.iter().all(|r| {
         !identity(&r["holder"]).is_running()
-            && r["seats"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|s| !identity(&s["shell"]).is_running())
+            && r["seats"].as_array().unwrap().iter().all(|s| {
+                !identity(&s["shell"]).is_running() && !identity(&s["counter"]).is_running()
+            })
     })
 }
 
@@ -153,6 +163,10 @@ fn comparison_fixed_entry() {
                     assert_ne!(ready["parent"], pid);
                     assert!(!identity(&result["mediator"]).is_running());
                     assert!(ready["exe"].as_str().unwrap().contains("holders"));
+                    for seat in r["seats"].as_array().unwrap() {
+                        assert_eq!(seat["gaps"], 0);
+                        assert!(identity(&seat["counter"]).is_running());
+                    }
                     assert_eq!(r["images"], images);
                     assert_eq!(r["image_replay"], true);
                     rss += r["rss"].as_u64().unwrap();
