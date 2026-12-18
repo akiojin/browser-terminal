@@ -17,8 +17,18 @@ pub struct Gap {
     pub to: u64,
 }
 
+/// [from, evicted_to) was dropped by the budget. [evicted_to, resume)
+/// belongs to the same broken sequence. Neither range can be replayed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Loss {
+    pub from: u64,
+    pub evicted_to: u64,
+    pub resume: u64,
+}
+
 #[derive(Default)]
 struct Stream {
+    head: crate::scrollback::cut::Head,
     bytes: VecDeque<u8>,
     start: u64,
     lost: u64,
@@ -55,7 +65,7 @@ impl Memory {
             return;
         }
         let s = self.seats.get_mut(&seat).unwrap();
-        s.bytes.drain(..n);
+        s.head.consume(s.bytes.drain(..n));
         s.start += n as u64;
         if loss {
             s.lost += n as u64;
@@ -83,7 +93,7 @@ impl Memory {
         }
         let old = self.seats.entry(seat).or_default().bytes.len();
         let discard = bytes.len().saturating_sub(self.per_seat);
-        let bytes = &bytes[discard..];
+        let (dropped, bytes) = bytes.split_at(discard);
         self.remove(
             seat,
             (old + bytes.len()).saturating_sub(self.per_seat),
@@ -98,6 +108,7 @@ impl Memory {
             );
         }
         let s = self.seats.get_mut(&seat).unwrap();
+        s.head.consume(dropped.iter().copied());
         s.start += discard as u64;
         s.lost += discard as u64;
         s.bytes.extend(bytes);
@@ -112,6 +123,45 @@ impl Memory {
     }
     pub fn pending(&self, seat: Birth) -> usize {
         self.seats.get(&seat).map_or(0, |s| s.bytes.len())
+    }
+    /// A new owner asks from its published position, not cumulative loss.
+    /// Wait if the damaged sequence hasn't ended in the retained data yet.
+    pub fn loss(&self, seat: Birth, from: u64) -> io::Result<Option<Loss>> {
+        let Some(s) = self.seats.get(&seat) else {
+            return Ok(None);
+        };
+        if from >= s.start {
+            return Ok(None);
+        }
+        let skip = s
+            .head
+            .safe_offset(s.bytes.iter().copied())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        Ok(Some(Loss {
+            from,
+            evicted_to: s.start,
+            resume: s.start + skip as u64,
+        }))
+    }
+
+    /// An in-flight receipt must never retire an intervening loss.
+    pub fn accept(&mut self, seat: Birth, loss: Option<Loss>, through: u64) -> bool {
+        if let Some(gap) = loss {
+            if through < gap.resume || self.loss(seat, gap.from).ok() != Some(Some(gap)) {
+                return false;
+            }
+        }
+        self.release(seat, through)
+    }
+
+    /// Fault injection in the comparison: drop from the oldest side
+    /// using exactly the same path as area pressure.
+    pub fn evict_prefix(&mut self, seat: Birth, count: usize) -> io::Result<()> {
+        if count == 0 || count >= self.pending(seat) {
+            return Err(invalid());
+        }
+        self.remove(seat, count, true);
+        Ok(())
     }
     pub fn read(&self, seat: Birth, from: u64, limit: usize) -> Result<Vec<u8>, Gap> {
         let Some(s) = self.seats.get(&seat) else {
@@ -247,6 +297,15 @@ impl Point {
             .finalize()
             .into()
     }
+    pub fn loss_proof(&self, loss: Loss, bytes: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"loss")
+            .chain_update(loss.from.to_le_bytes())
+            .chain_update(loss.evicted_to.to_le_bytes())
+            .chain_update(self.proof(loss.resume, bytes))
+            .finalize()
+            .into()
+    }
     /// A converted payload may span many tails. Require every byte from
     /// the previous committed position, even when no old tail survives.
     pub fn verify_append(&self, previous: &Self, bytes: &[u8], proof: &[u8; 32]) -> io::Result<()> {
@@ -269,6 +328,16 @@ pub struct Decoder {
     tail: VecDeque<u8>,
 }
 impl Decoder {
+    /// The evicted OSC never produced a reference in this extractor.
+    /// Continue numbering after the last actually published image.
+    pub fn after_loss(birth: Birth, point: &Point, loss: Loss) -> io::Result<Self> {
+        if point.raw != loss.from || loss.from >= loss.evicted_to || loss.resume < loss.evicted_to {
+            return Err(invalid());
+        }
+        let mut decoder = Self::resume(birth, point)?;
+        decoder.raw = loss.resume;
+        Ok(decoder)
+    }
     pub fn new(birth: Birth, after: u64) -> Self {
         Self {
             birth,
