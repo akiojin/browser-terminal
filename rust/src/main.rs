@@ -560,7 +560,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         eprintln!("created config at {}", cfg_path.display());
     }
     let cfg = loaded.cfg;
-    let config_dir = match supervisor::data_dir(&loaded.dir) {
+    // Keep the user's spelling for logs (including Windows short names).
+    // Lock and access the session data through the same resolved directory.
+    let config_dir = loaded.dir;
+    let area = match supervisor::data_dir(&config_dir) {
         Ok(dir) => dir,
         Err(why) if again => {
             eprintln!("not started: {why}");
@@ -595,7 +598,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // Bind first so a refused bind still changes nothing. A different
     // port can share this store: never use a plan read before ownership.
     let writer = resident.writer.clone();
-    let checked = if on_trial { supervisor::check(&config_dir) } else { writer.acquire(&config_dir) };
+    let checked = if on_trial { supervisor::check(&area) } else { writer.acquire(&area) };
     if let Err(why) = checked {
         if again {
             eprintln!("not started: {why}");
@@ -603,8 +606,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
         fail_on_trial(&why, &why);
     }
-    let store_file = store::store_path(&config_dir);
-    let reading = cfg.persist_sessions.then(|| store::read_store(&store_file));
+    let store_file = store::store_path(&area);
+    let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
     stages::startup_at("store_planned");
 
     // Where the output of a client that stopped reading waits (BT-006
@@ -634,7 +637,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
     let coordinator = Coordinator::start(
         CoreConfig {
-            profiles_path: Some(config_dir.join("profiles.json")),
+            profiles_path: Some(area.join("profiles.json")),
             shell: pty::shell_command(cfg.shell.as_deref()),
             scrollback_cap: cfg.scrollback_bytes,
             machine: config::resolve_machine_label(&cfg),
@@ -712,7 +715,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let (coordinator, ready, backlog) = (coordinator.clone(), ready.clone(), backlog.clone());
         let (store_file, persist) = (store_file.clone(), cfg.persist_sessions);
         let trial_lock = trial_lock.clone();
-        let data_dir = config_dir.clone();
+        let data_dir = area.clone();
+        let display_dir = config_dir.clone();
         let writer = writer.clone();
         tokio::spawn(async move {
             let trial_run = candidate.clone();
@@ -749,7 +753,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     build::die_at("candidate:before-restore");
                     // The predecessor is gone: what it saved last is what
                     // is restored. Exactly once.
-                    let reading = persist.then(|| store::read_store(&store_file));
+                    let reading = persist.then(|| store::read_for_restore(&store_file, &display_dir));
                     if coordinator.begin_restore(reading).await.is_ok() {
                         backlog.remove_orphans();
                         ready.store(true, Ordering::Release);
@@ -953,7 +957,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 resident.tray.not_applied();
                 // We kept the writer lock throughout the failed handover.
                 // Recheck before update_resume can restart any shell.
-                writer.acquire(&config_dir).unwrap_or_else(|why| fail(why));
+                writer.acquire(&area).unwrap_or_else(|why| fail(why));
                 let (listener, hold) =
                     bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
                 port_hold = Some(hold);
@@ -1026,7 +1030,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // confirmed version is started and waited for.
                 // Never send an unverified data directory back to an
                 // older binary which might not recognize retention.
-                if let Err(why) = supervisor::check(&config_dir) {
+                if let Err(why) = supervisor::check(&area) {
                     trial::log(&installed.dir, &format!("return deferred: {why}"));
                     return Served::Exit(1);
                 }

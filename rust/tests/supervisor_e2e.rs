@@ -200,3 +200,35 @@ fn a_dangling_link_is_not_proof_that_holder_state_is_absent() {
     let refused = start(&config).wait(port, false);
     assert!(refused.contains("supervisor"), "{refused}");
 }
+
+/// X06: the audit trail must use the config directory as supplied, even
+/// when resolving it for the lock expands an alias or a Windows short name.
+#[test]
+fn the_restore_audit_keeps_the_callers_spelling_of_the_data_directory() {
+    let dir = Area::new();
+    let (_, port) = dir.config("config.toml", true);
+    fs::create_dir(dir.0.join("alias")).unwrap();
+    let given = dir.0.join("alias").join("..");
+    let store = given.join("sessions.json");
+    fs::write(&store, br#"{"version":1,"sessions":[{"id":"abcd1234","name":"shell-1","alive":false,"scrollback":""}],"past_sessions":[]}"#).unwrap();
+    let mut product = start(&given.join("config.toml"));
+    product.wait(port, true);
+    let audit = dir.0.join("audit.log");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lines = fs::read_to_string(&audit).unwrap_or_default();
+        if lines.contains("session persistence: restored") {
+            let expected = format!(
+                "session persistence: restored 1 session(s) from {}",
+                store.display()
+            );
+            assert!(
+                lines.lines().any(|line| line.ends_with(&expected)),
+                "{lines}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing restore audit: {lines}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

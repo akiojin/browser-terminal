@@ -341,6 +341,8 @@ pub struct StoreReading {
     pub layout: Layout,
     /// The file the plan was read from.
     pub read_from: PathBuf,
+    /// Audit spelling only. Copies and migration always use `read_from`.
+    pub(crate) display_from: Option<PathBuf>,
     /// The file `failure` is about.
     pub unusable: PathBuf,
     /// Where each session of the plan is on disk, in the plan's order
@@ -413,6 +415,7 @@ pub fn read_store(path: &Path) -> StoreReading {
         needs_quarantine: failure.is_some(),
         failure,
         layout: Layout::Split,
+        display_from: None,
         read_from: if source == Source::Backup { split::index_backup_path(path) } else { index.clone() },
         unusable: index.clone(),
         on_disk: read.on_disk,
@@ -484,6 +487,7 @@ fn read_one(path: &Path) -> StoreReading {
         failure,
         needs_quarantine,
         layout: Layout::One,
+        display_from: None,
         read_from: if source == Source::Backup { backup_path(path) } else { path.to_path_buf() },
         unusable: path.to_path_buf(),
         on_disk: Vec::new(),
@@ -576,6 +580,14 @@ pub fn past_kept_line(kept: usize) -> Option<OutcomeLine> {
     (kept > 0).then(|| OutcomeLine { problem: false, text: format!("session persistence: kept {kept} past session(s)") })
 }
 
+/// Preserve the configured directory in the restore outcome (X06).
+/// The file selected by the reader may be the index or the legacy store.
+pub fn read_for_restore(path: &Path, display_dir: &Path) -> StoreReading {
+    let mut reading = read_store(path);
+    reading.display_from = reading.read_from.file_name().map(|name| display_dir.join(name));
+    reading
+}
+
 /// The line reporting how many sessions were restored, and from where.
 /// `planned`: how many the plan held (the plan itself may have been taken
 /// out of `reading` by then).
@@ -592,7 +604,7 @@ pub fn restored_line(reading: &StoreReading, planned: usize, restored: usize) ->
     } else if reading.source == Source::Backup {
         format!("session persistence: restored {restored} session(s) from {backup}")
     } else {
-        format!("session persistence: restored {restored} session(s) from {}", reading.read_from.display())
+        format!("session persistence: restored {restored} session(s) from {}", reading.display_from.as_ref().unwrap_or(&reading.read_from).display())
     };
     OutcomeLine { problem: false, text }
 }
