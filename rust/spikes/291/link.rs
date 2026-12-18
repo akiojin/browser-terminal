@@ -35,7 +35,7 @@ pub struct Checkpoint {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Probe,
-    Attach(Checkpoint, SpawnSpec),
+    Attach(Box<(Checkpoint, SpawnSpec)>),
     Lock(Option<String>),
     Read(u64),
     Write(String),
@@ -179,8 +179,7 @@ impl Pty for Remote {
 
 impl PtyBackend for Checkpoint {
     fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
-        let cp = self.clone();
-        let reply = request(Request::Attach(cp, spec.clone()))?;
+        let reply = request(Request::Attach(Box::new((self.clone(), spec.clone()))))?;
         let mut pos = self.end;
         let flag = Arc::new(AtomicBool::new(false));
         let stopped = flag.clone();

@@ -14,7 +14,9 @@ async function main(){
    " console.log('count-'+(++i)+'-'+process.pid);fs.writeFileSync(dir+'/count',String(i));",
    "},250);",
    "process.stdin.on('data',b=>console.log('answer-'+b.toString().trim().split('').reverse().join('')));",
-   "process.stdout.on('resize',()=>console.log('cols-'+process.stdout.columns));",
+   // A new process queries the PTY at this instant. Node on Windows did not
+   // emit a resize event in the first run. Don't infer the width from events.
+   "process.stdin.on('data',b=>{if(b.toString().trim()==='size')require('child_process').execFileSync(process.execPath,['-e',\"console.log('actual-cols-'+process.stdout.columns)\"],{stdio:['ignore','inherit','inherit']})});",
   ].join('\n'));
   await s.type(win?'node "$env:BT_CONF_DIR/ticks.cjs"':'node "$BT_CONF_DIR/ticks.cjs"');
   await wait(()=>fs.existsSync(s.file('pid')));
@@ -55,8 +57,14 @@ async function main(){
     await wait(async()=> (await s.rows()).includes('count-'+to+'-'+pid),15000,'gap not on screen');
     await s.type('b456');
     await wait(async()=>(await s.rows()).includes('answer-654b'));
+    const oldWidth=await s.page.evaluate(()=>term.cols);
     await s.page.setViewportSize({width:mode==='normal'?920:1140,height:800});
-    await wait(async()=>(await s.rows()).includes('cols-'),6000,'resize');
+    await wait(async()=>await s.page.evaluate(()=>term.cols)!==oldWidth,6000,'browser resize');
+    await sleep(500);
+    const width=await s.page.evaluate(()=>term.cols);
+    await s.type('size');
+    await wait(async()=>(await s.rows()).includes('actual-cols-'+width),6000,'PTY width expected '+width);
+    console.log('width',oldWidth,'->',width,'confirmed by child');
     const end=fs.statSync(s.file('stream')).size;
     await wait(()=>{
       const ref=readStore(s.dir)?.index.sessions[0]?.history;

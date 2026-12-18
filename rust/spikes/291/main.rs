@@ -79,7 +79,8 @@ impl Supervisor {
         let mut r = Reply::default();
         match m.op {
             Request::Probe => return Ok(r),
-            Request::Attach(info, mut spec) => {
+            Request::Attach(args) => {
+                let (info, mut spec) = *args;
                 check(m.owner.is_running(), "host not running")?;
                 if let Some(s) = self.seat.as_mut() {
                     check(!s.host.is_running(), "already owned")?;
