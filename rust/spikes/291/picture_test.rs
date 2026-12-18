@@ -1,9 +1,6 @@
 //! BT-008 FR-17: crash the process which actually has a partial OSC.
 use super::*;
 
-#[path = "picture_input.rs"]
-mod picture_input;
-
 fn picture(lab: &Lab, pid: u32, phase: &str) -> Value {
     let mut last = None;
     let until = Instant::now() + Duration::from_secs(12);

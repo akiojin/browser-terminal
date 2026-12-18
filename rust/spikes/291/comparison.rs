@@ -977,3 +977,9 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
         stopped(&before)
     });
 }
+
+#[path = "observed_test.rs"]
+mod observed_test;
+#[path = "picture_input.rs"]
+#[cfg_attr(windows, allow(dead_code))]
+mod picture_input;
