@@ -70,13 +70,33 @@ impl Lab {
                 })
                 .collect();
             if records.len() == self.count() - first {
+                let mut host = self.read(&format!("host-{pid}.json")).unwrap();
+                assert_eq!(host["process"]["pid"], pid);
+                host["exe"] = json!("<install>/slots/<slot>/browser-terminal");
+                for (i, row) in (first..self.count()).zip(&records) {
+                    let mut ready = self.read(&format!("ready-{i}.json")).unwrap();
+                    assert!(ready["exe"].as_str().unwrap().contains("holders"));
+                    ready["exe"] = json!("<install>/holders/<digest>/browser-terminal");
+                    let result = self.read(&format!("result-{i}.json")).unwrap();
+                    let intent = self.read(&format!("intent-{i}.json")).unwrap();
+                    assert_eq!(result["started"], row["holder"]);
+                    assert_eq!(row["host"], host["process"]);
+                    assert_eq!(intent["run"], row["run"]);
+                    // Whitelist only observations, never upload the fixture,
+                    // its launch environment, its IPC key or the config.
+                    println!(
+                        "BT291_TRACE {}",
+                        json!({"host":host,"intent":intent,"relay":result["mediator"],
+                        "ready":ready,"sample":row})
+                    );
+                }
                 return records;
             }
             assert!(
                 Instant::now() < until,
-                "no verified holder connection for host {pid}, got {records:?}, log {:?}",
-                self.read("error.json")
-                    .or_else(|| self.read("disconnected-0.json"))
+                "no verified holder connection for host {pid}, got {records:?}, log {:?}, last sample {:?}",
+                self.read("error.json").or_else(|| self.read("disconnected-0.json")),
+                self.read("link-0.json")
             );
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -408,7 +428,9 @@ fn while_absent(lab: &Lab, rows: &[Value]) {
     };
     let first = sample(1);
     std::thread::sleep(Duration::from_millis(700));
-    check_progress(&first, &sample(2));
+    let second = sample(2);
+    check_progress(&first, &second);
+    println!("BT291_AWAY {}", json!({"first":first,"second":second}));
     assert!(lab.world.who().is_none());
 }
 

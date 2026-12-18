@@ -308,11 +308,22 @@ pub fn owned(area: &Path) {
         return;
     }
     let dir = area.join(run.to_string());
+    // No diagnostics on disk until the disposable fixture is known.
+    // In particular, a stale debug environment must never create a
+    // directory next to a real configuration file.
+    if !dir.canonicalize().is_ok_and(|p| p == dir)
+        || !env::temp_dir()
+            .canonicalize()
+            .is_ok_and(|tmp| dir.starts_with(tmp))
+        || !area
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.to_string_lossy().starts_with("bt 更新 e2e-"))
+    {
+        eprintln!("comparison: expected disposable test directory");
+        return;
+    }
     let result = (|| -> io::Result<()> {
-        require(
-            dir.canonicalize()? == dir && dir.starts_with(env::temp_dir().canonicalize()?),
-            "expected disposable test directory",
-        )?;
         let plan = Plan::load(&dir)?;
         supervise(&dir, &plan)?;
         let _ = ACTIVE.set(dir.clone());

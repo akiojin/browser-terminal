@@ -27,6 +27,8 @@ struct Output {
     gaps: u64,
     bytes: u64,
     eof: bool,
+    writing: Option<Instant>,
+    tail: Vec<u8>,
 }
 impl Output {
     fn event(&mut self, event: PtyEvent) {
@@ -35,6 +37,8 @@ impl Output {
             return;
         };
         self.bytes += bytes.len() as u64;
+        self.tail.extend_from_slice(&bytes);
+        self.tail.drain(..self.tail.len().saturating_sub(256));
         // PTY reads may split any digit. Ignore terminal setup, cursor
         // commands and CR/LF. Only complete counter records advance seq.
         for byte in bytes {
@@ -66,10 +70,39 @@ impl Output {
     }
 }
 
+// Observe the real blocking call, not merely the length of its queue.
+// The kill and EOF paths must remain independent of this write.
+#[cfg(windows)]
+struct Tracked(Box<dyn pty::Pty>, Arc<Mutex<Output>>);
+#[cfg(windows)]
+impl pty::Pty for Tracked {
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.1.lock().unwrap().writing = Some(Instant::now());
+        let result = self.0.write(data);
+        self.1.lock().unwrap().writing = None;
+        result
+    }
+    fn kill(&mut self) {
+        self.0.kill();
+    }
+    fn kill_handle(&self) -> pty::KillHandle {
+        self.0.kill_handle()
+    }
+    fn end_handle(&self) -> pty::EndHandle {
+        self.0.end_handle()
+    }
+    fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+    fn resize(&mut self, c: u16, r: u16) -> io::Result<()> {
+        self.0.resize(c, r)
+    }
+}
+
 struct Seat {
     birth: Uuid,
     shell: ProcessId,
-    worker: PtyWorker,
+    worker: Mutex<Option<PtyWorker>>,
     output: Arc<Mutex<Output>>,
     _images: Option<Images>,
 }
@@ -124,17 +157,45 @@ impl Seat {
             pid,
             created: created_at(pid).ok_or_else(|| io::Error::other("missing shell identity"))?,
         };
+        #[cfg(windows)]
+        let pty = Box::new(Tracked(pty, output.clone()));
         Ok(Self {
             birth: Uuid::new_v4(),
             shell,
-            worker: PtyWorker::start(pty),
+            worker: Mutex::new(Some(PtyWorker::start(pty))),
             output,
             _images: images.then(image_replay).transpose()?,
         })
     }
+    fn kill(&self) {
+        if let Some(worker) = self.worker.lock().unwrap().as_ref() {
+            worker.kill();
+        }
+    }
+    fn drain(&self) -> bool {
+        if let Some(worker) = self.worker.lock().unwrap().take() {
+            worker.end();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let finished = {
+                let out = self.output.lock().unwrap();
+                out.eof && out.writing.is_none() && out.child.is_none_or(|p| !p.is_running())
+            };
+            if finished && !self.shell.is_running() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
     fn snapshot(&self) -> Value {
         let out = self.output.lock().unwrap();
-        json!({"birth":self.birth,"shell":self.shell,"counter":out.child,"seq":out.seq,"gaps":out.gaps,"bytes":out.bytes,"eof":out.eof})
+        let tail = b"\x1b[?9001l\x1b[?1004l";
+        json!({"birth":self.birth,"shell":self.shell,"counter":out.child,"seq":out.seq,
+               "gaps":out.gaps,"bytes":out.bytes,"eof":out.eof,
+               "writing_ms":out.writing.map_or(0,|t|t.elapsed().as_millis()),
+               "tail":out.tail.windows(tail.len()).any(|s|s==tail)})
     }
 }
 
@@ -198,7 +259,39 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         })
     });
     let end = Instant::now() + Duration::from_secs(300);
+    let mut closed = false;
+    #[cfg(windows)]
+    let mut filled = false;
+    let mut turn = 1;
     let reason = loop {
+        #[cfg(windows)]
+        if i == 0 && !filled && !closed && dir.join("fill-first").is_file() {
+            let worker = seats[0].worker.lock().unwrap();
+            worker
+                .as_ref()
+                .unwrap()
+                .send(pty::PtyOp::Write(vec![b'x'; 8 * 1024 * 1024]));
+            filled = true;
+        }
+        if turn <= 2 && dir.join(format!("sample-{turn}")).is_file() {
+            let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
+            record(
+                &dir.join(format!("away-{turn}-{i}.json")),
+                &json!({"holder":ProcessId::current(),"seats":rows}),
+            )?;
+            turn += 1;
+        }
+        if i == 0 && !closed && dir.join("close-first").is_file() {
+            seats[0].kill();
+            if !seats[0].drain() {
+                break "seat timeout";
+            }
+            record(&dir.join("closed.json"), &seats[0].snapshot())?;
+            closed = true;
+            if seats.len() == 1 {
+                break "close";
+            }
+        }
         if dir.join("quit").is_file() {
             break "quit";
         }
@@ -214,27 +307,24 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         thread::sleep(Duration::from_millis(20));
     };
     for seat in seats.iter() {
-        seat.worker.kill();
+        seat.kill();
     }
+    let mut drained = true;
     for seat in seats.iter() {
-        seat.worker.end();
+        drained &= seat.drain();
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let drained = loop {
-        if seats.iter().all(|s| s.output.lock().unwrap().eof) {
-            break true;
-        }
-        if Instant::now() > deadline {
-            break false;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
     let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
     #[cfg(unix)]
     os::cleanup(operation, i);
+    if reason == "abort" {
+        return Ok(());
+    }
     record(
         &dir.join(format!("ended-{i}.json")),
         &json!({"reason":reason,"drained":drained,"seats":rows}),
     )?;
-    require(drained && reason == "quit", "incomplete shutdown")
+    require(
+        drained && matches!(reason, "quit" | "close"),
+        "incomplete shutdown",
+    )
 }
