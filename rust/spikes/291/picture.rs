@@ -1,6 +1,6 @@
 //! A controlled OSC interruption on the first seat. All unconverted bytes
 //! and the splice history stay in memory, including across a host crash.
-use super::picture_input::{input, Guide};
+use super::picture_input::{cut_input, input, Guide};
 use super::*;
 use browser_terminal::supervisor::replay::{Birth, Decoder, Loss, Memory, Point};
 use std::sync::Mutex;
@@ -11,9 +11,10 @@ const LIMIT: usize = 2 * 1024 * 1024 + TEXT_LIMIT;
 /// Runs below the shell, on the PTY. Hold the second OSC open until the
 /// driver has observed the decoder and killed the intended process.
 pub fn emit(out: &mut impl Write) -> io::Result<()> {
+    let cut = Path::new("probe-cut").is_file();
     for (gate, part) in ["send-first", "send-half", "send-rest"]
         .into_iter()
-        .zip(input().1)
+        .zip(if cut { cut_input() } else { input() }.1)
     {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !Path::new(gate).is_file() {
@@ -27,6 +28,15 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
     require(guide.text <= TEXT_LIMIT, "oversized text probe")?;
     if guide.text != 0 {
         out.write_all(&super::picture_input::text(guide.text))?;
+        out.flush()?;
+    }
+    if cut {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !Path::new("send-live").is_file() {
+            require(Instant::now() < deadline, "live output timeout")?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        out.write_all(b"live")?;
         out.flush()?;
     }
     Ok(())
@@ -71,6 +81,7 @@ struct Envelope {
 }
 
 pub struct Capture {
+    cut: Option<String>,
     birth: Birth,
     guide: Guide,
     seen: usize,
@@ -94,6 +105,11 @@ impl Capture {
         let origin = (1u64 << 41) + (Uuid::new_v4().as_u128() as u64 % (1 << 48));
         let reader = Decoder::new(birth, origin);
         Ok(Self {
+            cut: if dir.join("probe-cut").is_file() {
+                Some(fs::read_to_string(dir.join("probe-cut"))?)
+            } else {
+                None
+            },
             birth,
             guide,
             seen: 0,
@@ -104,7 +120,8 @@ impl Capture {
         })
     }
     pub fn bytes(&mut self, mut bytes: &[u8]) {
-        if self.complete() {
+        let end = self.guide.end + if self.cut.is_some() { 4 } else { 0 };
+        if self.seen == end {
             return;
         }
         if self.seen == 0 {
@@ -113,7 +130,7 @@ impl Capture {
             };
             bytes = &bytes[start..];
         }
-        let part = &bytes[..bytes.len().min(self.guide.end - self.seen)];
+        let part = &bytes[..bytes.len().min(end - self.seen)];
         if let Some(reader) = &mut self.reader {
             let converted = reader
                 .feed(self.seen as u64, part)
@@ -123,9 +140,49 @@ impl Capture {
             self.backlog.push(self.birth, part);
         }
         self.seen += part.len();
+        if self.seen == self.guide.end && !part.is_empty() {
+            if let Some(case) = self.cut.clone() {
+                self.inject(&case).expect("fixed gap workload");
+            }
+        }
+    }
+    /// The driver chooses a semantic location, never a recovery offset.
+    /// Find that point in the actual stream of this placement. The normal
+    /// eviction scanner alone determines where reading can resume.
+    fn inject(&mut self, case: &str) -> io::Result<()> {
+        let from = if self.reader.is_some() {
+            self.published.out
+        } else {
+            self.published.raw
+        };
+        let bytes = self
+            .backlog
+            .read(self.birth, from, LIMIT)
+            .map_err(|_| io::Error::other("unexpected prior loss"))?;
+        let find = |s: &[u8]| {
+            bytes
+                .windows(s.len())
+                .position(|w| w == s)
+                .ok_or_else(|| io::Error::other("missing cut target"))
+        };
+        let count = match case {
+            "image" => 12,
+            "reference" => {
+                if self.reader.is_some() {
+                    (find(b"\x07")? + 1) / 2
+                } else {
+                    (find(b"\x1b\\")? + 2) / 2
+                }
+            }
+            "csi" => find(b"\x1b[38;5;45m")? + 5,
+            "utf8" => find("彩".as_bytes())? + 1,
+            "text" => find(b"abcdefpppp")? + 3,
+            _ => return Err(io::Error::other("unknown cut target")),
+        };
+        self.backlog.evict_prefix(self.birth, count)
     }
     pub fn complete(&self) -> bool {
-        self.seen == self.guide.end
+        self.seen >= self.guide.end
     }
     pub fn stats(&self, rss: u64) -> Value {
         json!({"rss":rss,"pending":self.backlog.pending(self.birth),"lost":self.backlog.lost(self.birth)})
@@ -264,13 +321,14 @@ impl Receiver {
             // Fault injection at the receive boundary, never in the holder.
             env.published.out ^= 1;
         }
-        let guide: Guide = read(&dir.join("probe-images"))?;
+        let mut guide: Guide = read(&dir.join("probe-images"))?;
+        let cut = dir.join("probe-cut").is_file();
         let birth: Uuid = serde_json::from_value(row["seats"][0]["birth"].clone())?;
         env.published.verify(*birth.as_bytes())?;
         require(
             env.size <= LIMIT
-                && env.seen <= guide.end
                 && guide.end <= LIMIT
+                && env.seen <= guide.end + if cut { 4 } else { 0 }
                 && guide.text <= TEXT_LIMIT
                 && env.cache.is_some() == on_holder,
             "inconsistent image sample",
@@ -353,6 +411,11 @@ impl Receiver {
             let converted = reader.feed(env.from, &bytes)?;
             self.history.update(&converted);
             self.out += converted.len() as u64;
+            if cut && !self.losses.is_empty() {
+                // Image 2 was lost before extraction. The next allocated
+                // number must now refer to image 3, never to image 2.
+                guide.hashes.swap(1, 2);
+            }
             (reader.checkpoint(), cache(reader, env.origin, &guide))
         } else {
             if env.loss.is_none() {
@@ -380,6 +443,7 @@ impl Receiver {
             0 => "idle",
             n if n == guide.first && !partial => "first",
             n if n == guide.half && partial => "partial",
+            n if n == guide.end + 4 && cut && !partial => "live",
             n if n == guide.end && !partial && !self.losses.is_empty() => "recovered",
             n if n == guide.end && !partial => "complete",
             _ => "reading",
