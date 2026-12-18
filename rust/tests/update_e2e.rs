@@ -2602,3 +2602,7 @@ fn supervisor_state_also_blocks_the_previous_version_with_saved_tabs() {
     assert_eq!(world.stored(), saved);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
 }
+
+#[cfg(all(feature = "supervisor-lab", debug_assertions))]
+#[path = "../spikes/291/comparison.rs"]
+mod comparison;
