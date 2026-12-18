@@ -9,7 +9,17 @@ pub struct Guide {
     pub first: usize,
     pub half: usize,
     pub end: usize,
+    pub text: usize,
     pub hashes: [String; 3],
+}
+
+// Printable, position-dependent bytes. No CR/LF translation, OSC or
+// counter markers. The receiver compares all bytes, including the prefix
+// that will have fallen outside the final 64 KiB verification tail.
+pub fn text(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| b'a' + ((i ^ (i >> 13)) % 26) as u8)
+        .collect()
 }
 
 pub fn input() -> (Guide, [Vec<u8>; 3]) {
@@ -39,6 +49,7 @@ pub fn input() -> (Guide, [Vec<u8>; 3]) {
         first: first.len(),
         half: first.len() + half.len(),
         end: first.len() + half.len() + rest.len(),
+        text: 0,
         hashes,
     };
     (guide, [first, half, rest])

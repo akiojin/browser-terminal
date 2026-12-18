@@ -22,6 +22,12 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
         out.write_all(&part)?;
         out.flush()?;
     }
+    let guide: Guide = read(Path::new("probe-images"))?;
+    require(guide.text <= 9 * 1024 * 1024, "oversized text probe")?;
+    if guide.text != 0 {
+        out.write_all(&super::picture_input::text(guide.text))?;
+        out.flush()?;
+    }
     Ok(())
 }
 
