@@ -22,6 +22,7 @@ pub fn counter() -> ! {
 #[derive(Default)]
 struct Output {
     pending: Vec<u8>,
+    shell_ready: bool,
     seq: u64,
     child: Option<ProcessId>,
     gaps: u64,
@@ -38,6 +39,8 @@ impl Output {
         };
         self.bytes += bytes.len() as u64;
         self.tail.extend_from_slice(&bytes);
+        const MARK: &[u8] = b"BT291_SHELL";
+        self.shell_ready |= self.tail.windows(MARK.len()).any(|w| w == MARK);
         self.tail.drain(..self.tail.len().saturating_sub(256));
         // PTY reads may split any digit. Ignore terminal setup, cursor
         // commands and CR/LF. Only complete counter records advance seq.
@@ -120,7 +123,12 @@ impl Seat {
                 "-NoLogo",
                 "-NonInteractive",
                 "-Command",
-                "& $env:BT_COMPARISON_EXE --comparison-counter",
+                // Let the child inherit the same console. Avoid PowerShell's
+                // command discovery and native output conversion.
+                "[Console]::WriteLine('BT291_SHELL'); \
+                 $p = New-Object System.Diagnostics.ProcessStartInfo; \
+                 $p.FileName = $env:BT_COMPARISON_EXE; $p.Arguments = '--comparison-counter'; \
+                 $p.UseShellExecute = $false; [Diagnostics.Process]::Start($p).WaitForExit()",
             ],
         );
         #[cfg(unix)]
@@ -128,17 +136,22 @@ impl Seat {
             "/bin/sh".to_owned(),
             vec![
                 "-c",
-                r#""$BT_COMPARISON_EXE" --comparison-counter; exit $?"#,
+                r#"echo BT291_SHELL; "$BT_COMPARISON_EXE" --comparison-counter; exit $?"#,
             ],
         );
+        let exe = env::current_exe()?.to_string_lossy().into_owned();
+        // Windows PowerShell 5.1's .NET paths use ordinary drive syntax.
+        #[cfg(windows)]
+        let exe = exe
+            .strip_prefix(r"\\?\")
+            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(&exe)
+            .to_owned();
         let spec = SpawnSpec {
             program,
             args: args.into_iter().map(str::to_owned).collect(),
             cwd: dir.into(),
-            env: vec![(
-                "BT_COMPARISON_EXE".into(),
-                env::current_exe()?.to_string_lossy().into_owned(),
-            )],
+            env: vec![("BT_COMPARISON_EXE".into(), exe)],
             unset: vec![],
             cols: 100,
             rows: 30,
@@ -192,7 +205,7 @@ impl Seat {
     fn snapshot(&self) -> Value {
         let out = self.output.lock().unwrap();
         let tail = b"\x1b[?9001l\x1b[?1004l";
-        json!({"birth":self.birth,"shell":self.shell,"counter":out.child,"seq":out.seq,
+        json!({"birth":self.birth,"shell":self.shell,"counter":out.child,"seq":out.seq,"shell_ready":out.shell_ready,
                "gaps":out.gaps,"bytes":out.bytes,"eof":out.eof,
                "writing_ms":out.writing.map_or(0,|t|t.elapsed().as_millis()),
                "tail":out.tail.windows(tail.len()).any(|s|s==tail)})
@@ -316,6 +329,11 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
     #[cfg(unix)]
     os::cleanup(operation, i);
+    if reason == "server error" {
+        server
+            .join()
+            .map_err(|_| io::Error::other("IPC thread panicked"))??;
+    }
     if reason == "abort" {
         return Ok(());
     }
@@ -327,4 +345,24 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         drained && matches!(reason, "quit" | "close"),
         "incomplete shutdown",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shell_progress_can_be_distinguished_from_counter_progress() {
+        let mut out = Output::default();
+        for b in b"\x1b[?9001hBT291_SHELL\r\n" {
+            out.event(PtyEvent::Output(vec![*b]));
+        }
+        assert!(out.shell_ready);
+        assert_eq!(out.seq, 0);
+        let pid = std::process::id();
+        for b in format!("@{pid}:00000001;\r\n@{pid}:00000003;").bytes() {
+            out.event(PtyEvent::Output(vec![b]));
+        }
+        assert_eq!(out.child, Some(ProcessId::current()));
+        assert_eq!((out.seq, out.gaps), (3, 1));
+    }
 }

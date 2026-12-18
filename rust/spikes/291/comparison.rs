@@ -58,18 +58,27 @@ impl Lab {
     }
 
     fn sample(&self, pid: u32, first: usize) -> Vec<Value> {
-        let until = Instant::now() + Duration::from_secs(if cfg!(windows) { 90 } else { 15 });
+        let until = Instant::now() + Duration::from_secs(if cfg!(windows) { 45 } else { 15 });
         loop {
-            let records: Vec<_> = (first..self.count())
-                .filter_map(|i| self.read(&format!("link-{i}.json")))
-                .filter(|r| {
-                    r["host"]["pid"] == pid
-                        && r["seats"].as_array().is_some_and(|s| {
-                            !s.is_empty() && s.iter().all(|v| v["seq"].as_u64().unwrap_or(0) >= 3)
-                        })
-                })
-                .collect();
-            if records.len() == self.count() - first {
+            let mut records = Vec::new();
+            let mut last = None;
+            for i in first..self.count() {
+                let Some(row) = self.read(&format!("link-{i}.json")) else {
+                    break;
+                };
+                if row["host"]["pid"] != pid
+                    || !row["seats"].as_array().is_some_and(|seats| {
+                        !seats.is_empty()
+                            && seats.iter().all(|s| s["seq"].as_u64().unwrap_or(0) >= 3)
+                    })
+                {
+                    last = Some(row);
+                    break;
+                }
+                records.push(row);
+            }
+            let i = first + records.len();
+            if i == self.count() {
                 let mut host = self.read(&format!("host-{pid}.json")).unwrap();
                 assert_eq!(host["process"]["pid"], pid);
                 host["exe"] = json!("<install>/slots/<slot>/browser-terminal");
@@ -92,11 +101,21 @@ impl Lab {
                 }
                 return records;
             }
+            let exited = last.as_ref().is_some_and(|r| {
+                r["host"]["pid"] == pid
+                    && r["seats"].as_array().is_some_and(|seats| {
+                        seats
+                            .iter()
+                            .any(|s| s["eof"] == true && s["seq"].as_u64().unwrap_or(0) < 3)
+                    })
+            });
             assert!(
-                Instant::now() < until,
-                "no verified holder connection for host {pid}, got {records:?}, log {:?}, last sample {:?}",
-                self.read("error.json").or_else(|| self.read("disconnected-0.json")),
-                self.read("link-0.json")
+                !exited && Instant::now() < until && !self.dir.join("error.json").exists(),
+                "missing counter for host {pid} holder {i}, host recorded {}, relay recorded {}, ready {}, error {:?}, disconnect {:?}, last sample {last:?}",
+                self.dir.join(format!("host-{pid}.json")).exists(),
+                self.dir.join(format!("result-{i}.json")).exists(),
+                self.dir.join(format!("ready-{i}.json")).exists(),
+                self.read("error.json"), self.read(&format!("disconnected-{i}.json"))
             );
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -184,6 +203,7 @@ fn comparison_fixed_entry() {
                     assert!(!identity(&result["mediator"]).is_running());
                     assert!(ready["exe"].as_str().unwrap().contains("holders"));
                     for seat in r["seats"].as_array().unwrap() {
+                        assert_eq!(seat["shell_ready"], true);
                         assert_eq!(seat["gaps"], 0);
                         assert!(identity(&seat["counter"]).is_running());
                     }

@@ -27,8 +27,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - name: Check counter framing
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --bin browser-terminal comparison::
+      - name: Check startup and shutdown in both PTY layouts
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e
+          comparison::comparison_close_one_seat_during_output -- --exact --nocapture
       - name: Compare disposable installs through the fixed entry
         working-directory: rust
         run: >-
           cargo test --locked --features supervisor-lab --test update_e2e
-          comparison:: -- --test-threads=1 --nocapture
+          comparison:: -- --test-threads=1 --nocapture --skip comparison_close_one_seat_during_output
