@@ -29,6 +29,7 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
 struct Cache {
     count: usize,
     valid: bool,
+    missing_first: bool,
 }
 fn cache(decoder: &Decoder, origin: u64, guide: &Guide) -> Cache {
     let mut count = 0;
@@ -39,7 +40,11 @@ fn cache(decoder: &Decoder, origin: u64, guide: &Guide) -> Cache {
             valid &= format!("{:x}", Sha256::digest(bytes)) == *expected;
         }
     }
-    Cache { count, valid }
+    Cache {
+        count,
+        valid,
+        missing_first: decoder.image(origin + 1).is_none(),
+    }
 }
 
 // Only this envelope and its raw payload travel over the authenticated
@@ -178,6 +183,8 @@ pub fn transfer(
 pub struct Receiver {
     reader: Option<Decoder>,
     previous: Option<Point>,
+    // Only the short, transformed history, never the raw OSC.
+    history: Vec<u8>,
     resumed_from: u64,
     raw_transferred: usize,
 }
@@ -189,7 +196,11 @@ impl Receiver {
         row: &Value,
         on_holder: bool,
     ) -> io::Result<Value> {
-        let env: Envelope = frame(s)?;
+        let mut env: Envelope = frame(s)?;
+        if dir.join("bad-position").is_file() {
+            // Fault injection at the receive boundary, never in the holder.
+            env.published.out ^= 1;
+        }
         let guide: Guide = read(&dir.join("probe-images"))?;
         let birth: Uuid = serde_json::from_value(row["seats"][0]["birth"].clone())?;
         env.published.verify(*birth.as_bytes())?;
@@ -207,13 +218,14 @@ impl Receiver {
             )?;
         } else {
             self.resumed_from = env.published.out;
+            self.history.clone_from(&env.published.tail);
             if !on_holder {
                 self.reader = Some(Decoder::resume(*birth.as_bytes(), &env.published)?);
             }
         }
         let (next, cache) = if let Some(reader) = &mut self.reader {
             require(
-                env.from + env.size as u64 == env.seen as u64,
+                env.from.checked_add(env.size as u64) == Some(env.seen as u64),
                 "non-contiguous raw sample",
             )?;
             let mut bytes = vec![0; env.size];
@@ -227,7 +239,12 @@ impl Receiver {
         };
         let partial = next.is_none();
         let point = next.unwrap_or_else(|| env.published.clone());
-        point.suffix(&env.published)?;
+        self.history
+            .extend_from_slice(point.suffix(&env.published)?);
+        require(
+            self.history.len() <= LIMIT && self.history.len() as u64 == point.out,
+            "image history discontinuity",
+        )?;
         write_frame(s, &point)?;
         let phase = match env.seen {
             0 => "idle",
@@ -248,7 +265,8 @@ impl Receiver {
             reference(2),
             reference(3)
         );
-        let exact = point.out == expected.len() as u64 && point.tail == expected.as_bytes();
+        let exact = self.history == expected.as_bytes();
+        let digest = format!("{:x}", Sha256::digest(&self.history));
         let extractor_pid = if on_holder {
             row["holder"]["pid"].clone()
         } else {
@@ -256,7 +274,7 @@ impl Receiver {
         };
         let receipt = json!({"phase":phase,"seen":env.seen,"raw_safe":point.raw,"out":point.out,
             "origin":env.origin,"last_id":point.last_id,"partial":partial,"cached":cache.count,
-            "pixels_ok":cache.valid,"exact":exact,"lost":env.lost,"resumed_from":self.resumed_from,
+            "pixels_ok":cache.valid,"missing_first":cache.missing_first,"exact":exact,"digest":digest,"lost":env.lost,"resumed_from":self.resumed_from,
             "raw_transferred":self.raw_transferred,"host_rss":os::resources()?.0,"extractor_pid":extractor_pid});
         self.previous = Some(point);
         Ok(receipt)

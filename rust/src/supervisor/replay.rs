@@ -356,4 +356,43 @@ mod tests {
         other.feed(0, &vec![b'b'; 70001]).unwrap();
         assert!(other.checkpoint().unwrap().suffix(&p).is_err());
     }
+
+    #[test]
+    fn comparison_budgets_admit_the_exact_limit_and_report_the_first_missing_byte() {
+        const SEAT: usize = 8 * 1024 * 1024;
+        let chunk = vec![0; SEAT - 1];
+        let mut area = Memory::default();
+        for n in 0..8 {
+            let seat = [n; 16];
+            area.push(seat, &chunk);
+            assert_eq!(area.lost(seat), 0);
+            area.push(seat, &[n]);
+            assert_eq!(area.lost(seat), 0);
+            assert_eq!(area.read(seat, (SEAT - 1) as u64, 1).unwrap(), [n]);
+        }
+        assert_eq!(area.used, 64 * 1024 * 1024);
+        area.push([8; 16], b"x");
+        assert_eq!(area.read([0; 16], 0, 1), Err(Gap { from: 0, to: 1 }));
+        area.push([2; 16], b"y");
+        assert_eq!(area.lost([2; 16]), 1);
+        assert_eq!(area.lost([1; 16]), 0);
+        assert_eq!(area.used, 64 * 1024 * 1024);
+        assert!(area.release([2; 16], SEAT as u64 + 1));
+        assert_eq!(area.used, 56 * 1024 * 1024);
+        assert_eq!(area.read([2; 16], SEAT as u64 + 1, 10).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_missing_overlap_or_partial_escape_cannot_be_a_resume_point() {
+        let mut d = Decoder::new([9; 16], 1 << 42);
+        d.feed(0, b"x").unwrap();
+        let p = d.checkpoint().unwrap();
+        d.feed(1, b"\x1b").unwrap();
+        assert!(d.checkpoint().is_none());
+        d.feed(2, b"]1337;File=inline=1:").unwrap();
+        assert!(d.checkpoint().is_none());
+        let mut other = Decoder::resume([9; 16], &p).unwrap();
+        other.feed(1, &vec![b'y'; 65536]).unwrap();
+        assert!(other.checkpoint().unwrap().suffix(&p).is_err());
+    }
 }

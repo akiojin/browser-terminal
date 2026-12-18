@@ -6,6 +6,8 @@ on:
       - 'rust/src/pty/**'
       - 'rust/src/main.rs'
       - 'rust/src/supervisor.rs'
+      - 'rust/src/supervisor/**'
+      - 'rust/src/image.rs'
       - 'rust/tests/update_e2e.rs'
       - '.github/workflows/supervisor-comparison.yml'
 permissions:
@@ -27,6 +29,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - uses: actions/setup-node@v4
+        if: runner.os == 'macOS'
+        with:
+          node-version: 22
       - name: Check counter framing
         working-directory: rust
         run: >-

@@ -262,6 +262,12 @@ fn supervise(dir: &Path, plan: &Plan) -> io::Result<()> {
         thread::spawn(move || {
             if let Err(e) = observe(&dir, i, &plan, hello) {
                 if !dir.join("quit").exists() {
+                    if e.kind() == io::ErrorKind::InvalidData {
+                        let _ = record(
+                            &dir.join(format!("held-{i}.json")),
+                            &json!({"host":me,"reason":e.to_string()}),
+                        );
+                    }
                     let _ = record(&dir.join(format!("disconnected-{i}.json")), &e.to_string());
                 }
             }
