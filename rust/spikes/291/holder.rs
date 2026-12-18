@@ -328,7 +328,10 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 .as_ref()
                 .is_some_and(|c| c.lock().unwrap().complete())
         {
-            record(&dir.join("wire-complete"), &true)?;
+            let capture = seats[0].capture.as_ref().unwrap().lock().unwrap();
+            let stats = capture.stats(os::resources()?.0);
+            drop(capture);
+            record(&dir.join("wire-complete"), &stats)?;
             complete = true;
         }
         #[cfg(windows)]

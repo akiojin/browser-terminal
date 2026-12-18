@@ -37,7 +37,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const RUN: &str = "BT_DEBUG_SUPERVISOR_RUN";
 const HOLDER: &str = "--comparison-holder";
 const PROBE: &str = "--comparison-capabilities";
