@@ -48,13 +48,19 @@ struct Cache {
     valid: bool,
     missing_first: bool,
 }
-fn cache(decoder: &Decoder, origin: u64, guide: &Guide) -> Cache {
+fn cache(decoder: &Decoder, origin: u64, guide: &Guide, lost_second: bool) -> Cache {
     let mut count = 0;
     let mut valid = true;
-    for (i, expected) in guide.hashes.iter().enumerate() {
+    for i in 0..guide.hashes.len() {
         if let Some(bytes) = decoder.image(origin + i as u64 + 1) {
             count += 1;
-            valid &= format!("{:x}", Sha256::digest(bytes)) == *expected;
+            // If image 2 was lost before extraction the next allocated
+            // number must refer to image 3. No fourth image was emitted.
+            let source = if lost_second && i >= 1 { i + 1 } else { i };
+            valid &= guide
+                .hashes
+                .get(source)
+                .is_some_and(|expected| format!("{:x}", Sha256::digest(bytes)) == *expected);
         }
     }
     Cache {
@@ -225,7 +231,7 @@ impl Capture {
         let cache = self
             .reader
             .as_ref()
-            .map(|r| cache(r, self.origin, &self.guide));
+            .map(|r| cache(r, self.origin, &self.guide, false));
         Ok((
             Envelope {
                 published: self.published.clone(),
@@ -335,7 +341,7 @@ impl Receiver {
             // Fault injection at the receive boundary, never in the holder.
             env.published.out ^= 1;
         }
-        let mut guide: Guide = read(&dir.join("probe-images"))?;
+        let guide: Guide = read(&dir.join("probe-images"))?;
         let cut = dir.join("probe-cut").is_file();
         let birth: Uuid = serde_json::from_value(row["seats"][0]["birth"].clone())?;
         env.published.verify(*birth.as_bytes())?;
@@ -369,6 +375,13 @@ impl Receiver {
         let cooked: Option<Point> = if on_holder { frame(s)? } else { None };
         let mut bytes = vec![0; env.size];
         s.read_exact(&mut bytes)?;
+        if !on_holder {
+            require(
+                env.from.checked_add(env.size as u64) == Some(env.seen as u64)
+                    && (env.loss.is_some() || env.published.proof(env.from, &bytes) == env.proof),
+                "non-contiguous raw sample",
+            )?;
+        }
         if let Some(loss) = env.loss {
             let start = if on_holder {
                 env.published.out
@@ -392,7 +405,8 @@ impl Receiver {
                     .ok_or_else(|| io::Error::other("partial loss receipt"))?;
                 actual.advance(&env.published)?;
                 require(
-                    loss.resume.checked_add(env.size as u64) == Some(actual.out)
+                    actual.raw == env.seen as u64
+                        && loss.resume.checked_add(env.size as u64) == Some(actual.out)
                         && actual
                             .tail
                             .ends_with(&bytes[bytes.len().saturating_sub(actual.tail.len())..]),
@@ -416,21 +430,15 @@ impl Receiver {
             self.losses.push(loss);
         }
         let (next, cache) = if let Some(reader) = &mut self.reader {
-            require(
-                env.from.checked_add(env.size as u64) == Some(env.seen as u64)
-                    && (env.loss.is_some() || env.published.proof(env.from, &bytes) == env.proof),
-                "non-contiguous raw sample",
-            )?;
             self.raw_transferred += bytes.len();
             let converted = reader.feed(env.from, &bytes)?;
             self.history.update(&converted);
             self.out += converted.len() as u64;
-            if cut && !self.losses.is_empty() {
-                // Image 2 was lost before extraction. The next allocated
-                // number must now refer to image 3, never to image 2.
-                guide.hashes.swap(1, 2);
-            }
-            (reader.checkpoint(), cache(reader, env.origin, &guide))
+            let lost_second = cut && !self.losses.is_empty();
+            (
+                reader.checkpoint(),
+                cache(reader, env.origin, &guide, lost_second),
+            )
         } else {
             if env.loss.is_none() {
                 require(env.from == env.published.out, "wrong converted offset")?;

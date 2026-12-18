@@ -21,7 +21,10 @@ enum State {
 }
 
 /// Byte-level scanner mirroring TermCore's parser states (`src/ui.html`).
-#[cfg_attr(any(test, all(debug_assertions, feature = "supervisor-lab")), derive(Clone))]
+#[cfg_attr(
+    any(test, all(debug_assertions, feature = "supervisor-lab")),
+    derive(Clone)
+)]
 struct Scanner {
     state: State,
     /// Inside the alternate screen.
@@ -250,11 +253,15 @@ pub(crate) mod cut {
 
     pub struct Head(Scanner);
     impl Default for Head {
-        fn default() -> Self { Self(Scanner::new()) }
+        fn default() -> Self {
+            Self(Scanner::new())
+        }
     }
     impl Head {
         pub fn consume(&mut self, bytes: impl Iterator<Item = u8>) {
-            for b in bytes { self.0.feed(b, 0); }
+            for b in bytes {
+                self.0.feed(b, 0);
+            }
         }
         pub fn safe_offset(&self, bytes: impl Iterator<Item = u8>) -> Option<usize> {
             let mut scanner = self.0.clone();
