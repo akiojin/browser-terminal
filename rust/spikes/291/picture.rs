@@ -672,6 +672,68 @@ mod tests {
     }
 
     #[test]
+    fn waiting_reports_and_extends_one_gap_without_acknowledging_it() {
+        for on_holder in [false, true] {
+            let id = Uuid::new_v4();
+            let birth = *id.as_bytes();
+            let dir = env::temp_dir().join(format!("bt291-{id}"));
+            fs::create_dir(&dir).unwrap();
+            record(&dir.join("probe-images"), &input().0).unwrap();
+            let mut capture = Capture::open(&dir, birth, on_holder).unwrap();
+            capture.bytes(b"~\x1b[38;5;");
+            capture.backlog.evict_prefix(birth, 5).unwrap();
+            let capture = Mutex::new(capture);
+            let mut receiver = Receiver::default();
+            let mut ahead = None;
+            let row = json!({"seats":[{"birth":id}]});
+            let (mut host, mut holder) = os::Link::pair().unwrap();
+            let mut exchange = || {
+                thread::scope(|scope| {
+                    let send = scope.spawn(|| transfer(&mut holder, &capture, &mut ahead));
+                    let r = receiver.receive(&mut host, &dir, &row, on_holder).unwrap();
+                    send.join().unwrap().unwrap();
+                    r
+                })
+            };
+            for end in [5, 5, 6] {
+                if end == 6 {
+                    capture
+                        .lock()
+                        .unwrap()
+                        .backlog
+                        .evict_prefix(birth, 1)
+                        .unwrap();
+                }
+                let r = exchange();
+                assert_eq!(r["phase"], "waiting");
+                assert_eq!(r["gap"], json!([0, end]));
+                assert_eq!(r["lost"], end);
+                assert_eq!(r["notices"], 1);
+                assert!(r["input_hold"].is_string());
+                let event: Value = read(&dir.join("loss-0.json")).unwrap();
+                assert_eq!(event["gap"], r["gap"]);
+                assert_eq!(event["provisional"], true);
+                assert_eq!(event["unit"], if on_holder { "converted" } else { "raw" });
+                let c = capture.lock().unwrap();
+                assert_eq!(c.published.raw, 0);
+                assert_eq!(c.backlog.pending(birth), 8 - end);
+            }
+            capture.lock().unwrap().bytes(b"45mok");
+            let recovered = exchange();
+            assert_eq!(recovered["gap"], json!([0, 11]));
+            assert_eq!(recovered["skipped"], 5);
+            assert_eq!(recovered["notices"], 1);
+            assert_eq!(recovered["digest"], format!("{:x}", Sha256::digest(b"ok")));
+            assert!(recovered["input_hold"].is_string());
+            let event: Value = read(&dir.join("loss-0.json")).unwrap();
+            assert_eq!(event["provisional"], false);
+            assert_eq!(event["lost"], 11);
+            assert_eq!(capture.lock().unwrap().backlog.pending(birth), 0);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn a_second_partial_osc_after_loss_is_read_once_and_not_released_early() {
         let id = Uuid::new_v4();
         let birth = *id.as_bytes();
@@ -697,7 +759,8 @@ mod tests {
         let waiting = exchange();
         assert_eq!(waiting["phase"], "waiting");
         assert!(waiting["input_hold"].is_string());
-        assert!(!dir.join("loss-0.json").exists());
+        assert_eq!(waiting["gap"], json!([0, 5]));
+        assert_eq!(waiting["notices"], 1);
         capture.lock().unwrap().bytes(b"45mok\x1b]0;");
         let retained = capture.lock().unwrap().backlog.pending(birth);
         let first = exchange();
