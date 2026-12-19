@@ -1214,6 +1214,26 @@ fn supervisor_state_blocks_install_before_selection_or_stop() {
     }
 }
 
+/// A failed step and a later refusal to recover both need explaining.
+#[test]
+fn supervisor_state_during_switch_failure_keeps_both_reasons_and_prevents_recovery() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[
+        ("NODE_STUB_HOLDER_ON_STOP", "1"),
+        ("BT_DEBUG_SWITCH_FAIL_AT", "stopped"),
+    ]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("BT_DEBUG_SWITCH_FAIL_AT=stopped"), "{said}");
+    assert!(said.contains("supervisor") && said.contains("Recovery deferred"), "{said}");
+    assert_eq!(world.who(), Who::Nobody);
+    assert_eq!(world.run_value(), registration);
+    assert_eq!(world.record().unwrap().reached, Reached::StoppingNode);
+    assert_eq!(fs::read_to_string(world.store()).unwrap(), STORE);
+    assert!(world.config_dir.join("pty-supervisor").is_dir());
+}
+
 /// A plan made before the interruption is no authority to stop Node now.
 #[test]
 fn supervisor_state_on_resume_leaves_node_and_the_store_untouched() {

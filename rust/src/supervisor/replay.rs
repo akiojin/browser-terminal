@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 
 pub type Birth = [u8; 16];
-const TAIL: usize = 64 * 1024;
+pub(crate) const TAIL: usize = 64 * 1024;
 const VERSION: u8 = 1;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -238,6 +238,33 @@ fn invalid() -> io::Error {
     )
 }
 impl Point {
+    /// Kept with this checkpoint by the holder. Obtain it over the
+    /// authenticated link, independently of the saved history record.
+    pub fn witness(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub(crate) fn from_saved(
+        birth: Birth,
+        raw: u64,
+        out: u64,
+        last_id: u64,
+        tail: Vec<u8>,
+        witness: [u8; 32],
+    ) -> io::Result<Self> {
+        let point = Self {
+            version: VERSION,
+            birth,
+            raw,
+            out,
+            last_id,
+            tail,
+            digest: witness,
+        };
+        point.verify(birth)?;
+        Ok(point)
+    }
+
     fn hash(&self) -> [u8; 32] {
         Sha256::new()
             .chain_update([self.version])

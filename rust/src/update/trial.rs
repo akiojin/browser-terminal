@@ -305,6 +305,16 @@ impl Candidate {
                 let pass = trial.judge_committed(true, now_ms()).ok().flatten().expect("the record was replaced");
                 trial.settle(pass).expect("judged for the stage the trial is at");
                 build::die_at("candidate:after-commit");
+                // Let the E2E writer introduce a holder record after the
+                // selection changed, before this candidate owns the data.
+                #[cfg(debug_assertions)]
+                if let Some(gate) = std::env::var_os("BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT") {
+                    log(&self.install, "waiting after commit");
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while Path::new(&gate).exists() && Instant::now() < deadline {
+                        std::thread::sleep(pause);
+                    }
+                }
                 Ending::Committed(committed)
             }
             Err(why) => gave_up(format!("not committed: {why}"), true),
