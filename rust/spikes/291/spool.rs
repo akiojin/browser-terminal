@@ -193,6 +193,12 @@ impl Spool {
     }
     fn offer(&self, id: Birth) -> io::Result<Offer> {
         ensure(self.policy == Saving::Enabled)?;
+        ensure(
+            self.sources
+                .get(&id)
+                .and_then(|s| s.decoder.checkpoint())
+                .is_some(),
+        )?;
         self.check_dir()?;
         let mut parts = self.parts.iter().filter(|p| p.id == id).peekable();
         let start = parts
