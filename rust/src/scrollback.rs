@@ -251,27 +251,48 @@ impl Scanner {
 pub(crate) mod cut {
     use super::{Scanner, State};
 
-    pub struct Head(Scanner);
+    #[derive(Clone)]
+    pub struct Head {
+        scanner: Scanner,
+        continuations: u8,
+    }
     impl Default for Head {
         fn default() -> Self {
-            Self(Scanner::new())
+            Self {
+                scanner: Scanner::new(),
+                continuations: 0,
+            }
         }
     }
     impl Head {
+        fn feed(&mut self, b: u8) {
+            self.scanner.feed(b, 0);
+            // An empty tail offers no next byte to test. Keep enough
+            // state to distinguish a complete character from a prefix.
+            self.continuations = match b {
+                0xc2..=0xdf => 1,
+                0xe0..=0xef => 2,
+                0xf0..=0xf4 => 3,
+                0x80..=0xbf => self.continuations.saturating_sub(1),
+                _ => 0,
+            };
+        }
         pub fn consume(&mut self, bytes: impl Iterator<Item = u8>) {
             for b in bytes {
-                self.0.feed(b, 0);
+                self.feed(b);
             }
         }
         pub fn safe_offset(&self, bytes: impl Iterator<Item = u8>) -> Option<usize> {
-            let mut scanner = self.0.clone();
-            for (i, b) in bytes.enumerate() {
-                if scanner.state == State::Ground && b & 0xc0 != 0x80 {
-                    return Some(i);
+            let mut head = self.clone();
+            let mut skipped = 0;
+            for b in bytes {
+                if head.scanner.state == State::Ground && b & 0xc0 != 0x80 {
+                    return Some(skipped);
                 }
-                scanner.feed(b, i);
+                head.feed(b);
+                skipped += 1;
             }
-            None
+            (head.scanner.state == State::Ground && head.continuations == 0).then_some(skipped)
         }
     }
 }

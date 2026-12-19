@@ -157,7 +157,7 @@ impl Memory {
     /// Fault injection in the comparison: drop from the oldest side
     /// using exactly the same path as area pressure.
     pub fn evict_prefix(&mut self, seat: Birth, count: usize) -> io::Result<()> {
-        if count == 0 || count >= self.pending(seat) {
+        if count == 0 || count > self.pending(seat) {
             return Err(invalid());
         }
         self.remove(seat, count, true);

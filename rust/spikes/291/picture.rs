@@ -464,9 +464,10 @@ impl Receiver {
                     && start < loss.evicted_to
                     && loss.evicted_to <= loss.resume
                     && env.from == loss.resume
-                    && env.size != 0
-                    && loss.evicted_to.checked_add(env.pending as u64)
-                        == loss.resume.checked_add(env.size as u64)
+                    // The whole queue can be lost, including the last
+                    // fragment. Only the proved remainder may be empty.
+                    && loss.resume.checked_sub(loss.evicted_to)
+                        == (env.pending as u64).checked_sub(env.size as u64)
                     && env.published.loss_proof(loss, &bytes) == env.proof,
                 "invalid loss or payload",
             )?;
