@@ -2532,6 +2532,50 @@ fn the_page_keeps_its_tabs_when_the_update_fails() {
     assert_eq!(world.selection(), (Slot::A, None));
 }
 
+/// A holder record appears after the selection changed, before restore.
+/// The candidate must keep the commit and show a read-only hold.
+#[test]
+fn supervisor_state_after_commit_keeps_selection_and_closes_the_run_as_failed() {
+    let world = World::new();
+    let gate = world.root.join("wait after commit");
+    fs::write(&gate, []).unwrap();
+    let (mut host, before) = world.host_with_two_tabs(&[
+        ("BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT", gate.to_str().unwrap()),
+    ]);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the committed candidate before restore", Duration::from_secs(30), || {
+        world.trial_log().contains("waiting after commit") || world.shell_starts() > before.len()
+    });
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    assert_eq!(world.shell_starts(), before.len());
+    let stamp = world.store_stamp();
+    assert!(!stamp.is_empty());
+    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    fs::remove_file(&gate).unwrap();
+    wait_for("committed with service failed", Duration::from_secs(30), || {
+        world.headline().starts_with("update to 0.5.1 committed; service failed")
+    });
+    assert_eq!(world.who().unwrap().0, "0.5.1");
+    let list = world.get("/sessions").json().unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), before.len());
+    for (id, _, _) in &before {
+        assert!(rows.iter().any(|r| r["id"] == *id && r["restore_pending"] == true && r["alive"].is_null()));
+    }
+    assert_eq!(world.post("/api/sessions", json!({})).status, 503);
+    assert_eq!(world.post("/update/apply", json!({})).status, 503);
+    let journal = Journal::open(&world.install, "e2e").unwrap();
+    let run = journal.latest().unwrap();
+    assert_eq!(run.phase, browser_terminal::update::journal::Phase::Closed);
+    assert!(run.detail.as_deref().unwrap().contains("supervisor"));
+    assert_eq!(world.shell_starts(), before.len());
+    assert_eq!(world.store_stamp(), stamp);
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+}
+
 /// The predecessor already owns the writer lock. A failed trial may
 /// return the port to it, but it must recheck before restarting shells.
 #[test]

@@ -100,6 +100,9 @@ async function main() {
       if (state === 'stopped') { console.log('server already stopped'); return; }
       if (process.env.NODE_STUB_STOP_DOES_NOTHING) { console.log('server stopped'); return; }
       try { process.kill(Number(fs.readFileSync(pidFile(), 'utf8'))); } catch (_) { /* gone */ }
+      if (process.env.NODE_STUB_HOLDER_ON_STOP) {
+        fs.mkdirSync(path.join(path.dirname(configPath), 'pty-supervisor'));
+      }
       console.log('server stopped');
       return;
     }
