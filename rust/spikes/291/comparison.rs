@@ -884,16 +884,30 @@ fn comparison_large_image_wire() {
     ] {
         for by_seat in [true, false] {
             for extract in ["host", "holder"] {
-                large_wire(fault, text, by_seat, extract);
+                large_wire(fault, text, by_seat, extract, false);
             }
         }
     }
 }
 
-fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
+// One actual restart per placement and layout. Compare five cuts on the
+// same renderer sample, so a change in ConPTY framing cannot bias a pair.
+#[test]
+fn comparison_renderer_cuts() {
+    for by_seat in [true, false] {
+        for extract in ["host", "holder"] {
+            large_wire("host", 0, by_seat, extract, true);
+        }
+    }
+}
+
+fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str, screen: bool) {
     let lab = Lab::new(by_seat, 2, extract);
     let mark = |s: &str| fs::write(lab.dir.join(s), []).unwrap();
     mark("probe-wire");
+    if screen {
+        mark("probe-screen");
+    }
     fs::write(lab.dir.join("probe-large"), text.to_string()).unwrap();
     let mut host = lab.launch();
     let pid = lab.world.wait_serving(OLD);
@@ -967,7 +981,27 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
                 &after[0]["host"]["pid"]
             }
         );
-        if cfg!(target_os = "macos") {
+        if screen {
+            assert_eq!(w["pixels"], true);
+            assert_eq!(w["references"], 3);
+            let report = &w["screen"];
+            for case in ["image", "reference", "csi", "utf8", "text"] {
+                let cut = &report[case];
+                assert_eq!(cut["measured"], true, "{case} {report}");
+                assert_eq!(cut["remaining"], 0);
+                assert_eq!(cut["last"], if extract == "host" { 2 } else { 3 });
+                assert!(cut["view_equal"].is_boolean());
+                assert!(cut["cursor_equal"].is_boolean());
+                assert!(cut["modes_equal"].is_boolean());
+                if cfg!(target_os = "macos") {
+                    assert_eq!(cut["view_equal"], true);
+                    assert_eq!(cut["cursor_equal"], true);
+                    assert_eq!(cut["modes_equal"], matches!(case, "image" | "reference"));
+                }
+            }
+            assert_eq!(report["utf8"]["skipped"], 2);
+            assert_eq!(report["text"]["skipped"], 0);
+        } else if cfg!(target_os = "macos") {
             assert_eq!(w["intact"], true);
         }
         if w["images_intact"] == true || w["intact"] == true {
@@ -978,7 +1012,8 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
         final_sample = w.clone();
     }
     println!(
-        "BT291_LARGE {}",
+        "{} {}",
+        if screen { "BT291_RENDER" } else { "BT291_LARGE" },
         json!({"os":std::env::consts::OS,"by_seat":by_seat,"extract":extract,
         "fault":fault,"text":text,"before":p,"after":final_sample})
     );
