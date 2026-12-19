@@ -21,6 +21,10 @@ enum State {
 }
 
 /// Byte-level scanner mirroring TermCore's parser states (`src/ui.html`).
+#[cfg_attr(
+    any(test, all(debug_assertions, feature = "supervisor-lab")),
+    derive(Clone)
+)]
 struct Scanner {
     state: State,
     /// Inside the alternate screen.
@@ -236,6 +240,38 @@ impl Scanner {
                 }
                 // intermediate bytes 0x20-0x2f: ignored, stay in csi
             }
+        }
+    }
+}
+
+// The comparison's FIFO can evict the start of a character or escape.
+// Follow its head with the same parser as scrollback. Reaching Ground
+// establishes framing only, never the terminal's modes or input safety.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub(crate) mod cut {
+    use super::{Scanner, State};
+
+    pub struct Head(Scanner);
+    impl Default for Head {
+        fn default() -> Self {
+            Self(Scanner::new())
+        }
+    }
+    impl Head {
+        pub fn consume(&mut self, bytes: impl Iterator<Item = u8>) {
+            for b in bytes {
+                self.0.feed(b, 0);
+            }
+        }
+        pub fn safe_offset(&self, bytes: impl Iterator<Item = u8>) -> Option<usize> {
+            let mut scanner = self.0.clone();
+            for (i, b) in bytes.enumerate() {
+                if scanner.state == State::Ground && b & 0xc0 != 0x80 {
+                    return Some(i);
+                }
+                scanner.feed(b, i);
+            }
+            None
         }
     }
 }

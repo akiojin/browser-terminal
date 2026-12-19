@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 /// startup files. A hard deadline also bounds a broken test's lifetime.
 pub fn counter() -> ! {
     let mut out = io::stdout().lock();
-    #[cfg(target_os = "macos")]
+    let mut probe_wire = env::var_os("BT_COMPARISON_WIRE").is_some();
     let mut emit = env::var_os("BT_COMPARISON_PICTURE").is_some();
     #[cfg(target_os = "macos")]
     let pressure = env::var("BT_COMPARISON_PRESSURE")
@@ -16,6 +16,12 @@ pub fn counter() -> ! {
     #[cfg(target_os = "macos")]
     let mut step = 0;
     for n in 1..=3600 {
+        if probe_wire && Path::new("send-wire").is_file() {
+            if wire::emit(&mut out).is_err() {
+                break;
+            }
+            probe_wire = false;
+        }
         #[cfg(target_os = "macos")]
         if let Some(seat) = pressure {
             if step < 7 && Path::new(&format!("load-{step}")).is_file() {
@@ -25,7 +31,6 @@ pub fn counter() -> ! {
                 step += 1;
             }
         }
-        #[cfg(target_os = "macos")]
         if emit && Path::new("send-first").is_file() {
             if picture::emit(&mut out).is_err() {
                 break;
@@ -132,7 +137,7 @@ struct Seat {
     worker: Mutex<Option<PtyWorker>>,
     output: Arc<Mutex<Output>>,
     _images: Option<Images>,
-    #[cfg(target_os = "macos")]
+    wire: Option<Arc<Mutex<wire::Capture>>>,
     capture: Option<Arc<Mutex<picture::Capture>>>,
 }
 
@@ -146,12 +151,17 @@ impl Seat {
         let birth = Uuid::new_v4();
         let mut vars = vec![];
         let probe = dir.join("probe-images").is_file();
+        let wire = (_first && dir.join("probe-wire").is_file())
+            .then(|| {
+                vars.push(("BT_COMPARISON_WIRE".into(), "1".into()));
+                wire::Capture::new(dir, images).map(|c| Arc::new(Mutex::new(c)))
+            })
+            .transpose()?;
         #[cfg(target_os = "macos")]
         let meter = pressure.map(|(area, index)| {
             vars.push(("BT_COMPARISON_PRESSURE".to_owned(), index.to_string()));
             Mutex::new(pressure::Meter::new(area, *birth.as_bytes(), images))
         });
-        #[cfg(target_os = "macos")]
         let capture = if _first && probe {
             vars.push(("BT_COMPARISON_PICTURE".to_owned(), "1".to_owned()));
             Some(Arc::new(Mutex::new(picture::Capture::open(
@@ -210,10 +220,12 @@ impl Seat {
         let output = Arc::new(Mutex::new(Output::default()));
         let sink = {
             let out = output.clone();
-            #[cfg(target_os = "macos")]
+            let probe = wire.clone();
             let image = capture.clone();
             Box::new(move |e| {
-                #[cfg(target_os = "macos")]
+                if let (Some(w), PtyEvent::Output(bytes)) = (&probe, &e) {
+                    w.lock().unwrap().push(bytes);
+                }
                 if let (Some(c), PtyEvent::Output(bytes)) = (&image, &e) {
                     c.lock().unwrap().bytes(bytes);
                 }
@@ -240,10 +252,10 @@ impl Seat {
             shell,
             worker: Mutex::new(Some(PtyWorker::start(pty))),
             output,
-            _images: (images && !probe && !dir.join("probe-pressure").is_file())
+            _images: (images && wire.is_none() && !probe && !dir.join("probe-pressure").is_file())
                 .then(image_replay)
                 .transpose()?,
-            #[cfg(target_os = "macos")]
+            wire,
             capture,
         })
     }
@@ -294,8 +306,8 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             && owner.is_running(),
         "wrong comparison owner",
     )?;
-    #[cfg(target_os = "macos")]
     let mut offset = None;
+    let mut wire_offset = 0;
     loop {
         let (rss, handles) = os::resources()?;
         let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
@@ -304,7 +316,11 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
             &json!({"run":plan.run,"holder":holder,"rss":rss,"handles":handles,
             "seats":rows,"image_replay":plan.images=="holder"}),
         )?;
-        #[cfg(target_os = "macos")]
+        if let Some(w) = &seats[0].wire {
+            let (packet, bytes) = w.lock().unwrap().packet(&mut wire_offset);
+            write_frame(s, &packet)?;
+            s.write_all(&bytes)?;
+        }
         if let Some(c) = &seats[0].capture {
             picture::transfer(s, c, &mut offset)?;
         }
@@ -362,12 +378,21 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(windows)]
     let mut filled = false;
     let mut turn = 1;
-    #[cfg(target_os = "macos")]
     let mut complete = false;
     let quit = dir.join("quit");
     #[cfg(target_os = "macos")]
     let pause = dir.join("pause-before-save");
+    let mut wire_ended = false;
     let reason = loop {
+        if !wire_ended
+            && seats[0]
+                .wire
+                .as_ref()
+                .is_some_and(|w| w.lock().unwrap().complete)
+        {
+            record(&dir.join("wire-ended"), &true)?;
+            wire_ended = true;
+        }
         #[cfg(target_os = "macos")]
         if let Some(area) = &pressure {
             let sample = area.lock().unwrap().sample();
@@ -375,7 +400,6 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 record(&dir.join("pressure.json"), &sample)?;
             }
         }
-        #[cfg(target_os = "macos")]
         if !complete
             && seats[0]
                 .capture
@@ -383,7 +407,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 .is_some_and(|c| c.lock().unwrap().complete())
         {
             let capture = seats[0].capture.as_ref().unwrap().lock().unwrap();
-            let stats = capture.stats(os::resources()?.0);
+            let stats = capture.stats(os::resources()?.0)?;
             drop(capture);
             record(&dir.join("wire-complete"), &stats)?;
             complete = true;

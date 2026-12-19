@@ -766,3 +766,220 @@ fn comparison_away_memory_limits() {
         }
     }
 }
+
+// The PTY is the measurement boundary. In particular, a ConPTY may
+// consume OSC 1337 instead of forwarding it to either image extractor.
+#[test]
+fn comparison_platform_image_wire() {
+    #[cfg(windows)]
+    {
+        let ver = Command::new("cmd.exe")
+            .args(["/d", "/c", "ver"])
+            .output()
+            .unwrap();
+        assert!(ver.status.success());
+        println!(
+            "BT291_WIRE_OS {}",
+            String::from_utf8_lossy(&ver.stdout).trim()
+        );
+    }
+    for by_seat in [true, false] {
+        for extract in ["host", "holder"] {
+            let lab = Lab::new(by_seat, 1, extract);
+            let mark = |s: &str| fs::write(lab.dir.join(s), []).unwrap();
+            mark("probe-wire");
+            let mut host = lab.launch();
+            let pid = lab.world.wait_serving(OLD);
+            let before = lab.sample(pid, 0);
+            mark("send-wire");
+            wait_for(
+                "inline image split at the source",
+                Duration::from_secs(8),
+                || lab.dir.join("wire-half").is_file(),
+            );
+            wait_for(
+                "text before image reaches PTY reader",
+                Duration::from_secs(8),
+                || {
+                    lab.read("link-0.json")
+                        .is_some_and(|v| v["wire"]["started"] == true)
+                },
+            );
+            // Let the renderer deliver the first half if it forwards partial OSCs.
+            std::thread::sleep(Duration::from_millis(350));
+            let mid = lab.read("link-0.json").unwrap();
+            assert_ne!(mid["wire"]["complete"], true);
+            #[cfg(target_os = "macos")]
+            assert_eq!(mid["wire"]["osc_prefix"], true);
+            assert!(identity(&before[0]["host"]).kill());
+            host.child.wait().unwrap();
+            assert!(lab.world.who().is_none());
+            mark("finish-wire");
+            wait_for(
+                "text after image reaches the unattended PTY reader",
+                Duration::from_secs(10),
+                || lab.dir.join("wire-ended").is_file(),
+            );
+            assert!(lab.world.who().is_none());
+            let mut next = lab.launch();
+            let after = lab.sample(lab.world.wait_serving(OLD), 0);
+            check_progress(&before, &after);
+            let w = &after[0]["wire"];
+            assert_eq!(w["complete"], true);
+            assert_eq!(
+                &w["extractor"],
+                if extract == "holder" {
+                    &after[0]["holder"]["pid"]
+                } else {
+                    &after[0]["host"]["pid"]
+                }
+            );
+            assert_eq!(w["duplicate"], false);
+            // A missing OSC is a negative transport measurement. A full
+            // sequence that a decoder fails to extract is a test failure.
+            if cfg!(target_os = "macos") || w["intact"] == true {
+                assert_eq!(w["intact"], true);
+                assert_eq!(w["pixels"], true);
+                assert_eq!(w["references"], 1);
+            }
+            println!(
+                "BT291_WIRE {}",
+                json!({"os":std::env::consts::OS,"by_seat":by_seat,"extract":extract,
+                "before":mid["wire"],"after":w})
+            );
+            lab.world.pick("quit");
+            assert_eq!(next.exit_code(Duration::from_secs(20)), Some(0));
+            wait_for("wire workers", Duration::from_secs(15), || stopped(&before));
+        }
+    }
+}
+
+// The portable transport probe must see the same workload as the macOS
+// extraction tests, including both terminators and output without a host.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "extra control for the ConPTY measurement"
+)]
+fn comparison_large_image_wire() {
+    const M: usize = 8 * 1024 * 1024;
+    for (fault, text) in [
+        ("host", 0),
+        ("none", 0),
+        ("holder", 0),
+        ("host", 65537),
+        ("host", M - 4096),
+        ("host", M + 65537),
+    ] {
+        for by_seat in [true, false] {
+            for extract in ["host", "holder"] {
+                large_wire(fault, text, by_seat, extract);
+            }
+        }
+    }
+}
+
+fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
+    let lab = Lab::new(by_seat, 2, extract);
+    let mark = |s: &str| fs::write(lab.dir.join(s), []).unwrap();
+    mark("probe-wire");
+    fs::write(lab.dir.join("probe-large"), text.to_string()).unwrap();
+    let mut host = lab.launch();
+    let pid = lab.world.wait_serving(OLD);
+    let before = lab.sample(pid, 0);
+    mark("send-wire");
+    wait_for(
+        "large image split at source",
+        Duration::from_secs(20),
+        || lab.dir.join("wire-half").is_file(),
+    );
+    wait_for("first printable sentinel", Duration::from_secs(10), || {
+        lab.read("link-0.json")
+            .is_some_and(|r| r["wire"]["started"] == true)
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    let mid = lab.read("link-0.json").unwrap();
+    let p = &mid["wire"];
+    assert_eq!(p["large"], true);
+    assert_eq!(p["complete"], false);
+    if cfg!(target_os = "macos") {
+        assert_eq!(p["prefix"], true);
+        assert_eq!(p["references"], 1);
+    }
+    let mut final_sample = Value::Null;
+    if fault == "holder" {
+        let target = identity(&before[0]["holder"]);
+        let exe = browser_terminal::update::process::image_path(target.pid).unwrap();
+        assert!(exe
+            .canonicalize()
+            .unwrap()
+            .starts_with(lab.world.install.canonicalize().unwrap().join("holders")));
+        assert!(target.kill());
+        wait_for("holder and its children", Duration::from_secs(25), || {
+            stopped(&before[..1])
+        });
+        wait_for("lost wire signalled", Duration::from_secs(10), || {
+            lab.read("disconnected-0.json").is_some()
+        });
+        assert_eq!(lab.world.who().unwrap().1, pid);
+        check_progress(&before[1..], &lab.sample(pid, 1));
+    } else {
+        if fault == "host" {
+            assert!(identity(&before[0]["host"]).kill());
+            host.child.wait().unwrap();
+            assert!(lab.world.who().is_none());
+        }
+        mark("finish-wire");
+        wait_for("end of real PTY output", Duration::from_secs(60), || {
+            lab.dir.join("wire-ended").is_file()
+        });
+        if fault == "host" {
+            assert!(lab.world.who().is_none());
+            host = lab.launch();
+        }
+        let owner = lab.world.wait_serving(OLD);
+        wait_for("completed extraction", Duration::from_secs(25), || {
+            lab.read("link-0.json").is_some_and(|r| {
+                r["host"]["pid"] == owner
+                    && r["wire"]["complete"] == true
+                    && r["seats"][0]["seq"].as_u64() > before[0]["seats"][0]["seq"].as_u64()
+            })
+        });
+        let after = lab.sample(owner, 0);
+        check_progress(&before, &after);
+        let w = &after[0]["wire"];
+        assert_eq!(
+            &w["extractor"],
+            if extract == "holder" {
+                &after[0]["holder"]["pid"]
+            } else {
+                &after[0]["host"]["pid"]
+            }
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(w["intact"], true);
+        }
+        if w["images_intact"] == true || w["intact"] == true {
+            assert_eq!(w["pixels"], true);
+            assert_eq!(w["references"], 3);
+        }
+        assert_eq!(w["duplicate"], false);
+        final_sample = w.clone();
+    }
+    println!(
+        "BT291_LARGE {}",
+        json!({"os":std::env::consts::OS,"by_seat":by_seat,"extract":extract,
+        "fault":fault,"text":text,"before":p,"after":final_sample})
+    );
+    lab.world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(25)), Some(0));
+    wait_for("large wire workers", Duration::from_secs(20), || {
+        stopped(&before)
+    });
+}
+
+#[path = "observed_test.rs"]
+mod observed_test;
+#[path = "picture_input.rs"]
+#[cfg_attr(windows, allow(dead_code))]
+mod picture_input;

@@ -54,3 +54,18 @@ pub fn input() -> (Guide, [Vec<u8>; 3]) {
     };
     (guide, [first, half, rest])
 }
+
+// Keep image 2 interrupted. The lost mode change must not be inferred
+// from the later redraw. Leave enough text to exceed the verification tail.
+pub fn cut_input() -> (Guide, [Vec<u8>; 3]) {
+    let (mut guide, mut parts) = input();
+    let rest = &mut parts[2];
+    let pos = rest.windows(2).position(|w| w == b"\x1b\\").unwrap() + 2 + "next".len();
+    let insert = format!(
+        "\x1b[?2004h\x1b[38;5;45m彩abcdef{}\x1b[0m\x1b[2J\x1b[H",
+        "p".repeat(65536)
+    );
+    guide.end += insert.len();
+    rest.splice(pos..pos, insert.bytes());
+    (guide, parts)
+}
