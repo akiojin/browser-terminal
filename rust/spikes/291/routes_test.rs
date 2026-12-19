@@ -33,7 +33,19 @@ fn prepared_control(route: &str, end: &str, by_seat: bool) {
     let mut entry = launch_prepared(&lab);
     let writer = join_prepared(&lab);
     assert_eq!(lab.world.wait_serving(OLD), writer.pid);
-    exercise(&lab, route, end);
+    let trial = exercise(&lab, route, end);
+    assert_eq!(trial["source"], "control");
+    assert_eq!(trial["initial"]["via"], "driver-gui");
+    assert_eq!(trial["initial"]["process"], json!(writer));
+    assert_eq!(
+        trial["successor"]["via"],
+        if end == "update" {
+            "updater-relay"
+        } else {
+            "driver-gui"
+        }
+    );
+    assert_eq!(trial["successor"]["process"], trial["new"]);
     let status = entry.wait().unwrap();
     if end == "update" {
         assert!(status.success());
@@ -62,7 +74,24 @@ fn comparison_route_from_another_pty() {
     for (by_seat, end) in [(true, "update"), (false, "kill")] {
         let lab = operator_lab(by_seat);
         let mut host = start_console(&lab, "inside", end);
-        exercise(&lab, "inside", end);
+        let trial = exercise(&lab, "inside", end);
+        assert_eq!(trial["initial"]["via"], "driver-console");
+        assert_eq!(
+            trial["phase"],
+            if end == "update" {
+                "handover"
+            } else {
+                "quiescing"
+            }
+        );
+        assert_eq!(
+            trial["successor"]["via"],
+            if end == "update" {
+                "updater-relay"
+            } else {
+                "driver-console"
+            }
+        );
         host.child.wait().unwrap();
     }
 }
@@ -286,7 +315,7 @@ impl Requester {
     }
 }
 
-fn exercise(lab: &Lab, route: &str, end: &str) {
+fn exercise(lab: &Lab, route: &str, end: &str) -> Value {
     let w = &lab.world;
     println!(
         "BT291_ROUTE_START {}",
@@ -392,11 +421,10 @@ fn exercise(lab: &Lab, route: &str, end: &str) {
     if let Some(host) = &mut restarted {
         assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
     }
-    println!(
-        "BT291_ROUTE {}",
-        json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end,
-        "old":writer,"new":after[0]["host"],"continued":lab.seats,"away_samples":2})
-    );
+    let trial = json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end,
+        "old":writer,"new":after[0]["host"],"continued":lab.seats,"away_samples":2});
+    println!("BT291_ROUTE {trial}");
+    trial
 }
 
 #[cfg(windows)]
@@ -474,7 +502,9 @@ fn run_job(lab: &Lab, end: &str) {
     );
     // Keep the outer Job open. In particular the tree case must target
     // the original product, not a restarted product outside this Job.
-    exercise(lab, "job", end);
+    let trial = exercise(lab, "job", end);
+    assert_eq!(trial["initial"]["test_job"], true);
+    assert_eq!(trial["successor"]["test_job"], false);
     wrapper.wait().unwrap();
     drop(outer);
 }
