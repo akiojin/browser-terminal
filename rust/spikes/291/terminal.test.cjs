@@ -122,13 +122,56 @@ test('WS and HTTP stay closed through stale approval, failed sync or authority c
   assert(!g.sync(pending,terminal,record,witness));
   current.authorized=true;
   const approved=g.reset();
-  assert(g.sync(approved,terminal,record,witness));
+  assert(g.sync(approved,terminal,record,{ticket:approved,witness,start:0}));
   assert(g.enqueue('ws','old') && g.enqueue('http','stale'));
   g.hold('gap');
-  assert(g.sync(g.reset(),terminal,record,witness));
+  const replay=g.reset();
+  assert(!g.sync(replay,terminal,record,{ticket:approved,witness,start:0}));
+  const next=g.reset();
+  assert(g.sync(next,terminal,record,{ticket:next,witness,start:0}));
   assert.deepEqual(g.take(),[]);
   assert(g.enqueue('http','new'));
   current.lock='changed';
   assert.deepEqual(g.take(),[]);
   assert(!g.enqueue('ws','other'));
+});
+
+test('a replay gap revokes input and only a fresh, verified reset can clear a hold',()=>{
+  const g=new Gate(seat,()=>({...seat,authorized:true}));
+  const t=terminal();
+  t.feed(polar);
+  const {record,witness}=capture(t,seat,42);
+  assert(!g.enqueue('ws','early'));
+  assert(g.resume(terminal,record,witness,42));
+  assert(g.enqueue('ws','queued'));
+  assert.equal(g.replay(43,Buffer.from('gap')),false);
+  assert.equal(g.reason,'gap-or-duplicate');
+  assert.deepEqual(g.take(),[]);
+  assert(!g.resume(terminal,record,witness,42));
+  assert(!g.enqueue('http','lost'));
+  const ticket=g.reset();
+  assert(!g.sync(ticket,terminal,record,{ticket,witness,start:43}));
+  assert(!g.sync(ticket,terminal,record,{ticket,witness,start:42}));
+  assert(!g.enqueue('ws','held'));
+});
+
+test('same screen after over 8 MiB is insufficient evidence of paste or cursor mode',()=>{
+  const t=terminal();
+  t.feed('\x1b[?1;2004h'+'\0'.repeat(8*1024*1024+1));
+  const other=terminal();
+  assert.equal(t.screenText(),other.screenText());
+  assert.notDeepEqual(keys(t),keys(other));
+  const at=8*1024*1024+Buffer.byteLength('\x1b[?1;2004h')+1;
+  const {record,witness}=capture(t,seat,at);
+  const after=restore(terminal,record,witness,seat,at);
+  assert.deepEqual(keys(after),keys(t));
+  if(process.platform==='darwin') {
+    const result=require('node:child_process').spawnSync('python3',['-c',[
+      'import sys, os, pty, tty, signal','signal.alarm(3)',
+      'm,s=pty.openpty()','tty.setraw(s)','b=sys.stdin.buffer.read()','os.write(m,b)',
+      'sys.stdout.buffer.write(os.read(s,len(b)))'
+    ].join('\n')],{input:keys(after)});
+    assert.equal(result.status,0);
+    assert.deepEqual(result.stdout,keys(t));
+  }
 });
