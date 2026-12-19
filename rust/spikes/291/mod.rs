@@ -1,6 +1,8 @@
 //! BT-008 FR-17/18. Instrumented builds only. A synthetic, finite workload
 //! under a disposable install, isolated from ordinary tabs and their store.
 //! Holders have no general-purpose spawn, input, or network interface.
+#[cfg(target_os = "macos")]
+mod confirm;
 mod holder;
 #[cfg(target_os = "macos")]
 #[path = "mac.rs"]
@@ -279,6 +281,7 @@ impl Plan {
                         && ((!plan.by_seat && plan.seats == 9)
                             || (plan.seats == 10
                                 && (dir.join("probe-shared").is_file()
+                                    || dir.join("probe-broker").is_file()
                                     || (plan.images == "host"
                                         && dir.join("probe-reservations").is_file()))))))
                 && matches!(plan.images.as_str(), "holder" | "host"),
@@ -510,6 +513,8 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
         }
     };
     write_frame(&mut link, &hello)?;
+    #[cfg(target_os = "macos")]
+    let mut confirm = i == 0 && dir.join("probe-confirm").is_file();
     let mut receiver = picture::Receiver::default();
     let mut retained = vec![];
     let mut wire = (i == 0 && dir.join("probe-wire").is_file()).then(wire::Extractor::default);
@@ -541,6 +546,11 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
             row["picture"] = receiver.receive(&mut link, dir, &row, plan.images == "holder")?;
         }
         record(&dir.join(format!("link-{i}.json")), &row)?;
+        #[cfg(target_os = "macos")]
+        if confirm && row["seats"][0]["seq"].as_u64().unwrap_or_default() >= 3 {
+            confirm::receive(&mut link, dir, &hello, &row)?;
+            confirm = false;
+        }
     }
 }
 
@@ -593,6 +603,9 @@ pub fn quit() {
             eprintln!("comparison: shutdown request: {e}");
         } else if dir.join("pause-during-save").is_file() {
             browser_terminal::supervisor::save_probe::requested(dir);
+        } else {
+            #[cfg(target_os = "macos")]
+            confirm::retire(dir);
         }
     }
 }

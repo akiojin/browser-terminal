@@ -73,3 +73,26 @@ cargo test --locked --lib supervisor::replay
 cargo test --locked --test switch_e2e --test update_e2e supervisor_state_
 cargo check --locked --release --features supervisor-lab --bin browser-terminal
 ```
+
+## 第14段　実際の本体と保持側の間で中断する（M6、M8）
+
+上の第7段で模擬した親子を [比較用の IPC](confirm.rs) に置き換えた。macOS の手元で次を実行する。
+
+```sh
+cd rust
+cargo test --locked --features supervisor-lab --test update_e2e comparison_confirm_across_writer_losses -- --nocapture
+cargo test --locked --features supervisor-lab --bin browser-terminal comparison::confirm
+```
+
+[試験](confirm_test.rs) は使い捨ての領域で固定入口から 2 席を起動する。席別・領域別で各 1 席目が受け取ったシェルの起動行と連番 3 以上までの実 PTY の出力を、1 個の有限な区間として固定する。試験の独立した store に既存履歴を置き、現行の Writer と第7段の History で照合した。OS の起動識別子は kern.bootsessionuuid から得る。
+
+| 本体を強制終了する時点 | その場での記録 | 保持側が区間を解放 |
+|---|---|---|
+| 履歴追記と同期の後 | 旧位置。後継が重複を照合 | いいえ |
+| index 置換後 | 旧位置。後継が履歴と index を照合 | いいえ |
+| 復帰記録確定後 | 新位置。後継が同じ区間で通知を再試行 | いいえ |
+| 保存済み通知と応答の後 | 新位置。後継が保持側に残る照合値で復帰 | はい |
+
+macOS で両構成とも 4 回連続で書き手を失った後、通常更新も 1 回通した。各再接続で保持側・シェル・連番の子と PTY 起動番号が一致し、両席の連番が進んだ。試験区間は各回とも同じ 1 コピー。受領位置のずれは解放しない。試験用親ディレクトリと記録用ディレクトリは所有者と 0700、記録は所有者と 0600・通常ファイル・リンク数 1 を照合する。明示終了で照合した同一内容の記録だけを消し、変更済みの記録は残す。
+
+比較ビルド専用。試験中に確認したのは保持側抽出の文字列で、いずれの抽出場所にも共通の変換済み区間と 2 種類の位置を用いる。16 KiB 未満の先頭区間に絞り、後続は連番の進行だけを確認した。端末状態は別試験。製品の全区間の保存、同時改変との競合、異常終了後に残った記録の回収、Windows の ACL、実 CLI は未検証。

@@ -19,14 +19,32 @@ pub fn counter() -> ! {
     let blocks = pressure.is_some()
         && (Path::new("probe-reservations").is_file() || Path::new("probe-shared").is_file());
     #[cfg(target_os = "macos")]
-    let steps = if !blocks {
+    let steps = if Path::new("probe-broker").is_file() {
+        10
+    } else if !blocks {
         8
     } else if Path::new("cut-reserved").is_file() || Path::new("cut-writing").is_file() {
         10
     } else {
         9
     };
+    #[cfg(target_os = "macos")]
+    let mut preflight = Path::new("preflight").is_file();
     for n in 1..=3600 {
+        #[cfg(target_os = "macos")]
+        if preflight {
+            if let Some(nonce) = challenge(Path::new(".")) {
+                // A fixed helper, never an instruction from the driver.
+                let reply = std::process::Command::new("/usr/bin/printf")
+                    .args(["reply:%s;", &nonce])
+                    .output()
+                    .unwrap();
+                if !reply.status.success() || out.write_all(&reply.stdout).is_err() {
+                    break;
+                }
+                preflight = false;
+            }
+        }
         if probe_wire && Path::new("send-wire").is_file() {
             if wire::emit(&mut out).is_err() {
                 break;
@@ -59,8 +77,16 @@ pub fn counter() -> ! {
     std::process::exit(0)
 }
 
+#[cfg(target_os = "macos")]
+fn challenge(dir: &Path) -> Option<String> {
+    let value = fs::read_to_string(dir.join("challenge")).ok()?;
+    Uuid::parse_str(&value).ok().map(|id| id.to_string())
+}
+
 #[derive(Default)]
 struct Output {
+    #[cfg(target_os = "macos")]
+    trial: Option<confirm::Queue>,
     pending: Vec<u8>,
     shell_ready: bool,
     seq: u64,
@@ -77,6 +103,10 @@ impl Output {
             self.eof = true;
             return;
         };
+        #[cfg(target_os = "macos")]
+        if let Some(q) = &mut self.trial {
+            q.push(&bytes);
+        }
         self.bytes += bytes.len() as u64;
         self.tail.extend_from_slice(&bytes);
         const MARK: &[u8] = b"BT291_SHELL";
@@ -231,6 +261,10 @@ impl Seat {
             rows: 30,
         };
         let output = Arc::new(Mutex::new(Output::default()));
+        #[cfg(target_os = "macos")]
+        if _first && dir.join("probe-confirm").is_file() {
+            output.lock().unwrap().trial = Some(confirm::Queue::default());
+        }
         let sink = {
             let out = output.clone();
             let probe = wire.clone();
@@ -321,6 +355,8 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
     )?;
     let mut offset = None;
     let mut wire_offset = 0;
+    #[cfg(target_os = "macos")]
+    let mut confirm = seats[0].output.lock().unwrap().trial.is_some();
     loop {
         let (rss, handles) = os::resources()?;
         let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
@@ -336,6 +372,30 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
         }
         if let Some(c) = &seats[0].capture {
             picture::transfer(s, c, &mut offset)?;
+        }
+        #[cfg(target_os = "macos")]
+        if confirm && rows[0]["seq"].as_u64().unwrap_or_default() >= 3 {
+            let seat = &seats[0];
+            let offer = seat
+                .output
+                .lock()
+                .unwrap()
+                .trial
+                .as_mut()
+                .unwrap()
+                .offer(*seat.birth.as_bytes())?;
+            write_frame(s, &offer)?;
+            let receipt = frame(s)?;
+            let released = seat
+                .output
+                .lock()
+                .unwrap()
+                .trial
+                .as_mut()
+                .unwrap()
+                .accept(receipt)?;
+            write_frame(s, &released)?;
+            confirm = false;
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -374,7 +434,15 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         None
     };
     #[cfg(target_os = "macos")]
-    let mut budget = (plan.seats == 10 && shared.is_none()).then(|| {
+    let broker = plan.seats == 10 && dir.join("probe-broker").is_file();
+    #[cfg(target_os = "macos")]
+    let queue = if broker {
+        pressure::broker::start(dir, plan, i, pressure.as_ref().unwrap())?
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let mut budget = (plan.seats == 10 && shared.is_none() && !broker).then(|| {
         pressure::reservations::Probe::new(dir, i, plan.by_seat, pressure.as_ref().unwrap())
     });
     let seats = (0..n)
@@ -415,7 +483,31 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(target_os = "macos")]
     let before_save = dir.join("pause-before-save");
     let mut wire_ended = false;
+    #[cfg(target_os = "macos")]
+    let mut preflight = i == 0 && dir.join("preflight").is_file();
     let reason = loop {
+        #[cfg(target_os = "macos")]
+        if preflight {
+            if let Some(nonce) = challenge(dir) {
+                let marker = format!("reply:{nonce};");
+                let from = {
+                    let output = seats[0].output.lock().unwrap();
+                    output.child.filter(|_| {
+                        output
+                            .tail
+                            .windows(marker.len())
+                            .any(|w| w == marker.as_bytes())
+                    })
+                };
+                if let Some(child) = from {
+                    record(
+                        &dir.join("answered.json"),
+                        &json!({"reply":nonce,"from":child}),
+                    )?;
+                    preflight = false;
+                }
+            }
+        }
         if !wire_ended
             && seats[0]
                 .wire
@@ -426,7 +518,9 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
             wire_ended = true;
         }
         #[cfg(target_os = "macos")]
-        if let Some(probe) = &mut shared {
+        if let Some(q) = &queue {
+            q.lock().unwrap().poll(dir)?;
+        } else if let Some(probe) = &mut shared {
             probe.poll()?;
         } else if let Some(probe) = &mut budget {
             probe.poll()?;

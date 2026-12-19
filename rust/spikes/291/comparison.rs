@@ -5,6 +5,10 @@ use super::*;
 #[path = "operator_test.rs"]
 mod operator_test;
 
+#[cfg(target_os = "macos")]
+#[path = "preflight_test.rs"]
+mod preflight_test;
+
 struct Lab {
     world: World,
     dir: PathBuf,
@@ -132,7 +136,7 @@ impl Drop for Lab {
         // SIGKILL leaves the Unix socket behind. Remove only this run's
         // private endpoints, without recursively deleting any directory.
         #[cfg(target_os = "macos")]
-        for i in 0..self.count() {
+        for i in (0..self.count()).chain([100]) {
             let path = PathBuf::from(format!("/tmp/bt291-{}-{i}", self.run));
             let _ = fs::remove_file(path.join("socket"));
             let _ = fs::remove_dir(path);
@@ -1046,3 +1050,7 @@ mod observed_test;
 #[path = "picture_input.rs"]
 #[cfg_attr(windows, allow(dead_code))]
 mod picture_input;
+
+#[cfg(target_os = "macos")]
+#[path = "confirm_test.rs"]
+mod confirm_test;
