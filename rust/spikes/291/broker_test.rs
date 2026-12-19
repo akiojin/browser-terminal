@@ -130,7 +130,16 @@ fn measure(separate: bool, case: Case) {
     assert_eq!(r["pending"][seat], BLOCK);
     if cut {
         assert_eq!(r["read"][8], 0);
-        assert_eq!(r["uncommitted"], true);
+        let cut_record = &r["uncommitted"];
+        assert_eq!(cut_record["seat"], 8);
+        let ticket = cut_record["ticket"].as_u64().unwrap();
+        assert!(ticket > 0 && ticket < r["issued"].as_u64().unwrap());
+        let len = cut_record["len"].as_u64().unwrap();
+        assert!(len > 1);
+        assert_eq!(
+            cut_record["received"],
+            if case == Case::Writing { len / 2 } else { 0 }
+        );
     }
     if case == Case::Saved {
         assert_eq!(r["pending"][1], 0);
