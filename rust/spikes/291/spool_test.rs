@@ -204,3 +204,28 @@ fn a_split_image_never_enters_any_output_file() {
     assert!(s.starts_with("start\x1b]7373;") && s.ends_with("end"));
     assert!(!s.contains(&body[..16]));
 }
+
+#[test]
+fn loss_under_image_load_and_damaged_chunk_never_acknowledged() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let root = Trial::new();
+    let mut q = Spool::new(&root.0, Saving::Enabled).unwrap();
+    fill(&mut q, 1, SEAT);
+    let body = STANDARD.encode(include_bytes!("../../../assets/tray-icon.png"));
+    let image = format!("\x1b]1337;File=inline=1:{body}\x07");
+    let mid = image.len() / 2;
+    q.feed([1; 16], &image.as_bytes()[..mid]).unwrap();
+    assert_eq!(usage(&root.0.join("unsaved")), SEAT);
+    assert!(q.offer([1; 16]).is_err(), "held until extraction completes");
+    q.feed([1; 16], &image.as_bytes()[mid..]).unwrap();
+    let t = q.offer([1; 16]).unwrap();
+    assert_eq!(usage(&root.0.join("unsaved")), SEAT);
+    let bytes = q.read(&t).unwrap();
+    let reference = bytes.iter().position(|&b| b == 0x1b).unwrap();
+    assert!(bytes[reference..].starts_with(b"\x1b]7373;"));
+    assert_eq!(q.losses(), [([1; 16], 0, bytes.len() - reference)]);
+    let chunk = q.parts.back().unwrap();
+    fs::write(&chunk.path, vec![0; chunk.len]).unwrap();
+    assert!(q.confirm(&t).is_err());
+    assert_eq!(usage(&root.0.join("unsaved")), SEAT);
+}
