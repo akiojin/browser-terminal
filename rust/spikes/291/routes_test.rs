@@ -1,6 +1,37 @@
 //! FR-18 item 1. Each run owns exactly one route, ending and PTY layout.
 use super::*;
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Source {
+    Control,
+    Operator,
+}
+
+fn initial_via(source: Source, route: &str) -> &'static str {
+    match (source, route) {
+        (Source::Control, "login" | "explorer") => "driver-gui",
+        (Source::Operator, "login") => "operator-login",
+        (Source::Operator, "explorer") => "operator-explorer",
+        (_, "job") => "job-wrapper",
+        (_, "inside" | "console") => "driver-console",
+        _ => unreachable!("unknown route"),
+    }
+}
+
+#[test]
+fn comparison_route_distinguishes_operator_and_driver() {
+    for route in ["login", "explorer"] {
+        assert_eq!(initial_via(Source::Control, route), "driver-gui");
+        assert_eq!(
+            initial_via(Source::Operator, route),
+            format!("operator-{route}")
+        );
+    }
+    assert_eq!(initial_via(Source::Control, "job"), "job-wrapper");
+    assert_eq!(initial_via(Source::Operator, "inside"), "driver-console");
+}
+
 #[test]
 fn comparison_route_prepared_signed_update() {
     prepared_control("explorer", "update", false);
@@ -33,7 +64,7 @@ fn prepared_control(route: &str, end: &str, by_seat: bool) {
     let mut entry = launch_prepared(&lab);
     let writer = join_prepared(&lab);
     assert_eq!(lab.world.wait_serving(OLD), writer.pid);
-    let trial = exercise(&lab, route, end);
+    let trial = exercise(&lab, route, end, Source::Control, None);
     assert_eq!(trial["source"], "control");
     assert_eq!(trial["initial"]["via"], "driver-gui");
     assert_eq!(trial["initial"]["process"], json!(writer));
@@ -74,7 +105,7 @@ fn comparison_route_from_another_pty() {
     for (by_seat, end) in [(true, "update"), (false, "kill")] {
         let lab = operator_lab(by_seat);
         let mut host = start_console(&lab, "inside", end);
-        let trial = exercise(&lab, "inside", end);
+        let trial = exercise(&lab, "inside", end, Source::Control, None);
         assert_eq!(trial["initial"]["via"], "driver-console");
         assert_eq!(
             trial["phase"],
@@ -100,7 +131,7 @@ fn comparison_route_from_another_pty() {
 #[test]
 fn comparison_route_job_tree() {
     let lab = operator_lab(true);
-    run_job(&lab, "tree");
+    run_job(&lab, "tree", Source::Control);
 }
 
 fn reopen(run: &str, by_seat: bool, route: &str, end: &str) -> Lab {
@@ -315,16 +346,41 @@ impl Requester {
     }
 }
 
-fn exercise(lab: &Lab, route: &str, end: &str) -> Value {
+// Ambient membership can belong to the CI runner or another enclosing
+// Job. Query the exact wrapper Job while it and the process are live.
+fn launch_record(
+    lab: &Lab,
+    process: ProcessId,
+    via: &str,
+    in_job: Option<&dyn Fn(ProcessId) -> bool>,
+) -> Value {
+    let host = lab.read(&format!("host-{}.json", process.pid)).unwrap();
+    assert_eq!(host["process"], json!(process));
+    assert!(process.is_running());
+    let member = in_job.map(|check| check(process));
+    assert!(process.is_running());
+    json!({"via":via,"process":process,"parent":host["parent"],"ambient":host["ambient"],
+        "test_job":member,"console":host["console"],"slot":host["slot"]})
+}
+
+fn exercise(
+    lab: &Lab,
+    route: &str,
+    end: &str,
+    source: Source,
+    in_job: Option<&dyn Fn(ProcessId) -> bool>,
+) -> Value {
     let w = &lab.world;
+    assert_eq!(in_job.is_some(), route == "job");
     println!(
         "BT291_ROUTE_START {}",
-        json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end})
+        json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end,"source":source})
     );
     let pid = w.wait_serving(OLD);
     let before = lab.sample(pid, 0);
     let writer = identity(&before[0]["host"]);
     verify_writer(w, writer);
+    let start = launch_record(lab, writer, initial_via(source, route), in_job);
     let initial = next_sample(lab, &before);
     let normal = end == "update";
     let gate = lab.dir.join("hold-commit");
@@ -335,6 +391,7 @@ fn exercise(lab: &Lab, route: &str, end: &str) -> Value {
         w.releases.publish("0.5.1", Wrong::Nothing);
     }
     let requester = (route == "inside").then(|| Requester::start(lab));
+    let phase;
     if normal {
         if requester.is_none() {
             assert!(w.cli(&["apply", "--now"], &[]).status.success());
@@ -345,12 +402,17 @@ fn exercise(lab: &Lab, route: &str, end: &str) -> Value {
             || !writer.is_running() && w.trial_log().contains("waiting after commit"),
         );
         assert_eq!(w.selection().0, Slot::B);
+        phase = "handover";
     } else {
         if requester.is_some() {
             wait_for("CLI reached quiescing", Duration::from_secs(90), || {
                 w.get("/update/status").json().unwrap()["latest"]["phase"] == "quiescing"
                     && w.get("/sessions").status == 503
             });
+            phase = "quiescing";
+        } else {
+            assert_eq!(w.get("/sessions").status, 200);
+            phase = "serving";
         }
         verify_writer(w, writer);
         match end {
@@ -383,9 +445,9 @@ fn exercise(lab: &Lab, route: &str, end: &str) -> Value {
     );
     next_sample(lab, &second);
     let mut gui = None;
-    let mut restarted = if normal {
+    let (mut restarted, via) = if normal {
         fs::remove_file(gate).unwrap();
-        None
+        (None, "updater-relay")
     } else if matches!(route, "explorer" | "login") {
         // Archive both sides of the first rendezvous. The no-argument
         // entry must supply a new writer identity to obtain the service.
@@ -395,13 +457,14 @@ fn exercise(lab: &Lab, route: &str, end: &str) -> Value {
         gui = Some(launch_prepared(lab));
         let writer = join_prepared(lab);
         assert_eq!(w.wait_serving(OLD), writer.pid);
-        None
+        (None, "driver-gui")
     } else {
-        Some(lab.launch())
+        (Some(lab.launch()), "driver-console")
     };
     let next = w.wait_serving(if normal { "0.5.1" } else { OLD });
     let after = lab.sample(next, 0);
     assert_ne!(before[0]["host"], after[0]["host"]);
+    let successor = launch_record(lab, identity(&after[0]["host"]), via, in_job);
     check_progress(&second, &after);
     assert_eq!(w.selection().0, if normal { Slot::B } else { Slot::A });
     if normal {
@@ -422,6 +485,7 @@ fn exercise(lab: &Lab, route: &str, end: &str) -> Value {
         assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
     }
     let trial = json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end,
+        "source":source,"phase":phase,"initial":start,"successor":successor,
         "old":writer,"new":after[0]["host"],"continued":lab.seats,"away_samples":2});
     println!("BT291_ROUTE {trial}");
     trial
@@ -455,7 +519,7 @@ fn kill_tree(writer: ProcessId) {
 }
 
 #[cfg(windows)]
-fn run_job(lab: &Lab, end: &str) {
+fn run_job(lab: &Lab, end: &str, source: Source) {
     use browser_terminal::update::{job::OwnJob, verdict::JOB_KILL_ON_CLOSE};
     use std::os::windows::io::AsRawHandle;
     let w = &lab.world;
@@ -488,7 +552,11 @@ fn run_job(lab: &Lab, end: &str) {
     writeln!(wrapper.stdin.take().unwrap(), "run").unwrap();
     let pid = w.wait_serving(OLD);
     let rows = lab.sample(pid, 0);
-    let in_job = |p| outer.contains(process_handle(p).as_raw_handle());
+    let in_job = |p| {
+        outer
+            .comparison_membership(process_handle(p).as_raw_handle())
+            .expect("unknown wrapper Job membership")
+    };
     assert!(in_job(identity(&rows[0]["host"])));
     assert_eq!(
         lab.read(&format!("host-{pid}.json")).unwrap()["ambient"]["in_job"],
@@ -502,7 +570,7 @@ fn run_job(lab: &Lab, end: &str) {
     );
     // Keep the outer Job open. In particular the tree case must target
     // the original product, not a restarted product outside this Job.
-    let trial = exercise(lab, "job", end);
+    let trial = exercise(lab, "job", end, source, Some(&in_job));
     assert_eq!(trial["initial"]["test_job"], true);
     assert_eq!(trial["successor"]["test_job"], false);
     wrapper.wait().unwrap();
@@ -547,13 +615,13 @@ fn operator_route() {
             }
             let _cleanup = Cleanup(&lab);
             assert_eq!(lab.world.wait_serving(OLD), writer.pid);
-            exercise(&lab, &route, &end);
+            exercise(&lab, &route, &end, Source::Operator, None);
         }
-        "job" => run_job(&operator_lab(by_seat), &end),
+        "job" => run_job(&operator_lab(by_seat), &end, Source::Operator),
         "console" | "inside" => {
             let lab = operator_lab(by_seat);
             let mut host = start_console(&lab, &route, &end);
-            exercise(&lab, &route, &end);
+            exercise(&lab, &route, &end, Source::Operator, None);
             host.child.wait().unwrap();
         }
         _ => unreachable!(),
