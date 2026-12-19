@@ -1155,7 +1155,9 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
         }
         Err(SwitchError::InNodeSession) => Err(session::warning(&node.tree, true)),
         Err(SwitchError::Failed(why)) => {
-            crate::supervisor::check(&machine.config_dir())?;
+            if let Err(blocked) = crate::supervisor::check(&machine.config_dir()) {
+                return Err(format!("{why}\nRecovery deferred. {blocked}"));
+            }
             Err(format!("{why}\n{}", recover(&node, machine, &record)))
         }
     }
