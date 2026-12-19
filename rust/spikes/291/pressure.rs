@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "reservations.rs"]
 pub(super) mod reservations;
+#[path = "shared.rs"]
+pub(super) mod shared;
 
 const SEAT: usize = 8 * 1024 * 1024;
 
