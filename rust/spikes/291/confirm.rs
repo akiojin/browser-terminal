@@ -118,13 +118,22 @@ fn paths(dir: &Path, id: Uuid) -> io::Result<(PathBuf, PathBuf)> {
     Ok((root, file))
 }
 
+fn remove_matching(file: &Path, hash: &[u8; 32]) -> io::Result<()> {
+    private(file, false)?;
+    require(
+        Sha256::digest(fs::read(file)?)[..] == hash[..],
+        "record changed",
+    )?;
+    fs::remove_file(file)
+}
+
 pub(super) fn retire(dir: &Path) {
     // Explicit quit only, and only the exact trial record attested by
     // the current holder. Never sweep another trial's files.
     if let Some((id, hash)) = RETIRED.get() {
         if let Ok((_, file)) = paths(dir, *id) {
-            if fs::read(&file).is_ok_and(|b| Sha256::digest(b)[..] == hash[..]) {
-                let _ = fs::remove_file(file);
+            if let Err(e) = remove_matching(&file, hash) {
+                eprintln!("comparison: record retained: {e}");
             }
         }
     }
