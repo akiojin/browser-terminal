@@ -57,6 +57,14 @@ fn observation(lab: &Lab, seat: usize, ready: impl Fn(&Value) -> bool) -> Value 
     get().unwrap()
 }
 
+// Sum of per-process samples, not a unique or peak resident set.
+fn rss_at_limit(sample: &[Value]) -> u64 {
+    sample
+        .iter()
+        .map(|row| row["rss"].as_u64().filter(|n| *n > 0).unwrap())
+        .sum()
+}
+
 fn compare(by_seat: bool, fault: Fault) {
     let lab = Lab::new(by_seat, 10, "host");
     fs::write(lab.dir.join("probe-pressure"), []).unwrap();
@@ -83,6 +91,7 @@ fn compare(by_seat: bool, fault: Fault) {
         assert!(row["notice"].is_null());
     }
 
+    let rss = (fault == Fault::None).then(|| rss_at_limit(&away_sample(&lab, 1)));
     let oldest = identity(&before[0]["holder"]);
     let frozen = (fault == Fault::Frozen).then(|| Frozen::stop(oldest));
     if matches!(fault, Fault::OwnerGone | Fault::LedgerGone) {
@@ -126,8 +135,9 @@ fn compare(by_seat: bool, fault: Fault) {
     observation(&lab, 8, |r| r["read"] == BLOCK);
     let ms = start.elapsed().as_millis();
     let writer = if by_seat { 8 } else { 0 };
-    fs::write(lab.dir.join("sample-1"), []).unwrap();
-    let name = format!("away-1-{writer}.json");
+    let turn = if rss.is_some() { 2 } else { 1 };
+    fs::write(lab.dir.join(format!("sample-{turn}")), []).unwrap();
+    let name = format!("away-{turn}-{writer}.json");
     wait_for("ninth producer", Duration::from_secs(5), || {
         lab.read(&name).is_some()
     });
@@ -185,7 +195,7 @@ fn compare(by_seat: bool, fault: Fault) {
         "BT291_AREA {}",
         json!({"by_seat":by_seat,"fault":format!("{fault:?}"),
         "read":9*BLOCK,"kept":kept,"losses":losses,"ninth_ms":ms,
-        "frozen_at_completion":frozen.is_some()})
+        "frozen_at_completion":frozen.is_some(),"rss_at_limit":rss})
     );
     fs::write(lab.dir.join("quit"), []).unwrap();
     drop(frozen);

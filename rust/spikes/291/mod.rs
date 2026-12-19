@@ -45,6 +45,95 @@ const HOLDER: &str = "--comparison-holder";
 const PROBE: &str = "--comparison-capabilities";
 static ACTIVE: OnceLock<PathBuf> = OnceLock::new();
 static START: OnceLock<Value> = OnceLock::new();
+static LOGIN: OnceLock<Uuid> = OnceLock::new();
+
+// The GUI entry takes no arguments at logon. Only an explicitly prepared,
+// disposable install may infer its own config. A broken fixture must fail
+// closed rather than opening a normal profile.
+fn login_fixture(install: &Path) -> io::Result<Option<(Uuid, PathBuf)>> {
+    let Some(root) = install.parent() else {
+        return Ok(None);
+    };
+    let Some(id) = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("bt 更新 e2e-login-"))
+    else {
+        return Ok(None);
+    };
+    let run = Uuid::parse_str(id).map_err(io::Error::other)?;
+    let area = root.join("config dir");
+    let config = area.join("config.toml");
+    let dir = area.join(run.to_string());
+    let expected = env::temp_dir()
+        .canonicalize()?
+        .join(format!("bt 更新 e2e-login-{run}"));
+    require(
+        root.canonicalize()? == expected
+            && install.canonicalize()? == expected.join("install")
+            && dir.canonicalize()? == expected.join("config dir").join(run.to_string())
+            && config.symlink_metadata()?.is_file()
+            && dir.join("operator").is_file()
+            && Plan::load(&dir)?.run == run,
+        "unrecognized login fixture",
+    )?;
+    Ok(Some((run, config)))
+}
+
+pub fn login_config() -> io::Result<Option<PathBuf>> {
+    let Some((install, _)) = install::current_install() else {
+        return Ok(None);
+    };
+    let Some((run, config)) = login_fixture(&install)? else {
+        return Ok(None);
+    };
+    require(env::var_os(RUN).is_none(), "unexpected supervised login")?;
+    let _ = LOGIN.set(run);
+    let _ = START.set(startup());
+    Ok(Some(config))
+}
+
+#[cfg(windows)]
+pub fn window_closed() {
+    if let Some(dir) = ACTIVE.get().filter(|d| d.join("operator").is_file()) {
+        let _ = record(&dir.join("window-closed"), &ProcessId::current());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn login_fixture_requires_matching_install_config_and_plan() {
+    let run = Uuid::new_v4();
+    let root = env::temp_dir().join(format!("bt 更新 e2e-login-{run}"));
+    let install = root.join("install");
+    let area = root.join("config dir");
+    let dir = area.join(run.to_string());
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&install).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    assert!(login_fixture(&install).is_err());
+    fs::write(area.join("config.toml"), []).unwrap();
+    fs::write(dir.join("operator"), []).unwrap();
+    let plan = |id| {
+        record(
+            &dir.join("plan.json"),
+            &json!({"run":id, "seats":2, "by_seat":true, "images":"host"}),
+        )
+        .unwrap()
+    };
+    plan(Uuid::new_v4());
+    assert!(login_fixture(&install).is_err());
+    plan(run);
+    assert_eq!(
+        login_fixture(&install).unwrap(),
+        Some((run, area.join("config.toml")))
+    );
+    assert_eq!(
+        login_fixture(&env::temp_dir().join("other/install")).unwrap(),
+        None
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -333,7 +422,11 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
 // The lab is a separate workload, never a proxy for a user's sessions.
 // Called exclusively with the writer lock, never by a trial.
 pub fn owned(area: &Path) {
-    let Some(run) = env::var(RUN).ok().and_then(|v| Uuid::parse_str(&v).ok()) else {
+    let Some(run) = LOGIN
+        .get()
+        .copied()
+        .or_else(|| env::var(RUN).ok().and_then(|v| Uuid::parse_str(&v).ok()))
+    else {
         return;
     };
     if ACTIVE.get().is_some() {
@@ -372,6 +465,8 @@ pub fn quit() {
     if let Some(dir) = ACTIVE.get() {
         if let Err(e) = record(&dir.join("quit"), &ProcessId::current()) {
             eprintln!("comparison: shutdown request: {e}");
+        } else if dir.join("pause-during-save").is_file() {
+            browser_terminal::supervisor::save_probe::requested(dir);
         }
     }
 }

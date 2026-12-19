@@ -18,6 +18,14 @@ pub fn counter() -> ! {
     #[cfg(target_os = "macos")]
     let blocks = pressure.is_some()
         && (Path::new("probe-reservations").is_file() || Path::new("probe-shared").is_file());
+    #[cfg(target_os = "macos")]
+    let steps = if !blocks {
+        8
+    } else if Path::new("cut-reserved").is_file() || Path::new("cut-writing").is_file() {
+        10
+    } else {
+        9
+    };
     for n in 1..=3600 {
         if probe_wire && Path::new("send-wire").is_file() {
             if wire::emit(&mut out).is_err() {
@@ -27,7 +35,7 @@ pub fn counter() -> ! {
         }
         #[cfg(target_os = "macos")]
         if let Some(seat) = pressure {
-            if step < (if blocks { 9 } else { 8 }) && Path::new(&format!("load-{step}")).is_file() {
+            if step < steps && Path::new(&format!("load-{step}")).is_file() {
                 if pressure::emit(&mut out, seat, step, blocks).is_err() {
                     break;
                 }
@@ -386,6 +394,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let serving = seats.clone();
     #[cfg(unix)]
     let operation = plan.run;
+    let measure_rss = plan.seats == 10;
     let plan = plan.clone();
     let root = dir.to_owned();
     let server = thread::spawn(move || {
@@ -398,10 +407,13 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(windows)]
     let mut filled = false;
     let mut turn = 1;
+    let operator = dir.join("operator").is_file();
+    let mut next_sample = Instant::now();
     let mut complete = false;
     let quit = dir.join("quit");
+    let pause = dir.join("pause-during-save");
     #[cfg(target_os = "macos")]
-    let pause = dir.join("pause-before-save");
+    let before_save = dir.join("pause-before-save");
     let mut wire_ended = false;
     let reason = loop {
         if !wire_ended
@@ -445,11 +457,24 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 .send(pty::PtyOp::Write(vec![b'x'; 8 * 1024 * 1024]));
             filled = true;
         }
-        if turn <= 2 && dir.join(format!("sample-{turn}")).is_file() {
+        if operator && Instant::now() >= next_sample {
             let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
             record(
-                &dir.join(format!("away-{turn}-{i}.json")),
+                &dir.join(format!("watch-{i}.json")),
                 &json!({"holder":ProcessId::current(),"seats":rows}),
+            )?;
+            next_sample = Instant::now() + Duration::from_millis(300);
+        }
+        if turn <= 2 && dir.join(format!("sample-{turn}")).is_file() {
+            let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
+            let rss = if measure_rss {
+                Some(os::resources()?.0)
+            } else {
+                None
+            };
+            record(
+                &dir.join(format!("away-{turn}-{i}.json")),
+                &json!({"holder":ProcessId::current(),"seats":rows,"rss":rss}),
             )?;
             turn += 1;
         }
@@ -464,12 +489,11 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 break "close";
             }
         }
-        // The pre-save fault test lets the first poll of the request
-        // happen only after the driver has observed the writer's death.
-        #[cfg(target_os = "macos")]
+        // The fault tests defer the first read of Quit until the external
+        // observer has witnessed the writer's death.
         let poll_quit = !pause.is_file();
-        #[cfg(windows)]
-        let poll_quit = true;
+        #[cfg(target_os = "macos")]
+        let poll_quit = poll_quit && !before_save.is_file();
         if poll_quit && quit.is_file() {
             break "quit";
         }

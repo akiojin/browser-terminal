@@ -2,6 +2,9 @@
 //! it cannot rescue the experiment by starting a holder of its own.
 use super::*;
 
+#[path = "operator_test.rs"]
+mod operator_test;
+
 struct Lab {
     world: World,
     dir: PathBuf,

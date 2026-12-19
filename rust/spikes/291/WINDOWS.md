@@ -15,9 +15,76 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison:: --n
 cargo test --locked --features supervisor-lab --test update_e2e comparison:: -- --test-threads=1 --nocapture
 ```
 
-既存の [比較ドライバー](comparison.rs) は毎回の試験で起動と回収を行う。自動試験が終わった後の同じプロセスに対して人が操作することはできない。以下の手動条件では、実機段で試験専用の入口と対象を残し、観測点で人の操作を待つ仕組みが別途必要。現時点のドライバーだけで手動条件を済ませることはできない。
+第10段で [操作待ちの試験](operator_test.rs) を追加した。比較用のデバッグビルドと一時領域だけで使う。通常版、release、通常の自動試験からは手動条件を起動できない。実機での操作はまだ行っていない。
 
-項目 4b には、Windows でも最終保存の開始後から完了前までの間に本体だけを止められる仕組みも必要。既存の macOS 用 `comparison_quit_survives_loss_before_final_save` の待ち合わせは最終保存を始める前にある。保存中の消失は両 OS ともこの試験の対象外である。
+## 第10段の操作待ちと停止点
+
+手順は [第10段の監査基準の範囲ア](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7861525072) に対応する。各試行は本体抽出で 2 席。以下は外部 PowerShell から `rust/` で実行する。人が操作する 3 条件は毎回、試験専用のログオンであることを確認してから環境変数をこの PowerShell にだけ設定する。`seat` と `area` は別々に実行する。
+
+```powershell
+$env:BT291_DISPOSABLE = 'yes'
+$env:BT291_LAYOUT = 'seat'
+```
+
+保持側は約 300 ms ごとに最新の標本を `watch-番号.json` に置き換える。保持側、シェル、連番の子の PID と生成時刻、起動番号、連番、飛びと重複の数を本体の外から読める。操作待ち中は外部の試験ドライバーが約 1 秒ごとに標本を表示する。操作待ちは 180 秒、保持側自体の制限は起動から 300 秒。時間切れ、対象の取り違え、待機中の試験中断は合格に数えない。両ログオンで先にビルドを済ませておく。
+
+### 1　ログイン用の固定入口
+
+```powershell
+cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::prepare_login_entry -- --exact --ignored --nocapture
+```
+
+1. `BT291_PREPARED` の `run` を控える。この試験は当該ログオンの一時領域直下に `bt 更新 e2e-login-<run>` を用意する。登録も起動も行わない。試行ごとに設定、ポート、トークン、起動計画を分ける。再ログイン後も一時領域が維持されることを確認する。
+2. 試験用アカウントのレジストリエディターで、現在のユーザーの `Software\Microsoft\Windows\CurrentVersion\Run` に値名 `bt291-<run>` が存在しないことを確認する。新しい文字列値をその名前で作り、当該領域の `install\btw.exe` の絶対パスだけを二重引用符で囲んで登録する。引数は付けない。既存の値や通常の bt の登録には触れない。アカウントや場所が違えば中止する。
+3. 試験用ログオンだけでログアウトし、再ログインする。手動で試験入口を起動しない。**試験値の名前と内容を照合し、その 1 件だけを解除する。** 自動起動失敗、中断時も同じ照合と解除を行う。Run キーそのものは残す。
+4. 新しい外部 PowerShell で下記を実行し、試験の起動を確認する。表示するのは役割と連番の標本だけ。自動起動が起きなければ未測定。起動後の操作は下記「起動経路別の交代」に従い、試行ごとに新しい領域を使う。通常交代のための試験用配布元や席内 CLI の操作はこの準備コマンドに含まれない。
+
+```powershell
+[guid]$run = Read-Host 'BT291_PREPARED run'
+$trial = Join-Path $env:TEMP "bt 更新 e2e-login-$run"
+$records = Join-Path $trial "config dir\$run"
+1..10 | ForEach-Object {
+    Get-ChildItem -LiteralPath $records -Filter 'watch-*.json' |
+        ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }
+    Start-Sleep -Seconds 1
+}
+```
+
+引数なしの試験入口は専用名、実体と設定の配置、試行 ID、操作待ちの目印と起動計画を確認する。専用領域で照合できなければ起動を中止する。試験用トレイの全終了で回収を確認し、登録が残っていないことを再確認してから試行領域を削除する。準備だけをやり直した試行も同じ手順で片付ける。
+
+### 4a　人が窓を閉じる
+
+```powershell
+cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::close_console -- --exact --ignored --nocapture
+```
+
+別コンソールで固定入口を起動する。`BT291_WINDOW` の入口 PID と本体を確認し、`close_now` の後で **試験用の窓だけ**を閉じる。観測者の窓や普段のターミナルを閉じない。窓を識別できない場合は実施しない。本体での窓閉鎖イベント、全終了要求、各保持側の終了理由と読取終了、全対象の消失を照合する。Ctrl+C やメニューの終了で代用しない。
+
+### 4b　最終保存中の本体消失
+
+```powershell
+cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::comparison_loss_during_final_save -- --exact --nocapture
+```
+
+両構成を自動実行する。試験用の全終了要求を記録し、終了時のスナップショットを取る直前に先行するディスク処理を完了させる。[停止点](save_probe.rs) はその後の最終保存で一時 index を書き終え、現在の index を移動する前にある。保持側による要求の読取も遅らせる。外部ドライバーが PID・生成時刻・試験用スロットの実体を確認して本体だけを強制終了し、旧 index の状態と一時 index が残っていることを照合する。保持側の生存を確認して読取を解禁し、全終了の受領、EOF と回収を確認する。停止点には 30 秒の期限がある。macOS の保存前の中断とは別試行である。
+
+### 6　別ログオンでのパイプの確認
+
+```powershell
+cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::wait_for_second_logon -- --exact --ignored --nocapture
+```
+
+受付は 1 本のため本体だけを終了させ、同じログオンから保持側 0 に接続でき、サーバーの PID が一致することを確認する。`BT291_PIPE` の `before` に出た試行 ID と保持側 PID だけを控える。ログアウトせず試験用の第 2 ログオンに切り替える。そちらの作業コピーから次を実行する。元の作業領域や設定ファイルを共有しない。
+
+```powershell
+$env:BT291_RUN = Read-Host 'run'
+$env:BT291_HOLDER_PID = Read-Host 'holder.pid'
+cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::second_logon_open -- --exact --ignored --nocapture
+```
+
+第 2 ログオンからはパイプを開く操作だけを行い、データは送らない。元のログオンに戻り観測者の窓で `done` と入力する。同じ保持側への接続、後継の再接続と全終了を確認する。同一試行の `before`、`second`、`after` が順に `connected`、`denied`（開く操作でのエラー 5）、`connected` で、保持側が同じ場合に限り拒否の根拠にする。別ログオンで接続できれば不合格。不在、使用中、時間切れ、識別不能は拒否の証拠にならない。元のログオンで試験が完了しても第 2 ログオンの結果は別に照合する。
+
+外部 PowerShell を閉じて試験用の環境変数を破棄する。公開記録は末尾の記録用紙に転記する。CI での固定入口の起動、操作待ち中の観測、保存中の中断と同一ログオンの接続試験は仕組みの動作確認に限る。
 
 ## 実行単位と観測
 

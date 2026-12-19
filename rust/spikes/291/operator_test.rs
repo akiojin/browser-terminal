@@ -1,0 +1,405 @@
+//! External observer for the disposable FR-18 fixtures.
+use super::*;
+
+fn operator_lab(by_seat: bool) -> Lab {
+    let mut lab = Lab::new(by_seat, 2, "host");
+    fs::write(lab.dir.join("operator"), []).unwrap();
+    let w = &mut lab.world;
+    // The operator may leave the loopback fixture running for several minutes.
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let cfg = fs::read_to_string(&w.config)
+        .unwrap()
+        .replace(&w.token, &token);
+    fs::write(&w.config, cfg).unwrap();
+    w.token = token;
+    lab
+}
+
+// Keep the prepared install out of the driver's PID-based directory, which
+// another test can reuse after logoff. No logon registration is made here.
+fn prepare_login(lab: &Lab) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("bt 更新 e2e-login-{}", lab.run));
+    fs::create_dir(&root).unwrap();
+    fs::rename(&lab.world.config_dir, root.join("config dir")).unwrap();
+    fs::rename(&lab.world.install, root.join("install")).unwrap();
+    root
+}
+
+#[test]
+fn comparison_isolated_entry_without_arguments() {
+    let mut lab = operator_lab(true);
+    let root = prepare_login(&lab);
+    let w = &mut lab.world;
+    fs::remove_dir(&w.root).unwrap();
+    w.root = root;
+    w.install = w.root.join("install");
+    w.config_dir = w.root.join("config dir");
+    w.config = w.config_dir.join("config.toml");
+    w.count = w.root.join("shell starts.txt");
+    lab.dir = w.config_dir.join(&lab.run);
+    // If detection regresses, even the default config must be isolated.
+    let home = w.root.join("unused");
+    fs::create_dir(&home).unwrap();
+    let mut entry = Command::new(autostart::entry(&w.install))
+        .envs(w.env())
+        .env_remove("BT_DEBUG_SUPERVISOR_RUN")
+        .env("BT_DEBUG_TRAY_PICKS", w.picks())
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let first = lab.sample(lab.world.wait_serving(OLD), 0);
+    next_sample(&lab, &first);
+    lab.world.pick("quit");
+    assert_quit(&lab, &first);
+    assert!(entry.wait().unwrap().success());
+    println!(
+        "BT291_ENTRY {}",
+        json!({"fixed":true,"arguments":0,"logon":false})
+    );
+}
+
+fn watch(lab: &Lab) -> Option<Vec<Value>> {
+    (0..lab.count())
+        .map(|i| lab.read(&format!("watch-{i}.json")))
+        .collect()
+}
+
+fn next_sample(lab: &Lab, prev: &[Value]) -> Vec<Value> {
+    let mut sample = None;
+    wait_for("independent progress", Duration::from_secs(10), || {
+        sample = watch(lab);
+        sample.as_ref().is_some_and(|rows| {
+            rows.iter().zip(prev).all(|(r, p)| {
+                r["seats"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(p["seats"].as_array().unwrap())
+                    .all(|(new, old)| new["seq"].as_u64() > old["seq"].as_u64())
+            })
+        })
+    });
+    let rows = sample.unwrap();
+    check_progress(prev, &rows);
+    rows
+}
+
+// Only a denial from the open itself counts. A successful open still
+// needs the identity of the expected server for the positive control.
+fn pipe_status(open: Result<u32, i32>, expected: u32) -> &'static str {
+    match open {
+        Ok(pid) if pid == expected => "connected",
+        Ok(_) => "wrong-server",
+        Err(5) => "denied",
+        Err(2) => "absent",
+        Err(231) => "busy",
+        Err(121) => "timeout",
+        Err(_) => "unknown",
+    }
+}
+
+#[cfg(windows)]
+fn open_pipe(run: uuid::Uuid, expected: u32) -> &'static str {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let result = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!(r"\\.\pipe\bt291-{run}-0"));
+    match result {
+        Ok(file) => {
+            let mut pid = 0;
+            // SAFETY: the client handle remains open and pid is writable.
+            if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+                return "unverified";
+            }
+            pipe_status(Ok(pid), expected)
+        }
+        Err(e) => pipe_status(Err(e.raw_os_error().unwrap_or(-1)), expected),
+    }
+}
+
+#[cfg(windows)]
+fn control(lab: &Lab, holder: ProcessId, phase: &str) {
+    let run = uuid::Uuid::parse_str(&lab.run).unwrap();
+    wait_for("same-logon open", Duration::from_secs(10), || {
+        assert!(holder.is_running());
+        let status = open_pipe(run, holder.pid);
+        if status == "busy" {
+            return false;
+        }
+        println!(
+            "BT291_PIPE {}",
+            json!({"run":run,"phase":phase,"status":status,"holder":holder})
+        );
+        assert_eq!(status, "connected");
+        assert!(holder.is_running());
+        true
+    });
+}
+
+#[test]
+fn comparison_operator_watch_outlives_host() {
+    for by_seat in [true, false] {
+        let lab = operator_lab(by_seat);
+        let mut host = lab.launch();
+        let first = lab.sample(lab.world.wait_serving(OLD), 0);
+        let before = next_sample(&lab, &first);
+        kill_writer(&lab, &first);
+        host.child.wait().unwrap();
+        assert!(lab.world.who().is_none());
+        // Discard the sample that may have been in flight at process exit.
+        let boundary = next_sample(&lab, &before);
+        let away = next_sample(&lab, &boundary);
+        let later = next_sample(&lab, &away);
+        #[cfg(windows)]
+        {
+            let expected = identity(&first[0]["holder"]);
+            control(&lab, expected, "before");
+            assert_eq!(open_pipe(uuid::Uuid::new_v4(), expected.pid), "absent");
+            control(&lab, expected, "after");
+        }
+        // The first frame after a fast reconnect can still carry the last
+        // counter. Witness another advance before allowing reconnection.
+        next_sample(&lab, &later);
+        let mut successor = lab.launch();
+        let current = lab.sample(lab.world.wait_serving(OLD), 0);
+        check_progress(&later, &current);
+        assert_ne!(first[0]["host"], current[0]["host"]);
+        lab.world.pick("quit");
+        assert_quit(&lab, &current);
+        successor.child.wait().unwrap();
+        println!(
+            "BT291_WATCH {}",
+            json!({"by_seat":by_seat,"away_samples":2,"continued":2})
+        );
+    }
+}
+
+#[test]
+fn comparison_only_access_denied_counts_as_denial() {
+    for (result, expected) in [
+        (Err(5), "denied"),
+        (Err(2), "absent"),
+        (Err(231), "busy"),
+        (Err(121), "timeout"),
+        (Err(0), "unknown"),
+        (Ok(22), "wrong-server"),
+        (Ok(33), "connected"),
+    ] {
+        assert_eq!(pipe_status(result, 33), expected);
+    }
+}
+
+fn assert_quit(lab: &Lab, before: &[Value]) {
+    wait_for(
+        "all holders, shells and children gone",
+        Duration::from_secs(25),
+        || stopped(before),
+    );
+    assert_eq!(lab.read("quit").as_ref(), Some(&before[0]["host"]));
+    for (i, start) in before.iter().enumerate() {
+        let receipt = lab
+            .read(&format!("ended-{i}.json"))
+            .expect("missing receipt");
+        assert_eq!(receipt["reason"], "quit");
+        assert_eq!(receipt["drained"], true);
+        let seats = receipt["seats"].as_array().unwrap();
+        assert_eq!(seats.len(), start["seats"].as_array().unwrap().len());
+        for (seat, prior) in seats.iter().zip(start["seats"].as_array().unwrap()) {
+            assert_eq!(seat["birth"], prior["birth"]);
+            assert_eq!(seat["eof"], true);
+        }
+    }
+}
+
+fn kill_writer(lab: &Lab, before: &[Value]) {
+    let writer = identity(&before[0]["host"]);
+    let exe = browser_terminal::update::process::image_path(writer.pid).unwrap();
+    assert_eq!(
+        exe.canonicalize().unwrap(),
+        layout::product_path(&lab.world.install, Slot::A)
+            .canonicalize()
+            .unwrap()
+    );
+    assert!(writer.kill());
+}
+
+#[test]
+fn comparison_loss_during_final_save() {
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "host");
+        let gate = lab.dir.join("pause-during-save");
+        fs::write(&gate, []).unwrap();
+        let mut host = lab.launch();
+        let before = lab.sample(lab.world.wait_serving(OLD), 0);
+        let writer = &before[0]["host"];
+        let tmp = lab.world.config_dir.join("sessions.index.json.tmp");
+        let index = lab.world.config_dir.join("sessions.index.json");
+        assert!(lab.read("during-save").is_none());
+        assert!(lab.read("quit").is_none());
+        lab.world.pick("quit");
+        wait_for("final index prepared", Duration::from_secs(20), || {
+            lab.read("during-save").is_some() || !identity(writer).is_running()
+        });
+        assert_eq!(lab.read("during-save").as_ref(), Some(writer));
+        assert_eq!(lab.read("quit").as_ref(), Some(writer));
+        let old = fs::read(&index).ok();
+        let pending = fs::read(&tmp).unwrap();
+        assert!(serde_json::from_slice::<Value>(&pending).unwrap()["sessions"].is_array());
+        kill_writer(&lab, &before);
+        host.child.wait().unwrap();
+        assert_eq!(fs::read(&index).ok(), old);
+        assert_eq!(fs::read(&tmp).unwrap(), pending);
+        for (i, r) in before.iter().enumerate() {
+            assert!(identity(&r["holder"]).is_running());
+            assert!(!lab.dir.join(format!("ended-{i}.json")).exists());
+        }
+        fs::remove_file(gate).unwrap();
+        assert_quit(&lab, &before);
+        println!(
+            "BT291_SAVE {}",
+            json!({"by_seat":by_seat,"temporary_index":true,
+            "host_gone_before_swap":true,"quit_before_drain":true,"drained":2})
+        );
+    }
+}
+
+#[cfg(windows)]
+mod manual {
+    use super::*;
+    use std::{env, os::windows::process::CommandExt, sync::mpsc, thread};
+
+    fn layout_by_seat() -> bool {
+        assert_eq!(env::var("BT291_DISPOSABLE").as_deref(), Ok("yes"));
+        match env::var("BT291_LAYOUT").as_deref() {
+            Ok("seat") => true,
+            Ok("area") => false,
+            _ => panic!("select seat or area"),
+        }
+    }
+
+    // No request is sent to a process during the wait. Keep taking samples
+    // even when the other logon has the foreground and the host is gone.
+    fn observe(lab: &Lab, mut until: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while !until() {
+            assert!(Instant::now() < deadline, "operator timeout, no result");
+            if let Some(rows) = watch(lab) {
+                println!("BT291_OPERATOR {}", json!({"run":lab.run,"rows":rows}));
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    #[ignore = "prepare only, in a disposable Windows test logon"]
+    fn prepare_login_entry() {
+        let lab = operator_lab(layout_by_seat());
+        prepare_login(&lab);
+        println!(
+            "BT291_PREPARED {}",
+            json!({"run":lab.run,"by_seat":lab.by_seat})
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a person to close the separate test console"]
+    fn close_console() {
+        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+        let lab = operator_lab(layout_by_seat());
+        let w = &lab.world;
+        let mut entry = Command::new(w.install.join(CONSOLE_ENTRY))
+            .arg("--config")
+            .arg(&w.config)
+            .envs(w.env())
+            .env("BT_DEBUG_SUPERVISOR_RUN", &lab.run)
+            .env_remove("BT_DEBUG_TRAY_PICKS")
+            .env_remove("BT_DEBUG_UPDATE_DIE_AT")
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = w.wait_serving(OLD);
+        let first = lab.sample(pid, 0);
+        let writer = identity(&first[0]["host"]);
+        assert_eq!(
+            lab.read(&format!("host-{pid}.json")).unwrap()["console"],
+            true
+        );
+        next_sample(&lab, &first);
+        assert!(lab.read("quit").is_none());
+        println!(
+            "BT291_WINDOW {}",
+            json!({"entry":entry.id(),"host":writer,"close_now":true})
+        );
+        observe(&lab, || {
+            lab.read("window-closed").is_some() || !writer.is_running()
+        });
+        assert_eq!(lab.read("window-closed").as_ref(), Some(&first[0]["host"]));
+        assert_quit(&lab, &first);
+        wait_for("host and launcher exit", Duration::from_secs(20), || {
+            !writer.is_running() && entry.try_wait().unwrap().is_some()
+        });
+        println!(
+            "BT291_WINDOW {}",
+            json!({"close_event":true,"drained":lab.seats,"by_seat":lab.by_seat})
+        );
+    }
+
+    #[test]
+    #[ignore = "requires two disposable logons on the same Windows machine"]
+    fn wait_for_second_logon() {
+        let lab = operator_lab(layout_by_seat());
+        let mut host = lab.launch();
+        let first = lab.sample(lab.world.wait_serving(OLD), 0);
+        let holder = identity(&first[0]["holder"]);
+        // Only one pipe instance. Free it by ending the host alone.
+        kill_writer(&lab, &first);
+        host.child.wait().unwrap();
+        let before = next_sample(&lab, &first);
+        control(&lab, holder, "before");
+        println!("Use the second logon now. Return here and type done.");
+        let (send, recv) = mpsc::channel();
+        thread::spawn(move || {
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            let _ = send.send(answer.trim() == "done");
+        });
+        observe(&lab, || match recv.try_recv() {
+            Ok(true) => true,
+            Err(mpsc::TryRecvError::Empty) => false,
+            _ => panic!("operator input unavailable, no result"),
+        });
+        control(&lab, holder, "after");
+        next_sample(&lab, &before);
+        let mut successor = lab.launch();
+        let current = lab.sample(lab.world.wait_serving(OLD), 0);
+        check_progress(&before, &current);
+        lab.world.pick("quit");
+        assert_quit(&lab, &current);
+        successor.child.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "run by the operator in the second logon, open only"]
+    fn second_logon_open() {
+        let run = uuid::Uuid::parse_str(&env::var("BT291_RUN").unwrap()).unwrap();
+        let expected = env::var("BT291_HOLDER_PID")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let status = open_pipe(run, expected);
+        println!(
+            "BT291_PIPE {}",
+            json!({"run":run,"phase":"second","expected":expected,"status":status})
+        );
+        assert_eq!(status, "denied");
+    }
+}
