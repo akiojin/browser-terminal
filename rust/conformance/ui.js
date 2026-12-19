@@ -1230,8 +1230,29 @@ const UI_CHECKS = [
         assert((await page.innerText('#tabnote')).includes('unavailable'),'missing managed source refused');
         await page.keyboard.press('Alt+Shift+t');
         assertEq(await page.evaluate(()=>sessionId),id,'shortcut blocked');
+        // #304: exercise a slow refresh after detach, including on fast runners.
+        await page.evaluate(() => {
+          const original = window.fetch;
+          const gate = new Promise(resolve => { window.releaseLists = resolve; });
+          window.fetch = async (...args) => {
+            const response = await original(...args);
+            if (closingTabs.size && !sessionId && /\/(past-)?sessions$/.test(new URL(response.url).pathname)) {
+              window.waitingForList = true;
+              await gate;
+            }
+            return response;
+          };
+          window.resumeLists = () => {
+            window.fetch = original;
+            window.releaseLists();
+          };
+        });
         await page.locator('#tabs .tab.active .tclose').click();
-        await page.waitForFunction(()=>!sessionId && !ws);
+        await page.waitForFunction(()=>!sessionId && !ws && window.waitingForList);
+        await page.evaluate(()=>window.resumeLists());
+        // Detach precedes the refresh and the final tab render. Wait for
+        // close completion independently of the count we are testing.
+        await page.waitForFunction(id=>!sessionId && !ws && !closingTabs.has(id),id);
         assertEq(await page.locator('#tabs .tab').count(),0,'no landing outside view');
         await view.selectOption('all');
         assert(await view.isHidden() && await page.locator('#new').isEnabled(),'recover after deletion');
