@@ -54,6 +54,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+// Exercise recovery against the real format-3 index without enabling
+// retention or writing any recovery records in the shipping program.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub mod recovery;
+
 /// The index, next to the format 1 store at `store`.
 pub fn index_path(store: &Path) -> PathBuf {
     store.with_file_name("sessions.index.json")
@@ -1917,6 +1922,8 @@ pub fn set_aside(store: &Path, stamp: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod recovery;
 
     struct TempDir(PathBuf);
 
