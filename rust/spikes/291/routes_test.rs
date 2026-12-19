@@ -3,22 +3,47 @@ use super::*;
 
 #[test]
 fn comparison_route_prepared_signed_update() {
-    // Replace the preparing driver (including its ephemeral release service).
-    // A fresh observer must be able to attach without starting the host itself.
+    prepared_control("explorer", "update", false);
+}
+
+#[test]
+fn comparison_route_prepared_restart() {
+    prepared_control("login", "kill", true);
+}
+
+pub(super) fn prepare(lab: &Lab, route: &str, end: &str) {
+    assert!(matches!(route, "explorer" | "login"));
+    fs::write(
+        lab.dir.join("route.json"),
+        json!({"route":route,"end":end}).to_string(),
+    )
+    .unwrap();
+    prepare_login(lab);
+}
+
+fn prepared_control(route: &str, end: &str, by_seat: bool) {
+    // A fresh observer joins the prepared entry without the preparing
+    // process or its original release server. This is not a real logon.
     let run = {
-        let lab = operator_lab(false);
-        fs::write(
-            lab.dir.join("route.json"),
-            json!({"route":"explorer","end":"update"}).to_string(),
-        )
-        .unwrap();
-        prepare_login(&lab);
+        let lab = operator_lab(by_seat);
+        prepare(&lab, route, end);
         lab.run.clone()
     };
-    let lab = reopen(&run, false, "explorer", "update");
+    let lab = reopen(&run, by_seat, route, end);
+    let mut entry = launch_prepared(&lab);
+    let writer = join_prepared(&lab);
+    assert_eq!(lab.world.wait_serving(OLD), writer.pid);
+    exercise(&lab, route, end);
+    let status = entry.wait().unwrap();
+    if end == "update" {
+        assert!(status.success());
+    }
+}
+
+fn launch_prepared(lab: &Lab) -> Child {
     let home = lab.world.root.join("unused");
-    fs::create_dir(&home).unwrap();
-    let mut entry = Command::new(autostart::entry(&lab.world.install))
+    fs::create_dir_all(&home).unwrap();
+    Command::new(autostart::entry(&lab.world.install))
         .env_remove("BT_DEBUG_SUPERVISOR_RUN")
         .env_remove("BT_DEBUG_UPDATE_API")
         .env_remove("BT_DEBUG_UPDATE_KEYS")
@@ -29,11 +54,7 @@ fn comparison_route_prepared_signed_update() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap();
-    let writer = join_prepared(&lab);
-    assert_eq!(lab.world.wait_serving(OLD), writer.pid);
-    exercise(&lab, "explorer", "update");
-    assert!(entry.wait().unwrap().success());
+        .unwrap()
 }
 
 #[test]
@@ -51,4 +72,410 @@ fn comparison_route_from_another_pty() {
 fn comparison_route_job_tree() {
     let lab = operator_lab(true);
     run_job(&lab, "tree");
+}
+
+fn reopen(run: &str, by_seat: bool, route: &str, end: &str) -> Lab {
+    assert_eq!(uuid::Uuid::parse_str(run).unwrap().to_string(), run);
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("bt 更新 e2e-login-{run}"));
+    let config_dir = root.join("config dir");
+    let install = root.join("install");
+    let config = config_dir.join("config.toml");
+    let dir = config_dir.join(run);
+    let product = layout::product_path(&install, Slot::A);
+    for path in [&root, &config_dir, &install, &config, &dir, &product] {
+        assert!(
+            path.canonicalize().is_ok_and(|real| &real == path),
+            "unexpected fixture path"
+        );
+    }
+    let read =
+        |name: &str| serde_json::from_slice::<Value>(&fs::read(dir.join(name)).unwrap()).unwrap();
+    assert_eq!(
+        read("plan.json"),
+        json!({"run":run,"by_seat":by_seat,"seats":2,"images":"host"})
+    );
+    assert_eq!(read("route.json"), json!({"route":route,"end":end}));
+    assert!(dir.join("operator").is_file() && !dir.join("service.json").exists());
+    assert!(
+        fs::read(&product).unwrap() == versioned(OLD),
+        "fixture build changed"
+    );
+    let cfg = browser_terminal::config::load_existing(&config)
+        .unwrap()
+        .cfg;
+    assert!(cfg.bind == "127.0.0.1" && cfg.port != 0 && uuid::Uuid::parse_str(&cfg.token).is_ok());
+    let world = World {
+        count: root.join("shell starts.txt"),
+        root,
+        config_dir,
+        install,
+        config,
+        port: cfg.port,
+        token: cfg.token,
+        releases: Releases::start(),
+        seen: Mutex::default(),
+    };
+    Lab {
+        world,
+        dir,
+        run: run.to_owned(),
+        by_seat,
+        seats: 2,
+    }
+}
+
+fn join_prepared(lab: &Lab) -> ProcessId {
+    wait_for("the prepared GUI entry", Duration::from_secs(30), || {
+        lab.read("awaiting-driver").is_some()
+    });
+    let writer = identity(&lab.read("awaiting-driver").unwrap());
+    let w = &lab.world;
+    verify_writer(w, writer);
+    let port: u16 = w
+        .releases
+        .base
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let service = json!({"run":lab.run,"writer":writer,"port":port,
+        "public_key":hex(&signing_key(KEY).verifying_key().to_bytes())});
+    browser_terminal::update::journal::write_atomically(
+        &lab.dir.join("service.json"),
+        &serde_json::to_vec(&service).unwrap(),
+    )
+    .unwrap();
+    writer
+}
+
+fn start_console(lab: &Lab, route: &str, end: &str) -> Host {
+    let gate = lab.dir.join("hold-commit");
+    let picks = lab.world.picks();
+    let mut extra = vec![
+        ("BT_DEBUG_SUPERVISOR_RUN", lab.run.as_str()),
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT", gate.to_str().unwrap()),
+    ];
+    if route == "inside" && end != "update" {
+        extra.push(("BT_DEBUG_UPDATE_PAUSE_SAVED", "1"));
+    }
+    lab.world.start_host(&extra)
+}
+
+// The requester is a distinct disposable bt with its own real PTY. Its
+// shell has one fixed action and never interprets a driver-provided command.
+struct Requester {
+    world: World,
+    host: Host,
+    session: String,
+}
+
+impl Requester {
+    fn start(lab: &Lab) -> Self {
+        let shell = lab.world.root.join(format!("route-shell{EXE}"));
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        assert!(Command::new(rustc)
+            .args(["--edition=2021", "spikes/291/route_shell.rs", "-o"])
+            .arg(&shell)
+            .status()
+            .unwrap()
+            .success());
+        let mut world = World::with_shell(Some(shell));
+        rotate_token(&mut world);
+        let host = world.start_host(&[("BT_DEBUG_TRAY_PICKS", world.picks().to_str().unwrap())]);
+        world.wait_serving(OLD);
+        let session = world.create_session("requester");
+        wait_for("requester shell ready", Duration::from_secs(15), || {
+            world
+                .transcript(&session)
+                .contains(&format!("ready {session}"))
+        });
+        assert_eq!(world.exec_line(&session, "update").status, 200);
+        wait_for("the PTY to start the CLI", Duration::from_secs(15), || {
+            world
+                .transcript(&session)
+                .contains(&format!("requesting {session} "))
+        });
+        let started = fs::read_to_string(lab.world.root.join("requester")).unwrap();
+        let (id, pid) = started.split_once(' ').unwrap();
+        assert_eq!(id, session);
+        let pid: u32 = pid.parse().unwrap();
+        let shell = ProcessId {
+            pid,
+            created: browser_terminal::update::process::created_at(pid).unwrap(),
+        };
+        println!(
+            "BT291_REQUEST {}",
+            json!({"run":lab.run,"session":session,"shell":shell})
+        );
+        Self {
+            world,
+            host,
+            session,
+        }
+    }
+
+    fn finish(mut self, normal: bool) {
+        wait_for(
+            "the requester to observe CLI exit",
+            Duration::from_secs(45),
+            || {
+                self.world
+                    .transcript(&self.session)
+                    .contains("cli-finished")
+            },
+        );
+        if normal {
+            assert!(self
+                .world
+                .transcript(&self.session)
+                .contains("cli-finished true"));
+        }
+        self.world.pick("quit");
+        assert_eq!(self.host.exit_code(Duration::from_secs(20)), Some(0));
+    }
+}
+
+fn exercise(lab: &Lab, route: &str, end: &str) {
+    let w = &lab.world;
+    println!(
+        "BT291_ROUTE_START {}",
+        json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end})
+    );
+    let pid = w.wait_serving(OLD);
+    let before = lab.sample(pid, 0);
+    let writer = identity(&before[0]["host"]);
+    verify_writer(w, writer);
+    let initial = next_sample(lab, &before);
+    let normal = end == "update";
+    let gate = lab.dir.join("hold-commit");
+    if normal {
+        fs::write(&gate, []).unwrap();
+    }
+    if normal || route == "inside" {
+        w.releases.publish("0.5.1", Wrong::Nothing);
+    }
+    let requester = (route == "inside").then(|| Requester::start(lab));
+    if normal {
+        if requester.is_none() {
+            assert!(w.cli(&["apply", "--now"], &[]).status.success());
+        }
+        wait_for(
+            "committed successor before taking ownership",
+            Duration::from_secs(90),
+            || !writer.is_running() && w.trial_log().contains("waiting after commit"),
+        );
+        assert_eq!(w.selection().0, Slot::B);
+    } else {
+        if requester.is_some() {
+            wait_for("CLI reached quiescing", Duration::from_secs(90), || {
+                w.get("/update/status").json().unwrap()["latest"]["phase"] == "quiescing"
+                    && w.get("/sessions").status == 503
+            });
+        }
+        verify_writer(w, writer);
+        match end {
+            "kill" => assert!(writer.kill()),
+            #[cfg(windows)]
+            "tree" => kill_tree(writer),
+            _ => panic!("expected kill or tree"),
+        }
+        assert!(!writer.is_running());
+        assert_eq!(w.selection().0, Slot::A);
+        w.wait_nobody_answers();
+    }
+    // Discard any sample in flight when the predecessor exited. Neither
+    // the committed candidate nor a fresh fixed entry has reconnected.
+    let boundary = next_sample(lab, &initial);
+    let first = next_sample(lab, &boundary);
+    let second = next_sample(lab, &first);
+    for i in 0..lab.count() {
+        assert_eq!(
+            lab.read(&format!("link-{i}.json")).unwrap()["host"],
+            before[0]["host"]
+        );
+    }
+    println!(
+        "BT291_AWAY {}",
+        json!({"run":lab.run,"first":first,"second":second})
+    );
+    next_sample(lab, &second);
+    let mut gui = None;
+    let mut restarted = if normal {
+        fs::remove_file(gate).unwrap();
+        None
+    } else if matches!(route, "explorer" | "login") {
+        // Archive both sides of the first rendezvous. The no-argument
+        // entry must supply a new writer identity to obtain the service.
+        for name in ["awaiting-driver", "service.json"] {
+            fs::rename(lab.dir.join(name), lab.dir.join(format!("previous-{name}"))).unwrap();
+        }
+        gui = Some(launch_prepared(lab));
+        let writer = join_prepared(lab);
+        assert_eq!(w.wait_serving(OLD), writer.pid);
+        None
+    } else {
+        Some(lab.launch())
+    };
+    let next = w.wait_serving(if normal { "0.5.1" } else { OLD });
+    let after = lab.sample(next, 0);
+    assert_ne!(before[0]["host"], after[0]["host"]);
+    check_progress(&second, &after);
+    assert_eq!(w.selection().0, if normal { Slot::B } else { Slot::A });
+    if normal {
+        w.wait_headline("updated to 0.5.1");
+    }
+    if let Some(requester) = requester {
+        requester.finish(normal);
+    }
+    w.pick("quit");
+    assert_quit(lab, &after);
+    wait_for("successor exit", Duration::from_secs(20), || {
+        !identity(&after[0]["host"]).is_running()
+    });
+    if let Some(mut entry) = gui {
+        assert!(entry.wait().unwrap().success());
+    }
+    if let Some(host) = &mut restarted {
+        assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+    }
+    println!(
+        "BT291_ROUTE {}",
+        json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end,
+        "old":writer,"new":after[0]["host"],"continued":lab.seats,"away_samples":2})
+    );
+}
+
+#[cfg(windows)]
+fn process_handle(process: ProcessId) -> std::os::windows::io::OwnedHandle {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION};
+    // SAFETY: own the returned non-null handle. Re-check the creation
+    // time after opening and keep the handle until the operation ends.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, process.pid) };
+    assert!(!raw.is_null());
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    assert!(process.is_running());
+    handle
+}
+
+#[cfg(windows)]
+fn kill_tree(writer: ProcessId) {
+    let _pin = process_handle(writer);
+    let tool = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/taskkill.exe");
+    let killed = Command::new(tool)
+        .args(["/F", "/T", "/PID", &writer.pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(killed.status.success(), "taskkill failed");
+    wait_for("tree root gone", Duration::from_secs(10), || {
+        !writer.is_running()
+    });
+}
+
+#[cfg(windows)]
+fn run_job(lab: &Lab, end: &str) {
+    use browser_terminal::update::{job::OwnJob, verdict::JOB_KILL_ON_CLOSE};
+    use std::os::windows::io::AsRawHandle;
+    let w = &lab.world;
+    let outer = OwnJob::create(JOB_KILL_ON_CLOSE).unwrap();
+    let script = "if ([Console]::ReadLine() -eq 'run') { & $env:BT_TEST_ENTRY --config $env:BT_TEST_CONFIG }";
+    let mut wrapper = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NoLogo",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .envs(w.env())
+        .env("BT_DEBUG_SUPERVISOR_RUN", &lab.run)
+        .env("BT_DEBUG_TRAY_PICKS", w.picks())
+        .env(
+            "BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT",
+            lab.dir.join("hold-commit"),
+        )
+        .env("BT_TEST_ENTRY", w.install.join(CONSOLE_ENTRY))
+        .env("BT_TEST_CONFIG", &w.config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    outer.assign(wrapper.as_raw_handle()).unwrap();
+    assert!(outer.contains(wrapper.as_raw_handle()));
+    writeln!(wrapper.stdin.take().unwrap(), "run").unwrap();
+    let pid = w.wait_serving(OLD);
+    let rows = lab.sample(pid, 0);
+    let in_job = |p| outer.contains(process_handle(p).as_raw_handle());
+    assert!(in_job(identity(&rows[0]["host"])));
+    assert_eq!(
+        lab.read(&format!("host-{pid}.json")).unwrap()["ambient"]["in_job"],
+        true
+    );
+    assert!(rows.iter().all(|r| !in_job(identity(&r["holder"]))));
+    println!(
+        "BT291_JOB {}",
+        json!({"run":lab.run,"wrapper":wrapper.id(),"host_in_job":true,
+        "holders_in_job":false,"limit":JOB_KILL_ON_CLOSE})
+    );
+    // Keep the outer Job open. In particular the tree case must target
+    // the original product, not a restarted product outside this Job.
+    exercise(lab, "job", end);
+    wrapper.wait().unwrap();
+    drop(outer);
+}
+
+#[cfg(windows)]
+pub(super) fn selection_from_env() -> (String, String) {
+    let route = std::env::var("BT291_ROUTE").expect("select a route");
+    let end = std::env::var("BT291_END").expect("select an ending");
+    assert!(matches!(
+        route.as_str(),
+        "console" | "job" | "inside" | "login" | "explorer"
+    ));
+    assert!(matches!(end.as_str(), "update" | "kill" | "tree"));
+    (route, end)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "one FR-18 cell, disposable Windows logon only"]
+fn operator_route() {
+    let by_seat = super::manual::layout_by_seat();
+    let (route, end) = selection_from_env();
+    match route.as_str() {
+        "login" | "explorer" => {
+            let run = std::env::var("BT291_RUN").expect("provide the prepared trial id");
+            // This directory belongs to the human operator. Never let
+            // World::drop remove a registered install or its evidence.
+            let lab = std::mem::ManuallyDrop::new(reopen(&run, by_seat, &route, &end));
+            let writer = join_prepared(&lab);
+            // If an assertion fails, request cleanup even though this
+            // prepared install intentionally has no visible tray.
+            struct Cleanup<'a>(&'a Lab);
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        let _ = fs::write(self.0.world.picks(), b"quit\n");
+                        let _ = fs::write(self.0.dir.join("abort"), []);
+                    }
+                }
+            }
+            let _cleanup = Cleanup(&lab);
+            assert_eq!(lab.world.wait_serving(OLD), writer.pid);
+            exercise(&lab, &route, &end);
+        }
+        "job" => run_job(&operator_lab(by_seat), &end),
+        "console" | "inside" => {
+            let lab = operator_lab(by_seat);
+            let mut host = start_console(&lab, &route, &end);
+            exercise(&lab, &route, &end);
+            host.child.wait().unwrap();
+        }
+        _ => unreachable!(),
+    }
 }

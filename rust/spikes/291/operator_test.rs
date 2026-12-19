@@ -7,7 +7,11 @@ mod routes_test;
 fn operator_lab(by_seat: bool) -> Lab {
     let mut lab = Lab::new(by_seat, 2, "host");
     fs::write(lab.dir.join("operator"), []).unwrap();
-    let w = &mut lab.world;
+    rotate_token(&mut lab.world);
+    lab
+}
+
+fn rotate_token(w: &mut World) {
     // The operator may leave the loopback fixture running for several minutes.
     let token = uuid::Uuid::new_v4().simple().to_string();
     let cfg = fs::read_to_string(&w.config)
@@ -15,7 +19,6 @@ fn operator_lab(by_seat: bool) -> Lab {
         .replace(&w.token, &token);
     fs::write(&w.config, cfg).unwrap();
     w.token = token;
-    lab
 }
 
 // Keep the prepared install out of the driver's PID-based directory, which
@@ -229,15 +232,20 @@ fn assert_quit(lab: &Lab, before: &[Value]) {
     }
 }
 
+fn verify_writer(w: &World, writer: ProcessId) {
+    let exe = browser_terminal::update::process::image_path(writer.pid).unwrap();
+    assert!(
+        exe.canonicalize().unwrap()
+            == layout::product_path(&w.install, Slot::A)
+                .canonicalize()
+                .unwrap()
+    );
+    assert!(writer.is_running());
+}
+
 fn kill_writer(lab: &Lab, before: &[Value]) {
     let writer = identity(&before[0]["host"]);
-    let exe = browser_terminal::update::process::image_path(writer.pid).unwrap();
-    assert_eq!(
-        exe.canonicalize().unwrap(),
-        layout::product_path(&lab.world.install, Slot::A)
-            .canonicalize()
-            .unwrap()
-    );
+    verify_writer(&lab.world, writer);
     assert!(writer.kill());
 }
 
@@ -368,7 +376,7 @@ mod manual {
     use super::*;
     use std::{env, os::windows::process::CommandExt, sync::mpsc, thread};
 
-    fn layout_by_seat() -> bool {
+    pub(super) fn layout_by_seat() -> bool {
         assert_eq!(env::var("BT291_DISPOSABLE").as_deref(), Ok("yes"));
         match env::var("BT291_LAYOUT").as_deref() {
             Ok("seat") => true,
@@ -394,10 +402,11 @@ mod manual {
     #[ignore = "prepare only, in a disposable Windows test logon"]
     fn prepare_login_entry() {
         let lab = operator_lab(layout_by_seat());
-        prepare_login(&lab);
+        let (route, end) = routes_test::selection_from_env();
+        routes_test::prepare(&lab, &route, &end);
         println!(
             "BT291_PREPARED {}",
-            json!({"run":lab.run,"by_seat":lab.by_seat})
+            json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end})
         );
     }
 

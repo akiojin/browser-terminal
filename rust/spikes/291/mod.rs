@@ -88,9 +88,100 @@ pub fn login_config() -> io::Result<Option<PathBuf>> {
         return Ok(None);
     };
     require(env::var_os(RUN).is_none(), "unexpected supervised login")?;
+    let dir = config.parent().unwrap().join(run.to_string());
+    if dir.join("route.json").is_file() {
+        join_driver(&dir, run)?;
+    }
     let _ = LOGIN.set(run);
     let _ = START.set(startup());
     Ok(Some(config))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Service {
+    run: Uuid,
+    writer: ProcessId,
+    port: u16,
+    public_key: String,
+}
+
+impl Service {
+    fn matches(&self, run: Uuid, writer: ProcessId) -> bool {
+        self.run == run
+            && self.writer == writer
+            && self.port != 0
+            && self.public_key.len() == 64
+            && self.public_key.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+// The preparing process and its release server do not survive a logoff.
+// Rendezvous once, before any runtime or tray threads start. Only the
+// loopback port and test verification key cross the logon boundary.
+fn join_driver(dir: &Path, run: Uuid) -> io::Result<()> {
+    let service = dir.join("service.json");
+    let ready = dir.join("awaiting-driver");
+    require(
+        !service.try_exists()? && !ready.try_exists()?,
+        "already used",
+    )?;
+    let writer = ProcessId::current();
+    record(&ready, &writer)?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !service.try_exists()? {
+        require(
+            Instant::now() < deadline && !dir.join("abort").exists(),
+            "operator timeout",
+        )?;
+        thread::sleep(Duration::from_millis(100));
+    }
+    let s: Service = read(&service)?;
+    require(s.matches(run, writer), "wrong observer")?;
+    let root = dir.parent().unwrap().parent().unwrap();
+    env::set_var(RUN, run.to_string());
+    env::set_var(
+        "BT_DEBUG_UPDATE_API",
+        format!("http://127.0.0.1:{}", s.port),
+    );
+    env::set_var("BT_DEBUG_UPDATE_KEYS", s.public_key);
+    env::set_var("BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT", dir.join("hold-commit"));
+    env::set_var("BT_DEBUG_TRAY_PICKS", root.join("tray picks.txt"));
+    env::set_var("BT_NO_TRAY", "1");
+    #[cfg(windows)]
+    env::set_var(
+        "BT_DEBUG_AUTOSTART_KEY",
+        format!(r"Software\browser-terminal-test\bt-更新-e2e-login-{run}\Run"),
+    );
+    #[cfg(target_os = "macos")]
+    env::set_var("BT_DEBUG_AUTOSTART_KEY", root.join("LaunchAgents"));
+    Ok(())
+}
+
+#[test]
+fn comparison_driver_is_bound_to_this_trial_and_writer() {
+    let run = Uuid::new_v4();
+    let writer = ProcessId::current();
+    let mut service = Service {
+        run,
+        writer,
+        port: 1234,
+        public_key: "1a".repeat(32),
+    };
+    assert!(service.matches(run, writer));
+    assert!(!service.matches(Uuid::new_v4(), writer));
+    assert!(!service.matches(
+        run,
+        ProcessId {
+            created: 0,
+            ..writer
+        }
+    ));
+    service.port = 0;
+    assert!(!service.matches(run, writer));
+    service.port = 1234;
+    service.public_key.replace_range(..1, ",");
+    assert!(!service.matches(run, writer));
 }
 
 #[cfg(windows)]
