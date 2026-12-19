@@ -92,3 +92,15 @@ jobs:
         run: >-
           cargo test --locked --features supervisor-lab --test update_e2e
           comparison_interrupted_publication_host -- --test-threads=1 --nocapture
+      - name: Interrupt publication after holder-side image extraction
+        if: runner.os == 'macOS'
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e
+          comparison_interrupted_publication_holder -- --ignored --test-threads=1 --nocapture
+      - name: Check the disposable spool and stopped-saving limits
+        if: runner.os == 'macOS'
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --lib
+          supervisor::spool -- --test-threads=1

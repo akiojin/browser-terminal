@@ -170,3 +170,7 @@ pub mod replay;
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/save_probe.rs"]
 pub mod save_probe;
+
+#[cfg(all(test, debug_assertions, feature = "supervisor-lab", target_os = "macos"))]
+#[path = "../spikes/291/spool.rs"]
+mod spool;
