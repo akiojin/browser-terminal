@@ -1230,9 +1230,19 @@ const UI_CHECKS = [
         assert((await page.innerText('#tabnote')).includes('unavailable'),'missing managed source refused');
         await page.keyboard.press('Alt+Shift+t');
         assertEq(await page.evaluate(()=>sessionId),id,'shortcut blocked');
+        // #304: exercise a slow refresh after detach, including on fast runners.
+        let delayed = 0;
+        await page.route(/\/(past-)?sessions(\?.*)?$/, async route => {
+          if (route.request().method() === 'GET') {
+            delayed++;
+            await new Promise(resolve => setTimeout(resolve,150));
+          }
+          await route.continue();
+        });
         await page.locator('#tabs .tab.active .tclose').click();
         await page.waitForFunction(()=>!sessionId && !ws);
         assertEq(await page.locator('#tabs .tab').count(),0,'no landing outside view');
+        assert(delayed>0,'slow refresh exercised');
         await view.selectOption('all');
         assert(await view.isHidden() && await page.locator('#new').isEnabled(),'recover after deletion');
         await attached(page,null);
