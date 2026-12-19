@@ -17,6 +17,15 @@ pub struct Gap {
     pub to: u64,
 }
 
+/// A loss can be reported immediately. A missing resume position forbids
+/// replay and acknowledgement, even if the entire queue is already empty.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct Notice {
+    pub from: u64,
+    pub evicted_to: u64,
+    pub resume: Option<u64>,
+}
+
 /// [from, evicted_to) was dropped by the budget. [evicted_to, resume)
 /// belongs to the same broken sequence. Neither range can be replayed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -30,6 +39,7 @@ pub struct Loss {
 struct Stream {
     head: crate::scrollback::cut::Head,
     bytes: VecDeque<u8>,
+    confirmed: u64,
     start: u64,
     lost: u64,
 }
@@ -124,32 +134,56 @@ impl Memory {
     pub fn pending(&self, seat: Birth) -> usize {
         self.seats.get(&seat).map_or(0, |s| s.bytes.len())
     }
-    /// A new owner asks from its published position, not cumulative loss.
-    /// Wait if the damaged sequence hasn't ended in the retained data yet.
-    pub fn loss(&self, seat: Birth, from: u64) -> io::Result<Option<Loss>> {
-        let Some(s) = self.seats.get(&seat) else {
-            return Ok(None);
-        };
-        if from >= s.start {
-            return Ok(None);
+    /// No grant for this stream. A hole after retained output cannot be
+    /// represented by a prefix, so never silently skip across such a hole.
+    pub fn discard(&mut self, seat: Birth, bytes: &[u8]) -> io::Result<()> {
+        let s = self.seats.entry(seat).or_default();
+        if !s.bytes.is_empty() {
+            return Err(invalid());
         }
-        let skip = s
-            .head
-            .safe_offset(s.bytes.iter().copied())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-        Ok(Some(Loss {
+        s.head.consume(bytes.iter().copied());
+        s.start += bytes.len() as u64;
+        s.lost += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// A new owner asks from its published position, not cumulative loss.
+    pub fn notice(&self, seat: Birth, from: u64) -> Option<Notice> {
+        let s = self.seats.get(&seat)?;
+        if from >= s.start {
+            return None;
+        }
+        Some(Notice {
             from,
             evicted_to: s.start,
-            resume: s.start + skip as u64,
+            resume: s
+                .head
+                .safe_offset(s.bytes.iter().copied())
+                .map(|n| s.start + n as u64),
+        })
+    }
+
+    /// Wait if the damaged sequence hasn't ended in the retained data yet.
+    pub fn loss(&self, seat: Birth, from: u64) -> io::Result<Option<Loss>> {
+        let Some(n) = self.notice(seat, from) else {
+            return Ok(None);
+        };
+        Ok(Some(Loss {
+            from,
+            evicted_to: n.evicted_to,
+            resume: n.resume.ok_or(io::ErrorKind::WouldBlock)?,
         }))
     }
 
     /// An in-flight receipt must never retire an intervening loss.
     pub fn accept(&mut self, seat: Birth, loss: Option<Loss>, through: u64) -> bool {
-        if let Some(gap) = loss {
-            if through < gap.resume || self.loss(seat, gap.from).ok() != Some(Some(gap)) {
-                return false;
-            }
+        let Some(s) = self.seats.get(&seat) else {
+            return false;
+        };
+        if self.loss(seat, s.confirmed).ok() != Some(loss)
+            || loss.is_some_and(|gap| through < gap.resume)
+        {
+            return false;
         }
         self.release(seat, through)
     }
@@ -196,6 +230,7 @@ impl Memory {
             return false;
         }
         self.remove(seat, (through - s.start) as usize, false);
+        self.seats.get_mut(&seat).unwrap().confirmed = through;
         true
     }
 }
