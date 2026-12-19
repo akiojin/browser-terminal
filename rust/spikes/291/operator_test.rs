@@ -1,6 +1,9 @@
 //! External observer for the disposable FR-18 fixtures.
 use super::*;
 
+#[path = "routes_test.rs"]
+mod routes_test;
+
 fn operator_lab(by_seat: bool) -> Lab {
     let mut lab = Lab::new(by_seat, 2, "host");
     fs::write(lab.dir.join("operator"), []).unwrap();
