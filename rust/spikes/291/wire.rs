@@ -76,7 +76,19 @@ pub fn emit(out: &mut impl Write) -> io::Result<()> {
         require(Instant::now() < deadline, "wire timeout")?;
         thread::sleep(Duration::from_millis(20));
     }
-    out.write_all(&right)?;
+    if Path::new("probe-screen").is_file() {
+        // Give the renderer time to emit the coloured glyphs before
+        // clearing the screen. It is free to rewrite these sequences.
+        let i = right.windows(2).position(|w| w == b"\x1b\\").unwrap() + 2;
+        out.write_all(&right[..i])?;
+        out.write_all("\x1b[?2004h\x1b[31m彩abcdef\x1b[0m".as_bytes())?;
+        out.flush()?;
+        thread::sleep(Duration::from_millis(250));
+        out.write_all(b"\x1b[2J\x1b[H")?;
+        out.write_all(&right[i..])?;
+    } else {
+        out.write_all(&right)?;
+    }
     if let Some(len) = text {
         out.write_all(&picture_input::text(len))?;
         out.flush()?;
@@ -93,6 +105,7 @@ pub struct Extractor {
     consumed: usize,
     raw: Vec<u8>,
     last: Option<(usize, Value)>,
+    screen: Option<Value>,
 }
 impl Extractor {
     fn observe(&mut self, bytes: &[u8], text: Option<usize>) -> Value {
@@ -139,10 +152,24 @@ impl Extractor {
             .extend(self.images.lift(&bytes[self.consumed..]));
         self.consumed = bytes.len();
     }
-    pub fn receive(&mut self, s: &mut os::Link, on_holder: bool) -> io::Result<Value> {
+    pub fn receive(
+        &mut self,
+        s: &mut os::Link,
+        on_holder: bool,
+        screen: bool,
+    ) -> io::Result<Value> {
         let packet: Packet = frame(s)?;
         let mut result = match packet.payload {
-            Payload::Result(row) if on_holder => row,
+            Payload::Result(row, sample) if on_holder => {
+                if let Some(bytes) = sample {
+                    require(
+                        screen && packet.complete && self.screen.is_none(),
+                        "unexpected screen sample",
+                    )?;
+                    self.converted = bytes;
+                }
+                row
+            }
             Payload::Raw(len) if !on_holder && len <= LIMIT - self.raw.len() => {
                 let mut data = std::mem::take(&mut self.raw);
                 let start = data.len();
@@ -154,6 +181,17 @@ impl Extractor {
             }
             _ => return Err(io::Error::other("invalid image probe")),
         };
+        if screen && packet.complete {
+            // The extra SGR, UTF-8 and redraw are intentional. Equality
+            // with the plain three-image workload is not a measurement.
+            result.as_object_mut().unwrap().remove("images_intact");
+            result.as_object_mut().unwrap().remove("intact");
+            if self.screen.is_none() {
+                let raw = (!on_holder).then_some(self.raw.as_slice());
+                self.screen = Some(renderer::compare(raw, &self.converted)?);
+            }
+            result["screen"] = self.screen.clone().unwrap();
+        }
         result["started"] = json!(packet.started);
         result["complete"] = json!(packet.complete);
         Ok(result)
@@ -167,7 +205,7 @@ const LIMIT: usize = 12 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 enum Payload {
     Raw(usize),
-    Result(Value),
+    Result(Value, Option<Vec<u8>>),
 }
 #[derive(Serialize, Deserialize)]
 pub struct Packet {
@@ -178,6 +216,7 @@ pub struct Packet {
 }
 
 pub struct Capture {
+    screen: bool,
     text: Option<usize>,
     data: Vec<u8>,
     start: Option<usize>,
@@ -187,6 +226,7 @@ pub struct Capture {
 impl Capture {
     pub fn new(dir: &Path, on_holder: bool) -> io::Result<Self> {
         Ok(Self {
+            screen: dir.join("probe-screen").is_file(),
             text: workload(dir)?,
             data: vec![],
             start: None,
@@ -233,7 +273,16 @@ impl Capture {
         let end = self.end_index();
         let data = &self.data[start..end];
         let (payload, bytes) = match &mut self.extractor {
-            Some(observer) => (Payload::Result(observer.observe(data, self.text)), vec![]),
+            Some(observer) => {
+                let row = observer.observe(data, self.text);
+                // Send the compact converted control once per connection.
+                // Never persist the sample in a link record.
+                let sample = (self.screen && self.complete && *offset == 0).then(|| {
+                    *offset = data.len();
+                    observer.converted.clone()
+                });
+                (Payload::Result(row, sample), vec![])
+            }
             None => {
                 let part = data[*offset..].to_vec();
                 *offset = data.len();

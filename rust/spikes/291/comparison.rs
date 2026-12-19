@@ -964,6 +964,11 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str, screen: bo
         }
         let owner = lab.world.wait_serving(OLD);
         wait_for("completed extraction", Duration::from_secs(25), || {
+            assert!(
+                lab.read("disconnected-0.json").is_none(),
+                "image transport disconnected: {:?}",
+                lab.read("disconnected-0.json")
+            );
             lab.read("link-0.json").is_some_and(|r| {
                 r["host"]["pid"] == owner
                     && r["wire"]["complete"] == true
@@ -1013,7 +1018,11 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str, screen: bo
     }
     println!(
         "{} {}",
-        if screen { "BT291_RENDER" } else { "BT291_LARGE" },
+        if screen {
+            "BT291_RENDER"
+        } else {
+            "BT291_LARGE"
+        },
         json!({"os":std::env::consts::OS,"by_seat":by_seat,"extract":extract,
         "fault":fault,"text":text,"before":p,"after":final_sample})
     );

@@ -12,6 +12,7 @@ mod picture;
 mod picture_input;
 #[cfg(target_os = "macos")]
 mod pressure;
+mod renderer;
 mod wire;
 
 use browser_terminal::{
@@ -38,7 +39,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PROTOCOL: u32 = 5;
+const PROTOCOL: u32 = 6;
 const RUN: &str = "BT_DEBUG_SUPERVISOR_RUN";
 const HOLDER: &str = "--comparison-holder";
 const PROBE: &str = "--comparison-capabilities";
@@ -295,6 +296,7 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
     let mut receiver = picture::Receiver::default();
     let mut retained = vec![];
     let mut wire = (i == 0 && dir.join("probe-wire").is_file()).then(wire::Extractor::default);
+    let screen = dir.join("probe-screen").is_file();
     if plan.images == "host"
         && wire.is_none()
         && !dir.join("probe-images").is_file()
@@ -316,7 +318,7 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
             row["image_replay"] = json!(!retained.is_empty());
         }
         if let Some(w) = &mut wire {
-            row["wire"] = w.receive(&mut link, plan.images == "holder")?;
+            row["wire"] = w.receive(&mut link, plan.images == "holder", screen)?;
         }
         if i == 0 && dir.join("probe-images").is_file() {
             row["picture"] = receiver.receive(&mut link, dir, &row, plan.images == "holder")?;
