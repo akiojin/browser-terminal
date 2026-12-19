@@ -32,14 +32,83 @@ fn comparison_route_distinguishes_operator_and_driver() {
     assert_eq!(initial_via(Source::Operator, "inside"), "driver-console");
 }
 
-#[test]
-fn comparison_route_prepared_signed_update() {
-    prepared_control("explorer", "update", false);
+// One libtest case per cell, so an assertion failure does not hide the
+// outcome of later routes. Neither GUI control registers or logs in.
+#[cfg(windows)]
+mod comparison_route_matrix {
+    macro_rules! route {
+        ($route:ident) => {
+            mod $route {
+                use super::super::control_trial;
+
+                #[test]
+                fn seat_update() {
+                    control_trial(stringify!($route), "update", true);
+                }
+                #[test]
+                fn area_update() {
+                    control_trial(stringify!($route), "update", false);
+                }
+                #[test]
+                fn seat_kill() {
+                    control_trial(stringify!($route), "kill", true);
+                }
+                #[test]
+                fn area_kill() {
+                    control_trial(stringify!($route), "kill", false);
+                }
+                #[test]
+                fn seat_tree() {
+                    control_trial(stringify!($route), "tree", true);
+                }
+                #[test]
+                fn area_tree() {
+                    control_trial(stringify!($route), "tree", false);
+                }
+            }
+        };
+    }
+    route!(console);
+    route!(explorer);
+    route!(login);
+    route!(job);
+    route!(inside);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn comparison_route_prepared_signed_update() {
+    control_trial("explorer", "update", false);
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn comparison_route_prepared_restart() {
-    prepared_control("login", "kill", true);
+    control_trial("login", "kill", true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn comparison_route_from_another_pty() {
+    control_trial("inside", "update", true);
+    control_trial("inside", "kill", false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn comparison_route_console() {
+    control_trial("console", "update", false);
+    control_trial("console", "kill", true);
+}
+
+fn control_trial(route: &str, end: &str, by_seat: bool) {
+    match route {
+        "login" | "explorer" => prepared_control(route, end, by_seat),
+        #[cfg(windows)]
+        "job" => run_job(&operator_lab(by_seat), end, Source::Control),
+        "console" | "inside" => console_trial(route, end, by_seat, Source::Control),
+        _ => unreachable!("unsupported route"),
+    }
 }
 
 pub(super) fn prepare(lab: &Lab, route: &str, end: &str) {
@@ -100,38 +169,34 @@ fn launch_prepared(lab: &Lab) -> Child {
         .unwrap()
 }
 
-#[test]
-fn comparison_route_from_another_pty() {
-    for (by_seat, end) in [(true, "update"), (false, "kill")] {
-        let lab = operator_lab(by_seat);
-        let mut host = start_console(&lab, "inside", end);
-        let trial = exercise(&lab, "inside", end, Source::Control, None);
-        assert_eq!(trial["initial"]["via"], "driver-console");
-        assert_eq!(
-            trial["phase"],
-            if end == "update" {
-                "handover"
-            } else {
-                "quiescing"
-            }
-        );
-        assert_eq!(
-            trial["successor"]["via"],
-            if end == "update" {
-                "updater-relay"
-            } else {
-                "driver-console"
-            }
-        );
-        host.child.wait().unwrap();
+fn console_trial(route: &str, end: &str, by_seat: bool, source: Source) {
+    let lab = operator_lab(by_seat);
+    let mut host = start_console(&lab, route, end);
+    let trial = exercise(&lab, route, end, source, None);
+    assert_eq!(trial["initial"]["via"], "driver-console");
+    let normal = end == "update";
+    assert_eq!(
+        trial["phase"],
+        if normal {
+            "handover"
+        } else if route == "inside" {
+            "quiescing"
+        } else {
+            "serving"
+        }
+    );
+    assert_eq!(
+        trial["successor"]["via"],
+        if normal {
+            "updater-relay"
+        } else {
+            "driver-console"
+        }
+    );
+    let status = host.child.wait().unwrap();
+    if normal {
+        assert!(status.success());
     }
-}
-
-#[cfg(windows)]
-#[test]
-fn comparison_route_job_tree() {
-    let lab = operator_lab(true);
-    run_job(&lab, "tree", Source::Control);
 }
 
 fn reopen(run: &str, by_seat: bool, route: &str, end: &str) -> Lab {
@@ -618,12 +683,7 @@ fn operator_route() {
             exercise(&lab, &route, &end, Source::Operator, None);
         }
         "job" => run_job(&operator_lab(by_seat), &end, Source::Operator),
-        "console" | "inside" => {
-            let lab = operator_lab(by_seat);
-            let mut host = start_console(&lab, &route, &end);
-            exercise(&lab, &route, &end, Source::Operator, None);
-            host.child.wait().unwrap();
-        }
+        "console" | "inside" => console_trial(&route, &end, by_seat, Source::Operator),
         _ => unreachable!(),
     }
 }
