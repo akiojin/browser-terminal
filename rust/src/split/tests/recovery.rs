@@ -350,3 +350,109 @@ fn rebuild_the_point_from_the_saved_tail_and_a_live_witness_before_decoding_agai
         assert!(h.resume(next.witness()).is_err());
     }
 }
+
+/// Each child dies without unwinding. The test process represents the
+/// surviving holder. No child gets the previous writer's in-memory state.
+#[test]
+fn the_holder_releases_output_only_after_the_fourth_writer_sends_the_receipt() {
+    use crate::supervisor::replay::Memory;
+    use std::process::{self, Command, Stdio};
+    const PHASE: &str = "BT_TEST_RECOVERY_EXIT";
+    const PAYLOAD: &[u8] = b"output before the crash\n";
+    if let Ok(phase) = std::env::var(PHASE) {
+        let root = std::env::current_dir().unwrap();
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("bt-split-test-"));
+        // Only the parent owns cleanup, including on an assertion failure.
+        let dir = std::mem::ManuallyDrop::new(TempDir(root));
+        let h = History {
+            store: dir.store(),
+            records: dir.0.join("records"),
+            live: seat(),
+            saving: Saving::Enabled,
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).unwrap();
+        let mut decoder = Decoder::new(h.live.birth, 100);
+        let before = decoder.checkpoint().unwrap();
+        let out = decoder.feed(0, &bytes).unwrap();
+        let end = decoder.checkpoint().unwrap();
+        let t = batch(&before, &end, &out);
+        let needed = h.remaining(&t).unwrap();
+        match phase.as_str() {
+            "append" => {
+                assert_eq!(needed, PAYLOAD);
+                let mut f = fs::OpenOptions::new()
+                    .append(true)
+                    .open(dir.history("open-seat-7.log"))
+                    .unwrap();
+                f.write_all(needed).unwrap();
+                f.sync_all().unwrap();
+            }
+            "index" => {
+                assert!(needed.is_empty());
+                assert!(h.confirm(&t).is_err());
+                save(&dir, PREFIX.len() as u64, &out);
+            }
+            "record" | "notify" => {
+                assert!(needed.is_empty());
+                let ack = h.confirm(&t).unwrap();
+                if phase == "notify" {
+                    let mut pipe = std::io::stdout().lock();
+                    writeln!(pipe, "\nreceipt {}", json!([ack.birth, ack.raw, ack.out])).unwrap();
+                    pipe.flush().unwrap();
+                }
+            }
+            _ => panic!("unexpected interruption"),
+        }
+        process::exit(77);
+    }
+
+    let dir = TempDir::new();
+    let (h, _, _) = fixture(&dir);
+    let mut held = Memory::default();
+    held.push(h.live.birth, PAYLOAD);
+    for phase in ["append", "index", "record", "notify"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(PHASE, phase)
+            .current_dir(&dir.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bytes = held.read(h.live.birth, 0, PAYLOAD.len()).unwrap();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(77), "{phase}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let receipts: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("receipt "))
+            .collect();
+        assert_eq!(receipts.len(), usize::from(phase == "notify"));
+        if let Some(receipt) = receipts.first() {
+            let (birth, raw, out): ([u8; 16], u64, u64) = serde_json::from_str(receipt).unwrap();
+            assert_eq!(
+                (birth, raw, out),
+                (h.live.birth, PAYLOAD.len() as u64, PAYLOAD.len() as u64)
+            );
+            assert!(held.release(birth, raw));
+        }
+        assert_eq!(
+            held.pending(h.live.birth),
+            if phase == "notify" { 0 } else { PAYLOAD.len() }
+        );
+        assert_eq!(
+            dir.read().plan.sessions[0].scrollback,
+            [PREFIX, PAYLOAD].concat()
+        );
+    }
+}
