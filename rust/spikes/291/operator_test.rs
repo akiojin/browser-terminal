@@ -1,6 +1,55 @@
 //! External observer for the disposable FR-18 fixtures.
 use super::*;
 
+#[test]
+fn comparison_operator_watch_outlives_host() {
+    for by_seat in [true, false] {
+        let lab = Lab::new(by_seat, 2, "host");
+        fs::write(lab.dir.join("operator"), []).unwrap();
+        let mut host = lab.launch();
+        let first = lab.sample(lab.world.wait_serving(OLD), 0);
+        let before = next_sample(&lab, &first);
+        kill_writer(&lab, &first);
+        host.child.wait().unwrap();
+        assert!(lab.world.who().is_none());
+        let away = next_sample(&lab, &before);
+        let later = next_sample(&lab, &away);
+        #[cfg(windows)]
+        {
+            let expected = identity(&first[0]["holder"]);
+            control(&lab, expected, "before");
+            assert_eq!(open_pipe(uuid::Uuid::new_v4(), expected.pid), "absent");
+            control(&lab, expected, "after");
+        }
+        let mut successor = lab.launch();
+        let current = lab.sample(lab.world.wait_serving(OLD), 0);
+        check_progress(&later, &current);
+        assert_ne!(first[0]["host"], current[0]["host"]);
+        lab.world.pick("quit");
+        assert_quit(&lab, &current);
+        successor.child.wait().unwrap();
+        println!(
+            "BT291_WATCH {}",
+            json!({"by_seat":by_seat,"away_samples":2,"continued":2})
+        );
+    }
+}
+
+#[test]
+fn comparison_only_access_denied_counts_as_denial() {
+    for (result, expected) in [
+        (Err(5), "denied"),
+        (Err(2), "absent"),
+        (Err(231), "busy"),
+        (Err(121), "timeout"),
+        (Err(0), "unknown"),
+        (Ok(22), "wrong-server"),
+        (Ok(33), "connected"),
+    ] {
+        assert_eq!(pipe_status(result, 33), expected);
+    }
+}
+
 fn assert_quit(lab: &Lab, before: &[Value]) {
     wait_for(
         "all holders, shells and children gone",
