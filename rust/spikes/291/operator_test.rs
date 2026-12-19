@@ -203,6 +203,13 @@ fn assert_quit(lab: &Lab, before: &[Value]) {
     );
     assert_eq!(lab.read("quit").as_ref(), Some(&before[0]["host"]));
     for (i, start) in before.iter().enumerate() {
+        let read = lab.read(&format!("read-quit-{i}.json")).expect("missing read witness");
+        assert_eq!(read["writer"], before[0]["host"]);
+        assert_eq!(read["holder"], start["holder"]);
+        assert!(read["writer_alive"].is_boolean());
+        if lab.dir.join("during-save").is_file() {
+            assert_eq!(read["writer_alive"], false);
+        }
         let receipt = lab
             .read(&format!("ended-{i}.json"))
             .expect("missing receipt");
@@ -439,6 +446,7 @@ mod manual {
     #[test]
     #[ignore = "run by the operator in the second logon, open only"]
     fn second_logon_open() {
+        assert_eq!(env::var("BT291_DISPOSABLE").as_deref(), Ok("yes"));
         let run = uuid::Uuid::parse_str(&env::var("BT291_RUN").unwrap()).unwrap();
         let expected = env::var("BT291_HOLDER_PID")
             .unwrap()
