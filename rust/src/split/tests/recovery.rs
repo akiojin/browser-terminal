@@ -298,3 +298,55 @@ fn saving_is_suppressed_even_before_the_first_record_and_after_a_write_error() {
     fs::write(&record, old).unwrap();
     assert_eq!(h.confirm(&t).unwrap().out, 4);
 }
+
+#[test]
+fn rebuild_the_point_from_the_saved_tail_and_a_live_witness_before_decoding_again() {
+    let dir = TempDir::new();
+    let (h, mut decoder, zero) = fixture(&dir);
+    let bytes = decoder.feed(0, &vec![b'x'; 100_000]).unwrap();
+    let before = decoder.checkpoint().unwrap();
+    save(&dir, PREFIX.len() as u64, &bytes);
+    h.confirm(&batch(&zero, &before, &bytes)).unwrap();
+    let witness = before.witness();
+    let expected_tail = before.tail.clone();
+    drop(decoder);
+    drop(before);
+    // The file may contain a subsequent append. Do not move the
+    // decoder to EOF, or read back the whole open tab.
+    let file = dir.history("open-seat-7.log");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b"more")
+        .unwrap();
+    let mut other = witness;
+    other[0] ^= 1;
+    assert!(h.resume(other).is_err());
+    let restored = h.resume(witness).unwrap();
+    assert_eq!(restored.tail.len(), 65536);
+    assert_eq!(restored.tail, expected_tail);
+    let mut d = Decoder::resume(h.live.birth, &restored).unwrap();
+    let out = d.feed(restored.raw, b"more and more").unwrap();
+    let next = d.checkpoint().unwrap();
+    let t = batch(&restored, &next, &out);
+    assert_eq!(h.remaining(&t).unwrap(), b" and more");
+    save(&dir, PREFIX.len() as u64 + restored.out, &out);
+    h.confirm(&t).unwrap();
+    assert!(h.resume(witness).is_err());
+    let path = only_record(&h);
+    let valid: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for change in [
+        (|v: &mut Value| v["raw"] = json!(1)) as fn(&mut Value),
+        |v| v["history_end"] = json!(u64::MAX),
+        |v| v["out"] = json!(u64::MAX),
+        |v| v["last_id"] = json!(0),
+        |v| v["tail_sha256"] = json!("incorrect"),
+        |v| v["seat"]["holder"]["created"] = json!(1),
+    ] {
+        let mut invalid = valid.clone();
+        change(&mut invalid);
+        fs::write(&path, invalid.to_string()).unwrap();
+        assert!(h.resume(next.witness()).is_err());
+    }
+}
