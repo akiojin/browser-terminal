@@ -7,7 +7,7 @@
 use super::{
     file_name, history_dir, index_path, load_index, open_history, sha256_hex, FORMAT, HEADER,
 };
-use crate::supervisor::replay::{Birth, Point};
+use crate::supervisor::replay::{Birth, Point, TAIL};
 use crate::update::process::ProcessId;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -117,14 +117,19 @@ struct Evidence {
 }
 
 impl Evidence {
-    /// Inspect just the checkpoint tail and previously appended part of
-    /// this transfer. Never read or allocate the entire scrollback.
-    fn compare(&mut self, at: u64, bytes: &[u8]) -> io::Result<()> {
+    fn seek(&mut self, at: u64) -> io::Result<()> {
         let offset = at
             .checked_sub(self.origin)
             .and_then(|n| n.checked_add(HEADER as u64))
             .ok_or_else(invalid)?;
         self.file.seek(SeekFrom::Start(offset))?;
+        Ok(())
+    }
+
+    /// Inspect just the checkpoint tail and previously appended part of
+    /// this transfer. Never read or allocate the entire scrollback.
+    fn compare(&mut self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        self.seek(at)?;
         let mut buf = [0; 8192];
         for chunk in bytes.chunks(buf.len()) {
             self.file.read_exact(&mut buf[..chunk.len()])?;
@@ -225,14 +230,18 @@ impl History {
             } else {
                 fs::rename(&tmp, &path)?;
             }
-            #[cfg(unix)]
-            File::open(&self.records)?.sync_all()?;
-            Ok(())
+            self.sync_records()
         })();
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }
         result
+    }
+
+    fn sync_records(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        File::open(&self.records)?.sync_all()?;
+        Ok(())
     }
 
     /// Only for a new, positively identified PTY. Never create a missing
@@ -247,6 +256,33 @@ impl History {
                 && record.history_end == disk.end,
         )?;
         self.publish(&record, true)
+    }
+
+    /// Recover only the decoder checkpoint. The holder must still attest
+    /// to this exact position, including the unconverted byte count and
+    /// image counter. A newer FR-44 append is reconciled separately.
+    pub fn resume(&self, witness: [u8; 32]) -> io::Result<Point> {
+        let mut disk = self.evidence()?;
+        let saved = self.read()?;
+        check(
+            saved.version == 1
+                && saved.seat == self.live
+                && saved.history_end <= disk.indexed
+                && self.live.history_start.checked_add(saved.out) == Some(saved.history_end),
+        )?;
+        let len = saved.out.min(TAIL as u64);
+        disk.seek(saved.history_end - len)?;
+        let mut tail = vec![0; len as usize];
+        disk.file.read_exact(&mut tail)?;
+        check(sha256_hex(&tail) == saved.tail_sha256)?;
+        Point::from_saved(
+            self.live.birth,
+            saved.raw,
+            saved.out,
+            saved.last_id,
+            tail,
+            witness,
+        )
     }
 
     fn inspect(&self, batch: &Batch<'_>) -> io::Result<(usize, u64, Record, Record)> {
@@ -287,6 +323,10 @@ impl History {
         check(overlap == batch.bytes.len() && indexed == to.history_end)?;
         if current != to {
             self.publish(&to, false)?;
+        } else {
+            // A previous rename may have succeeded but directory sync
+            // failed. Require it again before retrying a notification.
+            self.sync_records()?;
         }
         Ok(Receipt {
             birth: self.live.birth,
