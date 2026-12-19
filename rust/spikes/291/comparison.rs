@@ -1046,3 +1046,7 @@ mod observed_test;
 #[path = "picture_input.rs"]
 #[cfg_attr(windows, allow(dead_code))]
 mod picture_input;
+
+#[cfg(target_os = "macos")]
+#[path = "confirm_test.rs"]
+mod confirm_test;
