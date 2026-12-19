@@ -26,7 +26,23 @@ pub fn counter() -> ! {
     } else {
         9
     };
+    #[cfg(target_os = "macos")]
+    let mut preflight = Path::new("preflight").is_file();
     for n in 1..=3600 {
+        #[cfg(target_os = "macos")]
+        if preflight {
+            if let Some(nonce) = challenge(Path::new(".")) {
+                // A fixed helper, never an instruction from the driver.
+                let reply = std::process::Command::new("/usr/bin/printf")
+                    .args(["reply:%s;", &nonce])
+                    .output()
+                    .unwrap();
+                if !reply.status.success() || out.write_all(&reply.stdout).is_err() {
+                    break;
+                }
+                preflight = false;
+            }
+        }
         if probe_wire && Path::new("send-wire").is_file() {
             if wire::emit(&mut out).is_err() {
                 break;
@@ -57,6 +73,12 @@ pub fn counter() -> ! {
         thread::sleep(Duration::from_millis(100));
     }
     std::process::exit(0)
+}
+
+#[cfg(target_os = "macos")]
+fn challenge(dir: &Path) -> Option<String> {
+    let value = fs::read_to_string(dir.join("challenge")).ok()?;
+    Uuid::parse_str(&value).ok().map(|id| id.to_string())
 }
 
 #[derive(Default)]
@@ -415,7 +437,31 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(target_os = "macos")]
     let before_save = dir.join("pause-before-save");
     let mut wire_ended = false;
+    #[cfg(target_os = "macos")]
+    let mut preflight = i == 0 && dir.join("preflight").is_file();
     let reason = loop {
+        #[cfg(target_os = "macos")]
+        if preflight {
+            if let Some(nonce) = challenge(dir) {
+                let marker = format!("reply:{nonce};");
+                let from = {
+                    let output = seats[0].output.lock().unwrap();
+                    output.child.filter(|_| {
+                        output
+                            .tail
+                            .windows(marker.len())
+                            .any(|w| w == marker.as_bytes())
+                    })
+                };
+                if let Some(child) = from {
+                    record(
+                        &dir.join("answered.json"),
+                        &json!({"reply":nonce,"from":child}),
+                    )?;
+                    preflight = false;
+                }
+            }
+        }
         if !wire_ended
             && seats[0]
                 .wire
