@@ -745,6 +745,7 @@ fn comparison_away_memory_limits() {
                     // possible to report the loss before any next write.
                     assert_eq!(p["notice"], json!([0, S + 1]));
                     assert_eq!(p["seats"][0], 0);
+                    assert!(p["oldest_correct"].is_null());
                 } else {
                     assert_eq!(p["oldest_correct"], true);
                 }

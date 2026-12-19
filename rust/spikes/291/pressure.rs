@@ -50,10 +50,13 @@ impl Area {
             .ok()
             .flatten()
             .map(|loss| [loss.from, loss.resume]);
-        let oldest = m.read(first, lost, 1).ok();
-        let correct = b"ABCD"
-            .get(lost as usize)
-            .is_some_and(|b| oldest.as_deref() == Some(&[*b]));
+        // Once the first queue is empty there is no marker to check.
+        let correct = (seats[0] != 0).then(|| {
+            let oldest = m.read(first, lost, 1).ok();
+            b"ABCD"
+                .get(lost as usize)
+                .is_some_and(|b| oldest.as_deref() == Some(&[*b]))
+        });
         Some(
             json!({"read":self.read,"pending":seats.iter().sum::<usize>(),"seats":seats,
             "lost":lost,"gap":gap,"notice":notice,"oldest_correct":correct}),
