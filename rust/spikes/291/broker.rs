@@ -43,7 +43,8 @@ pub struct Bank {
     max: usize,
     dirty: bool,
     released: bool,
-    uncommitted: bool,
+    issued: u64,
+    uncommitted: Value,
 }
 impl Bank {
     fn publish(&mut self, i: usize, id: Birth, data: &[u8]) {
@@ -75,7 +76,7 @@ impl Bank {
             &dir.join("queue.json"),
             &json!({"pending":pending,"read":self.read,"lost":lost,
             "used":pending.iter().sum::<usize>(),"peak":self.peak,"max":self.max,
-            "uncommitted":self.uncommitted}),
+            "issued":self.issued,"uncommitted":self.uncommitted}),
         )
     }
 }
@@ -97,12 +98,26 @@ fn receive(mut link: os::Link, peer: u32, addr: Address, q: Shared) -> io::Resul
         require(n > 0 && n <= FRAME, "bad frame size")?;
         // Ordering ticket for the interruption trial only. Commit order
         // across independent streams is completion order, not ticket order.
-        link.write_all(&[1])?;
-        if let Err(e) = link.read_exact(&mut data[..n]) {
+        let ticket = {
             let mut bank = q.lock().unwrap();
-            bank.uncommitted = true;
+            bank.issued += 1;
+            bank.issued
+        };
+        link.write_all(&ticket.to_le_bytes())?;
+        let mut received = 0;
+        while received < n {
+            match link.read(&mut data[received..n]) {
+                Ok(0) => break,
+                Ok(count) => received += count,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if received < n {
+            let mut bank = q.lock().unwrap();
+            bank.uncommitted = json!({"seat":i,"ticket":ticket,"received":received,"len":n});
             bank.dirty = true;
-            return Err(e);
+            return Err(io::Error::other("abandoned frame"));
         }
         q.lock().unwrap().publish(i, id, &data[..n]);
         link.write_all(&[2])?;
@@ -178,9 +193,9 @@ impl Sender {
         }
         let s = self.link.as_mut().unwrap();
         s.write_all(&(data.len() as u32).to_le_bytes())?;
-        let mut ack = [0];
-        s.read_exact(&mut ack)?;
-        require(ack == [1], "reservation failed")?;
+        let mut ticket = [0; 8];
+        s.read_exact(&mut ticket)?;
+        require(u64::from_le_bytes(ticket) > 0, "reservation failed")?;
         if self.i == 8
             && (dir.join("broker-Reserved").is_file() || dir.join("broker-Writing").is_file())
         {
@@ -193,6 +208,7 @@ impl Sender {
             return Err(io::Error::other("missed interruption"));
         }
         s.write_all(data)?;
+        let mut ack = [0];
         s.read_exact(&mut ack)?;
         require(ack == [2], "missing commit")
     }
