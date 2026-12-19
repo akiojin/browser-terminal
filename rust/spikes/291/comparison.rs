@@ -5,6 +5,10 @@ use super::*;
 #[path = "operator_test.rs"]
 mod operator_test;
 
+#[cfg(target_os = "macos")]
+#[path = "preflight_test.rs"]
+mod preflight_test;
+
 struct Lab {
     world: World,
     dir: PathBuf,
