@@ -24,7 +24,7 @@ pub fn counter() -> ! {
         }
         #[cfg(target_os = "macos")]
         if let Some(seat) = pressure {
-            if step < 7 && Path::new(&format!("load-{step}")).is_file() {
+            if step < 8 && Path::new(&format!("load-{step}")).is_file() {
                 if pressure::emit(&mut out, seat, step).is_err() {
                     break;
                 }

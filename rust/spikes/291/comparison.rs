@@ -700,6 +700,7 @@ fn comparison_away_memory_limits() {
         (8 * S, 1, 7),
         (8 * S, 2, 8),
         (8 * S, 3, 8),
+        (8 * S, S + 1, 8),
     ];
     for extract in ["host", "holder"] {
         for by_seat in [true, false] {
@@ -713,8 +714,10 @@ fn comparison_away_memory_limits() {
             assert!(identity(&before[0]["host"]).kill());
             host.child.wait().unwrap();
             assert!(lab.world.who().is_none());
-            for (step, &(kept, lost, last)) in
-                stages.iter().take(if by_seat { 3 } else { 7 }).enumerate()
+            for (step, &(kept, lost, last)) in stages
+                .iter()
+                .take(if by_seat { 3 } else { stages.len() })
+                .enumerate()
             {
                 fs::write(lab.dir.join(format!("load-{step}")), []).unwrap();
                 wait_for(
@@ -737,7 +740,14 @@ fn comparison_away_memory_limits() {
                         json!([0, lost])
                     }
                 );
-                assert_eq!(p["oldest_correct"], true);
+                if step == 7 {
+                    // No further sample bytes on seat 0. It must be
+                    // possible to report the loss before any next write.
+                    assert_eq!(p["notice"], json!([0, S + 1]));
+                    assert_eq!(p["seats"][0], 0);
+                } else {
+                    assert_eq!(p["oldest_correct"], true);
+                }
                 assert_eq!(p["seats"][0], (kept + lost).min(S + 1) - lost);
                 assert_eq!(
                     p["seats"][last].as_u64(),
@@ -746,6 +756,7 @@ fn comparison_away_memory_limits() {
                         4 => S,
                         5 => 1,
                         6 => 2,
+                        7 => S,
                         _ => kept,
                     })
                 );

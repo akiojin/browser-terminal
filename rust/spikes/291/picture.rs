@@ -588,6 +588,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_seat_notifies_once_with_no_payload_and_then_accepts_live_output() {
+        for on_holder in [false, true] {
+            let id = Uuid::new_v4();
+            let birth = *id.as_bytes();
+            let dir = env::temp_dir().join(format!("bt291-{id}"));
+            fs::create_dir(&dir).unwrap();
+            record(&dir.join("probe-images"), &input().0).unwrap();
+            let mut capture = Capture::open(&dir, birth, on_holder).unwrap();
+            capture.bytes(b"~gone");
+            capture.backlog.evict_prefix(birth, 5).unwrap();
+            let capture = Mutex::new(capture);
+            let mut receiver = Receiver::default();
+            let mut ahead = None;
+            let row = json!({"seats":[{"birth":id}]});
+            let (mut host, mut holder) = os::Link::pair().unwrap();
+            let mut exchange = || {
+                thread::scope(|scope| {
+                    let send = scope.spawn(|| transfer(&mut holder, &capture, &mut ahead));
+                    let receipt = receiver.receive(&mut host, &dir, &row, on_holder).unwrap();
+                    send.join().unwrap().unwrap();
+                    receipt
+                })
+            };
+            let first = exchange();
+            assert_eq!(first["gap"], json!([0, 5]));
+            assert_eq!(first["lost"], 5);
+            assert_eq!(first["raw_safe"], 5);
+            assert_eq!(first["raw_transferred"], 0);
+            assert_eq!(first["cooked_transferred"], 0);
+            assert!(first["input_hold"].is_string());
+            assert_eq!(first["notices"], 1);
+            let notice: Value = read(&dir.join("loss-0.json")).unwrap();
+            assert_eq!(notice["birth"], row["seats"][0]["birth"]);
+            assert_eq!(notice["gap"], first["gap"]);
+            assert_eq!(notice["unit"], if on_holder { "converted" } else { "raw" });
+            assert_eq!(exchange()["notices"], 1);
+            capture.lock().unwrap().bytes(b"live");
+            let end = exchange();
+            assert_eq!(end["digest"], format!("{:x}", Sha256::digest(b"live")));
+            assert_eq!(end["notices"], 1);
+            assert_eq!(end["input_hold"], first["input_hold"]);
+            assert_eq!(end["raw_safe"], 9);
+            assert_eq!(capture.lock().unwrap().backlog.pending(birth), 0);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn invalid_loss_does_not_publish_a_notice_or_advance_the_backlog() {
         let id = Uuid::new_v4();
         let birth = *id.as_bytes();
