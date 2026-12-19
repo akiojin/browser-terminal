@@ -1,4 +1,4 @@
-# #291 第2〜9段　保持プロセスと画像の抽出場所の比較
+# #291 第2〜10段　保持プロセスと画像の抽出場所の比較
 
 [比較結果と未測定の条件](COMPARISON.md) に、両構成・両抽出場所の数値と根拠をまとめた。以下は各段の手順と測定時点での記録。
 
@@ -7,6 +7,8 @@
 第8段は #301 マージ後の `907baea` から開始した。共通設計を決める前に、[合計上限での障害と欠落通知](COMPARISON.md#領域上限での所有者と台帳の障害) を調べた。席ごとの予約案では最古の席が応答しない場合と台帳担当を失った場合に新しい出力が欠落した。古い未保存分から手放す条件が残る。
 
 第9段は #302 マージ後の `82e10cd` から開始した。macOS で [共有メモリを使う案](COMPARISON.md#共有メモリでの比較) を同じ 10 席で比較した。出力を 1 席 8 MiB の 1 回に限定し、共通設計の判断材料を集める。通常版の保持は無効のまま。
+
+第10段は #303 マージ後の `4fe4138` から開始した。[実機での操作を待つ準備](WINDOWS.md#第10段の操作待ちと停止点) と [両方式の比較](COMPARISON.md#領域上限の二方式と障害の影響) を行った。実機を使う操作は未実施。第9段の共有メモリを使った書込中断では、全席で欠落を確定できなくなることを再現した。
 
 [確定仕様](https://github.com/akiojin/browser-terminal/tree/2f19dc42166c334f07580ca965f534b6b92d699e/specs) の BT-001 FR-14〜17、BT-008 FR-17〜18 を検証する。起点は #295 のマージ後の `d02271f`。条件を満たした経路で自動有効化する方針は確定済み。画像の抽出場所の比較（FR-17）と Windows 実機の 6 項目（FR-18）を終えてから共通設計を決め、提供可否は OS ごとに別途判定する。
 
@@ -43,6 +45,17 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison:: -- 
 ```sh
 cargo test --locked --features supervisor-lab --test update_e2e comparison_shared_ -- --include-ignored --nocapture --test-threads=2
 ```
+
+第10段は次の 2 本。1 本目の自動試験は両 OS の比較 CI に含む。手動試験は除外する。2 本目は macOS 向けで、人の操作は不要。試験時間を考慮して手元で明示実行する。既存の比較 CI の対象は減らさない。
+
+```sh
+cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test:: -- --test-threads=1 --nocapture
+cargo test --locked --features supervisor-lab --test update_e2e comparison_interrupted_publication -- --ignored --nocapture
+```
+
+手元の macOS 27.2.1 arm64 で 1 本目の 4 試験が通過した。引数なしの固定入口で専用の起動計画を読み、2 席の連番を採った。本体強制終了前、本体不在中 2 回、後継の再接続後の同一性と連番を両構成で確認した。パイプの判定はエラー番号の分類だけ。実際の同一ログオン接続の試験は Windows 専用である。最終保存の試験では、両構成で一時 index の作成後、置換前に本体を強制終了し、全終了要求を読んだ保持側とシェル・子が終了した。要求は試験用の PID と生成時刻だけを持つ。製品での領域の世代と起動番号の照合、一部回収後の本体消失、記録・保存・回収失敗の区別は残る。
+
+追加の公開記録は `BT291_ENTRY`、`BT291_WATCH`、`BT291_SAVE`、`BT291_PREPARED`、`BT291_WINDOW`、`BT291_OPERATOR`、`BT291_PIPE`、`BT291_CUT` の観測値に限る。パイプの試行 ID は秘密の接続キーと別に生成する。試験ディレクトリ自体、設定ファイルや生ログは公開しない。
 
 小さい画像の到達試験は両 OS、大きい画像の到達試験は Windows で上のコマンドに含まれる。Windows では実際の受信量を使った保持試験も実行する。macOS で同じ対照を採る場合は次も実行する。
 
@@ -178,7 +191,7 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison_launc
 
 ### macOS の終了試験
 
-- `comparison_quit_survives_loss_before_final_save` は最終保存を始める `coordinator.shutdown()` の直前で待機させ、Quit の要求に本体の PID と生成時刻が記録済みであることを確認する。本体を強制終了した後で保持側に初めて要求を読ませた。両構成で 2 席の EOF、子とシェルの終了、保持側の回収完了記録を確認した。試験領域での順序の確認に限る。領域の世代と対象の起動番号を持つ製品の終了要求、保存中・一部回収後の強制終了、保存失敗など BT-005 AC-14 の残りは未検証。
+- `comparison_quit_survives_loss_before_final_save` は最終保存を始める `coordinator.shutdown()` の直前で待機させ、Quit の要求に本体の PID と生成時刻が記録済みであることを確認する。本体を強制終了した後で保持側に初めて要求を読ませた。両構成で 2 席の EOF、子とシェルの終了、保持側の回収完了記録を確認した。試験領域での順序の確認に限る。領域の世代と対象の起動番号を持つ製品の終了要求、一部回収後の強制終了、保存失敗など BT-005 AC-14 の残りは未検証。保存中の強制終了は [第10段の別試験](WINDOWS.md#4b最終保存中の本体消失) で扱った。
 - 一時 LaunchAgent の試験も別に実行した。以下は `BT291_TRACE` と `BT291_AWAY` の抜粋。旧本体のプロセスグループを強制終了し、後継を起動する前に 2 回採取した。再接続後の保持側、シェル、子の PID と生成時刻、PTY 起動番号は変わらず、連番の飛び・重複は 0。一時登録の解除も確認した。
 
 | 保持単位 | 旧本体のグループ | 保持側のグループ | 不在中の連番（席 1・席 2） | 後継の PID |
