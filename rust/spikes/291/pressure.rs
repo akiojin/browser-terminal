@@ -14,6 +14,7 @@ pub fn emit(out: &mut impl Write, seat: usize, step: usize) -> io::Result<()> {
         (1 | 2, 0) | (4, 7) | (5 | 6, 8) => 1,
         (3, 1..=6) => SEAT,
         (3, 7) => SEAT - 1,
+        (7, 8) => SEAT - 2,
         _ => return Ok(()),
     };
     let mut bytes = vec![b'x'; size];
@@ -44,13 +45,21 @@ impl Area {
         let seats: Vec<_> = self.seats.iter().map(|id| m.pending(*id)).collect();
         let lost: u64 = self.seats.iter().map(|id| m.lost(*id)).sum();
         let gap = m.read(first, 0, 0).err().map(|g| [g.from, g.to]);
-        let oldest = m.read(first, lost, 1).ok();
-        let correct = b"ABCD"
-            .get(lost as usize)
-            .is_some_and(|b| oldest.as_deref() == Some(&[*b]));
+        let notice = m
+            .loss(first, 0)
+            .ok()
+            .flatten()
+            .map(|loss| [loss.from, loss.resume]);
+        // Once the first queue is empty there is no marker to check.
+        let correct = (seats[0] != 0).then(|| {
+            let oldest = m.read(first, lost, 1).ok();
+            b"ABCD"
+                .get(lost as usize)
+                .is_some_and(|b| oldest.as_deref() == Some(&[*b]))
+        });
         Some(
             json!({"read":self.read,"pending":seats.iter().sum::<usize>(),"seats":seats,
-            "lost":lost,"gap":gap,"oldest_correct":correct}),
+            "lost":lost,"gap":gap,"notice":notice,"oldest_correct":correct}),
         )
     }
 }

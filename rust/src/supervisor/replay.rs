@@ -157,7 +157,7 @@ impl Memory {
     /// Fault injection in the comparison: drop from the oldest side
     /// using exactly the same path as area pressure.
     pub fn evict_prefix(&mut self, seat: Birth, count: usize) -> io::Result<()> {
-        if count == 0 || count >= self.pending(seat) {
+        if count == 0 || count > self.pending(seat) {
             return Err(invalid());
         }
         self.remove(seat, count, true);
@@ -552,6 +552,56 @@ mod tests {
             assert!(m.accept(id, Some(fresh), data.len() as u64));
             assert_eq!(m.read(id, data.len() as u64, 10).unwrap(), b"x");
             assert_eq!(m.loss(id, data.len() as u64).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn quiet_seat_can_report_total_eviction_before_another_byte_arrives() {
+        let (quiet, busy) = ([1; 16], [2; 16]);
+        let mut m = Memory::with_limits(8, 8);
+        m.push(quiet, b"old");
+        assert!(m.release(quiet, 3));
+        m.push(quiet, "A彩".as_bytes());
+        m.push(busy, b"12345678");
+        assert_eq!(m.pending(quiet), 0);
+        let loss = Loss {
+            from: 3,
+            evicted_to: 7,
+            resume: 7,
+        };
+        assert_eq!(m.loss(quiet, 3).unwrap(), Some(loss));
+        assert!(m.read(quiet, loss.resume, 8).unwrap().is_empty());
+        assert!(m.accept(quiet, Some(loss), 7));
+        assert_eq!(m.loss(quiet, 7).unwrap(), None);
+        m.push(quiet, b"live");
+        assert_eq!(m.read(quiet, 7, 8).unwrap(), b"live");
+        assert_eq!(m.read(busy, 4, 8).unwrap(), b"5678");
+    }
+
+    #[test]
+    fn quiet_seat_does_not_certify_incomplete_utf8_or_escapes() {
+        let (quiet, busy) = ([1; 16], [2; 16]);
+        for (head, rest) in [
+            (&"彩".as_bytes()[..1], &"彩".as_bytes()[1..]),
+            (&"🍵".as_bytes()[..3], &"🍵".as_bytes()[3..]),
+            (b"\x1b[38;5;", b"45m"),
+            (b"\x1b]0;abc", b"\x1b\\"),
+        ] {
+            let mut m = Memory::with_limits(8, 8);
+            m.push(quiet, head);
+            m.push(busy, b"12345678");
+            assert_eq!(m.pending(quiet), 0);
+            assert_eq!(
+                m.loss(quiet, 0).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            m.push(quiet, rest);
+            let through = (head.len() + rest.len()) as u64;
+            let loss = m.loss(quiet, 0).unwrap().unwrap();
+            assert_eq!(loss.evicted_to, head.len() as u64);
+            assert_eq!(loss.resume, through);
+            assert!(m.accept(quiet, Some(loss), through));
+            assert_eq!(m.pending(quiet), 0);
         }
     }
 

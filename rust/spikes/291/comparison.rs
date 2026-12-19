@@ -700,6 +700,7 @@ fn comparison_away_memory_limits() {
         (8 * S, 1, 7),
         (8 * S, 2, 8),
         (8 * S, 3, 8),
+        (8 * S, S + 1, 8),
     ];
     for extract in ["host", "holder"] {
         for by_seat in [true, false] {
@@ -713,8 +714,10 @@ fn comparison_away_memory_limits() {
             assert!(identity(&before[0]["host"]).kill());
             host.child.wait().unwrap();
             assert!(lab.world.who().is_none());
-            for (step, &(kept, lost, last)) in
-                stages.iter().take(if by_seat { 3 } else { 7 }).enumerate()
+            for (step, &(kept, lost, last)) in stages
+                .iter()
+                .take(if by_seat { 3 } else { stages.len() })
+                .enumerate()
             {
                 fs::write(lab.dir.join(format!("load-{step}")), []).unwrap();
                 wait_for(
@@ -737,7 +740,15 @@ fn comparison_away_memory_limits() {
                         json!([0, lost])
                     }
                 );
-                assert_eq!(p["oldest_correct"], true);
+                if step == 7 {
+                    // No further sample bytes on seat 0. It must be
+                    // possible to report the loss before any next write.
+                    assert_eq!(p["notice"], json!([0, S + 1]));
+                    assert_eq!(p["seats"][0], 0);
+                    assert!(p["oldest_correct"].is_null());
+                } else {
+                    assert_eq!(p["oldest_correct"], true);
+                }
                 assert_eq!(p["seats"][0], (kept + lost).min(S + 1) - lost);
                 assert_eq!(
                     p["seats"][last].as_u64(),
@@ -746,6 +757,7 @@ fn comparison_away_memory_limits() {
                         4 => S,
                         5 => 1,
                         6 => 2,
+                        7 => S,
                         _ => kept,
                     })
                 );
@@ -873,16 +885,30 @@ fn comparison_large_image_wire() {
     ] {
         for by_seat in [true, false] {
             for extract in ["host", "holder"] {
-                large_wire(fault, text, by_seat, extract);
+                large_wire(fault, text, by_seat, extract, false);
             }
         }
     }
 }
 
-fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
+// One actual restart per placement and layout. Compare five cuts on the
+// same renderer sample, so a change in ConPTY framing cannot bias a pair.
+#[test]
+fn comparison_renderer_cuts() {
+    for by_seat in [true, false] {
+        for extract in ["host", "holder"] {
+            large_wire("host", 0, by_seat, extract, true);
+        }
+    }
+}
+
+fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str, screen: bool) {
     let lab = Lab::new(by_seat, 2, extract);
     let mark = |s: &str| fs::write(lab.dir.join(s), []).unwrap();
     mark("probe-wire");
+    if screen {
+        mark("probe-screen");
+    }
     fs::write(lab.dir.join("probe-large"), text.to_string()).unwrap();
     let mut host = lab.launch();
     let pid = lab.world.wait_serving(OLD);
@@ -939,6 +965,11 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
         }
         let owner = lab.world.wait_serving(OLD);
         wait_for("completed extraction", Duration::from_secs(25), || {
+            assert!(
+                lab.read("disconnected-0.json").is_none(),
+                "image transport disconnected: {:?}",
+                lab.read("disconnected-0.json")
+            );
             lab.read("link-0.json").is_some_and(|r| {
                 r["host"]["pid"] == owner
                     && r["wire"]["complete"] == true
@@ -956,7 +987,27 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
                 &after[0]["host"]["pid"]
             }
         );
-        if cfg!(target_os = "macos") {
+        if screen {
+            assert_eq!(w["pixels"], true);
+            assert_eq!(w["references"], 3);
+            let report = &w["screen"];
+            for case in ["image", "reference", "csi", "utf8", "text"] {
+                let cut = &report[case];
+                assert_eq!(cut["measured"], true, "{case} {report}");
+                assert_eq!(cut["remaining"], 0);
+                assert_eq!(cut["last"], if extract == "host" { 2 } else { 3 });
+                assert!(cut["view_equal"].is_boolean());
+                assert!(cut["cursor_equal"].is_boolean());
+                assert!(cut["modes_equal"].is_boolean());
+                if cfg!(target_os = "macos") {
+                    assert_eq!(cut["view_equal"], true);
+                    assert_eq!(cut["cursor_equal"], true);
+                    assert_eq!(cut["modes_equal"], matches!(case, "image" | "reference"));
+                }
+            }
+            assert_eq!(report["utf8"]["skipped"], 2);
+            assert_eq!(report["text"]["skipped"], 0);
+        } else if cfg!(target_os = "macos") {
             assert_eq!(w["intact"], true);
         }
         if w["images_intact"] == true || w["intact"] == true {
@@ -967,7 +1018,12 @@ fn large_wire(fault: &str, text: usize, by_seat: bool, extract: &str) {
         final_sample = w.clone();
     }
     println!(
-        "BT291_LARGE {}",
+        "{} {}",
+        if screen {
+            "BT291_RENDER"
+        } else {
+            "BT291_LARGE"
+        },
         json!({"os":std::env::consts::OS,"by_seat":by_seat,"extract":extract,
         "fault":fault,"text":text,"before":p,"after":final_sample})
     );

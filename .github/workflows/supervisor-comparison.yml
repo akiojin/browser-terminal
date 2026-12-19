@@ -30,7 +30,6 @@ jobs:
         with:
           workspaces: rust
       - uses: actions/setup-node@v4
-        if: runner.os == 'macOS'
         with:
           node-version: 22
       - name: Check counter framing
@@ -42,8 +41,14 @@ jobs:
         run: >-
           cargo test --locked --features supervisor-lab --test update_e2e
           comparison::comparison_close_one_seat_during_output -- --exact --nocapture
+      - name: Compare cuts on the observed renderer output
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e
+          comparison::comparison_renderer_cuts -- --exact --nocapture
       - name: Compare disposable installs through the fixed entry
         working-directory: rust
         run: >-
           cargo test --locked --features supervisor-lab --test update_e2e
           comparison:: -- --test-threads=1 --nocapture --skip comparison_close_one_seat_during_output
+          --skip comparison_renderer_cuts
