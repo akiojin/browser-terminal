@@ -101,6 +101,8 @@ class Gate {
   #seat;
   #current;
   #ticket;
+  #terminal;
+  #initial=true;
   #pending=[];
   #reason='unverified-state';
   constructor(seat,current) {
@@ -109,10 +111,14 @@ class Gate {
   }
   get reason() { return this.#reason; }
   #allowed() {
-    const {authorized,...live}=this.#current();
-    return authorized===true && same(live,this.#seat);
+    try {
+      const {authorized,...live}=this.#current();
+      return authorized===true && same(live,this.#seat);
+    } catch { return false; }
   }
   hold(reason) {
+    this.#initial=false;
+    this.#terminal=null;
     this.#reason=reason || 'unverified-state';
     this.#ticket=null;
     this.#pending.length=0;
@@ -122,15 +128,33 @@ class Gate {
     check(this.#allowed(),'authority-changed');
     return this.#ticket=Symbol();
   }
-  sync(ticket,factory,record,proof) {
+  resume(factory,record,proof,start) {
+    if(!this.#initial) return false;
+    this.hold();
+    return this.#verify(factory,record,proof,start);
+  }
+  sync(ticket,factory,record,answer) {
     if(!ticket || ticket!==this.#ticket) return false;
     this.hold('restart-required');
-    if(!this.#allowed()) return false;
-    try { restore(factory,record,proof,this.#seat,record.start); }
-    catch { return false; }
-    if(!this.#allowed()) return false;
-    this.#reason=null;
-    return true;
+    if(answer?.ticket!==ticket) return false;
+    return this.#verify(factory,record,answer.witness,answer.start);
+  }
+  #verify(factory,record,proof,start) {
+    try {
+      check(this.#allowed(),'authority-changed');
+      const t=restore(factory,record,proof,this.#seat,start);
+      check(this.#allowed(),'authority-changed');
+      this.#terminal=t;
+      this.#reason=null;
+      return true;
+    } catch(e) { this.hold(e.message); return false; }
+  }
+  replay(at,bytes) {
+    if(this.#reason) return false;
+    try {
+      check(this.#allowed(),'authority-changed');
+      return this.#terminal.replay(at,bytes);
+    } catch(e) { this.hold(e.message); return false; }
   }
   enqueue(via,bytes) {
     if(!this.#allowed()) this.hold('authority-changed');
