@@ -200,12 +200,6 @@ impl Requester {
                 .transcript(&session)
                 .contains(&format!("ready {session}"))
         });
-        assert_eq!(world.exec_line(&session, "update").status, 200);
-        wait_for("the PTY to start the CLI", Duration::from_secs(15), || {
-            world
-                .transcript(&session)
-                .contains(&format!("requesting {session} "))
-        });
         let started = fs::read_to_string(lab.world.root.join("requester")).unwrap();
         let (id, pid) = started.split_once(' ').unwrap();
         assert_eq!(id, session);
@@ -214,17 +208,28 @@ impl Requester {
             pid,
             created: browser_terminal::update::process::created_at(pid).unwrap(),
         };
-        println!(
-            "BT291_REQUEST {}",
-            json!({"run":lab.run,"session":session,"shell":shell})
-        );
-        Self {
+        let requester = Self {
             world,
             host,
             outer,
             shell,
             session,
-        }
+        };
+        requester.witness(lab, "before");
+        assert_eq!(
+            requester
+                .world
+                .exec_line(&requester.session, "update")
+                .status,
+            200
+        );
+        wait_for("the PTY to start the CLI", Duration::from_secs(15), || {
+            requester
+                .world
+                .transcript(&requester.session)
+                .contains(&format!("requesting {} {}", requester.session, shell.pid))
+        });
+        requester
     }
 
     fn check_alive(&self) {
@@ -235,7 +240,16 @@ impl Requester {
         assert!(tabs[0].0 == self.session && tabs[0].2);
     }
 
-    fn finish(mut self, normal: bool) {
+    fn witness(&self, lab: &Lab, phase: &str) {
+        self.check_alive();
+        println!(
+            "BT291_REQUEST {}",
+            json!({"run":lab.run,"phase":phase,"session":self.session,
+            "outer":self.outer,"shell":self.shell,"answered":phase=="after"})
+        );
+    }
+
+    fn finish(mut self, lab: &Lab, normal: bool) {
         wait_for(
             "the requester to observe CLI exit",
             Duration::from_secs(45),
@@ -263,9 +277,12 @@ impl Requester {
             Duration::from_secs(10),
             || self.world.transcript(&self.session).contains(&answer),
         );
-        self.check_alive();
+        self.witness(lab, "after");
         self.world.pick("quit");
         assert_eq!(self.host.exit_code(Duration::from_secs(20)), Some(0));
+        wait_for("requester cleanup", Duration::from_secs(10), || {
+            !self.outer.is_running() && !self.shell.is_running()
+        });
     }
 }
 
@@ -320,7 +337,7 @@ fn exercise(lab: &Lab, route: &str, end: &str) {
     // Discard any sample in flight when the predecessor exited. Neither
     // the committed candidate nor a fresh fixed entry has reconnected.
     if let Some(outer) = &requester {
-        outer.check_alive();
+        outer.witness(lab, "away");
     }
     let boundary = next_sample(lab, &initial);
     let first = next_sample(lab, &boundary);
@@ -362,7 +379,7 @@ fn exercise(lab: &Lab, route: &str, end: &str) {
         w.wait_headline("updated to 0.5.1");
     }
     if let Some(requester) = requester {
-        requester.finish(normal);
+        requester.finish(lab, normal);
     }
     w.pick("quit");
     assert_quit(lab, &after);
