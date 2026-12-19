@@ -46,6 +46,30 @@ const PROBE: &str = "--comparison-capabilities";
 static ACTIVE: OnceLock<PathBuf> = OnceLock::new();
 static START: OnceLock<Value> = OnceLock::new();
 
+#[cfg(test)]
+#[test]
+fn login_fixture_requires_matching_install_config_and_plan() {
+    let run = Uuid::new_v4();
+    let root = env::temp_dir().join(format!("bt 更新 e2e-login-{run}"));
+    let install = root.join("install");
+    let area = root.join("config dir");
+    let dir = area.join(run.to_string());
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&install).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    assert!(login_fixture(&install).is_err());
+    fs::write(area.join("config.toml"), []).unwrap();
+    fs::write(dir.join("operator"), []).unwrap();
+    let plan = |id| record(&dir.join("plan.json"),
+        &json!({"run":id, "seats":2, "by_seat":true, "images":"host"})).unwrap();
+    plan(Uuid::new_v4());
+    assert!(login_fixture(&install).is_err());
+    plan(run);
+    assert_eq!(login_fixture(&install).unwrap(), Some((run,area.join("config.toml"))));
+    assert_eq!(login_fixture(&env::temp_dir().join("other/install")).unwrap(),None);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
