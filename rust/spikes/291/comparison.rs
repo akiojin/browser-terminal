@@ -132,7 +132,7 @@ impl Drop for Lab {
         // SIGKILL leaves the Unix socket behind. Remove only this run's
         // private endpoints, without recursively deleting any directory.
         #[cfg(target_os = "macos")]
-        for i in 0..self.count() {
+        for i in (0..self.count()).chain([100]) {
             let path = PathBuf::from(format!("/tmp/bt291-{}-{i}", self.run));
             let _ = fs::remove_file(path.join("socket"));
             let _ = fs::remove_dir(path);

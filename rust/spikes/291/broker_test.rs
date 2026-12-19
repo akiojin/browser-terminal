@@ -29,7 +29,15 @@ fn measure(separate: bool, case: Case) {
     assert!(lab.dir.join("broker-ready").is_file());
     let stats = || lab.read("queue.json");
     let wait = |i: usize, n: u64| {
+        let start = std::time::Instant::now();
         wait_for("broker commit", Duration::from_secs(25), || {
+            assert!(
+                start.elapsed() < Duration::from_secs(22)
+                    && lab.read(&format!("failed-{i}.json")).is_none(),
+                "{case:?} {separate} {i} {n} {:?} {:?}",
+                stats(),
+                lab.read(&format!("error-broker-{i}.json"))
+            );
             stats().is_some_and(|v| v["read"][i] == n)
         });
         let r = stats().unwrap();
