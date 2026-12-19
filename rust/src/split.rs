@@ -1850,6 +1850,8 @@ impl Writer {
         let tmp = with_suffix(&self.index, ".tmp");
         let bak = with_suffix(&self.index, ".bak");
         write_private(&tmp, &[text.as_bytes()])?;
+        #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+        crate::supervisor::save_probe::before_index_swap(&tmp);
         if self.index.exists() {
             let _ = fs::rename(&self.index, &bak);
         }

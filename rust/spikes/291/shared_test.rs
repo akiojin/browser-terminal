@@ -9,6 +9,8 @@ enum Case {
     OwnerGone,
     ManagerGone,
     Concurrent,
+    AfterReserve,
+    MidWrite,
 }
 
 fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
@@ -16,6 +18,14 @@ fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
     let mark = |name: &str| fs::write(lab.dir.join(name), []).unwrap();
     mark("probe-pressure");
     mark("probe-shared");
+    let interrupt = matches!(case, Case::AfterReserve | Case::MidWrite);
+    if interrupt {
+        mark(if case == Case::AfterReserve {
+            "cut-reserved"
+        } else {
+            "cut-writing"
+        });
+    }
     if case == Case::Concurrent {
         mark("probe-concurrent");
     }
@@ -68,6 +78,10 @@ fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
         AREA
     );
     let at_limit = away_sample(&lab, 1);
+    if interrupt {
+        interrupt_writer(&lab, &before, &at_limit, case, extraction);
+        return;
+    }
     let mut frozen = (case == Case::Frozen).then(|| Frozen::stop(holder(0)));
     if matches!(case, Case::OwnerGone | Case::ManagerGone) {
         let i = if case == Case::OwnerGone { 0 } else { manager };
@@ -130,6 +144,7 @@ fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
         lab.read("scan.json").is_some()
     });
     let result = lab.read("scan.json").unwrap();
+    assert!(result["scan_us"].as_u64().unwrap() > 0);
     assert_eq!(result["holder"], before[observer]["holder"]);
     let rows = result["seats"].as_array().unwrap();
     assert_eq!(rows.len(), 10);
@@ -179,7 +194,7 @@ fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
         "extract":extraction,"read":9*BLOCK,"kept":kept,"notice":rows[0]["notice"],
         "lost_seat":0,"verified":8,"ninth_ms":ms,"frozen_at_completion":stayed_frozen,
         "continued":continued,"rescan":stayed_frozen,
-        "mapped_bytes":result["mapped_bytes"]})
+        "mapped_bytes":result["mapped_bytes"],"scan_us":result["scan_us"],"rss_at_limit":rss_at_limit(&at_limit)})
     );
     mark("quit");
     wait_for("shared holders and PTYs", Duration::from_secs(25), || {
@@ -210,4 +225,98 @@ fn comparison_shared_ring() {
 #[ignore = "second extraction placement for the ten-seat comparison"]
 fn comparison_shared_converted() {
     matrix("holder");
+}
+
+// Measure the existing ring's failure boundary. Never infer a missing
+// range from the driver's fault marker or report an empty loss list.
+fn interrupt_writer(lab: &Lab, before: &[Value], full: &[Value], case: Case, extraction: &str) {
+    let by_seat = lab.by_seat;
+    let writer = if by_seat { 8 } else { 0 };
+    let mark = |name: &str| fs::write(lab.dir.join(name), []).unwrap();
+    mark("load-8");
+    wait_for(
+        "ninth writer inside a ticket",
+        Duration::from_secs(15),
+        || {
+            lab.read("cut.json").is_some()
+                || lab
+                    .read(&format!("progress-{writer}.json"))
+                    .is_some_and(|v| v["counts"][8] == BLOCK)
+        },
+    );
+    let cut = lab.read("cut.json").expect("missing write boundary");
+    assert_eq!(cut["holder"], before[writer]["holder"]);
+    let start = cut["start"].as_u64().unwrap();
+    let len = cut["len"].as_u64().unwrap();
+    let written = cut["written"].as_u64().unwrap();
+    assert!(start >= AREA && len >= 2 && start + len <= AREA + BLOCK);
+    assert_eq!(
+        written,
+        if case == Case::AfterReserve {
+            0
+        } else {
+            len / 2
+        }
+    );
+    let holder = identity(&before[writer]["holder"]);
+    assert!(holder.kill());
+    wait_for(
+        "interrupted holder and children",
+        Duration::from_secs(15),
+        || stopped(&before[writer..=writer]),
+    );
+    let mut continued = 0;
+    if by_seat {
+        // An entire later block has to pass the limit after the death.
+        mark("load-9");
+        wait_for("tenth producer", Duration::from_secs(30), || {
+            lab.read("progress-9.json")
+                .is_some_and(|v| v["counts"][9] == BLOCK)
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        mark("sample-2");
+        for (i, prior) in full.iter().enumerate().filter(|(i, _)| *i != writer) {
+            let name = format!("away-2-{i}.json");
+            wait_for("surviving child", Duration::from_secs(5), || {
+                lab.read(&name).is_some()
+            });
+            check_progress(std::slice::from_ref(prior), &[lab.read(&name).unwrap()]);
+            continued += 1;
+        }
+        assert_eq!(continued, 9);
+        mark("scan");
+        wait_for("incomplete scan", Duration::from_secs(45), || {
+            lab.read("scan.json").is_some()
+        });
+        let report = lab.read("scan.json").unwrap();
+        assert_eq!(report["holder"], before[9]["holder"]);
+        assert_eq!(report["status"], "blocked");
+        assert!(report.get("seats").is_none());
+        assert_eq!(report["issued"], start + len + BLOCK);
+        assert_eq!(report["published"], start + BLOCK);
+        mark("quit");
+        wait_for("other holders", Duration::from_secs(25), || stopped(before));
+    } else {
+        assert!(stopped(before));
+        assert!(!lab.dir.join("scan.json").exists());
+    }
+    assert!(lab.world.who().is_none());
+    println!(
+        "BT291_CUT {}",
+        json!({"by_seat":by_seat,"case":format!("{case:?}"),"extract":extraction,
+        "continued":continued,"ticket":len,"written":written,"before_ticket":start-AREA,
+        "next_read":if by_seat {BLOCK} else {0},"scan":if by_seat {"blocked"} else {"gone"}})
+    );
+}
+
+#[test]
+#[ignore = "diagnostic replay of the stage-nine failure, both extraction placements"]
+fn comparison_interrupted_publication() {
+    for extraction in ["host", "holder"] {
+        for by_seat in [true, false] {
+            for case in [Case::AfterReserve, Case::MidWrite] {
+                compare_shared(by_seat, case, extraction);
+            }
+        }
+    }
 }

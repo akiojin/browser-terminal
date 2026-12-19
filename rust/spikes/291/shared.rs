@@ -60,7 +60,17 @@ impl Drop for Name {
     }
 }
 
-pub(super) struct Mapping(NonNull<Shared>);
+// Local fault injection only. Neither the cut nor the observer's markers
+// are available to the ring's accounting or written to shared memory.
+struct Cut {
+    dir: PathBuf,
+    middle: bool,
+}
+
+pub(super) struct Mapping {
+    region: NonNull<Shared>,
+    cut: Option<Cut>,
+}
 // SAFETY: all mapped fields are naturally aligned atomic integers. No
 // process has a mutable Rust reference or truncates a live mapping.
 unsafe impl Send for Mapping {}
@@ -92,15 +102,16 @@ impl Mapping {
         if p == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(
-            NonNull::new(p.cast()).ok_or_else(|| io::Error::other("null mapping"))?,
-        ))
+        Ok(Self {
+            region: NonNull::new(p.cast()).ok_or_else(|| io::Error::other("null mapping"))?,
+            cut: None,
+        })
     }
 
     fn ring(&self) -> &Shared {
         // SAFETY: the page-aligned, zero-initialized mapping covers Shared.
         // No pointer fields, invalid bit patterns or process-local locks.
-        unsafe { self.0.as_ref() }
+        unsafe { self.region.as_ref() }
     }
 
     pub(super) fn register(&self, i: usize, birth: Birth) -> io::Result<()> {
@@ -108,13 +119,31 @@ impl Mapping {
     }
 
     pub(super) fn push(&self, i: usize, bytes: &[u8]) -> io::Result<()> {
-        self.ring().push(i, bytes)
+        let ring = self.ring();
+        if let Some(cut) = self.cut.as_ref().filter(|_| i == 8 && bytes.len() >= 2) {
+            let ticket = ring.reserve(i, bytes.len())?;
+            let written = if cut.middle { bytes.len() / 2 } else { 0 };
+            ring.write_cells(&ticket, &bytes[..written]);
+            record(
+                &cut.dir.join("cut.json"),
+                &json!({"holder":ProcessId::current(),
+                "start":ticket.start,"len":ticket.len,"written":written}),
+            )?;
+            // The external driver kills this exact holder. A late driver
+            // must not mistake a completed write for a mid-write death.
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while Instant::now() < deadline && cut.dir.is_dir() && !cut.dir.join("abort").exists() {
+                thread::sleep(Duration::from_millis(20));
+            }
+            return Err(io::Error::other("interruption not delivered"));
+        }
+        ring.push(i, bytes)
     }
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: the last local owner drops the mapping exactly once.
-        unsafe { libc::munmap(self.0.as_ptr().cast(), SIZE) };
+        unsafe { libc::munmap(self.region.as_ptr().cast(), SIZE) };
     }
 }
 
@@ -193,14 +222,18 @@ impl<const N: usize> Ring<N> {
         Ok(Ticket { seat, start, len })
     }
 
-    fn publish(&self, ticket: Ticket, bytes: &[u8]) -> io::Result<()> {
-        require(ticket.len == bytes.len(), "wrong shared range")?;
+    fn write_cells(&self, ticket: &Ticket, bytes: &[u8]) {
         for (pos, &byte) in (ticket.start..).zip(bytes) {
             let tag = ((pos / N + 1) << 4) | ticket.seat;
             // A writer resuming after a wrap cannot replace a newer byte.
             // The new byte, owner and generation become visible together.
             self.data[pos % N].fetch_max(((tag as u16) << 8) | byte as u16, Relaxed);
         }
+    }
+
+    fn publish(&self, ticket: Ticket, bytes: &[u8]) -> io::Result<()> {
+        require(ticket.len == bytes.len(), "wrong shared range")?;
+        self.write_cells(&ticket, bytes);
         self.seats[ticket.seat]
             .published
             .fetch_add(ticket.len, Release);
@@ -303,7 +336,14 @@ impl Probe {
             wait(&open)?;
             None
         };
-        let mapping = Arc::new(Mapping::open(plan.run)?);
+        let mut mapping = Mapping::open(plan.run)?;
+        let middle = dir.join("cut-writing").is_file();
+        let interrupt = middle || dir.join("cut-reserved").is_file();
+        mapping.cut = interrupt.then(|| Cut {
+            dir: dir.to_path_buf(),
+            middle,
+        });
+        let mapping = Arc::new(mapping);
         let attached = |n| dir.join(format!("attached-{n}"));
         record(&attached(i), &ProcessId::current())?;
         let unlinked = dir.join("unlinked");
@@ -324,7 +364,7 @@ impl Probe {
             wait(&unlinked)?;
         }
         area.lock().unwrap().shared = Some(mapping.clone());
-        let scan = if !plan.by_seat || i == 8 {
+        let scan = if !plan.by_seat || i == (if interrupt { 9 } else { 8 }) {
             Some("scan")
         } else if i == 0 {
             Some("rescan")
@@ -355,13 +395,24 @@ impl Probe {
             self.last = Some(counts);
         }
         if let Some(scan) = self.scan.filter(|s| self.dir.join(s).is_file()) {
+            let start = Instant::now();
             let rows = match ring.snapshot() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && self.mapping.cut.is_some() => {
+                    record(
+                        &self.dir.join(format!("{scan}.json")),
+                        &json!({"holder":ProcessId::current(),"status":"blocked",
+                                "issued":ring.next.load(Acquire),"published":counts.iter().sum::<usize>()}),
+                    )?;
+                    self.scan = None;
+                    return Ok(());
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 other => other?,
             };
+            let elapsed = start.elapsed().as_micros();
             record(
                 &self.dir.join(format!("{scan}.json")),
-                &json!({"holder":ProcessId::current(),"mapped_bytes":SIZE,"seats":rows}),
+                &json!({"holder":ProcessId::current(),"mapped_bytes":SIZE,"seats":rows,"scan_us":elapsed}),
             )?;
             self.scan = None;
         }

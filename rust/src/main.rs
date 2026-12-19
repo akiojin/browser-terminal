@@ -114,6 +114,11 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    if std::env::args_os().len() == 1 {
+        args.config = comparison::login_config()
+            .map_err(|_| "invalid comparison login fixture".to_owned())?;
+    }
     Ok(args)
 }
 
@@ -236,7 +241,10 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
             tokio::select! {
                 _ = ctrl_c.recv() => {}
                 _ = ctrl_break.recv() => {}
-                _ = close.recv() => {}
+                _ = close.recv() => {
+                    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+                    comparison::window_closed();
+                }
                 _ = logoff.recv() => {}
                 _ = shutdown.recv() => {}
             }

@@ -166,3 +166,7 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // the product to adopt a seat before the rollout gates have been met.
 #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
 pub mod replay;
+
+#[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+#[path = "../spikes/291/save_probe.rs"]
+pub mod save_probe;
