@@ -495,6 +495,14 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         #[cfg(target_os = "macos")]
         let poll_quit = poll_quit && !before_save.is_file();
         if poll_quit && quit.is_file() {
+            if operator || dir.join("during-save").is_file() {
+                let writer: ProcessId = read(&quit)?;
+                record(
+                    &dir.join(format!("read-quit-{i}.json")),
+                    &json!({"holder":ProcessId::current(),"writer":writer,
+                            "writer_alive":writer.is_running()}),
+                )?;
+            }
             break "quit";
         }
         if dir.join("abort").exists() || !dir.exists() {

@@ -203,7 +203,9 @@ fn assert_quit(lab: &Lab, before: &[Value]) {
     );
     assert_eq!(lab.read("quit").as_ref(), Some(&before[0]["host"]));
     for (i, start) in before.iter().enumerate() {
-        let read = lab.read(&format!("read-quit-{i}.json")).expect("missing read witness");
+        let read = lab
+            .read(&format!("read-quit-{i}.json"))
+            .expect("missing read witness");
         assert_eq!(read["writer"], before[0]["host"]);
         assert_eq!(read["holder"], start["holder"]);
         assert!(read["writer_alive"].is_boolean());
@@ -325,6 +327,39 @@ fn comparison_loss_during_final_save() {
     }
 }
 
+fn window_result(event: bool, quit: bool, reads: &[Option<bool>], in_time: bool) -> &'static str {
+    if !event {
+        "no-close-event"
+    } else if !quit {
+        "no-quit"
+    } else if reads.contains(&Some(false)) {
+        "host-gone-at-read"
+    } else if reads.is_empty() || reads.contains(&None) {
+        "read-unconfirmed"
+    } else if !in_time {
+        "grace-incomplete"
+    } else {
+        "within-grace"
+    }
+}
+
+#[test]
+fn comparison_window_requires_live_reader_and_completion() {
+    let both = [Some(true); 2];
+    assert_eq!(window_result(false, true, &both, true), "no-close-event");
+    assert_eq!(window_result(true, false, &both, true), "no-quit");
+    assert_eq!(
+        window_result(true, true, &[None], false),
+        "read-unconfirmed"
+    );
+    assert_eq!(
+        window_result(true, true, &[Some(true), Some(false)], false),
+        "host-gone-at-read"
+    );
+    assert_eq!(window_result(true, true, &both, false), "grace-incomplete");
+    assert_eq!(window_result(true, true, &both, true), "within-grace");
+}
+
 #[cfg(windows)]
 mod manual {
     use super::*;
@@ -398,7 +433,38 @@ mod manual {
         observe(&lab, || {
             lab.read("window-closed").is_some() || !writer.is_running()
         });
-        assert_eq!(lab.read("window-closed").as_ref(), Some(&first[0]["host"]));
+        // Wait only to collect evidence. Late receipts cannot replace the
+        // dying writer's own record that the holders had already exited.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while (writer.is_running() || !stopped(&first)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let matches_writer = |name| lab.read(name).as_ref() == Some(&first[0]["host"]);
+        let reads: Vec<_> = (0..lab.count())
+            .map(|i| {
+                let row = lab.read(&format!("read-quit-{i}.json"))?;
+                (row["writer"] == first[0]["host"] && row["holder"] == first[i]["holder"])
+                    .then(|| row["writer_alive"].as_bool())
+                    .flatten()
+            })
+            .collect();
+        let drained: Vec<_> = (0..lab.count())
+            .map(|i| {
+                lab.read(&format!("ended-{i}.json"))
+                    .is_some_and(|r| r["drained"] == true && r["reason"] == "quit")
+            })
+            .collect();
+        let event = matches_writer("window-closed");
+        let quit = matches_writer("quit");
+        let in_time = matches_writer("grace-complete");
+        let status = window_result(event, quit, &reads, in_time);
+        println!(
+            "BT291_WINDOW {}",
+            json!({"run":lab.run,"writer":writer,"close_event":event,
+            "quit":quit,"alive_at_read":reads,"drained":drained,"grace_complete":in_time,
+            "writer_alive":writer.is_running(),"all_gone":stopped(&first),"status":status})
+        );
+        assert_eq!(status, "within-grace");
         assert_quit(&lab, &first);
         wait_for("host and launcher exit", Duration::from_secs(20), || {
             !writer.is_running() && entry.try_wait().unwrap().is_some()

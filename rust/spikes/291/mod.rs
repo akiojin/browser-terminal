@@ -100,6 +100,40 @@ pub fn window_closed() {
     }
 }
 
+// The OS can terminate the process at any point during CTRL_CLOSE_EVENT.
+// Only the closing host can prove that all holders finished in time.
+#[cfg(windows)]
+pub fn witness_window_exit() {
+    let Some(dir) = ACTIVE.get() else { return };
+    let writer = ProcessId::current();
+    if read::<ProcessId>(&dir.join("window-closed")).ok() != Some(writer)
+        || read::<ProcessId>(&dir.join("quit")).ok() != Some(writer)
+    {
+        return;
+    }
+    let Ok(plan) = Plan::load(dir) else { return };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for i in 0..plan.count() {
+        let Ok(result) = read::<spawn::RelayResult>(&dir.join(format!("result-{i}.json"))) else {
+            return;
+        };
+        let Some(holder) = result.started else { return };
+        while holder.is_running() {
+            if Instant::now() >= deadline || dir.join("abort").exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let Ok(end) = read::<Value>(&dir.join(format!("ended-{i}.json"))) else {
+            return;
+        };
+        if end["reason"] != "quit" || end["drained"] != true {
+            return;
+        }
+    }
+    let _ = record(&dir.join("grace-complete"), &writer);
+}
+
 #[cfg(test)]
 #[test]
 fn login_fixture_requires_matching_install_config_and_plan() {
