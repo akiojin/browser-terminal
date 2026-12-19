@@ -670,6 +670,10 @@ fn comparison_quit_survives_loss_before_final_save() {
 #[path = "picture_test.rs"]
 mod picture_test;
 
+#[cfg(target_os = "macos")]
+#[path = "reservations_test.rs"]
+mod reservations_test;
+
 fn away_sample(lab: &Lab, turn: usize) -> Vec<Value> {
     fs::write(lab.dir.join(format!("sample-{turn}")), []).unwrap();
     let mut out = Vec::new();
