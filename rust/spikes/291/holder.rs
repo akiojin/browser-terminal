@@ -18,6 +18,14 @@ pub fn counter() -> ! {
     #[cfg(target_os = "macos")]
     let blocks = pressure.is_some()
         && (Path::new("probe-reservations").is_file() || Path::new("probe-shared").is_file());
+    #[cfg(target_os = "macos")]
+    let steps = if !blocks {
+        8
+    } else if Path::new("cut-reserved").is_file() || Path::new("cut-writing").is_file() {
+        10
+    } else {
+        9
+    };
     for n in 1..=3600 {
         if probe_wire && Path::new("send-wire").is_file() {
             if wire::emit(&mut out).is_err() {
@@ -27,7 +35,7 @@ pub fn counter() -> ! {
         }
         #[cfg(target_os = "macos")]
         if let Some(seat) = pressure {
-            if step < (if blocks { 9 } else { 8 }) && Path::new(&format!("load-{step}")).is_file() {
+            if step < steps && Path::new(&format!("load-{step}")).is_file() {
                 if pressure::emit(&mut out, seat, step, blocks).is_err() {
                     break;
                 }
@@ -386,6 +394,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let serving = seats.clone();
     #[cfg(unix)]
     let operation = plan.run;
+    let measure_rss = plan.seats == 10;
     let plan = plan.clone();
     let root = dir.to_owned();
     let server = thread::spawn(move || {
@@ -458,9 +467,14 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         }
         if turn <= 2 && dir.join(format!("sample-{turn}")).is_file() {
             let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
+            let rss = if measure_rss {
+                Some(os::resources()?.0)
+            } else {
+                None
+            };
             record(
                 &dir.join(format!("away-{turn}-{i}.json")),
-                &json!({"holder":ProcessId::current(),"seats":rows}),
+                &json!({"holder":ProcessId::current(),"seats":rows,"rss":rss}),
             )?;
             turn += 1;
         }
