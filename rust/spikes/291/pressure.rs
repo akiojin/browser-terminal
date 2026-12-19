@@ -1,25 +1,34 @@
-//! One real PTY for the per-seat limit. Nine in a single holder to reach
-//! the area limit without any seat exceeding its own limit a second time.
+//! Marked output from real PTYs. The reservations probe also runs across
+//! separate holders, with the same load as its single-holder control.
 use super::*;
 use browser_terminal::supervisor::replay::{Birth, Decoder, Memory};
 use std::sync::{Arc, Mutex};
+
+#[path = "reservations.rs"]
+pub(super) mod reservations;
 
 const SEAT: usize = 8 * 1024 * 1024;
 
 // Only the bytes between '~' and '|' count. Neither marker occurs in the
 // shell banner, the counter records or the fixed printable payload.
-pub fn emit(out: &mut impl Write, seat: usize, step: usize) -> io::Result<()> {
-    let size = match (step, seat) {
-        (0, 0) => SEAT - 1,
-        (1 | 2, 0) | (4, 7) | (5 | 6, 8) => 1,
-        (3, 1..=6) => SEAT,
-        (3, 7) => SEAT - 1,
-        (7, 8) => SEAT - 2,
+pub fn emit(out: &mut impl Write, seat: usize, step: usize, blocks: bool) -> io::Result<()> {
+    let size = match (blocks, step, seat) {
+        (true, i, j) if i == j => SEAT,
+        (false, 0, 0) => SEAT - 1,
+        (false, 1 | 2, 0) | (false, 4, 7) | (false, 5 | 6, 8) => 1,
+        (false, 3, 1..=6) => SEAT,
+        (false, 3, 7) => SEAT - 1,
+        (false, 7, 8) => SEAT - 2,
         _ => return Ok(()),
     };
     let mut bytes = vec![b'x'; size];
     if step == 0 {
         bytes[..4].copy_from_slice(b"ABCD");
+        if blocks {
+            // No next byte in the measured stream: report the loss before
+            // a resume position can be certified.
+            bytes[SEAT - 7..].copy_from_slice(b"\x1b[38;5;");
+        }
     }
     out.write_all(b"~")?;
     out.write_all(&bytes)?;
@@ -31,6 +40,8 @@ pub fn emit(out: &mut impl Write, seat: usize, step: usize) -> io::Result<()> {
 pub struct Area {
     memory: Memory,
     seats: Vec<Birth>,
+    received: Vec<u64>,
+    credit: Option<bool>,
     read: u64,
     reported: u64,
 }
@@ -66,6 +77,7 @@ impl Area {
 
 pub struct Meter {
     birth: Birth,
+    slot: usize,
     area: Arc<Mutex<Area>>,
     inside: bool,
     raw: u64,
@@ -73,9 +85,13 @@ pub struct Meter {
 }
 impl Meter {
     pub fn new(area: &Arc<Mutex<Area>>, birth: Birth, on_holder: bool) -> Self {
-        area.lock().unwrap().seats.push(birth);
+        let mut state = area.lock().unwrap();
+        let slot = state.seats.len();
+        state.seats.push(birth);
+        state.received.push(0);
         Self {
             birth,
+            slot,
             area: area.clone(),
             inside: false,
             raw: 0,
@@ -101,7 +117,14 @@ impl Meter {
                     raw
                 };
                 let mut area = self.area.lock().unwrap();
-                area.memory.push(self.birth, payload);
+                if area.credit == Some(false) {
+                    area.memory
+                        .discard(self.birth, payload)
+                        .expect("no retained prefix without credit");
+                } else {
+                    area.memory.push(self.birth, payload);
+                }
+                area.received[self.slot] += raw.len() as u64;
                 area.read += raw.len() as u64;
                 self.raw += raw.len() as u64;
             }

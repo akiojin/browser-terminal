@@ -15,6 +15,8 @@ pub fn counter() -> ! {
         .and_then(|s| s.parse::<usize>().ok());
     #[cfg(target_os = "macos")]
     let mut step = 0;
+    #[cfg(target_os = "macos")]
+    let blocks = pressure.is_some() && Path::new("probe-reservations").is_file();
     for n in 1..=3600 {
         if probe_wire && Path::new("send-wire").is_file() {
             if wire::emit(&mut out).is_err() {
@@ -24,8 +26,8 @@ pub fn counter() -> ! {
         }
         #[cfg(target_os = "macos")]
         if let Some(seat) = pressure {
-            if step < 8 && Path::new(&format!("load-{step}")).is_file() {
-                if pressure::emit(&mut out, seat, step).is_err() {
+            if step < (if blocks { 9 } else { 8 }) && Path::new(&format!("load-{step}")).is_file() {
+                if pressure::emit(&mut out, seat, step, blocks).is_err() {
                     break;
                 }
                 step += 1;
@@ -349,6 +351,10 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         .join("probe-pressure")
         .is_file()
         .then(|| Arc::new(Mutex::new(pressure::Area::default())));
+    #[cfg(target_os = "macos")]
+    let mut budget = (plan.seats == 10).then(|| {
+        pressure::reservations::Probe::new(dir, i, plan.by_seat, pressure.as_ref().unwrap())
+    });
     let seats = (0..n)
         .map(|j| {
             Seat::start(
@@ -356,7 +362,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 plan.images == "holder",
                 i == 0 && j == 0,
                 #[cfg(target_os = "macos")]
-                pressure.as_ref().map(|area| (area, j)),
+                pressure.as_ref().map(|area| (area, i + j)),
             )
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -394,7 +400,9 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
             wire_ended = true;
         }
         #[cfg(target_os = "macos")]
-        if let Some(area) = &pressure {
+        if let Some(probe) = &mut budget {
+            probe.poll()?;
+        } else if let Some(area) = &pressure {
             let sample = area.lock().unwrap().sample();
             if let Some(sample) = sample {
                 record(&dir.join("pressure.json"), &sample)?;

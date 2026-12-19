@@ -1,8 +1,10 @@
-# #291 第2〜6段　保持プロセスと画像の抽出場所の比較
+# #291 第2〜8段　保持プロセスと画像の抽出場所の比較
 
 [比較結果と未測定の条件](COMPARISON.md) に、両構成・両抽出場所の数値と根拠をまとめた。以下は各段の手順と測定時点での記録。
 
 第7段の [復帰記録の検証と共通設計の案](RECOVERY.md)、[Windows 実機用の手順案と記録用紙](WINDOWS.md) は別にまとめた。Windows 実機 6 項目はすべて未測定。
+
+第8段は #301 マージ後の `907baea` から開始した。共通設計を決める前に、[合計上限での障害と欠落通知](COMPARISON.md#領域上限での所有者と台帳の障害) を調べた。席ごとの予約案では最古の席が応答しない場合と台帳担当を失った場合に新しい出力が欠落した。古い未保存分から手放す条件が残る。
 
 [確定仕様](https://github.com/akiojin/browser-terminal/tree/2f19dc42166c334f07580ca965f534b6b92d699e/specs) の BT-001 FR-14〜17、BT-008 FR-17〜18 を検証する。起点は #295 のマージ後の `d02271f`。条件を満たした経路で自動有効化する方針は確定済み。画像の抽出場所の比較（FR-17）と Windows 実機の 6 項目（FR-18）を終えてから共通設計を決め、提供可否は OS ごとに別途判定する。
 
@@ -16,7 +18,7 @@
 
 ## 再現
 
-macOS と Windows の画面比較では Node.js 22 以降で製品の `TermCore` を実行する。追加パッケージは不要。第6段の画面比較は両 OS で実行できる。最後の 2 行は macOS 用。
+macOS と Windows の画面比較では Node.js 22 以降で製品の `TermCore` を実行する。追加パッケージは不要。第6段の画面比較は両 OS で実行できる。最後の 3 行は macOS 用。
 
 ```sh
 cd rust
@@ -24,6 +26,7 @@ cargo test --locked --lib supervisor::replay
 cargo test --locked --features supervisor-lab --bin browser-terminal comparison::
 cargo test --locked --features supervisor-lab --test update_e2e comparison_renderer_cuts -- --nocapture
 cargo test --locked --features supervisor-lab --test update_e2e comparison_away_memory_limits -- --nocapture
+cargo test --locked --features supervisor-lab --test update_e2e comparison_area_reservations -- --nocapture
 cargo test --locked --features supervisor-lab --test update_e2e comparison::picture_test:: -- --test-threads=1 --nocapture
 ```
 
@@ -52,7 +55,7 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison_launc
 - 保持側は `holders/<SHA-256>/` に作る。既存の写しを上書きせず、ハッシュ、実行時の版、試験プロトコルを照合し、製品の短命な中継を使う。壊れた写しは拒否する。スロット A から B、C へ更新した後、A の実行ファイルを実際に入れ替える。
 - 一時設定ディレクトリ内の試験ごとの UUID 配下に観測対象の領域を作り、`pty-supervisor/` を最初の生成前に作る。通常のタブや store から独立した固定負荷で、#295 の保留検査はそのまま通す。一般のコマンド実行、外部からの入力、運用データの移行は提供しない。
 - 各 PTY は macOS で /bin/sh、Windows で PowerShell を起動し、その子が約 100 ms 間隔で PID と連番を出力する。保持側の実測値を本体が専用 IPC で継続的に読む。保持側 1 個につき 1 接続。macOS は本人だけのディレクトリと Unix ソケット、Windows はログオン SID の DACL とリモート接続拒否を設定した名前付きパイプを使う。相手 PID と生成時刻、領域、試験用の秘密値、版を照合する。本人が任意に実行できるプログラムに対する防御は保証しない。
-- `BT291_TRACE` は起動意図、中継、両側の起動記録と各席の観測値を出す。実行パスの公開表示は相対的な役割に置き換える。`BT291_AWAY` は本体の消失を確認してから後継を起動するまでに、保持側から独立に採った2回の標本。`BT291` は集計結果。試験ディレクトリには秘密値もあるため、公開するのはこの3種と比較の集計 `BT291_IMAGE`、`BT291_BACKLOG`、`BT291_LIMIT`、`BT291_QUIT`、`BT291_GAP`、`BT291_WIRE_OS`、`BT291_WIRE`、`BT291_LARGE`、`BT291_OBSERVED`、`BT291_RENDER` に限る。
+- `BT291_TRACE` は起動意図、中継、両側の起動記録と各席の観測値を出す。実行パスの公開表示は相対的な役割に置き換える。`BT291_AWAY` は本体の消失を確認してから後継を起動するまでに、保持側から独立に採った2回の標本。`BT291` は集計結果。試験ディレクトリには秘密値もあるため、公開するのはこの3種と比較の集計 `BT291_IMAGE`、`BT291_BACKLOG`、`BT291_LIMIT`、`BT291_QUIT`、`BT291_GAP`、`BT291_WIRE_OS`、`BT291_WIRE`、`BT291_LARGE`、`BT291_OBSERVED`、`BT291_RENDER`、`BT291_AREA` に限る。
 - 本体、保持側、シェル、連番プログラムを PID と生成時刻で追う。再接続では PTY の起動番号、子の同一性、連番の進行と飛び・重複を検査する。Quit は本体が最終保存前に残す要求を保持側が読み、シェルの終了と PTY の EOF を待つ。試験異常時の回収と時間切れは正常な Quit に数えない。
 - 画像の分離試験では実装の `Images::lift` に 256 KiB の合成 PNG 相当の OSC 1337 を与え、途中でデコーダーを捨てる。安全な先頭から分割して再生し、参照 1 個、同じ画像バイト列と直後のテキストを確認する。抽出場所を変えて画像キャッシュを保持した状態で採取する。この第2段の試験だけでは、変換途中のプロセス消失は評価できない。第3段の実 PTY 試験を下に示す。
 

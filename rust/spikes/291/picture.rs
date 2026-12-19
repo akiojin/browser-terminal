@@ -8,6 +8,29 @@ use std::sync::Mutex;
 const TEXT_LIMIT: usize = 9 * 1024 * 1024;
 const LIMIT: usize = 2 * 1024 * 1024 + TEXT_LIMIT;
 
+// A provisional message has no payload, no resume offset and no reply.
+// Its lower bound may increase while the same broken sequence is open.
+#[derive(Serialize, Deserialize)]
+enum Offer<T> {
+    Waiting {
+        published: Point,
+        evicted_to: u64,
+        proof: [u8; 32],
+    },
+    Data(T),
+}
+
+fn waiting_proof(point: &Point, end: u64, converted: bool) -> [u8; 32] {
+    point.proof(
+        end,
+        if converted {
+            b"waiting-converted"
+        } else {
+            b"waiting-raw"
+        },
+    )
+}
+
 /// Runs below the shell, on the PTY. Hold the second OSC open until the
 /// driver has observed the decoder and killed the intended process.
 pub fn emit(out: &mut impl Write) -> io::Result<()> {
@@ -329,19 +352,37 @@ pub fn transfer(
     capture: &Mutex<Capture>,
     ahead: &mut Option<ReadAhead>,
 ) -> io::Result<()> {
-    let snapshot = capture.lock().unwrap().snapshot(*ahead);
+    let state = capture.lock().unwrap();
+    let snapshot = state.snapshot(*ahead);
     let (mut packet, cooked, bytes) = match snapshot {
         // Keep polling the seats even when no safe byte has arrived yet.
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            return write_frame(s, &None::<Envelope>);
+            let converted = state.reader.is_some();
+            let from = if converted {
+                state.published.out
+            } else {
+                state.published.raw
+            };
+            let notice = state.backlog.notice(state.birth, from).ok_or(e)?;
+            let published = state.published.clone();
+            drop(state);
+            return write_frame(
+                s,
+                &Offer::<Envelope>::Waiting {
+                    proof: waiting_proof(&published, notice.evicted_to, converted),
+                    published,
+                    evicted_to: notice.evicted_to,
+                },
+            );
         }
         other => other?,
     };
+    drop(state);
     packet.proof = match packet.loss {
         Some(loss) => packet.published.loss_proof(loss, &bytes),
         None => packet.published.proof(packet.from, &bytes),
     };
-    write_frame(s, &packet)?;
+    write_frame(s, &Offer::Data(&packet))?;
     if packet.cache.is_some() {
         write_frame(s, &cooked)?;
     }
@@ -394,6 +435,7 @@ pub struct Receiver {
     cooked_transferred: usize,
     exact: Option<bool>,
     losses: Vec<Loss>,
+    waiting: Option<([u8; 32], u64)>,
 }
 impl Receiver {
     pub fn receive(
@@ -403,10 +445,46 @@ impl Receiver {
         row: &Value,
         on_holder: bool,
     ) -> io::Result<Value> {
-        let Some(mut env) = frame::<Option<Envelope>>(s)? else {
-            return Ok(
-                json!({"phase":"waiting","input_hold":"waiting for a safe boundary after output loss"}),
-            );
+        let birth: Uuid = serde_json::from_value(row["seats"][0]["birth"].clone())?;
+        let unit = if on_holder { "converted" } else { "raw" };
+        let mut env = match frame::<Offer<Envelope>>(s)? {
+            Offer::Waiting {
+                published,
+                evicted_to,
+                proof,
+            } => {
+                published.verify(*birth.as_bytes())?;
+                let from = if on_holder {
+                    published.out
+                } else {
+                    published.raw
+                };
+                let witness = published.witness();
+                require(
+                    from < evicted_to
+                        && evicted_to <= LIMIT as u64
+                        && self
+                            .previous
+                            .as_ref()
+                            .is_none_or(|p| p.witness() == witness)
+                        && self
+                            .waiting
+                            .is_none_or(|(w, end)| w == witness && end <= evicted_to)
+                        && proof == waiting_proof(&published, evicted_to, on_holder),
+                    "inconsistent pending loss",
+                )?;
+                let mut event = json!({"birth":birth, "unit":unit, "provisional":true,
+                    "gap":[from,evicted_to],"lost":evicted_to-from});
+                if self.waiting != Some((witness, evicted_to)) {
+                    record(&dir.join("loss-0.json"), &event)?;
+                    self.waiting = Some((witness, evicted_to));
+                }
+                event["phase"] = json!("waiting");
+                event["notices"] = json!(self.losses.len() + 1);
+                event["input_hold"] = json!("waiting for a safe boundary after output loss");
+                return Ok(event);
+            }
+            Offer::Data(env) => env,
         };
         if dir.join("bad-position").is_file() {
             // Fault injection at the receive boundary, never in the holder.
@@ -414,8 +492,14 @@ impl Receiver {
         }
         let guide: Guide = read(&dir.join("probe-images"))?;
         let cut = dir.join("probe-cut").is_file();
-        let birth: Uuid = serde_json::from_value(row["seats"][0]["birth"].clone())?;
         env.published.verify(*birth.as_bytes())?;
+        if let Some((witness, end)) = self.waiting {
+            require(
+                env.published.witness() == witness
+                    && env.loss.is_some_and(|gap| gap.evicted_to >= end),
+                "pending loss disappeared",
+            )?;
+        }
         require(
             env.size <= LIMIT
                 && guide.end <= LIMIT
@@ -492,13 +576,14 @@ impl Receiver {
                     loss,
                 )?);
             }
-            // Announce once, before import and before any release. The lab
-            // records positions only, never a fragment of terminal data.
+            // Complete the same notice before import and before any release.
+            // The lab records positions only, never terminal data.
             record(
                 &dir.join("loss-0.json"),
-                &json!({"birth":birth,"unit":if on_holder {"converted"}else{"raw"},
+                &json!({"birth":birth,"unit":unit,"provisional":false,
                 "gap":[loss.from,loss.resume],"lost":loss.resume-loss.from}),
             )?;
+            self.waiting = None;
             self.losses.push(loss);
         }
         let (next, cache) = if let Some(reader) = &mut self.reader {
@@ -659,7 +744,7 @@ mod tests {
                 _ => unreachable!(),
             }
             let (mut host, mut holder) = os::Link::pair().unwrap();
-            write_frame(&mut holder, &packet).unwrap();
+            write_frame(&mut holder, &Offer::Data(&packet)).unwrap();
             holder.write_all(&bytes).unwrap();
             let mut receiver = Receiver::default();
             assert!(receiver.receive(&mut host, &dir, &row, false).is_err());
@@ -669,6 +754,105 @@ mod tests {
             assert!(!dir.join("loss-0.json").exists(), "{corrupt}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_wait_cannot_replace_or_retract_a_reported_gap() {
+        let id = Uuid::new_v4();
+        let dir = env::temp_dir().join(format!("bt291-{id}"));
+        fs::create_dir(&dir).unwrap();
+        record(&dir.join("probe-images"), &input().0).unwrap();
+        let row = json!({"seats":[{"birth":id}]});
+        let capture = Capture::open(&dir, *id.as_bytes(), false).unwrap();
+        let published = &capture.published;
+        let mut receiver = Receiver::default();
+        let mut send = |offer: Offer<Envelope>| {
+            let (mut host, mut holder) = os::Link::pair().unwrap();
+            write_frame(&mut holder, &offer).unwrap();
+            holder.shutdown(std::net::Shutdown::Write).unwrap();
+            let r = receiver.receive(&mut host, &dir, &row, false);
+            drop(host);
+            assert_eq!(holder.read(&mut [0]).unwrap(), 0);
+            r
+        };
+        let wait = |end, converted| Offer::Waiting {
+            published: published.clone(),
+            evicted_to: end,
+            proof: waiting_proof(published, end, converted),
+        };
+        assert!(send(wait(0, false)).is_err());
+        assert!(send(wait(5, true)).is_err());
+        assert!(!dir.join("loss-0.json").exists());
+        send(wait(5, false)).unwrap();
+        let record = fs::read(dir.join("loss-0.json")).unwrap();
+        assert!(send(wait(4, false)).is_err());
+        let (mut clean, _, _) = capture.snapshot(None).unwrap();
+        clean.proof = published.proof(0, &[]);
+        assert!(send(Offer::Data(clean)).is_err());
+        assert_eq!(fs::read(dir.join("loss-0.json")).unwrap(), record);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn waiting_reports_and_extends_one_gap_without_acknowledging_it() {
+        for on_holder in [false, true] {
+            let id = Uuid::new_v4();
+            let birth = *id.as_bytes();
+            let dir = env::temp_dir().join(format!("bt291-{id}"));
+            fs::create_dir(&dir).unwrap();
+            record(&dir.join("probe-images"), &input().0).unwrap();
+            let mut capture = Capture::open(&dir, birth, on_holder).unwrap();
+            capture.bytes(b"~\x1b[38;5;");
+            capture.backlog.evict_prefix(birth, 5).unwrap();
+            let capture = Mutex::new(capture);
+            let mut receiver = Receiver::default();
+            let mut ahead = None;
+            let row = json!({"seats":[{"birth":id}]});
+            let (mut host, mut holder) = os::Link::pair().unwrap();
+            let mut exchange = || {
+                thread::scope(|scope| {
+                    let send = scope.spawn(|| transfer(&mut holder, &capture, &mut ahead));
+                    let r = receiver.receive(&mut host, &dir, &row, on_holder).unwrap();
+                    send.join().unwrap().unwrap();
+                    r
+                })
+            };
+            for end in [5, 5, 6] {
+                if end == 6 {
+                    capture
+                        .lock()
+                        .unwrap()
+                        .backlog
+                        .evict_prefix(birth, 1)
+                        .unwrap();
+                }
+                let r = exchange();
+                assert_eq!(r["phase"], "waiting");
+                assert_eq!(r["gap"], json!([0, end]));
+                assert_eq!(r["lost"], end);
+                assert_eq!(r["notices"], 1);
+                assert!(r["input_hold"].is_string());
+                let event: Value = read(&dir.join("loss-0.json")).unwrap();
+                assert_eq!(event["gap"], r["gap"]);
+                assert_eq!(event["provisional"], true);
+                assert_eq!(event["unit"], if on_holder { "converted" } else { "raw" });
+                let c = capture.lock().unwrap();
+                assert_eq!(c.published.raw, 0);
+                assert_eq!(c.backlog.pending(birth), 8 - end);
+            }
+            capture.lock().unwrap().bytes(b"45mok");
+            let recovered = exchange();
+            assert_eq!(recovered["gap"], json!([0, 11]));
+            assert_eq!(recovered["skipped"], 5);
+            assert_eq!(recovered["notices"], 1);
+            assert_eq!(recovered["digest"], format!("{:x}", Sha256::digest(b"ok")));
+            assert!(recovered["input_hold"].is_string());
+            let event: Value = read(&dir.join("loss-0.json")).unwrap();
+            assert_eq!(event["provisional"], false);
+            assert_eq!(event["lost"], 11);
+            assert_eq!(capture.lock().unwrap().backlog.pending(birth), 0);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -697,7 +881,8 @@ mod tests {
         let waiting = exchange();
         assert_eq!(waiting["phase"], "waiting");
         assert!(waiting["input_hold"].is_string());
-        assert!(!dir.join("loss-0.json").exists());
+        assert_eq!(waiting["gap"], json!([0, 5]));
+        assert_eq!(waiting["notices"], 1);
         capture.lock().unwrap().bytes(b"45mok\x1b]0;");
         let retained = capture.lock().unwrap().backlog.pending(birth);
         let first = exchange();
