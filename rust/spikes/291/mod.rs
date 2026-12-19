@@ -451,6 +451,7 @@ pub fn owned(area: &Path) {
     let result = (|| -> io::Result<()> {
         let plan = Plan::load(&dir)?;
         supervise(&dir, &plan)?;
+        browser_terminal::supervisor::save_probe::arm(&dir);
         let _ = ACTIVE.set(dir.clone());
         Ok(())
     })();
