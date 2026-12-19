@@ -61,6 +61,8 @@ pub fn counter() -> ! {
 
 #[derive(Default)]
 struct Output {
+    #[cfg(target_os = "macos")]
+    trial: Option<confirm::Queue>,
     pending: Vec<u8>,
     shell_ready: bool,
     seq: u64,
@@ -77,6 +79,10 @@ impl Output {
             self.eof = true;
             return;
         };
+        #[cfg(target_os = "macos")]
+        if let Some(q) = &mut self.trial {
+            q.push(&bytes);
+        }
         self.bytes += bytes.len() as u64;
         self.tail.extend_from_slice(&bytes);
         const MARK: &[u8] = b"BT291_SHELL";
@@ -231,6 +237,10 @@ impl Seat {
             rows: 30,
         };
         let output = Arc::new(Mutex::new(Output::default()));
+        #[cfg(target_os = "macos")]
+        if _first && dir.join("probe-confirm").is_file() {
+            output.lock().unwrap().trial = Some(confirm::Queue::default());
+        }
         let sink = {
             let out = output.clone();
             let probe = wire.clone();
@@ -321,6 +331,8 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
     )?;
     let mut offset = None;
     let mut wire_offset = 0;
+    #[cfg(target_os = "macos")]
+    let mut confirm = seats[0].output.lock().unwrap().trial.is_some();
     loop {
         let (rss, handles) = os::resources()?;
         let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
@@ -336,6 +348,30 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
         }
         if let Some(c) = &seats[0].capture {
             picture::transfer(s, c, &mut offset)?;
+        }
+        #[cfg(target_os = "macos")]
+        if confirm && rows[0]["seq"].as_u64().unwrap_or_default() >= 3 {
+            let seat = &seats[0];
+            let offer = seat
+                .output
+                .lock()
+                .unwrap()
+                .trial
+                .as_mut()
+                .unwrap()
+                .offer(*seat.birth.as_bytes())?;
+            write_frame(s, &offer)?;
+            let receipt = frame(s)?;
+            let released = seat
+                .output
+                .lock()
+                .unwrap()
+                .trial
+                .as_mut()
+                .unwrap()
+                .accept(receipt)?;
+            write_frame(s, &released)?;
+            confirm = false;
         }
         thread::sleep(Duration::from_millis(100));
     }
