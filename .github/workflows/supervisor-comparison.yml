@@ -7,6 +7,7 @@ on:
       - 'rust/src/main.rs'
       - 'rust/src/coordinator.rs'
       - 'rust/src/split.rs'
+      - 'rust/src/update/job.rs'
       - 'rust/src/supervisor.rs'
       - 'rust/src/supervisor/**'
       - 'rust/src/image.rs'
@@ -74,11 +75,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Exercise disposable update routes
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exercise disposable update routes and check every expected result
         working-directory: rust
-        run: >-
-          cargo test --locked --features supervisor-lab --test update_e2e
-          comparison_route_ -- --test-threads=1 --nocapture
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --features supervisor-lab --test update_e2e \
+            comparison_route_ -- --test-threads=1 --nocapture | tee route-results.log
+          node spikes/291/route_results.cjs "$RUNNER_OS" < route-results.log
       - name: Interrupt publication at both boundaries in both layouts
         if: runner.os == 'macOS'
         working-directory: rust

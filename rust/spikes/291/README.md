@@ -1,4 +1,4 @@
-# #291 第2〜11段　保持プロセスと画像の抽出場所の比較
+# #291 第2〜12段　保持プロセスと画像の抽出場所の比較
 
 [比較結果と未測定の条件](COMPARISON.md) に、両構成・両抽出場所の数値と根拠をまとめた。以下は各段の手順と測定時点での記録。
 
@@ -11,6 +11,8 @@
 第10段は #303 マージ後の `4fe4138` から開始した。[実機での操作を待つ準備](WINDOWS.md#操作待ちと停止点) と [両方式の比較](COMPARISON.md#領域上限の二方式と障害の影響) を行った。実機を使う操作は未実施。第9段の共有メモリを使った書込中断では、全席で欠落を確定できなくなることを再現した。
 
 第11段は #305 マージ後の `d4552e8` から開始した。[実機用の道具と人が確認する欄](WINDOWS.md#道具の対応状況) を整理した。Windows 実機の 6 項目は全件未測定。構成の採否、合計上限の方式、通常版の有効化の判断は後続に残す。
+
+第12段は #306 マージ後の `cf6e810` から開始した。[起動経路の記録](WINDOWS.md#初回と後継を別々に記録する) と Windows CI の対照を拡充した。B の測定準備に限り、実機の記録用紙は全 44 マスが未測定のまま。
 
 [確定仕様](https://github.com/akiojin/browser-terminal/tree/2f19dc42166c334f07580ca965f534b6b92d699e/specs) の BT-001 FR-14〜17、BT-008 FR-17〜18 を検証する。起点は #295 のマージ後の `d02271f`。条件を満たした経路で自動有効化する方針は確定済み。画像の抽出場所の比較（FR-17）と Windows 実機の 6 項目（FR-18）を終えてから共通設計を決め、提供可否は OS ごとに別途判定する。
 
@@ -61,7 +63,19 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison_inter
 
 最終保存中断の両構成で、一時 index だけにある 2 席目は復元されず、確定した 1 席目の履歴末尾と新しい出力が 1 回ずつ残った。次の保存後に一時 index が消えることも確認した。既存の比較用 PTY は全終了時に回収済み。製品の復帰記録は使わない。
 
-追加の公開記録は `BT291_ENTRY`、`BT291_WATCH`、`BT291_SAVE`、`BT291_PREPARED`、`BT291_WINDOW`、`BT291_OPERATOR`、`BT291_PIPE`、`BT291_CUT`、`BT291_RESTART`、`BT291_ROUTE_START`、`BT291_ROUTE`、`BT291_REQUEST`、`BT291_JOB` の観測値に限る。パイプの試行 ID は秘密の接続キーと別に生成する。試験ディレクトリ自体、設定ファイルや生ログは公開しない。
+第12段の経路別対照は `controls` で実行する。Windows は外部 CLI、引数なしの入口 2 経路、専用 Job、別の bt の席内の各経路に、通常交代・本体強制終了・ツリー終了を組み合わせ、2 構成で計 30 試行。前段の 5 条件も含む。ログインとエクスプローラーの対照は同じ引数なしの入口を別の試行領域でドライバーが起動する。登録、ログイン、クリックを伴わない。macOS は従来の 4 条件に外部 CLI の通常交代と強制終了を足した 6 試行で、引数なしの入口は `bt`。
+
+以下は `rust/` での再現用（Bash、Node.js 22）。対象 OS に合わせて `macOS` か `Windows` を指定する。試行中の別の比較試験との並走は避ける。
+
+```sh
+set -o pipefail
+cargo test --locked --features supervisor-lab --test update_e2e comparison_route_ -- --test-threads=1 --nocapture | tee route-results.log
+node spikes/291/route_results.cjs macOS < route-results.log
+```
+
+[集計](route_results.cjs) で、予定した条件と開始・完了した試行を 1 対 1 で照合する。初回と後継の本体、終了時点、専用 Job 所属、要求元の 3 時点の記録も照合する。不足・重複・中断、操作待ちの試行との混在があれば失敗。やり直しは別のログに残す。
+
+追加の公開記録は `BT291_ENTRY`、`BT291_WATCH`、`BT291_SAVE`、`BT291_PREPARED`、`BT291_WINDOW`、`BT291_OPERATOR`、`BT291_PIPE`、`BT291_CUT`、`BT291_RESTART`、`BT291_ROUTE_START`、`BT291_ROUTE`、`BT291_REQUEST`、`BT291_JOB`、`BT291_CONTROLS` の観測値に限る。パイプの試行 ID は秘密の接続キーと別に生成する。試験ディレクトリ自体、設定ファイルや生ログは公開しない。
 
 小さい画像の到達試験は両 OS、大きい画像の到達試験は Windows で上のコマンドに含まれる。Windows では実際の受信量を使った保持試験も実行する。macOS で同じ対照を採る場合は次も実行する。
 

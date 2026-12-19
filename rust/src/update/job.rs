@@ -112,6 +112,16 @@ impl OwnJob {
         let ok = unsafe { windows_sys::Win32::System::JobObjects::IsProcessInJob(process_handle, self.0, &mut in_job) };
         ok != 0 && in_job != 0
     }
+
+    /// The FR-18 observer needs positive evidence of non-membership too.
+    /// A failed query cannot be counted as a process outside the test Job.
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    pub fn comparison_membership(&self, process_handle: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<bool> {
+        let mut in_job = 0;
+        // SAFETY: the caller keeps the process handle open for this query.
+        let ok = unsafe { windows_sys::Win32::System::JobObjects::IsProcessInJob(process_handle, self.0, &mut in_job) };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(in_job != 0) }
+    }
 }
 
 /// The product's own Job (spike S2): created by this process, holding
