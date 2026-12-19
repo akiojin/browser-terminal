@@ -240,6 +240,19 @@ fn comparison_loss_during_final_save() {
         let writer = &before[0]["host"];
         let tmp = lab.world.config_dir.join("sessions.index.json.tmp");
         let index = lab.world.config_dir.join("sessions.index.json");
+        let w = &lab.world;
+        let id = w.create_session("committed");
+        w.type_line(&id, "saved-before-cut");
+        let saved = w.stored();
+        assert_eq!(saved.len(), 1);
+        assert!(String::from_utf8_lossy(&saved[&id]).contains("got: saved-before-cut"));
+        let old = fs::read(&index).unwrap();
+        let tabs = w.sessions();
+        fs::write(lab.dir.join("defer-until-quit"), []).unwrap();
+        w.type_line(&id, "after-index");
+        let extra = w.create_session("temporary-only");
+        w.type_line(&extra, "only-in-temp");
+        assert!(fs::read(&index).unwrap() == old, "premature save");
         assert!(lab.read("during-save").is_none());
         assert!(lab.read("quit").is_none());
         lab.world.pick("quit");
@@ -248,19 +261,55 @@ fn comparison_loss_during_final_save() {
         });
         assert_eq!(lab.read("during-save").as_ref(), Some(writer));
         assert_eq!(lab.read("quit").as_ref(), Some(writer));
-        let old = fs::read(&index).ok();
         let pending = fs::read(&tmp).unwrap();
-        assert!(serde_json::from_slice::<Value>(&pending).unwrap()["sessions"].is_array());
+        let next: Value = serde_json::from_slice(&pending).unwrap();
+        let open = next["sessions"].as_array().unwrap();
+        assert_eq!(open.len(), 2);
+        assert!(open.iter().any(|s| s["id"] == extra));
+        let appended =
+            fs::read(w.config_dir.join("history").join(format!("open-{id}.log"))).unwrap();
+        assert!(appended[16..].starts_with(&saved[&id]));
+        assert!(String::from_utf8_lossy(&appended[16 + saved[&id].len()..])
+            .contains("got: after-index"));
         kill_writer(&lab, &before);
         host.child.wait().unwrap();
-        assert_eq!(fs::read(&index).ok(), old);
-        assert_eq!(fs::read(&tmp).unwrap(), pending);
+        assert!(fs::read(&index).unwrap() == old);
+        assert!(fs::read(&tmp).unwrap() == pending);
         for (i, r) in before.iter().enumerate() {
             assert!(identity(&r["holder"]).is_running());
             assert!(!lab.dir.join(format!("ended-{i}.json")).exists());
         }
         fs::remove_file(gate).unwrap();
         assert_quit(&lab, &before);
+        // Leave both indexes untouched. Only reset the simulated tray menu.
+        fs::remove_file(w.picks()).unwrap();
+        let mut successor = w.start_host(&[("BT_DEBUG_TRAY_PICKS", w.picks().to_str().unwrap())]);
+        w.wait_serving(OLD);
+        assert_eq!(w.sessions(), tabs);
+        assert_eq!(w.tab_order(), [id.clone()]);
+        w.type_line(&id, "next-save");
+        let transcript = w.transcript(&id);
+        for line in ["saved-before-cut", "after-index", "next-save"] {
+            assert_eq!(
+                transcript.matches(&format!("got: {line}")).count(),
+                1,
+                "{line}"
+            );
+        }
+        w.pick("quit");
+        assert_eq!(successor.exit_code(Duration::from_secs(30)), Some(0));
+        let after = w.stored();
+        assert_eq!(after.len(), 1);
+        assert!(after[&id].starts_with(&appended[16..]));
+        let text = String::from_utf8_lossy(&after[&id]);
+        assert_eq!(text.matches("session restored after restart").count(), 1);
+        assert_eq!(text.matches("got: next-save").count(), 1);
+        assert!(!tmp.exists());
+        println!(
+            "BT291_RESTART {}",
+            json!({"by_seat":by_seat,"committed":1,
+            "pending":2,"restored":1,"appended_once":true,"resaved":true,"tmp_removed":true})
+        );
         println!(
             "BT291_SAVE {}",
             json!({"by_seat":by_seat,"temporary_index":true,
