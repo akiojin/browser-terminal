@@ -1,6 +1,36 @@
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
+// Reconnecting can be faster than one counter tick. The first link
+// proves connectivity, but we need new output to prove continued work.
+fn continued(lab: &Lab, pid: u32, previous: &[Value]) -> Vec<Value> {
+    wait_for(
+        "all reattached counters advance",
+        Duration::from_secs(10),
+        || {
+            previous.iter().enumerate().all(|(i, old)| {
+                lab.read(&format!("link-{i}.json")).is_some_and(|v| {
+                    v["host"]["pid"] == pid
+                        && old["seats"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .enumerate()
+                            .all(|(j, s)| {
+                                v["seats"][j]["seq"].as_u64().unwrap_or(0)
+                                    > s["seq"].as_u64().unwrap()
+                            })
+                })
+            })
+        },
+    );
+    let rows = lab.sample(pid, 0);
+    if !previous.is_empty() {
+        check_progress(previous, &rows);
+    }
+    rows
+}
+
 #[test]
 fn comparison_confirm_across_writer_losses() {
     for by_seat in [true, false] {
@@ -24,10 +54,7 @@ fn comparison_confirm_across_writer_losses() {
                 },
             );
             let data = result.unwrap();
-            let rows = lab.sample(pid, 0);
-            if !prev.is_empty() {
-                check_progress(&prev, &rows);
-            }
+            let rows = continued(&lab, pid, &prev);
             assert_eq!(data["stage"], stage);
             assert_eq!(data["released"], matches!(stage, "notify" | "resume"));
             let birth = rows[0]["seats"][0]["birth"].as_str().unwrap();
@@ -64,8 +91,7 @@ fn comparison_confirm_across_writer_losses() {
                 lab.world.releases.publish("0.5.1", Wrong::Nothing);
                 assert_eq!(lab.world.apply().0, 202);
                 let next = lab.world.wait_serving("0.5.1");
-                let after = lab.sample(next, 0);
-                check_progress(&rows, &after);
+                let after = continued(&lab, next, &rows);
                 wait_for("normal successor resumed", Duration::from_secs(7), || {
                     lab.read(&format!("checkpoint-{next}.json"))
                         .is_some_and(|v| v["released"] == true)
