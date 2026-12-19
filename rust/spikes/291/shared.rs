@@ -163,6 +163,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_mapping_is_private_and_outlives_its_creator() {
+        let run = Uuid::new_v4();
+        let survivor = {
+            let name = Name::create(run).unwrap();
+            assert!(Name::create(run).is_err());
+            let first = Mapping::open(run).unwrap();
+            let second = Mapping::open(run).unwrap();
+            name.unlink().unwrap();
+            assert!(Mapping::open(run).is_err());
+            first.ring().register(0, Uuid::new_v4()).unwrap();
+            first.ring().push(0, b"abc").unwrap();
+            second
+        };
+        survivor.ring().register(1, Uuid::new_v4()).unwrap();
+        survivor.ring().push(1, b"xyz").unwrap();
+        assert_eq!(
+            survivor.ring().snapshot().unwrap()[0].digest,
+            format!("{:x}", Sha256::digest(b"abc"))
+        );
+    }
+
+    #[test]
     fn shared_wrap_keeps_the_exact_suffix_of_each_interleaved_seat() {
         let r = Ring::<8>::empty();
         let a = Uuid::new_v4();
