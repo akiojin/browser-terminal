@@ -2,6 +2,9 @@
 //! Only the fixed entry creates the holders. No output passes through the driver.
 use super::*;
 
+#[path = "shared_test.rs"]
+mod shared_test;
+
 const BLOCK: u64 = 8 * 1024 * 1024;
 const AREA: u64 = 8 * BLOCK;
 

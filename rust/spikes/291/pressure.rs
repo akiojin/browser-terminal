@@ -6,12 +6,17 @@ use std::sync::{Arc, Mutex};
 
 #[path = "reservations.rs"]
 pub(super) mod reservations;
+#[path = "shared.rs"]
+pub(super) mod shared;
 
 const SEAT: usize = 8 * 1024 * 1024;
 
 // Only the bytes between '~' and '|' count. Neither marker occurs in the
 // shell banner, the counter records or the fixed printable payload.
 pub fn emit(out: &mut impl Write, seat: usize, step: usize, blocks: bool) -> io::Result<()> {
+    if blocks && Path::new("probe-shared").is_file() {
+        return shared::emit(out, seat, step);
+    }
     let size = match (blocks, step, seat) {
         (true, i, j) if i == j => SEAT,
         (false, 0, 0) => SEAT - 1,
@@ -38,6 +43,7 @@ pub fn emit(out: &mut impl Write, seat: usize, step: usize, blocks: bool) -> io:
 
 #[derive(Default)]
 pub struct Area {
+    shared: Option<Arc<shared::Mapping>>,
     memory: Memory,
     seats: Vec<Birth>,
     received: Vec<u64>,
@@ -76,6 +82,7 @@ impl Area {
 }
 
 pub struct Meter {
+    shared: Option<(Arc<shared::Mapping>, usize)>,
     birth: Birth,
     slot: usize,
     area: Arc<Mutex<Area>>,
@@ -84,19 +91,28 @@ pub struct Meter {
     decoder: Option<Decoder>,
 }
 impl Meter {
-    pub fn new(area: &Arc<Mutex<Area>>, birth: Birth, on_holder: bool) -> Self {
+    pub fn new(
+        area: &Arc<Mutex<Area>>,
+        index: usize,
+        birth: Birth,
+        on_holder: bool,
+    ) -> io::Result<Self> {
         let mut state = area.lock().unwrap();
         let slot = state.seats.len();
         state.seats.push(birth);
         state.received.push(0);
-        Self {
+        if let Some(mapping) = &state.shared {
+            mapping.register(index, birth)?;
+        }
+        Ok(Self {
+            shared: state.shared.clone().map(|m| (m, index)),
             birth,
             slot,
             area: area.clone(),
             inside: false,
             raw: 0,
             decoder: on_holder.then(|| Decoder::new(birth, 1 << 42)),
-        }
+        })
     }
     pub fn bytes(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
@@ -116,16 +132,22 @@ impl Meter {
                 } else {
                     raw
                 };
-                let mut area = self.area.lock().unwrap();
-                if area.credit == Some(false) {
-                    area.memory
-                        .discard(self.birth, payload)
-                        .expect("no retained prefix without credit");
+                if let Some((mapping, index)) = &self.shared {
+                    mapping
+                        .push(*index, payload)
+                        .expect("bounded shared workload");
                 } else {
-                    area.memory.push(self.birth, payload);
+                    let mut area = self.area.lock().unwrap();
+                    if area.credit == Some(false) {
+                        area.memory
+                            .discard(self.birth, payload)
+                            .expect("no retained prefix without credit");
+                    } else {
+                        area.memory.push(self.birth, payload);
+                    }
+                    area.received[self.slot] += raw.len() as u64;
+                    area.read += raw.len() as u64;
                 }
-                area.received[self.slot] += raw.len() as u64;
-                area.read += raw.len() as u64;
                 self.raw += raw.len() as u64;
             }
             if end == bytes.len() {
