@@ -170,6 +170,8 @@ fn start_console(lab: &Lab, route: &str, end: &str) -> Host {
 struct Requester {
     world: World,
     host: Host,
+    outer: ProcessId,
+    shell: ProcessId,
     session: String,
 }
 
@@ -186,7 +188,12 @@ impl Requester {
         let mut world = World::with_shell(Some(shell));
         rotate_token(&mut world);
         let host = world.start_host(&[("BT_DEBUG_TRAY_PICKS", world.picks().to_str().unwrap())]);
-        world.wait_serving(OLD);
+        let pid = world.wait_serving(OLD);
+        let outer = ProcessId {
+            pid,
+            created: browser_terminal::update::process::created_at(pid).unwrap(),
+        };
+        verify_writer(&world, outer);
         let session = world.create_session("requester");
         wait_for("requester shell ready", Duration::from_secs(15), || {
             world
@@ -214,8 +221,18 @@ impl Requester {
         Self {
             world,
             host,
+            outer,
+            shell,
             session,
         }
+    }
+
+    fn check_alive(&self) {
+        assert!(self.outer.is_running() && self.shell.is_running());
+        assert_eq!(self.world.who(), Some((OLD.to_owned(), self.outer.pid)));
+        let tabs = self.world.sessions();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].0 == self.session && tabs[0].2);
     }
 
     fn finish(mut self, normal: bool) {
@@ -234,6 +251,19 @@ impl Requester {
                 .transcript(&self.session)
                 .contains("cli-finished true"));
         }
+        self.check_alive();
+        // A transcript can outlive the original shell. A new question
+        // must be answered by this very shell after the target changed.
+        let challenge = uuid::Uuid::new_v4().simple().to_string();
+        let probe = &challenge[..12];
+        assert_eq!(self.world.exec_line(&self.session, probe).status, 200);
+        let answer = format!("alive {} {} {probe}", self.session, self.shell.pid);
+        wait_for(
+            "same requester to answer after reconnect",
+            Duration::from_secs(10),
+            || self.world.transcript(&self.session).contains(&answer),
+        );
+        self.check_alive();
         self.world.pick("quit");
         assert_eq!(self.host.exit_code(Duration::from_secs(20)), Some(0));
     }
@@ -289,6 +319,9 @@ fn exercise(lab: &Lab, route: &str, end: &str) {
     }
     // Discard any sample in flight when the predecessor exited. Neither
     // the committed candidate nor a fresh fixed entry has reconnected.
+    if let Some(outer) = &requester {
+        outer.check_alive();
+    }
     let boundary = next_sample(lab, &initial);
     let first = next_sample(lab, &boundary);
     let second = next_sample(lab, &first);
