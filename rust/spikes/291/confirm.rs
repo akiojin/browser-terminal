@@ -224,3 +224,49 @@ pub(super) fn receive(s: &mut os::Link, dir: &Path, hello: &Hello, row: &Value) 
         &json!({"stage":stage,"out":out,"released":released}),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+    #[test]
+    fn wrong_receipt_keeps_the_whole_prefix() {
+        let mut q = Queue::default();
+        q.push(b"one");
+        let offer = q.offer([7; 16]).unwrap();
+        for bad in [([0; 16], 3, 3), ([7; 16], 4, 3), ([7; 16], 3, 4)] {
+            assert!(q.accept(Some(bad)).is_err());
+            assert_eq!(q.offer([7; 16]).unwrap().pending.unwrap().tail, b"one");
+        }
+        assert!(q.accept(Some(offer.position)).unwrap());
+        assert!(q.offer([7; 16]).unwrap().pending.is_none());
+    }
+    #[test]
+    fn refuse_links_other_permissions_and_modified_cleanup_targets() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let p = root.join("record");
+        let other = root.join("other");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap();
+        private(&p, false).unwrap();
+        symlink(&p, &other).unwrap();
+        assert!(private(&other, false).is_err());
+        fs::remove_file(&other).unwrap();
+        fs::hard_link(&p, &other).unwrap();
+        assert!(private(&p, false).is_err());
+        fs::remove_file(&other).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(private(&p, false).is_err());
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let hash = Sha256::digest(b"").into();
+        fs::write(&p, b"replacement").unwrap();
+        assert!(remove_matching(&p, &hash).is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
