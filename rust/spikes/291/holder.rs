@@ -16,7 +16,8 @@ pub fn counter() -> ! {
     #[cfg(target_os = "macos")]
     let mut step = 0;
     #[cfg(target_os = "macos")]
-    let blocks = pressure.is_some() && Path::new("probe-reservations").is_file();
+    let blocks = pressure.is_some()
+        && (Path::new("probe-reservations").is_file() || Path::new("probe-shared").is_file());
     for n in 1..=3600 {
         if probe_wire && Path::new("send-wire").is_file() {
             if wire::emit(&mut out).is_err() {
@@ -160,10 +161,12 @@ impl Seat {
             })
             .transpose()?;
         #[cfg(target_os = "macos")]
-        let meter = pressure.map(|(area, index)| {
-            vars.push(("BT_COMPARISON_PRESSURE".to_owned(), index.to_string()));
-            Mutex::new(pressure::Meter::new(area, *birth.as_bytes(), images))
-        });
+        let meter = pressure
+            .map(|(area, index)| {
+                vars.push(("BT_COMPARISON_PRESSURE".to_owned(), index.to_string()));
+                pressure::Meter::new(area, index, *birth.as_bytes(), images).map(Mutex::new)
+            })
+            .transpose()?;
         let capture = if _first && probe {
             vars.push(("BT_COMPARISON_PICTURE".to_owned(), "1".to_owned()));
             Some(Arc::new(Mutex::new(picture::Capture::open(
@@ -352,7 +355,18 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         .is_file()
         .then(|| Arc::new(Mutex::new(pressure::Area::default())));
     #[cfg(target_os = "macos")]
-    let mut budget = (plan.seats == 10).then(|| {
+    let mut shared = if plan.seats == 10 && dir.join("probe-shared").is_file() {
+        Some(pressure::shared::Probe::attach(
+            dir,
+            plan,
+            i,
+            pressure.as_ref().unwrap(),
+        )?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let mut budget = (plan.seats == 10 && shared.is_none()).then(|| {
         pressure::reservations::Probe::new(dir, i, plan.by_seat, pressure.as_ref().unwrap())
     });
     let seats = (0..n)
@@ -400,7 +414,9 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
             wire_ended = true;
         }
         #[cfg(target_os = "macos")]
-        if let Some(probe) = &mut budget {
+        if let Some(probe) = &mut shared {
+            probe.poll()?;
+        } else if let Some(probe) = &mut budget {
             probe.poll()?;
         } else if let Some(area) = &pressure {
             let sample = area.lock().unwrap().sample();

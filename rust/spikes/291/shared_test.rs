@@ -67,6 +67,7 @@ fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
             .sum::<u64>(),
         AREA
     );
+    let at_limit = away_sample(&lab, 1);
     let mut frozen = (case == Case::Frozen).then(|| Frozen::stop(holder(0)));
     if matches!(case, Case::OwnerGone | Case::ManagerGone) {
         let i = if case == Case::OwnerGone { 0 } else { manager };
@@ -98,12 +99,25 @@ fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
     progress(observer, 8, BLOCK);
     progress(observer, 7, BLOCK);
     let ms = start.elapsed().as_millis();
-    mark("sample-1");
-    let name = format!("away-1-{observer}.json");
-    wait_for("continuing producer", Duration::from_secs(5), || {
-        lab.read(&name).is_some()
-    });
-    check_progress(&before[observer..=observer], &[lab.read(&name).unwrap()]);
+    // Observe every runnable PTY again, including the seats that finished
+    // their measured burst before the fault. Ignore no lost counter.
+    std::thread::sleep(Duration::from_millis(250));
+    mark("sample-2");
+    let mut continued = 0;
+    for (i, initial) in at_limit.iter().enumerate() {
+        if by_seat
+            && ((i == 0 && matches!(case, Case::Frozen | Case::OwnerGone))
+                || (i == manager && case == Case::ManagerGone))
+        {
+            continue;
+        }
+        let name = format!("away-2-{i}.json");
+        wait_for("continuing producers", Duration::from_secs(10), || {
+            lab.read(&name).is_some()
+        });
+        check_progress(std::slice::from_ref(initial), &[lab.read(&name).unwrap()]);
+        continued += initial["seats"].as_array().unwrap().len();
+    }
     if let Some(guard) = &frozen {
         assert!(guard.stopped());
     }
@@ -146,14 +160,27 @@ fn compare_shared(by_seat: bool, case: Case, extraction: &str) {
     if let Some(guard) = &frozen {
         assert!(guard.stopped());
     }
+    let stayed_frozen = frozen.is_some();
+    if stayed_frozen {
+        // A returning peer must see the same lost prefix and all eight
+        // surviving streams, even though it never received a release request.
+        mark("rescan");
+        drop(frozen.take());
+        wait_for("resumed holder scan", Duration::from_secs(45), || {
+            lab.read("rescan.json").is_some()
+        });
+        let second = lab.read("rescan.json").unwrap();
+        assert_eq!(second["holder"], before[0]["holder"]);
+        assert_eq!(second["seats"], result["seats"]);
+    }
     println!(
         "BT291_SHARED {}",
         json!({"by_seat":by_seat,"case":format!("{case:?}"),
         "extract":extraction,"read":9*BLOCK,"kept":kept,"notice":rows[0]["notice"],
-        "lost_seat":0,"verified":8,"ninth_ms":ms,"frozen_at_completion":frozen.is_some(),
+        "lost_seat":0,"verified":8,"ninth_ms":ms,"frozen_at_completion":stayed_frozen,
+        "continued":continued,"rescan":stayed_frozen,
         "mapped_bytes":result["mapped_bytes"]})
     );
-    drop(frozen);
     mark("quit");
     wait_for("shared holders and PTYs", Duration::from_secs(25), || {
         stopped(&before)

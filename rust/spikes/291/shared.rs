@@ -1,12 +1,122 @@
 //! Shared byte ring for the bounded, single-burst comparison.
 use super::*;
 use browser_terminal::supervisor::replay::Notice;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::MetadataExt;
+use std::ptr::NonNull;
 use std::sync::atomic::{
     AtomicU16, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 const SLOTS: usize = 10;
+type Shared = Ring<{ 8 * SEAT }>;
+const SIZE: usize = std::mem::size_of::<Shared>();
+
+fn name(run: Uuid) -> CString {
+    // Darwin POSIX shm names have a short, flat namespace.
+    CString::new(format!("/bt291-{}", &run.simple().to_string()[..24])).unwrap()
+}
+
+fn open(name: &CString, flags: i32) -> io::Result<fs::File> {
+    // SAFETY: NUL-terminated name, mode supplied even when not creating.
+    let fd = unsafe { libc::shm_open(name.as_ptr(), flags, 0o600 as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful open returned a new, exclusively owned fd.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+struct Name(Option<CString>);
+impl Name {
+    fn create(run: Uuid) -> io::Result<Self> {
+        let key = name(run);
+        let file = open(&key, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
+        let guard = Self(Some(key));
+        file.set_len(SIZE as u64)?;
+        Ok(guard)
+    }
+
+    fn unlink(mut self) -> io::Result<()> {
+        self.remove()
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if let Some(key) = &self.0 {
+            // SAFETY: only the successful exclusive creator owns this name.
+            if unsafe { libc::shm_unlink(key.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+impl Drop for Name {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+pub(super) struct Mapping(NonNull<Shared>);
+// SAFETY: all mapped fields are naturally aligned atomic integers. No
+// process has a mutable Rust reference or truncates a live mapping.
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    fn open(run: Uuid) -> io::Result<Self> {
+        let file = open(&name(run), libc::O_RDWR)?;
+        let meta = file.metadata()?;
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        require(
+            meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & 0o777 == 0o600
+                && meta.len() >= SIZE as u64,
+            "unexpected shared memory owner, mode or size",
+        )?;
+        // SAFETY: the exclusive creator sized this POSIX memory object
+        // before publishing its name. The mapping outlives the descriptor.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(
+            NonNull::new(p.cast()).ok_or_else(|| io::Error::other("null mapping"))?,
+        ))
+    }
+
+    fn ring(&self) -> &Shared {
+        // SAFETY: the page-aligned, zero-initialized mapping covers Shared.
+        // No pointer fields, invalid bit patterns or process-local locks.
+        unsafe { self.0.as_ref() }
+    }
+
+    pub(super) fn register(&self, i: usize, birth: Birth) -> io::Result<()> {
+        self.ring().register(i, Uuid::from_bytes(birth))
+    }
+
+    pub(super) fn push(&self, i: usize, bytes: &[u8]) -> io::Result<()> {
+        self.ring().push(i, bytes)
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the last local owner drops the mapping exactly once.
+        unsafe { libc::munmap(self.0.as_ptr().cast(), SIZE) };
+    }
+}
 
 // Only fixed-size integers live in the mapping. All zeroes is the empty
 // representation. Each slot has one writer for the lifetime of this run.
@@ -158,6 +268,133 @@ impl<const N: usize> Ring<N> {
     }
 }
 
+// The final holder sets up the region. It can disappear once peers have
+// attached. No new opener (even under the same uid) needs the name after
+// this rendezvous, and output starts only after unlink.
+pub struct Probe {
+    dir: PathBuf,
+    index: usize,
+    watch: bool,
+    scan: Option<&'static str>,
+    mapping: Arc<Mapping>,
+    last: Option<[usize; SLOTS]>,
+}
+
+impl Probe {
+    pub fn attach(dir: &Path, plan: &Plan, i: usize, area: &Mutex<Area>) -> io::Result<Self> {
+        let manager = i == plan.count() - 1;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let wait = |p: &Path| -> io::Result<()> {
+            while !p.is_file() {
+                require(
+                    Instant::now() < deadline && !dir.join("abort").exists() && dir.is_dir(),
+                    "shared attachment interrupted",
+                )?;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        };
+        let open = dir.join("mapping-ready");
+        let guard = if manager {
+            let name = Name::create(plan.run)?;
+            record(&open, &ProcessId::current())?;
+            Some(name)
+        } else {
+            wait(&open)?;
+            None
+        };
+        let mapping = Arc::new(Mapping::open(plan.run)?);
+        let attached = |n| dir.join(format!("attached-{n}"));
+        record(&attached(i), &ProcessId::current())?;
+        let unlinked = dir.join("unlinked");
+        if let Some(name) = guard {
+            for n in 0..plan.count() {
+                wait(&attached(n))?;
+                let path = dir.join(format!("result-{n}.json"));
+                wait(&path)?;
+                let peer: spawn::RelayResult = read(&path)?;
+                require(
+                    peer.started == Some(read(&attached(n))?),
+                    "wrong shared holder",
+                )?;
+            }
+            name.unlink()?;
+            record(&unlinked, &true)?;
+        } else {
+            wait(&unlinked)?;
+        }
+        area.lock().unwrap().shared = Some(mapping.clone());
+        let scan = if !plan.by_seat || i == 8 {
+            Some("scan")
+        } else if i == 0 {
+            Some("rescan")
+        } else {
+            None
+        };
+        Ok(Self {
+            dir: dir.to_owned(),
+            index: i,
+            watch: manager || scan.is_some(),
+            scan,
+            mapping,
+            last: None,
+        })
+    }
+
+    pub fn poll(&mut self) -> io::Result<()> {
+        if !self.watch {
+            return Ok(());
+        }
+        let ring = self.mapping.ring();
+        let counts = ring.counts();
+        if self.last != Some(counts) {
+            record(
+                &self.dir.join(format!("progress-{}.json", self.index)),
+                &json!({"holder":ProcessId::current(),"counts":counts}),
+            )?;
+            self.last = Some(counts);
+        }
+        if let Some(scan) = self.scan.filter(|s| self.dir.join(s).is_file()) {
+            let rows = match ring.snapshot() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                other => other?,
+            };
+            record(
+                &self.dir.join(format!("{scan}.json")),
+                &json!({"holder":ProcessId::current(),"mapped_bytes":SIZE,"seats":rows}),
+            )?;
+            self.scan = None;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn emit(out: &mut impl Write, seat: usize, step: usize) -> io::Result<()> {
+    let together = (7..=8).contains(&seat) && Path::new("probe-concurrent").is_file();
+    if step != (if together { 7 } else { seat }) {
+        return Ok(());
+    }
+    let mut bytes = vec![b'a' + seat as u8; SEAT];
+    if seat == 0 {
+        bytes[SEAT - 7..].copy_from_slice(b"\x1b[38;5;");
+    }
+    out.write_all(b"~")?;
+    if together {
+        out.write_all(&bytes[..SEAT / 2])?;
+        out.flush()?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !Path::new("load-8").is_file() {
+            require(Instant::now() < deadline, "shared workload gate")?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        out.write_all(&bytes[SEAT / 2..])?;
+    } else {
+        out.write_all(&bytes)?;
+    }
+    out.write_all(b"|")?;
+    out.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +459,21 @@ mod tests {
         assert_eq!(s[0].notice.unwrap().evicted_to, 4);
         assert_eq!(s[1].digest, format!("{:x}", Sha256::digest(b"01234567")));
         assert_eq!(s[1].pending, 8);
+    }
+
+    #[test]
+    fn shared_limits_reject_the_burst_before_a_generation_or_seat_overflow() {
+        let r = Ring::<1>::empty();
+        r.register(0, Uuid::new_v4()).unwrap();
+        assert!(r.reserve(0, SEAT + 1).is_err());
+        assert_eq!(r.next.load(Acquire), 0);
+        for i in 1..=15 {
+            r.push(0, &[i]).unwrap();
+        }
+        assert!(r.push(0, &[16]).is_err());
+        let row = &r.snapshot().unwrap()[0];
+        assert_eq!((row.read, row.pending), (15, 1));
+        assert_eq!(row.digest, format!("{:x}", Sha256::digest([15u8])));
     }
 
     #[test]
