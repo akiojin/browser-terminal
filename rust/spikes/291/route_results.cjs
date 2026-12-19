@@ -22,12 +22,19 @@ if (!windows) {
 }
 
 const runs = new Map();
+function checkProcess(p) {
+  assert(p && Number.isSafeInteger(p.pid) && p.pid > 0);
+  assert.equal(typeof p.created, 'string');
+  assert.match(p.created, /^[1-9]\d*$/);
+}
+
 for (const line of fs.readFileSync(0, 'utf8').split(/\r?\n/)) {
   const match = line.match(/\bBT291_(ROUTE_START|REQUEST|ROUTE) (\{.*\})$/);
   if (!match) continue;
   const [, kind, body] = match;
   // Windows creation times are wider than a JavaScript safe integer.
-  const r = JSON.parse(body.replace(/"created":(\d+)/g, '"created":"$1"'));
+  const r = JSON.parse(body.replace(/"created":\s*(\d+)/g, '"created":"$1"'));
+  assert(r.run && typeof r.run === 'string');
   if (kind === 'ROUTE_START') {
     assert.equal(r.source, 'control');
     assert.equal(typeof r.by_seat, 'boolean');
@@ -40,6 +47,9 @@ for (const line of fs.readFileSync(0, 'utf8').split(/\r?\n/)) {
   const trial = runs.get(r.run);
   assert(trial && !trial.done, 'orphan or repeated observation');
   if (kind === 'REQUEST') {
+    checkProcess(r.outer);
+    checkProcess(r.shell);
+    assert(r.session && typeof r.session === 'string');
     trial.requests.push(r);
     continue;
   }
@@ -47,10 +57,15 @@ for (const line of fs.readFileSync(0, 'utf8').split(/\r?\n/)) {
     assert.equal(r[key], trial.start[key]);
   }
   const gui = ['login', 'explorer'].includes(r.route);
-  const via = gui ? 'driver-gui' : 'driver-console';
+  const via = gui ? 'driver-no-args' : 'driver-console';
   const update = r.end === 'update';
   const job = r.route === 'job';
   const inside = r.route === 'inside';
+  checkProcess(r.old);
+  checkProcess(r.new);
+  assert.notDeepEqual(r.old, r.new);
+  assert.deepEqual(r.initial.process, r.old);
+  assert.deepEqual(r.successor.process, r.new);
   assert.equal(r.initial.via, job ? 'job-wrapper' : via);
   assert.equal(r.successor.via, update ? 'updater-relay' : via);
   assert.equal(r.initial.test_job, job ? true : null);
@@ -60,7 +75,7 @@ for (const line of fs.readFileSync(0, 'utf8').split(/\r?\n/)) {
   assert.equal(r.away_samples, 2);
   assert.deepEqual(trial.requests.map(v => v.phase), inside ? ['before', 'away', 'after'] : []);
   for (const v of trial.requests) {
-    for (const key of ['session','outer','shell']) assert.deepEqual(v[key], trial.requests[0][key]);
+    for (const key of ['session', 'outer', 'shell']) assert.deepEqual(v[key], trial.requests[0][key]);
     assert.equal(v.answered, v.phase === 'after');
   }
   trial.done = true;

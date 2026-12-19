@@ -10,7 +10,7 @@ enum Source {
 
 fn initial_via(source: Source, route: &str) -> &'static str {
     match (source, route) {
-        (Source::Control, "login" | "explorer") => "driver-gui",
+        (Source::Control, "login" | "explorer") => "driver-no-args",
         (Source::Operator, "login") => "operator-login",
         (Source::Operator, "explorer") => "operator-explorer",
         (_, "job") => "job-wrapper",
@@ -22,7 +22,7 @@ fn initial_via(source: Source, route: &str) -> &'static str {
 #[test]
 fn comparison_route_distinguishes_operator_and_driver() {
     for route in ["login", "explorer"] {
-        assert_eq!(initial_via(Source::Control, route), "driver-gui");
+        assert_eq!(initial_via(Source::Control, route), "driver-no-args");
         assert_eq!(
             initial_via(Source::Operator, route),
             format!("operator-{route}")
@@ -135,14 +135,14 @@ fn prepared_control(route: &str, end: &str, by_seat: bool) {
     assert_eq!(lab.world.wait_serving(OLD), writer.pid);
     let trial = exercise(&lab, route, end, Source::Control, None);
     assert_eq!(trial["source"], "control");
-    assert_eq!(trial["initial"]["via"], "driver-gui");
+    assert_eq!(trial["initial"]["via"], "driver-no-args");
     assert_eq!(trial["initial"]["process"], json!(writer));
     assert_eq!(
         trial["successor"]["via"],
         if end == "update" {
             "updater-relay"
         } else {
-            "driver-gui"
+            "driver-no-args"
         }
     );
     assert_eq!(trial["successor"]["process"], trial["new"]);
@@ -522,7 +522,7 @@ fn exercise(
         gui = Some(launch_prepared(lab));
         let writer = join_prepared(lab);
         assert_eq!(w.wait_serving(OLD), writer.pid);
-        (None, "driver-gui")
+        (None, "driver-no-args")
     } else {
         (Some(lab.launch()), "driver-console")
     };
