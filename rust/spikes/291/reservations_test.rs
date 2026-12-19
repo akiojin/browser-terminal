@@ -138,7 +138,9 @@ fn compare(by_seat: bool, fault: Fault) {
         assert!(!lab.dir.join("grant.json").exists());
     }
     let mut kept = 0;
+    let mut credits = 0;
     let mut losses = vec![];
+    let missing_seat = if denied { 8 } else { 0 };
     for i in 0..9 {
         let r = if i == 0 && fault == Fault::OwnerGone {
             lab.read("grant.json").unwrap()["retired"].clone()
@@ -152,13 +154,13 @@ fn compare(by_seat: bool, fault: Fault) {
         };
         assert_eq!(&r["birth"], birth);
         assert_eq!(r["read"], BLOCK);
-        let missing = if i == if denied { 8 } else { 0 } {
-            BLOCK
-        } else {
-            0
-        };
+        let missing = if i == missing_seat { BLOCK } else { 0 };
         assert_eq!(r["pending"], BLOCK - missing);
         assert_eq!(r["lost"], missing);
+        if by_seat {
+            assert_eq!(r["credit"], r["pending"]);
+            credits += r["credit"].as_u64().unwrap();
+        }
         kept += r["pending"].as_u64().unwrap();
         if missing == 0 {
             assert!(r["notice"].is_null());
@@ -172,6 +174,9 @@ fn compare(by_seat: bool, fault: Fault) {
         }
     }
     assert_eq!(kept, AREA);
+    if by_seat {
+        assert_eq!(credits, AREA);
+    }
     assert_eq!(losses.len(), 1);
     println!(
         "BT291_AREA {}",

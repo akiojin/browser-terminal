@@ -61,9 +61,11 @@ impl Plan {
             dir.file_name() == Some(plan.run.to_string().as_ref())
                 && ((1..=4).contains(&plan.seats)
                     || (cfg!(target_os = "macos")
-                        && !plan.by_seat
-                        && plan.seats == 9
-                        && dir.join("probe-pressure").is_file()))
+                        && dir.join("probe-pressure").is_file()
+                        && ((!plan.by_seat && plan.seats == 9)
+                            || (plan.seats == 10
+                                && plan.images == "host"
+                                && dir.join("probe-reservations").is_file()))))
                 && matches!(plan.images.as_str(), "holder" | "host"),
             "invalid experiment",
         )?;

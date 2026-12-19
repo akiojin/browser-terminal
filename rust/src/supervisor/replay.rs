@@ -19,7 +19,7 @@ pub struct Gap {
 
 /// A loss can be reported immediately. A missing resume position forbids
 /// replay and acknowledgement, even if the entire queue is already empty.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Notice {
     pub from: u64,
     pub evicted_to: u64,
