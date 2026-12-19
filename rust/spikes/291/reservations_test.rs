@@ -215,3 +215,6 @@ fn comparison_area_reservations() {
     }
     compare(true, Fault::LedgerGone);
 }
+
+#[path = "broker_test.rs"]
+mod broker_test;

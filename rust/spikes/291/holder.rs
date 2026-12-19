@@ -19,7 +19,9 @@ pub fn counter() -> ! {
     let blocks = pressure.is_some()
         && (Path::new("probe-reservations").is_file() || Path::new("probe-shared").is_file());
     #[cfg(target_os = "macos")]
-    let steps = if !blocks {
+    let steps = if Path::new("probe-broker").is_file() {
+        10
+    } else if !blocks {
         8
     } else if Path::new("cut-reserved").is_file() || Path::new("cut-writing").is_file() {
         10
@@ -432,7 +434,15 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         None
     };
     #[cfg(target_os = "macos")]
-    let mut budget = (plan.seats == 10 && shared.is_none()).then(|| {
+    let broker = plan.seats == 10 && dir.join("probe-broker").is_file();
+    #[cfg(target_os = "macos")]
+    let queue = if broker {
+        pressure::broker::start(dir, plan, i, pressure.as_ref().unwrap())?
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let mut budget = (plan.seats == 10 && shared.is_none() && !broker).then(|| {
         pressure::reservations::Probe::new(dir, i, plan.by_seat, pressure.as_ref().unwrap())
     });
     let seats = (0..n)
@@ -508,7 +518,9 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
             wire_ended = true;
         }
         #[cfg(target_os = "macos")]
-        if let Some(probe) = &mut shared {
+        if let Some(q) = &queue {
+            q.lock().unwrap().poll(dir)?;
+        } else if let Some(probe) = &mut shared {
             probe.poll()?;
         } else if let Some(probe) = &mut budget {
             probe.poll()?;

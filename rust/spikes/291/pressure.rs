@@ -4,6 +4,8 @@ use super::*;
 use browser_terminal::supervisor::replay::{Birth, Decoder, Memory};
 use std::sync::{Arc, Mutex};
 
+#[path = "broker.rs"]
+pub(super) mod broker;
 #[path = "reservations.rs"]
 pub(super) mod reservations;
 #[path = "shared.rs"]
@@ -14,6 +16,9 @@ const SEAT: usize = 8 * 1024 * 1024;
 // Only the bytes between '~' and '|' count. Neither marker occurs in the
 // shell banner, the counter records or the fixed printable payload.
 pub fn emit(out: &mut impl Write, seat: usize, step: usize, blocks: bool) -> io::Result<()> {
+    if Path::new("probe-broker").is_file() {
+        return broker::emit(out, seat, step);
+    }
     if blocks && Path::new("probe-shared").is_file() {
         return shared::emit(out, seat, step);
     }
@@ -43,6 +48,7 @@ pub fn emit(out: &mut impl Write, seat: usize, step: usize, blocks: bool) -> io:
 
 #[derive(Default)]
 pub struct Area {
+    broker: Option<broker::Address>,
     shared: Option<Arc<shared::Mapping>>,
     memory: Memory,
     seats: Vec<Birth>,
@@ -82,6 +88,7 @@ impl Area {
 }
 
 pub struct Meter {
+    broker: Option<broker::Sender>,
     shared: Option<(Arc<shared::Mapping>, usize)>,
     birth: Birth,
     slot: usize,
@@ -105,6 +112,10 @@ impl Meter {
             mapping.register(index, birth)?;
         }
         Ok(Self {
+            broker: state
+                .broker
+                .clone()
+                .map(|addr| broker::Sender::new(addr, index, birth)),
             shared: state.shared.clone().map(|m| (m, index)),
             birth,
             slot,
@@ -132,7 +143,9 @@ impl Meter {
                 } else {
                     raw
                 };
-                if let Some((mapping, index)) = &self.shared {
+                if let Some(b) = &mut self.broker {
+                    b.send(payload);
+                } else if let Some((mapping, index)) = &self.shared {
                     mapping
                         .push(*index, payload)
                         .expect("bounded shared workload");

@@ -281,6 +281,7 @@ impl Plan {
                         && ((!plan.by_seat && plan.seats == 9)
                             || (plan.seats == 10
                                 && (dir.join("probe-shared").is_file()
+                                    || dir.join("probe-broker").is_file()
                                     || (plan.images == "host"
                                         && dir.join("probe-reservations").is_file()))))))
                 && matches!(plan.images.as_str(), "holder" | "host"),
