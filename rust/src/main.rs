@@ -1067,6 +1067,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // The snapshot and the last audit lines are on the disk thread's
     // queue: let it finish before the process ends.
     let _ = tokio::task::spawn_blocking(move || disk.flush()).await;
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, windows))]
+    comparison::witness_window_exit();
     // This server's backlog files go with it: the connections they were
     // kept for have ended, or were given their time above.
     if !still_on_trial {

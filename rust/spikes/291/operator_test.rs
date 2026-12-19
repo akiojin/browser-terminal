@@ -1,10 +1,17 @@
 //! External observer for the disposable FR-18 fixtures.
 use super::*;
 
+#[path = "routes_test.rs"]
+mod routes_test;
+
 fn operator_lab(by_seat: bool) -> Lab {
     let mut lab = Lab::new(by_seat, 2, "host");
     fs::write(lab.dir.join("operator"), []).unwrap();
-    let w = &mut lab.world;
+    rotate_token(&mut lab.world);
+    lab
+}
+
+fn rotate_token(w: &mut World) {
     // The operator may leave the loopback fixture running for several minutes.
     let token = uuid::Uuid::new_v4().simple().to_string();
     let cfg = fs::read_to_string(&w.config)
@@ -12,7 +19,6 @@ fn operator_lab(by_seat: bool) -> Lab {
         .replace(&w.token, &token);
     fs::write(&w.config, cfg).unwrap();
     w.token = token;
-    lab
 }
 
 // Keep the prepared install out of the driver's PID-based directory, which
@@ -203,6 +209,15 @@ fn assert_quit(lab: &Lab, before: &[Value]) {
     );
     assert_eq!(lab.read("quit").as_ref(), Some(&before[0]["host"]));
     for (i, start) in before.iter().enumerate() {
+        let read = lab
+            .read(&format!("read-quit-{i}.json"))
+            .expect("missing read witness");
+        assert_eq!(read["writer"], before[0]["host"]);
+        assert_eq!(read["holder"], start["holder"]);
+        assert!(read["writer_alive"].is_boolean());
+        if lab.dir.join("during-save").is_file() {
+            assert_eq!(read["writer_alive"], false);
+        }
         let receipt = lab
             .read(&format!("ended-{i}.json"))
             .expect("missing receipt");
@@ -217,15 +232,20 @@ fn assert_quit(lab: &Lab, before: &[Value]) {
     }
 }
 
+fn verify_writer(w: &World, writer: ProcessId) {
+    let exe = browser_terminal::update::process::image_path(writer.pid).unwrap();
+    assert!(
+        exe.canonicalize().unwrap()
+            == layout::product_path(&w.install, Slot::A)
+                .canonicalize()
+                .unwrap()
+    );
+    assert!(writer.is_running());
+}
+
 fn kill_writer(lab: &Lab, before: &[Value]) {
     let writer = identity(&before[0]["host"]);
-    let exe = browser_terminal::update::process::image_path(writer.pid).unwrap();
-    assert_eq!(
-        exe.canonicalize().unwrap(),
-        layout::product_path(&lab.world.install, Slot::A)
-            .canonicalize()
-            .unwrap()
-    );
+    verify_writer(&lab.world, writer);
     assert!(writer.kill());
 }
 
@@ -240,6 +260,19 @@ fn comparison_loss_during_final_save() {
         let writer = &before[0]["host"];
         let tmp = lab.world.config_dir.join("sessions.index.json.tmp");
         let index = lab.world.config_dir.join("sessions.index.json");
+        let w = &lab.world;
+        let id = w.create_session("committed");
+        w.type_line(&id, "saved-before-cut");
+        let saved = w.stored();
+        assert_eq!(saved.len(), 1);
+        assert!(String::from_utf8_lossy(&saved[&id]).contains("got: saved-before-cut"));
+        let old = fs::read(&index).unwrap();
+        let tabs = w.sessions();
+        fs::write(lab.dir.join("defer-until-quit"), []).unwrap();
+        w.type_line(&id, "after-index");
+        let extra = w.create_session("temporary-only");
+        w.type_line(&extra, "only-in-temp");
+        assert!(fs::read(&index).unwrap() == old, "premature save");
         assert!(lab.read("during-save").is_none());
         assert!(lab.read("quit").is_none());
         lab.world.pick("quit");
@@ -248,19 +281,55 @@ fn comparison_loss_during_final_save() {
         });
         assert_eq!(lab.read("during-save").as_ref(), Some(writer));
         assert_eq!(lab.read("quit").as_ref(), Some(writer));
-        let old = fs::read(&index).ok();
         let pending = fs::read(&tmp).unwrap();
-        assert!(serde_json::from_slice::<Value>(&pending).unwrap()["sessions"].is_array());
+        let next: Value = serde_json::from_slice(&pending).unwrap();
+        let open = next["sessions"].as_array().unwrap();
+        assert_eq!(open.len(), 2);
+        assert!(open.iter().any(|s| s["id"] == extra));
+        let appended =
+            fs::read(w.config_dir.join("history").join(format!("open-{id}.log"))).unwrap();
+        assert!(appended[16..].starts_with(&saved[&id]));
+        assert!(String::from_utf8_lossy(&appended[16 + saved[&id].len()..])
+            .contains("got: after-index"));
         kill_writer(&lab, &before);
         host.child.wait().unwrap();
-        assert_eq!(fs::read(&index).ok(), old);
-        assert_eq!(fs::read(&tmp).unwrap(), pending);
+        assert!(fs::read(&index).unwrap() == old);
+        assert!(fs::read(&tmp).unwrap() == pending);
         for (i, r) in before.iter().enumerate() {
             assert!(identity(&r["holder"]).is_running());
             assert!(!lab.dir.join(format!("ended-{i}.json")).exists());
         }
         fs::remove_file(gate).unwrap();
         assert_quit(&lab, &before);
+        // Leave both indexes untouched. Only reset the simulated tray menu.
+        fs::remove_file(w.picks()).unwrap();
+        let mut successor = w.start_host(&[("BT_DEBUG_TRAY_PICKS", w.picks().to_str().unwrap())]);
+        w.wait_serving(OLD);
+        assert_eq!(w.sessions(), tabs);
+        assert_eq!(w.tab_order(), [id.clone()]);
+        w.type_line(&id, "next-save");
+        let transcript = w.transcript(&id);
+        for line in ["saved-before-cut", "after-index", "next-save"] {
+            assert_eq!(
+                transcript.matches(&format!("got: {line}")).count(),
+                1,
+                "{line}"
+            );
+        }
+        w.pick("quit");
+        assert_eq!(successor.exit_code(Duration::from_secs(30)), Some(0));
+        let after = w.stored();
+        assert_eq!(after.len(), 1);
+        assert!(after[&id].starts_with(&appended[16..]));
+        let text = String::from_utf8_lossy(&after[&id]);
+        assert_eq!(text.matches("session restored after restart").count(), 1);
+        assert_eq!(text.matches("got: next-save").count(), 1);
+        assert!(!tmp.exists());
+        println!(
+            "BT291_RESTART {}",
+            json!({"by_seat":by_seat,"committed":1,
+            "pending":2,"restored":1,"appended_once":true,"resaved":true,"tmp_removed":true})
+        );
         println!(
             "BT291_SAVE {}",
             json!({"by_seat":by_seat,"temporary_index":true,
@@ -269,12 +338,45 @@ fn comparison_loss_during_final_save() {
     }
 }
 
+fn window_result(event: bool, quit: bool, reads: &[Option<bool>], in_time: bool) -> &'static str {
+    if !event {
+        "no-close-event"
+    } else if !quit {
+        "no-quit"
+    } else if reads.contains(&Some(false)) {
+        "host-gone-at-read"
+    } else if reads.is_empty() || reads.contains(&None) {
+        "read-unconfirmed"
+    } else if !in_time {
+        "grace-incomplete"
+    } else {
+        "within-grace"
+    }
+}
+
+#[test]
+fn comparison_window_requires_live_reader_and_completion() {
+    let both = [Some(true); 2];
+    assert_eq!(window_result(false, true, &both, true), "no-close-event");
+    assert_eq!(window_result(true, false, &both, true), "no-quit");
+    assert_eq!(
+        window_result(true, true, &[None], false),
+        "read-unconfirmed"
+    );
+    assert_eq!(
+        window_result(true, true, &[Some(true), Some(false)], false),
+        "host-gone-at-read"
+    );
+    assert_eq!(window_result(true, true, &both, false), "grace-incomplete");
+    assert_eq!(window_result(true, true, &both, true), "within-grace");
+}
+
 #[cfg(windows)]
 mod manual {
     use super::*;
     use std::{env, os::windows::process::CommandExt, sync::mpsc, thread};
 
-    fn layout_by_seat() -> bool {
+    pub(super) fn layout_by_seat() -> bool {
         assert_eq!(env::var("BT291_DISPOSABLE").as_deref(), Ok("yes"));
         match env::var("BT291_LAYOUT").as_deref() {
             Ok("seat") => true,
@@ -300,10 +402,11 @@ mod manual {
     #[ignore = "prepare only, in a disposable Windows test logon"]
     fn prepare_login_entry() {
         let lab = operator_lab(layout_by_seat());
-        prepare_login(&lab);
+        let (route, end) = routes_test::selection_from_env();
+        routes_test::prepare(&lab, &route, &end);
         println!(
             "BT291_PREPARED {}",
-            json!({"run":lab.run,"by_seat":lab.by_seat})
+            json!({"run":lab.run,"by_seat":lab.by_seat,"route":route,"end":end})
         );
     }
 
@@ -342,7 +445,38 @@ mod manual {
         observe(&lab, || {
             lab.read("window-closed").is_some() || !writer.is_running()
         });
-        assert_eq!(lab.read("window-closed").as_ref(), Some(&first[0]["host"]));
+        // Wait only to collect evidence. Late receipts cannot replace the
+        // dying writer's own record that the holders had already exited.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while (writer.is_running() || !stopped(&first)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let matches_writer = |name| lab.read(name).as_ref() == Some(&first[0]["host"]);
+        let reads: Vec<_> = (0..lab.count())
+            .map(|i| {
+                let row = lab.read(&format!("read-quit-{i}.json"))?;
+                (row["writer"] == first[0]["host"] && row["holder"] == first[i]["holder"])
+                    .then(|| row["writer_alive"].as_bool())
+                    .flatten()
+            })
+            .collect();
+        let drained: Vec<_> = (0..lab.count())
+            .map(|i| {
+                lab.read(&format!("ended-{i}.json"))
+                    .is_some_and(|r| r["drained"] == true && r["reason"] == "quit")
+            })
+            .collect();
+        let event = matches_writer("window-closed");
+        let quit = matches_writer("quit");
+        let in_time = matches_writer("grace-complete");
+        let status = window_result(event, quit, &reads, in_time);
+        println!(
+            "BT291_WINDOW {}",
+            json!({"run":lab.run,"writer":writer,"close_event":event,
+            "quit":quit,"alive_at_read":reads,"drained":drained,"grace_complete":in_time,
+            "writer_alive":writer.is_running(),"all_gone":stopped(&first),"status":status})
+        );
+        assert_eq!(status, "within-grace");
         assert_quit(&lab, &first);
         wait_for("host and launcher exit", Duration::from_secs(20), || {
             !writer.is_running() && entry.try_wait().unwrap().is_some()
@@ -390,6 +524,7 @@ mod manual {
     #[test]
     #[ignore = "run by the operator in the second logon, open only"]
     fn second_logon_open() {
+        assert_eq!(env::var("BT291_DISPOSABLE").as_deref(), Ok("yes"));
         let run = uuid::Uuid::parse_str(&env::var("BT291_RUN").unwrap()).unwrap();
         let expected = env::var("BT291_HOLDER_PID")
             .unwrap()

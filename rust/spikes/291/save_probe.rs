@@ -11,6 +11,25 @@ use std::{
 
 static REQUEST: OnceLock<PathBuf> = OnceLock::new();
 static FINAL: OnceLock<PathBuf> = OnceLock::new();
+static FIXTURE: OnceLock<(PathBuf, Instant)> = OnceLock::new();
+
+pub fn arm(dir: &Path) {
+    if dir.join("pause-during-save").is_file() {
+        let _ = FIXTURE.set((dir.to_owned(), Instant::now()));
+    }
+}
+
+// Keep the last committed index distinguishable from the final snapshot.
+// Never defer the shutdown save or alter either file on disk.
+pub(crate) fn defer() -> bool {
+    FINAL.get().is_none()
+        && FIXTURE.get().is_some_and(|(dir, start)| {
+            start.elapsed() < Duration::from_secs(90)
+                && dir.join("pause-during-save").is_file()
+                && dir.join("defer-until-quit").is_file()
+                && !dir.join("abort").exists()
+        })
+}
 
 pub fn requested(dir: &Path) {
     let _ = REQUEST.set(dir.to_owned());

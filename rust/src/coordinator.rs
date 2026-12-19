@@ -1326,6 +1326,10 @@ impl Core {
     /// here, in order with every other state change; writing it is the
     /// disk thread's work.
     fn persist_now(&mut self) {
+        #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+        if crate::supervisor::save_probe::defer() {
+            return;
+        }
         if !self.restore_executed || self.saves_blocked || !self.guard.accepts_work() {
             // (During a handover the final save is the last one: what it
             // holds is what was confirmed, and what the next version

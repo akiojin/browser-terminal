@@ -309,14 +309,21 @@ fn interrupt_writer(lab: &Lab, before: &[Value], full: &[Value], case: Case, ext
     );
 }
 
-#[test]
-#[ignore = "diagnostic replay of the stage-nine failure, both extraction placements"]
-fn comparison_interrupted_publication() {
-    for extraction in ["host", "holder"] {
-        for by_seat in [true, false] {
-            for case in [Case::AfterReserve, Case::MidWrite] {
-                compare_shared(by_seat, case, extraction);
-            }
+fn interrupted_publication(extraction: &str) {
+    for by_seat in [true, false] {
+        for case in [Case::AfterReserve, Case::MidWrite] {
+            compare_shared(by_seat, case, extraction);
         }
     }
+}
+
+#[test]
+fn comparison_interrupted_publication_host() {
+    interrupted_publication("host");
+}
+
+#[test]
+#[ignore = "repeat the four interruptions with extraction in the holder"]
+fn comparison_interrupted_publication_holder() {
+    interrupted_publication("holder");
 }
