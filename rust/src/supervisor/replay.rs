@@ -606,6 +606,69 @@ mod tests {
     }
 
     #[test]
+    fn loss_is_visible_while_the_resume_point_is_unknown() {
+        let (quiet, busy) = ([1; 16], [2; 16]);
+        let mut m = Memory::with_limits(8, 8);
+        m.push(quiet, b"old");
+        assert!(m.release(quiet, 3));
+        m.push(quiet, b"\x1b[38;5;");
+        m.push(busy, b"12345678");
+        let early = Notice {
+            from: 3,
+            evicted_to: 10,
+            resume: None,
+        };
+        assert_eq!(m.notice(quiet, 3), Some(early));
+        assert_eq!(
+            m.loss(quiet, 3).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!m.accept(quiet, None, 10));
+        m.push(quiet, b"45mok");
+        assert_eq!(
+            m.notice(quiet, 3),
+            Some(Notice {
+                resume: Some(13),
+                ..early
+            })
+        );
+        assert_eq!(m.read(quiet, 13, 4).unwrap(), b"ok");
+        let loss = m.loss(quiet, 3).unwrap();
+        assert!(m.accept(quiet, loss, 15));
+        assert_eq!(m.notice(quiet, 15), None);
+    }
+
+    #[test]
+    fn a_clean_receipt_cannot_hide_a_new_eviction() {
+        let id = [1; 16];
+        let mut m = Memory::with_limits(4, 4);
+        m.push(id, b"abcd");
+        assert_eq!(m.read(id, 0, 4).unwrap(), b"abcd");
+        m.push(id, b"ef");
+        assert!(!m.accept(id, None, 4));
+        assert_eq!(m.pending(id), 4);
+        let loss = m.loss(id, 0).unwrap();
+        assert!(m.accept(id, loss, 4));
+        assert!(!m.accept(id, loss, 6));
+        assert_eq!(m.read(id, 4, 2).unwrap(), b"ef");
+        assert!(m.accept(id, None, 6));
+    }
+
+    #[test]
+    fn no_credit_discards_without_claiming_space_or_losing_scanner_state() {
+        let id = [2; 16];
+        let mut m = Memory::with_limits(4, 4);
+        m.discard(id, b"\x1b[3").unwrap();
+        m.discard(id, b"1").unwrap();
+        assert_eq!((m.pending(id), m.used, m.lost(id)), (0, 0, 4));
+        assert_eq!(m.notice(id, 0).unwrap().resume, None);
+        m.push(id, b"mOK");
+        assert!(m.discard(id, b"x").is_err());
+        assert_eq!(m.notice(id, 0).unwrap().resume, Some(5));
+        assert_eq!(m.read(id, 5, 3).unwrap(), b"OK");
+    }
+
+    #[test]
     fn quiet_seat_does_not_certify_incomplete_utf8_or_escapes() {
         let (quiet, busy) = ([1; 16], [2; 16]);
         for (head, rest) in [
