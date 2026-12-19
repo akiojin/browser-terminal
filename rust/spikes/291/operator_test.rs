@@ -1,6 +1,86 @@
 //! External observer for the disposable FR-18 fixtures.
 use super::*;
 
+fn watch(lab: &Lab) -> Option<Vec<Value>> {
+    (0..lab.count())
+        .map(|i| lab.read(&format!("watch-{i}.json")))
+        .collect()
+}
+
+fn next_sample(lab: &Lab, prev: &[Value]) -> Vec<Value> {
+    let mut sample = None;
+    wait_for("independent progress", Duration::from_secs(10), || {
+        sample = watch(lab);
+        sample.as_ref().is_some_and(|rows| {
+            rows.iter().zip(prev).all(|(r, p)| {
+                r["seats"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(p["seats"].as_array().unwrap())
+                    .all(|(new, old)| new["seq"].as_u64() > old["seq"].as_u64())
+            })
+        })
+    });
+    let rows = sample.unwrap();
+    check_progress(prev, &rows);
+    rows
+}
+
+// Only a denial from the open itself counts. A successful open still
+// needs the identity of the expected server for the positive control.
+fn pipe_status(open: Result<u32, i32>, expected: u32) -> &'static str {
+    match open {
+        Ok(pid) if pid == expected => "connected",
+        Ok(_) => "wrong-server",
+        Err(5) => "denied",
+        Err(2) => "absent",
+        Err(231) => "busy",
+        Err(121) => "timeout",
+        Err(_) => "unknown",
+    }
+}
+
+#[cfg(windows)]
+fn open_pipe(run: uuid::Uuid, expected: u32) -> &'static str {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let result = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!(r"\\.\pipe\bt291-{run}-0"));
+    match result {
+        Ok(file) => {
+            let mut pid = 0;
+            // SAFETY: the client handle remains open and pid is writable.
+            if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+                return "unverified";
+            }
+            pipe_status(Ok(pid), expected)
+        }
+        Err(e) => pipe_status(Err(e.raw_os_error().unwrap_or(-1)), expected),
+    }
+}
+
+#[cfg(windows)]
+fn control(lab: &Lab, holder: ProcessId, phase: &str) {
+    let run = uuid::Uuid::parse_str(&lab.run).unwrap();
+    wait_for("same-logon open", Duration::from_secs(10), || {
+        assert!(holder.is_running());
+        let status = open_pipe(run, holder.pid);
+        if status == "busy" {
+            return false;
+        }
+        println!(
+            "BT291_PIPE {}",
+            json!({"run":run,"phase":phase,"status":status,"holder":holder})
+        );
+        assert_eq!(status, "connected");
+        assert!(holder.is_running());
+        true
+    });
+}
+
 #[test]
 fn comparison_operator_watch_outlives_host() {
     for by_seat in [true, false] {
@@ -12,7 +92,9 @@ fn comparison_operator_watch_outlives_host() {
         kill_writer(&lab, &first);
         host.child.wait().unwrap();
         assert!(lab.world.who().is_none());
-        let away = next_sample(&lab, &before);
+        // Discard the sample that may have been in flight at process exit.
+        let boundary = next_sample(&lab, &before);
+        let away = next_sample(&lab, &boundary);
         let later = next_sample(&lab, &away);
         #[cfg(windows)]
         {
@@ -21,6 +103,9 @@ fn comparison_operator_watch_outlives_host() {
             assert_eq!(open_pipe(uuid::Uuid::new_v4(), expected.pid), "absent");
             control(&lab, expected, "after");
         }
+        // The first frame after a fast reconnect can still carry the last
+        // counter. Witness another advance before allowing reconnection.
+        next_sample(&lab, &later);
         let mut successor = lab.launch();
         let current = lab.sample(lab.world.wait_serving(OLD), 0);
         check_progress(&later, &current);

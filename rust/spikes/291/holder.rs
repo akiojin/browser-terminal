@@ -398,6 +398,8 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     #[cfg(windows)]
     let mut filled = false;
     let mut turn = 1;
+    let operator = dir.join("operator").is_file();
+    let mut next_sample = Instant::now();
     let mut complete = false;
     let quit = dir.join("quit");
     let pause = dir.join("pause-during-save");
@@ -445,6 +447,14 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 .unwrap()
                 .send(pty::PtyOp::Write(vec![b'x'; 8 * 1024 * 1024]));
             filled = true;
+        }
+        if operator && Instant::now() >= next_sample {
+            let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
+            record(
+                &dir.join(format!("watch-{i}.json")),
+                &json!({"holder":ProcessId::current(),"seats":rows}),
+            )?;
+            next_sample = Instant::now() + Duration::from_millis(300);
         }
         if turn <= 2 && dir.join(format!("sample-{turn}")).is_file() {
             let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
