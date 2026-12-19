@@ -400,8 +400,9 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let mut turn = 1;
     let mut complete = false;
     let quit = dir.join("quit");
+    let pause = dir.join("pause-during-save");
     #[cfg(target_os = "macos")]
-    let pause = dir.join("pause-before-save");
+    let before_save = dir.join("pause-before-save");
     let mut wire_ended = false;
     let reason = loop {
         if !wire_ended
@@ -464,12 +465,11 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 break "close";
             }
         }
-        // The pre-save fault test lets the first poll of the request
-        // happen only after the driver has observed the writer's death.
-        #[cfg(target_os = "macos")]
+        // The fault tests defer the first read of Quit until the external
+        // observer has witnessed the writer's death.
         let poll_quit = !pause.is_file();
-        #[cfg(windows)]
-        let poll_quit = true;
+        #[cfg(target_os = "macos")]
+        let poll_quit = poll_quit && !before_save.is_file();
         if poll_quit && quit.is_file() {
             break "quit";
         }

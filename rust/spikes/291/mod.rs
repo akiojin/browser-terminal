@@ -372,6 +372,8 @@ pub fn quit() {
     if let Some(dir) = ACTIVE.get() {
         if let Err(e) = record(&dir.join("quit"), &ProcessId::current()) {
             eprintln!("comparison: shutdown request: {e}");
+        } else if dir.join("pause-during-save").is_file() {
+            browser_terminal::supervisor::save_probe::requested(dir);
         }
     }
 }

@@ -2553,6 +2553,10 @@ impl Core {
     /// would replace it with an empty list). The caller must let the disk
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
+        #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+        if let Some(target) = &self.cfg.store {
+            crate::supervisor::save_probe::begin(&target.disk);
+        }
         self.persist_now();
         self.persist_due = None;
         let mut shells = Vec::new();
