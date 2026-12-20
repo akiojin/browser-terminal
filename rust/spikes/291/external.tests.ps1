@@ -41,6 +41,8 @@ try {
         $start = @{run=$fixtureId; source='operator'; by_seat=$cell.layout -eq 'seat'; route=$cell.route; end=$cell.end}
         $result = $start.Clone()
         $result.initial = @{via=if ($job) {'job-wrapper'} else {'driver-console'}; test_job=if ($job) {$true}}
+        $result.initial.console = $true
+        $result.initial.ambient = @{in_job=$job; limit_flags=if ($job) {8192}}
         $result.successor = @{via=if ($update) {'updater-relay'} else {'driver-console'}; test_job=if ($job) {$false}}
         $result.phase = if ($update) {'handover'} elseif ($inside) {'quiescing'} else {'serving'}
         $result.continued = $result.away_samples = 2
@@ -62,18 +64,44 @@ try {
         if ((Read-RouteEvidence $log $cell) -ne $fixtureId) { throw 'Wrong ID' }
         $lines.Replace('operator','control') | Set-Content -LiteralPath $log
         Assert-Rejected $log $cell
+        $lines.Replace('"in_job":false','"in_job":true').Replace('"limit_flags":8192','"limit_flags":0') | Set-Content -LiteralPath $log
+        Assert-Rejected $log $cell
         $lines[0..($lines.Count - 2)] | Set-Content -LiteralPath $log
         Assert-Rejected $log $cell
     }
 
     $seat = [guid]::NewGuid().ToString()
     $area = [guid]::NewGuid().ToString()
-    @(
-        "BT291_TRACE $(@{sample=@{run=$seat; seats=@(1)}} | ConvertTo-Json -Compress)"
-        "BT291_TRACE $(@{sample=@{run=$area; seats=@(1,2)}} | ConvertTo-Json -Compress)"
-    ) | Set-Content -LiteralPath $log
-    $result = Read-PairedEvidence $log
-    if ($result.seat -ne $seat -or $result.area -ne $area) { throw 'Wrong paired IDs' }
+    foreach ($item in '2+3','4b','5-output','5-blocked') {
+        $lines = foreach ($id in $seat,$area) {
+            $data = @{by_seat=($id -eq $seat);run=$id}
+            if ($item -like '5-*') {
+                foreach ($stage in 'base','first') {
+                    $data.phase = $stage
+                    "BT291_SEAT $($data | ConvertTo-Json -Compress)"
+                }
+            }
+            "BT291_TRACE $(@{sample=@{run=$id; seats=@(1)}} | ConvertTo-Json -Compress)"
+            if ($item -eq '2+3') {
+                "BT291 $($data | ConvertTo-Json -Compress)"
+            } elseif ($item -eq '4b') {
+                "BT291_RESTART $($data | ConvertTo-Json -Compress)"
+                "BT291_SAVE $($data | ConvertTo-Json -Compress)"
+            } else {
+                foreach ($stage in 'before','after') {
+                    $data.phase = $stage
+                    "BT291_SEAT $($data | ConvertTo-Json -Compress)"
+                }
+            }
+        }
+        $lines | Set-Content -LiteralPath $log
+        $result = Read-PairedEvidence $log $item
+        if ($result.seat -ne $seat -or $result.area -ne $area) { throw 'Wrong paired IDs' }
+        $lines[0..($lines.Count - 2)] | Set-Content -LiteralPath $log
+        $rejected = $false
+        try { $null = Read-PairedEvidence $log $item } catch { $rejected = $true }
+        if (!$rejected) { throw 'Accepted an incomplete pair' }
+    }
     Write-Host 'Plan and synthetic evidence checks passed.'
 } finally {
     Remove-Item -LiteralPath $log

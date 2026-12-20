@@ -92,6 +92,11 @@ function Read-RouteEvidence($log, $cell) {
     }
     if ($result.initial.via -ne $initial -or $result.successor.via -ne $next -or
         $result.phase -ne $phase) { throw 'Wrong launch context' }
+    $ambient = $result.initial.ambient
+    if ($ambient.in_job -ne $job -or ($job -and $ambient.limit_flags -ne 8192) -or
+        (!$job -and $null -ne $ambient.limit_flags) -or $result.initial.console -ne $true) {
+        throw 'Unexpected initial Job or missing console evidence'
+    }
     if ($job) {
         if ($events.JOB[0].run -ne $run -or $true -ne $result.initial.test_job -or
             $null -eq $result.successor.test_job -or $false -ne $result.successor.test_job) { throw 'Wrong Job membership' }
@@ -103,22 +108,51 @@ function Read-RouteEvidence($log, $cell) {
 
 # The existing non-ignored tests loop over seat, then area. Use the run
 # carried by each actual sample, never infer an ID from a cargo exit code.
-function Read-PairedEvidence($log) {
+function Read-PairedEvidence($log, $item) {
     $ids = [ordered]@{}
+    $expected = switch ($item) {
+        '2+3' { 'BT291' }
+        '4b' { 'BT291_RESTART,BT291_SAVE' }
+        '5-output' { 'base,first,before,after' }
+        '5-blocked' { 'base,first,before,after' }
+        default { throw 'Unknown paired test' }
+    }
+    $events = @{seat=@(); area=@()}
+    $layout = $null
     foreach ($line in [IO.File]::ReadLines($log)) {
-        if ($line -match '\bBT291_TRACE (\{.*\})$') {
-            $sample = ($Matches[1] | ConvertFrom-Json).sample
-            $run = ([guid]$sample.run).ToString()
-            $layout = switch ($sample.seats.Count) {
-                1 { 'seat' }
-                2 { 'area' }
-                default { throw 'Unexpected seat count' }
+        if ($line -notmatch '\b(BT291(?:_TRACE|_SEAT|_SAVE|_RESTART)?) (\{.*\})$') { continue }
+        $key = $Matches[1]
+        $row = $Matches[2] | ConvertFrom-Json
+        if ($key -eq 'BT291_TRACE') {
+            $run = ([guid]$row.sample.run).ToString()
+            if (!$layout) {
+                $layout = 'seat'
+                $ids.seat = $run
+            } elseif ($ids[$layout] -ne $run) {
+                if ($layout -eq 'area') { throw 'Third or reordered ID' }
+                $layout = 'area'
+                $ids.area = $run
             }
-            if ($ids.Contains($layout) -and $ids[$layout] -ne $run) { throw 'Conflicting IDs' }
-            $ids[$layout] = $run
+        } elseif ($key -eq 'BT291_SEAT') {
+            # The first two snapshots precede the first TRACE for each layout.
+            $which = if ($row.by_seat) { 'seat' } else { 'area' }
+            $events[$which] += $row
+        } else {
+            if (!$layout -or $row.by_seat -ne ($layout -eq 'seat')) { throw 'Wrong completion layout' }
+            $events[$layout] += $key
         }
     }
     if (($ids.Keys -join ',') -ne 'seat,area') { throw 'Missing paired observations' }
+    foreach ($which in $ids.Keys) {
+        $values = $events[$which]
+        if ($item -like '5-*') {
+            foreach ($row in $values) {
+                if ($row.run -ne $ids[$which]) { throw 'Wrong external observation' }
+            }
+            $values = $values.phase
+        }
+        if (($values -join ',') -ne $expected) { throw "Incomplete $item evidence" }
+    }
     return $ids
 }
 
@@ -175,6 +209,7 @@ $env:CARGO_TARGET_DIR = "$base\build"
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:BT_BUILD_COMMIT = $Revision
 $env:BT291_DISPOSABLE = 'yes'
+$env:BT291_EXTERNAL = 'yes'
 $test = 'comparison::operator_test::routes_test::operator_route'
 $common = @('test','--locked','--features','supervisor-lab','--test','update_e2e',$test)
 $chain | ConvertTo-Json | Set-Content -LiteralPath "$out\ancestry.json"
@@ -206,7 +241,7 @@ foreach ($cell in $plan) {
         $entry.exitCode = Invoke-TestDriver $log $argsForTest
         if ($entry.exitCode -ne 0) { throw "Driver failed: $name" }
         if ($cell.layout -eq 'both') {
-            $entry.run = Read-PairedEvidence $log
+            $entry.run = Read-PairedEvidence $log $cell.route
             $ids = $entry.run.Values
         } else {
             $entry.run = Read-RouteEvidence $log $cell
