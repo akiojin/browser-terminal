@@ -6,11 +6,24 @@
 
 [専用ログオンの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881824233)・[12 マスの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881900770)に従う。本人が試験用のローカル標準ユーザー A・B を用意する。観測用 bt は A で起動する使い捨てコピー。試行の本体・保持側・席内要求用の外側の bt とは別のプロセスで、試行の終了操作の対象に含めない。
 
-| マス | ドライバーの起動者・場所 | 観測と記録 |
-|---|---|---|
-| 外部 CLI 6、外部 Job 6 | 本人が A の外部 PowerShell から下記スクリプトを 1 回起動 | 実施席が観測用 bt 経由で観測・回収。ここから起動しない |
-| 席内更新 6、項目 2・3・4b・5 の 10 | [追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)により同じ A の外部 PowerShell から起動 | ドライバーの親と、実際に更新を要求した席を別々に記録 |
-| Explorer 6、ログイン 6、窓閉鎖 2、別ログオン 2 | A の外部 PowerShell と本人の操作。項目 6 の開く操作だけ B | [本人用 H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)。ログイン試験は観測用 bt の作業と回収を終えてから行う |
+[追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)に従い、**本人が A の外部 PowerShell から下記の `external.ps1` を全件指定で 1 回起動し、実施席が観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
+
+| 記録用紙の条件 | マス数 | ドライバーの起動場所・方法 | 実際の操作と観測の区別 |
+|---|---:|---|---|
+| 1 外部 CLI | 6 | A 外部 PowerShell・一括 | ドライバーから固定入口を直接起動。初回は `driver-console` |
+| 1 エクスプローラー | 6 | A 外部 PowerShell・H01〜06 | 本人が A でダブルクリック。人の目で初回起動を確認 |
+| 1 ログイン | 6 | A 外部 PowerShell・H11〜16 | 本人が A だけ再ログインし、自動起動を確認。観測用 bt は停止済み。再ログイン後の外部窓で記録を回収 |
+| 1 外部 Job | 6 | A 外部 PowerShell・一括 | 専用 Job 内のラッパーが初回起動。後継は専用 Job 外 |
+| 1 席内からの更新 | 6 | A 外部 PowerShell・一括 | 試行専用の別の bt の席から CLI が更新を要求。要求元の前・不在中・後を照合 |
+| 2 連続更新 | 2 | A 外部 PowerShell・一括 | 項目 3 と同じ試行で 2 回の確定・A 再利用と両席の継続を記録 |
+| 3 再取得 | 2 | A 外部 PowerShell・一括 | 項目 2 と同じ試行で再起動後のポート・排他ロック・再接続を別判定 |
+| 4a 前面窓 | 2 | A 外部 PowerShell・H07〜08 | 本人が試験窓だけを閉じ、別の窓から回収と猶予内の完了を確認 |
+| 4b 最終保存中 | 2 | A 外部 PowerShell・一括 | ドライバーが停止点で本体だけを終了。保持側の回収と復元を確認 |
+| 5 出力中 | 2 | A 外部 PowerShell・一括 | 出力中の席だけを終了。実施席が残留と別席への影響を外部からも確認 |
+| 5 入力詰まり | 2 | A 外部 PowerShell・一括 | 書き込み停止を確認した席だけを終了。出力中とは別試行で同じ外部確認 |
+| 6 別ログオン | 2 | A と B の外部 PowerShell・H09〜10 | 本人が A → B → A と切り替え、B は開く操作だけ。A で前後の接続を照合 |
+
+H01〜H16 は本人の操作と外部窓の記録を実施席が照合する。H11〜H16 は観測用 bt に依存する作業と記録回収を終えてから最後に行う。
 
 ### 外部から起動する理由と最初の停止点
 
@@ -56,7 +69,7 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison:: -- 
 
 ## 操作待ちと停止点
 
-手順は [第10段の監査基準の範囲ア](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7861525072) に対応する。各試行は本体抽出で 2 席。上記の分担に従い、原則として A の外部 PowerShell から `rust/` で実行する。手動条件では毎回、試験専用のログオンであることを確認してから環境変数をこの PowerShell にだけ設定する。`seat` と `area` は別々に実行する。
+手順は [第10段の監査基準の範囲ア](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7861525072) に対応する。各試行は本体抽出で 2 席。上記の分担に従い、項目 6 の B 側の操作を除き、A の外部 PowerShell から `rust/` で実行する。手動条件では毎回、試験専用のログオンであることを確認してから環境変数をこの PowerShell にだけ設定する。`seat` と `area` は別々に実行する。
 
 ```powershell
 $env:BT291_DISPOSABLE = 'yes'

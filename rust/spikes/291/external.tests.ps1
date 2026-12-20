@@ -3,9 +3,27 @@
 $path = Join-Path $PSScriptRoot 'external.ps1'
 $short = @(. $path)
 $full = @(& $path -All)
-if (($short | Sort-Object layout,route,end -Unique).Count -ne 12 -or
-    ($short | Where-Object route -NotIn 'console','job') -or
-    ($full | Sort-Object layout,route,end -Unique).Count -ne 22) { throw 'Unexpected plan' }
+# Expand both-layout calls and the shared rebind/update test into FR-18 cells.
+function Assert-Plan($actual, $routes, $items) {
+    $expected = foreach ($layout in 'seat','area') {
+        foreach ($route in $routes) {
+            foreach ($ending in 'update','kill','tree') { "$layout/$route/$ending" }
+        }
+        foreach ($item in $items) { "$layout/$item" }
+    }
+    $cells = foreach ($call in $actual) {
+        if ($call.layout -eq 'both' -and $call.end -eq 'paired') {
+            foreach ($item in $call.route.Split('+')) { "seat/$item"; "area/$item" }
+        } else {
+            "$($call.layout)/$($call.route)/$($call.end)"
+        }
+    }
+    if ($cells[0] -ne 'seat/console/update' -or (Compare-Object $expected $cells)) {
+        throw 'Pilot or cell coverage mismatch'
+    }
+}
+Assert-Plan $short @('console','job') @()
+Assert-Plan $full @('console','job','inside') @('2','3','4b','5-output','5-blocked')
 
 function Assert-Rejected($log, $cell) {
     try { $null = Read-RouteEvidence $log $cell } catch { return }
