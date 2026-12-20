@@ -48,9 +48,21 @@ pwsh.exe -NoProfile -NoExit -File "%LOCALAPPDATA%\BT291\src\rust\spikes\291\exte
 - seat、area の順で console、job、全件時はさらに inside を各 update、kill、tree の順に実行する。各回は下の `operator_route` だけを新しい試行 ID で実行し、外部 Job の作成・所属照合・終了は既存のドライバーに任せる。終了方法をスクリプト側で代替しない。
 - 全件時は続いて下記の項目 2・3 共通試験、4b、5 出力中、5 入力詰まりを各 1 回、正確な試験名で呼ぶ。これらは各試験が seat と area を順に実行する。合計 22 回のドライバー呼び出しで 28 マス。項目 2 と 3 は同一構成の同じ試行 ID をそれぞれに記入し、固有の証拠は分ける。項目 5 の外部採取はドライバーが同期実行し、実施席が観測用 bt 経由で回収する。WR2 は別記録。
 
-実施席は観測用 bt 経由で A の `%LOCALAPPDATA%\BT291\external-<SHA>` の `ancestry.json`、`index.jsonl`、各マスの標準出力・エラーをローカルで照合する。開始・終了日時、作業名、実行文脈、試行 ID を対応付ける。`review` は記録の確認待ち。成功判定には下記の外部観測・回収確認も必要。生ログを転載しない。
+実施席は観測用 bt 経由で A の `%LOCALAPPDATA%\BT291\external-<SHA>` の `ancestry.json`、`index.jsonl`、各マスの観測値と標準エラーの分類を照合する。開始・終了日時、作業名、実行文脈、試行 ID を対応付ける。`review` は記録の確認待ち。成功判定には下記の外部観測・回収確認も必要。生ログを転載しない。
 
-失敗、ドライバー 1 呼び出し 360 秒超過、記録欠落・不一致時は次へ進まない。強制回収や自動再試行はしない。中断時は最後の開始行と ROUTE_START を確認し、未発行 ID は捏造しない。未着手分は未測定。実施席が残留と原因を確認し、旧記録を保護した上で未実施の試験を下記の個別手順で A の外部 PowerShell から実行する。両構成一組の再試行では両方とも新しい ID で残す。既存の結果ディレクトリには上書きしない。観測終了時は観測用コピーだけを停止し、待受解放後に受け渡し用設定を削除する。A・B と再確認用記録は監査結果の投稿まで保護する。
+失敗、ドライバー 1 呼び出し 360 秒超過、記録欠落・不一致時は次へ進まない。強制回収や自動再試行はしない。中断時は最後の開始行と ROUTE_START を確認し、未発行 ID は捏造しない。未着手分は未測定。観測終了時は観測用コピーだけを停止し、待受解放後に受け渡し用設定を削除する。A・B と再確認用記録は監査結果の投稿まで保護する。
+
+### 一括実行の中断後に 1 件だけ再試行する
+
+1. 実施席が下記の `index` と標準エラーの分類、残留の有無を照合し、旧記録を保護する。試行が残っている間は再開しない。初回確認を終えていないときは `seat-console-update` だけを再試行できる。確認済みの試行 ID を入力すると A の `BT291\pilot-<SHA>.reviewed` に記録される。手で作らない。
+2. 本人が A の新しい外部窓を Win+R から起動する。下は項目 5 の入力詰まりの例。出力中なら `both-5-output-paired`。その他は一括実行の予定表にある作業名を使う。対象 SHA は初回と同じにし、`-All` は併用しない。
+
+```text
+pwsh.exe -NoProfile -NoExit -File "%LOCALAPPDATA%\BT291\src\rust\spikes\291\external.ps1" -Run -Revision <SHA> -Retry both-5-blocked-paired
+```
+
+3. 画面の `Evidence attempt` に出る 32 桁の英数字（16 進数）を控える。実行のたびに `external-<SHA>-retry-<Attempt>` を新設し、親の連鎖、索引、標準出力・標準エラーをまとめて保存する。この保存先 ID は Rust の試行 ID（run）と別で、run 発行前の失敗でも使える。両構成一組の試験では両方の新しい run を元の試行と分けて記録する。
+4. **項目 5 を含む個別再試行でも、必ずこのスクリプトを使う。** 一括・個別ともドライバーの子プロセス環境に毎回 `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` を設定する。呼び出し元の環境には設定せず、試験プロセスの終了で両方とも破棄される。回収確認後に専用窓を閉じる。下の比較用 cargo コマンドだけで代用しない。各構成に base、first、before、after がそろわなければ止める。
 
 予定表と記録の読み取りだけを確認する場合は、`rust/` で `pwsh -NoProfile -File .\spikes\291\external.tests.ps1` と `pwsh -NoProfile -File .\spikes\291\observer.tests.ps1` を実行する。模擬ログを使い、bt の起動や接続は行わない。
 
@@ -62,6 +74,14 @@ pwsh.exe -NoProfile -NoExit -File "%LOCALAPPDATA%\BT291\src\rust\spikes\291\exte
 pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認したPID> -Port <確認した番号> -Revision <SHA> -Record both-5-output-paired
 ```
 
+**再試行を回収するときは、すべての呼び出しに同じ `-Attempt` を付ける。** 省略すると初回一括の記録を選ぶ。指定先がなければ停止し、初回の記録には戻らない。まず `-Record index` の attempt、cell、revision、run、exitCode、failure を確認し、`ancestry`、作業名の観測値、同じ作業名の `-Stderr` を照合する。
+
+```text
+pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認したPID> -Port <確認した番号> -Revision <SHA> -Attempt <32桁> -Record both-5-blocked-paired -Stderr
+```
+
+`-Stderr` は選んだ作業の `.log.err` を A で読み、時間切れ・アクセス拒否・アサーション・パニック・ビルド・ドライバー・その他の行数だけを返す。標準出力に観測値がない場合も単独で使える。索引の failure は driver（実行失敗）、timeout（監視期限超過）、evidence（記録照合失敗）を区別する。分類だけで原因を断定せず、判別できなければ原因未確認と記録する。エラー本文、パス、ヘッダー、要求内容を表示・転載しない。
+
 - 毎回、本人が確認した A の観測用ディレクトリをローカルで指定する。ACL、所有者、待受、認証付き `/version` の PID を照合する。接続先は 127.0.0.1 の同じポートに固定し、要求ごとに待受 PID を再確認する。トークンを引数・環境変数・URL・画面・例外に出さない。
 - `/api/sessions` で観測専用の新規席を作る。`/api/exec` は席 ID・名前・割当を指定し、実施席と A でハッシュが一致する [read-observations.ps1](read-observations.ps1) だけを実行する。試験対象への入力・終了・ファイル変更は行わない。観測用の席は観測用 bt の停止時にまとめて終了する。
 - `/api/transcript` を exec の seq から 300 ms 間隔で最長 30 秒照合する。新しい識別子で囲まれた結果 JSON だけを返す。コマンドのエコー、端末履歴、標準エラー、要求ヘッダー、応答全文は表示しない。取得失敗・時間切れ・取り違えは停止し、設定の直接表示で補わない。
@@ -69,7 +89,7 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 
 ### 項目 5 の外部確認（出力中・入力詰まり × 両構成）
 
-本人の追加操作や API の応答速度に頼らず、[外部ドライバー](comparison.rs) が [独立した採取プロセス](seat-sample.ps1) を同期起動する。Windows x64 の比較ビルドで `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` のときだけ有効。一括スクリプトは両方を設定する。通常の対照試験には待ちを入れない。採取は読み取り専用で、保持側のハンドル番号を [Windows の PSS ハンドルスナップショット](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/ne-processsnapshot-pss_capture_flags) から取得する。保持側の実体が試行用 holders 配下であり PID と生成時刻が一致することを先に確認する。
+本人の追加操作や API の応答速度に頼らず、[外部ドライバー](comparison.rs) が [独立した採取プロセス](seat-sample.ps1) を同期起動する。Windows x64 の比較ビルドで `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` のときだけ有効。一括・個別とも両方を設定する。通常の対照試験には待ちを入れない。採取は読み取り専用で、保持側のハンドル番号を [Windows の PSS ハンドルスナップショット](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/ne-processsnapshot-pss_capture_flags) から取得する。保持側の実体が試行用 holders 配下であり PID と生成時刻が一致することを先に確認する。
 
 | BT291_SEAT の phase | 採取時点と照合 |
 |---|---|

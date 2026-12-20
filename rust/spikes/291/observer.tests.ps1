@@ -3,9 +3,14 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $Revision = 'a' * 40
 $Record = 'seat-console-update'
+$Attempt = ''
+$Stderr = $false
+$retryId = [guid]::NewGuid().ToString('N')
 $authorization = @{Parameter=[guid]::NewGuid().ToString('N')}
 $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
 $log = Join-Path $root "$Record.log"
+$retryRoot = (New-Item -ItemType Directory -Path "$root-retry-$retryId").FullName
+$retryLog = Join-Path $retryRoot "$Record.log"
 $clientSource = Get-Content -Raw -LiteralPath "$PSScriptRoot\check-observer.ps1"
 $readerSource = Get-Content -Raw -LiteralPath "$PSScriptRoot\read-observations.ps1"
 # Load only the result collector, never the real HTTP or credential code.
@@ -35,7 +40,10 @@ function Send-ObserverRequest($Path, $Body) {
     $previous = [Console]::Out
     try {
         [Console]::SetOut($writer)
-        & ([scriptblock]::Create($source)) -Revision $Revision -Tag $tag -Record $Record
+        $options = @{}
+        if ($fake.command -match "-Attempt '([a-f0-9]{32})'") { $options.Attempt = $Matches[1] }
+        if ($fake.command.Contains(' -Stderr')) { $options.Stderr = $true }
+        & ([scriptblock]::Create($source)) -Revision $Revision -Tag $tag -Record $Record @options
     } finally { [Console]::SetOut($previous) }
     return @{session='abcd1234'; name=$fake.name; text=$fake.command + $writer.ToString()}
 }
@@ -47,8 +55,20 @@ try {
     $rejected = $false
     try { $null = Receive-Observations } catch { $rejected = $_.Exception.Message -eq 'Secret' }
     if (!$rejected) { throw 'Unsafe output' }
+    $Attempt = $retryId
+    'BT291_ROUTE {"phase":"retry"}' | Set-Content -LiteralPath $retryLog
+    if ((Receive-Observations) -ne '[{"event":"BT291_ROUTE","data":{"phase":"retry"}}]') { throw 'Wrong attempt' }
+    $Stderr = $true
+    @("panicked at $($authorization.Parameter)",'timed out: sensitive text','Authorization: Bearer secret') |
+        Set-Content -LiteralPath "$retryLog.err"
+    $json = Receive-Observations
+    $summary = $json | ConvertFrom-Json
+    if ($summary.attempt -ne $retryId -or $summary.counts.panic -ne 1 -or $summary.counts.timeout -ne 1 -or
+        $summary.counts.other -ne 1 -or $json -match 'sensitive|Authorization|secret') { throw 'Incorrect stderr summary' }
     Write-Host 'Synthetic observer checks passed.'
 } finally {
+    Remove-Item -LiteralPath $retryLog,"$retryLog.err" -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $retryRoot
     Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $root
 }

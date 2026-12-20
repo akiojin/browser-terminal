@@ -7,12 +7,16 @@ param(
     [Parameter(Mandatory)][ValidateRange(1,65535)][int]$Port,
     [string]$Account = 'BT291A',
     [ValidatePattern('\A[a-f0-9]{40}\z')][string]$Revision,
+    [ValidatePattern('\A[a-f0-9]{32}\z')][string]$Attempt,
+    [switch]$Stderr,
     [ValidatePattern('\A(index|ancestry|(seat|area)-(console|job|inside)-(update|kill|tree)|both-(2\+3|4b|5-output|5-blocked)-paired)\z')]
     [string]$Record
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $VerbosePreference = $DebugPreference = 'SilentlyContinue'
+if (($Attempt -or $Stderr) -and !$Record) { throw 'Record required' }
+if ($Stderr -and $Record -in 'index','ancestry') { throw 'Select a driver record' }
 $ok = $false
 $client = $result = $null
 # All paths are chosen below. Never return a request, transcript or error body.
@@ -44,9 +48,12 @@ function Receive-Observations {
     if ($seat.id -cnotmatch '\A[0-9a-f]{8}\z' -or $seat.name -cne $name -or !$seat.alive) { throw 'Seat' }
     $hash = (Get-FileHash -LiteralPath "$PSScriptRoot\read-observations.ps1" -Algorithm SHA256).Hash
     # Only the checked-in reader is allowed, with strictly enumerated inputs.
+    $options = ''
+    if ($Attempt) { $options += " -Attempt '$Attempt'" }
+    if ($Stderr) { $options += ' -Stderr' }
     $cmd = '$r=Join-Path $env:LOCALAPPDATA "BT291\src\rust\spikes\291\read-observations.ps1";' +
            'if ((Get-FileHash -LiteralPath $r).Hash -eq "' + $hash + '") { & $r ' +
-           "-Revision '$Revision' -Tag '$tag' -Record '$Record' }"
+           "-Revision '$Revision' -Tag '$tag' -Record '$Record'$options }"
     $sent = Send-ObserverRequest '/api/exec' @{
         session=$seat.id; expected_session=$seat.id; expected_name=$name
         expected_assignment=$seat.assignment; command=$cmd

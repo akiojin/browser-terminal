@@ -24,6 +24,38 @@ function Assert-Plan($actual, $routes, $items) {
 }
 Assert-Plan $short @('console','job') @()
 Assert-Plan $full @('console','job','inside') @('2','3','4b','5-output','5-blocked')
+foreach ($cell in $full) {
+    $name = "$($cell.layout)-$($cell.route)-$($cell.end)"
+    $one = @(& $path -Retry $name)
+    if ($one.Count -ne 1 -or $one[0].route -ne $cell.route -or
+        $one[0].layout -ne $cell.layout -or $one[0].end -ne $cell.end) { throw 'Wrong retry' }
+}
+foreach ($bad in @(@{Retry='..\bad'},@{All=$true;Retry='both-5-output-paired'})) {
+    $rejected = $false
+    try { $null = & $path @bad } catch { $rejected = $true }
+    if (!$rejected) { throw 'Invalid retry accepted' }
+}
+$info = New-DriverStartInfo 'unused' @('test')
+if ($info.Environment['BT291_EXTERNAL'] -ne 'yes' -or $info.Environment['BT291_DISPOSABLE'] -ne 'yes') {
+    throw 'Missing external observation settings'
+}
+$root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
+$sha = 'a' * 40
+$marker = Join-Path $root "pilot-$sha.reviewed"
+try {
+    $batch = New-EvidenceDirectory $root $sha ''
+    $blocked = $false
+    try { $null = New-EvidenceDirectory $root $sha 'both-5-output-paired' } catch { $blocked = $true }
+    if (!$blocked) { throw 'Pilot bypass' }
+    $null = New-Item -ItemType File -Path $marker -Value ([guid]::NewGuid().ToString())
+    $one = New-EvidenceDirectory $root $sha 'both-5-output-paired'
+    $two = New-EvidenceDirectory $root $sha 'both-5-output-paired'
+    if ($one.path -eq $two.path -or $one.path -ne "$($batch.path)-retry-$($one.attempt)") { throw 'Retry collision' }
+} finally {
+    Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $root -Directory | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    Remove-Item -LiteralPath $root
+}
 
 function Assert-Rejected($log, $cell) {
     try { $null = Read-RouteEvidence $log $cell } catch { return }

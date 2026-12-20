@@ -4,14 +4,16 @@
 param(
     [switch]$Run,
     [switch]$All,
-    [ValidatePattern('^[a-f0-9]{40}$')][string]$Revision,
+    [ValidatePattern('\A[a-f0-9]{40}\z')][string]$Revision,
+    [ValidateNotNullOrEmpty()][string]$Retry,
     [string]$Account = 'BT291A'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ($All -and $Retry) { throw 'Choose either -All or -Retry' }
 $plan = foreach ($layout in 'seat','area') {
-    $routes = if ($All) { 'console','job','inside' } else { 'console','job' }
+    $routes = if ($All -or $Retry) { 'console','job','inside' } else { 'console','job' }
     foreach ($route in $routes) {
         foreach ($end in 'update','kill','tree') {
             [pscustomobject]@{ layout = $layout; route = $route; end = $end }
@@ -25,10 +27,31 @@ $paired = [ordered]@{
     '5-output' = 'comparison_close_one_seat_during_output'
     '5-blocked' = 'comparison_close_one_seat_with_a_blocked_write'
 }
-if ($All) {
+if ($All -or $Retry) {
     foreach ($item in $paired.Keys) {
         $plan += [pscustomobject]@{layout='both'; route=$item; end='paired'}
     }
+}
+if ($Retry) {
+    $plan = @($plan | Where-Object { "$($_.layout)-$($_.route)-$($_.end)" -ceq $Retry })
+    if ($plan.Count -ne 1) { throw 'Unknown retry cell' }
+}
+
+function New-EvidenceDirectory($BasePath, $Sha, $RetryCell) {
+    $batch = Join-Path $BasePath "external-$Sha"
+    $destination = $batch
+    $attemptId = 'batch'
+    if ($RetryCell) {
+        if (!(Test-Path -LiteralPath $batch -PathType Container)) { throw 'No initial batch' }
+        if ($RetryCell -ne 'seat-console-update' -and
+            !(Test-Path -LiteralPath "$BasePath\pilot-$Sha.reviewed" -PathType Leaf)) {
+            throw 'Review the pilot first'
+        }
+        $attemptId = [guid]::NewGuid().ToString('N')
+        $destination = "$batch-retry-$attemptId"
+    }
+    $null = New-Item -ItemType Directory -Path $destination -ErrorAction Stop
+    return @{path=$destination; attempt=$attemptId}
 }
 
 # Only accept a live chain of external PowerShells launched from Explorer.
@@ -158,12 +181,20 @@ function Read-PairedEvidence($log, $item) {
 
 # Keep the external console and parent chain. A timeout stops scheduling,
 # never kills a PID or a process tree. Keep partial logs for the operator.
-function Invoke-TestDriver($log, $arguments) {
-    $info = [Diagnostics.ProcessStartInfo]::new((Get-Command cargo.exe -CommandType Application).Source)
+function New-DriverStartInfo($program, $arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($program)
     $info.WorkingDirectory = $PWD.Path
     $info.UseShellExecute = $false
+    # Per child, including single-cell retries. Never leave opt-ins in the caller.
+    $info.Environment['BT291_DISPOSABLE'] = 'yes'
+    $info.Environment['BT291_EXTERNAL'] = 'yes'
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     foreach ($arg in $arguments) { $info.ArgumentList.Add($arg) }
+    return $info
+}
+
+function Invoke-TestDriver($log, $arguments) {
+    $info = New-DriverStartInfo (Get-Command cargo.exe -CommandType Application).Source $arguments
     $stdout = [IO.File]::OpenWrite($log)
     $stderr = [IO.File]::OpenWrite("$log.err")
     try {
@@ -173,7 +204,7 @@ function Invoke-TestDriver($log, $arguments) {
             $proc.StandardError.BaseStream.CopyToAsync($stderr)
         )
         if (!$proc.WaitForExit(360000) -or ![Threading.Tasks.Task]::WaitAll($copy, 10000)) {
-            throw 'Timeout: check survivors and partial logs before any further trial'
+            throw [TimeoutException]::new('Timeout: check survivors and partial logs before any further trial')
         }
         return $proc.ExitCode
     } finally {
@@ -202,14 +233,13 @@ if ($LASTEXITCODE -or $changes) { throw 'Need a clean checkout' }
 if ((node.exe --version) -notmatch '^v22\.') { throw 'Need Node.js 22' }
 
 # A second invocation must not overwrite observations or silently retry a cell.
-$out = "$base\external-$Revision"
-$null = New-Item -ItemType Directory -Path $out
+$evidence = New-EvidenceDirectory $base $Revision $Retry
+$out = $evidence.path
+Write-Host "Evidence attempt: $($evidence.attempt)"
 $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path "$base\t-$([guid]::NewGuid().ToString('N').Substring(0,8))").FullName
 $env:CARGO_TARGET_DIR = "$base\build"
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:BT_BUILD_COMMIT = $Revision
-$env:BT291_DISPOSABLE = 'yes'
-$env:BT291_EXTERNAL = 'yes'
 $test = 'comparison::operator_test::routes_test::operator_route'
 $common = @('test','--locked','--features','supervisor-lab','--test','update_e2e',$test)
 $chain | ConvertTo-Json | Set-Content -LiteralPath "$out\ancestry.json"
@@ -232,14 +262,16 @@ foreach ($cell in $plan) {
     $name = "$($cell.layout)-$($cell.route)-$($cell.end)"
     $log = "$out\$name.log"
     $entry = [ordered]@{
-        cell=$name; context='external-pwsh'; revision=$Revision; shell=$PID; temp=(Split-Path $env:TEMP -Leaf)
-        started=(Get-Date -Format o); finished=$null; exitCode=$null; run=$null; status='started'
+        cell=$name; attempt=$evidence.attempt; context='external-pwsh'; revision=$Revision; shell=$PID; temp=(Split-Path $env:TEMP -Leaf)
+        started=(Get-Date -Format o); finished=$null; exitCode=$null; run=$null; status='started'; failure=$null
     }
     $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
     Write-Host "Starting $name"
     try {
+        $entry.failure = 'driver'
         $entry.exitCode = Invoke-TestDriver $log $argsForTest
         if ($entry.exitCode -ne 0) { throw "Driver failed: $name" }
+        $entry.failure = 'evidence'
         if ($cell.layout -eq 'both') {
             $entry.run = Read-PairedEvidence $log $cell.route
             $ids = $entry.run.Values
@@ -251,16 +283,24 @@ foreach ($cell in $plan) {
             if ($seen.ContainsKey($id)) { throw 'Duplicate run' }
             $seen[$id] = $true
         }
+        $entry.failure = $null
         $entry.status = 'review'
+    } catch [TimeoutException] {
+        $entry.failure = 'timeout'
+        throw
     } finally {
         if ($entry.status -eq 'started') { $entry.status = 'stopped' }
         $entry.finished = Get-Date -Format o
         $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
     }
-    if ($seen.Count -eq 1) {
+    if ($name -eq 'seat-console-update') {
         Write-Host "Pilot run $($entry.run). Verify context, evidence and cleanup."
         if ((Read-Host 'Enter the reviewed pilot run ID to continue, otherwise stop') -cne $entry.run) {
             throw 'Pilot not confirmed'
+        }
+        $marker = "$base\pilot-$Revision.reviewed"
+        if (!(Test-Path -LiteralPath $marker)) {
+            $null = New-Item -ItemType File -Path $marker -Value $entry.run
         }
     }
 }
