@@ -445,15 +445,34 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let mut budget = (plan.seats == 10 && shared.is_none() && !broker).then(|| {
         pressure::reservations::Probe::new(dir, i, plan.by_seat, pressure.as_ref().unwrap())
     });
+    #[cfg(windows)]
+    let checkpoint = |phase: &str| -> io::Result<()> {
+        if i == 0 && dir.join("external-observation").is_file() {
+            record(&dir.join(format!("waiting-{phase}")), &plan.run)?;
+            let until = Instant::now() + Duration::from_secs(30);
+            while !dir.join(format!("continue-{phase}")).is_file() {
+                require(Instant::now() < until, "external sampler timeout")?;
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(())
+    };
+    #[cfg(windows)]
+    checkpoint("base")?;
     let seats = (0..n)
         .map(|j| {
-            Seat::start(
+            let seat = Seat::start(
                 dir,
                 plan.images == "holder",
                 i == 0 && j == 0,
                 #[cfg(target_os = "macos")]
                 pressure.as_ref().map(|area| (area, i + j)),
-            )
+            )?;
+            #[cfg(windows)]
+            if j == 0 {
+                checkpoint("first")?;
+            }
+            Ok(seat)
         })
         .collect::<io::Result<Vec<_>>>()?;
     // Never wait for an IPC read or a blocked PTY input to start draining.

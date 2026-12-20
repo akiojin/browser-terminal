@@ -371,10 +371,46 @@ fn comparison_close_one_seat_with_a_blocked_write() {
     close_one(true);
 }
 
+// Operator runs only. The observer runs outside the holder and has no
+// control channel. Its observations never replace the original assertions.
+#[cfg(windows)]
+fn external_sample(lab: &Lab, phase: &str) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/291/seat-sample.ps1");
+    let output = std::process::Command::new("pwsh.exe")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(script)
+        .arg(phase)
+        .current_dir(&lab.dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "external sample failed: {phase}");
+    let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(row["run"], lab.run);
+    assert_eq!(row["phase"], phase);
+    println!("BT291_SEAT {row}");
+}
+
 fn close_one(blocked: bool) {
     for by_seat in [true, false] {
         let lab = Lab::new(by_seat, 2, "host");
+        #[cfg(windows)]
+        let observe = std::env::var("BT291_EXTERNAL").as_deref() == Ok("yes")
+            && std::env::var("BT291_DISPOSABLE").as_deref() == Ok("yes");
+        #[cfg(windows)]
+        if observe {
+            fs::write(lab.dir.join("external-observation"), []).unwrap();
+        }
         let mut host = lab.launch();
+        #[cfg(windows)]
+        if observe {
+            for phase in ["base", "first"] {
+                wait_for(phase, Duration::from_secs(45), || {
+                    lab.dir.join(format!("waiting-{phase}")).is_file()
+                });
+                external_sample(&lab, phase);
+                fs::write(lab.dir.join(format!("continue-{phase}")), []).unwrap();
+            }
+        }
         let pid = lab.world.wait_serving(OLD);
         let before = lab.sample(pid, 0);
         let ended = &before[0]["seats"][0];
@@ -393,6 +429,10 @@ fn close_one(blocked: bool) {
                         .is_some_and(|v| v["seats"][0]["writing_ms"].as_u64().unwrap_or(0) >= 250)
                 },
             );
+        }
+        #[cfg(windows)]
+        if observe {
+            external_sample(&lab, "before");
         }
         fs::write(lab.dir.join("close-first"), []).unwrap();
         wait_for(
@@ -427,6 +467,10 @@ fn close_one(blocked: bool) {
                     && second["seq"].as_u64() > unaffected["seq"].as_u64()
             },
         );
+        #[cfg(windows)]
+        if observe {
+            external_sample(&lab, "after");
+        }
         lab.world.pick("quit");
         assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
         wait_for("the rest to end", Duration::from_secs(20), || {
