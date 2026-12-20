@@ -1,0 +1,232 @@
+#requires -Version 7.4
+# Launch only from a fresh external pwsh -NoProfile -File. No switches = plan only.
+[CmdletBinding()]
+param(
+    [switch]$Run,
+    [switch]$All,
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$Revision,
+    [string]$Account = 'BT291A'
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$plan = foreach ($layout in 'seat','area') {
+    $routes = if ($All) { 'console','job','inside' } else { 'console','job' }
+    foreach ($route in $routes) {
+        foreach ($end in 'update','kill','tree') {
+            [pscustomobject]@{ layout = $layout; route = $route; end = $end }
+        }
+    }
+}
+# Four existing tests each cover both layouts. Rebind also covers item 2.
+$paired = [ordered]@{
+    '2+3' = 'comparison_rebind_and_updates'
+    '4b' = 'operator_test::comparison_loss_during_final_save'
+    '5-output' = 'comparison_close_one_seat_during_output'
+    '5-blocked' = 'comparison_close_one_seat_with_a_blocked_write'
+}
+if ($All) {
+    foreach ($item in $paired.Keys) {
+        $plan += [pscustomobject]@{layout='both'; route=$item; end='paired'}
+    }
+}
+
+# Only accept a live chain of external PowerShells launched from Explorer.
+# A missing parent or a recycled PID cannot establish this provenance.
+function Get-ExternalChain {
+    $id = $PID
+    $child = Get-Process -Id $PID
+    $latest = [datetime]::MaxValue
+    for ($i = 0; $i -lt 8; $i++) {
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id"
+        if (!$p.CreationDate -or $p.CreationDate -gt $latest -or $p.SessionId -ne $child.SessionId) {
+            throw 'Cannot verify external PowerShell ancestry'
+        }
+        [pscustomobject]@{ name=$p.Name; pid=$id; parent=$p.ParentProcessId; created=$p.CreationDate.ToString('o') }
+        if ($p.Name -eq 'explorer.exe' -and $p.ExecutablePath -eq "$env:SystemRoot\explorer.exe") { return }
+        if ($p.Name -notin 'pwsh.exe','powershell.exe') { throw 'Use Run (Win+R) from the test desktop' }
+        $latest = $p.CreationDate
+        $id = $p.ParentProcessId
+    }
+    throw 'No verified Explorer ancestor'
+}
+
+function Read-RouteEvidence($log, $cell) {
+    $events = @{}
+    foreach ($line in [IO.File]::ReadLines($log)) {
+        if ($line -match '\bBT291_(ROUTE_START|ROUTE|AWAY|TRACE|JOB|REQUEST) (\{.*\})$') {
+            $key = $Matches[1]
+            $record = $Matches[2] | ConvertFrom-Json
+            if (!$events.ContainsKey($key)) { $events[$key] = @() }
+            $events[$key] += $record
+        }
+    }
+    $job = $cell.route -eq 'job'
+    foreach ($key in 'ROUTE_START','AWAY','ROUTE','JOB') {
+        $expected = if ($key -eq 'JOB' -and !$job) { 0 } else { 1 }
+        $count = if ($events.ContainsKey($key)) { $events[$key].Count } else { 0 }
+        if ($count -ne $expected) { throw "Unexpected $key count" }
+    }
+    $result = $events.ROUTE[0]
+    $run = ([guid]$result.run).ToString()
+    foreach ($record in @($events.ROUTE_START[0], $result)) {
+        if ($record.run -ne $run -or $record.source -ne 'operator' -or
+            $record.by_seat -ne ($cell.layout -eq 'seat') -or
+            $record.route -ne $cell.route -or $record.end -ne $cell.end) { throw 'Wrong operator cell' }
+    }
+    $minTraces = if ($cell.layout -eq 'seat') { 4 } else { 2 }
+    if ($events.AWAY[0].run -ne $run -or $result.away_samples -ne 2 -or $result.continued -ne 2 -or
+        $events.TRACE.Count -lt $minTraces) { throw 'Incomplete observations' }
+    foreach ($trace in $events.TRACE) {
+        if ($trace.sample.run -ne $run) { throw 'Wrong trace' }
+    }
+    $initial = if ($job) { 'job-wrapper' } else { 'driver-console' }
+    $next = if ($cell.end -eq 'update') { 'updater-relay' } else { 'driver-console' }
+    $phase = if ($cell.end -eq 'update') { 'handover' } elseif ($cell.route -eq 'inside') { 'quiescing' } else { 'serving' }
+    if ($cell.route -eq 'inside') {
+        if (($events.REQUEST.phase -join ',') -ne 'before,away,after' -or
+            $events.REQUEST[2].answered -ne $true) { throw 'Incomplete requester evidence' }
+        foreach ($req in $events.REQUEST) {
+            if ($req.run -ne $run) { throw 'Wrong requester trial' }
+        }
+    }
+    if ($result.initial.via -ne $initial -or $result.successor.via -ne $next -or
+        $result.phase -ne $phase) { throw 'Wrong launch context' }
+    if ($job) {
+        if ($events.JOB[0].run -ne $run -or $true -ne $result.initial.test_job -or
+            $null -eq $result.successor.test_job -or $false -ne $result.successor.test_job) { throw 'Wrong Job membership' }
+    } elseif ($null -ne $result.initial.test_job -or $null -ne $result.successor.test_job) {
+        throw 'Unexpected test Job'
+    }
+    return $run
+}
+
+# The existing non-ignored tests loop over seat, then area. Use the run
+# carried by each actual sample, never infer an ID from a cargo exit code.
+function Read-PairedEvidence($log) {
+    $ids = [ordered]@{}
+    foreach ($line in [IO.File]::ReadLines($log)) {
+        if ($line -match '\bBT291_TRACE (\{.*\})$') {
+            $sample = ($Matches[1] | ConvertFrom-Json).sample
+            $run = ([guid]$sample.run).ToString()
+            $layout = switch ($sample.seats.Count) {
+                1 { 'seat' }
+                2 { 'area' }
+                default { throw 'Unexpected seat count' }
+            }
+            if ($ids.Contains($layout) -and $ids[$layout] -ne $run) { throw 'Conflicting IDs' }
+            $ids[$layout] = $run
+        }
+    }
+    if (($ids.Keys -join ',') -ne 'seat,area') { throw 'Missing paired observations' }
+    return $ids
+}
+
+# Keep the external console and parent chain. A timeout stops scheduling,
+# never kills a PID or a process tree. Keep partial logs for the operator.
+function Invoke-TestDriver($log, $arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new((Get-Command cargo.exe -CommandType Application).Source)
+    $info.WorkingDirectory = $PWD.Path
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    foreach ($arg in $arguments) { $info.ArgumentList.Add($arg) }
+    $stdout = [IO.File]::OpenWrite($log)
+    $stderr = [IO.File]::OpenWrite("$log.err")
+    try {
+        $proc = [Diagnostics.Process]::Start($info)
+        $copy = [Threading.Tasks.Task[]]@(
+            $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
+            $proc.StandardError.BaseStream.CopyToAsync($stderr)
+        )
+        if (!$proc.WaitForExit(360000) -or ![Threading.Tasks.Task]::WaitAll($copy, 10000)) {
+            throw 'Timeout: check survivors and partial logs before any further trial'
+        }
+        return $proc.ExitCode
+    } finally {
+        $stdout.Dispose()
+        $stderr.Dispose()
+    }
+}
+
+if (!$Run) { $plan; return }
+if (!$IsWindows -or !$Revision -or $MyInvocation.InvocationName -eq '.') { throw 'Need Windows, -File and an audited revision' }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ($me.Name -ne "$env:COMPUTERNAME\$Account" -or $me.Groups.Value -contains 'S-1-5-32-544') {
+    throw 'Use the dedicated local standard account A'
+}
+$chain = @(Get-ExternalChain)
+$base = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BT291'
+$rust = "$base\src\rust"
+if ($PSScriptRoot -ne "$rust\spikes\291" -or (Get-ChildItem Env: | Where-Object Name -Match '^BT(_|291_)')) {
+    throw 'Need the isolated checkout and a fresh shell'
+}
+Set-Location -LiteralPath $rust
+$head = git.exe rev-parse HEAD
+if ($LASTEXITCODE -or $head -ne $Revision) { throw 'Wrong commit' }
+$changes = git.exe status --porcelain
+if ($LASTEXITCODE -or $changes) { throw 'Need a clean checkout' }
+if ((node.exe --version) -notmatch '^v22\.') { throw 'Need Node.js 22' }
+
+# A second invocation must not overwrite observations or silently retry a cell.
+$out = "$base\external-$Revision"
+$null = New-Item -ItemType Directory -Path $out
+$env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path "$base\t-$([guid]::NewGuid().ToString('N').Substring(0,8))").FullName
+$env:CARGO_TARGET_DIR = "$base\build"
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+$env:BT_BUILD_COMMIT = $Revision
+$env:BT291_DISPOSABLE = 'yes'
+$test = 'comparison::operator_test::routes_test::operator_route'
+$common = @('test','--locked','--features','supervisor-lab','--test','update_e2e',$test)
+$chain | ConvertTo-Json | Set-Content -LiteralPath "$out\ancestry.json"
+cargo.exe @common --no-run *> "$out\build.log"
+if ($LASTEXITCODE) { throw 'Build failed' }
+
+$seen = @{}
+foreach ($cell in $plan) {
+    $argsForTest = $common.Clone()
+    if ($cell.layout -eq 'both') {
+        $env:BT291_LAYOUT = $env:BT291_ROUTE = $env:BT291_END = $null
+        $argsForTest[-1] = 'comparison::' + $paired[$cell.route]
+        $argsForTest += @('--','--exact','--nocapture')
+    } else {
+        $env:BT291_LAYOUT = $cell.layout
+        $env:BT291_ROUTE = $cell.route
+        $env:BT291_END = $cell.end
+        $argsForTest += @('--','--exact','--ignored','--nocapture')
+    }
+    $name = "$($cell.layout)-$($cell.route)-$($cell.end)"
+    $log = "$out\$name.log"
+    $entry = [ordered]@{
+        cell=$name; context='external-pwsh'; revision=$Revision; shell=$PID; temp=(Split-Path $env:TEMP -Leaf)
+        started=(Get-Date -Format o); finished=$null; exitCode=$null; run=$null; status='started'
+    }
+    $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
+    Write-Host "Starting $name"
+    try {
+        $entry.exitCode = Invoke-TestDriver $log $argsForTest
+        if ($entry.exitCode -ne 0) { throw "Driver failed: $name" }
+        if ($cell.layout -eq 'both') {
+            $entry.run = Read-PairedEvidence $log
+            $ids = $entry.run.Values
+        } else {
+            $entry.run = Read-RouteEvidence $log $cell
+            $ids = @($entry.run)
+        }
+        foreach ($id in $ids) {
+            if ($seen.ContainsKey($id)) { throw 'Duplicate run' }
+            $seen[$id] = $true
+        }
+        $entry.status = 'review'
+    } finally {
+        if ($entry.status -eq 'started') { $entry.status = 'stopped' }
+        $entry.finished = Get-Date -Format o
+        $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
+    }
+    if ($seen.Count -eq 1) {
+        Write-Host "Pilot run $($entry.run). Verify context, evidence and cleanup."
+        if ((Read-Host 'Enter the reviewed pilot run ID to continue, otherwise stop') -cne $entry.run) {
+            throw 'Pilot not confirmed'
+        }
+    }
+}
+Write-Host 'Records ready for review. No verdicts assigned.'

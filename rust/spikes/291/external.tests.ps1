@@ -1,0 +1,62 @@
+#requires -Version 7.4
+# Offline checks only. Neither the observer nor the FR-18 drivers are started.
+$path = Join-Path $PSScriptRoot 'external.ps1'
+$short = @(. $path)
+$full = @(& $path -All)
+if (($short | Sort-Object layout,route,end -Unique).Count -ne 12 -or
+    ($short | Where-Object route -NotIn 'console','job') -or
+    ($full | Sort-Object layout,route,end -Unique).Count -ne 22) { throw 'Unexpected plan' }
+
+function Assert-Rejected($log, $cell) {
+    try { $null = Read-RouteEvidence $log $cell } catch { return }
+    throw 'Accepted invalid evidence'
+}
+
+$log = [IO.Path]::GetTempFileName()
+try {
+    foreach ($cell in $full) {
+        if ($cell.layout -eq 'both') { continue }
+        $fixtureId = [guid]::NewGuid().ToString()
+        $job = $cell.route -eq 'job'
+        $inside = $cell.route -eq 'inside'
+        $update = $cell.end -eq 'update'
+        $start = @{run=$fixtureId; source='operator'; by_seat=$cell.layout -eq 'seat'; route=$cell.route; end=$cell.end}
+        $result = $start.Clone()
+        $result.initial = @{via=if ($job) {'job-wrapper'} else {'driver-console'}; test_job=if ($job) {$true}}
+        $result.successor = @{via=if ($update) {'updater-relay'} else {'driver-console'}; test_job=if ($job) {$false}}
+        $result.phase = if ($update) {'handover'} elseif ($inside) {'quiescing'} else {'serving'}
+        $result.continued = $result.away_samples = 2
+        $count = if ($start.by_seat) { 4 } else { 2 }
+        $lines = @(
+            "test ... BT291_ROUTE_START $($start | ConvertTo-Json -Compress)"
+            "BT291_AWAY $(@{run=$fixtureId} | ConvertTo-Json -Compress)"
+            if ($job) { "BT291_JOB $(@{run=$fixtureId} | ConvertTo-Json -Compress)" }
+            if ($inside) {
+                foreach ($phase in 'before','away','after') {
+                    $req = @{run=$fixtureId; phase=$phase; answered=$phase -eq 'after'}
+                    "BT291_REQUEST $($req | ConvertTo-Json -Compress)"
+                }
+            }
+            1..$count | ForEach-Object { "BT291_TRACE $(@{sample=@{run=$fixtureId}} | ConvertTo-Json -Compress)" }
+            "BT291_ROUTE $($result | ConvertTo-Json -Compress)"
+        )
+        $lines | Set-Content -LiteralPath $log
+        if ((Read-RouteEvidence $log $cell) -ne $fixtureId) { throw 'Wrong ID' }
+        $lines.Replace('operator','control') | Set-Content -LiteralPath $log
+        Assert-Rejected $log $cell
+        $lines[0..($lines.Count - 2)] | Set-Content -LiteralPath $log
+        Assert-Rejected $log $cell
+    }
+
+    $seat = [guid]::NewGuid().ToString()
+    $area = [guid]::NewGuid().ToString()
+    @(
+        "BT291_TRACE $(@{sample=@{run=$seat; seats=@(1)}} | ConvertTo-Json -Compress)"
+        "BT291_TRACE $(@{sample=@{run=$area; seats=@(1,2)}} | ConvertTo-Json -Compress)"
+    ) | Set-Content -LiteralPath $log
+    $result = Read-PairedEvidence $log
+    if ($result.seat -ne $seat -or $result.area -ne $area) { throw 'Wrong paired IDs' }
+    Write-Host 'Plan and synthetic evidence checks passed.'
+} finally {
+    Remove-Item -LiteralPath $log
+}
