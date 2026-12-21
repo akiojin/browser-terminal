@@ -6,7 +6,7 @@
 
 [専用ログオンの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881824233)・[12 マスの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881900770)に従う。本人が試験用のローカル標準ユーザー A・B を用意する。観測用 bt は A で起動する使い捨てコピー。試行の本体・保持側・席内要求用の外側の bt とは別のプロセスで、試行の終了操作の対象に含めない。
 
-[追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)に従い、**本人が A の外部 PowerShell から下記の `external.ps1` を全件指定で 1 回起動し、実施席が観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
+[追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)と[進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385)に従い、**実施席が A の外部 PowerShell から下記の `external.ps1` を全件指定で 1 回起動し、観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
 
 | 記録用紙の条件 | マス数 | ドライバーの起動場所・方法 | 実際の操作と観測の区別 |
 |---|---:|---|---|
@@ -29,7 +29,7 @@ H01〜H16 は本人の操作と外部窓の記録を実施席が照合する。H
 
 [2026-12-21 午後の決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7903289926) に従い、通常側本人のデスクトップを維持する。A・B は実行する標準ユーザーを表す。ビルド、観測用コピーの起動、事前確認、一括・再試行、H01〜08 のために対話ログオンを切り替えない。
 
-1. 通常側の Win+R から非昇格の `pwsh.exe -NoProfile` を開く。本人が保存済みの試験用資格情報で A または B として新しい x64 PowerShell を起動する。下は対象の資格情報を手元で `$testCredential`（PSCredential）として用意した場合の例。起動元の窓は残す。パスワードを引数・環境変数・履歴・記録に入れず、受け渡しファイルやプロファイルの ACL は変更しない。
+1. 通常側の Win+R から非昇格の `pwsh.exe -NoProfile` を開く。実施席が保存済みの試験用資格情報で A または B として新しい x64 PowerShell を起動する。下は対象の資格情報を手元で `$testCredential`（PSCredential）として用意した場合の例。起動元の窓は残す。下記の一時タスクを使う場合、この窓は依頼に使い、試験ドライバーをここから直接起動しない。パスワードを引数・環境変数・履歴・記録に入れず、受け渡しファイルやプロファイルの ACL は変更しない。
 
 ```powershell
 Start-Process -FilePath "$PSHOME\pwsh.exe" -ArgumentList '-NoProfile' -Credential $testCredential -LoadUserProfile -WorkingDirectory $env:SystemRoot
@@ -62,11 +62,22 @@ Set-Location -LiteralPath "$local\BT291\src\rust"
 
 **対話切替の例外** は H09〜10 の実際の A → B → A の切替と H11〜16 の A のログアウト・再ログインだけ。対象の試験デスクトップで Win+R から非昇格の `pwsh.exe -NoProfile` を開き、同じ実行者・配置・親・Job の確認を行う。通常側はログアウトしない。
 
+### 実施席が A 自身の Explorer に起動を依頼する経路
+
+[進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385) により、一括・個別再試行の **起動と確認入力は実施席が担当する**。通常側のデスクトップを固定したまま、別ユーザー実行で次を行う。H01〜16 の人による操作は従来どおり。以下は [16:46 の試行の補足](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906321487) に基づく。過去の原記録は変更しない。
+
+1. **依頼先を照合する。** A の既存の対話セッションで動いている Explorer を特定する。所有者 A、セッション ID、実体 `%SystemRoot%\explorer.exe`、PID、生成時刻を照合する。通常側の Explorer や別のセッションに転送しない。観測用コピーと A の `-OwnerCheck` 窓は互いに同じセッションに置き、試験の起動経路とは分けて確認する。
+2. **一時タスクから依頼する。** 標準ユーザー A の権限で試行固有名の一時タスクを新規に作る。実行者は A、対話トークン、非昇格、起動トリガーなし、資格情報の保存なし。照合済みのセッションを指定して 1 回だけ実行する。タスク内で A の Explorer を再確認し、`Shell.Application` の `Windows()` で取得したその Explorer の `Document.Application.ShellExecute` に、新しい外部 x64 pwsh（`-NoProfile`）の起動を依頼する。タスク直下で試験を起動しない。
+3. **実際の親を確認する。** 期待する連鎖は **A の Explorer → 起動用 pwsh → external.ps1 用 pwsh → ドライバー**。起動用 pwsh で上記の実行者・プロファイル・配置・ツール・親・Job を確認する。照合済み Explorer の直接の子で、コンソールあり、Job 外（false/null）の場合だけ、下記の一括または個別のコマンドを子 pwsh として起動し、標準入力を実施席が管理する。親の指定変更、Job からの強制離脱、管理者権限の使用は禁止。照会不能・不一致なら中止する。
+4. **本体起動前に回収する。** 実施席は通常側から観測用 bt 経由で今回の `ancestry` を回収する。配列の先頭から external.ps1 用 pwsh、起動用 pwsh、A の Explorer の順に、PID・親 PID・生成時刻を生存中の実体と突き合わせ、全員が A の同じセッションに属することを確認する。先頭の console=true と ambient=false/null を確認し、起動用 pwsh が保持している子の PID と一致した場合だけ、その PID を子の標準入力へ 1 行渡す。未回収・別試行・欠落・不一致なら入力せず停止する。後続のドライバー自身の照合も省略しない。
+5. **最初の 1 マスだけの再測定では続行しない。** 実施席は PID に続く次の入力を空行にして標準入力を閉じる。索引の終了行が `status=review`、`exitCode=0`、`failure=null` で run が記録され、その run の確認待ちで `Pilot not confirmed` になった場合が予定した停止。run は渡さず、確認印を作らない。確認待ちに達する前の失敗と区別し、索引の終了行、観測値、標準エラー分類、残留を照合する。空行による外側の終了コードとドライバーの exitCode を混同しない。
+6. **後始末と記録。** 起動依頼の成否にかかわらず一時タスクを削除し、A 側でその固有名の登録が 0 件であることを列挙確認する。終了後に当該試行だけの起動補助ファイルを片付け、証拠は保持する。起動・入力の担当、実際の経路、入力した段階と停止点、削除確認を各試行に記録する。
+
 ### 外部から起動する理由と最初の停止点
 
 [監査指摘](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881928050)のとおり、[本体の Job](../../src/update/job.rs) は所属設定が成功するとハンドルのクローズで配下を終了する。観測用 bt の席からドライバーを起動すると、外側の Job が保持側の分離・巻き込みの条件を変え得る。`ambient` だけでは外側の全 Job の制限を証明できない。このため、残り 16 マスも A の外部 PowerShell から起動する。**観測用 bt の席からの試験起動は 0 マス**。席内更新ではドライバーが別途立てる使い捨て bt の席から更新要求だけを行う。
 
-**改訂の事前監査を受けるまで実測しない。** 最初は `seat / console / update` だけを実行し、スクリプトが入力待ちで止まる。本人と実施席が A のログオンと使い捨て領域、親子関係・Job・制限・コンソール、記録用紙全欄、残留 0、通常側の PID・生成時刻の前後一致を確認する。経路が成立しなければ未測定のまま止める。操作成立後の不合格は残す。実施席の観測用 bt からの記録回収まで成立したときだけ、本人が表示された試行 ID を同じ外部窓に入力して続きを許可する。実証済みのマスを重複計上しない。
+**改訂の事前監査を受けるまで実測しない。** 最初は `seat / console / update` だけを実行し、スクリプトが入力待ちで止まる。実施席が A のログオンと使い捨て領域、親子関係・Job・制限・コンソール、記録用紙全欄、残留 0、通常側の PID・生成時刻の前後一致を確認する。経路が成立しなければ未測定のまま止める。操作成立後の不合格は残す。残りの実行が別途指示され、観測用 bt からの記録回収と全確認が成立したときだけ、実施席が表示された試行 ID を同じ外部窓に入力して続行する。実証済みのマスを重複計上しない。
 
 ### [初回停止の監査](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7898581370) 後の共通条件
 
@@ -91,7 +102,7 @@ BT291_ROUTE、各 BT291_TRACE の host、4b の復元記録で確認する。初
 
 午前に実施席で再現した `access:metadata` と、午後に A の `-OwnerCheck` で ACL 通過後に発生した `listener` は別の停止点。午後は pwsh の WinCompat 経由の Get-NetTCPConnection が安定しなかった。初回照合と各 HTTP 要求直前にローカル CIM の MSFT_NetTCPConnection を直接照会する。指定ポートの Listen（State=2）が IPv4・IPv6 合計で 1 件だけあり、127.0.0.1 かつ指定 PID であることが必須。照会不能は `listener:query`、件数・内容の不一致は `listener`、A の実体・セッション不一致は `listener:copy` で停止する。別の方法で待受が見えても通過扱いにしない。
 
-1. A が試験用コピーの実体・PID・生成時刻・ポートを照合し、A の rust で次を実行する。通常側本人が通常側で確認した SID を手元だけで入力。A 側の既定配置、所有者 A、継承なし、A の FullControl と本人の Read＋Synchronize の 2 件だけ、待受と同一セッションのコピーを検査する。設定内容は読まず、通信も権限変更もしない。
+1. A が試験用コピーの実体・PID・生成時刻・ポートを照合し、A の rust で次を実行する。実施席が通常側本人のアカウントで確認した SID を手元だけで渡す。A 側の既定配置、所有者 A、継承なし、A の FullControl と本人の Read＋Synchronize の 2 件だけ、待受と同一セッションのコピーを検査する。設定内容は読まず、通信も権限変更もしない。
 
 ```powershell
 pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -OwnerCheck -ObserverPid <PID> -Port <番号>
@@ -99,19 +110,56 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -OwnerCheck -ObserverPid <
 
 2. 実施席が**指定された通常側本人のアカウント**で下記の通常確認を行う。A の確認だけで続行しない。入力先・アカウントの取り違えを正す。ACL が一致しない、または一致しても拒否される場合は停止し、旧証拠を保護する。既存 ACL の変更、昇格、親フォルダー・証拠への権限追加、秘密の転記は禁止。新規の観測用コピーを用意する場合も旧コピーの停止と回収確認後に既定の 2 者だけで作成し、起動前後の ACL を再確認する。
 3. 固定の失敗段階だけを記録する。`location` は配置・ポート、`access:*` は設定へのアクセス・本人・所有者・ACL・再確認、`listener*` は待受・コピー、`config:format` は 7 行の形式、`version` は認証付き /version と PID、`record` は記録回収。エラー本文、SID、パス、設定値を転載しない。
-4. 一括・再試行とも起動前の入力待ちで、実施席が下記の `-Revision <SHA> -Record ancestry`（再試行は同じ `-Attempt` も指定）を観測用 bt 経由で取得する。本人が先頭の pwsh の PID を照合して入力する。回収不能なら中止。ここではまだ index はない。起動前に中止した場合も保存先を再利用しない。最初の 1 マス後は改めて index・ancestry・seat-console-update と標準エラー分類を照合し、本人が run を入力するまで先に進めない。
+4. 一括・再試行とも起動前の入力待ちで、実施席が下記の `-Revision <SHA> -Record ancestry`（再試行は同じ `-Attempt` も指定）を観測用 bt 経由で取得する。実施席が先頭の pwsh の PID を照合して入力する。回収不能なら中止。ここではまだ index はない。起動前に中止した場合も保存先を再利用しない。最初の 1 マス後は改めて index・ancestry・seat-console-update と標準エラー分類を照合し、1 マス限定なら実施席が空行で停止し、run は入力しない。
 
 ### A の外部 PowerShell で 28 マスを 1 回の起動で実行する
 
 1. 上記の準備手順と H01〜H16 にある旧固定 SHA は、**両ログオンともこのスクリプトを含む監査済み対象コミットの同じ 40 桁 SHA** にそろえる。Git、PowerShell 7.4 以上、Rust（MSVC）、Node.js 22 を用意し、各自の `%LOCALAPPDATA%\BT291\src\rust` で先にビルドする。A のプロファイル内の新規領域を使用し、共有・リンク・転送先を使わない。
 2. 観測用コピーはインストールせず、A 専用の `BT291\observer` に設定とデータを分離し、別ポートの 127.0.0.1 のみにバインドする。トレイ、ログイン登録、実配布元への更新は使わない。A で起動後に待受の所有 PID・生成時刻・実体・ポートを照合し、設定ファイルの内容と権限が起動時に置換されていないことを確認する。通常側の実施席が監査済みコピーから `pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認したPID> -Port <確認した番号>` を実行し、A の観測用ディレクトリを手元で入力する。記録名を省略した場合は認証付き GET /version だけを照合する。トークンは A と通常側本人だけが読める設定 1 ファイルからプロセス内で読み、ヘッダーだけで送る。ファイルを端末やエージェントに表示しない。失敗時は権限を広げず停止する。
-3. 事前監査と観測用コピーの確認が済み、他の試験が停止した状態で、本人が **別ユーザーとして開いた A の外部 PowerShell 内** で次の 1 行を実行する。`<SHA>` は上記の 40 桁に置き換える。A の仮名は `BT291A`。別名なら両スクリプトに試験用ローカル名を `-Account` で指定する。通常側・観測用 bt の中・管理者窓から実行しない。
+3. 事前監査と観測用コピーの確認が済み、他の試験が停止した状態で、実施席が **上記の親・Job 確認を通った A の起動用 PowerShell** で次の引数を設定する。`<SHA>` は上記の 40 桁に置き換える。A の仮名は `BT291A`。別名なら確認時に `-Account` を指定し、下記の `$trialArgs` にも同じ `-Account` と試験用ローカル名を追加する。通常側・観測用 bt の中・管理者窓から実行しない。
 
 ```powershell
-pwsh.exe -NoProfile -NoExit -File "$env:LOCALAPPDATA\BT291\src\rust\spikes\291\external.ps1" -Run -All -Revision <SHA>
+$trialArgs = @('-Run','-All','-Revision','<SHA>')
 ```
 
-[external.ps1](external.ps1) は引数なしなら予定表だけを返す。実行時は標準ユーザー、同一セッションの Explorer までの親（途中は PowerShell のみ）、配置・コミット・作業ツリーを確認する。照合不能なら中止。上のコマンドから `-All` だけを外すと外部 CLI・外部 Job の 12 マスに限定する。上の `-Run -All` はその 12 マスを含むので両方を続けて実行しない。いずれも最初の確認待ちを省略できない。
+#### 一括・個別再試行共通の起動と確認入力
+
+実施席は一括なら上記、個別なら下記の再試行用の引数だけを選ぶ。A の起動用 pwsh で次を実行して子と標準入力を保持する。起動用 pwsh を終了させず、子は同じコンソールを使う。子での確認入力を受け付けるため、子に `-NonInteractive` は付けない。
+
+```powershell
+$verifiedPid = $null
+$info = [Diagnostics.ProcessStartInfo]::new("$PSHOME\pwsh.exe")
+$info.UseShellExecute = $false
+$info.WorkingDirectory = "$env:LOCALAPPDATA\BT291\src\rust"
+$info.RedirectStandardInput = $true
+$scriptPath = Join-Path $info.WorkingDirectory 'spikes\291\external.ps1'
+foreach ($arg in (@('-NoProfile','-File',$scriptPath) + $trialArgs)) {
+    $info.ArgumentList.Add($arg)
+}
+$child = [Diagnostics.Process]::Start($info)
+$childId = $child.Id
+$childStart = $child.StartTime
+```
+
+**ここで待つ。** 実施席が観測用 bt 経由で今回の ancestry を回収し、上記の全条件と子の生成時刻を照合した後だけ、先頭の PID を文字列で `$verifiedPid` に渡す。起動側の `$childId` をそのまま照合値にしない。回収不能・不一致のときは PID を渡さず標準入力を閉じて停止を確認する。
+
+次は **1 マスで止める場合** の入力例。起動用 pwsh から子の入力に PID と空行を順に渡す。子が最初のマスの確認待ちに到達した時点で空行が読み取られる。続行指示のある全件実行では空行を先送りせず、入力を開いたまま最初の確認待ちで全記録を照合し、続行条件が成立した場合だけ実施席が照合済み run を次の行に渡す。初回確認済みの別マスの個別再試行では、PID の行だけを渡して閉じる。
+
+```powershell
+try {
+    if ($child.HasExited -or $child.StartTime -ne $childStart -or
+        $verifiedPid -cne [string]$childId) { throw 'Unverified child' }
+    $child.StandardInput.WriteLine([string]$childId)
+    $child.StandardInput.WriteLine('')
+} finally {
+    $child.StandardInput.Close()
+}
+$child.WaitForExit()
+$child.ExitCode
+$child.Dispose()
+```
+
+[external.ps1](external.ps1) は引数なしなら予定表だけを返す。実行時は標準ユーザー、同一セッションの Explorer までの親（途中は PowerShell のみ）、配置・コミット・作業ツリーを確認する。照合不能なら中止。一括用の引数から `-All` だけを外すと外部 CLI・外部 Job の 12 マスに限定する。`-Run -All` はその 12 マスを含むので両方を続けて実行しない。いずれも最初の確認待ちを省略できない。
 
 - seat、area の順で console、job、全件時はさらに inside を各 update、kill、tree の順に実行する。各回は下の `operator_route` だけを新しい試行 ID で実行し、外部 Job の作成・所属照合・終了は既存のドライバーに任せる。終了方法をスクリプト側で代替しない。
 - 全件時は続いて下記の項目 2・3 共通試験、4b、5 出力中、5 入力詰まりを各 1 回、正確な試験名で呼ぶ。これらは各試験が seat と area を順に実行する。合計 22 回のドライバー呼び出しで 28 マス。項目 2 と 3 は同一構成の同じ試行 ID をそれぞれに記入し、固有の証拠は分ける。項目 5 の外部採取はドライバーが同期実行し、実施席が観測用 bt 経由で回収する。WR2 は別記録。
@@ -123,10 +171,10 @@ pwsh.exe -NoProfile -NoExit -File "$env:LOCALAPPDATA\BT291\src\rust\spikes\291\e
 ### 一括実行の中断後に 1 件だけ再試行する
 
 1. 実施席が下記の `index` と標準エラーの分類、残留の有無を照合し、旧記録を保護する。試行が残っている間は再開しない。初回確認を終えていないときは `seat-console-update` だけを再試行できる。確認済みの試行 ID を入力すると A の `BT291\pilot-<SHA>.reviewed` に記録される。手で作らない。
-2. 本人が 別ユーザーとして A の新しい外部窓を開き、上記の確認を行う。下は項目 5 の入力詰まりの例。出力中なら `both-5-output-paired`。その他は一括実行の予定表にある作業名を使う。対象 SHA は初回と同じにし、`-All` は併用しない。
+2. 実施席が一括と同じ起動経路で A の新しい外部窓を開き、上記の確認を行う。下は項目 5 の入力詰まりの例。出力中なら `both-5-output-paired`。その他は一括実行の予定表にある作業名を使う。対象 SHA は初回と同じにし、`-All` は併用しない。 下記の引数を設定し、上記「一括・個別再試行共通の起動と確認入力」を使う。
 
 ```powershell
-pwsh.exe -NoProfile -NoExit -File "$env:LOCALAPPDATA\BT291\src\rust\spikes\291\external.ps1" -Run -Revision <SHA> -Retry both-5-blocked-paired
+$trialArgs = @('-Run','-Revision','<SHA>','-Retry','both-5-blocked-paired')
 ```
 
 3. 画面の `Evidence attempt` に出る 32 桁の英数字（16 進数）を控える。実行のたびに `external-<SHA>-retry-<Attempt>` を新設し、親の連鎖、索引、標準出力・標準エラーをまとめて保存する。この保存先 ID は Rust の試行 ID（run）と別で、run 発行前の失敗でも使える。両構成一組の試験では両方の新しい run を元の試行と分けて記録する。
@@ -152,7 +200,7 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 
 `-Stderr` は選んだ作業の `.log.err` を A で読み、時間切れ・アクセス拒否・アサーション・パニック・ビルド・ドライバー・その他の行数だけを返す。標準出力に観測値がない場合も単独で使える。索引の failure は driver（実行失敗）、timeout（監視期限超過）、evidence（記録照合失敗）を区別する。分類だけで原因を断定せず、判別できなければ原因未確認と記録する。エラー本文、パス、ヘッダー、要求内容を表示・転載しない。
 
-- 毎回、本人が確認した A の観測用ディレクトリをローカルで指定する。ACL、所有者、待受、認証付き `/version` の PID を照合する。接続先は 127.0.0.1 の同じポートに固定し、要求ごとに待受 PID を再確認する。トークンを引数・環境変数・URL・画面・例外に出さない。
+- 毎回、実施席が確認した A の観測用ディレクトリをローカルで指定する。ACL、所有者、待受、認証付き `/version` の PID を照合する。接続先は 127.0.0.1 の同じポートに固定し、要求ごとに待受 PID を再確認する。トークンを引数・環境変数・URL・画面・例外に出さない。
 - `/api/sessions` で観測専用の新規席を作る。`/api/exec` は席 ID・名前・割当を指定し、実施席と A でハッシュが一致する [read-observations.ps1](read-observations.ps1) だけを実行する。試験対象への入力・終了・ファイル変更は行わない。観測用の席は観測用 bt の停止時にまとめて終了する。
 - `/api/transcript` を exec の seq から 300 ms 間隔で最長 30 秒照合する。新しい識別子で囲まれた結果 JSON だけを返す。コマンドのエコー、端末履歴、標準エラー、要求ヘッダー、応答全文は表示しない。取得失敗・時間切れ・取り違えは停止し、設定の直接表示で補わない。
 - `-Record` は `index`、`ancestry`、予定表の `seat-console-update` 等、`both-2+3-paired`、`both-4b-paired`、`both-5-output-paired`、`both-5-blocked-paired` に限定する。開始だけの行や部分ログを完了扱いしない。両構成一組の試験では TRACE に初めて現れる異なる 2 個の run を順に seat、area に対応付け、構成別の完了記録も確認する。外部確認用のハンドル番号を含む JSON はローカル照合用。公開時は下の記録用紙に必要な観測値だけを転記する。
@@ -358,6 +406,7 @@ Invoke-Bt291Manual seat second
 | 項目 | 記入欄 |
 |---|---|
 | 試行 ID、実行者、機械、開始・終了日時とタイムゾーン | 未測定 |
+| 起動担当・確認入力担当（一括・個別は実施席）、実際の親の連鎖、PID 照合・入力、空行停止／続行の別、一時タスク削除確認 | 未測定 |
 | コミット、Windows 版、ConPTY の提供元・版、PowerShell 版 | 未測定 |
 | pwsh と BT291_DRIVER 各自の PID・生成時刻・親・console・ambient、driverHash、回収者・回収段階・照合結果 | 未測定 |
 | 各値の出典（読取者の役割、画面／観測用 bt 経由、記録名・イベント・run、原本照合の有無） | 未測定 |
