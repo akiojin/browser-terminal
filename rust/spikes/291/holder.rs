@@ -173,6 +173,8 @@ impl pty::Pty for Tracked {
 }
 
 struct Seat {
+    #[cfg(windows)]
+    handles: pty::conpty::ComparisonHandles,
     birth: Uuid,
     shell: ProcessId,
     worker: Mutex<Option<PtyWorker>>,
@@ -286,7 +288,7 @@ impl Seat {
         #[cfg(unix)]
         let pty = pty::native_backend().spawn(&spec, sink)?;
         #[cfg(windows)]
-        let pty = pty::conpty::comparison_seat(&spec, sink)?;
+        let (pty, handles) = pty::conpty::comparison_seat(&spec, sink)?;
         let pid = pty.pid();
         let shell = ProcessId {
             pid,
@@ -295,6 +297,8 @@ impl Seat {
         #[cfg(windows)]
         let pty = Box::new(Tracked(pty, output.clone()));
         Ok(Self {
+            #[cfg(windows)]
+            handles,
             birth,
             shell,
             worker: Mutex::new(Some(PtyWorker::start(pty))),
@@ -470,6 +474,15 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
             )?;
             #[cfg(windows)]
             if j == 0 {
+                if i == 0 && dir.join("external-observation").is_file() {
+                    let h = &seat.handles;
+                    record(
+                        &dir.join("seat-owner.json"),
+                        &json!({"run":plan.run,"holder":ProcessId::current(),"birth":seat.birth,
+                            "shell":seat.shell,"roles":{"input":h.input,"output":h.output,
+                            "shell":h.shell,"job":h.job}}),
+                    )?;
+                }
                 checkpoint("first")?;
             }
             Ok(seat)
@@ -479,7 +492,6 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     // The quit request is durable even if the host dies right after writing it.
     let seats = Arc::new(seats);
     let serving = seats.clone();
-    #[cfg(unix)]
     let operation = plan.run;
     let measure_rss = plan.seats == 10;
     let plan = plan.clone();
@@ -595,6 +607,14 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
             seats[0].kill();
             if !seats[0].drain() {
                 break "seat timeout";
+            }
+            #[cfg(windows)]
+            if dir.join("external-observation").is_file() {
+                record(
+                    &dir.join("console-close.json"),
+                    &json!({"run":operation,"birth":seats[0].birth,
+                        "returned":seats[0].handles.console_closed.load(std::sync::atomic::Ordering::Acquire)}),
+                )?;
             }
             record(&dir.join("closed.json"), &seats[0].snapshot())?;
             closed = true;

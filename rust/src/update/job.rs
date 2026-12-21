@@ -113,6 +113,11 @@ impl OwnJob {
         ok != 0 && in_job != 0
     }
 
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    pub(crate) fn comparison_number(&self) -> usize {
+        self.0 as usize
+    }
+
     /// The FR-18 observer needs positive evidence of non-membership too.
     /// A failed query cannot be counted as a process outside the test Job.
     #[cfg(all(feature = "supervisor-lab", debug_assertions))]
