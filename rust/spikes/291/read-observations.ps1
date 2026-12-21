@@ -42,13 +42,13 @@ $records = @(
         [ordered]@{event='stderr'; cell=$Record; attempt=($Attempt ? $Attempt : 'batch'); counts=$counts}
     } elseif ($Record -eq 'ancestry') {
         Get-Content -Raw -LiteralPath $path | ConvertFrom-Json | ForEach-Object {
-            $_ | Select-Object name,pid,parent,created
+            $_ | Select-Object name,pid,parent,created,ambient,console
         }
     } else {
         foreach ($line in [IO.File]::ReadLines($path)) {
             if ($Record -eq 'index') {
-                $line | ConvertFrom-Json | Select-Object cell,attempt,context,revision,shell,started,finished,exitCode,run,status,failure
-            } elseif ($line -match '\b(BT291(?:_TRACE|_ROUTE_START|_ROUTE|_AWAY|_JOB|_REQUEST|_RESTART|_SAVE|_SEAT)?) (\{.*\})$') {
+                $line | ConvertFrom-Json | Select-Object cell,attempt,context,revision,shell,driverHash,started,finished,exitCode,run,status,failure
+            } elseif ($line -match '\b(BT291(?:_DRIVER|_RESTORE|_TRACE|_ROUTE_START|_ROUTE|_AWAY|_JOB|_REQUEST|_RESTART|_SAVE|_SEAT)?) (\{.*\})$') {
                 [ordered]@{event=$Matches[1]; data=($Matches[2] | ConvertFrom-Json)}
             }
         }

@@ -251,6 +251,7 @@ fn kill_writer(lab: &Lab, before: &[Value]) {
 
 #[test]
 fn comparison_loss_during_final_save() {
+    check_driver();
     for by_seat in [true, false] {
         let lab = Lab::new(by_seat, 2, "host");
         let gate = lab.dir.join("pause-during-save");
@@ -303,8 +304,31 @@ fn comparison_loss_during_final_save() {
         assert_quit(&lab, &before);
         // Leave both indexes untouched. Only reset the simulated tray menu.
         fs::remove_file(w.picks()).unwrap();
-        let mut successor = w.start_host(&[("BT_DEBUG_TRAY_PICKS", w.picks().to_str().unwrap())]);
-        w.wait_serving(OLD);
+        let picks = w.picks();
+        let mut extra = vec![("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())];
+        if external_windows_trial() {
+            extra.push(("BT291_RESTORE_CONTEXT", "yes"));
+        }
+        let mut successor = w.start_host(&extra);
+        let restored_pid = w.wait_serving(OLD);
+        if external_windows_trial() {
+            wait_for("restore context", Duration::from_secs(5), || {
+                successor
+                    .output()
+                    .lines()
+                    .any(|s| s.starts_with("BT291_RESTORE_CONTEXT "))
+            });
+            let line = successor.output();
+            let record = line
+                .lines()
+                .find_map(|s| s.strip_prefix("BT291_RESTORE_CONTEXT "))
+                .unwrap();
+            let context: Value = serde_json::from_str(record).unwrap();
+            println!("BT291_RESTORE {}", json!({"run":lab.run,"context":context}));
+            assert_eq!(context["process"]["pid"], restored_pid);
+            assert_eq!(context["ambient"]["in_job"], false);
+            assert_eq!(context["ambient"].get("limit_flags"), Some(&Value::Null));
+        }
         assert_eq!(w.sessions(), tabs);
         assert_eq!(w.tab_order(), [id.clone()]);
         w.type_line(&id, "next-save");
@@ -401,6 +425,7 @@ mod manual {
     #[test]
     #[ignore = "prepare only, in a disposable Windows test logon"]
     fn prepare_login_entry() {
+        check_driver();
         let lab = operator_lab(layout_by_seat());
         let (route, end) = routes_test::selection_from_env();
         routes_test::prepare(&lab, &route, &end);
@@ -413,6 +438,7 @@ mod manual {
     #[test]
     #[ignore = "requires a person to close the separate test console"]
     fn close_console() {
+        check_driver();
         use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
         let lab = operator_lab(layout_by_seat());
         let w = &lab.world;
@@ -490,6 +516,7 @@ mod manual {
     #[test]
     #[ignore = "requires two disposable logons on the same Windows machine"]
     fn wait_for_second_logon() {
+        check_driver();
         let lab = operator_lab(layout_by_seat());
         let mut host = lab.launch();
         let first = lab.sample(lab.world.wait_serving(OLD), 0);
@@ -524,6 +551,7 @@ mod manual {
     #[test]
     #[ignore = "run by the operator in the second logon, open only"]
     fn second_logon_open() {
+        check_driver();
         assert_eq!(env::var("BT291_DISPOSABLE").as_deref(), Ok("yes"));
         let run = uuid::Uuid::parse_str(&env::var("BT291_RUN").unwrap()).unwrap();
         let expected = env::var("BT291_HOLDER_PID")

@@ -2,6 +2,35 @@
 //! it cannot rescue the experiment by starting a holder of its own.
 use super::*;
 
+fn external_windows_trial() -> bool {
+    cfg!(windows) && std::env::var("BT291_EXTERNAL").as_deref() == Ok("yes")
+}
+
+// Called in the actual test process, before creating a World, opening a
+// prepared installation or touching a pipe. Do not serialize its environment.
+fn check_driver() {
+    if !external_windows_trial() {
+        return;
+    }
+    let r = browser_terminal::update::spawn::SelfRecord::take();
+    println!(
+        "BT291_DRIVER {}",
+        json!({"process":r.process,"parent":r.parent_pid,"console":r.has_console,"ambient":r.job})
+    );
+    assert_eq!(std::env::var("BT291_DISPOSABLE").as_deref(), Ok("yes"));
+    let expected = std::env::var("BT291_PARENT")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    assert_eq!(r.parent_pid, Some(expected), "unexpected driver parent");
+    assert_eq!(r.parent_running, Some(true));
+    assert_ne!(r.process.created, 0);
+    assert!(
+        !r.job.in_job && r.job.limit_flags.is_none(),
+        "driver in Job or query failed"
+    );
+}
+
 #[path = "operator_test.rs"]
 mod operator_test;
 
@@ -105,6 +134,11 @@ impl Lab {
                         json!({"host":host,"intent":intent,"relay":result["mediator"],
                         "ready":ready,"sample":row})
                     );
+                }
+                if external_windows_trial() && std::env::var("BT291_ROUTE").as_deref() != Ok("job")
+                {
+                    assert_eq!(host["ambient"]["in_job"], false, "unexpected host Job");
+                    assert_eq!(host["ambient"].get("limit_flags"), Some(&Value::Null));
                 }
                 return records;
             }
@@ -286,6 +320,7 @@ fn comparison_one_holder_loss() {
 
 #[test]
 fn comparison_rebind_and_updates() {
+    check_driver();
     for by_seat in [true, false] {
         let lab = Lab::new(by_seat, 2, "holder");
         let mut initial = lab.launch();
@@ -391,6 +426,7 @@ fn external_sample(lab: &Lab, phase: &str) {
 }
 
 fn close_one(blocked: bool) {
+    check_driver();
     for by_seat in [true, false] {
         let lab = Lab::new(by_seat, 2, "host");
         #[cfg(windows)]
