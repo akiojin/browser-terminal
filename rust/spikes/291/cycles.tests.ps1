@@ -1,6 +1,20 @@
 # Synthetic only. No driver or observer is started.
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+# Several entry points are deliberately never executed in CI. Parse them too.
+$scripts = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' -File -Recurse)
+foreach ($script in $scripts) {
+    $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($script.FullName,[ref]$null,[ref]$parseErrors)
+    if ($parseErrors.Count) { throw "$($script.Name) $($parseErrors -join ' ')" }
+    if ($script.Name -eq 'seat-sample.ps1') {
+        $identity = $ast.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-Identity'
+        },$true)
+    }
+}
+"Parsed $($scripts.Count) spike scripts."
 . "$PSScriptRoot\seat-evidence.ps1"
 . "$PSScriptRoot\final-stage.ps1"
 
@@ -8,6 +22,22 @@ function Assert-Result($Value,$Message) { if (!$Value) { throw $Message } }
 function Assert-Throws([scriptblock]$Action) {
     try { $null = & $Action } catch { return }
     throw 'Expected rejection'
+}
+
+# Use this test process as a synthetic replacement. No test login or bt.
+Assert-Result ($identity.Count -eq 1) 'Expected a single sampler identity check'
+& {
+    . ([scriptblock]::Create($identity[0].Extent.Text))
+    $reused = [Collections.Generic.List[object]]::new()
+    $start = (Get-Process -Id $PID).StartTime
+    function Get-CimInstance { [pscustomobject]@{CreationDate=$reported} }
+    $reported = $start
+    $original = @{pid=$PID;created=$start.AddSeconds(-1).ToFileTimeUtc()}
+    Assert-Throws { Get-Identity $original }
+    Assert-Result ($null -eq (Get-Identity $original $true) -and $reused.Count -eq 1) 'Closed PID reuse'
+    $reported = $start.AddSeconds(1)
+    Assert-Throws { Get-Identity $original $true }
+    Assert-Throws { Get-Identity @{pid=$PID;created=$start.AddSeconds(2).ToFileTimeUtc()} $true }
 }
 
 function New-CycleFixture($Mode,$Counts) {
