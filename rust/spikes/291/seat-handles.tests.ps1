@@ -22,7 +22,52 @@ try { $null = Get-SeatHandleReview $owner before $records } catch { $failed = $t
 if (!$failed) { throw 'Unverified before' }
 if ((Get-SeatHandleReview $owner after @()).job -ne 'missing') { throw 'Disappearance' }
 
+# A changed type never exempts a non-role number. Role changes are separate.
+. "$PSScriptRoot\seat-evidence.ps1"
+$points = @(foreach ($phase in 'base','first','before','after') {
+    $values = switch ($phase) {
+        'base' { 20 }
+        'after' { 16,20,24,28,36 }
+        'first' { 4,8,12,16,20,24,28,32,36 }
+        'before' { 4,8,12,16,20,24,28,32 }
+    }
+    $kinds = @(foreach ($n in $values) {
+        if ($n -eq 24 -and $phase -eq 'after') { 'Event' }
+        elseif ($n -eq 28) { 'Unknown' }
+        elseif ($n -eq 16) { if ($phase -eq 'after') { 'IRTimer' } else { 'Job' } }
+        else { 'Key' }
+    })
+    @{phase=$phase; run='test'; by_seat=$false; holder=@{pid=2; created=3}; owner=$owner
+        handles=@($values); kinds=$kinds
+        unknown=@(@{numbers=@(28); flags=0; typeBytes=$null; reason='no-type-flag'})}
+})
+$points = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $points -Depth 10)
+$summary = Measure-SeatCandidates $points
+if ($summary.candidates -ne 3 -or $summary.remaining -ne 2 -or !$summary.unmeasuredByNumber -or
+    !$summary.types[0].changed -or $summary.types[1].diagnostics.Count -ne 3 -or
+    $summary.roleChanges.Count -ne 1 -or $summary.roleChanges[0].role -ne 'job') { throw 'Wrong overlap' }
+$points[3].handles = @(20,24)
+$points[3].kinds = @('Key','Event')
+if (!(Measure-SeatCandidates $points).unmeasuredByNumber) { throw 'One different-type survivor' }
+$points[3].handles = @(20)
+$points[3].kinds = @('Key')
+if ((Measure-SeatCandidates $points).unmeasuredByNumber) { throw 'No non-role survivors' }
+
 if (!$IsWindows) { return }
+$buf = [Runtime.InteropServices.Marshal]::AllocHGlobal(136)
+try {
+    [Runtime.InteropServices.Marshal]::WriteIntPtr($buf,0,[IntPtr]4)
+    [Runtime.InteropServices.Marshal]::WriteInt32($buf,8,0)
+    $missing = [SeatSnapshot]::Describe($buf)
+    if ($missing.Failure -ne 'no-type-flag' -or $null -ne $missing.TypeBytes) { throw 'Missing flag' }
+    [Runtime.InteropServices.Marshal]::WriteInt32($buf,8,1)
+    [Runtime.InteropServices.Marshal]::WriteInt16($buf,56,3)
+    [Runtime.InteropServices.Marshal]::WriteIntPtr($buf,64,$buf)
+    $odd = [SeatSnapshot]::Describe($buf)
+    if ($odd.TypeBytes -ne 3 -or $odd.Failure -ne 'odd-length') { throw 'Bad type length' }
+    $groups = @(Get-UnknownGroups @($missing,$odd))
+    if ($groups.Count -ne 2) { throw 'Unknown reasons merged' }
+} finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($buf) }
 $fixture = @'
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace Lab -Name Fixture -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr CreateJobObjectW(IntPtr a, IntPtr n); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);'

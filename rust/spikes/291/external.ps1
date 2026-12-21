@@ -55,6 +55,7 @@ function New-EvidenceDirectory($BasePath, $Sha, $RetryCell) {
 }
 
 . "$PSScriptRoot\direct-driver.ps1"
+. "$PSScriptRoot\seat-evidence.ps1"
 
 function Read-RouteEvidence($log, $cell) {
     $events = @{}
@@ -126,12 +127,18 @@ function Read-PairedEvidence($log, $item) {
         default { throw 'Unknown paired test' }
     }
     $events = @{seat=@(); area=@()}
+    $controls = @()
     $layout = $null
     foreach ($line in [IO.File]::ReadLines($log)) {
-        if ($line -notmatch '\b(BT291(?:_TRACE|_SEAT|_SAVE|_RESTART|_RESTORE)?) (\{.*\})$') { continue }
+        if ($line -notmatch '\b(BT291(?:_TRACE|_SEAT|_CONTROL|_SAVE|_RESTART|_RESTORE)?) (\{.*\})$') { continue }
         $key = $Matches[1]
         $row = $Matches[2] | ConvertFrom-Json
-        if ($key -eq 'BT291_TRACE') {
+        if ($key -eq 'BT291_CONTROL') {
+            if ($item -notlike '5-*' -or $layout -ne 'area' -or $events.area.Count -ne 4) {
+                throw 'Unexpected control'
+            }
+            $controls += $row
+        } elseif ($key -eq 'BT291_TRACE') {
             $run = ([guid]$row.sample.run).ToString()
             if (!$layout) {
                 $layout = 'seat'
@@ -165,6 +172,7 @@ function Read-PairedEvidence($log, $item) {
         }
         if (($values -join ',') -ne $expected) { throw "Incomplete $item evidence" }
     }
+    if ($item -like '5-*') { Assert-HandleControl $controls $ids.seat $ids.area }
     return $ids
 }
 

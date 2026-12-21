@@ -16,6 +16,36 @@ public static class SeatSnapshot {
         public long Number;
         public string Kind;
         public int Target;
+        public int Flags;
+        public int? TypeBytes;
+        public string Failure;
+    }
+    // Never dereference a pointer without type information. A missing
+    // validity bit also means the length is not a trustworthy measurement.
+    public static Entry Describe(IntPtr buf) {
+        int flags = Marshal.ReadInt32(buf, 8);
+        var e = new Entry {
+            Number = Marshal.ReadIntPtr(buf).ToInt64(), Flags = flags, Kind = "Unknown"
+        };
+        if ((flags & 1) == 0) {
+            e.Failure = "no-type-flag";
+            return e;
+        }
+        int len = (ushort)Marshal.ReadInt16(buf, 56);
+        e.TypeBytes = len;
+        var name = Marshal.ReadIntPtr(buf, 64);
+        if (name == IntPtr.Zero) e.Failure = "null-type-pointer";
+        else if (len == 0) e.Failure = "zero-length";
+        else if (len > 256) e.Failure = "over-limit";
+        else if (len % 2 != 0) e.Failure = "odd-length";
+        else {
+            string type = Marshal.PtrToStringUni(name, len / 2).TrimEnd('\0');
+            if (String.IsNullOrEmpty(type) || type == "Unknown") e.Failure = "unidentified-type";
+            else e.Kind = type;
+        }
+        if ((flags & 8) != 0 && Marshal.ReadInt32(buf, 12) == 1)
+            e.Target = Marshal.ReadInt32(buf, 116); // Process.ProcessId
+        return e;
     }
     public static Entry[] Read(IntPtr process) {
         var values = new List<Entry>();
@@ -33,20 +63,7 @@ public static class SeatSnapshot {
                         if (code == 259) break; // ERROR_NO_MORE_ITEMS
                         Check(code);
                         // x64 PSS_HANDLE_ENTRY. Copy the type while the walk marker lives.
-                        int flags = Marshal.ReadInt32(buf, 8);
-                        string kind = "Unknown";
-                        if ((flags & 1) != 0) {
-                            int len = (ushort)Marshal.ReadInt16(buf, 56);
-                            var name = Marshal.ReadIntPtr(buf, 64);
-                            if (name != IntPtr.Zero && len > 0 && len <= 256 && len % 2 == 0)
-                                kind = Marshal.PtrToStringUni(name, len / 2).TrimEnd('\0');
-                        }
-                        int target = 0;
-                        if ((flags & 8) != 0 && Marshal.ReadInt32(buf, 12) == 1)
-                            target = Marshal.ReadInt32(buf, 116); // Process.ProcessId
-                        values.Add(new Entry {
-                            Number = Marshal.ReadIntPtr(buf).ToInt64(), Kind = kind, Target = target
-                        });
+                        values.Add(Describe(buf));
                     }
                 } finally { Marshal.FreeHGlobal(buf); }
             } finally { Check(PssWalkMarkerFree(marker)); }
@@ -55,6 +72,15 @@ public static class SeatSnapshot {
     }
 }
 '@
+
+# Group only status metadata. Do not serialize raw pointers or object names.
+function Get-UnknownGroups($Entries) {
+    $Entries | Where-Object Kind -eq 'Unknown' | Group-Object Flags,TypeBytes,Failure | ForEach-Object {
+        $entry = $_.Group[0]
+        [ordered]@{flags=$entry.Flags; typeBytes=$entry.TypeBytes; reason=$entry.Failure
+            numbers=@($_.Group | ForEach-Object Number)}
+    }
+}
 
 # A slot number is evidence only in this holder and only for the recorded
 # lifetime. A matching number and type cannot prove object identity.

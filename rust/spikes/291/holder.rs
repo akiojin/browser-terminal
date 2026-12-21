@@ -1,4 +1,8 @@
 use super::*;
+
+#[cfg(windows)]
+#[path = "handle_control.rs"]
+mod handle_control;
 use browser_terminal::pty::{self, PtyEvent, PtyWorker, SpawnSpec};
 use browser_terminal::update::process::created_at;
 use std::sync::{Arc, Mutex};
@@ -464,6 +468,13 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     };
     #[cfg(windows)]
     checkpoint("base")?;
+    #[cfg(windows)]
+    let control = i == 0 && !plan.by_seat && n == 2 && plan.images == "host"
+        && dir.join("handle-control").is_file();
+    #[cfg(windows)]
+    if control {
+        handle_control::checkpoint(dir, plan.run, "cold", &[])?;
+    }
     let seats = (0..n)
         .map(|j| {
             let seat = Seat::start(
@@ -485,6 +496,9 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                     )?;
                 }
                 checkpoint("first")?;
+                if control {
+                    handle_control::checkpoint(dir, plan.run, "warm-first", std::slice::from_ref(&seat))?;
+                }
             }
             Ok(seat)
         })
@@ -517,7 +531,17 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let mut wire_ended = false;
     #[cfg(target_os = "macos")]
     let mut preflight = i == 0 && dir.join("preflight").is_file();
+    #[cfg(windows)]
+    let control_result = if control {
+        handle_control::run(dir, operation, &seats)
+    } else {
+        Ok(())
+    };
     let reason = loop {
+        #[cfg(windows)]
+        if control_result.is_err() {
+            break "control error";
+        }
         #[cfg(target_os = "macos")]
         if preflight {
             if let Some(nonce) = challenge(dir) {
@@ -666,6 +690,8 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
     #[cfg(unix)]
     os::cleanup(operation, i);
+    #[cfg(windows)]
+    control_result?;
     if reason == "server error" {
         server
             .join()

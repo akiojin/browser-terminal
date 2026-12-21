@@ -1,6 +1,6 @@
 # External, read-only sampler called synchronously by the Windows lab driver.
 # No config, key, command line, executable path or unfiltered process list leaves here.
-param([ValidateSet('base','first','before','after')][string]$Phase)
+param([ValidatePattern('\A(?:base|first|before|after|cold|warm-(?:first|both|empty)|cycle-[12]-(?:first|both|left|empty))\z')][string]$Phase)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $dir = $PWD.Path
@@ -32,6 +32,7 @@ $holder = Get-Identity $target
 if ($holder) {
     if (!$holder.Path.StartsWith($install,[StringComparison]::OrdinalIgnoreCase)) { throw 'Wrong holder' }
     $entries = [SeatSnapshot]::Read($holder.Handle)
+    $sample.unknown = @(Get-UnknownGroups $entries)
     $sample.handles = @($entries | ForEach-Object Number)
     # Keep the parallel type vector local to the observations. No object names.
     $sample.kinds = @($entries | ForEach-Object Kind)
@@ -42,7 +43,32 @@ if ($holder) {
 } elseif ($Phase -ne 'after' -or !$plan.by_seat) { throw 'Missing holder' }
 else { $sample.holderExited = $true }
 
-if ($Phase -ne 'base') {
+if ($Phase -notin 'base','first','before','after') {
+    $point = Get-Content -LiteralPath "$dir\waiting-$Phase" -Raw | ConvertFrom-Json
+    if ($plan.by_seat -or $plan.seats -ne 2 -or $point.run -cne $run -or
+        $point.phase -cne $Phase -or $point.holder.pid -ne $target.pid -or
+        $point.holder.created -ne $target.created -or
+        (Get-Content -Raw -LiteralPath "$dir\handle-control") -cne $run) { throw 'Wrong control' }
+    $sample.seats = @(foreach ($seat in $point.seats) {
+        $shell = Get-Identity $seat.shell
+        $child = Get-Identity $seat.counter
+        if (($null -ne $shell) -ne ($null -ne $child) -or $seat.eof -ne ($null -eq $shell)) {
+            throw 'Control seat state mismatch'
+        }
+        [ordered]@{birth=$seat.birth; shell=$seat.shell; counter=$seat.counter
+            alive=($null -ne $shell); seq=$seat.seq; gaps=$seat.gaps}
+    })
+    $sample.keyCount = @($entries | Where-Object Kind -eq 'Key').Count
+    $sample.unknownCount = @($entries | Where-Object Kind -eq 'Unknown').Count
+    # Controls are counts, never additional candidate sets for the measured run.
+    $sample.Remove('handles')
+    $sample.Remove('kinds')
+    $sample.Remove('processTargets')
+    foreach ($group in $sample.unknown) {
+        $group.count = $group.numbers.Count
+        $group.Remove('numbers')
+    }
+} elseif ($Phase -ne 'base') {
     $owner = Get-Content -LiteralPath "$dir\seat-owner.json" -Raw | ConvertFrom-Json
     if ($owner.run -cne $run -or $owner.holder.pid -ne $target.pid -or
         $owner.holder.created -ne $target.created) { throw 'Wrong seat owner' }
