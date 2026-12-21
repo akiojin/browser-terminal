@@ -35,6 +35,9 @@ if ($holder) {
     $sample.handles = @($entries | ForEach-Object Number)
     # Keep the parallel type vector local to the observations. No object names.
     $sample.kinds = @($entries | ForEach-Object Kind)
+    $sample.processTargets = @($entries | Where-Object Kind -eq 'Process' | ForEach-Object {
+        [ordered]@{number=$_.Number; pid=if ($_.Target -gt 0) { $_.Target } else { $null }}
+    })
     if (!$sample.handles.Length) { throw 'Empty snapshot' }
 } elseif ($Phase -ne 'after' -or !$plan.by_seat) { throw 'Missing holder' }
 else { $sample.holderExited = $true }
@@ -58,11 +61,11 @@ if ($Phase -in 'before','after') {
     $sample.children = @(Get-Children $first.shell.pid)
     $sample.grandchildren = @(Get-Children $first.counter.pid)
     if ($Phase -eq 'after') {
-        $closed = Get-Content -LiteralPath "$dir\console-close.json" -Raw | ConvertFrom-Json
-        if ($closed.run -cne $run -or $closed.birth -cne $owner.birth) { throw 'Wrong console' }
-        $sample.consoleClosed = $closed.returned
         $sample.receipt = Get-Content -LiteralPath "$dir\closed.json" -Raw | ConvertFrom-Json
-        if ($sample.receipt.birth -cne $owner.birth) { throw 'Wrong receipt' }
+        $closed = $sample.receipt.consoleClose
+        if ($sample.receipt.birth -cne $owner.birth -or $closed.run -cne $run -or
+            $closed.returned -isnot [bool]) { throw 'Wrong receipt' }
+        $sample.consoleClosed = $closed.returned
     }
     $index = [int]$plan.by_seat
     $sample.other = @(foreach ($n in 1..3) {

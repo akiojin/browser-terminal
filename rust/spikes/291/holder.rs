@@ -315,7 +315,8 @@ impl Seat {
             worker.kill();
         }
     }
-    fn drain(&self) -> bool {
+    // Return the original deadline so an observer cannot start another timeout.
+    fn drain(&self) -> Option<Instant> {
         if let Some(worker) = self.worker.lock().unwrap().take() {
             worker.end();
         }
@@ -326,11 +327,11 @@ impl Seat {
                 out.eof && out.writing.is_none() && out.child.is_none_or(|p| !p.is_running())
             };
             if finished && !self.shell.is_running() {
-                return true;
+                return Some(deadline);
             }
             thread::sleep(Duration::from_millis(10));
         }
-        false
+        None
     }
     fn snapshot(&self) -> Value {
         let out = self.output.lock().unwrap();
@@ -605,18 +606,24 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         }
         if i == 0 && !closed && dir.join("close-first").is_file() {
             seats[0].kill();
-            if !seats[0].drain() {
+            let Some(_deadline) = seats[0].drain() else {
                 break "seat timeout";
-            }
+            };
+            let receipt = seats[0].snapshot();
             #[cfg(windows)]
-            if dir.join("external-observation").is_file() {
-                record(
-                    &dir.join("console-close.json"),
-                    &json!({"run":operation,"birth":seats[0].birth,
-                        "returned":seats[0].handles.console_closed.load(std::sync::atomic::Ordering::Acquire)}),
-                )?;
-            }
-            record(&dir.join("closed.json"), &seats[0].snapshot())?;
+            let receipt = if dir.join("external-observation").is_file() {
+                // EOF can precede the waiter's notification. Publish both in
+                // the existing receipt, without another fallible file write.
+                let mut row = receipt;
+                let returned = wait_for_console(_deadline, || {
+                    seats[0].handles.console_closed.load(std::sync::atomic::Ordering::Acquire)
+                });
+                row["consoleClose"] = json!({"run":operation,"returned":returned});
+                row
+            } else {
+                receipt
+            };
+            record(&dir.join("closed.json"), &receipt)?;
             closed = true;
             if seats.len() == 1 {
                 break "close";
@@ -654,7 +661,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     }
     let mut drained = true;
     for seat in seats.iter() {
-        drained &= seat.drain();
+        drained &= seat.drain().is_some();
     }
     let rows: Vec<_> = seats.iter().map(Seat::snapshot).collect();
     #[cfg(unix)]
@@ -677,9 +684,33 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     )
 }
 
+#[cfg(windows)]
+fn wait_for_console(deadline: Instant, mut returned: impl FnMut() -> bool) -> bool {
+    while Instant::now() < deadline {
+        if returned() {
+            return true;
+        }
+        thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    fn console_notification_can_follow_eof_but_must_share_the_deadline() {
+        let mut checks = 0;
+        assert!(wait_for_console(Instant::now() + Duration::from_secs(1), || {
+            checks += 1;
+            checks == 2
+        }));
+        assert_eq!(checks, 2);
+        assert!(!wait_for_console(Instant::now(), || true));
+        assert!(!wait_for_console(Instant::now() + Duration::from_millis(10), || false));
+    }
+
     #[test]
     fn shell_progress_can_be_distinguished_from_counter_progress() {
         let mut out = Output::default();

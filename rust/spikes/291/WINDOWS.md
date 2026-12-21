@@ -239,9 +239,11 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 
 1. 実施席は観測用 bt から各ログを読み、run と構成、TRACE の holder・shell・counter の PID と生成時刻、席の birth、closed.json の受領記録を突き合わせる。before と after はそれぞれ 200 ms 待ちを挟んで 3 回ずつ別席の link と OS 上の生存を照合する。実時間は各標本の at を使う。席ごとは link-1 の先頭、領域ごとは link-0 の 2 席目。同じ保持側・シェル・子・起動番号のまま、after 内でも連番が進み、飛び・重複 0 であることを確認する。
 2. 対象のシェル・連番の子・既知の子孫の残留を確認する。席ごとは対象保持側の終了、領域ごとは同じ保持側の生存と、first で増え before に残った席専用ハンドルの after での消失を照合する。番号の再利用、帰属不明、空の差分、権限不足や観測欠落では残留 0 を主張しない。総数の減少だけでは合格にしない。確認できた残留や別席の入れ替わりは不合格、識別できなければ未測定。全終了後の消失だけで補わない。
-3. 番号の差分だけでは保持側の共用資源を区別できない。比較ビルドの保持側 0 は最初の席の作成時に、実際の入力・出力パイプ、シェルプロセス、専用 Job の番号を `seat-owner.json` に記録する。複製は作らない。仮想コンソールは通常のカーネルハンドルとして扱わず、`ClosePseudoConsole` が戻ったかを `console-close.json` に記録する。これらは保持側自身の申告で、外部確認は [seat-handles.ps1](seat-handles.ps1) が PSS から独立に採った値を使う。オブジェクト名・メモリーは採らない。
-4. 観測用 bt 経由の `BT291_SEAT` で first・before・after の owner（run、保持側とシェルの PID と生成時刻、birth、roles）が一致し、TRACE・受領記録と対応することを照合する。first・before の roleReview は 4 件とも `same-number-and-type`（File 2 件、Process は PID も一致、Job 1 件）が必要。領域ごとの after で 4 件の消失、consoleClosed=true、元の差分候補の帰属も確認する。handles と kinds は同じ添字で対応する。番号だけが同じ場合は、種類違い・別 PID の再利用を区別して記録し、同種同番号や unknown、帰属未確認の差分は残留 0 の根拠にしない。4 件以外の候補も自動的に共用とみなさない。外部標本の欠落・矛盾を保持側の申告で補わない。公開記録には役割別の照合結果と件数だけを転記する。
-5. この 4 時点の採取は項目 5 専用。項目 1〜4b は従来の外部ドライバーによる PID・生成時刻の照合、TRACE・AWAY・WINDOW・SAVE 等と人の観測を使う。独立採取していない短命な役割の値を推定しない。
+3. 番号の差分だけでは保持側の共用資源を区別できない。比較ビルドの保持側 0 は最初の席の作成時に、実際の入力・出力パイプ、シェルプロセス、専用 Job の番号を `seat-owner.json` に記録する。複製は作らない。仮想コンソールは通常のカーネルハンドルとして扱わず、EOF と子の終了を確認後、元の 10 秒の期限内で `ClosePseudoConsole` の復帰通知を待つ。既存の `closed.json` に `consoleClose.run` と `consoleClose.returned` をまとめて保存し、期限内に通知を確認できなければ `false` として未測定にする。これらは保持側自身の申告で、外部確認は [seat-handles.ps1](seat-handles.ps1) が PSS から独立に採った値を使う。オブジェクト名・メモリーは採らない。
+4. 観測用 bt 経由の `BT291_SEAT` で first・before・after の owner（run、保持側とシェルの PID と生成時刻、birth、roles）が一致し、TRACE・受領記録と対応することを照合する。first・before の roleReview は 4 件とも `same-number-and-type`（File 2 件、Process は PID も一致、Job 1 件）が必要。領域ごとの after で 4 件の消失と `consoleClosed=true` を確認する。4 役の同番号は種類違い・別 PID の再利用を区別して記録し、同種同番号や unknown は残留 0 の根拠にしない。外部標本の欠落・矛盾を保持側の申告で補わない。
+5. **領域ごとでは、4 つの役割以外の候補が 1 件でも `after` に同番号で残れば、そのマスは未測定とする。** [進行側の判断（20:40）](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7910809419) に従い、出力中・入力詰まりそれぞれで、`first` にあり `base` になく `before` にもある番号から、owner.roles の入力・出力・シェル・専用 Job の 4 番号を除く。残る候補と `after` の番号の共通部分を数える。4 役すべてが消失していても、種類や対象 PID の変化、共用資源の推定で除外しない。該当時は採取側の未達として記録し、合格にも製品の不合格にも数えない。共通部分が空でも他の照合条件は省略できない。
+6. `handles` と `kinds` は同じ添字で対応する。Process 型は `processTargets` で番号に対応する対象 PID（取得不能時は null）も照合する。公開記録にはハンドル番号を載せず、役割別の結果、4 役以外の候補数と同番号件数・種類別の内訳を残す。この基準で測れない場合は観測の ID と証拠を添えて種類ごとの扱いを別途提案し、判断が出るまでこの基準を維持する。
+7. この 4 時点の採取は項目 5 専用。項目 1〜4b は従来の外部ドライバーによる PID・生成時刻の照合、TRACE・AWAY・WINDOW・SAVE 等と人の観測を使う。独立採取していない短命な役割の値を推定しない。
 
 
 ## 試験対象を分ける
