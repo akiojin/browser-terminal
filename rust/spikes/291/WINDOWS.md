@@ -116,13 +116,50 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -OwnerCheck -ObserverPid <
 
 1. 上記の準備手順と H01〜H16 にある旧固定 SHA は、**両ログオンともこのスクリプトを含む監査済み対象コミットの同じ 40 桁 SHA** にそろえる。Git、PowerShell 7.4 以上、Rust（MSVC）、Node.js 22 を用意し、各自の `%LOCALAPPDATA%\BT291\src\rust` で先にビルドする。A のプロファイル内の新規領域を使用し、共有・リンク・転送先を使わない。
 2. 観測用コピーはインストールせず、A 専用の `BT291\observer` に設定とデータを分離し、別ポートの 127.0.0.1 のみにバインドする。トレイ、ログイン登録、実配布元への更新は使わない。A で起動後に待受の所有 PID・生成時刻・実体・ポートを照合し、設定ファイルの内容と権限が起動時に置換されていないことを確認する。通常側の実施席が監査済みコピーから `pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認したPID> -Port <確認した番号>` を実行し、A の観測用ディレクトリを手元で入力する。記録名を省略した場合は認証付き GET /version だけを照合する。トークンは A と通常側本人だけが読める設定 1 ファイルからプロセス内で読み、ヘッダーだけで送る。ファイルを端末やエージェントに表示しない。失敗時は権限を広げず停止する。
-3. 事前監査と観測用コピーの確認が済み、他の試験が停止した状態で、実施席が **上記の親・Job 確認を通った A の起動用 PowerShell** で次の 1 行を実行する。`<SHA>` は上記の 40 桁に置き換える。A の仮名は `BT291A`。別名なら両スクリプトに試験用ローカル名を `-Account` で指定する。通常側・観測用 bt の中・管理者窓から実行しない。
+3. 事前監査と観測用コピーの確認が済み、他の試験が停止した状態で、実施席が **上記の親・Job 確認を通った A の起動用 PowerShell** で次の引数を設定する。`<SHA>` は上記の 40 桁に置き換える。A の仮名は `BT291A`。別名なら確認時に `-Account` を指定し、下記の `$trialArgs` にも同じ `-Account` と試験用ローカル名を追加する。通常側・観測用 bt の中・管理者窓から実行しない。
 
 ```powershell
-pwsh.exe -NoProfile -NoExit -File "$env:LOCALAPPDATA\BT291\src\rust\spikes\291\external.ps1" -Run -All -Revision <SHA>
+$trialArgs = @('-Run','-All','-Revision','<SHA>')
 ```
 
-[external.ps1](external.ps1) は引数なしなら予定表だけを返す。実行時は標準ユーザー、同一セッションの Explorer までの親（途中は PowerShell のみ）、配置・コミット・作業ツリーを確認する。照合不能なら中止。上のコマンドから `-All` だけを外すと外部 CLI・外部 Job の 12 マスに限定する。上の `-Run -All` はその 12 マスを含むので両方を続けて実行しない。いずれも最初の確認待ちを省略できない。
+#### 一括・個別再試行共通の起動と確認入力
+
+実施席は一括なら上記、個別なら下記の再試行用の引数だけを選ぶ。A の起動用 pwsh で次を実行して子と標準入力を保持する。起動用 pwsh を終了させず、子は同じコンソールを使う。子での確認入力を受け付けるため、子に `-NonInteractive` は付けない。
+
+```powershell
+$verifiedPid = $null
+$info = [Diagnostics.ProcessStartInfo]::new("$PSHOME\pwsh.exe")
+$info.UseShellExecute = $false
+$info.WorkingDirectory = "$env:LOCALAPPDATA\BT291\src\rust"
+$info.RedirectStandardInput = $true
+$scriptPath = Join-Path $info.WorkingDirectory 'spikes\291\external.ps1'
+foreach ($arg in (@('-NoProfile','-File',$scriptPath) + $trialArgs)) {
+    $info.ArgumentList.Add($arg)
+}
+$child = [Diagnostics.Process]::Start($info)
+$childId = $child.Id
+$childStart = $child.StartTime
+```
+
+**ここで待つ。** 実施席が観測用 bt 経由で今回の ancestry を回収し、上記の全条件と子の生成時刻を照合した後だけ、先頭の PID を文字列で `$verifiedPid` に渡す。起動側の `$childId` をそのまま照合値にしない。回収不能・不一致のときは PID を渡さず標準入力を閉じて停止を確認する。
+
+次は **1 マスで止める場合** の入力例。起動用 pwsh から子の入力に PID と空行を順に渡す。子が最初のマスの確認待ちに到達した時点で空行が読み取られる。続行指示のある全件実行では空行を先送りせず、入力を開いたまま最初の確認待ちで全記録を照合し、続行条件が成立した場合だけ実施席が照合済み run を次の行に渡す。初回確認済みの別マスの個別再試行では、PID の行だけを渡して閉じる。
+
+```powershell
+try {
+    if ($child.HasExited -or $child.StartTime -ne $childStart -or
+        $verifiedPid -cne [string]$childId) { throw 'Unverified child' }
+    $child.StandardInput.WriteLine([string]$childId)
+    $child.StandardInput.WriteLine('')
+} finally {
+    $child.StandardInput.Close()
+}
+$child.WaitForExit()
+$child.ExitCode
+$child.Dispose()
+```
+
+[external.ps1](external.ps1) は引数なしなら予定表だけを返す。実行時は標準ユーザー、同一セッションの Explorer までの親（途中は PowerShell のみ）、配置・コミット・作業ツリーを確認する。照合不能なら中止。一括用の引数から `-All` だけを外すと外部 CLI・外部 Job の 12 マスに限定する。`-Run -All` はその 12 マスを含むので両方を続けて実行しない。いずれも最初の確認待ちを省略できない。
 
 - seat、area の順で console、job、全件時はさらに inside を各 update、kill、tree の順に実行する。各回は下の `operator_route` だけを新しい試行 ID で実行し、外部 Job の作成・所属照合・終了は既存のドライバーに任せる。終了方法をスクリプト側で代替しない。
 - 全件時は続いて下記の項目 2・3 共通試験、4b、5 出力中、5 入力詰まりを各 1 回、正確な試験名で呼ぶ。これらは各試験が seat と area を順に実行する。合計 22 回のドライバー呼び出しで 28 マス。項目 2 と 3 は同一構成の同じ試行 ID をそれぞれに記入し、固有の証拠は分ける。項目 5 の外部採取はドライバーが同期実行し、実施席が観測用 bt 経由で回収する。WR2 は別記録。
@@ -134,10 +171,10 @@ pwsh.exe -NoProfile -NoExit -File "$env:LOCALAPPDATA\BT291\src\rust\spikes\291\e
 ### 一括実行の中断後に 1 件だけ再試行する
 
 1. 実施席が下記の `index` と標準エラーの分類、残留の有無を照合し、旧記録を保護する。試行が残っている間は再開しない。初回確認を終えていないときは `seat-console-update` だけを再試行できる。確認済みの試行 ID を入力すると A の `BT291\pilot-<SHA>.reviewed` に記録される。手で作らない。
-2. 実施席が一括と同じ起動経路で A の新しい外部窓を開き、上記の確認を行う。下は項目 5 の入力詰まりの例。出力中なら `both-5-output-paired`。その他は一括実行の予定表にある作業名を使う。対象 SHA は初回と同じにし、`-All` は併用しない。
+2. 実施席が一括と同じ起動経路で A の新しい外部窓を開き、上記の確認を行う。下は項目 5 の入力詰まりの例。出力中なら `both-5-output-paired`。その他は一括実行の予定表にある作業名を使う。対象 SHA は初回と同じにし、`-All` は併用しない。 下記の引数を設定し、上記「一括・個別再試行共通の起動と確認入力」を使う。
 
 ```powershell
-pwsh.exe -NoProfile -NoExit -File "$env:LOCALAPPDATA\BT291\src\rust\spikes\291\external.ps1" -Run -Revision <SHA> -Retry both-5-blocked-paired
+$trialArgs = @('-Run','-Revision','<SHA>','-Retry','both-5-blocked-paired')
 ```
 
 3. 画面の `Evidence attempt` に出る 32 桁の英数字（16 進数）を控える。実行のたびに `external-<SHA>-retry-<Attempt>` を新設し、親の連鎖、索引、標準出力・標準エラーをまとめて保存する。この保存先 ID は Rust の試行 ID（run）と別で、run 発行前の失敗でも使える。両構成一組の試験では両方の新しい run を元の試行と分けて記録する。
