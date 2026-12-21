@@ -1,12 +1,12 @@
 # #291　Windows 実機試験の手順案と記録用紙
 
-[BT-008 FR-5・18](../../../specs/BT-008-conformance-and-verification.md) の順序 B に向けた準備。**6 項目すべて未測定**。実施席・監査席と機械は [オーナー指定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7880886883)。CI の結果、手順の作成、試験プログラムのビルドは実機での合格に数えない。
+[BT-008 FR-5・18](../../../specs/BT-008-conformance-and-verification.md) の順序 B に向けた準備。**6 項目の測定中（18:52 時点で合格 1・不合格 0・未測定 43）**。実施席・監査席と機械は [オーナー指定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7880886883)。CI の結果、手順の作成、試験プログラムのビルドは実機での合格に数えない。
 
 ## 44 マスの起動者と観測者
 
 [専用ログオンの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881824233)・[12 マスの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881900770)に従う。本人が試験用のローカル標準ユーザー A・B を用意する。観測用 bt は A で起動する使い捨てコピー。試行の本体・保持側・席内要求用の外側の bt とは別のプロセスで、試行の終了操作の対象に含めない。
 
-[追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)と[進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385)に従い、**実施席が A の外部 PowerShell から下記の `external.ps1` を全件指定で 1 回起動し、観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
+[追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)と[進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385)に従い、**実施席が A の外部 PowerShell から下記の `external.ps1` を初回は全件指定で起動し（今回の続行は下記の個別再試行）、観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
 
 | 記録用紙の条件 | マス数 | ドライバーの起動場所・方法 | 実際の操作と観測の区別 |
 |---|---:|---|---|
@@ -81,7 +81,7 @@ Set-Location -LiteralPath "$local\BT291\src\rust"
 
 ### [初回停止の監査](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7898581370) 後の共通条件
 
-旧 SHA `8dddef8` の試行は外部 CLI の初回が Job 内だったため未測定。合格 0・不合格 0・未測定 44。旧証拠・確認印を保存し、旧版の再試行や旧チェックリストの関数を使わない。監査後に A・B・実施席の作業コピーを同一の新 SHA にそろえる。旧試行や観測用コピーの稼働中に配置を入れ替えない。既存領域の初期化や上書きは禁止。
+旧 SHA `8dddef8` の試行は外部 CLI の初回が Job 内だったため未測定。旧 SHA 時点で合格 0・不合格 0・未測定 44。旧証拠・確認印を保存し、旧版の再試行や旧チェックリストの関数を使わない。A・B・実施席の試験用コピーは同じ監査済み対象 SHA にそろえる。今回の手順改訂のマージ SHA には切り替えない。旧試行や観測用コピーの稼働中に配置を入れ替えない。既存領域の初期化や上書きは禁止。
 
 一括・個別・H01〜16 共通で [direct-driver.ps1](direct-driver.ps1) を使う。Windows で Cargo が試験プロセスに付ける Job を避けるため、Cargo はビルド専用。`--no-run --message-format=json` の update_e2e 試験成果物を当該 build の debug/deps 内の 1 件に限定し、起動直前に SHA-256 を再照合する。外部 pwsh から直接 exe に試験名、`--exact`、操作待ちだけ `--ignored`、`--nocapture` を渡す。作業場所は rust、製品のパスと manifest はビルド時に埋め込む。実行時には同じ PATH、MSVC、Node 22、Cargo・rustc の絶対パスを使う。入口の cargo build とスタブの rustc はドライバーの子。ビルド用の窓は閉じ、実行には 上記の実行方式で新しい x64 pwsh を使う。
 
@@ -112,7 +112,24 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -OwnerCheck -ObserverPid <
 3. 固定の失敗段階だけを記録する。`location` は配置・ポート、`access:*` は設定へのアクセス・本人・所有者・ACL・再確認、`listener*` は待受・コピー、`config:format` は 7 行の形式、`version` は認証付き /version と PID、`record` は記録回収。エラー本文、SID、パス、設定値を転載しない。
 4. 一括・再試行とも起動前の入力待ちで、実施席が下記の `-Revision <SHA> -Record ancestry`（再試行は同じ `-Attempt` も指定）を観測用 bt 経由で取得する。実施席が先頭の pwsh の PID を照合して入力する。回収不能なら中止。ここではまだ index はない。起動前に中止した場合も保存先を再利用しない。最初の 1 マス後は改めて index・ancestry・seat-console-update と標準エラー分類を照合し、1 マス限定なら実施席が空行で停止し、run は入力しない。
 
-### A の外部 PowerShell で 28 マスを 1 回の起動で実行する
+### 今回の続行（2026-12-21、個別再試行）
+
+[進行側の判断（19:00）](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7908411950) により、**続行を指示し、確認入力と確認印の作成を行うのは実施席**。監査席によるパイロット記録の確認投稿が前提で、今回は [18:52 の判定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7908232560) で満たした。これとは別に、**本改訂 PR の監査席による実測前確認とマージの両方を待つ**。
+
+項目 1・固定入口・外部 CLI・席ごと・通常交代の合格根拠は [18:08 の記録](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7907206376) の run `47aaaf63-2415-4e22-a4e1-7d75db5207ce` に固定する。続行用の再実行は別試行として記録し、根拠の上書き・再判定・重複計上をしない。ConPTY の提供元・版の未確認と、比較 3 件（`comparison_platform_image_wire`・`comparison_large_image_wire`・`comparison_observed_backlog`）の再測定は WR2 の制約として構成確定までに解消する。残り 27 マスの続行は妨げない。
+
+1. 下記の準備・観測用コピーの確認を行い、試験対象を **`2788d6a429011befda4540ed19adb9ef731e032c` のまま**にする。既存の一括領域を保存し、下記の一括用引数の代わりに次を使う。
+
+   ```powershell
+   $trialArgs = @('-Run','-Revision','2788d6a429011befda4540ed19adb9ef731e032c','-Retry','seat-console-update')
+   ```
+
+2. 「一括・個別再試行共通の起動と確認入力」に従い、新しい Attempt の ancestry を観測用 bt 経由で回収・照合してから PID を渡す。**停止例の空行を送らず、標準入力を開いたまま** `Pilot run` の確認待ちまで進める。
+3. 実施席が同じ Attempt の索引・ログを観測用 bt 経由で回収し、終了行（`status=review`、`exitCode=0`、`failure=null`）、上記の全確認と表示 run の一致を確認する。不足・不一致なら run を渡さず入力を閉じて停止し、合格と矛盾する失敗は新しい所見として監査席へ上げる。
+4. 全確認後だけ、実施席が **今回の新しい run**（根拠の run や Attempt ではない）を同じ子の標準入力へ 1 行渡し、入力を閉じて正常終了を確認する。`external.ps1` が A の `%LOCALAPPDATA%\BT291\pilot-<SHA>.reviewed` にその run を新規保存する。手作成・複製・上書きは禁止。既存の印がある場合はスクリプトが更新しないため、今回作成した印として扱わず経緯を確認する。
+5. この起動は 1 件で終了する。確認印の作成後、残り 27 マスは下記の個別再試行で、同じ SHA のまま予定表順に 1 件ずつ進める（残りの経路 17 件と両構成一組の 4 件、計 21 起動）。毎回新しい Attempt で ancestry 回収・照合後に PID だけを渡し、証拠・残留を確認してから次へ進む。`-All` は使わない。H01〜H16 は別扱い。
+
+### A の外部 PowerShell で 28 マスを 1 回の起動で実行する（初回用）
 
 1. 上記の準備手順と H01〜H16 にある旧固定 SHA は、**両ログオンともこのスクリプトを含む監査済み対象コミットの同じ 40 桁 SHA** にそろえる。Git、PowerShell 7.4 以上、Rust（MSVC）、Node.js 22 を用意し、各自の `%LOCALAPPDATA%\BT291\src\rust` で先にビルドする。A のプロファイル内の新規領域を使用し、共有・リンク・転送先を使わない。
 2. 観測用コピーはインストールせず、A 専用の `BT291\observer` に設定とデータを分離し、別ポートの 127.0.0.1 のみにバインドする。トレイ、ログイン登録、実配布元への更新は使わない。A で起動後に待受の所有 PID・生成時刻・実体・ポートを照合し、設定ファイルの内容と権限が起動時に置換されていないことを確認する。通常側の実施席が監査済みコピーから `pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認したPID> -Port <確認した番号>` を実行し、A の観測用ディレクトリを手元で入力する。記録名を省略した場合は認証付き GET /version だけを照合する。トークンは A と通常側本人だけが読める設定 1 ファイルからプロセス内で読み、ヘッダーだけで送る。ファイルを端末やエージェントに表示しない。失敗時は権限を広げず停止する。
@@ -143,7 +160,7 @@ $childStart = $child.StartTime
 
 **ここで待つ。** 実施席が観測用 bt 経由で今回の ancestry を回収し、上記の全条件と子の生成時刻を照合した後だけ、先頭の PID を文字列で `$verifiedPid` に渡す。起動側の `$childId` をそのまま照合値にしない。回収不能・不一致のときは PID を渡さず標準入力を閉じて停止を確認する。
 
-次は **1 マスで止める場合** の入力例。起動用 pwsh から子の入力に PID と空行を順に渡す。子が最初のマスの確認待ちに到達した時点で空行が読み取られる。続行指示のある全件実行では空行を先送りせず、入力を開いたまま最初の確認待ちで全記録を照合し、続行条件が成立した場合だけ実施席が照合済み run を次の行に渡す。初回確認済みの別マスの個別再試行では、PID の行だけを渡して閉じる。
+次は **1 マスで止める場合** の入力例。起動用 pwsh から子の入力に PID と空行を順に渡す。子が最初のマスの確認待ちに到達した時点で空行が読み取られる。続行指示のある全件実行と確認印を作る個別再試行では空行を先送りせず、入力を開いたまま最初の確認待ちで全記録を照合し、続行条件が成立した場合だけ実施席が照合済み run を次の行に渡す。初回確認済みの別マスの個別再試行では、PID の行だけを渡して閉じる。
 
 ```powershell
 try {
@@ -385,7 +402,7 @@ Invoke-Bt291Manual seat second
 | 5　入力詰まり | 実 | 実 | `comparison_close_one_seat_with_a_blocked_write` |
 | 6　別ログオンからの接続 | 人 | 人 | 2 ログオンを切り替え、前後の対照と拒否を照合 |
 
-**不足している実行手段の一覧**　上表で欠に該当する条件は 0 件。44 マスの内訳は実 28、人 16。第10段で不足していた入口起動後の試験用配布元（1 のエクスプローラー・ログイン）、専用 Job 内での 3 操作（1 の外部 Job）、別の席内の CLI（1 の席内）を両構成で選べる。各条件が実機で成功するかは未確認。
+**不足している実行手段の一覧**　上表で欠に該当する条件は 0 件。44 マスの内訳は実 28、人 16。第10段で不足していた入口起動後の試験用配布元（1 のエクスプローラー・ログイン）、専用 Job 内での 3 操作（1 の外部 Job）、別の席内の CLI（1 の席内）を両構成で選べる。各条件の判定は Issue #291 の記録を参照する。
 
 | 試行ごとの記入欄 | 両構成 | 残る確認 |
 |---|---|---|
