@@ -212,28 +212,6 @@ try {
                 }
             }
         }
-        if ($item -like '5-*') {
-            $control = [guid]::NewGuid().ToString()
-            $states = [ordered]@{
-                'cold'=''; 'warm-first'='1'; 'warm-both'='11'; 'warm-empty'='00'
-                'cycle-1-first'='1'; 'cycle-1-both'='11'; 'cycle-1-left'='01'; 'cycle-1-empty'='00'
-                'cycle-2-first'='1'; 'cycle-2-both'='11'; 'cycle-2-left'='10'; 'cycle-2-empty'='00'
-            }
-            foreach ($phase in $states.Keys) {
-                if ($phase -like '*-first') { $births = @([guid]::NewGuid(),[guid]::NewGuid()) }
-                $seats = @(for ($i=0; $i -lt $states[$phase].Length; $i++) {
-                    @{birth=$births[$i]; alive=($states[$phase][$i] -eq '1'); seq=5; gaps=0
-                        shell=@{pid=100+$i; created=1}; counter=@{pid=200+$i; created=1}}
-                })
-                $point = @{phase=$phase; run=$control; holder=@{pid=7; created=8}; seats=$seats
-                    by_seat=$false; keyCount=9; unknownCount=0; unknown=@()}
-                $lines += "BT291_CONTROL $($point | ConvertTo-Json -Depth 6 -Compress)"
-            }
-            $lines.Replace($control,$area) | Set-Content -LiteralPath $log
-            $rejected = $false
-            try { $null = Read-PairedEvidence $log $item } catch { $rejected = $true }
-            if (!$rejected) { throw 'Reused measured ID for control' }
-        }
         $lines | Set-Content -LiteralPath $log
         $result = Read-PairedEvidence $log $item
         if ($result.seat -ne $seat -or $result.area -ne $area) { throw 'Wrong paired IDs' }

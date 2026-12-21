@@ -1,6 +1,6 @@
 # External, read-only sampler called synchronously by the Windows lab driver.
 # No config, key, command line, executable path or unfiltered process list leaves here.
-param([ValidatePattern('\A(?:base|first|before|after|cold|warm-(?:first|both|empty)|cycle-[12]-(?:first|both|left|empty))\z')][string]$Phase)
+param([ValidatePattern('\A(?:base|first|before|after|cycle-(?:[1-9]|10)-[BFPAE])\z')][string]$Phase)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $dir = $PWD.Path
@@ -55,18 +55,18 @@ if ($Phase -notin 'base','first','before','after') {
         if (($null -ne $shell) -ne ($null -ne $child) -or $seat.eof -ne ($null -eq $shell)) {
             throw 'Control seat state mismatch'
         }
-        [ordered]@{birth=$seat.birth; shell=$seat.shell; counter=$seat.counter
-            alive=($null -ne $shell); seq=$seat.seq; gaps=$seat.gaps}
+        if (!$shell -and (@(Get-Children $seat.shell.pid).Count -or @(Get-Children $seat.counter.pid).Count)) {
+            throw 'Control descendants remain'
+        }
+        $seat | Add-Member -NotePropertyName alive -NotePropertyValue ($null -ne $shell) -PassThru
     })
-    $sample.keyCount = @($entries | Where-Object Kind -eq 'Key').Count
-    $sample.unknownCount = @($entries | Where-Object Kind -eq 'Unknown').Count
-    # Controls are counts, never additional candidate sets for the measured run.
-    $sample.Remove('handles')
-    $sample.Remove('kinds')
-    $sample.Remove('processTargets')
-    foreach ($group in $sample.unknown) {
-        $group.count = $group.numbers.Count
-        $group.Remove('numbers')
+    $sample.mode = $point.mode
+    $sample.progress = $point.progress
+    $sample.closedMs = $point.closedMs
+    $sample.owner = $point.owner
+    if ($sample.owner) {
+        $stage = if ($Phase -match '-[AE]$') { 'after' } else { 'before' }
+        $sample.roleReview = Get-SeatHandleReview $sample.owner $stage $entries
     }
 } elseif ($Phase -ne 'base') {
     $owner = Get-Content -LiteralPath "$dir\seat-owner.json" -Raw | ConvertFrom-Json
@@ -82,6 +82,7 @@ if ($Phase -in 'before','after') {
     if ($first.birth -cne $owner.birth -or $first.shell.pid -ne $owner.shell.pid -or
         $first.shell.created -ne $owner.shell.created) { throw 'Wrong seat identity' }
     $sample.closedSeat = $first.birth
+    $sample.writingMs = $first.writing_ms
     $sample.shellAlive = $null -ne (Get-Identity $first.shell)
     $sample.counterAlive = $null -ne (Get-Identity $first.counter)
     $sample.children = @(Get-Children $first.shell.pid)
