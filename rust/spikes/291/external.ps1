@@ -170,27 +170,74 @@ function Read-PairedEvidence($log, $item) {
 
 # Keep the external console and parent chain. A timeout stops scheduling,
 # never kills a PID or a process tree. Keep partial logs for the operator.
-function Invoke-TestDriver($log, $artifact, $arguments) {
+function Invoke-TestDriver($log, $artifact, $arguments, $entry) {
     $info = New-DriverStartInfo $artifact $arguments
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
-    $stdout = [IO.File]::OpenWrite($log)
-    $stderr = [IO.File]::OpenWrite("$log.err")
+    $stdout = $stderr = $proc = $null
     try {
+        $stdout = [IO.File]::OpenWrite($log)
+        $stderr = [IO.File]::OpenWrite("$log.err")
         $proc = [Diagnostics.Process]::Start($info)
         $copy = [Threading.Tasks.Task[]]@(
             $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
             $proc.StandardError.BaseStream.CopyToAsync($stderr)
         )
-        if (!$proc.WaitForExit(360000) -or ![Threading.Tasks.Task]::WaitAll($copy, 10000)) {
+        if (!$proc.WaitForExit(360000)) {
             throw [TimeoutException]::new('Timeout: check survivors and partial logs before any further trial')
         }
-        $stdout.Flush()
-        if (!$proc.ExitCode) { Assert-DriverEvidence $log $proc.Id }
-        return $proc.ExitCode
+        # Retain the actual exit code even if draining or checking the logs fails.
+        $entry.exitCode = $proc.ExitCode
+        if (![Threading.Tasks.Task]::WaitAll($copy, 10000)) {
+            throw [TimeoutException]::new('Timeout: check survivors and partial logs before any further trial')
+        }
+        $driverPid = $proc.Id
     } finally {
-        $stdout.Dispose()
-        $stderr.Dispose()
+        try { ${stdout}?.Dispose() } finally {
+            try { ${stderr}?.Dispose() } finally { ${proc}?.Dispose() }
+        }
     }
+    return $driverPid
+}
+
+function Invoke-DriverCell($cell, $artifact, $argsForTest, $evidence, $Revision, $seen) {
+    $out = $evidence.path
+    $name = "$($cell.layout)-$($cell.route)-$($cell.end)"
+    $log = "$out\$name.log"
+    $entry = [ordered]@{
+        cell=$name; driverHash=$artifact.sha256; attempt=$evidence.attempt; context='external-pwsh'; revision=$Revision; shell=$PID; temp=(Split-Path $env:TEMP -Leaf)
+        started=(Get-Date -Format o); finished=$null; exitCode=$null; run=$null; status='started'; failure=$null
+    }
+    $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
+    Write-Host "Starting $name"
+    try {
+        $entry.failure = 'driver'
+        $driverPid = Invoke-TestDriver $log $artifact $argsForTest $entry
+        if ($entry.exitCode -ne 0) { throw "Driver failed: $name" }
+        $entry.failure = 'evidence'
+        # OpenWrite holds an exclusive handle until Invoke-TestDriver returns.
+        Assert-DriverEvidence $log $driverPid
+        if ($cell.layout -eq 'both') {
+            $entry.run = Read-PairedEvidence $log $cell.route
+            $ids = $entry.run.Values
+        } else {
+            $entry.run = Read-RouteEvidence $log $cell
+            $ids = @($entry.run)
+        }
+        foreach ($id in $ids) {
+            if ($seen.ContainsKey($id)) { throw 'Duplicate run' }
+            $seen[$id] = $true
+        }
+        $entry.failure = $null
+        $entry.status = 'review'
+    } catch [TimeoutException] {
+        $entry.failure = 'timeout'
+        throw
+    } finally {
+        if ($entry.status -eq 'started') { $entry.status = 'stopped' }
+        $entry.finished = Get-Date -Format o
+        $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
+    }
+    return $entry
 }
 
 if (!$Run) { $plan; return }
@@ -236,41 +283,8 @@ foreach ($cell in $plan) {
         $env:BT291_END = $cell.end
         $argsForTest = @($test,'--exact','--ignored','--nocapture')
     }
-    $name = "$($cell.layout)-$($cell.route)-$($cell.end)"
-    $log = "$out\$name.log"
-    $entry = [ordered]@{
-        cell=$name; driverHash=$artifact.sha256; attempt=$evidence.attempt; context='external-pwsh'; revision=$Revision; shell=$PID; temp=(Split-Path $env:TEMP -Leaf)
-        started=(Get-Date -Format o); finished=$null; exitCode=$null; run=$null; status='started'; failure=$null
-    }
-    $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
-    Write-Host "Starting $name"
-    try {
-        $entry.failure = 'driver'
-        $entry.exitCode = Invoke-TestDriver $log $artifact $argsForTest
-        if ($entry.exitCode -ne 0) { throw "Driver failed: $name" }
-        $entry.failure = 'evidence'
-        if ($cell.layout -eq 'both') {
-            $entry.run = Read-PairedEvidence $log $cell.route
-            $ids = $entry.run.Values
-        } else {
-            $entry.run = Read-RouteEvidence $log $cell
-            $ids = @($entry.run)
-        }
-        foreach ($id in $ids) {
-            if ($seen.ContainsKey($id)) { throw 'Duplicate run' }
-            $seen[$id] = $true
-        }
-        $entry.failure = $null
-        $entry.status = 'review'
-    } catch [TimeoutException] {
-        $entry.failure = 'timeout'
-        throw
-    } finally {
-        if ($entry.status -eq 'started') { $entry.status = 'stopped' }
-        $entry.finished = Get-Date -Format o
-        $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
-    }
-    if ($name -eq 'seat-console-update') {
+    $entry = Invoke-DriverCell $cell $artifact $argsForTest $evidence $Revision $seen
+    if ($entry.cell -eq 'seat-console-update') {
         Write-Host "Pilot run $($entry.run). Verify context, evidence and cleanup."
         if ((Read-Host 'Enter the reviewed pilot run ID to continue, otherwise stop') -cne $entry.run) {
             throw 'Pilot not confirmed'

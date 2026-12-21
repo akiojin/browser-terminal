@@ -132,7 +132,7 @@ pwsh.exe -NoProfile -NoExit -File "$env:LOCALAPPDATA\BT291\src\rust\spikes\291\e
 3. 画面の `Evidence attempt` に出る 32 桁の英数字（16 進数）を控える。実行のたびに `external-<SHA>-retry-<Attempt>` を新設し、親の連鎖、索引、標準出力・標準エラーをまとめて保存する。この保存先 ID は Rust の試行 ID（run）と別で、run 発行前の失敗でも使える。両構成一組の試験では両方の新しい run を元の試行と分けて記録する。
 4. **項目 5 を含む個別再試行でも、必ずこのスクリプトを使う。** 一括・個別ともドライバーの子プロセス環境に毎回 `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` を設定する。呼び出し元の環境には設定せず、試験プロセスの終了で両方とも破棄される。回収確認後に専用窓を閉じる。下の比較用 cargo コマンドだけで代用しない。各構成に base、first、before、after がそろわなければ止める。
 
-予定表と記録の読み取りだけを確認する場合は、`rust/` で `pwsh -NoProfile -File .\spikes\291\external.tests.ps1` と `pwsh -NoProfile -File .\spikes\291\observer.tests.ps1` を実行する。模擬ログを使い、bt の起動や接続は行わない。
+予定表・出力の保存・記録の照合を確認する場合は、`rust/` で `pwsh -NoProfile -File .\spikes\291\external.tests.ps1` と `pwsh -NoProfile -File .\spikes\291\observer.tests.ps1` を実行する。前者は子 PowerShell に模擬記録を出力させ、標準出力・標準エラーと索引の終了行も検証する。どちらも bt の起動や接続は行わない。
 
 ### 実施席が観測用 bt から記録を読む
 
@@ -147,6 +147,8 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 ```text
 pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認したPID> -Port <確認した番号> -Revision <SHA> -Attempt <32桁> -Record both-5-blocked-paired -Stderr
 ```
+
+索引の `exitCode` はドライバーの終了コード。終了を確認した時点で取得し、出力のコピー完了後に両ファイルを閉じてから照合する。終了コード 0 でもドライバーや試行の記録が欠落・不一致なら `status=stopped`、`failure=evidence`、`exitCode=0` を残して停止する。終了コードを取得できなかった場合は null のまま残す。過去の試行の null を推定で埋めない。
 
 `-Stderr` は選んだ作業の `.log.err` を A で読み、時間切れ・アクセス拒否・アサーション・パニック・ビルド・ドライバー・その他の行数だけを返す。標準出力に観測値がない場合も単独で使える。索引の failure は driver（実行失敗）、timeout（監視期限超過）、evidence（記録照合失敗）を区別する。分類だけで原因を断定せず、判別できなければ原因未確認と記録する。エラー本文、パス、ヘッダー、要求内容を表示・転載しない。
 
