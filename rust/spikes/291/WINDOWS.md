@@ -1,12 +1,12 @@
 # #291　Windows 実機試験の手順案と記録用紙
 
-[BT-008 FR-5・18](../../../specs/BT-008-conformance-and-verification.md) の順序 B に向けた準備。**6 項目の測定中（18:52 時点で合格 1・不合格 0・未測定 43）**。実施席・監査席と機械は [オーナー指定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7880886883)。CI の結果、手順の作成、試験プログラムのビルドは実機での合格に数えない。
+[BT-008 FR-5・18](../../../specs/BT-008-conformance-and-verification.md) の順序 B に向けた準備。**6 項目の測定中（[旧 SHA の監査集計](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7910129192)で合格 26・不合格 0・未測定 18）**。実施席・監査席と機械は [オーナー指定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7880886883)。CI の結果、手順の作成、試験プログラムのビルドは実機での合格に数えない。
 
 ## 44 マスの起動者と観測者
 
 [専用ログオンの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881824233)・[12 マスの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881900770)に従う。本人が試験用のローカル標準ユーザー A・B を用意する。観測用 bt は A で起動する使い捨てコピー。試行の本体・保持側・席内要求用の外側の bt とは別のプロセスで、試行の終了操作の対象に含めない。
 
-[追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)と[進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385)に従い、**実施席が A の外部 PowerShell から下記の `external.ps1` を初回は全件指定で起動し（今回の続行は下記の個別再試行）、観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
+[追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)と[進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385)に従い、**実施席が A の外部 PowerShell から下記の `external.ps1` を初回は全件指定で起動し（旧 SHA の続行は下記の個別再試行）、観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
 
 | 記録用紙の条件 | マス数 | ドライバーの起動場所・方法 | 実際の操作と観測の区別 |
 |---|---:|---|---|
@@ -67,7 +67,7 @@ Set-Location -LiteralPath "$local\BT291\src\rust"
 [進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385) により、一括・個別再試行の **起動と確認入力は実施席が担当する**。通常側のデスクトップを固定したまま、別ユーザー実行で次を行う。H01〜16 の人による操作は従来どおり。以下は [16:46 の試行の補足](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906321487) に基づく。過去の原記録は変更しない。
 
 1. **依頼先を照合する。** A の既存の対話セッションで動いている Explorer を特定する。所有者 A、セッション ID、実体 `%SystemRoot%\explorer.exe`、PID、生成時刻を照合する。通常側の Explorer や別のセッションに転送しない。観測用コピーと A の `-OwnerCheck` 窓は互いに同じセッションに置き、試験の起動経路とは分けて確認する。
-2. **一時タスクから依頼する。** 標準ユーザー A の権限で試行固有名の一時タスクを新規に作る。実行者は A、対話トークン、非昇格、起動トリガーなし、資格情報の保存なし。照合済みのセッションを指定して 1 回だけ実行する。タスク内で A の Explorer を再確認し、`Shell.Application` の `Windows()` で取得したその Explorer の `Document.Application.ShellExecute` に、新しい外部 x64 pwsh（`-NoProfile`）の起動を依頼する。タスク直下で試験を起動しない。
+2. **一時タスクから依頼する。** 標準ユーザー A の権限で試行固有名の一時タスクを新規に作る。実行者は A、対話トークン、非昇格、起動トリガーなし、資格情報の保存なし。照合済みのセッションを指定して 1 回だけ実行する。タスク内で A の Explorer を再確認する。開いているフォルダー窓が必要。ない場合は A の試行専用フォルダーを開くか、試験前に停止して記録する。フォルダーの実体と、窓の HWND から取得した所有 PID が照合済みの A の Explorer に一致することを確認する。`Shell.Application` の `Windows()` で取得したその Explorer の `Document.Application.ShellExecute` に、新しい外部 x64 pwsh（`-NoProfile`）の起動を依頼する。タスク直下で試験を起動しない。
 3. **実際の親を確認する。** 期待する連鎖は **A の Explorer → 起動用 pwsh → external.ps1 用 pwsh → ドライバー**。起動用 pwsh で上記の実行者・プロファイル・配置・ツール・親・Job を確認する。照合済み Explorer の直接の子で、コンソールあり、Job 外（false/null）の場合だけ、下記の一括または個別のコマンドを子 pwsh として起動し、標準入力を実施席が管理する。親の指定変更、Job からの強制離脱、管理者権限の使用は禁止。照会不能・不一致なら中止する。
 4. **本体起動前に回収する。** 実施席は通常側から観測用 bt 経由で今回の `ancestry` を回収する。配列の先頭から external.ps1 用 pwsh、起動用 pwsh、A の Explorer の順に、PID・親 PID・生成時刻を生存中の実体と突き合わせ、全員が A の同じセッションに属することを確認する。先頭の console=true と ambient=false/null を確認し、起動用 pwsh が保持している子の PID と一致した場合だけ、その PID を子の標準入力へ 1 行渡す。未回収・別試行・欠落・不一致なら入力せず停止する。後続のドライバー自身の照合も省略しない。
 5. **最初の 1 マスだけの再測定では続行しない。** 実施席は PID に続く次の入力を空行にして標準入力を閉じる。索引の終了行が `status=review`、`exitCode=0`、`failure=null` で run が記録され、その run の確認待ちで `Pilot not confirmed` になった場合が予定した停止。run は渡さず、確認印を作らない。確認待ちに達する前の失敗と区別し、索引の終了行、観測値、標準エラー分類、残留を照合する。空行による外側の終了コードとドライバーの exitCode を混同しない。
@@ -81,7 +81,7 @@ Set-Location -LiteralPath "$local\BT291\src\rust"
 
 ### [初回停止の監査](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7898581370) 後の共通条件
 
-旧 SHA `8dddef8` の試行は外部 CLI の初回が Job 内だったため未測定。旧 SHA 時点で合格 0・不合格 0・未測定 44。旧証拠・確認印を保存し、旧版の再試行や旧チェックリストの関数を使わない。A・B・実施席の試験用コピーは同じ監査済み対象 SHA にそろえる。今回の手順改訂のマージ SHA には切り替えない。旧試行や観測用コピーの稼働中に配置を入れ替えない。既存領域の初期化や上書きは禁止。
+旧 SHA `8dddef8` の試行は外部 CLI の初回が Job 内だったため未測定。旧 SHA 時点で合格 0・不合格 0・未測定 44。旧証拠・確認印を保存し、旧版の再試行や旧チェックリストの関数を使わない。A・B・実施席の試験用コピーは同じ監査済み対象 SHA にそろえる。手順だけを変更した PR #319 のマージ SHA は試験に使わない。旧試行や観測用コピーの稼働中に配置を入れ替えない。既存領域の初期化や上書きは禁止。
 
 一括・個別・H01〜16 共通で [direct-driver.ps1](direct-driver.ps1) を使う。Windows で Cargo が試験プロセスに付ける Job を避けるため、Cargo はビルド専用。`--no-run --message-format=json` の update_e2e 試験成果物を当該 build の debug/deps 内の 1 件に限定し、起動直前に SHA-256 を再照合する。外部 pwsh から直接 exe に試験名、`--exact`、操作待ちだけ `--ignored`、`--nocapture` を渡す。作業場所は rust、製品のパスと manifest はビルド時に埋め込む。実行時には同じ PATH、MSVC、Node 22、Cargo・rustc の絶対パスを使う。入口の cargo build とスタブの rustc はドライバーの子。ビルド用の窓は閉じ、実行には 上記の実行方式で新しい x64 pwsh を使う。
 
@@ -112,7 +112,9 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -OwnerCheck -ObserverPid <
 3. 固定の失敗段階だけを記録する。`location` は配置・ポート、`access:*` は設定へのアクセス・本人・所有者・ACL・再確認、`listener*` は待受・コピー、`config:format` は 7 行の形式、`version` は認証付き /version と PID、`record` は記録回収。エラー本文、SID、パス、設定値を転載しない。
 4. 一括・再試行とも起動前の入力待ちで、実施席が下記の `-Revision <SHA> -Record ancestry`（再試行は同じ `-Attempt` も指定）を観測用 bt 経由で取得する。実施席が先頭の pwsh の PID を照合して入力する。回収不能なら中止。ここではまだ index はない。起動前に中止した場合も保存先を再利用しない。最初の 1 マス後は改めて index・ancestry・seat-console-update と標準エラー分類を照合し、1 マス限定なら実施席が空行で停止し、run は入力しない。
 
-### 今回の続行（2026-12-21、個別再試行）
+外部 Job の 6 マスでは、Job を維持したままの後継接続と保持側の継続を確認する。試験用 Job を解放した後の保持側の生存は測っていない。
+
+### 旧 SHA 2788d6a の続行記録（2026-12-21、個別再試行）
 
 [進行側の判断（19:00）](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7908411950) により、**続行を指示し、確認入力と確認印の作成を行うのは実施席**。監査席によるパイロット記録の確認投稿が前提で、今回は [18:52 の判定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7908232560) で満たした。これとは別に、**本改訂 PR の監査席による実測前確認とマージの両方を待つ**。
 
@@ -197,7 +199,7 @@ $trialArgs = @('-Run','-Revision','<SHA>','-Retry','both-5-blocked-paired')
 3. 画面の `Evidence attempt` に出る 32 桁の英数字（16 進数）を控える。実行のたびに `external-<SHA>-retry-<Attempt>` を新設し、親の連鎖、索引、標準出力・標準エラーをまとめて保存する。この保存先 ID は Rust の試行 ID（run）と別で、run 発行前の失敗でも使える。両構成一組の試験では両方の新しい run を元の試行と分けて記録する。
 4. **項目 5 を含む個別再試行でも、必ずこのスクリプトを使う。** 一括・個別ともドライバーの子プロセス環境に毎回 `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` を設定する。呼び出し元の環境には設定せず、試験プロセスの終了で両方とも破棄される。回収確認後に専用窓を閉じる。下の比較用 cargo コマンドだけで代用しない。各構成に base、first、before、after がそろわなければ止める。
 
-予定表・出力の保存・記録の照合を確認する場合は、`rust/` で `pwsh -NoProfile -File .\spikes\291\external.tests.ps1` と `pwsh -NoProfile -File .\spikes\291\observer.tests.ps1` を実行する。前者は子 PowerShell に模擬記録を出力させ、標準出力・標準エラーと索引の終了行も検証する。どちらも bt の起動や接続は行わない。
+Windows x64 では `rust/` で `pwsh -NoProfile -File .\spikes\291\seat-handles.tests.ps1` を実行し、別プロセスの合成試験と番号再利用の判別を確認する。予定表・出力の保存・記録の照合を確認する場合は、`rust/` で `pwsh -NoProfile -File .\spikes\291\external.tests.ps1` と `pwsh -NoProfile -File .\spikes\291\observer.tests.ps1` を実行する。前者は子 PowerShell に模擬記録を出力させ、標準出力・標準エラーと索引の終了行も検証する。どちらも bt の起動や接続は行わない。
 
 ### 実施席が観測用 bt から記録を読む
 
@@ -224,7 +226,9 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 
 ### 項目 5 の外部確認（出力中・入力詰まり × 両構成）
 
-本人の追加操作や API の応答速度に頼らず、[外部ドライバー](comparison.rs) が [独立した採取プロセス](seat-sample.ps1) を同期起動する。Windows x64 の比較ビルドで `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` のときだけ有効。一括・個別とも両方を設定する。通常の対照試験には待ちを入れない。採取は読み取り専用で、保持側のハンドル番号を [Windows の PSS ハンドルスナップショット](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/ne-processsnapshot-pss_capture_flags) から取得する。保持側の実体が試行用 holders 配下であり PID と生成時刻が一致することを先に確認する。
+本人の追加操作や API の応答速度に頼らず、[外部ドライバー](comparison.rs) が [独立した採取プロセス](seat-sample.ps1) を同期起動する。Windows x64 の比較ビルドで `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` のときだけ有効。一括・個別とも両方を設定する。通常の対照試験には待ちを入れない。採取は読み取り専用で、保持側のハンドル番号・種類とプロセス型の対象 PID を [Windows の PSS ハンドルスナップショット](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/ne-processsnapshot-pss_capture_flags) から取得する。保持側の実体が試行用 holders 配下であり PID と生成時刻が一致することを先に確認する。
+
+**項目 5 の改訂版は新しい試験 SHA を使う。** [旧 SHA の結果](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7910129192)と今回の根拠の扱いを進行側が指定し、実測前監査とマージが済んでから試験する。上記の旧 SHA の印や一括領域を流用しない。新しい一括領域で最初の 1 マスの確認を行い、監査投稿と実施席の照合を経てその SHA の印を作る。個別指定は `both-5-output-paired`、`both-5-blocked-paired` の順。席ごとと領域ごとの run を別記する。
 
 | BT291_SEAT の phase | 採取時点と照合 |
 |---|---|
@@ -235,7 +239,11 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 
 1. 実施席は観測用 bt から各ログを読み、run と構成、TRACE の holder・shell・counter の PID と生成時刻、席の birth、closed.json の受領記録を突き合わせる。before と after はそれぞれ 200 ms 待ちを挟んで 3 回ずつ別席の link と OS 上の生存を照合する。実時間は各標本の at を使う。席ごとは link-1 の先頭、領域ごとは link-0 の 2 席目。同じ保持側・シェル・子・起動番号のまま、after 内でも連番が進み、飛び・重複 0 であることを確認する。
 2. 対象のシェル・連番の子・既知の子孫の残留を確認する。席ごとは対象保持側の終了、領域ごとは同じ保持側の生存と、first で増え before に残った席専用ハンドルの after での消失を照合する。番号の再利用、帰属不明、空の差分、権限不足や観測欠落では残留 0 を主張しない。総数の減少だけでは合格にしない。確認できた残留や別席の入れ替わりは不合格、識別できなければ未測定。全終了後の消失だけで補わない。
-3. この 4 時点の採取は項目 5 専用。項目 1〜4b は従来の外部ドライバーによる PID・生成時刻の照合、TRACE・AWAY・WINDOW・SAVE 等と人の観測を使う。独立採取していない短命な役割の値を推定しない。
+3. 番号の差分だけでは保持側の共用資源を区別できない。比較ビルドの保持側 0 は最初の席の作成時に、実際の入力・出力パイプ、シェルプロセス、専用 Job の番号を `seat-owner.json` に記録する。複製は作らない。仮想コンソールは通常のカーネルハンドルとして扱わず、EOF と子の終了を確認後、元の 10 秒の期限内で `ClosePseudoConsole` の復帰通知を待つ。既存の `closed.json` に `consoleClose.run` と `consoleClose.returned` をまとめて保存し、期限内に通知を確認できなければ `false` として未測定にする。これらは保持側自身の申告で、外部確認は [seat-handles.ps1](seat-handles.ps1) が PSS から独立に採った値を使う。オブジェクト名・メモリーは採らない。
+4. 観測用 bt 経由の `BT291_SEAT` で first・before・after の owner（run、保持側とシェルの PID と生成時刻、birth、roles）が一致し、TRACE・受領記録と対応することを照合する。first・before の roleReview は 4 件とも `same-number-and-type`（File 2 件、Process は PID も一致、Job 1 件）が必要。領域ごとの after で 4 件の消失と `consoleClosed=true` を確認する。4 役の同番号は種類違い・別 PID の再利用を区別して記録し、同種同番号や unknown は残留 0 の根拠にしない。外部標本の欠落・矛盾を保持側の申告で補わない。
+5. **領域ごとでは、4 つの役割以外の候補が 1 件でも `after` に同番号で残れば、そのマスは未測定とする。** [進行側の判断（20:40）](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7910809419) に従い、出力中・入力詰まりそれぞれで、`first` にあり `base` になく `before` にもある番号から、owner.roles の入力・出力・シェル・専用 Job の 4 番号を除く。残る候補と `after` の番号の共通部分を数える。4 役すべてが消失していても、種類や対象 PID の変化、共用資源の推定で除外しない。該当時は採取側の未達として記録し、合格にも製品の不合格にも数えない。共通部分が空でも他の照合条件は省略できない。
+6. `handles` と `kinds` は同じ添字で対応する。Process 型は `processTargets` で番号に対応する対象 PID（取得不能時は null）も照合する。公開記録にはハンドル番号を載せず、役割別の結果、4 役以外の候補数と同番号件数・種類別の内訳を残す。この基準で測れない場合は観測の ID と証拠を添えて種類ごとの扱いを別途提案し、判断が出るまでこの基準を維持する。
+7. この 4 時点の採取は項目 5 専用。項目 1〜4b は従来の外部ドライバーによる PID・生成時刻の照合、TRACE・AWAY・WINDOW・SAVE 等と人の観測を使う。独立採取していない短命な役割の値を推定しない。
 
 
 ## 試験対象を分ける

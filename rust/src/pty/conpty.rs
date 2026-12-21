@@ -79,8 +79,27 @@ impl PtyBackend for ConPtyBackend {
 
 /// BT-008 FR-18. Only the comparison workload gets a Job per PTY.
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
-pub fn comparison_seat(spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
-    spawn(spec, sink, true).map(|pty| Box::new(pty) as Box<dyn Pty>)
+pub struct ComparisonHandles {
+    pub input: usize,
+    pub output: usize,
+    pub shell: usize,
+    pub job: usize,
+    pub console_closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Record numbers only. Keeping a duplicate Job handle would prevent kill-on-close.
+#[cfg(all(feature = "supervisor-lab", debug_assertions))]
+pub fn comparison_seat(spec: &SpawnSpec, sink: EventSink) -> io::Result<(Box<dyn Pty>, ComparisonHandles)> {
+    use std::os::windows::io::AsRawHandle;
+    let pty = spawn(spec, sink, true)?;
+    let handles = ComparisonHandles {
+        input: pty.input.as_raw_handle() as usize,
+        output: pty.output_number,
+        shell: pty.process.handle as usize,
+        job: pty.process.seat.lock().unwrap().as_ref().expect("isolated seat").comparison_number(),
+        console_closed: pty.console_closed.clone(),
+    };
+    Ok((Box::new(pty), handles))
 }
 
 /// The pseudo console handle, closed exactly once. Stored as an integer so
@@ -133,6 +152,10 @@ impl Drop for Process {
 }
 
 pub struct ConPty {
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    output_number: usize,
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    console_closed: Arc<std::sync::atomic::AtomicBool>,
     input: File,
     console: Arc<PseudoConsole>,
     process: Arc<Process>,
@@ -292,6 +315,8 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
         // before the pseudo console is. Before Windows 11 24H2
         // `ClosePseudoConsole` waits until that pipe is drained or closed,
         // and nobody reads it until the reader thread runs.
+        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+        let output_number = std::os::windows::io::AsRawHandle::as_raw_handle(&out_read) as usize;
         let output = out_read;
 
         let mut size = 0usize;
@@ -400,12 +425,18 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
 
         // Waiter: once the shell has exited, close the pseudo console so
         // the output pipe can reach EOF.
+        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+        let console_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waiter = {
+            #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+            let closed = console_closed.clone();
             let process = process.clone();
             let console = console.clone();
             start_thread(format!("pty-wait-{pid}"), move || {
                 WaitForSingleObject(process.handle(), INFINITE);
                 console.close();
+                #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+                closed.store(true, std::sync::atomic::Ordering::Release);
             })
         };
         if let Err(e) = waiter {
@@ -420,7 +451,16 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
 
         // Both threads run: the PTY is returned, its events are published.
         let _ = commit.send(());
-        Ok(ConPty { input, console, process, pid })
+        Ok(ConPty {
+            #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+            output_number,
+            #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+            console_closed,
+            input,
+            console,
+            process,
+            pid,
+        })
     }
 }
 
