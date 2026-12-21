@@ -14,15 +14,86 @@ function Read-CycleLog($Log,$Mode) {
     if ($result.run -cne $run) { throw 'Mixed control run' }
     return $result
 }
-function Get-FinalRecord($Base,$Sha,$Stage) {
+
+# A failed driver never becomes a successful measurement. Only an audited
+# collection failure can unblock a different, independent one-shot stage.
+function Get-MissingRecord($Base,$Sha,$Stage,$Dir,$Name,$Entry,[switch]$Review) {
+    $log = "$Dir\$Name.log"
+    $mode = $Stage.Split('-')[-1]
+    $events = @(foreach ($line in [IO.File]::ReadLines($log)) {
+        if ($line -match '\bBT291_(DRIVER|CYCLE|CONTROL|MEASURE|SEAT|MISSING) (\{.*\})$') {
+            [pscustomobject]@{event=$Matches[1]; data=($Matches[2] | ConvertFrom-Json)}
+        }
+    })
+    $drivers = @($events | Where-Object event -eq DRIVER | ForEach-Object data)
+    $d = $drivers[0]
+    if ($drivers.Count -ne 1 -or $d.process.pid -ne $Entry.driver.pid -or
+        $d.process.created -ne $Entry.driver.created -or $d.parent -ne $Entry.shell -or
+        $d.console -ne $true -or $d.ambient.in_job -ne $false -or $null -ne $d.ambient.limit_flags) {
+        throw 'Unverified execution source'
+    }
+    $ancestry = @(Get-Content -LiteralPath "$Dir\ancestry.json" -Raw | ConvertFrom-Json)
+    if ($ancestry[0].pid -ne $Entry.shell -or $ancestry[0].ambient.in_job -ne $false -or
+        $null -ne $ancestry[0].ambient.limit_flags -or !$ancestry[0].console) { throw 'Wrong shell' }
+    $p = Get-Process -Id $d.process.pid -ErrorAction SilentlyContinue
+    if ($p -and $p.StartTime.ToFileTimeUtc() -eq $d.process.created) { throw 'Driver still running' }
+    $headers = @($events | Where-Object event -in CYCLE,MEASURE)
+    $holders = @{}
+    if ($Stage -like 'control-*') {
+        if ($headers.Count -ne 1 -or $headers[0].event -ne 'CYCLE') { throw 'Wrong control header' }
+        $control = Read-CycleLog $log $mode
+        if ($control.status -eq 'fail') { throw 'Cannot downgrade growth' }
+        $run = $control.run
+    } else {
+        if ($headers.Count -notin 1,2 -or $headers[0].event -ne 'MEASURE' -or !$headers[0].data.by_seat -or
+            ($headers.Count -eq 2 -and ($headers[1].data.by_seat -or $headers[1].event -ne 'MEASURE' -or
+             $headers[1].data.run -eq $headers[0].data.run))) { throw 'Wrong measurement header' }
+        foreach ($h in $headers) {
+            if ($h.data.blocked -ne $false) { throw 'Wrong measurement mode' }
+            $run = ([guid]$h.data.run).ToString()
+        }
+    }
+    foreach ($sample in @($events | Where-Object event -in CONTROL,SEAT)) {
+        $row = $sample.data
+        if ($row.run -notin $headers.data.run -or !$row.holder.pid -or !$row.holder.created -or
+            (($Stage -like 'control-*') -ne ($sample.event -eq 'CONTROL'))) { throw 'Unexpected sample' }
+        $key = "$($row.holder.pid)/$($row.holder.created)"
+        if ($holders.ContainsKey($row.run) -and $holders[$row.run] -ne $key) { throw 'Holder changed' }
+        $holders[$row.run] = $key
+    }
+    $missing = @($events | Where-Object event -eq MISSING | ForEach-Object data)
+    if ($Entry.failure -eq 'driver') {
+        if ($Entry.exitCode -le 0 -or $missing.Count -ne 1 -or $missing[0].cause -ne 'pss' -or
+            $missing[0].run -cne $run) { throw 'No positive acquisition failure evidence' }
+    } elseif ($Entry.failure -ne 'timeout') { throw 'Unsafe failure class' }
+    $hashes = @(foreach ($file in $log,"$log.err","$Dir\index.jsonl","$Dir\ancestry.json") {
+        (Get-FileHash -LiteralPath $file -ErrorAction Stop).Hash
+    })
+    $token = "$Sha $Stage $($Entry.attempt) $run $($hashes -join ' ')"
+    $receipt = "$Dir\missing.reviewed"
+    if ($Review) {
+        $audit = Read-Host 'Enter the audit approval Issue 291 comment ID'
+        if ($audit -cnotmatch '\A[1-9][0-9]{8,19}\z') { throw 'Missing audit post' }
+        $answer = Read-Host 'After independent checks enter: RUN natural-exit zero-survivors normal-unchanged evidence-intact no-conflict'
+        if ($answer -cne "$run natural-exit zero-survivors normal-unchanged evidence-intact no-conflict") {
+            throw 'Missing safety confirmation'
+        }
+        $null = New-Item -ItemType File -Path $receipt -Value "$token $audit" -ErrorAction Stop
+    }
+    $value = [IO.File]::ReadAllText($receipt)
+    if ($value -cnotmatch ('\A'+[regex]::Escape($token)+' ([1-9][0-9]{8,19})\z')) { throw 'Audit binding changed' }
+    return [ordered]@{attempt=$Entry.attempt; run=$run; status='missing'; audit=$Matches[1]
+        hash=($hashes -join ' '); driver=$Entry.driverHash}
+}
+
+function Get-FinalRecord($Base,$Sha,$Stage,[switch]$Review) {
     $attempt = [IO.File]::ReadAllText("$Base\final-$Sha-$Stage.attempt")
     if ($attempt -cnotmatch '^[0-9a-f]{32}$') { throw 'Wrong attempt' }
     $dir = "$Base\external-$Sha-retry-$attempt"
     $mode = $Stage.Split('-')[-1]
     $name = "both-5-$mode-paired"
     $entries = @(Get-Content -LiteralPath "$dir\index.jsonl" | ForEach-Object { $_ | ConvertFrom-Json })
-    if ($entries.Count -ne 2 -or $entries[0].status -ne 'started' -or $entries[1].status -ne 'review' -or
-        $entries[1].exitCode -ne 0 -or $null -ne $entries[1].failure -or !$entries[1].run) {
+    if ($entries.Count -ne 2 -or $entries[0].status -ne 'started') {
         throw 'Previous stage incomplete'
     }
     foreach ($row in $entries) {
@@ -31,6 +102,11 @@ function Get-FinalRecord($Base,$Sha,$Stage) {
             throw 'Previous stage mismatch'
         }
     }
+    if ($entries[1].status -eq 'stopped') {
+        return Get-MissingRecord $Base $Sha $Stage $dir $name $entries[1] -Review:$Review
+    }
+    if ($Review -or $entries[1].status -ne 'review' -or $entries[1].exitCode -ne 0 -or
+        $null -ne $entries[1].failure -or !$entries[1].run) { throw 'Previous stage not reviewed' }
     if ($Stage -like 'control-*') {
         $log = "$dir\$name.log"
         $control = Read-CycleLog $log $mode

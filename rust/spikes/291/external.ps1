@@ -5,6 +5,8 @@ param(
     [switch]$Run,
     [ValidateSet('control-output','control-blocked','confirm','main-output','main-blocked')]
     [string]$FinalStage,
+    [ValidateSet('control-output','control-blocked','main-output')]
+    [string]$ReviewMissing,
     [switch]$All,
     [ValidatePattern('\A[a-f0-9]{40}\z')][string]$Revision,
     [ValidateNotNullOrEmpty()][string]$Retry,
@@ -13,6 +15,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ($ReviewMissing -and ($FinalStage -or $All -or $Retry)) { throw 'Review only' }
 if ($FinalStage) {
     if ($All -or $Retry) { throw 'Choose one final stage only' }
     $mode = $FinalStage.Split('-')[-1]
@@ -189,6 +192,7 @@ function Invoke-TestDriver($log, $artifact, $arguments, $entry) {
         $stdout = [IO.File]::OpenWrite($log)
         $stderr = [IO.File]::OpenWrite("$log.err")
         $proc = [Diagnostics.Process]::Start($info)
+        $entry.driver = @{pid=$proc.Id; created=$proc.StartTime.ToFileTimeUtc()}
         $copy = [Threading.Tasks.Task[]]@(
             $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
             $proc.StandardError.BaseStream.CopyToAsync($stderr)
@@ -274,6 +278,10 @@ if ($LASTEXITCODE -or $changes) { throw 'Need a clean checkout' }
 if ((node.exe --version) -notmatch '^v22\.') { throw 'Need Node.js 22' }
 
 # A second invocation must not overwrite observations or silently retry a cell.
+if ($ReviewMissing) {
+    $null = Get-FinalRecord $base $Revision $ReviewMissing -Review
+    return
+}
 if ($FinalStage -eq 'confirm') {
     Confirm-CycleReview $base $Revision
     return

@@ -162,7 +162,26 @@ function Compare-CycleCandidates($Control,$Area,[ValidateSet('output','blocked')
     }
     $b,$f,$p,$a = $Area
     $roles = @('input','output','shell','job' | ForEach-Object { $f.owner.roles.$_ })
-    $gone = !@($roles | Where-Object { $_ -in $a.handles }).Count
+    $gone = $true
+    $reuse = @(foreach ($role in 'input','output','shell','job') {
+        $state = $a.roleReview.$role
+        $id = $f.owner.roles.$role
+        if ($state -eq 'missing' -and $id -notin $a.handles) { continue }
+        $oldType = Get-CycleType $p $id
+        $newType = Get-CycleType $a $id
+        if ($state -eq 'different-type' -and $newType -notlike 'Unknown:*' -and $newType -cne $oldType) {
+            [pscustomobject]@{role=$role; state=$state; before=$oldType; after=$newType}
+            continue
+        }
+        if ($role -eq 'shell' -and $state -eq 'different-process' -and $newType -ceq 'Process') {
+            $targets = @($a.processTargets | Where-Object number -eq $id)
+            if ($targets.Count -eq 1 -and $targets[0].pid -gt 0 -and $targets[0].pid -ne $f.owner.shell.pid) {
+                [pscustomobject]@{role=$role; state=$state; before=$f.owner.shell.pid; after=$targets[0].pid}
+                continue
+            }
+        }
+        $gone = $false
+    })
     $patterns = @(foreach ($id in $f.handles) {
         if ($id -notin $roles -and $id -notin $b.handles -and $id -in $p.handles -and $id -in $a.handles) {
             Get-CyclePattern $f $p $a $id
@@ -179,6 +198,6 @@ function Compare-CycleCandidates($Control,$Area,[ValidateSet('output','blocked')
     })
     $count = 0
     foreach ($match in $matches) { $count += $match.count }
-    [pscustomobject]@{control=$Control.run; run=$summary.run; rolesGone=$gone; patterns=$patterns
+    [pscustomobject]@{control=$Control.run; run=$summary.run; rolesGone=$gone; roleReuse=$reuse; patterns=$patterns
         matched=$matches; unmatched=($patterns.Count-$count); review=$summary}
 }

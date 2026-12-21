@@ -418,6 +418,9 @@ fn external_sample(lab: &Lab, phase: &str) {
         .current_dir(&lab.dir)
         .output()
         .unwrap();
+    if output.status.code() == Some(73) {
+        println!("BT291_MISSING {}", json!({"run":lab.run,"phase":phase,"cause":"pss"}));
+    }
     assert!(output.status.success(), "external sample failed: {phase}");
     let row: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(row["run"], lab.run);
@@ -438,6 +441,7 @@ fn close_one(blocked: bool) {
             && std::env::var("BT291_DISPOSABLE").as_deref() == Ok("yes");
         #[cfg(windows)]
         if observe {
+            println!("BT291_MEASURE {}", json!({"run":lab.run,"by_seat":by_seat,"blocked":blocked}));
             fs::write(lab.dir.join("external-observation"), []).unwrap();
         }
         let mut host = lab.launch();

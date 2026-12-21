@@ -47,8 +47,8 @@ $records = @(
     } else {
         foreach ($line in [IO.File]::ReadLines($path)) {
             if ($Record -eq 'index') {
-                $line | ConvertFrom-Json | Select-Object cell,attempt,context,revision,shell,driverHash,started,finished,exitCode,run,status,failure
-            } elseif ($line -match '\b(BT291(?:_DRIVER|_RESTORE|_TRACE|_ROUTE_START|_ROUTE|_AWAY|_JOB|_REQUEST|_RESTART|_SAVE|_SEAT|_CYCLE|_CONTROL)?) (\{.*\})$') {
+                $line | ConvertFrom-Json | Select-Object cell,attempt,context,revision,shell,driverHash,driver,started,finished,exitCode,run,status,failure
+            } elseif ($line -match '\b(BT291(?:_DRIVER|_RESTORE|_TRACE|_ROUTE_START|_ROUTE|_AWAY|_JOB|_REQUEST|_RESTART|_SAVE|_SEAT|_CYCLE|_MEASURE|_MISSING|_CONTROL)?) (\{.*\})$') {
                 [ordered]@{event=$Matches[1]; data=($Matches[2] | ConvertFrom-Json)}
             }
         }

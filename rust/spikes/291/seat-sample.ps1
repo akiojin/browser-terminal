@@ -12,10 +12,19 @@ if ($run -ne $plan.run -or !$identity.process.pid) { throw 'Wrong trial' }
 
 . "$PSScriptRoot\seat-handles.ps1"
 
-function Get-Identity($Expected) {
+$reused = [Collections.Generic.List[object]]::new()
+function Get-Identity($Expected, [bool]$Closed=$false) {
     try { $p = [Diagnostics.Process]::GetProcessById($Expected.pid) }
     catch [ArgumentException] { return $null }
-    if ($p.StartTime.ToFileTimeUtc() -ne $Expected.created) { throw 'Recycled PID' }
+    $created = $p.StartTime.ToFileTimeUtc()
+    if ($Closed -and $Expected.created -gt 0 -and $created -gt $Expected.created) {
+        $actual = Get-CimInstance Win32_Process -Filter "ProcessId=$($Expected.pid)"
+        if (!$actual -or $actual.CreationDate.ToFileTimeUtc() -le $Expected.created -or
+            [math]::Abs($actual.CreationDate.ToFileTimeUtc()-$created) -gt 10) { throw 'PID reuse not corroborated' }
+        $reused.Add([ordered]@{pid=$Expected.pid; original=$Expected.created; replacement=$created})
+        return $null
+    }
+    if ($created -ne $Expected.created) { throw 'Recycled PID' }
     return $p
 }
 
@@ -31,7 +40,8 @@ $sample = [ordered]@{run=$run; phase=$Phase; by_seat=$plan.by_seat; holder=$targ
 $holder = Get-Identity $target
 if ($holder) {
     if (!$holder.Path.StartsWith($install,[StringComparison]::OrdinalIgnoreCase)) { throw 'Wrong holder' }
-    $entries = [SeatSnapshot]::Read($holder.Handle)
+    try { $entries = [SeatSnapshot]::Read($holder.Handle) }
+    catch [ComponentModel.Win32Exception] { exit 73 }
     $sample.unknown = @(Get-UnknownGroups $entries)
     $sample.handles = @($entries | ForEach-Object Number)
     # Keep the parallel type vector local to the observations. No object names.
@@ -50,8 +60,7 @@ if ($Phase -notin 'base','first','before','after') {
         $point.holder.created -ne $target.created -or
         (Get-Content -Raw -LiteralPath "$dir\handle-control") -cne $run) { throw 'Wrong control' }
     $sample.seats = @(foreach ($seat in $point.seats) {
-        $shell = Get-Identity $seat.shell
-        $child = Get-Identity $seat.counter
+        $closed = $seat.eof -eq $true -and $Phase -match '-[AE]
         if (($null -ne $shell) -ne ($null -ne $child) -or $seat.eof -ne ($null -eq $shell)) {
             throw 'Control seat state mismatch'
         }
@@ -83,8 +92,72 @@ if ($Phase -in 'before','after') {
         $first.shell.created -ne $owner.shell.created) { throw 'Wrong seat identity' }
     $sample.closedSeat = $first.birth
     $sample.writingMs = $first.writing_ms
-    $sample.shellAlive = $null -ne (Get-Identity $first.shell)
-    $sample.counterAlive = $null -ne (Get-Identity $first.counter)
+    $sample.shellAlive = $null -ne (Get-Identity $first.shell ($Phase -eq 'after'))
+    $sample.counterAlive = $null -ne (Get-Identity $first.counter ($Phase -eq 'after'))
+    $sample.children = @(Get-Children $first.shell.pid)
+    $sample.grandchildren = @(Get-Children $first.counter.pid)
+    if ($Phase -eq 'after') {
+        $sample.receipt = Get-Content -LiteralPath "$dir\closed.json" -Raw | ConvertFrom-Json
+        $closed = $sample.receipt.consoleClose
+        if ($sample.receipt.birth -cne $owner.birth -or $closed.run -cne $run -or
+            $closed.returned -isnot [bool]) { throw 'Wrong receipt' }
+        $sample.consoleClosed = $closed.returned
+    }
+    $index = [int]$plan.by_seat
+    $sample.other = @(foreach ($n in 1..3) {
+        if ($n -gt 1) { Start-Sleep -Milliseconds 200 }
+        $link = Get-Content -LiteralPath "$dir\link-$index.json" -Raw | ConvertFrom-Json
+        $other = $link.seats[1-$index]
+        if ($link.run -ne $run) { throw 'Wrong link' }
+        [ordered]@{
+            at=(Get-Date -Format o); birth=$other.birth; seq=$other.seq; gaps=$other.gaps
+            shell=$other.shell; counter=$other.counter; holder=$link.holder
+            alive=($null -ne (Get-Identity $other.shell) -and $null -ne (Get-Identity $other.counter) -and
+                   $null -ne (Get-Identity $link.holder))
+        }
+    })
+}
+if ($reused.Count -and $Phase -eq 'after' -and
+    (!$sample.receipt.eof -or $sample.children.Count -or $sample.grandchildren.Count -or
+     $sample.shellAlive -or $sample.counterAlive)) { throw 'Unverified PID reuse' }
+$sample.pidReuse = $reused.ToArray()
+$sample.at = Get-Date -Format o
+$sample | ConvertTo-Json -Compress -Depth 12 -WarningAction Stop
+        $shell = Get-Identity $seat.shell $closed
+        $child = Get-Identity $seat.counter $closed
+        if (($null -ne $shell) -ne ($null -ne $child) -or $seat.eof -ne ($null -eq $shell)) {
+            throw 'Control seat state mismatch'
+        }
+        if (!$shell -and (@(Get-Children $seat.shell.pid).Count -or @(Get-Children $seat.counter.pid).Count)) {
+            throw 'Control descendants remain'
+        }
+        $seat | Add-Member -NotePropertyName alive -NotePropertyValue ($null -ne $shell) -PassThru
+    })
+    $sample.mode = $point.mode
+    $sample.progress = $point.progress
+    $sample.closedMs = $point.closedMs
+    $sample.owner = $point.owner
+    if ($sample.owner) {
+        $stage = if ($Phase -match '-[AE]$') { 'after' } else { 'before' }
+        $sample.roleReview = Get-SeatHandleReview $sample.owner $stage $entries
+    }
+} elseif ($Phase -ne 'base') {
+    $owner = Get-Content -LiteralPath "$dir\seat-owner.json" -Raw | ConvertFrom-Json
+    if ($owner.run -cne $run -or $owner.holder.pid -ne $target.pid -or
+        $owner.holder.created -ne $target.created) { throw 'Wrong seat owner' }
+    $sample.owner = $owner
+    if ($holder) {
+        $sample.roleReview = Get-SeatHandleReview $owner $Phase $entries
+    }
+}
+if ($Phase -in 'before','after') {
+    $first = (Get-Content -LiteralPath "$dir\link-0.json" -Raw | ConvertFrom-Json).seats[0]
+    if ($first.birth -cne $owner.birth -or $first.shell.pid -ne $owner.shell.pid -or
+        $first.shell.created -ne $owner.shell.created) { throw 'Wrong seat identity' }
+    $sample.closedSeat = $first.birth
+    $sample.writingMs = $first.writing_ms
+    $sample.shellAlive = $null -ne (Get-Identity $first.shell ($Phase -eq 'after'))
+    $sample.counterAlive = $null -ne (Get-Identity $first.counter ($Phase -eq 'after'))
     $sample.children = @(Get-Children $first.shell.pid)
     $sample.grandchildren = @(Get-Children $first.counter.pid)
     if ($Phase -eq 'after') {

@@ -92,6 +92,7 @@ $extra = Measure-CycleControl $outside output
 Assert-Result ($extra.investigate -and $extra.status -eq 'intermediate') 'Outside candidate set'
 
 $area = @(New-CycleFixture output (@(1)*10))[0..3]
+foreach ($role in 'input','output','shell','job') { $area[3].roleReview[$role]='missing' }
 $area[0].phase='base'
 $area[1].phase='first'
 $area[2].phase='before'
@@ -107,7 +108,20 @@ Assert-Result ((Compare-CycleCandidates $control $area output).unmatched -eq 1) 
 $area[3].unknown[0]=@{flags=0;typeBytes=$null;reason='no-type-flag';numbers=@(101)}
 $area[3].handles += 4
 $area[3].kinds += 'IRTimer'
-Assert-Result ((Compare-CycleCandidates $control $area output).unmatched -eq 1) 'Role number present'
+$area[3].roleReview.job='different-type'
+$checked = Compare-CycleCandidates $control $area output
+Assert-Result ($checked.unmatched -eq 0 -and $checked.rolesGone -and $checked.roleReuse.Count -eq 1) 'Reused job'
+$area[3].roleReview.job='same-number-and-type'
+$area[3].kinds[-1]='Job'
+Assert-Result (!(Compare-CycleCandidates $control $area output).rolesGone) 'Same job type'
+$area[3].handles[-1]=3
+$area[3].kinds[-1]='Process'
+$area[3].roleReview.job='missing'
+$area[3].roleReview.shell='different-process'
+$area[3] | Add-Member processTargets @(@{number=3;pid=120})
+Assert-Result ((Compare-CycleCandidates $control $area output).rolesGone) 'Reused shell'
+$area[3].processTargets[0].pid=$null
+Assert-Result (!(Compare-CycleCandidates $control $area output).rolesGone) 'Unidentified target'
 function Write-ControlFixture($Root,$Sha,$Stage,$Data) {
     $attempt = New-FinalAttempt $Root $Sha $Stage
     $name = "both-5-$($Stage.Split('-')[1])-paired"
@@ -146,6 +160,52 @@ try {
 } finally {
     Remove-Item -LiteralPath $root -Recurse
 }
+# A failed collector must not convert arbitrary driver failures to missing.
+function Test-MissingStage($Stage,$Cause) {
+    $temp = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))).FullName
+    try {
+        $run = [guid]::NewGuid().ToString()
+        $attempt = [guid]::NewGuid().ToString('N')
+        Set-Content "$temp\final-$sha-$Stage.attempt" -Value $attempt -NoNewline
+        $dir = (New-Item -ItemType Directory "$temp\external-$sha-retry-$attempt").FullName
+        $driver = @{pid=2147483600;created=10}
+        $entry = @{revision=$sha;attempt=$attempt;cell='both-5-output-paired';driver=$driver
+            shell=30;driverHash='test';status='started';run=$null;failure=$null;exitCode=$null}
+        $entry | ConvertTo-Json -Compress | Set-Content "$dir\index.jsonl"
+        $entry.status='stopped'
+        $entry.failure=$Cause
+        if ($Cause -eq 'driver') { $entry.exitCode=101 }
+        $entry | ConvertTo-Json -Compress | Add-Content "$dir\index.jsonl"
+        $ambient = @{in_job=$false;limit_flags=$null}
+        $record = @{process=$driver;parent=30;console=$true;ambient=$ambient}
+        $file = "$dir\both-5-output-paired.log"
+        "BT291_DRIVER $($record|ConvertTo-Json -Compress)" | Set-Content $file
+        if ($Stage -eq 'control-output') {
+            "BT291_CYCLE $(@{run=$run;mode='output'}|ConvertTo-Json -Compress)" | Add-Content $file
+        } else {
+            "BT291_MEASURE $(@{run=$run;by_seat=$true;blocked=$false}|ConvertTo-Json -Compress)" | Add-Content $file
+        }
+        @{pid=30;console=$true;ambient=$ambient} | ConvertTo-Json -Compress | Set-Content "$dir\ancestry.json"
+        Set-Content "$file.err" 'synthetic'
+        function Read-Host($Prompt) {
+            if ($Prompt -like '*comment ID') { return '1234567890' }
+            return "$run natural-exit zero-survivors normal-unchanged evidence-intact no-conflict"
+        }
+        if ($Cause -eq 'driver') {
+            Assert-Throws { Get-FinalRecord $temp $sha $Stage -Review }
+            "BT291_MISSING $(@{run=$run;cause='pss'}|ConvertTo-Json -Compress)" | Add-Content $file
+        }
+        Assert-Throws { Get-FinalRecord $temp $sha $Stage }
+        $saved = Get-FinalRecord $temp $sha $Stage -Review
+        Assert-Result ($saved.status -eq 'missing' -and $saved.audit -eq '1234567890') 'Authorized missing'
+        Assert-Result ((Get-FinalRecord $temp $sha $Stage).run -eq $run) 'Reuse bound receipt'
+        Add-Content "$file.err" 'changed'
+        Assert-Throws { Get-FinalRecord $temp $sha $Stage }
+    } finally { Remove-Item -LiteralPath $temp -Recurse }
+}
+Test-MissingStage control-output driver
+Test-MissingStage control-output timeout
+Test-MissingStage main-output driver
 # Seconds: sample, settling, starts, drains, progress, blocked writes, fixed overhead.
 $holderSeconds = 50*2 + 20 + 20*3 + 20*2 + 20*0.4 + 10*1 + 15
 Assert-Result ($holderSeconds -lt 300 -and $holderSeconds+30 -lt 360) 'Budget'
