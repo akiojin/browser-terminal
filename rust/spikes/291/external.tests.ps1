@@ -84,6 +84,65 @@ function Assert-Rejected($log, $cell) {
     throw 'Accepted invalid evidence'
 }
 
+# Exercise the real pipe copies, driver check and index writer with a child
+# pwsh. Only its PID and creation time are real; all trial events are fixtures.
+function Test-DriverCapture($cell, $lines, $fixtureId) {
+    $exe = (Get-Process -Id $PID).Path
+    $artifact = [pscustomobject]@{exe=$exe; sha256=(Get-FileHash -LiteralPath $exe).Hash; cargo='cargo.exe'; rustc='rustc.exe'}
+    $child = @'
+param($Mode, $Fixture)
+$ErrorActionPreference = 'Stop'
+$context = @{
+    parent = [int]$env:BT291_PARENT
+    process = @{pid=$PID; created=(Get-Process -Id $PID).StartTime.ToFileTimeUtc()}
+    ambient = @{in_job=$false; limit_flags=$null}
+}
+if ($Mode -ne 'missing') { "BT291_DRIVER $($context | ConvertTo-Json -Compress)" }
+if ($Mode -ne 'incomplete') { Get-Content -LiteralPath $Fixture }
+[Console]::Error.WriteLine('fixture stderr')
+if ($Mode -eq 'nonzero') { exit 17 }
+exit 0
+'@
+    foreach ($mode in 'valid','missing','incomplete','nonzero') {
+        $dir = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
+        $log = "$dir\seat-console-update.log"
+        try {
+            $child | Set-Content -LiteralPath "$dir\child.ps1"
+            $lines | Set-Content -LiteralPath "$dir\fixture.txt"
+            $arguments = @('-NoProfile','-NonInteractive','-File',"$dir\child.ps1",$mode,"$dir\fixture.txt")
+            $failed = $false
+            try {
+                $entry = Invoke-DriverCell $cell $artifact $arguments @{path=$dir;attempt='batch'} ('a' * 40) @{}
+            } catch {
+                if ($mode -eq 'valid') { throw }
+                $failed = $true
+            }
+            $rows = @(Get-Content -LiteralPath "$dir\index.jsonl" | ForEach-Object { $_ | ConvertFrom-Json })
+            if ($rows.Count -ne 2 -or $rows[0].status -ne 'started' -or $null -ne $rows[0].exitCode -or
+                !$rows[1].finished -or (Get-Content -LiteralPath "$log.err" -Raw).Trim() -ne 'fixture stderr') {
+                throw "Incomplete capture: $mode"
+            }
+            $end = $rows[1]
+            $expectedCode = if ($mode -eq 'nonzero') { 17 } else { 0 }
+            if ($null -eq $end.exitCode -or $end.exitCode -ne $expectedCode) { throw "Lost exit code: $mode" }
+            if ($mode -eq 'valid') {
+                if ($entry.cell -ne 'seat-console-update' -or $entry.run -ne $fixtureId -or
+                    $end.status -ne 'review' -or $end.run -ne $fixtureId -or $null -ne $end.failure) {
+                    throw 'Valid driver output did not reach review'
+                }
+            } else {
+                $failure = if ($mode -eq 'nonzero') { 'driver' } else { 'evidence' }
+                if (!$failed -or $end.status -ne 'stopped' -or $end.failure -ne $failure -or $null -ne $end.run) {
+                    throw "Wrong failure classification: $mode"
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath "$dir\child.ps1","$dir\fixture.txt","$dir\index.jsonl",$log,"$log.err" -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $dir
+        }
+    }
+}
+
 $log = [IO.Path]::GetTempFileName()
 try {
     foreach ($cell in $full) {
@@ -117,6 +176,9 @@ try {
         )
         $lines | Set-Content -LiteralPath $log
         if ((Read-RouteEvidence $log $cell) -ne $fixtureId) { throw 'Wrong ID' }
+        if ($cell.layout -eq 'seat' -and $cell.route -eq 'console' -and $cell.end -eq 'update') {
+            Test-DriverCapture $cell $lines $fixtureId
+        }
         $lines.Replace('operator','control') | Set-Content -LiteralPath $log
         Assert-Rejected $log $cell
         $lines.Replace('"in_job":false','"in_job":true').Replace('"limit_flags":8192','"limit_flags":0') | Set-Content -LiteralPath $log
@@ -158,7 +220,7 @@ try {
         try { $null = Read-PairedEvidence $log $item } catch { $rejected = $true }
         if (!$rejected) { throw 'Accepted an incomplete pair' }
     }
-    Write-Host 'Plan and synthetic evidence checks passed.'
+    Write-Host 'Plan, child process capture and synthetic evidence checks passed.'
 } finally {
     Remove-Item -LiteralPath $log
 }
