@@ -13,7 +13,12 @@ $retryRoot = (New-Item -ItemType Directory -Path "$root-retry-$retryId").FullNam
 $retryLog = Join-Path $retryRoot "$Record.log"
 $clientSource = Get-Content -Raw -LiteralPath "$PSScriptRoot\check-observer.ps1"
 $readerSource = Get-Content -Raw -LiteralPath "$PSScriptRoot\read-observations.ps1"
-# Load only the result collector, never the real HTTP or credential code.
+# Load the listener check and result collector, never the real HTTP or credential code.
+$listener = [scriptblock]::Create($clientSource).Ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ObserverListener'
+},$true)
+. ([scriptblock]::Create($listener.Extent.Text))
 $fn = [scriptblock]::Create($clientSource).Ast.Find({
     param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Receive-Observations'
@@ -75,17 +80,32 @@ try {
                 }
                 $a
             }
-            function Get-NetTCPConnection {
-                if ($failure -ne 'listener') { @{LocalAddress='127.0.0.1';OwningProcess=$ObserverPid} }
+            function Get-CimInstance($Namespace,$ClassName,$Filter,$Property,$ErrorAction) {
+                if ($Namespace -ne 'root/StandardCimv2' -or $ClassName -ne 'MSFT_NetTCPConnection' -or
+                    $Filter -ne "LocalPort=$Port AND State=2" -or $ErrorAction -ne 'Stop') { throw 'Wrong query' }
+                $row = @{LocalAddress='127.0.0.1';LocalPort=$Port;State=2;OwningProcess=$ObserverPid}
+                switch ($failure) {
+                    'listener:query' { throw 'sensitive' }
+                    'listener' { return }
+                    'duplicate' { $row.Clone(); $row.LocalAddress = '::1' }
+                    'wildcard' { $row.LocalAddress = '0.0.0.0' }
+                    'ipv6' { $row.LocalAddress = '::1' }
+                    'pid' { $row.OwningProcess++ }
+                    'port' { $row.LocalPort++ }
+                    'state' { $row.State++ }
+                }
+                $row
             }
             function Send-ObserverRequest { throw 'sensitive' }
-            foreach ($failure in 'access:metadata','listener','config:format','version') {
+            foreach ($failure in 'access:metadata','listener:query','listener','duplicate','wildcard','ipv6',
+                                  'pid','port','state','config:format','version') {
                 $fixture = @('bind = "127.0.0.1"', "port = $Port", 'api_enabled = true',
                     'tray_enabled = false','persist_sessions = false','shell = "pwsh.exe"',
                     ('token = "' + ('A' * 43) + '="'))
                 if ($failure -eq 'config:format') { $fixture[6] = 'sensitive' }
                 $actual = & $probe 6>&1
-                if ("$actual" -cne "Observer check failed at $failure. Stop.") { throw "Wrong diagnostic for $failure" }
+                $expected = if ($failure -in 'duplicate','wildcard','ipv6','pid','port','state') { 'listener' } else { $failure }
+                if ("$actual" -cne "Observer check failed at $expected. Stop.") { throw "Wrong diagnostic for $failure" }
             }
         }
     }

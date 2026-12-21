@@ -25,14 +25,22 @@ function Read-LocalInput([string]$Prompt) {
     if ([Console]::IsInputRedirected) { return [Console]::ReadLine() }
     Read-Host $Prompt -MaskInput
 }
-# All paths are chosen below. Never return a request, transcript or error body.
-function Send-ObserverRequest([string]$Path, $Body) {
+# Use the local TCP provider directly, without NetTCPIP/WinCompat. State 2
+# is Listen. Count both address families before checking the address and PID.
+function Assert-ObserverListener {
     $nextStage = $script:stage
+    $script:stage = 'listener:query'
+    $listeners = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection `
+        -Filter "LocalPort=$Port AND State=2" -Property LocalAddress,LocalPort,State,OwningProcess -ErrorAction Stop)
     $script:stage = 'listener'
-    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port)
-    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or
+    if ($listeners.Count -ne 1 -or $listeners[0].State -ne 2 -or $listeners[0].LocalPort -ne $Port -or
+        $listeners[0].LocalAddress -ne '127.0.0.1' -or
         $listeners[0].OwningProcess -ne $ObserverPid) { throw 'Listener' }
     $script:stage = $nextStage
+}
+# All paths are chosen below. Never return a request, transcript or error body.
+function Send-ObserverRequest([string]$Path, $Body) {
+    Assert-ObserverListener
     $method = if ($null -eq $Body) { [Net.Http.HttpMethod]::Get } else { [Net.Http.HttpMethod]::Post }
     $request = [Net.Http.HttpRequestMessage]::new($method, "http://127.0.0.1:$Port$Path")
     $response = $null
@@ -124,10 +132,7 @@ try {
             $rule.FileSystemRights -ne ([Security.AccessControl.FileSystemRights]::Read -bor
                 [Security.AccessControl.FileSystemRights]::Synchronize)) { throw 'Reader must be read only' }
     }
-    $script:stage = 'listener'
-    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port)
-    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or
-        $listeners[0].OwningProcess -ne $ObserverPid) { throw 'Listener' }
+    Assert-ObserverListener
     if ($OwnerCheck) {
         $script:stage = 'listener:copy'
         $copy = Get-Process -Id $ObserverPid
