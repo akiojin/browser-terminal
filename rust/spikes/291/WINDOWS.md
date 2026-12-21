@@ -131,7 +131,9 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -OwnerCheck -ObserverPid <
 4. 全確認後だけ、実施席が **今回の新しい run**（根拠の run や Attempt ではない）を同じ子の標準入力へ 1 行渡し、入力を閉じて正常終了を確認する。`external.ps1` が A の `%LOCALAPPDATA%\BT291\pilot-<SHA>.reviewed` にその run を新規保存する。手作成・複製・上書きは禁止。既存の印がある場合はスクリプトが更新しないため、今回作成した印として扱わず経緯を確認する。
 5. この起動は 1 件で終了する。確認印の作成後、残り 27 マスは下記の個別再試行で、同じ SHA のまま予定表順に 1 件ずつ進める（残りの経路 17 件と両構成一組の 4 件、計 21 起動）。毎回新しい Attempt で ancestry 回収・照合後に PID だけを渡し、証拠・残留を確認してから次へ進む。`-All` は使わない。H01〜H16 は別扱い。
 
-### A の外部 PowerShell で 28 マスを 1 回の起動で実行する（初回用）
+### 旧 SHA の一括実行（履歴）
+
+最終試行では下記の旧一括指定・項目 5 の旧 Retry は利用できない。[専用段階](#領域ごと最終試行の対照と判定)を使う。
 
 1. 上記の準備手順と H01〜H16 にある旧固定 SHA は、**両ログオンともこのスクリプトを含む監査済み対象コミットの同じ 40 桁 SHA** にそろえる。Git、PowerShell 7.4 以上、Rust（MSVC）、Node.js 22 を用意し、各自の `%LOCALAPPDATA%\BT291\src\rust` で先にビルドする。A のプロファイル内の新規領域を使用し、共有・リンク・転送先を使わない。
 2. 観測用コピーはインストールせず、A 専用の `BT291\observer` に設定とデータを分離し、別ポートの 127.0.0.1 のみにバインドする。トレイ、ログイン登録、実配布元への更新は使わない。A で起動後に待受の所有 PID・生成時刻・実体・ポートを照合し、設定ファイルの内容と権限が起動時に置換されていないことを確認する。通常側の実施席が監査済みコピーから `pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認したPID> -Port <確認した番号>` を実行し、A の観測用ディレクトリを手元で入力する。記録名を省略した場合は認証付き GET /version だけを照合する。トークンは A と通常側本人だけが読める設定 1 ファイルからプロセス内で読み、ヘッダーだけで送る。ファイルを端末やエージェントに表示しない。失敗時は権限を広げず停止する。
@@ -228,7 +230,7 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 
 本人の追加操作や API の応答速度に頼らず、[外部ドライバー](comparison.rs) が [独立した採取プロセス](seat-sample.ps1) を同期起動する。Windows x64 の比較ビルドで `BT291_DISPOSABLE=yes` と `BT291_EXTERNAL=yes` のときだけ有効。一括・個別とも両方を設定する。通常の対照試験には待ちを入れない。採取は読み取り専用で、保持側のハンドル番号・種類とプロセス型の対象 PID を [Windows の PSS ハンドルスナップショット](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/ne-processsnapshot-pss_capture_flags) から取得する。保持側の実体が試行用 holders 配下であり PID と生成時刻が一致することを先に確認する。
 
-**項目 5 の改訂版は新しい試験 SHA を使う。** [旧 SHA の結果](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7910129192)と今回の根拠の扱いを進行側が指定し、実測前監査とマージが済んでから試験する。上記の旧 SHA の印や一括領域を流用しない。新しい一括領域で最初の 1 マスの確認を行い、監査投稿と実施席の照合を経てその SHA の印を作る。個別指定は `both-5-output-paired`、`both-5-blocked-paired` の順。席ごとと領域ごとの run を別記する。
+**今回の初回記録は領域ごとの両対照。** 下記の従来の 4 点と 4 役の照合を維持し、役割外候補にのみ[最終試行の裁定](#領域ごと最終試行の対照と判定)を追加適用する。
 
 | BT291_SEAT の phase | 採取時点と照合 |
 |---|---|
@@ -238,7 +240,7 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 | after | closed.json の EOF・末尾・書き込み解消と別席の前進をドライバーが確認した後、全終了要求の前。採取終了まで quit を送らない。保持側 0 の消失またはハンドル一覧、対象の生死、子孫と別席を再確認する |
 
 1. 実施席は観測用 bt から各ログを読み、run と構成、TRACE の holder・shell・counter の PID と生成時刻、席の birth、closed.json の受領記録を突き合わせる。before と after はそれぞれ 200 ms 待ちを挟んで 3 回ずつ別席の link と OS 上の生存を照合する。実時間は各標本の at を使う。席ごとは link-1 の先頭、領域ごとは link-0 の 2 席目。同じ保持側・シェル・子・起動番号のまま、after 内でも連番が進み、飛び・重複 0 であることを確認する。
-2. 対象のシェル・連番の子・既知の子孫の残留を確認する。席ごとは対象保持側の終了、領域ごとは同じ保持側の生存と、first で増え before に残った席専用ハンドルの after での消失を照合する。番号の再利用、帰属不明、空の差分、権限不足や観測欠落では残留 0 を主張しない。総数の減少だけでは合格にしない。確認できた残留や別席の入れ替わりは不合格、識別できなければ未測定。全終了後の消失だけで補わない。
+2. 対象のシェル・連番の子・既知の子孫の残留を確認する。席ごとは対象保持側の終了、領域ごとは同じ保持側の生存と、first で増え before に残った席専用ハンドルの after での消失を照合する。元の消滅を証明できない番号再利用、帰属不明、空の差分、権限不足や観測欠落では残留 0 を主張しない。総数の減少だけでは合格にしない。確認できた残留や別席の入れ替わりは不合格、識別できなければ未測定。全終了後の消失だけで補わない。
 3. 番号の差分だけでは保持側の共用資源を区別できない。比較ビルドの保持側 0 は最初の席の作成時に、実際の入力・出力パイプ、シェルプロセス、専用 Job の番号を `seat-owner.json` に記録する。複製は作らない。仮想コンソールは通常のカーネルハンドルとして扱わず、EOF と子の終了を確認後、元の 10 秒の期限内で `ClosePseudoConsole` の復帰通知を待つ。既存の `closed.json` に `consoleClose.run` と `consoleClose.returned` をまとめて保存し、期限内に通知を確認できなければ `false` として未測定にする。これらは保持側自身の申告で、外部確認は [seat-handles.ps1](seat-handles.ps1) が PSS から独立に採った値を使う。オブジェクト名・メモリーは採らない。
 4. 観測用 bt 経由の `BT291_SEAT` で first・before・after の owner（run、保持側とシェルの PID と生成時刻、birth、roles）が一致し、TRACE・受領記録と対応することを照合する。first・before の roleReview は 4 件とも `same-number-and-type`（File 2 件、Process は PID も一致、Job 1 件）が必要。領域ごとの after で 4 件の消失と `consoleClosed=true` を確認する。4 役の同番号は種類違い・別 PID の再利用を区別して記録し、同種同番号や unknown は残留 0 の根拠にしない。外部標本の欠落・矛盾を保持側の申告で補わない。
 5. **領域ごとでは、4 つの役割以外の候補が 1 件でも `after` に同番号で残れば、そのマスは未測定とする。** [進行側の判断（20:40）](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7910809419) に従い、出力中・入力詰まりそれぞれで、`first` にあり `base` になく `before` にもある番号から、owner.roles の入力・出力・シェル・専用 Job の 4 番号を除く。残る候補と `after` の番号の共通部分を数える。4 役すべてが消失していても、種類や対象 PID の変化、共用資源の推定で除外しない。該当時は採取側の未達として記録し、合格にも製品の不合格にも数えない。共通部分が空でも他の照合条件は省略できない。
@@ -246,37 +248,70 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 7. この 4 時点の採取は項目 5 専用。項目 1〜4b は従来の外部ドライバーによる PID・生成時刻の照合、TRACE・AWAY・WINDOW・SAVE 等と人の観測を使う。独立採取していない短命な役割の値を推定しない。
 
 
-#### 領域ごとの対照と Unknown の読み方
+#### 領域ごと最終試行の対照と判定
 
-[21:40 の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7912276338)により、`3ffcf2c` で監査回答より先に確認印を作成した件は進行側の指示の不整合として記録済み。この印は同 SHA で有効であり、この件による測り直しは行わない。既存の合格 26 件と未測定 2 件の根拠は維持する。次回も確認印の作成は**新 SHA の初回記録に対する監査席の確認投稿後**。PR の実測前確認と初回記録の確認を分ける。順序を変える場合は、先に Issue #291 に指定変更が投稿されたことを確認する。
+[23:52 指定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7916159426)、[手順案](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7916216778)、[00:09 補足](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7916674195)、[進行側の追加裁定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7916737853)を測定前に固定する。以下の例外は最終試行だけに適用する。旧 26 件の根拠を各 SHA に保存し、旧試行・旧確認印を変更しない。出力中・入力詰まりを独立に各 1 回だけ測る。測定後の閾値変更、予行、再試行、オーナーへの再確認はしない。
 
-**別 run の対照**　出力中・入力詰まりの各ドライバーは本測定の両構成を終了・回収した後、Windows の外部実測時に限り、新しい配置と run で固定入口を起動する。同じドライバーの 360 秒の期限内で行う。対照は本測定に含めず、追加の合格マスに数えない。対照では入力詰まりを作らず、席の生成と終了だけを反復する。ドライバーは保持側を直接起動しない。
+**開始順序**　PR を監査席 shell-48 が確認し、CI 成功・マージ後に A・B・実施席を同じ SHA にそろえる。実施席 shell-142 は上記の専用ログオン・別ユーザー実行、観測用コピーの OwnerCheck と通常側確認、A 自身の Explorer → 外部 pwsh の経路を使う。今回は初回記録が両対照になる。旧一括・旧 pilot は使わない。
 
-[対照用保持側](handle_control.rs)の PID・生成時刻が全 12 点で同じことを確認する。各点で保持側が席の birth・シェル・連番の子を記録し、外部採取が OS 上の生死と生成時刻、保持側の Key・Unknown の総数を照合・記録する。各待ち合わせは最大 30 秒。席番号は作成順で、0 が先、1 が後。
+A の rust ディレクトリからの起動引数は次のとおり。各段階を独立に起動する。連続実行しない。
 
-| BT291_CONTROL の phase | 操作と確認 |
+```powershell
+pwsh.exe -NoProfile -File .\spikes\291\external.ps1 -Run -Revision $rev -FinalStage $stage
+```
+
+| $stage | 起動条件と終了後の操作 |
 |---|---|
-| cold → warm-first → warm-both → warm-empty | 初回の席作成前 → 1 席作成後 → 2 席作成後 → 両席の終了後。ここを初期化済みの空状態の基準とする |
-| cycle-1-first → cycle-1-both → cycle-1-left → cycle-1-empty | 同じ保持側に新たに 2 席を順に作り、0 を閉じて 1 の生存を確認し、1 も閉じる |
-| cycle-2-first → cycle-2-both → cycle-2-left → cycle-2-empty | さらに新しい 2 席を順に作り、1 を閉じて 0 の生存を確認し、0 も閉じる |
+| control-output | 新しい出力中対照を実行。証拠・終了・残留と通常側の前後一致を照合し投稿 |
+| control-blocked | 出力中の照合後、入力詰まりの対照を別の配置・保持側で実行。同様に投稿し、両対照の記録確認を監査席に依頼 |
+| confirm | **両対照の初回記録への監査席の確認投稿後のみ**。実施席が確認済みの出力中と入力詰まりの run ID を半角空白で区切り 1 行で入力。ドライバー起動なし。A の cycles-<SHA>.reviewed に SHA、両方の Attempt・run・判定・ログとドライバーのハッシュを固定。投稿 URL と印の照合結果を記録 |
+| main-output | 確認印照合後、出力中の対照が fail なら省略。それ以外は新規本測定、記録を投稿 |
+| main-blocked | 出力中の記録または省略を確認後、入力詰まりも同じ規則で実施。集計と証拠を監査席へ提出 |
 
-初回増分と各席の増減を分け、特に 3 つの empty の件数と各回の差を記録する。増加が続けば残留調査の対象、一定なら一度だけ初期化した資源の可能性がある。**件数だけでは生成箇所や共用性を確定できない。** どちらでも本測定の同番号判定を変えない。初期化元と保有期間を特定できなければ共用とは扱わず、除外には別の事前決定が必要。対照の欠落・順序違い・別の保持側・生死の矛盾時は停止し、次の試験へ進まない。
+実測の 4 起動では毎回新しい Attempt を使い、**本体起動前**に観測用 bt 経由でその Attempt の ancestry を回収し、実体・親・所有者・生成時刻・コンソール・Job 外（false/null）を確認して外部 pwsh の PID だけを入力する。確認印の入力とは別。段階ごとの予約ファイルは上書き・削除しない。対照・本測定とも -Attempt 付きで index、条件ごとの both-5-output-paired または both-5-blocked-paired と -Stderr を回収する。実施席が A の原本を直接読まない。索引、試験プロセスと子の残留 0、通常側の PID・生成時刻の前後一致、一時タスク・補助ファイル削除を各回記録する。旧版と同じ停止条件を守る。
 
-**型情報**　PSS の採取フラグは従来の 4 | 16 | 32。Unknown は型確定失敗を表す。`unknown` をエントリの `flags`、型名バイト長 `typeBytes`、理由 `reason` ごとにまとめ、本測定では該当する番号をローカルで対応付け、対照では件数を記録する。型有効ビットがない場合は `no-type-flag` とし、長さは null、ポインターも読まない。有効な場合は型名ポインターなし、長さゼロ、上限超過、奇数長、型名未確定を区別する。キー名・値、オブジェクト名、ポインター値は記録しない。型不明を特定の種類や共用資源に読み替えない。
+**[監査必須 2 件への裁定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7917575389)**
 
-**回収後の集計**　同じ Attempt の観測用 bt から回収したドライバーの JSON 配列を `$events`、索引終了行の run を `$ids` とする。下は `rust/` から使う。生データは公開しない。
+- 4 役の消滅は追加除外の前提と最終判定の両方で同じ規則を使う。missing、PSS で確定した different-type、シェルで対象 PID が別と確定した different-process は元の役割が消滅。後二者は roleReuse として記録する。same-number-and-type、unknown、対象 PID 不明は消滅の証拠にならない。役割外候補にこの再利用規則を適用しない。
+- 閉鎖済みシェル・連番の子だけは、PID が同じでも生成時刻が元より後で、OS の生成時刻を再照合し、終了受領・子孫 0 がそろった場合に限り、元の消失と再利用を pidReuse に別記する。生存必須の対象、保持側の交代、終了証拠の矛盾は停止する。
+- 採取失敗時は必ず一旦停止。対照または本測定の出力中で、外部 PSS 採取不能（BT291_MISSING）または時間切れ（索引 timeout）であれば、観測用 bt から起動連鎖・索引・ログ・標準エラー分類を回収。BT291_DRIVER と BT291_CYCLE または BT291_MEASURE の実行元・run を照合。**自然終了、残留 0、通常側不変、証拠保全、矛盾なし**を実施席が確認して根拠を投稿し、監査席の当該記録への確認投稿を待つ。強制終了や状況不明、保持側交代、経路・証拠矛盾、残留、通常側への影響なら全体停止。製品側の失敗は不合格の根拠を保存し、採取不能に読み替えない。
+- 全条件が成立したときだけ、A の同じ起動経路で `external.ps1 -Run -Revision $rev -ReviewMissing $failedStage` を実行する。$failedStage は control-output、control-blocked、main-output のいずれか。実施席が監査席の Issue #291 確認コメントの数字 ID、次に `<run> natural-exit zero-survivors normal-unchanged evidence-intact no-conflict` を入力する。run は当該対照または最後に開始した本測定の ID。監査内容と実機の安全確認は実施席が照合し、スクリプトは投稿を自動検証しない。missing.reviewed に監査投稿 ID・SHA・段階・Attempt・run と 4 ファイルのハッシュを保存し、先へ進む時に再照合する。旧ログを改変せず、失敗段階を再実行しない。
+- この確認を受けた対照は欠測・追加除外 0 件として本測定へ残す。両対照をそろえた後の監査投稿と confirm は別途必須。本測定の出力中の採取失敗も同じ安全条件で未測定のまま入力詰まりへ進む。入力詰まりでの失敗は記録して終了する。
+
+**対照**　[専用ドライバー](comparison.rs)は固定入口から条件ごとに新しい保持側を 1 つ起動し、[10 サイクル](handle_control.rs)を実行する。席を作り直しても保持側の PID・生成時刻は変えない。各回 5 点の BT291_CONTROL を採取する。
+
+| 点 | 状態 |
+|---|---|
+| B | 作成前、0 席 |
+| F | 対象席だけ。実際の入力・出力・シェル・専用 Job の 4 役を採取 |
+| P | 別席を追加し 2 席。対象の連番前進、入力詰まりは書き込み 250 ms 以上を記録 |
+| A | 対象を先に終了し、別席だけが生存。P と A で各 3 点の連番前進を確認 |
+| E | 別席も閉じた後、0 席。ここで累積を判定 |
+
+各席の終了時に子孫消失、EOF、tail、writing_ms=0、gaps=0、元の 10 秒以内の仮想コンソール復帰を確認する。閉鎖直後の一時的なハンドルを拾わないため、対照の A・E と本測定の after は終了確認後に **1 秒待って**標本を採る。10 秒の期限を延ばさない。旧試行と待ち方が違うことを投稿に明記する。各回の時刻・生存席・起動番号・プロセス識別・負荷・終了所要時間・役割・型変化・全種類別件数を残す。PSS 採取フラグは 4 | 16 | 32 のまま。型情報が無効なら長さは null でポインターを読まない。番号は同一保持側のローカル照合だけに使い、キー名・値やオブジェクト名・メモリーは採取しない。
+
+**集計**　[cycles.ps1](cycles.ps1) により各点の番号集合を同じ記号で表す。R は当回の 4 役。D = ((F − B) ∩ P) − R。S₀ は空、Sᵢ = (Sᵢ₋₁ ∩ B ∩ F ∩ P ∩ A ∩ E) ∪ (D ∩ A ∩ E)。毎回 |D|、|D ∩ A|、追加・消失・継続、C = |Sᵢ|、H = |E|、Sᵢ の種類別件数と Unknown 件数 U、前回差と初期総数差を記録。種類変化では番号を消さない。消失後の再利用や 4 役への転用を同一資源と断定しない。 件数が横ばいでも同じ回で追加と消失があれば、turnover として当該回と両件数を別記する。
+
+- 3〜10 回目の 8 差で、C が一度も減らず C₁₀−C₂ ≥ 4 なら fail（蓄積による製品不合格）。補足の Unknown 蓄積にも同じ線を U に適用する。当該条件の本測定を省略し、他方は独立に続ける。
+- 2〜10 回目で C・H・累積候補の種類別件数が全て差 0 の場合だけ bounded。1 件の揺れも許容しない。
+- 減らずに +1〜3、増減混在、減少のみ、種類別の変動などは intermediate。C 横ばいで H の全差 ≥ 0 かつ合計 +4 以上は「候補の定義の外で増えている」として要調査。総数だけでは製品の漏れと断定しない。
+- 対照の標本欠落は missing。0 件で補わない。intermediate・missing でも本測定は行う。追加除外は不可で、従来の残存 0 の判定を残す。実行失敗・識別矛盾・タイムアウト・残留時の安全停止は解除しない。
+
+**本測定との対応**　席ごとは参考記録。領域ごとの候補を first→before→after の種類列で対照の初回 F→P→A と照合。bounded のときだけ、初回 A から E に残り、以後全 E の S で同じ種類・件数を維持した分を上限に、件数まで 1 対 1 に対応する分を有界な保持側資源として除外できる。別 run 間で番号を比較しない。型が判明して席に帰属する資源は除外禁止。型の表示だけで除外しない。
+
+Unknown は今回だけ 22:10 の例外。作成時から Unknown のまま残り、PSS の flags・typeBytes・取得不能理由も対照と本測定の各点で一致し、4 役消滅を確認できた分だけ。根拠不足、別型から Unknown への変化、理由違いは除外しない。4 役は上記の裁定で消滅と再利用を区別する。各候補の除外根拠を表とともに投稿。除外後 1 件でも残れば未測定。0 件でも 4 役の消滅・末尾読み切り・別席への影響なし等の従来要件を個別照合する。実証された製品側の不合格は維持する。決着しないマスは未測定で閉じ、H01〜H16 と構成確定へ進む。
+
+観測用 bt から同じ条件で回収した対照と本測定のイベント配列をそれぞれ $events、$main、条件を $mode（output または blocked）とする。対照の集計は初回記録時に行い、本測定の照合は該当時のみ行う。
 
 ```powershell
 . .\spikes\291\seat-evidence.ps1
-$control = @($events | Where-Object event -eq BT291_CONTROL | ForEach-Object data)
-Assert-HandleControl $control $ids.seat $ids.area
-$control | Select-Object run,phase,keyCount,unknownCount
-$area = @($events | Where-Object { $_.event -eq 'BT291_SEAT' -and $_.data.run -eq $ids.area } | ForEach-Object data)
-$summary = Measure-SeatCandidates $area
-$summary | ConvertTo-Json -Depth 10
+$rows = @($events | Where-Object event -eq BT291_CONTROL | ForEach-Object data)
+$control = Measure-CycleControl $rows $mode
+$control | ConvertTo-Json -Depth 12
+# 本測定後のみ
+$area = @($main | Where-Object { $_.event -eq 'BT291_SEAT' -and !$_.data.by_seat } | ForEach-Object data)
+Compare-CycleCandidates $control $area $mode | ConvertTo-Json -Depth 12
 ```
-
-`roleChanges` に 4 役の種類変化、`types` にそれ以外で同番号が残った候補の各時点の型・変化・型不明理由を別記する。`unmeasuredByNumber=true` なら種類変化の有無にかかわらず未測定。false でも他の条件を必ず照合する。
 
 ## 試験対象を分ける
 

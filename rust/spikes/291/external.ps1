@@ -3,6 +3,10 @@
 [CmdletBinding()]
 param(
     [switch]$Run,
+    [ValidateSet('control-output','control-blocked','confirm','main-output','main-blocked')]
+    [string]$FinalStage,
+    [ValidateSet('control-output','control-blocked','main-output')]
+    [string]$ReviewMissing,
     [switch]$All,
     [ValidatePattern('\A[a-f0-9]{40}\z')][string]$Revision,
     [ValidateNotNullOrEmpty()][string]$Retry,
@@ -11,6 +15,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ($ReviewMissing -and ($FinalStage -or $All -or $Retry)) { throw 'Review only' }
+if ($FinalStage) {
+    if ($All -or $Retry) { throw 'Choose one final stage only' }
+    $mode = $FinalStage.Split('-')[-1]
+    if ($mode -ne 'confirm') { $Retry = "both-5-$mode-paired" }
+}
 if ($All -and $Retry) { throw 'Choose either -All or -Retry' }
 $plan = foreach ($layout in 'seat','area') {
     $routes = if ($All -or $Retry) { 'console','job','inside' } else { 'console','job' }
@@ -56,6 +66,7 @@ function New-EvidenceDirectory($BasePath, $Sha, $RetryCell) {
 
 . "$PSScriptRoot\direct-driver.ps1"
 . "$PSScriptRoot\seat-evidence.ps1"
+. "$PSScriptRoot\final-stage.ps1"
 
 function Read-RouteEvidence($log, $cell) {
     $events = @{}
@@ -127,17 +138,13 @@ function Read-PairedEvidence($log, $item) {
         default { throw 'Unknown paired test' }
     }
     $events = @{seat=@(); area=@()}
-    $controls = @()
     $layout = $null
     foreach ($line in [IO.File]::ReadLines($log)) {
         if ($line -notmatch '\b(BT291(?:_TRACE|_SEAT|_CONTROL|_SAVE|_RESTART|_RESTORE)?) (\{.*\})$') { continue }
         $key = $Matches[1]
         $row = $Matches[2] | ConvertFrom-Json
         if ($key -eq 'BT291_CONTROL') {
-            if ($item -notlike '5-*' -or $layout -ne 'area' -or $events.area.Count -ne 4) {
-                throw 'Unexpected control'
-            }
-            $controls += $row
+            throw 'Control outside the dedicated stage'
         } elseif ($key -eq 'BT291_TRACE') {
             $run = ([guid]$row.sample.run).ToString()
             if (!$layout) {
@@ -172,7 +179,6 @@ function Read-PairedEvidence($log, $item) {
         }
         if (($values -join ',') -ne $expected) { throw "Incomplete $item evidence" }
     }
-    if ($item -like '5-*') { Assert-HandleControl $controls $ids.seat $ids.area }
     return $ids
 }
 
@@ -186,6 +192,7 @@ function Invoke-TestDriver($log, $artifact, $arguments, $entry) {
         $stdout = [IO.File]::OpenWrite($log)
         $stderr = [IO.File]::OpenWrite("$log.err")
         $proc = [Diagnostics.Process]::Start($info)
+        $entry.driver = @{pid=$proc.Id; created=$proc.StartTime.ToFileTimeUtc()}
         $copy = [Threading.Tasks.Task[]]@(
             $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
             $proc.StandardError.BaseStream.CopyToAsync($stderr)
@@ -224,7 +231,11 @@ function Invoke-DriverCell($cell, $artifact, $argsForTest, $evidence, $Revision,
         $entry.failure = 'evidence'
         # OpenWrite holds an exclusive handle until Invoke-TestDriver returns.
         Assert-DriverEvidence $log $driverPid
-        if ($cell.layout -eq 'both') {
+        if ($env:BT291_CYCLE) {
+            $control = Read-CycleLog $log $env:BT291_CYCLE
+            $entry.run = $control.run
+            $ids = @($entry.run)
+        } elseif ($cell.layout -eq 'both') {
             $entry.run = Read-PairedEvidence $log $cell.route
             $ids = $entry.run.Values
         } else {
@@ -267,7 +278,20 @@ if ($LASTEXITCODE -or $changes) { throw 'Need a clean checkout' }
 if ((node.exe --version) -notmatch '^v22\.') { throw 'Need Node.js 22' }
 
 # A second invocation must not overwrite observations or silently retry a cell.
-$evidence = New-EvidenceDirectory $base $Revision $Retry
+if ($ReviewMissing) {
+    $null = Get-FinalRecord $base $Revision $ReviewMissing -Review
+    return
+}
+if ($FinalStage -eq 'confirm') {
+    Confirm-CycleReview $base $Revision
+    return
+}
+if ($FinalStage) {
+    $evidence = New-FinalAttempt $base $Revision $FinalStage
+} else {
+    if ($All -or $Retry -like 'both-5-*') { throw 'Use -FinalStage for item 5' }
+    $evidence = New-EvidenceDirectory $base $Revision $Retry
+}
 $out = $evidence.path
 Write-Host "Evidence attempt: $($evidence.attempt)"
 $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path "$base\t-$([guid]::NewGuid().ToString('N').Substring(0,8))").FullName
@@ -282,7 +306,10 @@ if ((Read-Host 'Recover ancestry via observer and enter the verified PowerShell 
 $artifact = Build-DirectDriver $out
 $seen = @{}
 foreach ($cell in $plan) {
-    if ($cell.layout -eq 'both') {
+    if ($FinalStage -like 'control-*') {
+        $env:BT291_CYCLE = $mode
+        $argsForTest = @('comparison::comparison_final_cycles','--exact','--ignored','--nocapture')
+    } elseif ($cell.layout -eq 'both') {
         $env:BT291_LAYOUT = $env:BT291_ROUTE = $env:BT291_END = $null
         $argsForTest = @(('comparison::' + $paired[$cell.route]),'--exact','--nocapture')
     } else {

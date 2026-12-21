@@ -1,6 +1,6 @@
 # External, read-only sampler called synchronously by the Windows lab driver.
 # No config, key, command line, executable path or unfiltered process list leaves here.
-param([ValidatePattern('\A(?:base|first|before|after|cold|warm-(?:first|both|empty)|cycle-[12]-(?:first|both|left|empty))\z')][string]$Phase)
+param([ValidatePattern('\A(?:base|first|before|after|cycle-(?:[1-9]|10)-[BFPAE])\z')][string]$Phase)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $dir = $PWD.Path
@@ -12,10 +12,19 @@ if ($run -ne $plan.run -or !$identity.process.pid) { throw 'Wrong trial' }
 
 . "$PSScriptRoot\seat-handles.ps1"
 
-function Get-Identity($Expected) {
+$reused = [Collections.Generic.List[object]]::new()
+function Get-Identity($Expected, [bool]$Closed=$false) {
     try { $p = [Diagnostics.Process]::GetProcessById($Expected.pid) }
     catch [ArgumentException] { return $null }
-    if ($p.StartTime.ToFileTimeUtc() -ne $Expected.created) { throw 'Recycled PID' }
+    $created = $p.StartTime.ToFileTimeUtc()
+    if ($Closed -and $Expected.created -gt 0 -and $created -gt $Expected.created) {
+        $actual = Get-CimInstance Win32_Process -Filter "ProcessId=$($Expected.pid)"
+        if (!$actual -or $actual.CreationDate.ToFileTimeUtc() -le $Expected.created -or
+            [math]::Abs($actual.CreationDate.ToFileTimeUtc()-$created) -gt 10) { throw 'PID reuse not corroborated' }
+        $reused.Add([ordered]@{pid=$Expected.pid; original=$Expected.created; replacement=$created})
+        return $null
+    }
+    if ($created -ne $Expected.created) { throw 'Recycled PID' }
     return $p
 }
 
@@ -31,7 +40,8 @@ $sample = [ordered]@{run=$run; phase=$Phase; by_seat=$plan.by_seat; holder=$targ
 $holder = Get-Identity $target
 if ($holder) {
     if (!$holder.Path.StartsWith($install,[StringComparison]::OrdinalIgnoreCase)) { throw 'Wrong holder' }
-    $entries = [SeatSnapshot]::Read($holder.Handle)
+    try { $entries = [SeatSnapshot]::Read($holder.Handle) }
+    catch [ComponentModel.Win32Exception] { exit 73 }
     $sample.unknown = @(Get-UnknownGroups $entries)
     $sample.handles = @($entries | ForEach-Object Number)
     # Keep the parallel type vector local to the observations. No object names.
@@ -50,23 +60,24 @@ if ($Phase -notin 'base','first','before','after') {
         $point.holder.created -ne $target.created -or
         (Get-Content -Raw -LiteralPath "$dir\handle-control") -cne $run) { throw 'Wrong control' }
     $sample.seats = @(foreach ($seat in $point.seats) {
-        $shell = Get-Identity $seat.shell
-        $child = Get-Identity $seat.counter
+        $closed = $seat.eof -eq $true -and $Phase -match '-[AE]$'
+        $shell = Get-Identity $seat.shell $closed
+        $child = Get-Identity $seat.counter $closed
         if (($null -ne $shell) -ne ($null -ne $child) -or $seat.eof -ne ($null -eq $shell)) {
             throw 'Control seat state mismatch'
         }
-        [ordered]@{birth=$seat.birth; shell=$seat.shell; counter=$seat.counter
-            alive=($null -ne $shell); seq=$seat.seq; gaps=$seat.gaps}
+        if (!$shell -and (@(Get-Children $seat.shell.pid).Count -or @(Get-Children $seat.counter.pid).Count)) {
+            throw 'Control descendants remain'
+        }
+        $seat | Add-Member -NotePropertyName alive -NotePropertyValue ($null -ne $shell) -PassThru
     })
-    $sample.keyCount = @($entries | Where-Object Kind -eq 'Key').Count
-    $sample.unknownCount = @($entries | Where-Object Kind -eq 'Unknown').Count
-    # Controls are counts, never additional candidate sets for the measured run.
-    $sample.Remove('handles')
-    $sample.Remove('kinds')
-    $sample.Remove('processTargets')
-    foreach ($group in $sample.unknown) {
-        $group.count = $group.numbers.Count
-        $group.Remove('numbers')
+    $sample.mode = $point.mode
+    $sample.progress = $point.progress
+    $sample.closedMs = $point.closedMs
+    $sample.owner = $point.owner
+    if ($sample.owner) {
+        $stage = if ($Phase -match '-[AE]$') { 'after' } else { 'before' }
+        $sample.roleReview = Get-SeatHandleReview $sample.owner $stage $entries
     }
 } elseif ($Phase -ne 'base') {
     $owner = Get-Content -LiteralPath "$dir\seat-owner.json" -Raw | ConvertFrom-Json
@@ -82,8 +93,9 @@ if ($Phase -in 'before','after') {
     if ($first.birth -cne $owner.birth -or $first.shell.pid -ne $owner.shell.pid -or
         $first.shell.created -ne $owner.shell.created) { throw 'Wrong seat identity' }
     $sample.closedSeat = $first.birth
-    $sample.shellAlive = $null -ne (Get-Identity $first.shell)
-    $sample.counterAlive = $null -ne (Get-Identity $first.counter)
+    $sample.writingMs = $first.writing_ms
+    $sample.shellAlive = $null -ne (Get-Identity $first.shell ($Phase -eq 'after'))
+    $sample.counterAlive = $null -ne (Get-Identity $first.counter ($Phase -eq 'after'))
     $sample.children = @(Get-Children $first.shell.pid)
     $sample.grandchildren = @(Get-Children $first.counter.pid)
     if ($Phase -eq 'after') {
@@ -107,5 +119,9 @@ if ($Phase -in 'before','after') {
         }
     })
 }
+if ($reused.Count -and $Phase -eq 'after' -and
+    (!$sample.receipt.eof -or $sample.children.Count -or $sample.grandchildren.Count -or
+     $sample.shellAlive -or $sample.counterAlive)) { throw 'Unverified PID reuse' }
+$sample.pidReuse = $reused.ToArray()
 $sample.at = Get-Date -Format o
 $sample | ConvertTo-Json -Compress -Depth 12 -WarningAction Stop

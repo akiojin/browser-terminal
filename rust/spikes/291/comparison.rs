@@ -418,6 +418,9 @@ fn external_sample(lab: &Lab, phase: &str) {
         .current_dir(&lab.dir)
         .output()
         .unwrap();
+    if output.status.code() == Some(73) {
+        println!("BT291_MISSING {}", json!({"run":lab.run,"phase":phase,"cause":"pss"}));
+    }
     assert!(output.status.success(), "external sample failed: {phase}");
     let row: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(row["run"], lab.run);
@@ -438,6 +441,7 @@ fn close_one(blocked: bool) {
             && std::env::var("BT291_DISPOSABLE").as_deref() == Ok("yes");
         #[cfg(windows)]
         if observe {
+            println!("BT291_MEASURE {}", json!({"run":lab.run,"by_seat":by_seat,"blocked":blocked}));
             fs::write(lab.dir.join("external-observation"), []).unwrap();
         }
         let mut host = lab.launch();
@@ -509,6 +513,7 @@ fn close_one(blocked: bool) {
         );
         #[cfg(windows)]
         if observe {
+            std::thread::sleep(Duration::from_secs(1));
             external_sample(&lab, "after");
         }
         lab.world.pick("quit");
@@ -517,28 +522,30 @@ fn close_one(blocked: bool) {
             stopped(&before)
         });
     }
-    #[cfg(windows)]
-    if external_windows_trial() {
-        handle_control();
-    }
 }
 
-// Use a fresh installation and run ID. Never warm up the measured holder.
 #[cfg(windows)]
-fn handle_control() {
+#[test]
+#[ignore = "Windows final control only"]
+fn comparison_final_cycles() {
+    assert!(external_windows_trial());
+    check_driver();
+    let mode = std::env::var("BT291_CYCLE").unwrap();
+    assert!(matches!(mode.as_str(), "output" | "blocked"));
     let lab = Lab::new(false, 2, "host");
     fs::write(lab.dir.join("handle-control"), &lab.run).unwrap();
+    fs::write(lab.dir.join("cycle-mode"), &mode).unwrap();
+    println!("BT291_CYCLE {}", json!({"run":lab.run,"mode":mode}));
     let mut host = lab.launch();
-    for phase in [
-        "cold", "warm-first", "warm-both", "warm-empty",
-        "cycle-1-first", "cycle-1-both", "cycle-1-left", "cycle-1-empty",
-        "cycle-2-first", "cycle-2-both", "cycle-2-left", "cycle-2-empty",
-    ] {
-        wait_for(phase, Duration::from_secs(45), || {
-            lab.dir.join(format!("waiting-{phase}")).is_file()
-        });
-        external_sample(&lab, phase);
-        fs::write(lab.dir.join(format!("continue-{phase}")), []).unwrap();
+    for cycle in 1..=10 {
+        for label in ["B", "F", "P", "A", "E"] {
+            let phase = format!("cycle-{cycle}-{label}");
+            wait_for(&phase, Duration::from_secs(45), || {
+                lab.dir.join(format!("waiting-{phase}")).is_file()
+            });
+            external_sample(&lab, &phase);
+            fs::write(lab.dir.join(format!("continue-{phase}")), []).unwrap();
+        }
     }
     let holder = identity(&lab.read("ready-0.json").unwrap()["process"]);
     lab.world.pick("quit");

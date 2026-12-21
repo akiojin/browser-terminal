@@ -411,6 +411,8 @@ fn stream(s: &mut os::Link, peer: u32, dir: &Path, plan: &Plan, seats: &[Seat]) 
 }
 
 pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Result<()> {
+    #[cfg(windows)]
+    let control_start = Instant::now();
     let intent: Value = read(&dir.join(format!("intent-{i}.json")))?;
     let digest = hash(&env::current_exe()?)?;
     require(
@@ -473,7 +475,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
         && dir.join("handle-control").is_file();
     #[cfg(windows)]
     if control {
-        handle_control::checkpoint(dir, plan.run, "cold", &[])?;
+        handle_control::checkpoint(dir, plan.run, "cycle-1-B", &[], &[])?;
     }
     let seats = (0..n)
         .map(|j| {
@@ -497,7 +499,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
                 }
                 checkpoint("first")?;
                 if control {
-                    handle_control::checkpoint(dir, plan.run, "warm-first", std::slice::from_ref(&seat))?;
+                    handle_control::checkpoint(dir, plan.run, "cycle-1-F", std::slice::from_ref(&seat), &[])?;
                 }
             }
             Ok(seat)
@@ -533,7 +535,7 @@ pub(super) fn run(dir: &Path, i: usize, plan: &Plan, mut ready: Value) -> io::Re
     let mut preflight = i == 0 && dir.join("preflight").is_file();
     #[cfg(windows)]
     let control_result = if control {
-        handle_control::run(dir, operation, &seats)
+        handle_control::run(dir, operation, &seats, control_start)
     } else {
         Ok(())
     };
