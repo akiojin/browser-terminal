@@ -68,6 +68,21 @@ Assert-Throws { Measure-CycleControl $flat blocked }
 $changed = @(New-CycleFixture output (@(1)*10))
 $changed[49].kinds[1] = 'Key'
 Assert-Result ((Measure-CycleControl $changed output).status -eq 'intermediate') 'Changed type'
+$swap = @(New-CycleFixture output (@(1)*10))
+# The previous number disappears at the third B. A different Unknown appears at F.
+foreach ($r in $swap[10..49]) {
+    if ($r.phase -eq 'cycle-3-B') {
+        $r.handles = @(100,150)
+        $r.kinds = @('File','File')
+        $r.unknown = @()
+    } else {
+        $r.handles[1] = 151
+        $r.unknown[0].numbers = @(151)
+    }
+}
+$turned = Measure-CycleControl $swap output
+Assert-Result ($turned.status -eq 'bounded' -and $turned.points[2].turnover -and
+    $turned.points[2].lost -eq 1 -and $turned.points[2].added -eq 1) 'Flat with turnover'
 $outside = @(New-CycleFixture output (@(1)*10))
 foreach ($n in 3..10) {
     $e = $outside[$n*5-1]

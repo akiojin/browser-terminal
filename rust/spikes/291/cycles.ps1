@@ -125,7 +125,7 @@ function Measure-CycleControl($Rows,[ValidateSet('output','blocked')]$Mode) {
             $pattern
         })
         $types = @(foreach ($id in $stock) { Get-CycleType $e $id })
-        [pscustomobject]@{cycle=$n; candidates=$new.Count; after=$left.Count; added=$added.Count; lost=$lost
+        [pscustomobject]@{cycle=$n; turnover=($lost -gt 0 -and $added.Count -gt 0); candidates=$new.Count; after=$left.Count; added=$added.Count; lost=$lost
             kept=$kept.Count; C=$stock.Count; H=$e.handles.Count; U=@($types -like 'Unknown:*').Count
             deltaC=($added.Count-$lost); deltaH=($e.handles.Count-$lastH)
             types=$types; reusedRoles=@($stock | Where-Object { $_ -in $roles }).Count; patterns=$patterns; initialDelta=($e.handles.Count-$Rows[0].handles.Count)
