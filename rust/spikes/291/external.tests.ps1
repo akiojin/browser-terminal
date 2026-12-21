@@ -35,14 +35,35 @@ foreach ($bad in @(@{Retry='..\bad'},@{All=$true;Retry='both-5-output-paired'}))
     try { $null = & $path @bad } catch { $rejected = $true }
     if (!$rejected) { throw 'Invalid retry accepted' }
 }
-$info = New-DriverStartInfo 'unused' @('test')
-if ($info.Environment['BT291_EXTERNAL'] -ne 'yes' -or $info.Environment['BT291_DISPOSABLE'] -ne 'yes') {
-    throw 'Missing external observation settings'
-}
 $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
 $sha = 'a' * 40
 $marker = Join-Path $root "pilot-$sha.reviewed"
 try {
+    $deps = New-Item -ItemType Directory -Path "$root\debug\deps"
+    $exe = New-Item -ItemType File -Path "$deps\update_e2e-fixture.exe"
+    $json = @{reason='compiler-artifact';target=@{name='update_e2e';kind=@('test')};profile=@{test=$true};executable=$exe.FullName} |
+        ConvertTo-Json -Compress
+    $artifact = Resolve-DriverArtifact @('{"reason":"build-finished"}',$json) $root
+    $artifact | Add-Member -NotePropertyMembers @{cargo='cargo.exe';rustc='rustc.exe'}
+    $info = New-DriverStartInfo $artifact @('test','--exact')
+    if ($info.FileName -ne $exe.FullName -or ($info.ArgumentList -join ' ') -ne 'test --exact' -or
+        $info.Environment['BT291_PARENT'] -ne "$PID" -or $info.Environment['BT291_EXTERNAL'] -ne 'yes' -or
+        $info.Environment['BT291_DISPOSABLE'] -ne 'yes') { throw 'Wrong direct invocation' }
+    foreach ($bad in @(@($json,$json),@($json.Replace('update_e2e','unrelated')))) {
+        $blocked = $false
+        try { $null = Resolve-DriverArtifact $bad $root } catch { $blocked = $true }
+        if (!$blocked) { throw 'Ambiguous or missing artifact accepted' }
+    }
+    $context = @{parent=$PID;process=@{pid=45;created=1};ambient=@{in_job=$false;limit_flags=$null}}
+    $line = "BT291_DRIVER $($context | ConvertTo-Json -Compress)"
+    $line | Set-Content "$root\driver.log"
+    Assert-DriverEvidence "$root\driver.log" 45
+    foreach ($bad in @('',$line.Replace('false','true'),"$line`n$line")) {
+        $bad | Set-Content "$root\driver.log"
+        $blocked = $false
+        try { Assert-DriverEvidence "$root\driver.log" 45 } catch { $blocked = $true }
+        if (!$blocked) { throw 'Bad driver evidence accepted' }
+    }
     $batch = New-EvidenceDirectory $root $sha ''
     $blocked = $false
     try { $null = New-EvidenceDirectory $root $sha 'both-5-output-paired' } catch { $blocked = $true }
@@ -52,6 +73,7 @@ try {
     $two = New-EvidenceDirectory $root $sha 'both-5-output-paired'
     if ($one.path -eq $two.path -or $one.path -ne "$($batch.path)-retry-$($one.attempt)") { throw 'Retry collision' }
 } finally {
+    Remove-Item -LiteralPath "$root\driver.log","$root\debug\deps\update_e2e-fixture.exe","$root\debug\deps" -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $root -Directory | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
     Remove-Item -LiteralPath $root
@@ -76,6 +98,7 @@ try {
         $result.initial.console = $true
         $result.initial.ambient = @{in_job=$job; limit_flags=if ($job) {8192}}
         $result.successor = @{via=if ($update) {'updater-relay'} else {'driver-console'}; test_job=if ($job) {$false}}
+        $result.successor.ambient = @{in_job=$false;limit_flags=$null}
         $result.phase = if ($update) {'handover'} elseif ($inside) {'quiescing'} else {'serving'}
         $result.continued = $result.away_samples = 2
         $count = if ($start.by_seat) { 4 } else { 2 }
@@ -117,6 +140,7 @@ try {
             if ($item -eq '2+3') {
                 "BT291 $($data | ConvertTo-Json -Compress)"
             } elseif ($item -eq '4b') {
+                "BT291_RESTORE $(@{run=$id;context=$context} | ConvertTo-Json -Depth 5 -Compress)"
                 "BT291_RESTART $($data | ConvertTo-Json -Compress)"
                 "BT291_SAVE $($data | ConvertTo-Json -Compress)"
             } else {

@@ -31,7 +31,38 @@ H01〜H16 は本人の操作と外部窓の記録を実施席が照合する。H
 
 **改訂の事前監査を受けるまで実測しない。** 最初は `seat / console / update` だけを実行し、スクリプトが入力待ちで止まる。本人と実施席が A のログオンと使い捨て領域、親子関係・Job・制限・コンソール、記録用紙全欄、残留 0、通常側の PID・生成時刻の前後一致を確認する。経路が成立しなければ未測定のまま止める。操作成立後の不合格は残す。実施席の観測用 bt からの記録回収まで成立したときだけ、本人が表示された試行 ID を同じ外部窓に入力して続きを許可する。実証済みのマスを重複計上しない。
 
-初回本体は `console=true` を確認する。外部 CLI と席内では `ambient.in_job=false`、`limit_flags=null`、`test_job=null` を期待する。外部 Job では初回だけ専用 Job 内（`in_job=true`、`limit_flags=8192`、`test_job=true`）、後継は `test_job=false`。初回の外部 CLI で 8192 が出る、所属を照会できない、外側の Job が別にある等の場合、続きを許可せず #291 で扱う。
+### [初回停止の監査](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7898581370) 後の共通条件
+
+旧 SHA `8dddef8` の試行は外部 CLI の初回が Job 内だったため未測定。合格 0・不合格 0・未測定 44。旧証拠・確認印を保存し、旧版の再試行や旧チェックリストの関数を使わない。監査後に A・B・実施席の作業コピーを同一の新 SHA にそろえる。旧試行や観測用コピーの稼働中に配置を入れ替えない。既存領域の初期化や上書きは禁止。
+
+一括・個別・H01〜16 共通で [direct-driver.ps1](direct-driver.ps1) を使う。Windows で Cargo が試験プロセスに付ける Job を避けるため、Cargo はビルド専用。`--no-run --message-format=json` の update_e2e 試験成果物を当該 build の debug/deps 内の 1 件に限定し、起動直前に SHA-256 を再照合する。外部 pwsh から直接 exe に試験名、`--exact`、操作待ちだけ `--ignored`、`--nocapture` を渡す。作業場所は rust、製品のパスと manifest はビルド時に埋め込む。実行時には同じ PATH、MSVC、Node 22、Cargo・rustc の絶対パスを使う。入口の cargo build とスタブの rustc はドライバーの子。ビルド用の窓は閉じ、実行には Win+R から新しい x64 pwsh を使う。
+
+`ancestry` 先頭の pwsh と各ログの `BT291_DRIVER` で PID・生成時刻・親・console・ambient を照合。ドライバーの親はその pwsh。両者とも Job 外が必須。所属不明・Job 内ならその呼び出しで対象を起動せず停止。GUI の実起動は本人またはログインによるため、準備時と再接続時の両方で確認する。Job 外は `ambient.in_job=false, limit_flags=null`。本体固有の Job、保持側、席内要求元を混同しない。
+
+| 対象（両構成） | 初回本体 | 後継本体 |
+|---|---|---|
+| 1 外部 CLI 6・席内 6 | Job 外、console=true、test_job=null | 更新・再起動とも Job 外、test_job=null |
+| 1 外部 Job 6 | 専用 Job 内のみ、true/8192、console=true、test_job=true | Job 外、test_job=false |
+| 1 Explorer 6・ログイン 6 | Job 外、console=false、test_job=null | 更新・引数なし再起動とも Job 外、test_job=null |
+| 2 連続更新 2・3 再取得 2 | Job 外 | 再起動と各交代後すべて Job 外 |
+| 4a 窓閉鎖 2・5 出力中／入力詰まり 4 | Job 外 | なし |
+| 4b 最終保存中 2・6 別ログオン 2 | Job 外 | 復元時（BT291_RESTORE）・再接続時とも Job 外。B は開く操作だけ |
+
+BT291_ROUTE、各 BT291_TRACE の host、4b の復元記録で確認する。初回外部 CLI の 8192 は許容しない。欠落・不一致時に推測で補わない。
+
+### 観測経路の事前確認
+
+初回後、実施席で再現した停止点は `access:metadata`。観測用設定の Get-Acl がアクセス拒否。別途ループバック待受は確認したが、スクリプト内の待受照合・形式検査・認証付き /version は未到達。拒否だけから SID の入力誤りや設定置換を断定しない。
+
+1. A が試験用コピーの実体・PID・生成時刻・ポートを照合し、A の rust で次を実行する。通常側本人が通常側で確認した SID を手元だけで入力。A 側の既定配置、所有者 A、継承なし、A の FullControl と本人の Read＋Synchronize の 2 件だけ、待受と同一セッションのコピーを検査する。設定内容は読まず、通信も権限変更もしない。
+
+```powershell
+pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -OwnerCheck -ObserverPid <PID> -Port <番号>
+```
+
+2. 実施席が**指定された通常側本人のアカウント**で下記の通常確認を行う。A の確認だけで続行しない。入力先・アカウントの取り違えを正す。ACL が一致しない、または一致しても拒否される場合は停止し、旧証拠を保護する。既存 ACL の変更、昇格、親フォルダー・証拠への権限追加、秘密の転記は禁止。新規の観測用コピーを用意する場合も旧コピーの停止と回収確認後に既定の 2 者だけで作成し、起動前後の ACL を再確認する。
+3. 固定の失敗段階だけを記録する。`location` は配置・ポート、`access:*` は設定へのアクセス・本人・所有者・ACL・再確認、`listener*` は待受・コピー、`config:format` は 7 行の形式、`version` は認証付き /version と PID、`record` は記録回収。エラー本文、SID、パス、設定値を転載しない。
+4. 一括・再試行とも起動前の入力待ちで、実施席が下記の `-Revision <SHA> -Record ancestry`（再試行は同じ `-Attempt` も指定）を観測用 bt 経由で取得する。本人が先頭の pwsh の PID を照合して入力する。回収不能なら中止。ここではまだ index はない。起動前に中止した場合も保存先を再利用しない。最初の 1 マス後は改めて index・ancestry・seat-console-update と標準エラー分類を照合し、本人が run を入力するまで先に進めない。
 
 ### A の外部 PowerShell で 28 マスを 1 回の起動で実行する
 
@@ -106,26 +137,28 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 ## 試験対象を分ける
 
 1. Windows 実機で試験専用のログオンと使い捨ての作業領域を用意する。通常利用中の bt のタブ、導入先、設定、既存のログイン登録には触れない。ログアウトが必要な操作は試験用のログオンだけで行う。別ログオンからの確認には試験用の第 2 のログオンを用意する。
-2. 対象コミットを別ディレクトリへ展開する。Rust と Node.js 22 を用意し、外部 PowerShell で `rust` に移る。以下は既存の比較用試験のコマンド。最終行は対照を含む一括実行であり、実証や 44 マスの個別実行には使わない。試験ごとに一時領域へ入口、スロット、設定、専用ポート、ローカル配布元を作る。通常版のインストーラー、既定設定での起動、実際の配布元への更新要求は使わない。
+2. 対象コミットを別ディレクトリへ展開する。Rust と Node.js 22 を用意し、外部 PowerShell で `rust` に移る。
 3. 先にビルドだけを行い、記録のコミットと照合する。対象プロセスの PID と生成時刻、実体が試験用コピーであることを確認できる状況でだけ終了操作を行う。試験対象以外を巻き込む可能性があればその操作は未測定として残す。
 
 ```powershell
 git rev-parse HEAD
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
-cargo test --locked --features supervisor-lab --test update_e2e comparison:: --no-run
-cargo test --locked --features supervisor-lab --test update_e2e comparison:: -- --test-threads=1 --nocapture
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\BT291\build"
+cargo test --locked --features supervisor-lab --test update_e2e --no-run
 ```
 
-第10段で [操作待ちの試験](operator_test.rs) を追加した。比較用のデバッグビルドと一時領域だけで使う。通常版、release、通常の自動試験からは手動条件を起動できない。実機での操作はまだ行っていない。
+第10段で [操作待ちの試験](operator_test.rs) を追加した。比較用のデバッグビルドと一時領域だけで使う。通常版、release、通常の自動試験からは手動条件を起動できない。改訂後の実測は未実施。
 
 ## 操作待ちと停止点
 
-手順は [第10段の監査基準の範囲ア](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7861525072) に対応する。各試行は本体抽出で 2 席。上記の分担に従い、項目 6 の B 側の操作を除き、A の外部 PowerShell から `rust/` で実行する。手動条件では毎回、試験専用のログオンであることを確認してから環境変数をこの PowerShell にだけ設定する。`seat` と `area` は別々に実行する。
+H01〜16 は各ログオンの新しい外部窓（Win+R から `pwsh -NoProfile`）で下記を読み込む。再ログイン後も同様。旧関数の定義と環境変数の手入力は不要。A は BT291A、B は BT291B。各操作の親・ドライバー・終了記録は当該ログオンの `BT291\manual-<SHA>-<固有ID>` に分けて保存し、本人の窓で照合する。異常終了や記録欠落はそこで停止する。
 
 ```powershell
-$env:BT291_DISPOSABLE = 'yes'
-$env:BT291_LAYOUT = 'seat'
+Set-Location -LiteralPath "$env:LOCALAPPDATA\BT291\src\rust"
+. .\spikes\291\manual.ps1 -Revision <SHA>
 ```
+
+例の seat は領域ごとなら area に、explorer はログインなら login に、update は本体終了なら kill、ツリー終了なら tree に置き換える。準備と実行で同じ組を使う。
 
 保持側は約 300 ms ごとに最新の標本を `watch-番号.json` に置き換える。保持側、シェル、連番の子の PID と生成時刻、起動番号、連番、飛びと重複の数を本体の外から読める。操作待ち中は外部の試験ドライバーが約 1 秒ごとに標本を表示する。操作待ちは 180 秒、保持側自体の制限は起動から 300 秒。時間切れ、対象の取り違え、待機中の試験中断は合格に数えない。両ログオンで先にビルドを済ませておく。
 
@@ -139,33 +172,21 @@ $env:BT291_LAYOUT = 'seat'
 | `BT291_ROUTE` | `console` 外部 CLI、`explorer` エクスプローラー、`login` ログイン、`job` 外部 Job、`inside` 別の bt の席内 |
 | `BT291_END` | `update` 通常交代、`kill` 本体だけ、`tree` 本体を根にしたツリー |
 
-```powershell
-$env:BT291_ROUTE = 'console'
-$env:BT291_END = 'update'
-```
-
-**外部 CLI、外部 Job、席内**では準備コマンドを省いて下記の「実行」へ進む。いずれも固定入口 `bt.exe` を使う。外部 Job では試験用 PowerShell を専用の Job に入れ、所属を確認してから起動を許す。Job を保持したまま最初の本体に終了操作を行う。Job 自体を閉じる既存試験とは別に記録する。
+**外部 CLI、外部 Job、席内**は external.ps1 だけで実行する。いずれも固定入口 `bt.exe` を使う。外部 Job では専用 Job に入れたラッパーが初回を起動する。
 
 **エクスプローラーとログイン**では、先に経路・終了方法を設定して以下を実行する。
 
 ```powershell
-cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::prepare_login_entry -- --exact --ignored --nocapture
+Invoke-Bt291Manual seat prepare explorer update
 ```
 
 1. `BT291_PREPARED` の試行 ID（`run`）、構成、経路、終了方法を控える。準備は当該ログオンの一時領域直下に `bt 更新 e2e-login-<run>` を作る。登録も起動も行わない。試行ごとに設定、ポート、トークン、起動計画を分ける。再ログイン後も一時領域が維持されることを確認する。
 2. エクスプローラーではその領域の `install\btw.exe` を人がダブルクリックする。ログイン登録は行わない。手順 4 へ進む。
 3. ログインでは試験用アカウントのレジストリエディターで、現在のユーザーの `Software\Microsoft\Windows\CurrentVersion\Run` に値名 `bt291-<run>` が存在しないことを確認する。新しい文字列値をその名前で作り、当該領域の `install\btw.exe` の絶対パスだけを二重引用符で囲んで登録する。引数は付けない。既存の値や通常の bt の登録には触れない。試験用ログオンだけでログアウトし、再ログインする。手動起動で補わない。**試験値の名前と内容を照合し、その 1 件だけを解除する。** 自動起動失敗、中断時も同じ照合と解除を行う。Run キーそのものは残す。
-4. 当該ログオンで外部 PowerShell を開き、同じビルドの `rust/` に移る。`CARGO_PROFILE_DEV_DEBUG`、`BT291_DISPOSABLE`、構成、経路、終了方法を先ほどと同じ値に設定し直す。下記で試行 ID を指定して「実行」へ進む。入口は起動から最大 180 秒だけ待つ。入口が起動しなかった場合や時間切れは未測定とし、同じ試行を使い回さない。
+4. 外部窓で同じ関数を読み込み、次を実行して準備時の run を入力する。入口は起動から最大 180 秒だけ待つ。未起動や時間切れは未測定とし、同じ試行を使い回さない。
 
 ```powershell
-[guid]$run = Read-Host 'BT291_PREPARED run'
-$env:BT291_RUN = $run.ToString()
-```
-
-**実行**　5 経路に共通のコマンドを使う。
-
-```powershell
-cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::routes_test::operator_route -- --exact --ignored --nocapture
+Invoke-Bt291Manual seat route explorer update
 ```
 
 - 引数なしの入口では、外部ドライバーが専用の配置、計画、ビルド、本体の PID・生成時刻・実体を照合する。待機中の本体が 30 秒以内に見つからなければ中止する。準備時の配布元は使わず、実行時に新しいループバック配布元を作る。入口は試行 ID と自身の識別情報が一致した場合にだけ、ポートと試験用の検証公開鍵を受け取る。URL の接続先は `127.0.0.1` に固定する。通常の設定やユーザーの環境変数を書き換えない。
@@ -194,7 +215,7 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison::oper
 ### 4a　人が窓を閉じる
 
 ```powershell
-cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::close_console -- --exact --ignored --nocapture
+Invoke-Bt291Manual seat window
 ```
 
 別コンソールで固定入口を起動する。`BT291_WINDOW` の入口 PID と本体を確認し、`close_now` の後で **試験用の窓だけ**を閉じる。観測者の窓や普段のターミナルを閉じない。窓を識別できない場合は実施しない。本体での窓閉鎖イベント、全終了要求、各保持側の終了理由と読取終了、全対象の消失を照合する。Ctrl+C やメニューの終了で代用しない。
@@ -207,9 +228,7 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison::oper
 
 ### 4b　最終保存中の本体消失
 
-```powershell
-cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::comparison_loss_during_final_save -- --exact --nocapture
-```
+一括の `both-4b-paired` で実行する。個別再試行も external.ps1 を使う。
 
 両構成を自動実行する。試験用の全終了要求を記録し、終了時のスナップショットを取る直前に先行するディスク処理を完了させる。[停止点](save_probe.rs) はその後の最終保存で一時 index を書き終え、現在の index を移動する前にある。保持側による要求の読取も遅らせる。外部ドライバーが PID・生成時刻・試験用スロットの実体を確認して本体だけを強制終了し、旧 index の状態と一時 index が残っていることを照合する。保持側の生存を確認して読取を解禁し、全終了の受領、EOF と回収を確認する。停止点には 30 秒の期限がある。macOS の保存前の中断とは別試行である。
 
@@ -220,16 +239,13 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison::oper
 ### 6　別ログオンでのパイプの確認
 
 ```powershell
-cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::wait_for_second_logon -- --exact --ignored --nocapture
+Invoke-Bt291Manual seat before
 ```
 
 受付は 1 本のため本体だけを終了させ、同じログオンから保持側 0 に接続でき、サーバーの PID が一致することを確認する。`BT291_PIPE` の `before` に出た試行 ID と保持側 PID だけを控える。ログアウトせず試験用の第 2 ログオンに切り替える。そちらの作業コピーから次を実行する。元の作業領域や設定ファイルを共有しない。
 
 ```powershell
-$env:BT291_DISPOSABLE = 'yes'
-$env:BT291_RUN = Read-Host 'run'
-$env:BT291_HOLDER_PID = Read-Host 'holder.pid'
-cargo test --locked --features supervisor-lab --test update_e2e comparison::operator_test::manual::second_logon_open -- --exact --ignored --nocapture
+Invoke-Bt291Manual seat second
 ```
 
 第 2 ログオンからはパイプを開く操作だけを行い、データは送らない。元のログオンに戻り観測者の窓で `done` と入力する。同じ保持側への接続、後継の再接続と全終了を確認する。同一試行の `before`、`second`、`after` が順に `connected`、`denied`（開く操作でのエラー 5）、`connected` で、保持側が同じ場合に限り拒否の根拠にする。別ログオンで接続できれば不合格。不在、使用中、時間切れ、識別不能は拒否の証拠にならない。元のログオンで試験が完了しても第 2 ログオンの結果は別に照合する。
@@ -304,6 +320,8 @@ cargo test --locked --features supervisor-lab --test update_e2e comparison::oper
 |---|---|
 | 試行 ID、実行者、機械、開始・終了日時とタイムゾーン | 未測定 |
 | コミット、Windows 版、ConPTY の提供元・版、PowerShell 版 | 未測定 |
+| pwsh と BT291_DRIVER 各自の PID・生成時刻・親・console・ambient、driverHash、回収者・回収段階・照合結果 | 未測定 |
+| 各値の出典（読取者の役割、画面／観測用 bt 経由、記録名・イベント・run、原本照合の有無） | 未測定 |
 | ドライバーの実行文脈（A／B 外部 PowerShell）、人の操作・観測用 bt の席からの観測と回収、親の連鎖・PID・生成時刻、外側の Job 所属・制限・根拠、コンソール、観測者、実行場所と観測場所の区別 | 未測定 |
 | 項目、保持単位、抽出場所、終了方法と停止時点（通常交代／平常時／更新途中） | 未測定 |
 | 初回の本体の起動経路・起動者、生成方法、専用 Job 所属（内／外／対象外／未確認） | 未測定 |

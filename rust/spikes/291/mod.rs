@@ -366,6 +366,15 @@ pub fn internal() {
         _ => {
             if env::var_os(RUN).is_some() {
                 let _ = START.set(startup());
+            } else if cfg!(windows) && env::var("BT291_RESTORE_CONTEXT").as_deref() == Ok("yes") {
+                // 4b restores without a supervisor, so it has no host-*.json.
+                let r = SelfRecord::take();
+                println!(
+                    "BT291_RESTORE_CONTEXT {}",
+                    json!({
+                        "process":r.process,"parent":r.parent_pid,"console":r.has_console,"ambient":r.job
+                    })
+                );
             }
         }
     }

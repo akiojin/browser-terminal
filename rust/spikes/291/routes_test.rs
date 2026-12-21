@@ -424,6 +424,11 @@ fn launch_record(
     assert!(process.is_running());
     let member = in_job.map(|check| check(process));
     assert!(process.is_running());
+    if let Some(inside) = member.filter(|_| external_windows_trial()) {
+        assert_eq!(host["ambient"]["in_job"], inside);
+        let flags = if inside { json!(8192) } else { Value::Null };
+        assert_eq!(host["ambient"].get("limit_flags"), Some(&flags));
+    }
     json!({"via":via,"process":process,"parent":host["parent"],"ambient":host["ambient"],
         "test_job":member,"console":host["console"],"slot":host["slot"]})
 }
@@ -446,6 +451,9 @@ fn exercise(
     let writer = identity(&before[0]["host"]);
     verify_writer(w, writer);
     let start = launch_record(lab, writer, initial_via(source, route), in_job);
+    if external_windows_trial() {
+        assert_eq!(start["console"], !matches!(route, "explorer" | "login"));
+    }
     let initial = next_sample(lab, &before);
     let normal = end == "update";
     let gate = lab.dir.join("hold-commit");
@@ -658,6 +666,7 @@ pub(super) fn selection_from_env() -> (String, String) {
 #[test]
 #[ignore = "one FR-18 cell, disposable Windows logon only"]
 fn operator_route() {
+    check_driver();
     let by_seat = super::manual::layout_by_seat();
     let (route, end) = selection_from_env();
     match route.as_str() {

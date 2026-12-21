@@ -54,25 +54,7 @@ function New-EvidenceDirectory($BasePath, $Sha, $RetryCell) {
     return @{path=$destination; attempt=$attemptId}
 }
 
-# Only accept a live chain of external PowerShells launched from Explorer.
-# A missing parent or a recycled PID cannot establish this provenance.
-function Get-ExternalChain {
-    $id = $PID
-    $child = Get-Process -Id $PID
-    $latest = [datetime]::MaxValue
-    for ($i = 0; $i -lt 8; $i++) {
-        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id"
-        if (!$p.CreationDate -or $p.CreationDate -gt $latest -or $p.SessionId -ne $child.SessionId) {
-            throw 'Cannot verify external PowerShell ancestry'
-        }
-        [pscustomobject]@{ name=$p.Name; pid=$id; parent=$p.ParentProcessId; created=$p.CreationDate.ToString('o') }
-        if ($p.Name -eq 'explorer.exe' -and $p.ExecutablePath -eq "$env:SystemRoot\explorer.exe") { return }
-        if ($p.Name -notin 'pwsh.exe','powershell.exe') { throw 'Use Run (Win+R) from the test desktop' }
-        $latest = $p.CreationDate
-        $id = $p.ParentProcessId
-    }
-    throw 'No verified Explorer ancestor'
-}
+. "$PSScriptRoot\direct-driver.ps1"
 
 function Read-RouteEvidence($log, $cell) {
     $events = @{}
@@ -120,6 +102,9 @@ function Read-RouteEvidence($log, $cell) {
         (!$job -and $null -ne $ambient.limit_flags) -or $result.initial.console -ne $true) {
         throw 'Unexpected initial Job or missing console evidence'
     }
+    if ($result.successor.ambient.in_job -ne $false -or $null -ne $result.successor.ambient.limit_flags) {
+        throw 'Unexpected successor Job'
+    }
     if ($job) {
         if ($events.JOB[0].run -ne $run -or $true -ne $result.initial.test_job -or
             $null -eq $result.successor.test_job -or $false -ne $result.successor.test_job) { throw 'Wrong Job membership' }
@@ -135,7 +120,7 @@ function Read-PairedEvidence($log, $item) {
     $ids = [ordered]@{}
     $expected = switch ($item) {
         '2+3' { 'BT291' }
-        '4b' { 'BT291_RESTART,BT291_SAVE' }
+        '4b' { 'BT291_RESTORE,BT291_RESTART,BT291_SAVE' }
         '5-output' { 'base,first,before,after' }
         '5-blocked' { 'base,first,before,after' }
         default { throw 'Unknown paired test' }
@@ -143,7 +128,7 @@ function Read-PairedEvidence($log, $item) {
     $events = @{seat=@(); area=@()}
     $layout = $null
     foreach ($line in [IO.File]::ReadLines($log)) {
-        if ($line -notmatch '\b(BT291(?:_TRACE|_SEAT|_SAVE|_RESTART)?) (\{.*\})$') { continue }
+        if ($line -notmatch '\b(BT291(?:_TRACE|_SEAT|_SAVE|_RESTART|_RESTORE)?) (\{.*\})$') { continue }
         $key = $Matches[1]
         $row = $Matches[2] | ConvertFrom-Json
         if ($key -eq 'BT291_TRACE') {
@@ -156,6 +141,10 @@ function Read-PairedEvidence($log, $item) {
                 $layout = 'area'
                 $ids.area = $run
             }
+        } elseif ($key -eq 'BT291_RESTORE') {
+            if (!$layout -or $row.run -ne $ids[$layout] -or $row.context.ambient.in_job -ne $false -or
+                $null -ne $row.context.ambient.limit_flags) { throw 'Wrong restore context' }
+            $events[$layout] += $key
         } elseif ($key -eq 'BT291_SEAT') {
             # The first two snapshots precede the first TRACE for each layout.
             $which = if ($row.by_seat) { 'seat' } else { 'area' }
@@ -181,20 +170,9 @@ function Read-PairedEvidence($log, $item) {
 
 # Keep the external console and parent chain. A timeout stops scheduling,
 # never kills a PID or a process tree. Keep partial logs for the operator.
-function New-DriverStartInfo($program, $arguments) {
-    $info = [Diagnostics.ProcessStartInfo]::new($program)
-    $info.WorkingDirectory = $PWD.Path
-    $info.UseShellExecute = $false
-    # Per child, including single-cell retries. Never leave opt-ins in the caller.
-    $info.Environment['BT291_DISPOSABLE'] = 'yes'
-    $info.Environment['BT291_EXTERNAL'] = 'yes'
+function Invoke-TestDriver($log, $artifact, $arguments) {
+    $info = New-DriverStartInfo $artifact $arguments
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
-    foreach ($arg in $arguments) { $info.ArgumentList.Add($arg) }
-    return $info
-}
-
-function Invoke-TestDriver($log, $arguments) {
-    $info = New-DriverStartInfo (Get-Command cargo.exe -CommandType Application).Source $arguments
     $stdout = [IO.File]::OpenWrite($log)
     $stderr = [IO.File]::OpenWrite("$log.err")
     try {
@@ -206,6 +184,8 @@ function Invoke-TestDriver($log, $arguments) {
         if (!$proc.WaitForExit(360000) -or ![Threading.Tasks.Task]::WaitAll($copy, 10000)) {
             throw [TimeoutException]::new('Timeout: check survivors and partial logs before any further trial')
         }
+        $stdout.Flush()
+        if (!$proc.ExitCode) { Assert-DriverEvidence $log $proc.Id }
         return $proc.ExitCode
     } finally {
         $stdout.Dispose()
@@ -219,7 +199,6 @@ $me = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($me.Name -ne "$env:COMPUTERNAME\$Account" -or $me.Groups.Value -contains 'S-1-5-32-544') {
     throw 'Use the dedicated local standard account A'
 }
-$chain = @(Get-ExternalChain)
 $base = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BT291'
 $rust = "$base\src\rust"
 if ($PSScriptRoot -ne "$rust\spikes\291" -or (Get-ChildItem Env: | Where-Object Name -Match '^BT(_|291_)')) {
@@ -241,35 +220,33 @@ $env:CARGO_TARGET_DIR = "$base\build"
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:BT_BUILD_COMMIT = $Revision
 $test = 'comparison::operator_test::routes_test::operator_route'
-$common = @('test','--locked','--features','supervisor-lab','--test','update_e2e',$test)
-$chain | ConvertTo-Json | Set-Content -LiteralPath "$out\ancestry.json"
-cargo.exe @common --no-run *> "$out\build.log"
-if ($LASTEXITCODE) { throw 'Build failed' }
-
+Save-ExternalChain $out
+if ((Read-Host 'Recover ancestry via observer and enter the verified PowerShell PID') -cne [string]$PID) {
+    throw 'Observer recovery not confirmed'
+}
+$artifact = Build-DirectDriver $out
 $seen = @{}
 foreach ($cell in $plan) {
-    $argsForTest = $common.Clone()
     if ($cell.layout -eq 'both') {
         $env:BT291_LAYOUT = $env:BT291_ROUTE = $env:BT291_END = $null
-        $argsForTest[-1] = 'comparison::' + $paired[$cell.route]
-        $argsForTest += @('--','--exact','--nocapture')
+        $argsForTest = @(('comparison::' + $paired[$cell.route]),'--exact','--nocapture')
     } else {
         $env:BT291_LAYOUT = $cell.layout
         $env:BT291_ROUTE = $cell.route
         $env:BT291_END = $cell.end
-        $argsForTest += @('--','--exact','--ignored','--nocapture')
+        $argsForTest = @($test,'--exact','--ignored','--nocapture')
     }
     $name = "$($cell.layout)-$($cell.route)-$($cell.end)"
     $log = "$out\$name.log"
     $entry = [ordered]@{
-        cell=$name; attempt=$evidence.attempt; context='external-pwsh'; revision=$Revision; shell=$PID; temp=(Split-Path $env:TEMP -Leaf)
+        cell=$name; driverHash=$artifact.sha256; attempt=$evidence.attempt; context='external-pwsh'; revision=$Revision; shell=$PID; temp=(Split-Path $env:TEMP -Leaf)
         started=(Get-Date -Format o); finished=$null; exitCode=$null; run=$null; status='started'; failure=$null
     }
     $entry | ConvertTo-Json -Compress | Add-Content -LiteralPath "$out\index.jsonl"
     Write-Host "Starting $name"
     try {
         $entry.failure = 'driver'
-        $entry.exitCode = Invoke-TestDriver $log $argsForTest
+        $entry.exitCode = Invoke-TestDriver $log $artifact $argsForTest
         if ($entry.exitCode -ne 0) { throw "Driver failed: $name" }
         $entry.failure = 'evidence'
         if ($cell.layout -eq 'both') {

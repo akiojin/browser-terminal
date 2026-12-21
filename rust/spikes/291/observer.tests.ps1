@@ -48,9 +48,61 @@ function Send-ObserverRequest($Path, $Body) {
     return @{session='abcd1234'; name=$fake.name; text=$fake.command + $writer.ToString()}
 }
 try {
+    if ($IsWindows) {
+        # Run the real decision sequence against synthetic metadata and lines.
+        # Exclude HTTP implementations entirely. No socket or account lookup.
+        $probe = $clientSource.Substring($clientSource.LastIndexOf('try {', $clientSource.IndexOf('if ($OwnerCheck)')))
+        $probe = $probe.Replace('[IO.File]::ReadAllLines($file)', '$fixture')
+        $probe = $probe -replace '(?m)^    \$expectedOwner = .*$', '    $expectedOwner = "owner"'
+        $probe = $probe.Replace('exit 1','return')
+        $probe = [scriptblock]::Create($probe)
+        & {
+            $Port = 50001
+            $ObserverPid = 15
+            $OwnerCheck = $false
+            $client = $result = $null
+            $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $rights = [Security.AccessControl.FileSystemRights]
+            function Read-LocalInput { 'C:\fixture\BT291\observer' }
+            function Get-Item { @{Attributes=0;CreationTimeUtc=1;LastWriteTimeUtc=1} }
+            function Get-Acl {
+                if ($failure -eq 'access:metadata') { throw 'sensitive' }
+                $a = [pscustomobject]@{AreAccessRulesProtected=$true}
+                $a | Add-Member ScriptMethod GetOwner { @{Value='owner'} }
+                $a | Add-Member ScriptMethod GetAccessRules {
+                    @{AccessControlType='Allow';IdentityReference=@{Value='owner'};FileSystemRights=$rights::FullControl}
+                    @{AccessControlType='Allow';IdentityReference=@{Value=$user};FileSystemRights=($rights::Read -bor $rights::Synchronize)}
+                }
+                $a
+            }
+            function Get-NetTCPConnection {
+                if ($failure -ne 'listener') { @{LocalAddress='127.0.0.1';OwningProcess=$ObserverPid} }
+            }
+            function Send-ObserverRequest { throw 'sensitive' }
+            foreach ($failure in 'access:metadata','listener','config:format','version') {
+                $fixture = @('bind = "127.0.0.1"', "port = $Port", 'api_enabled = true',
+                    'tray_enabled = false','persist_sessions = false','shell = "pwsh.exe"',
+                    ('token = "' + ('A' * 43) + '="'))
+                if ($failure -eq 'config:format') { $fixture[6] = 'sensitive' }
+                $actual = & $probe 6>&1
+                if ("$actual" -cne "Observer check failed at $failure. Stop.") { throw "Wrong diagnostic for $failure" }
+            }
+        }
+    }
     @("ignored $($authorization.Parameter)",'BT291_ROUTE {"phase":"handover"}') | Set-Content -LiteralPath $log
     $json = Receive-Observations
     if ($json -ne '[{"event":"BT291_ROUTE","data":{"phase":"handover"}}]') { throw 'Unexpected output' }
+    @('BT291_DRIVER {"process":{"pid":10},"ambient":{"in_job":false}}',
+      'BT291_RESTORE {"context":{"ambient":{"in_job":false}}}') | Set-Content -LiteralPath $log
+    $events = Receive-Observations | ConvertFrom-Json
+    if (($events.event -join ',') -ne 'BT291_DRIVER,BT291_RESTORE') { throw 'Missing driver or restore' }
+    $Record = 'ancestry'
+    '[{"pid":11,"ambient":{"in_job":false,"limit_flags":null},"path":"omit"}]' | Set-Content "$root\ancestry.json"
+    $chain = Receive-Observations | ConvertFrom-Json
+    if ($chain.pid -ne 11 -or $chain.ambient.in_job -ne $false -or $chain.PSObject.Properties['path']) {
+        throw 'Wrong ancestry'
+    }
+    $Record = 'seat-console-update'
     'BT291_ROUTE {"phase":"' + $authorization.Parameter + '"}' | Set-Content -LiteralPath $log
     $rejected = $false
     try { $null = Receive-Observations } catch { $rejected = $_.Exception.Message -eq 'Secret' }
@@ -69,6 +121,6 @@ try {
 } finally {
     Remove-Item -LiteralPath $retryLog,"$retryLog.err" -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $retryRoot
-    Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $log,"$root\ancestry.json" -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $root
 }
