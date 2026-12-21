@@ -246,6 +246,38 @@ pwsh -NoProfile -File .\spikes\291\check-observer.ps1 -ObserverPid <確認した
 7. この 4 時点の採取は項目 5 専用。項目 1〜4b は従来の外部ドライバーによる PID・生成時刻の照合、TRACE・AWAY・WINDOW・SAVE 等と人の観測を使う。独立採取していない短命な役割の値を推定しない。
 
 
+#### 領域ごとの対照と Unknown の読み方
+
+[21:40 の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7912276338)により、`3ffcf2c` で監査回答より先に確認印を作成した件は進行側の指示の不整合として記録済み。この印は同 SHA で有効であり、この件による測り直しは行わない。既存の合格 26 件と未測定 2 件の根拠は維持する。次回も確認印の作成は**新 SHA の初回記録に対する監査席の確認投稿後**。PR の実測前確認と初回記録の確認を分ける。順序を変える場合は、先に Issue #291 に指定変更が投稿されたことを確認する。
+
+**別 run の対照**　出力中・入力詰まりの各ドライバーは本測定の両構成を終了・回収した後、Windows の外部実測時に限り、新しい配置と run で固定入口を起動する。同じドライバーの 360 秒の期限内で行う。対照は本測定に含めず、追加の合格マスに数えない。対照では入力詰まりを作らず、席の生成と終了だけを反復する。ドライバーは保持側を直接起動しない。
+
+[対照用保持側](handle_control.rs)の PID・生成時刻が全 12 点で同じことを確認する。各点で保持側が席の birth・シェル・連番の子を記録し、外部採取が OS 上の生死と生成時刻、保持側の Key・Unknown の総数を照合・記録する。各待ち合わせは最大 30 秒。席番号は作成順で、0 が先、1 が後。
+
+| BT291_CONTROL の phase | 操作と確認 |
+|---|---|
+| cold → warm-first → warm-both → warm-empty | 初回の席作成前 → 1 席作成後 → 2 席作成後 → 両席の終了後。ここを初期化済みの空状態の基準とする |
+| cycle-1-first → cycle-1-both → cycle-1-left → cycle-1-empty | 同じ保持側に新たに 2 席を順に作り、0 を閉じて 1 の生存を確認し、1 も閉じる |
+| cycle-2-first → cycle-2-both → cycle-2-left → cycle-2-empty | さらに新しい 2 席を順に作り、1 を閉じて 0 の生存を確認し、0 も閉じる |
+
+初回増分と各席の増減を分け、特に 3 つの empty の件数と各回の差を記録する。増加が続けば残留調査の対象、一定なら一度だけ初期化した資源の可能性がある。**件数だけでは生成箇所や共用性を確定できない。** どちらでも本測定の同番号判定を変えない。初期化元と保有期間を特定できなければ共用とは扱わず、除外には別の事前決定が必要。対照の欠落・順序違い・別の保持側・生死の矛盾時は停止し、次の試験へ進まない。
+
+**型情報**　PSS の採取フラグは従来の 4 | 16 | 32。Unknown は型確定失敗を表す。`unknown` をエントリの `flags`、型名バイト長 `typeBytes`、理由 `reason` ごとにまとめ、本測定では該当する番号をローカルで対応付け、対照では件数を記録する。型有効ビットがない場合は `no-type-flag` とし、長さは null、ポインターも読まない。有効な場合は型名ポインターなし、長さゼロ、上限超過、奇数長、型名未確定を区別する。キー名・値、オブジェクト名、ポインター値は記録しない。型不明を特定の種類や共用資源に読み替えない。
+
+**回収後の集計**　同じ Attempt の観測用 bt から回収したドライバーの JSON 配列を `$events`、索引終了行の run を `$ids` とする。下は `rust/` から使う。生データは公開しない。
+
+```powershell
+. .\spikes\291\seat-evidence.ps1
+$control = @($events | Where-Object event -eq BT291_CONTROL | ForEach-Object data)
+Assert-HandleControl $control $ids.seat $ids.area
+$control | Select-Object run,phase,keyCount,unknownCount
+$area = @($events | Where-Object { $_.event -eq 'BT291_SEAT' -and $_.data.run -eq $ids.area } | ForEach-Object data)
+$summary = Measure-SeatCandidates $area
+$summary | ConvertTo-Json -Depth 10
+```
+
+`roleChanges` に 4 役の種類変化、`types` にそれ以外で同番号が残った候補の各時点の型・変化・型不明理由を別記する。`unmeasuredByNumber=true` なら種類変化の有無にかかわらず未測定。false でも他の条件を必ず照合する。
+
 ## 試験対象を分ける
 
 1. Windows 実機で試験専用のログオンと使い捨ての作業領域を用意する。通常利用中の bt のタブ、導入先、設定、既存のログイン登録には触れない。ログアウトが必要な操作は試験用のログオンだけで行う。別ログオンからの確認には試験用の第 2 のログオンを用意する。

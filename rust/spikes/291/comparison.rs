@@ -422,7 +422,11 @@ fn external_sample(lab: &Lab, phase: &str) {
     let row: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(row["run"], lab.run);
     assert_eq!(row["phase"], phase);
-    println!("BT291_SEAT {row}");
+    if lab.dir.join("handle-control").is_file() {
+        println!("BT291_CONTROL {row}");
+    } else {
+        println!("BT291_SEAT {row}");
+    }
 }
 
 fn close_one(blocked: bool) {
@@ -513,6 +517,36 @@ fn close_one(blocked: bool) {
             stopped(&before)
         });
     }
+    #[cfg(windows)]
+    if external_windows_trial() {
+        handle_control();
+    }
+}
+
+// Use a fresh installation and run ID. Never warm up the measured holder.
+#[cfg(windows)]
+fn handle_control() {
+    let lab = Lab::new(false, 2, "host");
+    fs::write(lab.dir.join("handle-control"), &lab.run).unwrap();
+    let mut host = lab.launch();
+    for phase in [
+        "cold", "warm-first", "warm-both", "warm-empty",
+        "cycle-1-first", "cycle-1-both", "cycle-1-left", "cycle-1-empty",
+        "cycle-2-first", "cycle-2-both", "cycle-2-left", "cycle-2-empty",
+    ] {
+        wait_for(phase, Duration::from_secs(45), || {
+            lab.dir.join(format!("waiting-{phase}")).is_file()
+        });
+        external_sample(&lab, phase);
+        fs::write(lab.dir.join(format!("continue-{phase}")), []).unwrap();
+    }
+    let holder = identity(&lab.read("ready-0.json").unwrap()["process"]);
+    lab.world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0));
+    wait_for("control holder exit", Duration::from_secs(20), || !holder.is_running());
+    let end = lab.read("ended-0.json").unwrap();
+    assert_eq!(end["reason"], "quit");
+    assert_eq!(end["drained"], true);
 }
 
 // Triggered only after the actual host is gone. The next host has not

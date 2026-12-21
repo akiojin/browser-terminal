@@ -113,9 +113,10 @@ try {
     $json = Receive-Observations
     if ($json -ne '[{"event":"BT291_ROUTE","data":{"phase":"handover"}}]') { throw 'Unexpected output' }
     @('BT291_DRIVER {"process":{"pid":10},"ambient":{"in_job":false}}',
+      'BT291_CONTROL {"phase":"cold"}',
       'BT291_RESTORE {"context":{"ambient":{"in_job":false}}}') | Set-Content -LiteralPath $log
     $events = Receive-Observations | ConvertFrom-Json
-    if (($events.event -join ',') -ne 'BT291_DRIVER,BT291_RESTORE') { throw 'Missing driver or restore' }
+    if (($events.event -join ',') -ne 'BT291_DRIVER,BT291_CONTROL,BT291_RESTORE') { throw 'Missing driver or restore' }
     $Record = 'ancestry'
     '[{"pid":11,"ambient":{"in_job":false,"limit_flags":null},"path":"omit"}]' | Set-Content "$root\ancestry.json"
     $chain = Receive-Observations | ConvertFrom-Json
