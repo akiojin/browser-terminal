@@ -358,6 +358,10 @@ pub mod registry {
     }
 
     fn open(place: &Place, access: u32) -> Result<Key, String> {
+        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+        if place.key == "BT291-window-no-registry" {
+            return Err("window comparison has no login registration".into());
+        }
         let mut key: HKEY = std::ptr::null_mut();
         // SAFETY: pointers to locals that outlive the call; the key
         // handle is owned by the returned value.
@@ -381,11 +385,25 @@ pub mod registry {
         }
     }
 
+    #[cfg(all(test, feature = "supervisor-lab", debug_assertions))]
+    #[test]
+    fn window_fixture_has_no_registry_backend() {
+        let place = Place { key: "BT291-window-no-registry".into(), value: "test".into() };
+        assert_eq!(read(&place).unwrap(), None);
+        assert!(open(&place, KEY_WRITE).is_err());
+    }
+
     /// The value, if there is one.
     ///
     /// Reading opens nothing for writing and creates nothing: a key that
     /// is not there holds no value.
     pub fn read(place: &Place) -> Result<Option<String>, String> {
+        // H07/H08: the tray reads settings even with no icon. The dedicated
+        // comparison fixture has no registration, not even a test HKCU key.
+        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+        if place.key == "BT291-window-no-registry" {
+            return Ok(None);
+        }
         let name = wide(&place.value);
         let mut buffer = vec![0u16; 2048];
         let mut bytes = (buffer.len() * 2) as u32;

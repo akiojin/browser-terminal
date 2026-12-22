@@ -357,6 +357,13 @@ fn stub_runs(pid: u32) -> bool {
     }
 }
 
+// Only the explicitly selected H07/H08 driver uses a fresh, retained fixture.
+fn visible_window_trial() -> bool {
+    cfg!(all(windows, feature = "supervisor-lab", debug_assertions))
+        && std::env::var("BT291_VISIBLE_WINDOW").as_deref() == Ok("yes")
+        && std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("comparison::operator_test::manual::close_console"))
+}
+
 impl World {
     fn new() -> World {
         World::with_shell(Some(stub_shell()))
@@ -366,7 +373,11 @@ impl World {
     fn with_shell(shell: Option<PathBuf>) -> World {
         static N: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("bt 更新 e2e-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        let _ = fs::remove_dir_all(&root);
+        if visible_window_trial() {
+            fs::create_dir(&root).expect("window fixture must be new");
+        } else {
+            let _ = fs::remove_dir_all(&root);
+        }
         let (install, config_dir) = (root.join("install"), root.join("config dir"));
         fs::create_dir_all(&install).unwrap();
         fs::create_dir_all(&config_dir).unwrap();
@@ -830,6 +841,12 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
+        // The operator retains this fixture. Never delete an HKCU tree or
+        // terminate a process on the basis of a port response on this desktop.
+        // Lab::drop still signals abort in the private directory.
+        if visible_window_trial() {
+            return;
+        }
         #[cfg(windows)]
         autostart::registry::remove_key(self.autostart().key.trim_end_matches(r"\Run"));
         let _ = self.who();

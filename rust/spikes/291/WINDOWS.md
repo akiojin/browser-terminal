@@ -4,6 +4,8 @@
 
 ## 44 マスの起動者と観測者
 
+**現行の例外は H07・H08 のみ。** [12 月 23 日の決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7956204087)により、この 2 マスは以下の A 固定・試験ログオン内の作業場所・親連鎖の指定より「4a　人が窓を閉じる」を優先する。旧版で合格済みの 26 マスは再測定しない。[切替禁止の決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7948765805)により H01〜06・H09〜16 は未測定で終了。以下の切替・再ログイン手順は過去の記録用で、実施しない。
+
 [専用ログオンの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881824233)・[12 マスの決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881900770)に従う。本人が試験用のローカル標準ユーザー A・B を用意する。観測用 bt は A で起動する使い捨てコピー。試行の本体・保持側・席内要求用の外側の bt とは別のプロセスで、試行の終了操作の対象に含めない。
 
 [追加決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881948573)と[進行側の判断](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7906494385)に従い、**実施席が A の外部 PowerShell から下記の `external.ps1` を初回は全件指定で起動し（旧 SHA の続行は下記の個別再試行）、観測用 bt の席から 28 マスを観測・回収する。** 残る 16 マスは[本人用チェックリスト H01〜H16](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7881891413)の操作を伴う。各行とも席ごと・領域ごとの両方を行う。項目 1 は各構成で通常交代・本体強制終了・ツリー終了の 3 通り。
@@ -17,7 +19,7 @@
 | 1 席内からの更新 | 6 | A 外部 PowerShell・一括 | 試行専用の別の bt の席から CLI が更新を要求。要求元の前・不在中・後を照合 |
 | 2 連続更新 | 2 | A 外部 PowerShell・一括 | 項目 3 と同じ試行で 2 回の確定・A 再利用と両席の継続を記録 |
 | 3 再取得 | 2 | A 外部 PowerShell・一括 | 項目 2 と同じ試行で再起動後のポート・排他ロック・再接続を別判定 |
-| 4a 前面窓 | 2 | A 外部 PowerShell・H07〜08 | 本人が試験窓だけを閉じ、別の窓から回収と猶予内の完了を確認 |
+| 4a 前面窓 | 2 | 通常側セッション 2 の外部 PowerShell・H07〜08 | 本人が試験窓だけを閉じ、別の窓から回収と猶予内の完了を確認 |
 | 4b 最終保存中 | 2 | A 外部 PowerShell・一括 | ドライバーが停止点で本体だけを終了。保持側の回収と復元を確認 |
 | 5 出力中 | 2 | A 外部 PowerShell・一括 | 出力中の席だけを終了。実施席が残留と別席への影響を外部からも確認 |
 | 5 入力詰まり | 2 | A 外部 PowerShell・一括 | 書き込み停止を確認した席だけを終了。出力中とは別試行で同じ外部確認 |
@@ -393,9 +395,22 @@ Invoke-Bt291Manual seat route explorer update
 
 ### 4a　人が窓を閉じる
 
+**監査席の実測前監査・マージ後、新 SHA だけで実施する。** H07（席ごと）を先に判定し、H08（領域ごと）は別の新しい領域・窓で行う。ユーザー切替、昇格、親の付け替え、Job 離脱、通常の bt の席からの起動は禁止。
+
+1. 実施席はプロファイル外のローカルディスクに、本人所有で非共有の使い捨て領域 `E:\BT291-window\<32桁の新規GUID>` を 1 マスにつき 1 個用意する。本人・SYSTEM・Administrators 以外に権限を付けない。既存領域の ACL は変更しない。直下に独立したクリーンな Git クローン `src`（.git はディレクトリ）、試験専用の `node\node.exe`（22）、`cargo\bin`（cargo.exe・rustc.exe）、`rustup`（Rust MSVC）を用意する。Cargo の依存物も専用 cargo 内に準備しオフラインでビルドする。普段の作業コピー、キャッシュ、リンク、通常プロファイルは使わない。ホーム、設定、TEMP、ビルド先はスクリプトが新規作成する。古い試行を消して再利用しない。
+2. 本人が見ている通常側の Win+R から非昇格 x64 `pwsh.exe -NoProfile`（7.4 以上）を新規起動。実施席は下記のプレースホルダーを置換し、当該 1 マスだけを実行する。実際の親はデスクトップの Explorer → 同じ所有者の pwsh → ドライバー。実行者は A に固定せず、同一セッション、Explorer の実体・生成時刻・所有者、本人のアクティブなコンソール 2 を照合する。外部 pwsh・ドライバー・初回本体がそれぞれ Job 外（false/null）であることを実測する。観測用 bt 経由の一括起動や A 側記録の回収操作はこの 2 マスには使わない。
+
 ```powershell
-Invoke-Bt291Manual seat window
+$rev = '<マージ後の40桁SHA>'
+Set-Location -LiteralPath 'E:\BT291-window\<32桁の新規GUID>\src\rust'
+. .\spikes\291\manual.ps1 -Revision $rev
+Invoke-Bt291Manual seat window -VisibleWindow
+# H08 の別試行では最終行だけ Invoke-Bt291Manual area window -VisibleWindow にする
 ```
+
+3. **arm 前の停止点** は `BT291_WINDOW_READY`（`close_now=false`）。実施席は run、入口 PID、本体 PID・生成時刻・試行内の実体と新しいコンソール窓の対応を確認し、本人にその窓を示す。色・窓名・表示順だけで推定しない。本人が対象を目視確認し、進行側から合図が届いた後に限り、実施席が外部 pwsh に `arm <今回のrun>` と入力する。本人はまだ閉じない。確認入力は 60 秒以内（保持側の寿命 300 秒のうち操作待ち 180 秒と回収時間を確保するため）。識別不能・セッション変更・誤入力・期限切れは停止して未測定。入力を事前に流し込まない。期限を過ぎて入力欄が残る場合は空行で戻る。
+4. **本人が閉じる合図** は同じ run の `BT291_WINDOW` で `close_now=true` が出た後に実施席が出す。本人は指定された試験コンソールの右上の × を 1 回だけ押す。下記の判定基準は従来どおり。
+5. 試行直下の `manual-<SHA>-<固有ID>` に launcher.json（起動者の役割・ローカル SID、セッション、親 Explorer、pwsh、Job）、ancestry.json、driver.log、index.json を保存する。本人の目視、合図、操作時刻と照合する。Issue には起動者の役割、セッション、PID・生成時刻、SHA、run、結果を記録し、SID・個人パス・設定や鍵を載せない。通常側では登録用レジストリを使わず、ポート応答を根拠にした強制終了や自動削除もしない。異常時は当該試行の残留を照合し、未回収なら次に進まない。監査と回収確認後に試行領域のみ片付ける。
 
 別コンソールで固定入口を起動する。`BT291_WINDOW` の入口 PID と本体を確認し、`close_now` の後で **試験用の窓だけ**を閉じる。観測者の窓や普段のターミナルを閉じない。窓を識別できない場合は実施しない。本体での窓閉鎖イベント、全終了要求、各保持側の終了理由と読取終了、全対象の消失を照合する。Ctrl+C やメニューの終了で代用しない。
 

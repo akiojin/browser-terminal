@@ -24,6 +24,9 @@ fn check_driver() {
         .unwrap();
     assert_eq!(r.parent_pid, Some(expected), "unexpected driver parent");
     assert_eq!(r.parent_running, Some(true));
+    if visible_window_trial() {
+        assert!(r.has_console, "window observer needs its own console");
+    }
     assert_ne!(r.process.created, 0);
     assert!(
         !r.job.in_job && r.job.limit_flags.is_none(),

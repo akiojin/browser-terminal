@@ -435,17 +435,86 @@ mod manual {
         );
     }
 
+    fn arm_matches(input: &str, run: &str) -> bool {
+        input.trim_end_matches(['\r', '\n']) == format!("arm {run}")
+    }
+
+    #[test]
+    fn window_arm_is_bound_to_one_run() {
+        assert!(arm_matches("arm this-run\r\n", "this-run"));
+        for wrong in ["", "arm", "arm other-run", "done", " arm this-run"] {
+            assert!(!arm_matches(wrong, "this-run"));
+        }
+    }
+
+    fn confirm_window(lab: &Lab, entry: &mut Child, writer: ProcessId) {
+        verify_writer(&lab.world, writer);
+        println!(
+            "BT291_WINDOW_READY {}",
+            json!({"run":lab.run,"entry":entry.id(),"host":writer,"close_now":false})
+        );
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut input = String::new();
+            if std::io::stdin().read_line(&mut input).is_ok() {
+                let _ = tx.send(input);
+            }
+        });
+        let input = rx.recv_timeout(Duration::from_secs(60)).expect("window not confirmed");
+        assert!(arm_matches(&input, &lab.run), "wrong window confirmation");
+        assert!(entry.try_wait().unwrap().is_none());
+        verify_writer(&lab.world, writer);
+        assert!(lab.read("window-closed").is_none() && lab.read("quit").is_none());
+    }
+
+    // A free port is not an identity. Require evidence from this private
+    // install before making even the first request to its loopback API.
+    fn window_writer(lab: &Lab, entry: &Child) -> ProcessId {
+        let mut link = None;
+        wait_for("window link", Duration::from_secs(45), || {
+            link = lab.read("link-0.json");
+            link.is_some()
+        });
+        let row = link.unwrap();
+        assert_eq!(row["run"], lab.run);
+        let writer = identity(&row["host"]);
+        verify_writer(&lab.world, writer);
+        let host = lab.read(&format!("host-{}.json", writer.pid)).unwrap();
+        assert_eq!(host["process"], row["host"]);
+        assert_eq!(host["parent"], entry.id());
+        assert_eq!(host["ambient"]["in_job"], false);
+        assert_eq!(host["ambient"].get("limit_flags"), Some(&Value::Null));
+        writer
+    }
+
     #[test]
     #[ignore = "requires a person to close the separate test console"]
     fn close_console() {
         check_driver();
         use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+        let visible = env::var_os("BT291_VISIBLE_WINDOW").is_some();
+        if visible {
+            assert!(visible_window_trial(), "wrong visible window invocation");
+            assert!(external_windows_trial());
+            let root = target_dir();
+            let base = root.parent().unwrap();
+            assert_eq!(root.file_name().unwrap(), "build");
+            assert_eq!(env::temp_dir().canonicalize().unwrap(), base.join("temp").canonicalize().unwrap());
+            for (key, name) in [("USERPROFILE", "home"), ("APPDATA", "roaming"), ("LOCALAPPDATA", "local")] {
+                assert_eq!(PathBuf::from(env::var_os(key).unwrap()), base.join(name));
+            }
+        }
         let lab = operator_lab(layout_by_seat());
         let w = &lab.world;
-        let mut entry = Command::new(w.install.join(CONSOLE_ENTRY))
+        let mut launch = Command::new(w.install.join(CONSOLE_ENTRY));
+        launch
             .arg("--config")
             .arg(&w.config)
-            .envs(w.env())
+            .envs(w.env());
+        if visible {
+            launch.env("BT_DEBUG_AUTOSTART_KEY", "BT291-window-no-registry");
+        }
+        let mut entry = launch
             .env("BT_DEBUG_SUPERVISOR_RUN", &lab.run)
             .env_remove("BT_DEBUG_TRAY_PICKS")
             .env_remove("BT_DEBUG_UPDATE_DIE_AT")
@@ -455,18 +524,25 @@ mod manual {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let expected = visible.then(|| window_writer(&lab, &entry));
         let pid = w.wait_serving(OLD);
         let first = lab.sample(pid, 0);
         let writer = identity(&first[0]["host"]);
+        if let Some(expected) = expected {
+            assert_eq!(writer, expected);
+        }
         assert_eq!(
             lab.read(&format!("host-{pid}.json")).unwrap()["console"],
             true
         );
         next_sample(&lab, &first);
         assert!(lab.read("quit").is_none());
+        if visible {
+            confirm_window(&lab, &mut entry, writer);
+        }
         println!(
             "BT291_WINDOW {}",
-            json!({"entry":entry.id(),"host":writer,"close_now":true})
+            json!({"run":lab.run,"entry":entry.id(),"host":writer,"close_now":true})
         );
         observe(&lab, || {
             lab.read("window-closed").is_some() || !writer.is_running()

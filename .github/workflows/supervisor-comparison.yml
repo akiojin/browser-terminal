@@ -38,7 +38,13 @@ jobs:
       - name: Check synthetic Windows cycle evidence and review gates
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./rust/spikes/291/cycles.tests.ps1
+        run: |
+          ./rust/spikes/291/cycles.tests.ps1
+          ./rust/spikes/291/visible-window.tests.ps1
+          Set-Location rust
+          cargo test --locked --features supervisor-lab --test update_e2e -- window_arm_is_bound_to_one_run comparison_window_requires_live_reader_and_completion
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --features supervisor-lab --lib window_fixture_has_no_registry_backend
       - name: Check counter framing
         working-directory: rust
         run: >-
