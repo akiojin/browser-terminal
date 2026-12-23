@@ -51,8 +51,12 @@ API の要求を受ける bt を指す。席の ID はシェルを起動し直�
 
 [BT-001](BT-001-launcher-and-startup.md) FR-16〜17 の有効化前の検査と二重起動防止は、
 保持側を認識できる版から適用する。保持を使わない席の復元は従来どおりとする。
-構成、画像の抽出場所、出力保持の製品上限、提供範囲は
-[BT-008](BT-008-conformance-and-verification.md) FR-17〜21 の実測を経て決める。
+
+2026-12-23 の[構成確定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7987787716)により、
+共通設計は 1 席に保持側 1 個（BT-001 FR-14）、画像の抽出は保持側（BT-003 FR-89）とする。
+構成比較（順序 B）と[製品の受け入れ判定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7987767086)（順序 E）を区別する。
+[BT-008](BT-008-conformance-and-verification.md) FR-18〜21 に従い、ログアウト試験を含む
+順序 E の判定を経てから、条件を満たす経路で有効化する。出力保持の製品上限は別途決める。
 
 ## 出典
 
