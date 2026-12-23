@@ -308,6 +308,8 @@ fn main() {
     browser_terminal::stages::process_started();
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
     comparison::internal();
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    browser_terminal::supervisor::holder::answer_fixture();
     answer_version();
     answer_launch_probe();
     browser_terminal::installer::probe::answer_switch_probe();

@@ -1,0 +1,533 @@
+//! Immutable published binaries. A durable reservation spans the relay,
+//! the lifetime of a seat, and the final acknowledgement by a later host.
+use super::*;
+
+pub(super) fn confirmed() -> io::Result<(PathBuf, selection::Slot)> {
+    let (root, slot) =
+        install::current_install().ok_or_else(|| io::Error::other("not installed"))?;
+    let root = root.canonicalize()?;
+    require(
+        selection::read(&root).is_ok_and(|s| s.confirmed() == slot),
+        "not the confirmed product",
+    )?;
+    Ok((root, slot))
+}
+fn hash(path: &Path) -> io::Result<String> {
+    require(path.symlink_metadata()?.is_file(), "not a regular file")?;
+    let mut digest = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+fn directory(dir: &Path) -> io::Result<()> {
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = builder;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+        builder
+    };
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            require(dir.symlink_metadata()?.is_dir(), "invalid holder directory")
+        }
+        Err(e) => Err(e),
+    }
+}
+fn guard(root: &Path) -> io::Result<File> {
+    let update = root.join(UPDATE_DIR);
+    directory(&update)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(update.join(permit::SELECTION_LOCK))?;
+    lock.lock()?;
+    Ok(lock)
+}
+fn publish(source: &Path, parent: &Path, digest: &str) -> io::Result<PathBuf> {
+    let target = parent.join(layout::PRODUCT_FILE);
+    if !target.try_exists()? {
+        let tmp = parent.join(Uuid::new_v4().to_string());
+        let published = (|| {
+            fs::copy(source, &tmp)?;
+            require(hash(&tmp)? == digest, "source changed during copy")?;
+            fs::hard_link(&tmp, &target)
+        })();
+        let _ = fs::remove_file(tmp);
+        published?;
+    }
+    require(hash(&target)? == digest, "holder digest mismatch")?;
+    let probe = std::process::Command::new(&target).arg(PROBE).output()?;
+    require(
+        probe.status.success()
+            && String::from_utf8_lossy(&probe.stdout).trim()
+                == format!("{} {PROTOCOL}", build::version()),
+        "holder compatibility mismatch",
+    )?;
+    Ok(target)
+}
+pub(super) fn verify_launch(intent: &Intent, exe: &Path) -> io::Result<()> {
+    let parent = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("missing holder directory"))?;
+    require(
+        parent.ends_with(Path::new("holders").join(&intent.digest))
+            && exe.file_name() == Some(layout::PRODUCT_FILE.as_ref())
+            && build::version() == intent.version
+            && hash(exe)? == intent.digest
+            && load::<PathBuf>(&parent.join(&intent.birth))?
+                == env::current_dir()?.canonicalize()?,
+        "invalid holder launch",
+    )
+}
+pub(super) fn launch(
+    root: &Path,
+    dir: &Path,
+    area: &Path,
+    seat: &str,
+    birth: Uuid,
+) -> io::Result<()> {
+    let _guard = guard(root)?;
+    let (install, slot) = confirmed()?;
+    require(install == root, "install changed")?;
+    require(
+        !dir.try_exists()? && !receipt(area, seat).try_exists()?,
+        "seat already reserved",
+    )?;
+    let exe = env::current_exe()?;
+    let digest = hash(&exe)?;
+    let holders = root.join("holders");
+    directory(&holders)?;
+    let parent = holders.join(&digest);
+    directory(&parent)?;
+    let birth = birth.to_string();
+    let reservation = parent.join(&birth);
+    require(!reservation.try_exists()?, "duplicate PTY birth")?;
+    let program = publish(&exe, &parent, &digest)?;
+    let state = area.join(super::super::STATE);
+    directory(&state)?;
+    // An empty or incomplete reservation also prevents a second launch.
+    fs::create_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let intent = Intent {
+        area: area.to_owned(),
+        seat: seat.to_string(),
+        birth: birth.clone(),
+        host: ProcessId::current(),
+        slot: slot.name().into(),
+        launcher: install::LaunchInfo::from_env().map(|i| i.launcher_version),
+        digest,
+        version: build::version().into(),
+        protocol: PROTOCOL,
+        args: vec![RUN.into()],
+    };
+    save(&dir.join("intent"), &intent)?;
+    save(&dir.join("secret"), &Uuid::new_v4().to_string())?;
+    save(&reservation, &dir)?;
+    let spec = spawn::Spec {
+        program: program
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid holder path"))?
+            .to_owned(),
+        args: intent.args,
+        env: env::vars_os()
+            .filter_map(|(k, v)| {
+                let key = k.to_str()?;
+                matches!(
+                    key.to_ascii_uppercase().as_str(),
+                    "PATH"
+                        | "SYSTEMROOT"
+                        | "WINDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "TMPDIR"
+                        | "LANG"
+                        | "USERPROFILE"
+                        | "COMSPEC"
+                        | "HOME"
+                )
+                .then(|| (key.to_owned(), v.to_string_lossy().into_owned()))
+            })
+            .collect(),
+        current_dir: dir
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid seat path"))?
+            .to_owned(),
+    };
+    let path = dir.join("result");
+    match spawn::start_successor(&exe, &spec, &dir.join("relay")) {
+        Ok(result) => save(&path, &result),
+        Err(e) => {
+            save(&path, &json!({"error":e.to_string()}))?;
+            Err(io::Error::other(e.to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_REMOVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+// Windows can still deny delete sharing just after process exit. Retry
+// only the blocked operation, never replay Stop or the whole release.
+fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_REMOVE.with(|p| p.borrow().as_deref() == Some(path)) {
+        return Err(io::Error::other("injected removal failure"));
+    }
+    let result = remove(path);
+    #[cfg(windows)]
+    let result = {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut result = result;
+        while result
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+            result = remove(path);
+        }
+        result
+    };
+    result.map_err(|e| io::Error::new(e.kind(), format!("removing {}: {e}", path.display())))
+}
+
+// Keep the final acknowledgement outside both directories being removed.
+// Only a verified shutdown and reservation may create this record. It
+// fences reuse of this seat until the very last removal succeeds.
+fn receipt(area: &Path, seat: &str) -> PathBuf {
+    area.join(format!(".pty-supervisor-release-{seat}"))
+}
+
+pub(super) fn resume(
+    root: &Path,
+    area: &Path,
+    seat: &str,
+    birth: &str,
+) -> io::Result<Option<Status>> {
+    let path = receipt(area, seat);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let _guard = guard(root)?;
+    let (install, intent, done): (PathBuf, Intent, Status) = load(&path)?;
+    let dir = seat_dir(area, seat)?;
+    intent.check(&dir)?;
+    require(
+        install == root && intent.birth == birth && done.birth == birth && done.exited,
+        "wrong release receipt",
+    )?;
+    finish_release(root, &dir, &intent, &path)?;
+    Ok(Some(done))
+}
+
+pub(super) fn release(root: &Path, dir: &Path, intent: &Intent, done: &Status) -> io::Result<()> {
+    let _guard = guard(root)?;
+    let parent = root.join("holders").join(&intent.digest);
+    let lease = parent.join(&intent.birth);
+    require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
+    let path = receipt(&intent.area, &intent.seat);
+    require(!path.try_exists()?, "release already pending")?;
+    save(&path, &(root, intent, done))?;
+    finish_release(root, dir, intent, &path)
+}
+
+fn remove_if_empty(dir: &Path) -> io::Result<()> {
+    if dir.try_exists()? && fs::read_dir(dir)?.next().transpose()?.is_none() {
+        remove_released(dir, fs::remove_dir)?;
+    }
+    Ok(())
+}
+
+fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::Result<()> {
+    let parent = root.join("holders").join(&intent.digest);
+    let lease = parent.join(&intent.birth);
+    if lease.try_exists()? {
+        require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
+        // While interrupted another seat may have acquired or released
+        // the same copy. Re-evaluate only while we still own a lease.
+        let exe = parent.join(layout::PRODUCT_FILE);
+        let mut last = true;
+        for entry in fs::read_dir(&parent)? {
+            let path = entry?.path();
+            if path != lease && path != exe {
+                last = false;
+                break;
+            }
+        }
+        if last && exe.try_exists()? {
+            require(hash(&exe)? == intent.digest, "holder digest changed")?;
+            remove_released(&exe, fs::remove_file)?;
+        }
+        remove_released(&lease, fs::remove_file)?;
+    }
+    remove_if_empty(&parent)?;
+    for name in [
+        "secret",
+        "generation",
+        "startup",
+        "finished",
+        "result",
+        "intent",
+    ] {
+        let entry = dir.join(name);
+        if entry.try_exists()? {
+            remove_released(&entry, fs::remove_file)?;
+        }
+    }
+    if dir.try_exists()? {
+        remove_released(dir, fs::remove_dir)?;
+    }
+    remove_if_empty(dir.parent().unwrap())?;
+    remove_released(path, fs::remove_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn release_waits_for_a_windows_handle_that_denies_deletion() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let path = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::write(&path, b"busy").unwrap();
+        let handle = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert_eq!(fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32));
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(handle);
+        });
+        remove_released(&path, fs::remove_file).unwrap();
+        closer.join().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_unverified_existing_copy_is_never_run_or_replaced() {
+        let parent = env::temp_dir().join(Uuid::new_v4().to_string());
+        directory(&parent).unwrap();
+        let source = parent.join("source");
+        fs::write(&source, b"confirmed").unwrap();
+        let target = parent.join(layout::PRODUCT_FILE);
+        fs::write(&target, b"unexpected").unwrap();
+        assert_eq!(
+            publish(&source, &parent, &hash(&source).unwrap())
+                .unwrap_err()
+                .to_string(),
+            "holder digest mismatch"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"unexpected");
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn an_unstarted_reservation_keeps_the_binary_and_a_failed_release_can_retry() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        directory(&root).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"original").unwrap();
+        let digest = hash(&source).unwrap();
+        let parent = root.join("holders").join(&digest);
+        fs::create_dir_all(&parent).unwrap();
+        let exe = parent.join(layout::PRODUCT_FILE);
+        fs::copy(&source, &exe).unwrap();
+        let reserve = |seat: &str| {
+            let dir = seat_dir(&root, seat).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let intent = Intent {
+                area: root.clone(),
+                seat: seat.into(),
+                birth: Uuid::new_v4().to_string(),
+                host: ProcessId::current(),
+                slot: "a".into(),
+                launcher: None,
+                digest: digest.clone(),
+                version: build::version().into(),
+                protocol: PROTOCOL,
+                args: vec![RUN.into()],
+            };
+            save(&parent.join(&intent.birth), &dir).unwrap();
+            (dir, intent)
+        };
+        let (first, one) = reserve("00000001");
+        let (second, two) = reserve("00000002");
+        let finish = |dir: &Path| {
+            for name in [
+                "secret",
+                "generation",
+                "startup",
+                "finished",
+                "result",
+                "intent",
+            ] {
+                fs::write(dir.join(name), []).unwrap();
+            }
+        };
+        let done = |intent: &Intent| Status {
+            holder: intent.host,
+            shell: intent.host,
+            birth: intent.birth.clone(),
+            bytes: 0,
+            exited: true,
+        };
+        finish(&first);
+        release(&root, &first, &one, &done(&one)).unwrap();
+        assert!(exe.is_file() && parent.join(&two.birth).is_file());
+        finish(&second);
+        fs::write(&exe, b"unexpected").unwrap();
+        assert!(release(&root, &second, &two, &done(&two)).is_err());
+        assert!(parent.join(&two.birth).is_file() && second.join("finished").is_file());
+        fs::copy(&source, &exe).unwrap();
+        // Another seat can reserve this copy before the retry. Even
+        // if it finishes first, the pending lease still protects it.
+        let (third, three) = reserve("00000003");
+        finish(&third);
+        FAIL_REMOVE.with(|p| p.replace(Some(parent.join(&two.birth))));
+        assert!(resume(&root, &root, &two.seat, &two.birth).is_err());
+        FAIL_REMOVE.with(|p| p.replace(None));
+        assert!(exe.is_file());
+        release(&root, &third, &three, &done(&three)).unwrap();
+        assert!(exe.is_file());
+        assert!(resume(&root, &root, &two.seat, &two.birth)
+            .unwrap()
+            .is_some());
+        assert!(!parent.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stop_resumes_after_every_interrupted_removal() {
+        let mut failures = Vec::new();
+        for step in [
+            "secret",
+            "generation",
+            "startup",
+            "finished",
+            "result",
+            "intent",
+            "seat",
+            "state",
+            "binary",
+            "lease",
+            "digest",
+            "receipt",
+        ] {
+            let root = env::temp_dir().join(Uuid::new_v4().to_string());
+            let seat = "a1000001";
+            let dir = seat_dir(&root, seat).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let binary = root.join("source");
+            fs::write(&binary, b"confirmed").unwrap();
+            let digest = hash(&binary).unwrap();
+            let parent = root.join("holders").join(&digest);
+            fs::create_dir_all(&parent).unwrap();
+            let exe = parent.join(layout::PRODUCT_FILE);
+            fs::copy(&binary, &exe).unwrap();
+            let birth = Uuid::new_v4().to_string();
+            let lease = parent.join(&birth);
+            save(&lease, &dir).unwrap();
+            let dead = ProcessId {
+                pid: u32::MAX,
+                created: 1,
+            };
+            save(
+                &dir.join("intent"),
+                &Intent {
+                    area: root.clone(),
+                    seat: seat.into(),
+                    birth: birth.clone(),
+                    host: dead,
+                    slot: "a".into(),
+                    launcher: None,
+                    digest,
+                    version: build::version().into(),
+                    protocol: PROTOCOL,
+                    args: vec![RUN.into()],
+                },
+            )
+            .unwrap();
+            save(
+                &dir.join("result"),
+                &spawn::RelayResult {
+                    mediator: dead,
+                    started: Some(dead),
+                    error: None,
+                },
+            )
+            .unwrap();
+            save(
+                &dir.join("finished"),
+                &Status {
+                    holder: dead,
+                    shell: dead,
+                    birth: birth.clone(),
+                    bytes: 123,
+                    exited: true,
+                },
+            )
+            .unwrap();
+            for name in ["secret", "generation", "startup"] {
+                fs::write(dir.join(name), []).unwrap();
+            }
+            let target = match step {
+                "binary" => exe,
+                "lease" => lease,
+                "digest" => parent.clone(),
+                "seat" => dir.clone(),
+                "state" => dir.parent().unwrap().to_owned(),
+                "receipt" => receipt(&root, seat),
+                name => dir.join(name),
+            };
+            let stop = |id: &str| {
+                let writer = Writer::default();
+                writer.acquire(&root).unwrap();
+                Controller {
+                    _writer: &writer,
+                    area: &root,
+                    install: root.clone(),
+                }
+                .stop(seat, id)
+            };
+            FAIL_REMOVE.with(|p| p.replace(Some(target)));
+            assert_eq!(
+                stop(&birth).unwrap_err().to_string(),
+                "injected removal failure",
+                "{step}"
+            );
+            FAIL_REMOVE.with(|p| p.replace(None));
+            assert!(stop(&Uuid::new_v4().to_string()).is_err());
+            match stop(&birth) {
+                Ok(done) => {
+                    assert!(!receipt(&root, seat).exists());
+                    assert_eq!(done.bytes, 123);
+                    assert_eq!(done.birth, birth);
+                    assert!(!parent.exists() && !dir.parent().unwrap().exists());
+                }
+                Err(e) => failures.push(format!("{step}: {e}")),
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn the_controller_cannot_operate_without_the_writer() {
+        assert!(Controller::new(&Writer::default()).is_err());
+    }
+}

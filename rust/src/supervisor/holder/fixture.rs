@@ -1,0 +1,139 @@
+//! Only the comparison build has a caller. Exercise the installed binary
+//! with a fixed, self-terminating workload in a disposable data area.
+use super::*;
+
+pub fn answer_fixture() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let result = match args.first().and_then(|a| a.to_str()) {
+        Some(PROBE) => {
+            println!("{} {PROTOCOL}", build::version());
+            Ok(())
+        }
+        Some(RUN) => run(),
+        Some("--fixture-seat") => driver(&args[1..]),
+        _ => return,
+    };
+    if let Err(e) = result {
+        eprintln!("holder fixture: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
+    let area = env::current_dir()?.canonicalize()?;
+    let (install, _) = placement::confirmed()?;
+    require(
+        install == area.join("install")
+            && area.starts_with(env::temp_dir().canonicalize()?)
+            && area.join("holder-test").is_file()
+            && args.len() >= 2,
+        "not a disposable install",
+    )?;
+    let writer = Writer::default();
+    writer.acquire(&area).map_err(io::Error::other)?;
+    let host = Controller::new(&writer)?;
+    let seat = args[1]
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid seat id"))?;
+    let status = match args[0].to_str() {
+        Some("start") => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let status = start(&host, seat)?;
+            save(&area.join("listener"), &listener.local_addr()?)?;
+            status
+        }
+        Some("inspect") => host.reconnect(seat)?,
+        Some("stop") if args.len() == 3 => host.stop(seat, &args[2].to_string_lossy())?,
+        _ => return Err(io::Error::other("bad fixture action")),
+    };
+    println!("{}", serde_json::to_string(&status)?);
+    Ok(())
+}
+
+fn start(host: &Controller<'_>, seat: &str) -> io::Result<Status> {
+    #[cfg(unix)]
+    let (program, args) = (
+        "/bin/sh",
+        vec![
+            "-c",
+            "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done",
+        ],
+    );
+    #[cfg(windows)]
+    let (program, args) = (
+        "powershell.exe",
+        vec![
+            "-NoProfile",
+            "-NoLogo",
+            "-NonInteractive",
+            "-Command",
+            // Exercise ConPTY with distinct visible changes on each tick.
+            // Avoid pipeline formatting and cmdlet discovery in the relay's
+            // intentionally minimal environment.
+            "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }",
+        ],
+    );
+    host.start(
+        seat,
+        Uuid::new_v4(),
+        SpawnSpec {
+            program: program.into(),
+            args: args.into_iter().map(str::to_owned).collect(),
+            cwd: host.area.to_owned(),
+            env: vec![],
+            unset: vec![],
+            cols: 80,
+            rows: 24,
+        },
+    )
+}
+
+const SEAT: &str = "a1000001";
+
+// In the update harness the host already owns the real store writer.
+// Keep the test seat's state separate: a trial must still refuse unknown
+// state in the real store until the later activation unit.
+static UPDATE_WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
+
+pub fn observe_update(dir: &Path) -> io::Result<()> {
+    let writer = UPDATE_WRITER.get_or_init(Writer::default);
+    writer.acquire(dir).map_err(io::Error::other)?;
+    let host = Controller::new(writer)?;
+    let status = if dir.join(super::super::STATE).try_exists()? {
+        // An update may finish between two one-second ticks. Observe
+        // output on the same PTY after attaching before sampling it.
+        let initial = host.reconnect(SEAT)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            let next = host.reconnect(SEAT)?;
+            require(
+                !next.exited
+                    && next.birth == initial.birth
+                    && next.holder == initial.holder
+                    && next.shell == initial.shell,
+                "seat changed or exited while waiting for output",
+            )?;
+            if next.bytes > initial.bytes {
+                break next;
+            }
+            require(Instant::now() < deadline, "no output after reconnect")?;
+        }
+    } else {
+        start(&host, SEAT)?
+    };
+    save(
+        &dir.join(format!("seat-{}.json", std::process::id())),
+        &status,
+    )
+}
+
+pub fn quit_update() -> io::Result<()> {
+    if let Some(writer) = UPDATE_WRITER.get() {
+        let host = Controller::new(writer)?;
+        let status = host.reconnect(SEAT)?;
+        host.stop(SEAT, &status.birth)?;
+    }
+    Ok(())
+}

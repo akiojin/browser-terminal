@@ -268,3 +268,24 @@ fn the_restore_audit_keeps_the_callers_spelling_of_the_data_directory() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[cfg(not(all(feature = "supervisor-lab", debug_assertions)))]
+#[test]
+fn ordinary_build_does_not_offer_the_holder_driver_or_create_a_reservation() {
+    let area = Area::new();
+    let product = area.install("install");
+    fs::write(area.0.join("holder-test"), []).unwrap();
+    let result = Command::new(&product)
+        .current_dir(&area.0)
+        .args(["--fixture-seat", "start", "a1000001"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!area.0.join("pty-supervisor").exists());
+    assert!(!area.0.join("install/holders").exists());
+    let (config, port) = area.config("config.toml", false);
+    let mut ordinary = start_from(&product, &config);
+    ordinary.wait(port, true);
+    assert!(!area.0.join("pty-supervisor").exists());
+    assert!(!area.0.join("install/holders").exists());
+}

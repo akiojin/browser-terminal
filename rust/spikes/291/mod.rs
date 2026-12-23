@@ -593,6 +593,9 @@ pub fn owned(area: &Path) {
         return;
     }
     let result = (|| -> io::Result<()> {
+        if dir.join("product-holder").is_file() {
+            return browser_terminal::supervisor::holder::observe_update(&dir);
+        }
         let plan = Plan::load(&dir)?;
         supervise(&dir, &plan)?;
         browser_terminal::supervisor::save_probe::arm(&dir);
@@ -607,6 +610,9 @@ pub fn owned(area: &Path) {
 }
 
 pub fn quit() {
+    if let Err(e) = browser_terminal::supervisor::holder::quit_update() {
+        eprintln!("holder fixture: {e}");
+    }
     if let Some(dir) = ACTIVE.get() {
         if let Err(e) = record(&dir.join("quit"), &ProcessId::current()) {
             eprintln!("comparison: shutdown request: {e}");

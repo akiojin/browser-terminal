@@ -27,7 +27,7 @@ pub mod unix;
 pub const NOT_INHERITED: &[&str] = &["NO_COLOR"];
 
 /// What to start, and how.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,

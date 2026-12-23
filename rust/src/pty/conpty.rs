@@ -77,7 +77,12 @@ impl PtyBackend for ConPtyBackend {
     }
 }
 
-/// BT-008 FR-18. Only the comparison workload gets a Job per PTY.
+/// Only retained PTYs use a seat Job. The ordinary backend stays unchanged.
+pub(crate) fn retained(spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+    spawn(spec, sink, true).map(|pty| Box::new(pty) as Box<dyn Pty>)
+}
+
+/// BT-008 FR-18. Only the comparison workload exposes handle numbers.
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 pub struct ComparisonHandles {
     pub input: usize,
@@ -126,7 +131,6 @@ impl Drop for PseudoConsole {
 /// The shell's process handle.
 struct Process {
     handle: isize,
-    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
     seat: Mutex<Option<crate::update::job::OwnJob>>,
 }
 
@@ -137,7 +141,6 @@ impl Process {
 
     /// End the process. Harmless when it has already exited.
     fn terminate(&self) {
-        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
         if self.seat.lock().unwrap().take().is_some() {
             return; // Closing this seat's Job also terminates its descendants.
         }
@@ -156,6 +159,7 @@ pub struct ConPty {
     output_number: usize,
     #[cfg(all(feature = "supervisor-lab", debug_assertions))]
     console_closed: Arc<std::sync::atomic::AtomicBool>,
+    isolated: bool,
     input: File,
     console: Arc<PseudoConsole>,
     process: Arc<Process>,
@@ -189,6 +193,22 @@ impl Pty for ConPty {
         // handle is held, and needs nothing else of the PTY.
         let process = self.process.clone();
         Arc::new(move || process.terminate())
+    }
+
+    fn end_handle(&self) -> super::EndHandle {
+        if !self.isolated {
+            return Arc::new(|| {});
+        }
+        // EOF can race the return of ClosePseudoConsole. Join the close
+        // through its mutex before the holder publishes its final receipt.
+        // The reader keeps draining the pipe on its own thread.
+        let process = self.process.clone();
+        let console = self.console.clone();
+        Arc::new(move || {
+            // SAFETY: the Arc keeps the process handle open for the wait.
+            unsafe { WaitForSingleObject(process.handle(), INFINITE) };
+            console.close();
+        })
     }
 
     fn pid(&self) -> u32 {
@@ -356,7 +376,6 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
         let cwd = wide(spec.cwd.as_os_str());
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
         let flags = if _isolate { flags | windows_sys::Win32::System::Threading::CREATE_SUSPENDED } else { flags };
         let created = CreateProcessW(
             std::ptr::null(),
@@ -377,7 +396,6 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
         }
         // Assign before the first instruction so even the first child
         // belongs to this seat. A failed assignment starts nothing.
-        #[cfg(all(feature = "supervisor-lab", debug_assertions))]
         let seat = if _isolate {
             let assigned = crate::update::job::OwnJob::create(crate::update::verdict::JOB_KILL_ON_CLOSE)
                 .and_then(|job| {
@@ -400,7 +418,6 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
         CloseHandle(pi.hThread);
         let process = Arc::new(Process {
             handle: pi.hProcess as isize,
-            #[cfg(all(feature = "supervisor-lab", debug_assertions))]
             seat: Mutex::new(seat),
         });
         let pid = pi.dwProcessId;
@@ -456,6 +473,7 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
             output_number,
             #[cfg(all(feature = "supervisor-lab", debug_assertions))]
             console_closed,
+            isolated: _isolate,
             input,
             console,
             process,
