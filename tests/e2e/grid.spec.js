@@ -275,3 +275,17 @@ test("narrowing the window repaints the entire line without fresh output", async
   await page.setViewportSize(wide);
   await expect.poll(drawn).toEqual([line]);
 });
+
+test("resizing repaints the background of a compact history row", async ({ page }) => {
+  await openWithLines(page);
+  await page.evaluate(() => {
+    term.feed("\x1b[2J\x1b[H\x1b[41mX\x1b[0m" + "\r\n".repeat(term.rows));
+    viewOffset = 1;
+    requestRender();
+  });
+  const width = () => page.locator("#term .trow").first().locator(".bgseg").evaluate(el => el.getBoundingClientRect().width);
+  const before = await width();
+  await page.setViewportSize({ ...page.viewportSize(), width: 780 });
+  await expect.poll(width).toBeLessThan(before);
+  expect(await width()).toBeCloseTo(await page.evaluate(() => term.cols * charW), 0);
+});

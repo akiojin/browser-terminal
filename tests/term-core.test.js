@@ -1620,6 +1620,34 @@ function splitAfter(s, marker) { // [through marker, rest]
   hidden.feed("\x1b[?1049l!");
   eq(hidden.screenText(), "abcde\nfghij\n!\n", "resize: the saved main screen and cursor reflow together");
 
+  const nowrap = new TermCore(4, 2);
+  nowrap.feed("abcd\x1b[?1049h\x1b[?7l\x1b[?1049l!");
+  eq(nowrap.screenText(), "abc!\n", "resize: disabling wrap in the alternate screen cancels pending wrap");
+
+  for (const alt of [false, true]) {
+    const t = new TermCore(60, 5);
+    const text = "ABCDEF".split("").map(c => c.repeat(20)).join("");
+    t.feed(text + "\x1b[H");
+    if (alt) t.feed("\x1b[?1049h");
+    t.resize(20, 5);
+    if (alt) t.feed("\x1b[?1049l");
+    t.feed("!");
+    eq(t.lineText(0), "!" + "A".repeat(19), "resize: cursor stays on A, alternate=" + alt);
+    eq(t.scrollback.length, 0, "resize: the cursor row never enters history");
+    t.resize(60, 5);
+    eq(t.historyText().trimEnd(), "!" + text.slice(1), "resize: rows below the cursor return in order");
+    t.resize(20, 5);
+    t.feed("\x1b[2J");
+    t.resize(60, 5);
+    eq(t.historyText().trimEnd(), "", "resize: cleared rows never return");
+  }
+
+  const promptOnly = new TermCore(60, 5);
+  promptOnly.feed("a".repeat(60) + "\x1b[5;1H\x1b]133;A\x07\x1b[H");
+  promptOnly.resize(20, 5);
+  promptOnly.resize(60, 5);
+  eq(promptOnly.promptOf(4), 1, "resize: a prompt alone keeps its row");
+
   // A resize does not rebuild the history (it did: every row, every time).
   const rz = new TermCore(20, 3);
   rz.feed("one two three four\r\nfive\r\nsix\r\nseven\r\neight\r\n");
@@ -3215,6 +3243,20 @@ else {
     eq(t.imageHidden(sb, t.imagesAt(sb)[0]), false, "image: the alternate screen's own are drawn");
     t.feed("\x1b[?1049l");
     eq(t.imageHidden(22, im), false, "image: back on the main screen it is drawn again");
+  }
+  {
+    const image = id => ref(id, 8, 8, "auto;auto;1;1");
+    const t = new TermCore(20, 5);
+    t.feed("a".repeat(19) + image(1) + "bc" + image(2));
+    t.resize(40, 5);
+    eq(JSON.stringify(t.imagesAt(0)?.map(im => [im.id, im.x])), "[[1,19],[2,21]]", "resize: merged rows retain both image anchors");
+    t.resize(20, 5);
+    eq(t.imagesAt(1)?.[0].x, 1, "resize: an image follows the split back to its column");
+    const bottom = new TermCore(60, 5);
+    bottom.feed("a".repeat(60) + "\x1b[5;1H" + image(3) + "\x1b[H");
+    bottom.resize(20, 5);
+    bottom.resize(60, 5);
+    eq(bottom.imagesAt(4)?.[0].id, 3, "resize: an image alone keeps its row");
   }
   {
     // doNotMoveCursor: the cursor stays.
