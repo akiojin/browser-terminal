@@ -1683,17 +1683,191 @@ function splitAfter(s, marker) { // [through marker, rest]
     eq(t.lineText(0), " ".repeat(19) + "!", "resize: saved column fits the source row for ?" + mode);
   }
 
-  // A resize does not rebuild the history (it did: every row, every time).
+  // Another width folds the history's lines anew (#326); a row whose line
+  // looks the same is not made again.
   const rz = new TermCore(20, 3);
   rz.feed("one two three four\r\nfive\r\nsix\r\nseven\r\neight\r\n");
   const rows = rz.scrollback.slice();
   rz.resize(10, 3);
-  ok(rows.every((r, i) => rz.scrollback[i] === r), "history: a narrower screen leaves the history's rows alone");
-  eq(rz.rowText(rz.scrollback[0]), "one two th", "history: a narrower screen shows (and copies) a row up to its width");
+  eq(rz.scrollbackText(), "one two th\nree four\nfive\nsix", "history: a narrower screen folds a long row, and shows all of it");
+  ok(rows.slice(1).every((r, i) => rz.scrollback[i + 2] === r), "history: ... and leaves the rows that fit alone");
   rz.resize(30, 3);
-  ok(rows.every((r, i) => rz.scrollback[i] === r), "history: a wider screen leaves them alone too");
+  eq(rz.scrollbackText(), "one two three four\nfive\nsix", "history: a wider screen joins the row again");
   eq(rz.rowText(rz.scrollback[0]), "one two three four", "history: and the whole row is there again");
   eq(rz.visibleText(rz.scrollback.length).split("\n")[0], "one two three four", "history: the view reads it");
+
+  { // What a row carries goes with its text: styles, wide characters, links, prompts, images.
+    const t = new TermCore(12, 2);
+    t.feed("\x1b]133;A\x07\x1b[31mabc\x1b[0m界defg界hi\r\n\x1b]133;A\x07\r\nz\r\n\r\n");
+    t.scrollback[0].images = [{ id: 1, x: 3, c: 2, r: 1 }, { id: 2, x: 9, c: 1, r: 1 }];
+    const before = JSON.stringify(t.scrollback.map((row) => [...row]));
+    t.resize(4, 2);
+    eq(t.scrollback.slice(0, 5).map((row) => t.rowText(row)).join("|"), "abc|界de|fg界|hi|", "history: a wide character is not cut in two");
+    eq(t.scrollback[0].wrapPad + "," + t.scrollback[1][0].w + "," + t.scrollback[1][1].w, "1,2,0", "history: ... it moves with both its cells");
+    ok(t.scrollback[0][0].s.fg !== null && t.scrollback[1][0].s.fg === null, "history: the style follows the text");
+    eq([0, 1, 2, 3, 4].map((i) => t.promptOf(i)).join(""), "10001", "history: a prompt stays on its line's first row, with or without text");
+    eq(JSON.stringify(t.scrollback.map((row) => (row.images || []).map((im) => [im.id, im.x]))).slice(0, 25), "[[],[[1,0]],[[2,2]],[],[]", "history: an image stays at its cell");
+    t.resize(12, 2);
+    eq(JSON.stringify(t.scrollback.map((row) => [...row])), before, "history: and back, it is as it was");
+    eq(JSON.stringify(t.scrollback[0].images.map((im) => im.x)), "[3,9]", "history: ... the images too");
+  }
+  { // The blanks before a wrap are text, though the history does not keep them.
+    const t = new TermCore(10, 2);
+    t.feed("ab" + " ".repeat(8) + "cd\r\n\r\n\r\n");
+    eq(t.scrollback[0].length, 2, "history: (the blanks at the wrap are not kept)");
+    t.resize(20, 2);
+    eq(t.rowText(t.scrollback[0]), "ab        cd", "history: the blanks at a wrap are there when it is joined");
+  }
+  { // A line that is on both sides of the edge between history and screen
+    const t = new TermCore(6, 3);
+    t.feed("0123456789abcdefghijkl\r\nend"); // 4 rows and "end": two are in the history
+    eq(t.scrollback.length, 2, "history: (a line lies half in the history)");
+    t.resize(10, 3);
+    eq(t.scrollbackText() + "|" + t.lineText(0), "0123456789\nab|cdefghijkl", "history: its part in the history is folded by itself; no row comes back");
+    eq(t.historyText().trimEnd(), "0123456789abcdefghijkl\nend", "history: ... and it is still one line");
+    t.resize(5, 3);
+    eq(t.historyText().trimEnd(), "0123456789abcdefghijkl\nend", "history: ... at any width");
+  }
+  { // A row goes on in the next one only as long as what it went on with is there (#333).
+    const line = "0123456789abcdefghijklmnopqrstuvwxy"; // four rows of 10 columns
+    const across = () => { const t = new TermCore(10, 3); t.feed(line); return t; }; // the first row is in the history
+    const wider = (t) => { t.feed("\r\n\r\n\r\n\r\n"); t.resize(40, 3); return t.scrollbackText().split("\n").slice(0, 2).join("|"); };
+    for (const [name, seq] of [
+      ["Ctrl+L", "\x1b[H\x1b[2J"], ["home and erase below", "\x1b[H\x1b[J"], ["the row erased", "\x1b[H\x1b[2K"],
+      ["its characters erased", "\x1b[H\x1b[10X"], ["written over", "\x1b[H"], ["a line put in", "\x1b[H\x1b[L"], ["scrolled down", "\x1b[H\x1bM"],
+    ]) {
+      const t = across();
+      t.feed(seq + "NEW\x1b[K\r\n\x1b[J");
+      eq(wider(t), "0123456789|NEW", "wrap: the history's last row does not join what came instead: " + name);
+    }
+    {
+      const t = across();
+      t.feed("\x1b[Habcdefghij\r\nklmnopqrst\r\nuvwxy\x1b[K");
+      eq(wider(t), line + "|", "wrap: the same text painted again is still the rest of the line");
+    }
+    {
+      const t = across();
+      t.feed("\x1b[HabcNEW\x1b[K\r\n\x1b[J");
+      eq(wider(t), "0123456789|abcNEW", "wrap: ... another text that begins like it is not");
+    }
+    {
+      const t = across();
+      t.feed("\x1b[Habc\x1b[K\r\n\x1b[J");
+      eq(wider(t), "0123456789|abc", "wrap: ... nor is one that is only its beginning");
+    }
+    {
+      const t = new TermCore(10, 3);
+      t.feed("\r\n\r\n0123456789 \r\x1b[Kabc\r\n"); // a shell's way to make the line wrap
+      eq(wider(t), "|", "wrap: (two blank rows come first)");
+      ok(t.scrollbackText().includes("0123456789abc"), "wrap: a blank row that is written to for the first time goes on with the line");
+    }
+    { // Output without a newline at its end: the shell makes the row wrap with blanks, then erases from the next one's start.
+      const zsh = (cols, L) => "x".repeat(L) + "\x1b[7m%\x1b[27m" + " ".repeat(cols - 1) + "\r \r\r\x1b[0m\x1b[JP> \x1b[K";
+      const fish = (cols, L) => "x".repeat(L) + "~" + " ".repeat(cols - 1) + "\r \r\x1b[2KP> ";
+      for (const [name, mark, end] of [["zsh", zsh, "%"], ["fish", fish, "~"]]) {
+        const joined = [];
+        for (let L = 1; L < 80; L++) for (const inHistory of [true, false]) {
+          const t = new TermCore(80, 10);
+          t.feed(mark(80, L) + "echo AFTER\r\nAFTER\r\n" + (inHistory ? "\r\n".repeat(20) : ""));
+          t.resize(135, 10);
+          const rows = (t.scrollbackText() + "\n" + t.screenText()).split("\n").map((r) => r.trimEnd());
+          if (!rows.includes("x".repeat(L) + end) || !rows.includes("P> echo AFTER")) joined.push(L);
+        }
+        eq(joined.join(), "", "wrap: the prompt does not join output that ended without a newline: " + name);
+      }
+      const t = new TermCore(80, 10); // zsh paints its prompt again after a resize, from the row it is on
+      t.feed(zsh(80, 3)); t.resize(135, 10); t.feed("\r\r\x1b[0m\x1b[JP> ");
+      eq(t.lineText(0).trimEnd() + "|" + t.lineText(1).trimEnd(), "xxx%|P>", "wrap: ... and painting the prompt again does not erase that output");
+    }
+    {
+      const t = across();
+      t.feed("\x1b[?1049h\x1b[H\x1b[2Jprogram\x1b[?1049l");
+      eq(wider(t), line + "|", "wrap: what a full-screen program does on its own screen does not matter");
+    }
+    { // on the screen alone
+      const t = new TermCore(10, 5);
+      t.feed("0123456789abc\x1b[2K\rNEW");
+      t.resize(30, 5);
+      eq(t.lineText(0) + "|" + t.lineText(1), "0123456789|NEW", "wrap: a row of the screen does not join what came instead either");
+    }
+    { // a wrap at the bottom of a scroll region
+      const t = new TermCore(10, 5);
+      t.feed("\x1b[2;4r\x1b[4;1H0123456789abc\x1b[r\x1b[H");
+      t.resize(30, 5);
+      eq(t.screenText().includes("0123456789abc"), true, "wrap: a line that wraps while its region scrolls is one line");
+    }
+  }
+  { // Places on the screen are moved with their text too (#333).
+    const t = new TermCore(20, 8);
+    t.feed("0123456789abcdefXY\r\n界界界界界界Z\r\nend");
+    const a = { line: 0, x: 16 }, b = { line: 1, x: 12 };
+    const at = (p) => t.rowAtAbs(p.line - t.sbDropped)[p.x].t;
+    t.resize(5, 8, [a, b]);
+    eq([a.line, a.x, at(a), b.line, b.x, at(b)].join(), "3,1,X,6,4,Z", "history: a place on the screen follows its cell");
+    t.resize(20, 8, [a, b]);
+    eq([at(a), at(b), a.x, b.x].join(), "X,Z,16,12", "history: ... and back");
+    const c = new TermCore(20, 3);
+    c.feed("one\r\n0123456789abcdefXY\r\nend");
+    const p = { line: 1, x: 16 };
+    c.resize(5, 3, [p]);
+    eq(c.rowAtAbs(p.line - c.sbDropped)[p.x].t + "," + (p.line < c.scrollback.length), "X,false", "history: ... also when rows go into the history");
+    c.resize(4, 1, [p]);
+    eq(c.rowAtAbs(p.line - c.sbDropped)[p.x].t + "," + (p.line < c.scrollback.length), "X,true", "history: ... and when its own does");
+  }
+  { // Places are moved with their text, and the known starts of older output with their lines.
+    const t = new TermCore(20, 2);
+    for (let i = 0; i < 10; i++) t.feed("line " + i + " 0123456789\r\n");
+    t.setHistoryStart(500, null);
+    t.histMarks.push({ line: 4, at: 900 });
+    const place = { line: 6, x: 12 }, screen = { line: t.scrollback.length, x: 0 };
+    const ch = (p) => t.scrollback[p.line - t.sbDropped][p.x].t;
+    const was = ch(place);
+    t.resize(10, 2, [place, screen]);
+    eq(place.line + "," + place.x + "," + ch(place), "13,2," + was, "history: a place follows its cell into the folded row");
+    eq(JSON.stringify(t.histMarks), '[{"line":0,"at":500},{"line":8,"at":900}]', "history: the places of older output stay at their lines");
+    eq(t.histFrom, 500, "history: ... so the first line's is still known");
+    t.resize(20, 2, [place]);
+    eq(place.line + "," + place.x, "6,12", "history: and back");
+  }
+  { // Folding is not a reason to let lines go.
+    const t = new TermCore(40, 2, { scrollbackLimit: 104 });
+    for (let i = 0; i < 101; i++) t.feed("line " + i + " " + "x".repeat(25) + "\r\n");
+    eq(t.scrollback.length, 100, "history: (it is all but full: folding the screen adds a few rows)");
+    t.resize(10, 2);
+    ok(t.scrollback.length > 300, "history: folded rows are more than the limit");
+    t.setHistoryLimit(1000); t.setHistoryLimit(104);
+    eq(t.rowText(t.scrollback[0]), "line 0 xxx", "history: ... and the oldest line is still there");
+    t.feed("new\r\n".repeat(20));
+    ok(t.historyHeld <= 104, "history: with new output the limit holds");
+    ok(t.scrollback.length > 200, "history: ... and only about as many lines go as came: " + t.scrollback.length);
+    t.feed("new\r\n".repeat(2000));
+    ok(t.scrollback.length <= 106, "history: when all that was folded has gone, the limit is the limit: " + t.scrollback.length);
+    t.clearView();
+    eq(t.historyHeld, 0, "history: cleared, it holds nothing");
+  }
+  { // Whatever is printed and however the window changes, no text is lost,
+    // none is doubled, and no row is wider than the screen.
+    let seed = 326;
+    const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 8) % n; };
+    let bad = "";
+    for (let k = 0; k < 400 && !bad; k++) {
+      const t = new TermCore(4 + rnd(30), 2 + rnd(5));
+      const want = [];
+      for (let step = 0; step < 6 && !bad; step++) {
+        for (let i = rnd(6); i >= 0; i--) {
+          let line = "";
+          for (let c = rnd(60); c > 0; c--) line += ["a", "b", " ", "界", "7"][rnd(5)];
+          line += "."; // (blanks at a line's end are not kept)
+          want.push(line);
+          t.feed(line + "\r\n");
+        }
+        t.resize(3 + rnd(40), 2 + rnd(5));
+        if (t.historyText().trimEnd() !== want.join("\n")) bad = "text, round " + k;
+        if (t.scrollback.some((row) => row.length > t.cols || (row.wrapped || 0) > t.cols)) bad = "width, round " + k;
+      }
+    }
+    eq(bad, "", "history: random output and sizes keep every character once, within the width");
+  }
 
   // A combining character that arrives right after its row moved into
   // the history still lands on its base.
@@ -1889,15 +2063,15 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     eq(list(found(t, "zzab")), "", "find: an erased row no longer goes on into the next");
     eq(list(found(t, "ab")), "1:0", "find: (the next row is still there)");
   }
-  { // a narrower window cuts a wrapped row: what is not shown is not found
+  { // a narrower window folds the history's lines anew: they are still found (#326)
     const t = new TermCore(10, 3);
     t.feed("0123456789abc\r\n");
     for (let i = 0; i < 6; i++) t.feed("\r\n");
     ok(t.scrollback.length >= 2, "find: (the wrapped line is in the history, where a row keeps its text)");
     t.resize(6, 3);
-    eq(list(found(t, "89ab")), "", "find: a row cut off by a narrower window does not go on into the next");
-    eq(list(found(t, "345")), "0:3", "find: ... what is shown of it is found");
-    eq(list(found(t, "678")), "", "find: ... what is cut off is not");
+    eq(list(found(t, "89ab")), "1:2", "find: a line of the history is found where it is folded to");
+    eq(list(found(t, "345")), "0:3", "find: ... at the start of it");
+    eq(list(found(t, "4567")), "0:4", "find: ... and across the new wrap");
     t.resize(20, 3);
     eq(list(found(t, "89ab")), "0:8", "find: in a wider window it is one line again");
     // The live screen reflows instead of losing the end of the row (#324).
@@ -2035,7 +2209,7 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     t.feed("0123456789abc\r\n");
     for (let i = 0; i < 6; i++) t.feed("\r\n");
     t.resize(6, 3);
-    eq(t.historyText().replace(/\n+$/, ""), "012345\nabc", "copy history: a row cut off by a narrower window is copied as it is shown");
+    eq(t.historyText().replace(/\n+$/, ""), "0123456789abc", "copy history: a line folded by a narrower window is copied as one line");
     eq(new TermCore(10, 3).historyText().replace(/\n+$/, ""), "", "copy history: nothing printed, nothing copied");
   }
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");

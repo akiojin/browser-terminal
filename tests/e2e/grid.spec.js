@@ -289,3 +289,113 @@ test("resizing repaints the background of a compact history row", async ({ page 
   await expect.poll(width).toBeLessThan(before);
   expect(await width()).toBeCloseTo(await page.evaluate(() => term.cols * charW), 0);
 });
+
+test("a narrower window folds the history too: scrolled up, the end of a long line is shown (#326)", async ({ page }) => {
+  await openWithLines(page);
+  const wide = page.viewportSize();
+  const line = await page.evaluate(() => {
+    const text = "HEAD" + "x".repeat(term.cols - 10) + "TAIL";
+    // Long lines above and below it, so that the view has to move with it.
+    const other = ("y".repeat(term.cols - 5) + "\r\n").repeat(30);
+    term.feed("\x1b[2J\x1b[H" + other + text + "\r\n" + other + "\r\n".repeat(term.rows));
+    const at = term.scrollback.findIndex((row) => term.rowText(row) === text);
+    term.sbAdded = 0; // (the view is put there after they came)
+    viewOffset = term.scrollback.length - at;
+    requestRender();
+    return text;
+  });
+  const rows = page.locator("#term .trow");
+  const top = (n) => rows.evaluateAll((els, n) => els.slice(0, n).map((el) => el.textContent.trimEnd()).join(""), n);
+  await expect.poll(() => top(1)).toBe(line);
+  await page.setViewportSize({ ...wide, width: 780 });
+  await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(line.length);
+  const folded = await page.evaluate((n) => Math.ceil(n / term.cols), line.length);
+  await expect.poll(() => top(folded)).toBe(line);
+  await page.setViewportSize(wide);
+  await expect.poll(() => top(1)).toBe(line);
+});
+
+test("the current match of the search stays the same one when the window's width changes (#326)", async ({ page }) => {
+  await openWithLines(page);
+  const wide = page.viewportSize();
+  await page.evaluate(() => {
+    let out = "\x1b[2J\x1b[H";
+    for (let i = 0; i < 40; i++) out += "z".repeat(term.cols - 12) + "needle" + i + "\r\n";
+    term.feed(out + "\r\n".repeat(term.rows));
+    requestRender();
+  });
+  await page.keyboard.press("Control+Shift+F");
+  await page.locator("#findq").fill("needle");
+  const count = page.locator("#findcount");
+  await expect(count).toHaveText("40 / 40");
+  for (let i = 0; i < 15; i++) await page.keyboard.press("Enter");
+  await expect(count).toHaveText("25 / 40");
+  const cols = await page.evaluate(() => term.cols);
+  await page.setViewportSize({ ...wide, width: 780 });
+  await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(cols);
+  await expect(count).toHaveText("25 / 40");
+  await page.setViewportSize(wide);
+  await expect.poll(() => page.evaluate(() => term.cols)).toBe(cols);
+  await expect(count).toHaveText("25 / 40");
+});
+
+test("a match on the screen stays the current one when the window's width changes (#333)", async ({ page }) => {
+  await openWithLines(page);
+  const wide = page.viewportSize();
+  await page.evaluate(() => {
+    let out = "\x1b[2J\x1b[H";
+    for (let i = 0; i < 12; i++) out += "z".repeat(term.cols - 12) + "needle" + i + "\r\n";
+    term.feed(out);
+    requestRender();
+  });
+  await page.keyboard.press("Control+Shift+F");
+  await page.locator("#findq").fill("needle");
+  const count = page.locator("#findcount");
+  await expect(count).toHaveText("12 / 12");
+  for (let i = 0; i < 6; i++) await page.keyboard.press("Enter");
+  await expect(count).toHaveText("6 / 12");
+  const cols = await page.evaluate(() => term.cols);
+  for (const width of [780, 1000, 780]) {
+    await page.setViewportSize({ ...wide, width });
+    await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(cols);
+    await page.waitForTimeout(400); // (the window has settled, and was painted)
+    await expect(count).toHaveText("6 / 12");
+  }
+  await page.setViewportSize(wide);
+  await expect.poll(() => page.evaluate(() => term.cols)).toBe(cols);
+  await expect(count).toHaveText("6 / 12");
+});
+
+test("zsh's prompt does not join output that ended without a newline when the window gets wider (#333)", async ({ page }) => {
+  test.skip(!fs.existsSync("/bin/zsh"), "needs zsh");
+  const wide = page.viewportSize();
+  await page.setViewportSize({ ...wide, width: 780 });
+  await page.goto(`${base}/?token=${TOKEN}&session=new`);
+  await expect(page.locator("#tabs .tab")).toHaveCount(1);
+  const lines = () => page.evaluate(() => [...term.scrollback, ...term.grid].map((row) => term.rowText(row).trimEnd()));
+  await expect.poll(async () => (await lines()).join("").length, { timeout: 30000 }).toBeGreaterThan(0);
+  await page.waitForTimeout(1500); // the shell's line editor is up
+  await page.keyboard.type("PS1='P> ' exec /bin/zsh -f");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await lines()).includes("P>"), { timeout: 30000 }).toBe(true);
+  const cols = await page.evaluate(() => term.cols);
+  const resize = async (size, wider) => {
+    await page.setViewportSize(size);
+    await expect.poll(() => page.evaluate((cols) => term.cols > cols, cols)).toBe(wider);
+    await page.waitForTimeout(800); // (zsh has painted its prompt again)
+  };
+  await page.keyboard.type("printf abc");
+  await page.keyboard.press("Enter");
+  await expect.poll(lines).toContain("abc%");
+  await resize(wide, true); // the output is right above the prompt
+  expect(await lines()).toContain("abc%");
+  await resize({ ...wide, width: 780 }, false);
+  await page.keyboard.type("printf def");
+  await page.keyboard.press("Enter");
+  await expect.poll(lines).toContain("def%");
+  await page.keyboard.type("echo AFTER; seq 1 60");
+  await page.keyboard.press("Enter");
+  await expect.poll(lines).toContain("60");
+  await resize(wide, true); // … and it is in the history
+  expect(await lines()).toEqual(expect.arrayContaining(["def%", "P> echo AFTER; seq 1 60"]));
+});
