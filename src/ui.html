@@ -1438,7 +1438,8 @@ class TermCore {
   // Repack only the main screen. A PTY need not send the old output
   // again after a resize (#324). Keep hard breaks, and omit the padding
   // left when a double-width character moved to the next row.
-  reflowScreen(grid, cursor) {
+  // `points`, [{ y, x }], are places in `grid`: each is moved with its cell.
+  reflowScreen(grid, cursor, points = []) {
     const result = [];
     // A ?1048h save can predate a shrink followed by ?47h. Clamp to
     // the source row before counting the pending wrap's insertion point.
@@ -1455,9 +1456,11 @@ class TermCore {
       cursor.x = Math.min(col, this.cols - 1);
       cursor.wrapPending = col === this.cols && this.wrapMode;
     };
+    const moved = [];
     for (let y = 0; y < grid.length; y++) {
       const row = grid[y];
       if (!dest) startRow();
+      const here = points.filter((p) => p.y === y);
       const joins = row.wrapped && y + 1 < grid.length;
       const end = joins ? row.wrapped - (row.wrapPad || 0)
                         : Math.max(this.rowContentLength(row), y === cy ? cx : 0);
@@ -1479,12 +1482,15 @@ class TermCore {
           }
         }
         if (y === cy && x === cx) placeCursor();
+        for (const p of here) if (p.x === x) moved.push([p, result.length - 1, col]);
         if (cell === this.lastCell) this.lastCellRow = dest;
         dest[col++] = cell;
       }
       if (y === cy && cx >= extent) placeCursor();
+      for (const p of here) if (p.x >= extent) moved.push([p, result.length - 1, Math.min(col, this.cols - 1)]);
       if (!joins) dest = null;
     }
+    for (const [p, y, x] of moved) { p.y = y; p.x = x; }
     return result;
   }
 
@@ -1603,7 +1609,11 @@ class TermCore {
         this.wrapPending = false;
       } else {
         const cursor = this.saveCursor();
-        this.grid = this.reflowScreen(this.grid, cursor);
+        // (A place that is not in the history is counted on from its end.)
+        const end = this.sbDropped + this.scrollback.length;
+        const points = (places || []).filter((p) => p.line >= end).map((of) => ({ of, y: of.line - end, x: of.x }));
+        this.grid = this.reflowScreen(this.grid, cursor, points);
+        for (const p of points) { p.of.line = end + p.y; p.of.x = p.x; }
         this.cx = cursor.x;
         this.cy = cursor.y;
         this.wrapPending = cursor.wrapPending;
@@ -1831,7 +1841,9 @@ class TermCore {
 
   scrollUp(top, bottom, n) {
     if (bottom === this.rows - 1 && this.grid.resizeTail) delete this.grid.resizeTail;
+    if (top > 0) this.breakAbove(top);
     for (let i = 0; i < n; i++) {
+      if (this.grid[bottom].wrapped) this.grid[bottom].wrapped = 0; // a blank row follows it now
       const removed = this.grid.splice(top, 1)[0];
       if (top === 0 && !this.altActive) this.pushScrollback(removed);
       this.grid.splice(bottom, 0, this.blankRow());
@@ -1839,10 +1851,12 @@ class TermCore {
   }
   scrollDown(top, bottom, n) {
     if (bottom === this.rows - 1 && this.grid.resizeTail) delete this.grid.resizeTail;
+    this.breakAbove(top);
     for (let i = 0; i < n; i++) {
       this.grid.splice(bottom, 1);
       this.grid.splice(top, 0, this.blankRow());
     }
+    this.grid[bottom].wrapped = 0; // what it went on in is gone
   }
   index() { // LF: move down, scrolling at region bottom
     if (this.cy === this.scrollBottom) this.scrollUp(this.scrollTop, this.scrollBottom, 1);
@@ -1963,6 +1977,7 @@ class TermCore {
     for (let y = 0; y < this.rows; y++) if (this.rowText(this.grid[y]) !== "") last = y;
     for (let y = 0; y <= last; y++) this.pushScrollback(this.grid[y]);
     this.grid = this.blankGrid();
+    this.breakAbove(0);
     this.cx = 0; this.cy = this.rows - 1;
     this.wrapPending = false;
     this.scrollTop = 0; this.scrollBottom = this.rows - 1;
@@ -1986,6 +2001,32 @@ class TermCore {
     for (let y = 0; y <= last; y++) this.pushScrollback(this.grid[y].slice());
   }
 
+  // A row that is wrapped says that it goes on in the next one. When what
+  // it went on with is gone — erased, written over, or moved away — it does
+  // not: another line that comes there is not joined to it (#326). The row
+  // above the screen's first one is the history's last.
+  rowAbove(y) { return y > 0 ? this.grid[y - 1] : this.altActive ? null : this.scrollback[this.scrollback.length - 1]; }
+  breakAbove(y) {
+    const above = this.rowAbove(y);
+    if (above && above.wrapped) above.wrapped = 0;
+  }
+  blankFrom(row, x) { // no text from cell `x` on?
+    for (; x < row.length; x++) if (row[x].w !== 0 && row[x].t !== " ") return false;
+    return true;
+  }
+  // `text` is about to be written over the row that goes on from the one
+  // above, from its first cell on (`same`: how far it was the text that is
+  // there). The console paints its screen again after a resize: the same
+  // text is still the rest of that line, another one is not. What is
+  // written behind the row's text only adds to it.
+  writeOver(row, text, width) {
+    const above = this.rowAbove(this.cy), x = this.cx;
+    if (!above || !above.wrapped || this.blankFrom(row, x)) { if (row.same) row.same = 0; return; }
+    if (row[x].t === text && row[x].w === width) { row.same = x + width; return; }
+    above.wrapped = 0;
+    row.same = 0;
+  }
+
   // --- printing -------------------------------------------------------------
   printChar(ch, cp) {
     const width = tcCharWidth(cp);
@@ -1997,11 +2038,14 @@ class TermCore {
       return;
     }
     // A row whose text goes on in the next one says so (`wrapped`: the
-    // width it was wrapped at), for search, copying and reflow.
+    // width it was wrapped at), for search, copying and reflow. (Said after
+    // the screen has scrolled: scrolling takes it from the last row.)
+    let goesOn = false; // this character is the first one after a wrap
     if (this.wrapPending) {
       const full = this.grid[this.cy];
-      full.wrapped = this.cols; full.wrapPad = 0;
       this.cx = 0; this.index(); this.wrapPending = false;
+      full.wrapped = this.cols; full.wrapPad = 0;
+      goesOn = true;
     }
     if (this.cx + width > this.cols) { // wide char that does not fit: wrap first
       const lastRow = this.grid[this.cy];
@@ -2009,10 +2053,16 @@ class TermCore {
         lastRow[this.cols - 2] = { t: " ", w: 1, s: this.style };
       lastRow[this.cols - 1] = { t: " ", w: 1, s: this.style };
       this.touchRowArr(lastRow);
-      lastRow.wrapped = this.cols; lastRow.wrapPad = 1; // its last cell is no text: the character went on
       this.cx = 0; this.index();
+      lastRow.wrapped = this.cols; lastRow.wrapPad = 1; // its last cell is no text: the character went on
+      goesOn = true;
     }
     const row = this.grid[this.cy];
+    let text = ch;
+    const charset = this.gl === 0 ? this.g0 : this.g1;
+    if (charset === "0" && TC_DEC_GRAPHICS[ch]) text = TC_DEC_GRAPHICS[ch];
+    if (goesOn) { if (row.same) row.same = 0; }
+    else if ((this.cx === 0 || row.same === this.cx) && !this.insertMode) this.writeOver(row, text, width);
     // Overwriting either half of a wide char erases the whole char: blank
     // the sibling half so no orphan lead/continuation cell survives (a
     // leftover half renders as a stale glyph the app never repaints).
@@ -2029,9 +2079,6 @@ class TermCore {
       if (width === 2 && this.cx + 2 < this.cols && row[this.cx + 1] && row[this.cx + 1].w === 2)
         row[this.cx + 2] = { t: " ", w: 1, s: this.style };
     }
-    let text = ch;
-    const charset = this.gl === 0 ? this.g0 : this.g1;
-    if (charset === "0" && TC_DEC_GRAPHICS[ch]) text = TC_DEC_GRAPHICS[ch];
     const cell = { t: text, w: width, s: this.style };
     if (this.link) cell.l = this.link;
     row[this.cx] = cell;
@@ -2065,6 +2112,9 @@ class TermCore {
     // to cover a pair that a range boundary cuts through.
     if (x0 > 0 && row[x0] && row[x0].w === 0) x0--;
     if (x1 < this.cols - 1 && row[x1] && row[x1].w === 2) x1++;
+    // Its start is erased, or the rest of a text that was only begun again.
+    // (A row that is blank yet loses nothing: shells erase it as they wrap.)
+    if ((x0 === 0 || x0 <= row.same) && !this.blankFrom(row, x0)) { this.breakAbove(y); if (row.same) row.same = 0; }
     for (let x = x0; x <= x1 && x < this.cols; x++) row[x] = { t: " ", w: 1, s: es };
     if (x1 >= this.cols - 1) row.wrapped = 0; // its end is erased: it no longer goes on in the next row
     if (x0 === 0 && x1 >= this.cols - 1 && row.prompt) row.prompt = 0; // erased whole: no prompt's row any more
@@ -2156,6 +2206,7 @@ class TermCore {
       case "J": {
         const mode = nums.length > 0 ? nums[0] : 0;
         if (mode === 0 || mode === 2) delete this.grid.resizeTail;
+        if (mode === 2 || (mode === 0 && this.cy === 0 && this.cx === 0)) this.breakAbove(0);
         if (mode === 0) { this.eraseCells(this.cy, this.cx, this.cols - 1);
           for (let y = this.cy + 1; y < this.rows; y++) this.eraseCells(y, 0, this.cols - 1); }
         else if (mode === 1) { this.eraseCells(this.cy, 0, this.cx);
@@ -2413,6 +2464,7 @@ class TermCore {
   doDecAln() { // ESC # 8: fill screen with E
     for (let y = 0; y < this.rows; y++) {
       for (let x = 0; x < this.cols; x++) this.grid[y][x] = { t: "E", w: 1, s: TC_DEF_STYLE };
+      this.breakAbove(y); this.grid[y].wrapped = 0;
       this.touchRowArr(this.grid[y]);
     }
   }
@@ -6833,7 +6885,12 @@ function resizeTerm(cols, rows) {
   // still told of them (render()).
   prevSbLen += term.sbAdded;
   term.sbAdded = 0;
-  if (refold && findOpen && findTerm === term) findSync(true);
+  // A match that is not to be seen at this size — it is below the rows that
+  // fit, or cut off on the alternate screen — is kept for when it is again.
+  if (refold && findOpen && findCur && findTerm === term) {
+    const row = findCur.line - term.sbDropped, n = term.scrollback.length;
+    if (row < n || (!term.altActive && row < n + term.rows)) findSync(true);
+  }
 }
 function measure() {
   // The cell: the font's own advance and line height, each rounded to a

@@ -338,3 +338,30 @@ test("the current match of the search stays the same one when the window's width
   await expect.poll(() => page.evaluate(() => term.cols)).toBe(cols);
   await expect(count).toHaveText("25 / 40");
 });
+
+test("a match on the screen stays the current one when the window's width changes (#333)", async ({ page }) => {
+  await openWithLines(page);
+  const wide = page.viewportSize();
+  await page.evaluate(() => {
+    let out = "\x1b[2J\x1b[H";
+    for (let i = 0; i < 12; i++) out += "z".repeat(term.cols - 12) + "needle" + i + "\r\n";
+    term.feed(out);
+    requestRender();
+  });
+  await page.keyboard.press("Control+Shift+F");
+  await page.locator("#findq").fill("needle");
+  const count = page.locator("#findcount");
+  await expect(count).toHaveText("12 / 12");
+  for (let i = 0; i < 6; i++) await page.keyboard.press("Enter");
+  await expect(count).toHaveText("6 / 12");
+  const cols = await page.evaluate(() => term.cols);
+  for (const width of [780, 1000, 780]) {
+    await page.setViewportSize({ ...wide, width });
+    await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(cols);
+    await page.waitForTimeout(400); // (the window has settled, and was painted)
+    await expect(count).toHaveText("6 / 12");
+  }
+  await page.setViewportSize(wide);
+  await expect.poll(() => page.evaluate(() => term.cols)).toBe(cols);
+  await expect(count).toHaveText("6 / 12");
+});

@@ -1728,6 +1728,74 @@ function splitAfter(s, marker) { // [through marker, rest]
     t.resize(5, 3);
     eq(t.historyText().trimEnd(), "0123456789abcdefghijkl\nend", "history: ... at any width");
   }
+  { // A row goes on in the next one only as long as what it went on with is there (#333).
+    const line = "0123456789abcdefghijklmnopqrstuvwxy"; // four rows of 10 columns
+    const across = () => { const t = new TermCore(10, 3); t.feed(line); return t; }; // the first row is in the history
+    const wider = (t) => { t.feed("\r\n\r\n\r\n\r\n"); t.resize(40, 3); return t.scrollbackText().split("\n").slice(0, 2).join("|"); };
+    for (const [name, seq] of [
+      ["Ctrl+L", "\x1b[H\x1b[2J"], ["home and erase below", "\x1b[H\x1b[J"], ["the row erased", "\x1b[H\x1b[2K"],
+      ["its characters erased", "\x1b[H\x1b[10X"], ["written over", "\x1b[H"], ["a line put in", "\x1b[H\x1b[L"], ["scrolled down", "\x1b[H\x1bM"],
+    ]) {
+      const t = across();
+      t.feed(seq + "NEW\x1b[K\r\n\x1b[J");
+      eq(wider(t), "0123456789|NEW", "wrap: the history's last row does not join what came instead: " + name);
+    }
+    {
+      const t = across();
+      t.feed("\x1b[Habcdefghij\r\nklmnopqrst\r\nuvwxy\x1b[K");
+      eq(wider(t), line + "|", "wrap: the same text painted again is still the rest of the line");
+    }
+    {
+      const t = across();
+      t.feed("\x1b[HabcNEW\x1b[K\r\n\x1b[J");
+      eq(wider(t), "0123456789|abcNEW", "wrap: ... another text that begins like it is not");
+    }
+    {
+      const t = across();
+      t.feed("\x1b[Habc\x1b[K\r\n\x1b[J");
+      eq(wider(t), "0123456789|abc", "wrap: ... nor is one that is only its beginning");
+    }
+    {
+      const t = new TermCore(10, 3);
+      t.feed("\r\n\r\n0123456789 \r\x1b[Kabc\r\n"); // a shell's way to make the line wrap
+      eq(wider(t), "|", "wrap: (two blank rows come first)");
+      ok(t.scrollbackText().includes("0123456789abc"), "wrap: a blank row that is written to for the first time goes on with the line");
+    }
+    {
+      const t = across();
+      t.feed("\x1b[?1049h\x1b[H\x1b[2Jprogram\x1b[?1049l");
+      eq(wider(t), line + "|", "wrap: what a full-screen program does on its own screen does not matter");
+    }
+    { // on the screen alone
+      const t = new TermCore(10, 5);
+      t.feed("0123456789abc\x1b[2K\rNEW");
+      t.resize(30, 5);
+      eq(t.lineText(0) + "|" + t.lineText(1), "0123456789|NEW", "wrap: a row of the screen does not join what came instead either");
+    }
+    { // a wrap at the bottom of a scroll region
+      const t = new TermCore(10, 5);
+      t.feed("\x1b[2;4r\x1b[4;1H0123456789abc\x1b[r\x1b[H");
+      t.resize(30, 5);
+      eq(t.screenText().includes("0123456789abc"), true, "wrap: a line that wraps while its region scrolls is one line");
+    }
+  }
+  { // Places on the screen are moved with their text too (#333).
+    const t = new TermCore(20, 8);
+    t.feed("0123456789abcdefXY\r\n界界界界界界Z\r\nend");
+    const a = { line: 0, x: 16 }, b = { line: 1, x: 12 };
+    const at = (p) => t.rowAtAbs(p.line - t.sbDropped)[p.x].t;
+    t.resize(5, 8, [a, b]);
+    eq([a.line, a.x, at(a), b.line, b.x, at(b)].join(), "3,1,X,6,4,Z", "history: a place on the screen follows its cell");
+    t.resize(20, 8, [a, b]);
+    eq([at(a), at(b), a.x, b.x].join(), "X,Z,16,12", "history: ... and back");
+    const c = new TermCore(20, 3);
+    c.feed("one\r\n0123456789abcdefXY\r\nend");
+    const p = { line: 1, x: 16 };
+    c.resize(5, 3, [p]);
+    eq(c.rowAtAbs(p.line - c.sbDropped)[p.x].t + "," + (p.line < c.scrollback.length), "X,false", "history: ... also when rows go into the history");
+    c.resize(4, 1, [p]);
+    eq(c.rowAtAbs(p.line - c.sbDropped)[p.x].t + "," + (p.line < c.scrollback.length), "X,true", "history: ... and when its own does");
+  }
   { // Places are moved with their text, and the known starts of older output with their lines.
     const t = new TermCore(20, 2);
     for (let i = 0; i < 10; i++) t.feed("line " + i + " 0123456789\r\n");
