@@ -1761,6 +1761,24 @@ function splitAfter(s, marker) { // [through marker, rest]
       eq(wider(t), "|", "wrap: (two blank rows come first)");
       ok(t.scrollbackText().includes("0123456789abc"), "wrap: a blank row that is written to for the first time goes on with the line");
     }
+    { // Output without a newline at its end: the shell makes the row wrap with blanks, then erases from the next one's start.
+      const zsh = (cols, L) => "x".repeat(L) + "\x1b[7m%\x1b[27m" + " ".repeat(cols - 1) + "\r \r\r\x1b[0m\x1b[JP> \x1b[K";
+      const fish = (cols, L) => "x".repeat(L) + "~" + " ".repeat(cols - 1) + "\r \r\x1b[2KP> ";
+      for (const [name, mark, end] of [["zsh", zsh, "%"], ["fish", fish, "~"]]) {
+        const joined = [];
+        for (let L = 1; L < 80; L++) for (const inHistory of [true, false]) {
+          const t = new TermCore(80, 10);
+          t.feed(mark(80, L) + "echo AFTER\r\nAFTER\r\n" + (inHistory ? "\r\n".repeat(20) : ""));
+          t.resize(135, 10);
+          const rows = (t.scrollbackText() + "\n" + t.screenText()).split("\n").map((r) => r.trimEnd());
+          if (!rows.includes("x".repeat(L) + end) || !rows.includes("P> echo AFTER")) joined.push(L);
+        }
+        eq(joined.join(), "", "wrap: the prompt does not join output that ended without a newline: " + name);
+      }
+      const t = new TermCore(80, 10); // zsh paints its prompt again after a resize, from the row it is on
+      t.feed(zsh(80, 3)); t.resize(135, 10); t.feed("\r\r\x1b[0m\x1b[JP> ");
+      eq(t.lineText(0).trimEnd() + "|" + t.lineText(1).trimEnd(), "xxx%|P>", "wrap: ... and painting the prompt again does not erase that output");
+    }
     {
       const t = across();
       t.feed("\x1b[?1049h\x1b[H\x1b[2Jprogram\x1b[?1049l");

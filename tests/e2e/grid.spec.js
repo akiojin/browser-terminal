@@ -365,3 +365,37 @@ test("a match on the screen stays the current one when the window's width change
   await expect.poll(() => page.evaluate(() => term.cols)).toBe(cols);
   await expect(count).toHaveText("6 / 12");
 });
+
+test("zsh's prompt does not join output that ended without a newline when the window gets wider (#333)", async ({ page }) => {
+  test.skip(!fs.existsSync("/bin/zsh"), "needs zsh");
+  const wide = page.viewportSize();
+  await page.setViewportSize({ ...wide, width: 780 });
+  await page.goto(`${base}/?token=${TOKEN}&session=new`);
+  await expect(page.locator("#tabs .tab")).toHaveCount(1);
+  const lines = () => page.evaluate(() => [...term.scrollback, ...term.grid].map((row) => term.rowText(row).trimEnd()));
+  await expect.poll(async () => (await lines()).join("").length, { timeout: 30000 }).toBeGreaterThan(0);
+  await page.waitForTimeout(1500); // the shell's line editor is up
+  await page.keyboard.type("PS1='P> ' exec /bin/zsh -f");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await lines()).includes("P>"), { timeout: 30000 }).toBe(true);
+  const cols = await page.evaluate(() => term.cols);
+  const resize = async (size, wider) => {
+    await page.setViewportSize(size);
+    await expect.poll(() => page.evaluate((cols) => term.cols > cols, cols)).toBe(wider);
+    await page.waitForTimeout(800); // (zsh has painted its prompt again)
+  };
+  await page.keyboard.type("printf abc");
+  await page.keyboard.press("Enter");
+  await expect.poll(lines).toContain("abc%");
+  await resize(wide, true); // the output is right above the prompt
+  expect(await lines()).toContain("abc%");
+  await resize({ ...wide, width: 780 }, false);
+  await page.keyboard.type("printf def");
+  await page.keyboard.press("Enter");
+  await expect.poll(lines).toContain("def%");
+  await page.keyboard.type("echo AFTER; seq 1 60");
+  await page.keyboard.press("Enter");
+  await expect.poll(lines).toContain("60");
+  await resize(wide, true); // … and it is in the history
+  expect(await lines()).toEqual(expect.arrayContaining(["def%", "P> echo AFTER; seq 1 60"]));
+});
