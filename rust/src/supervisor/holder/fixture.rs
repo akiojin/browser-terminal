@@ -65,8 +65,13 @@ fn start(host: &Controller<'_>, seat: &str) -> io::Result<Status> {
         "powershell.exe",
         vec![
             "-NoProfile",
+            "-NoLogo",
+            "-NonInteractive",
             "-Command",
-            "1..600 | ForEach-Object { Write-Output tick; Start-Sleep 1 }",
+            // Exercise ConPTY with distinct visible changes on each tick.
+            // Avoid pipeline formatting and cmdlet discovery in the relay's
+            // intentionally minimal environment.
+            "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }",
         ],
     );
     host.start(
