@@ -289,3 +289,52 @@ test("resizing repaints the background of a compact history row", async ({ page 
   await expect.poll(width).toBeLessThan(before);
   expect(await width()).toBeCloseTo(await page.evaluate(() => term.cols * charW), 0);
 });
+
+test("a narrower window folds the history too: scrolled up, the end of a long line is shown (#326)", async ({ page }) => {
+  await openWithLines(page);
+  const wide = page.viewportSize();
+  const line = await page.evaluate(() => {
+    const text = "HEAD" + "x".repeat(term.cols - 10) + "TAIL";
+    // Long lines above and below it, so that the view has to move with it.
+    const other = ("y".repeat(term.cols - 5) + "\r\n").repeat(30);
+    term.feed("\x1b[2J\x1b[H" + other + text + "\r\n" + other + "\r\n".repeat(term.rows));
+    const at = term.scrollback.findIndex((row) => term.rowText(row) === text);
+    term.sbAdded = 0; // (the view is put there after they came)
+    viewOffset = term.scrollback.length - at;
+    requestRender();
+    return text;
+  });
+  const rows = page.locator("#term .trow");
+  const top = (n) => rows.evaluateAll((els, n) => els.slice(0, n).map((el) => el.textContent.trimEnd()).join(""), n);
+  await expect.poll(() => top(1)).toBe(line);
+  await page.setViewportSize({ ...wide, width: 780 });
+  await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(line.length);
+  const folded = await page.evaluate((n) => Math.ceil(n / term.cols), line.length);
+  await expect.poll(() => top(folded)).toBe(line);
+  await page.setViewportSize(wide);
+  await expect.poll(() => top(1)).toBe(line);
+});
+
+test("the current match of the search stays the same one when the window's width changes (#326)", async ({ page }) => {
+  await openWithLines(page);
+  const wide = page.viewportSize();
+  await page.evaluate(() => {
+    let out = "\x1b[2J\x1b[H";
+    for (let i = 0; i < 40; i++) out += "z".repeat(term.cols - 12) + "needle" + i + "\r\n";
+    term.feed(out + "\r\n".repeat(term.rows));
+    requestRender();
+  });
+  await page.keyboard.press("Control+Shift+F");
+  await page.locator("#findq").fill("needle");
+  const count = page.locator("#findcount");
+  await expect(count).toHaveText("40 / 40");
+  for (let i = 0; i < 15; i++) await page.keyboard.press("Enter");
+  await expect(count).toHaveText("25 / 40");
+  const cols = await page.evaluate(() => term.cols);
+  await page.setViewportSize({ ...wide, width: 780 });
+  await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(cols);
+  await expect(count).toHaveText("25 / 40");
+  await page.setViewportSize(wide);
+  await expect.poll(() => page.evaluate(() => term.cols)).toBe(cols);
+  await expect(count).toHaveText("25 / 40");
+});
