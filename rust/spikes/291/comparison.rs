@@ -1215,7 +1215,6 @@ fn product_holder_survives_host_loss_and_two_committed_updates() {
     };
     assert!(host.kill());
     initial.child.wait().unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
     let _second = lab.launch();
     let (mut last_pid, mut previous) = sample(OLD);
     assert_ne!(last_pid, pid);

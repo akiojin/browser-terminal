@@ -96,7 +96,25 @@ pub fn observe_update(dir: &Path) -> io::Result<()> {
     writer.acquire(dir).map_err(io::Error::other)?;
     let host = Controller::new(writer)?;
     let status = if dir.join(super::super::STATE).try_exists()? {
-        host.reconnect(SEAT)?
+        // An update may finish between two one-second ticks. Observe
+        // output on the same PTY after attaching before sampling it.
+        let initial = host.reconnect(SEAT)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            let next = host.reconnect(SEAT)?;
+            require(
+                !next.exited
+                    && next.birth == initial.birth
+                    && next.holder == initial.holder
+                    && next.shell == initial.shell,
+                "seat changed or exited while waiting for output",
+            )?;
+            if next.bytes > initial.bytes {
+                break next;
+            }
+            require(Instant::now() < deadline, "no output after reconnect")?;
+        }
     } else {
         start(&host, SEAT)?
     };
