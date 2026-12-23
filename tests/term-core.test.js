@@ -1595,6 +1595,31 @@ function splitAfter(s, marker) { // [through marker, rest]
   eq(alt2.screenText(), "c\nd", "shrink: and is as high as the window");
   eq(alt2.cx + "," + alt2.cy, "1,1", "shrink: its cursor is where it was, on the last row");
 
+  // Issue #324: no repaint from the shell is needed to recover the suffix.
+  const narrow = new TermCore(16, 5);
+  narrow.feed("abcd\x1b[31m界\x1b[0mefg");
+  narrow.resize(5, 5);
+  eq(narrow.screenText(), "abcd\n界efg\n\n\n", "resize: a wide character moves intact");
+  eq(narrow.cell(1, 1).w, 0, "resize: the continuation follows the wide cell");
+  ok(narrow.cell(0, 1).s.fg !== null, "resize: the style follows the text");
+  narrow.feed("!");
+  narrow.resize(16, 5);
+  eq(narrow.lineText(0), "abcd界efg!", "resize: pending wrap and wide padding survive a round trip");
+  eq(narrow.cx + "," + narrow.cy, "10,0", "resize: insertion point follows the text");
+
+  const full = new TermCore(12, 2);
+  full.feed("before\r\nabcdefghijkl");
+  full.resize(4, 2);
+  eq(full.historyText(), "before\nabcdefghijkl", "resize: overflow reaches history in order");
+  full.feed("!");
+  eq(full.historyText(), "before\nabcdefghijkl!", "resize: output continues at the right margin");
+
+  const hidden = new TermCore(12, 4);
+  hidden.feed("abcdefghij\x1b[?1049hALT");
+  hidden.resize(5, 4);
+  hidden.feed("\x1b[?1049l!");
+  eq(hidden.screenText(), "abcde\nfghij\n!\n", "resize: the saved main screen and cursor reflow together");
+
   // A resize does not rebuild the history (it did: every row, every time).
   const rz = new TermCore(20, 3);
   rz.feed("one two three four\r\nfive\r\nsix\r\nseven\r\neight\r\n");
@@ -1812,11 +1837,14 @@ if (!TermFind) { failures++; console.log("FAIL: TermFind is not there"); } else 
     eq(list(found(t, "678")), "", "find: ... what is cut off is not");
     t.resize(20, 3);
     eq(list(found(t, "89ab")), "0:8", "find: in a wider window it is one line again");
-    // On the screen a narrower window cuts the row for good.
+    // The live screen reflows instead of losing the end of the row (#324).
     const g = new TermCore(10, 6);
     g.feed("0123456789abc\r\n");
-    g.resize(6, 6); g.resize(20, 6);
-    eq(list(found(g, "89ab")) + "|" + list(found(g, "abc")), "|1:0", "find: a row of the screen that was cut does not go on into the next");
+    g.resize(6, 6);
+    eq(g.screenText(), "012345\n6789ab\nc\n\n\n", "resize: all cells are visible at the narrow width");
+    eq(list(found(g, "5678")), "0:5", "find: across a new soft wrap");
+    g.resize(20, 6);
+    eq(list(found(g, "89ab")) + "|" + list(found(g, "abc")), "0:8|0:10", "find: widening rejoins the original text");
   }
   { // the history and the screen; new output; the oldest lines going
     const t = new TermCore(40, 5, { scrollbackLimit: 400 });
