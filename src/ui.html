@@ -1436,6 +1436,48 @@ class TermCore {
     return t.replace(/\n$/, "").split("\n").length;
   }
 
+  // Repack only the main screen. A PTY need not send the old output
+  // again after a resize (#324). Keep hard breaks, and omit the padding
+  // left when a double-width character moved to the next row.
+  reflowScreen(grid, cursor) {
+    const result = [];
+    const cy = cursor.y, cx = cursor.x + (cursor.wrapPending ? 1 : 0);
+    let dest, col = 0;
+    const startRow = () => {
+      dest = this.blankRow();
+      result.push(dest);
+      col = 0;
+    };
+    const placeCursor = () => {
+      cursor.y = result.length - 1;
+      cursor.x = Math.min(col, this.cols - 1);
+      cursor.wrapPending = col === this.cols && this.wrapMode;
+    };
+    for (let y = 0; y < grid.length; y++) {
+      const row = grid[y];
+      if (!dest) startRow();
+      if (row.prompt) dest.prompt = row.prompt;
+      if (row.images) dest.images = row.images;
+      const joins = row.wrapped && y + 1 < grid.length;
+      const end = joins ? row.wrapped - (row.wrapPad || 0)
+                        : Math.max(this.rowContentLength(row), y === cy ? cx : 0);
+      for (let x = 0; x < end; x++) {
+        const cell = row[x];
+        if (col + cell.w > this.cols) {
+          dest.wrapped = this.cols;
+          dest.wrapPad = this.cols - col;
+          startRow();
+        }
+        if (y === cy && x === cx) placeCursor();
+        if (cell === this.lastCell) this.lastCellRow = dest;
+        dest[col++] = cell;
+      }
+      if (y === cy && cx >= end) placeCursor();
+      if (!joins) dest = null;
+    }
+    return result;
+  }
+
   resize(cols, rows) {
     cols = Math.max(2, cols | 0); rows = Math.max(1, rows | 0);
     if (cols === this.cols && rows === this.rows) return;
@@ -1443,23 +1485,32 @@ class TermCore {
       for (let x = this.tabStops.length; x < cols; x++) this.tabStops.push(x % 8 === 0);
       this.tabStops.length = cols;
     }
-    const norm = (g) => g.map(row => {
-      const nr = new Array(cols);
-      for (let i = 0; i < cols; i++) nr[i] = i < row.length ? row[i] : { t: " ", w: 1, s: TC_DEF_STYLE };
-      // (A row cut off by a narrower screen has lost its end: it no longer goes on.)
-      if (row.wrapped && row.wrapped <= cols) { nr.wrapped = row.wrapped; nr.wrapPad = row.wrapPad; }
-      if (row.prompt) nr.prompt = row.prompt;
-      if (row.images) nr.images = row.images;
-      return nr;
-    });
-    // The history is left as it is: its rows are read up to the screen's
-    // width (rowText, the page's painting), so there is nothing to make
-    // wider or narrower — and a resize does not cost a pass over tens of
-    // thousands of rows. A row cut off by a narrower window is whole
-    // again in a wider one.
-    this.grid = norm(this.grid);
-    if (this.altGrid) this.altGrid = norm(this.altGrid);
+    const widthChanged = cols !== this.cols;
     this.cols = cols;
+    if (widthChanged) {
+      // History retains its original rows. Full-screen programs address
+      // fixed coordinates on the alternate screen and repaint it themselves.
+      if (this.altActive) {
+        this.grid = this.grid.map(row => {
+          const next = this.blankRow();
+          for (let x = 0; x < Math.min(cols, row.length); x++) {
+            if (x + row[x].w <= cols) next[x] = row[x];
+          }
+          if (row.wrapped && row.wrapped <= cols) { next.wrapped = row.wrapped; next.wrapPad = row.wrapPad; }
+          if (row.prompt) next.prompt = row.prompt;
+          if (row.images) next.images = row.images;
+          return next;
+        });
+        this.altGrid = this.reflowScreen(this.altGrid, this.altSaved || { x: 0, y: -1 });
+        this.wrapPending = false;
+      } else {
+        const cursor = this.saveCursor();
+        this.grid = this.reflowScreen(this.grid, cursor);
+        this.cx = cursor.x;
+        this.cy = cursor.y;
+        this.wrapPending = cursor.wrapPending;
+      }
+    }
     // The rows. The screen is resized the way the console resizes its
     // own (ConPTY, which then paints its whole screen again), so that
     // what the console paints lands on the rows the page has them on:
@@ -1502,7 +1553,6 @@ class TermCore {
     this.cx = Math.min(this.cx, cols - 1);
     this.cy = Math.min(this.cy, rows - 1);
     this.scrollTop = 0; this.scrollBottom = rows - 1;
-    this.wrapPending = false;
   }
 
   // The prompts (BT-009 FR-26). Rows are counted from the oldest line of
@@ -1651,7 +1701,7 @@ class TermCore {
   // The history's rows are read-only from here on. The one exception is
   // a combining character arriving right behind its base (lastCell): that
   // cell is left as it is, to be written to.
-  compactRow(row) {
+  rowContentLength(row) {
     let n = row.length;
     while (n > 0) {
       const c = row[n - 1];
@@ -1659,6 +1709,10 @@ class TermCore {
       if (c === this.lastCell || c.w !== 1 || c.t !== " " || c.l || s.bg !== null || s.reverse || s.underline || s.strike) break;
       n--;
     }
+    return n;
+  }
+  compactRow(row) {
+    const n = this.rowContentLength(row);
     row.length = n;
     for (let x = 0; x < n; x++) {
       const c = row[x];
@@ -1744,7 +1798,11 @@ class TermCore {
       this.altGrid = null;
       this.altActive = false;
       this.scrollTop = 0; this.scrollBottom = this.rows - 1;
-      if (saveRestoreCursor) { this.restoreCursor(this.altSaved); this.altSaved = null; }
+      if (saveRestoreCursor) {
+        this.restoreCursor(this.altSaved);
+        if (this.altSaved?.wrapPending && this.cx === this.cols - 1) this.wrapPending = true;
+        this.altSaved = null;
+      }
       if (kept.length) this.keepRows(kept);
     }
   }
@@ -1829,8 +1887,7 @@ class TermCore {
       return;
     }
     // A row whose text goes on in the next one says so (`wrapped`: the
-    // width it was wrapped at), for the search, which reads the two as
-    // one line. Nothing else reads it.
+    // width it was wrapped at), for search, copying and reflow.
     if (this.wrapPending) {
       const full = this.grid[this.cy];
       full.wrapped = this.cols; full.wrapPad = 0;
@@ -6170,7 +6227,8 @@ function render() {
   // grid sizes.)
   const byRow = new Map(); // rowArr -> element currently showing it
   for (const el of termEl.children) {
-    if (el._rowRef !== undefined && !byRow.has(el._rowRef)) byRow.set(el._rowRef, el);
+    // History rows keep their identity when their visible width changes.
+    if (el._rowCols === term.cols && el._rowRef !== undefined && !byRow.has(el._rowRef)) byRow.set(el._rowRef, el);
   }
   const rowEls = new Array(term.rows);
   const claimed = new Set();
@@ -6206,6 +6264,7 @@ function render() {
       if (bucket && bucket.length) {
         const el = bucket.shift();
         claimed.add(el);
+        el._rowCols = term.cols;
         el._rowRef = rowArr;
         el._rowVer = term.rowVersion(rowArr);
         el._rowCur = cursorX;
@@ -6222,6 +6281,7 @@ function render() {
         let el = spares.length ? spares.shift() : null;
         if (!el) { el = document.createElement("div"); el.className = "trow"; }
         paintRow(el, rowArr, cursorX);
+        el._rowCols = term.cols;
         el._rowRef = rowArr;
         el._rowVer = term.rowVersion(rowArr);
         el._rowCur = cursorX;
