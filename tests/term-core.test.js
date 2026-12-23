@@ -1648,6 +1648,41 @@ function splitAfter(s, marker) { // [through marker, rest]
   promptOnly.resize(60, 5);
   eq(promptOnly.promptOf(4), 1, "resize: a prompt alone keeps its row");
 
+  // Issue #327: the last column ceases to be padding once overwritten.
+  for (const replacement of ["ABCDE", "ABC語", "ABCD "]) {
+    const t = new TermCore(5, 4);
+    t.feed("abcd界\x1b[H" + replacement);
+    eq(t.historyText().trimEnd(), replacement + "界", "copy: keep the overwritten margin " + replacement);
+    t.resize(10, 4);
+    eq(t.lineText(0), replacement + "界", "resize: keep the overwritten margin " + replacement);
+    if (replacement === "ABC語") eq(t.cell(4, 0).w, 0, "resize: keep the wide character's continuation");
+    t.feed("!");
+    eq(t.lineText(0), replacement + "!", "resize: insertion follows the overwritten margin");
+  }
+  {
+    const t = new TermCore(5, 4);
+    t.feed("abcd界\x1b[HX");
+    t.resize(10, 4);
+    eq(t.lineText(0), "Xbcd界", "resize: untouched padding still disappears");
+  }
+  for (const edit of ["\x1b[@", "\x1b[4hX"]) {
+    const t = new TermCore(5, 4);
+    t.feed("abcd界\x1b[H" + edit);
+    t.resize(10, 4);
+    eq(t.lineText(0), (edit === "\x1b[@" ? " " : "X") + "abcd界", "resize: insertion shifts text into the padding");
+  }
+
+  // DECSAVECURSOR can precede the switch to the alternate screen by a resize.
+  for (const mode of [47, 1047]) {
+    const t = new TermCore(60, 4);
+    t.feed("\x1b[1;50H\x1b[?1048h\x1b[H");
+    t.resize(20, 4);
+    t.feed("\x1b[?" + mode + "h");
+    t.resize(30, 4);
+    t.feed("\x1b[?" + mode + "l\x1b[?1048l!");
+    eq(t.lineText(0), " ".repeat(19) + "!", "resize: saved column fits the source row for ?" + mode);
+  }
+
   // A resize does not rebuild the history (it did: every row, every time).
   const rz = new TermCore(20, 3);
   rz.feed("one two three four\r\nfive\r\nsix\r\nseven\r\neight\r\n");
