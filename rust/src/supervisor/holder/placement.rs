@@ -92,7 +92,10 @@ pub(super) fn launch(
     let _guard = guard(root)?;
     let (install, slot) = confirmed()?;
     require(install == root, "install changed")?;
-    require(!dir.try_exists()?, "seat already reserved")?;
+    require(
+        !dir.try_exists()? && !receipt(area, seat).try_exists()?,
+        "seat already reserved",
+    )?;
     let exe = env::current_exe()?;
     let digest = hash(&exe)?;
     let holders = root.join("holders");
@@ -167,9 +170,18 @@ pub(super) fn launch(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_REMOVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 // Windows can still deny delete sharing just after process exit. Retry
 // only the blocked operation, never replay Stop or the whole release.
 fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_REMOVE.with(|p| p.borrow().as_deref() == Some(path)) {
+        return Err(io::Error::other("injected removal failure"));
+    }
     let result = remove(path);
     #[cfg(windows)]
     let result = {
@@ -189,31 +201,76 @@ fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -
     result.map_err(|e| io::Error::new(e.kind(), format!("removing {}: {e}", path.display())))
 }
 
-pub(super) fn release(root: &Path, dir: &Path, intent: &Intent) -> io::Result<()> {
+// Keep the final acknowledgement outside both directories being removed.
+// Only a verified shutdown and reservation may create this record. It
+// fences reuse of this seat until the very last removal succeeds.
+fn receipt(area: &Path, seat: &str) -> PathBuf {
+    area.join(format!(".pty-supervisor-release-{seat}"))
+}
+
+pub(super) fn resume(
+    root: &Path,
+    area: &Path,
+    seat: &str,
+    birth: &str,
+) -> io::Result<Option<Status>> {
+    let path = receipt(area, seat);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let _guard = guard(root)?;
+    let (install, intent, done): (PathBuf, Intent, Status) = load(&path)?;
+    let dir = seat_dir(area, seat)?;
+    intent.check(&dir)?;
+    require(
+        install == root && intent.birth == birth && done.birth == birth && done.exited,
+        "wrong release receipt",
+    )?;
+    finish_release(root, &dir, &intent, &path)?;
+    Ok(Some(done))
+}
+
+pub(super) fn release(root: &Path, dir: &Path, intent: &Intent, done: &Status) -> io::Result<()> {
     let _guard = guard(root)?;
     let parent = root.join("holders").join(&intent.digest);
     let lease = parent.join(&intent.birth);
     require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
-    // An unreadable directory is not evidence that this was the last
-    // reservation. Keep our lease until removal succeeds so a transient
-    // sharing violation can be retried from the durable final receipt.
-    let exe = parent.join(layout::PRODUCT_FILE);
-    let mut last = true;
-    for entry in fs::read_dir(&parent)? {
-        let path = entry?.path();
-        if path != lease && path != exe {
-            last = false;
-            break;
+    let path = receipt(&intent.area, &intent.seat);
+    require(!path.try_exists()?, "release already pending")?;
+    save(&path, &(root, intent, done))?;
+    finish_release(root, dir, intent, &path)
+}
+
+fn remove_if_empty(dir: &Path) -> io::Result<()> {
+    if dir.try_exists()? && fs::read_dir(dir)?.next().transpose()?.is_none() {
+        remove_released(dir, fs::remove_dir)?;
+    }
+    Ok(())
+}
+
+fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::Result<()> {
+    let parent = root.join("holders").join(&intent.digest);
+    let lease = parent.join(&intent.birth);
+    if lease.try_exists()? {
+        require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
+        // While interrupted another seat may have acquired or released
+        // the same copy. Re-evaluate only while we still own a lease.
+        let exe = parent.join(layout::PRODUCT_FILE);
+        let mut last = true;
+        for entry in fs::read_dir(&parent)? {
+            let path = entry?.path();
+            if path != lease && path != exe {
+                last = false;
+                break;
+            }
         }
+        if last && exe.try_exists()? {
+            require(hash(&exe)? == intent.digest, "holder digest changed")?;
+            remove_released(&exe, fs::remove_file)?;
+        }
+        remove_released(&lease, fs::remove_file)?;
     }
-    if last && exe.try_exists()? {
-        require(hash(&exe)? == intent.digest, "holder digest changed")?;
-        remove_released(&exe, fs::remove_file)?;
-    }
-    remove_released(&lease, fs::remove_file)?;
-    if last {
-        remove_released(&parent, fs::remove_dir)?;
-    }
+    remove_if_empty(&parent)?;
     for name in [
         "secret",
         "generation",
@@ -222,14 +279,16 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent) -> io::Result<()
         "result",
         "intent",
     ] {
-        remove_released(&dir.join(name), fs::remove_file)?;
+        let entry = dir.join(name);
+        if entry.try_exists()? {
+            remove_released(&entry, fs::remove_file)?;
+        }
     }
-    remove_released(dir, fs::remove_dir)?;
-    let state = dir.parent().unwrap();
-    if fs::read_dir(state)?.next().is_none() {
-        remove_released(state, fs::remove_dir)?;
+    if dir.try_exists()? {
+        remove_released(dir, fs::remove_dir)?;
     }
-    Ok(())
+    remove_if_empty(dir.parent().unwrap())?;
+    remove_released(path, fs::remove_file)
 }
 
 #[cfg(test)]
@@ -320,17 +379,151 @@ mod tests {
                 fs::write(dir.join(name), []).unwrap();
             }
         };
+        let done = |intent: &Intent| Status {
+            holder: intent.host,
+            shell: intent.host,
+            birth: intent.birth.clone(),
+            bytes: 0,
+            exited: true,
+        };
         finish(&first);
-        release(&root, &first, &one).unwrap();
+        release(&root, &first, &one, &done(&one)).unwrap();
         assert!(exe.is_file() && parent.join(&two.birth).is_file());
         finish(&second);
         fs::write(&exe, b"unexpected").unwrap();
-        assert!(release(&root, &second, &two).is_err());
+        assert!(release(&root, &second, &two, &done(&two)).is_err());
         assert!(parent.join(&two.birth).is_file() && second.join("finished").is_file());
         fs::copy(&source, &exe).unwrap();
-        release(&root, &second, &two).unwrap();
+        // Another seat can reserve this copy before the retry. Even
+        // if it finishes first, the pending lease still protects it.
+        let (third, three) = reserve("00000003");
+        finish(&third);
+        FAIL_REMOVE.with(|p| p.replace(Some(parent.join(&two.birth))));
+        assert!(resume(&root, &root, &two.seat, &two.birth).is_err());
+        FAIL_REMOVE.with(|p| p.replace(None));
+        assert!(exe.is_file());
+        release(&root, &third, &three, &done(&three)).unwrap();
+        assert!(exe.is_file());
+        assert!(resume(&root, &root, &two.seat, &two.birth)
+            .unwrap()
+            .is_some());
         assert!(!parent.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stop_resumes_after_every_interrupted_removal() {
+        let mut failures = Vec::new();
+        for step in [
+            "secret",
+            "generation",
+            "startup",
+            "finished",
+            "result",
+            "intent",
+            "seat",
+            "state",
+            "binary",
+            "lease",
+            "digest",
+            "receipt",
+        ] {
+            let root = env::temp_dir().join(Uuid::new_v4().to_string());
+            let seat = "a1000001";
+            let dir = seat_dir(&root, seat).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let binary = root.join("source");
+            fs::write(&binary, b"confirmed").unwrap();
+            let digest = hash(&binary).unwrap();
+            let parent = root.join("holders").join(&digest);
+            fs::create_dir_all(&parent).unwrap();
+            let exe = parent.join(layout::PRODUCT_FILE);
+            fs::copy(&binary, &exe).unwrap();
+            let birth = Uuid::new_v4().to_string();
+            let lease = parent.join(&birth);
+            save(&lease, &dir).unwrap();
+            let dead = ProcessId {
+                pid: u32::MAX,
+                created: 1,
+            };
+            save(
+                &dir.join("intent"),
+                &Intent {
+                    area: root.clone(),
+                    seat: seat.into(),
+                    birth: birth.clone(),
+                    host: dead,
+                    slot: "a".into(),
+                    launcher: None,
+                    digest,
+                    version: build::version().into(),
+                    protocol: PROTOCOL,
+                    args: vec![RUN.into()],
+                },
+            )
+            .unwrap();
+            save(
+                &dir.join("result"),
+                &spawn::RelayResult {
+                    mediator: dead,
+                    started: Some(dead),
+                    error: None,
+                },
+            )
+            .unwrap();
+            save(
+                &dir.join("finished"),
+                &Status {
+                    holder: dead,
+                    shell: dead,
+                    birth: birth.clone(),
+                    bytes: 123,
+                    exited: true,
+                },
+            )
+            .unwrap();
+            for name in ["secret", "generation", "startup"] {
+                fs::write(dir.join(name), []).unwrap();
+            }
+            let target = match step {
+                "binary" => exe,
+                "lease" => lease,
+                "digest" => parent.clone(),
+                "seat" => dir.clone(),
+                "state" => dir.parent().unwrap().to_owned(),
+                "receipt" => receipt(&root, seat),
+                name => dir.join(name),
+            };
+            let stop = |id: &str| {
+                let writer = Writer::default();
+                writer.acquire(&root).unwrap();
+                Controller {
+                    _writer: &writer,
+                    area: &root,
+                    install: root.clone(),
+                }
+                .stop(seat, id)
+            };
+            FAIL_REMOVE.with(|p| p.replace(Some(target)));
+            assert_eq!(
+                stop(&birth).unwrap_err().to_string(),
+                "injected removal failure",
+                "{step}"
+            );
+            FAIL_REMOVE.with(|p| p.replace(None));
+            assert!(stop(&Uuid::new_v4().to_string()).is_err());
+            match stop(&birth) {
+                Ok(done) => {
+                    assert!(!receipt(&root, seat).exists());
+                    assert_eq!(done.bytes, 123);
+                    assert_eq!(done.birth, birth);
+                    assert!(!parent.exists() && !dir.parent().unwrap().exists());
+                }
+                Err(e) => failures.push(format!("{step}: {e}")),
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]

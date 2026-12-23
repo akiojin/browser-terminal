@@ -152,11 +152,33 @@ fn retained_seats_survive_restart_and_replacement_and_release_only_after_drain()
         (&updated.birth, updated.holder, updated.shell)
     );
     assert!(updated.bytes > again.bytes && !updated.exited);
+    // Leave an unexpected entry so the seat directory cannot be removed
+    // after all its normal records have gone. Retry from a fresh host.
+    let obstruction = dir.join("keep");
+    fs::write(&obstruction, b"keep").unwrap();
+    assert!(!area
+        .invoke(Slot::B, a, "stop", &first.birth)
+        .status
+        .success());
+    assert!(!dir.join("intent").exists());
+    assert_eq!(fs::read(&obstruction).unwrap(), b"keep");
+    assert!(!area
+        .invoke(Slot::B, a, "stop", &second.birth)
+        .status
+        .success());
+    fs::remove_file(obstruction).unwrap();
     let done = area.call(a, "stop", &first.birth);
     assert!(done.exited && done.bytes >= updated.bytes);
     assert!(!first.holder.is_running() && !first.shell.is_running());
     assert!(binary.is_file());
     assert_eq!(second.shell, area.call(b, "inspect", "").shell);
+    let replacement = area.call(a, "start", "");
+    assert_ne!(first.birth, replacement.birth);
+    assert!(!area
+        .invoke(Slot::B, a, "stop", &first.birth)
+        .status
+        .success());
+    area.call(a, "stop", &replacement.birth);
     area.call(b, "stop", &second.birth);
     assert!(!second.holder.is_running() && !second.shell.is_running());
     assert!(!binary.exists());

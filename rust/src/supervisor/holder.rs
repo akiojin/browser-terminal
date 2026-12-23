@@ -169,6 +169,9 @@ impl<'a> Controller<'a> {
     }
     pub fn stop(&self, seat: &str, birth: &str) -> io::Result<Status> {
         let dir = seat_dir(self.area, seat)?;
+        if let Some(done) = placement::resume(&self.install, self.area, seat, birth)? {
+            return Ok(done);
+        }
         let intent: Intent = load(&dir.join("intent"))?;
         intent.check(&dir)?;
         require(intent.birth == birth, "seat was replaced")?;
@@ -189,7 +192,7 @@ impl<'a> Controller<'a> {
             !holder.is_running() && !done.shell.is_running(),
             "holder still running",
         )?;
-        placement::release(&self.install, &dir, &intent)?;
+        placement::release(&self.install, &dir, &intent, &done)?;
         Ok(done)
     }
     fn request(&self, dir: &Path, intent: &Intent, action: Action) -> io::Result<Status> {
