@@ -1,7 +1,9 @@
 # BT-001 ランチャーと起動
 
-- 版: 2
+- 版: 3
 - 状態: 確定
+- 版 3 の出典: Issue #291 の[構成確定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7987787716)と
+  [有効化の判定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7987767086)（2026-12-23、Issue #329）
 - 版 2 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
   [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 出典: 設計書 v0.2 §4・§5
@@ -82,7 +84,8 @@
   プロセス（以下、保持側）を起動する。本体が持つのは接続である。保持側は
   macOS では PTY の master、Windows では HPCON と入出力パイプを保持し、
   本体の交代中もシェルとその子の実行、出力の読み取り、終了の監視を続ける。
-  1 席に 1 個を第一候補とし、データ領域に 1 個の構成と BT-008 FR-17 で比較する。
+  保持側は 1 席につき 1 個とする。保持側 1 個の強制終了で失う席をその 1 席に
+  限るためである。画像は保持側で抽出する（BT-003 FR-89）。
   ランチャーの責務と固定入口は FR-1〜4 のままとする。
 - FR-15（配置と独立起動）: 確定版の検証済みの写しをスロット外の
   `<install>/holders/<digest>/` に置く。起動前にハッシュ、実体の版と対応プロトコルを
