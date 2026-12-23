@@ -1441,7 +1441,10 @@ class TermCore {
   // left when a double-width character moved to the next row.
   reflowScreen(grid, cursor) {
     const result = [];
-    const cy = cursor.y, cx = cursor.x + (cursor.wrapPending ? 1 : 0);
+    // A ?1048h save can predate a shrink followed by ?47h. Clamp to
+    // the source row before counting the pending wrap's insertion point.
+    const cy = cursor.y;
+    const cx = grid[cy] ? Math.min(cursor.x, grid[cy].length - 1) + (cursor.wrapPending ? 1 : 0) : 0;
     let dest, col = 0;
     const startRow = () => {
       dest = this.blankRow();
@@ -1947,6 +1950,8 @@ class TermCore {
     if (this.link) cell.l = this.link;
     row[this.cx] = cell;
     if (width === 2) { row[this.cx + 1] = { t: "", w: 0, s: this.style }; if (this.link) row[this.cx + 1].l = this.link; }
+    // Writing or shifting into the old padding makes it part of the line.
+    if (row.wrapPad && (this.insertMode || this.cx + width === this.cols)) row.wrapPad = 0;
     if (this.insertMode) this.fixRowPairs(this.cy); // the shift may have split a pair
     this.touchRowArr(row);
     this.lastCell = cell; this.lastCellRow = row; this.lastChar = ch;
@@ -2125,6 +2130,7 @@ class TermCore {
         if (start < this.cols - 1 && row[start].w === 0) start++;
         for (let x = this.cols - 1; x >= start; x--)
           row[x] = x - p1 >= start ? row[x - p1] : { t: " ", w: 1, s: es };
+        if (row.wrapPad) row.wrapPad = 0;
         this.fixRowPairs(this.cy);
         break;
       }
