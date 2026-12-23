@@ -1,7 +1,7 @@
 use super::{require, Endpoint};
 use std::{fs, io};
 use std::{
-    mem::{size_of, zeroed},
+    mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle},
     ptr::null_mut,
 };

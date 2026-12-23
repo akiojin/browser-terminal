@@ -19,12 +19,14 @@ fn hash(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 fn directory(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
+        let mut builder = builder;
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
-    }
+        builder
+    };
     match builder.create(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -165,6 +167,28 @@ pub(super) fn launch(
     }
 }
 
+// Windows can still deny delete sharing just after process exit. Retry
+// only the blocked operation, never replay Stop or the whole release.
+fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -> io::Result<()> {
+    let result = remove(path);
+    #[cfg(windows)]
+    let result = {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut result = result;
+        while result
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+            result = remove(path);
+        }
+        result
+    };
+    result.map_err(|e| io::Error::new(e.kind(), format!("removing {}: {e}", path.display())))
+}
+
 pub(super) fn release(root: &Path, dir: &Path, intent: &Intent) -> io::Result<()> {
     let _guard = guard(root)?;
     let parent = root.join("holders").join(&intent.digest);
@@ -184,11 +208,11 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent) -> io::Result<()
     }
     if last && exe.try_exists()? {
         require(hash(&exe)? == intent.digest, "holder digest changed")?;
-        fs::remove_file(exe)?;
+        remove_released(&exe, fs::remove_file)?;
     }
-    fs::remove_file(lease)?;
+    remove_released(&lease, fs::remove_file)?;
     if last {
-        fs::remove_dir(parent)?;
+        remove_released(&parent, fs::remove_dir)?;
     }
     for name in [
         "secret",
@@ -198,12 +222,12 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent) -> io::Result<()
         "result",
         "intent",
     ] {
-        fs::remove_file(dir.join(name))?;
+        remove_released(&dir.join(name), fs::remove_file)?;
     }
-    fs::remove_dir(dir)?;
+    remove_released(dir, fs::remove_dir)?;
     let state = dir.parent().unwrap();
     if fs::read_dir(state)?.next().is_none() {
-        fs::remove_dir(state)?;
+        remove_released(state, fs::remove_dir)?;
     }
     Ok(())
 }
@@ -211,6 +235,29 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn release_waits_for_a_windows_handle_that_denies_deletion() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let path = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::write(&path, b"busy").unwrap();
+        let handle = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert_eq!(fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32));
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(handle);
+        });
+        remove_released(&path, fs::remove_file).unwrap();
+        closer.join().unwrap();
+        assert!(!path.exists());
+    }
 
     #[test]
     fn an_unverified_existing_copy_is_never_run_or_replaced() {
