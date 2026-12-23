@@ -252,3 +252,40 @@ test("the character after an emoji is in the column the grid gives it", async ({
   const pad = measured.xs[0] - 2 * measured.charW;
   measured.xs.forEach((x, i) => expect(Math.abs(x - pad - columns[i] * measured.charW), `row ${i}: x at column ${columns[i]}`).toBeLessThan(1));
 });
+
+// Issue #324: the idle program sends no replacement text on resize.
+test("narrowing the window repaints the entire line without fresh output", async ({ page }) => {
+  await openWithLines(page);
+  const wide = page.viewportSize();
+  const line = await page.evaluate(() => {
+    const text = "x".repeat(term.cols - 5) + "TAIL";
+    term.feed("\x1b[2J\x1b[H" + text);
+    requestRender();
+    return text;
+  });
+  const rows = page.locator("#term .trow");
+  const drawn = () => rows.evaluateAll(els => els.map(el => el.textContent.trimEnd()).filter(Boolean));
+  await expect.poll(drawn).toEqual([line]);
+  await page.setViewportSize({ ...wide, width: 780 });
+  await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(line.length);
+  const cols = await page.evaluate(() => term.cols);
+  const wrapped = [];
+  for (let i = 0; i < line.length; i += cols) wrapped.push(line.slice(i, i + cols));
+  await expect.poll(drawn).toEqual(wrapped);
+  await page.setViewportSize(wide);
+  await expect.poll(drawn).toEqual([line]);
+});
+
+test("resizing repaints the background of a compact history row", async ({ page }) => {
+  await openWithLines(page);
+  await page.evaluate(() => {
+    term.feed("\x1b[2J\x1b[H\x1b[41mX\x1b[0m" + "\r\n".repeat(term.rows));
+    viewOffset = 1;
+    requestRender();
+  });
+  const width = () => page.locator("#term .trow").first().locator(".bgseg").evaluate(el => el.getBoundingClientRect().width);
+  const before = await width();
+  await page.setViewportSize({ ...page.viewportSize(), width: 780 });
+  await expect.poll(width).toBeLessThan(before);
+  expect(await width()).toBeCloseTo(await page.evaluate(() => term.cols * charW), 0);
+});
