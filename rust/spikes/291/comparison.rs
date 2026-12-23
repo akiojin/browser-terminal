@@ -1175,3 +1175,76 @@ mod picture_input;
 #[cfg(target_os = "macos")]
 #[path = "confirm_test.rs"]
 mod confirm_test;
+
+// #330: the real entry and update pipeline drive the product controller.
+// The comparison plan itself must never supply a replacement PTY.
+#[test]
+fn product_holder_survives_host_loss_and_two_committed_updates() {
+    use browser_terminal::supervisor::holder::Status;
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let sample = |version| {
+        let pid = lab.world.wait_serving(version);
+        let v = lab.read(&format!("seat-{pid}.json")).unwrap_or_else(|| {
+            panic!("host {pid} failed to attach: {:?}", lab.read("error.json"))
+        });
+        let seat: Status = serde_json::from_value(v).unwrap();
+        assert!(seat.holder.is_running() && seat.shell.is_running() && !seat.exited);
+        (pid, seat)
+    };
+    let mut initial = lab.launch();
+    let (pid, first) = sample(OLD);
+    // A failing assertion must not strand an independent holder.
+    struct Cleanup<'a>(&'a Status);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.holder.kill();
+            self.0.shell.kill();
+            #[cfg(target_os = "macos")]
+            if let Ok(id) = self.0.birth.parse() {
+                use browser_terminal::supervisor::holder::transport;
+                transport::cleanup(transport::Endpoint::Seat(id));
+            }
+        }
+    }
+    let _cleanup = Cleanup(&first);
+    let original = (&first.birth, first.holder, first.shell);
+    let host = ProcessId {
+        pid,
+        created: browser_terminal::update::process::created_at(pid).unwrap(),
+    };
+    assert!(host.kill());
+    initial.child.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let _second = lab.launch();
+    let (mut last_pid, mut previous) = sample(OLD);
+    assert_ne!(last_pid, pid);
+    assert_eq!(original, (&previous.birth, previous.holder, previous.shell));
+    assert!(previous.bytes > first.bytes);
+
+    for (version, slot) in [("0.5.1", Slot::B), ("0.5.2", Slot::C)] {
+        lab.world.releases.publish(version, Wrong::Nothing);
+        let (code, answer) = lab.world.apply();
+        assert_eq!(code, 202, "{answer}");
+        let (next, seat) = sample(version);
+        assert_eq!(lab.world.selection().0, slot);
+        assert_ne!(next, last_pid);
+        assert_eq!(original, (&seat.birth, seat.holder, seat.shell));
+        assert!(seat.bytes > previous.bytes);
+        previous = seat;
+        last_pid = next;
+    }
+    let slot = layout::product_path(&lab.world.install, Slot::A);
+    if slot.exists() {
+        fs::remove_file(&slot).unwrap();
+    }
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    place_product(&slot, &versioned("0.5.3"));
+    assert!(first.holder.is_running() && first.shell.is_running());
+    lab.world.pick("quit");
+    wait_for("holder and shell to drain and quit", Duration::from_secs(30), || {
+        lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running()
+            && !lab.dir.join("pty-supervisor").exists()
+    });
+    assert_eq!(fs::read_dir(lab.world.install.join("holders")).unwrap().count(), 0);
+}

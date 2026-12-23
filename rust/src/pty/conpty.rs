@@ -159,6 +159,7 @@ pub struct ConPty {
     output_number: usize,
     #[cfg(all(feature = "supervisor-lab", debug_assertions))]
     console_closed: Arc<std::sync::atomic::AtomicBool>,
+    isolated: bool,
     input: File,
     console: Arc<PseudoConsole>,
     process: Arc<Process>,
@@ -192,6 +193,22 @@ impl Pty for ConPty {
         // handle is held, and needs nothing else of the PTY.
         let process = self.process.clone();
         Arc::new(move || process.terminate())
+    }
+
+    fn end_handle(&self) -> super::EndHandle {
+        if !self.isolated {
+            return Arc::new(|| {});
+        }
+        // EOF can race the return of ClosePseudoConsole. Join the close
+        // through its mutex before the holder publishes its final receipt.
+        // The reader keeps draining the pipe on its own thread.
+        let process = self.process.clone();
+        let console = self.console.clone();
+        Arc::new(move || {
+            // SAFETY: the Arc keeps the process handle open for the wait.
+            unsafe { WaitForSingleObject(process.handle(), INFINITE) };
+            console.close();
+        })
     }
 
     fn pid(&self) -> u32 {
@@ -456,6 +473,7 @@ fn spawn(spec: &SpawnSpec, sink: EventSink, _isolate: bool) -> io::Result<ConPty
             output_number,
             #[cfg(all(feature = "supervisor-lab", debug_assertions))]
             console_closed,
+            isolated: _isolate,
             input,
             console,
             process,

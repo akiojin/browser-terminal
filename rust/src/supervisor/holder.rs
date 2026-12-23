@@ -37,7 +37,7 @@ use transport::Endpoint;
 mod fixture;
 mod placement;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
-pub use fixture::answer_fixture;
+pub use fixture::{answer_fixture, observe_update, quit_update};
 
 const PROTOCOL: u32 = 1;
 const PROBE: &str = "--holder-capabilities";
@@ -309,7 +309,12 @@ pub fn run() -> io::Result<()> {
         "group":startup.process_group,"session":startup.session,"birth":intent.birth}),
     )?;
     require(
-        !startup.has_console && !startup.job.dies_with_a_foreign_job(),
+        !startup.has_console
+            && (!startup.job.in_job
+                || startup
+                    .job
+                    .limit_flags
+                    .is_some_and(|flags| flags & crate::update::verdict::JOB_KILL_ON_CLOSE == 0)),
         "holder not isolated",
     )?;
     let secret: String = load(&dir.join("secret"))?;

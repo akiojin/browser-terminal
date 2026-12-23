@@ -97,6 +97,9 @@ pub(super) fn launch(
     directory(&holders)?;
     let parent = holders.join(&digest);
     directory(&parent)?;
+    let birth = birth.to_string();
+    let reservation = parent.join(&birth);
+    require(!reservation.try_exists()?, "duplicate PTY birth")?;
     let program = publish(&exe, &parent, &digest)?;
     let state = area.join(super::super::STATE);
     directory(&state)?;
@@ -107,7 +110,6 @@ pub(super) fn launch(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    let birth = birth.to_string();
     let intent = Intent {
         area: area.to_owned(),
         seat: seat.to_string(),
@@ -122,8 +124,6 @@ pub(super) fn launch(
     };
     save(&dir.join("intent"), &intent)?;
     save(&dir.join("secret"), &Uuid::new_v4().to_string())?;
-    let reservation = parent.join(birth);
-    require(!reservation.try_exists()?, "duplicate PTY birth")?;
     save(&reservation, &dir)?;
     let spec = spawn::Spec {
         program: program
@@ -170,13 +170,24 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent) -> io::Result<()
     let parent = root.join("holders").join(&intent.digest);
     let lease = parent.join(&intent.birth);
     require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
-    fs::remove_file(lease)?;
-    // Keep unknown entries, including reservations from other data areas.
+    // An unreadable directory is not evidence that this was the last
+    // reservation. Keep our lease until removal succeeds so a transient
+    // sharing violation can be retried from the durable final receipt.
     let exe = parent.join(layout::PRODUCT_FILE);
-    if fs::read_dir(&parent)?.all(|e| e.is_ok_and(|e| e.path() == exe))
-        && hash(&exe)? == intent.digest
-    {
+    let mut last = true;
+    for entry in fs::read_dir(&parent)? {
+        let path = entry?.path();
+        if path != lease && path != exe {
+            last = false;
+            break;
+        }
+    }
+    if last && exe.try_exists()? {
+        require(hash(&exe)? == intent.digest, "holder digest changed")?;
         fs::remove_file(exe)?;
+    }
+    fs::remove_file(lease)?;
+    if last {
         fs::remove_dir(parent)?;
     }
     for name in [
@@ -217,6 +228,62 @@ mod tests {
         );
         assert_eq!(fs::read(&target).unwrap(), b"unexpected");
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn an_unstarted_reservation_keeps_the_binary_and_a_failed_release_can_retry() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        directory(&root).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"original").unwrap();
+        let digest = hash(&source).unwrap();
+        let parent = root.join("holders").join(&digest);
+        fs::create_dir_all(&parent).unwrap();
+        let exe = parent.join(layout::PRODUCT_FILE);
+        fs::copy(&source, &exe).unwrap();
+        let reserve = |seat: &str| {
+            let dir = seat_dir(&root, seat).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let intent = Intent {
+                area: root.clone(),
+                seat: seat.into(),
+                birth: Uuid::new_v4().to_string(),
+                host: ProcessId::current(),
+                slot: "a".into(),
+                launcher: None,
+                digest: digest.clone(),
+                version: build::version().into(),
+                protocol: PROTOCOL,
+                args: vec![RUN.into()],
+            };
+            save(&parent.join(&intent.birth), &dir).unwrap();
+            (dir, intent)
+        };
+        let (first, one) = reserve("00000001");
+        let (second, two) = reserve("00000002");
+        let finish = |dir: &Path| {
+            for name in [
+                "secret",
+                "generation",
+                "startup",
+                "finished",
+                "result",
+                "intent",
+            ] {
+                fs::write(dir.join(name), []).unwrap();
+            }
+        };
+        finish(&first);
+        release(&root, &first, &one).unwrap();
+        assert!(exe.is_file() && parent.join(&two.birth).is_file());
+        finish(&second);
+        fs::write(&exe, b"unexpected").unwrap();
+        assert!(release(&root, &second, &two).is_err());
+        assert!(parent.join(&two.birth).is_file() && second.join("finished").is_file());
+        fs::copy(&source, &exe).unwrap();
+        release(&root, &second, &two).unwrap();
+        assert!(!parent.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

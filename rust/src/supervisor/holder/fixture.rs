@@ -39,36 +39,7 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
     let status = match args[0].to_str() {
         Some("start") => {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            #[cfg(unix)]
-            let (program, args) = (
-                "/bin/sh",
-                vec![
-                    "-c",
-                    "i=0; while [ $i -lt 120 ]; do echo tick; sleep 1; i=$((i+1)); done",
-                ],
-            );
-            #[cfg(windows)]
-            let (program, args) = (
-                "powershell.exe",
-                vec![
-                    "-NoProfile",
-                    "-Command",
-                    "1..600 | ForEach-Object { Write-Output tick; Start-Sleep 1 }",
-                ],
-            );
-            let status = host.start(
-                seat,
-                Uuid::new_v4(),
-                SpawnSpec {
-                    program: program.into(),
-                    args: args.into_iter().map(str::to_owned).collect(),
-                    cwd: area.clone(),
-                    env: vec![],
-                    unset: vec![],
-                    cols: 80,
-                    rows: 24,
-                },
-            )?;
+            let status = start(&host, seat)?;
             save(&area.join("listener"), &listener.local_addr()?)?;
             status
         }
@@ -77,5 +48,69 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
         _ => return Err(io::Error::other("bad fixture action")),
     };
     println!("{}", serde_json::to_string(&status)?);
+    Ok(())
+}
+
+fn start(host: &Controller<'_>, seat: &str) -> io::Result<Status> {
+    #[cfg(unix)]
+    let (program, args) = (
+        "/bin/sh",
+        vec![
+            "-c",
+            "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done",
+        ],
+    );
+    #[cfg(windows)]
+    let (program, args) = (
+        "powershell.exe",
+        vec![
+            "-NoProfile",
+            "-Command",
+            "1..600 | ForEach-Object { Write-Output tick; Start-Sleep 1 }",
+        ],
+    );
+    host.start(
+        seat,
+        Uuid::new_v4(),
+        SpawnSpec {
+            program: program.into(),
+            args: args.into_iter().map(str::to_owned).collect(),
+            cwd: host.area.to_owned(),
+            env: vec![],
+            unset: vec![],
+            cols: 80,
+            rows: 24,
+        },
+    )
+}
+
+const SEAT: &str = "a1000001";
+
+// In the update harness the host already owns the real store writer.
+// Keep the test seat's state separate: a trial must still refuse unknown
+// state in the real store until the later activation unit.
+static UPDATE_WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
+
+pub fn observe_update(dir: &Path) -> io::Result<()> {
+    let writer = UPDATE_WRITER.get_or_init(Writer::default);
+    writer.acquire(dir).map_err(io::Error::other)?;
+    let host = Controller::new(writer)?;
+    let status = if dir.join(super::super::STATE).try_exists()? {
+        host.reconnect(SEAT)?
+    } else {
+        start(&host, SEAT)?
+    };
+    save(
+        &dir.join(format!("seat-{}.json", std::process::id())),
+        &status,
+    )
+}
+
+pub fn quit_update() -> io::Result<()> {
+    if let Some(writer) = UPDATE_WRITER.get() {
+        let host = Controller::new(writer)?;
+        let status = host.reconnect(SEAT)?;
+        host.stop(SEAT, &status.birth)?;
+    }
     Ok(())
 }
