@@ -1,64 +1,17 @@
 use super::*;
-use std::os::{
-    fd::AsRawFd,
-    unix::{
-        fs::DirBuilderExt,
-        net::{UnixListener, UnixStream},
-    },
-};
-
-pub type Link = UnixStream;
-
-// macOS sockaddr_un has just 104 bytes. Use a private, atomically created
-// directory even when the actual install is deep under /var/folders.
-fn folder(run: Uuid, i: usize) -> PathBuf {
-    PathBuf::from(format!("/tmp/bt291-{run}-{i}"))
-}
-
-fn peer(link: &Link) -> io::Result<u32> {
-    let mut pid: libc::pid_t = 0;
-    let mut size = std::mem::size_of_val(&pid) as libc::socklen_t;
-    // SAFETY: a live socket and a pid-sized output buffer.
-    if unsafe {
-        libc::getsockopt(
-            link.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&mut pid as *mut libc::pid_t).cast(),
-            &mut size,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    require(pid > 0, "missing peer pid")?;
-    Ok(pid as u32)
-}
-
+use browser_terminal::supervisor::holder::transport::{self, Endpoint};
+pub use transport::Link;
 pub fn connect(run: Uuid, i: usize, pid: u32) -> io::Result<Link> {
-    let link = UnixStream::connect(folder(run, i).join("socket"))?;
-    require(peer(&link)? == pid, "unexpected holder")?;
-    Ok(link)
+    transport::connect(Endpoint::Comparison(run, i), pid)
 }
-
 pub fn serve(run: Uuid, i: usize, mut session: impl FnMut(&mut Link, u32)) -> io::Result<()> {
-    let path = folder(run, i);
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
-    let listener = UnixListener::bind(path.join("socket"))?;
-    for link in listener.incoming() {
-        let mut link = link?;
-        link.set_read_timeout(Some(Duration::from_secs(3)))?;
-        link.set_write_timeout(Some(Duration::from_secs(3)))?;
-        if let Ok(pid) = peer(&link) {
-            session(&mut link, pid);
-        }
-    }
-    Ok(())
+    transport::serve(Endpoint::Comparison(run, i), |link, pid| {
+        session(link, pid);
+        false
+    })
 }
 pub fn cleanup(run: Uuid, i: usize) {
-    let path = folder(run, i);
-    let _ = fs::remove_file(path.join("socket"));
-    let _ = fs::remove_dir(path);
+    transport::cleanup(Endpoint::Comparison(run, i));
 }
 
 pub fn resources() -> io::Result<(u64, u32)> {

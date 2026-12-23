@@ -167,6 +167,10 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
 pub mod replay;
 
+// No ordinary startup or restore path calls the holder controller.
+#[cfg(any(windows, target_os = "macos"))]
+pub mod holder;
+
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/save_probe.rs"]
 pub mod save_probe;

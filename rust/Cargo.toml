@@ -37,7 +37,7 @@ harness = false
 
 # Instrumented comparison only. Release builds never compile the harness.
 [features]
-supervisor-lab = ["uuid/serde", "windows-sys/Win32_System_IO", "windows-sys/Win32_Security_Authorization", "windows-sys/Win32_System_ProcessStatus"]
+supervisor-lab = ["uuid/serde", "windows-sys/Win32_System_ProcessStatus"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
@@ -81,6 +81,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_IO",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
