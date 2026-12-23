@@ -616,7 +616,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // Bind first so a refused bind still changes nothing. A different
     // port can share this store: never use a plan read before ownership.
     let writer = resident.writer.clone();
-    let checked = if on_trial { supervisor::check(&area) } else { writer.acquire(&area) };
+    let checked = if on_trial { supervisor::check_trial(&area) } else { writer.acquire(&area) };
     if let Err(why) = checked {
         if again {
             eprintln!("not started: {why}");

@@ -22,7 +22,9 @@ pub fn answer_fixture() {
 
 fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
     let area = env::current_dir()?.canonicalize()?;
-    let (install, _) = placement::confirmed()?;
+    let (install, _) =
+        install::current_install().ok_or_else(|| io::Error::other("not installed"))?;
+    let install = install.canonicalize()?;
     require(
         install == area.join("install")
             && area.starts_with(env::temp_dir().canonicalize()?)
@@ -30,6 +32,10 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
             && args.len() >= 2,
         "not a disposable install",
     )?;
+    if args[0] == "query" {
+        return query::check(&area, load(&area.join("targets.json"))).map_err(io::Error::other);
+    }
+    placement::confirmed()?;
     let writer = Writer::default();
     writer.acquire(&area).map_err(io::Error::other)?;
     let host = Controller::new(&writer)?;
@@ -134,6 +140,36 @@ pub fn quit_update() -> io::Result<()> {
         let host = Controller::new(writer)?;
         let status = host.reconnect(SEAT)?;
         host.stop(SEAT, &status.birth)?;
+    }
+    Ok(())
+}
+
+pub fn check_fixture_trial(area: &Path) -> Result<(), String> {
+    let Ok(run) = env::var("BT_DEBUG_SUPERVISOR_RUN") else {
+        return Ok(());
+    };
+    let Ok(run) = Uuid::parse_str(&run) else {
+        return Err("invalid comparison run".into());
+    };
+    let dir = area.join(run.to_string());
+    if !area
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with("bt 更新 e2e-"))
+        || !env::temp_dir()
+            .canonicalize()
+            .is_ok_and(|tmp| area.starts_with(tmp))
+        || !dir.canonicalize().is_ok_and(|p| p == dir)
+    {
+        return Ok(());
+    }
+    let marker = dir.join("product-holder");
+    if marker
+        .try_exists()
+        .map_err(|_| "cannot check fixture inventory")?
+    {
+        query::check(&dir, load(&dir.join("targets.json")))?;
     }
     Ok(())
 }

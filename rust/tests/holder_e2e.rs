@@ -184,3 +184,175 @@ fn retained_seats_survive_restart_and_replacement_and_release_only_after_drain()
     assert!(!binary.exists());
     assert!(!area.0.join("pty-supervisor").exists());
 }
+
+#[path = "support/query.rs"]
+mod query;
+
+#[test]
+fn trial_checks_every_version_without_taking_the_writer_or_changing_generation() {
+    use browser_terminal::supervisor::Writer;
+    use serde_json::json;
+    let area = Area::new();
+    let a = "a1000001";
+    let b = "b2000002";
+    let one = area.call(a, "start", "");
+    area.select(Slot::B);
+    let two = area.call(b, "start", "");
+    let seats = area.0.join("pty-supervisor");
+    let input = area.0.join("targets.json");
+    let targets = json!([query::target(a, &one), query::target(b, &two)]);
+    let writer = Writer::default();
+    writer.acquire(&area.0).unwrap();
+    let snapshot = || {
+        let mut data = Vec::new();
+        for id in [a, b] {
+            for name in ["generation", "intent", "result", "secret", "startup"] {
+                data.push(fs::read(seats.join(id).join(name)).unwrap());
+            }
+            assert!(!seats.join(id).join("finished").exists());
+        }
+        data
+    };
+    let store = area.0.join("sessions.json");
+    fs::write(&store, b"existing store").unwrap();
+    let before = snapshot();
+    let check = |value: &serde_json::Value, ok: bool| {
+        let data = serde_json::to_vec(value).unwrap();
+        fs::write(&input, &data).unwrap();
+        let out = area.invoke(Slot::A, a, "query", "");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), ok, "{error}");
+        if !ok {
+            assert!(error.contains("update blocked"), "{error}");
+        }
+        assert_eq!(fs::read(&input).unwrap(), data);
+        assert_eq!(fs::read(&store).unwrap(), b"existing store");
+        assert_eq!(
+            selection::read(&area.install()).unwrap().confirmed(),
+            Slot::B
+        );
+        assert!(one.shell.is_running() && two.shell.is_running());
+    };
+    check(&targets, true);
+    for (key, value) in [
+        ("version", json!(2)),
+        ("history_end", json!(1)),
+        ("raw", json!(u64::MAX)),
+        ("tail_sha256", json!("bad")),
+    ] {
+        let mut bad = targets.clone();
+        bad[1]["record"][key] = value;
+        check(&bad, false);
+    }
+    check(&json!(null), false);
+    fs::remove_file(&input).unwrap();
+    assert!(!area.invoke(Slot::A, a, "query", "").status.success());
+    let mut wrong_boot = targets.clone();
+    wrong_boot[0]["record"]["seat"]["boot"][0] = json!(0);
+    check(&wrong_boot, false);
+    check(&json!([targets[0], targets[0]]), false);
+    for file in ["secret", "intent", "result"] {
+        let path = seats.join(b).join(file);
+        let original = fs::read(&path).unwrap();
+        let mut bad: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        match file {
+            "secret" => bad = json!("wrong"),
+            "intent" => bad["protocol"] = json!(99),
+            _ => bad["started"]["created"] = json!(1),
+        }
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        check(&targets, false);
+        fs::write(&path, original).unwrap();
+    }
+    check(&targets, true);
+    assert_eq!(snapshot(), before);
+    drop(writer);
+    assert_eq!(area.call(a, "inspect", "").holder, one.holder);
+    assert_eq!(area.call(b, "inspect", "").holder, two.holder);
+    area.call(a, "stop", &one.birth);
+    area.call(b, "stop", &two.birth);
+}
+
+#[test]
+fn a_silent_peer_blocks_the_trial_until_its_deadline() {
+    use browser_terminal::supervisor::holder::transport::{self, Endpoint};
+    use browser_terminal::update::process::ProcessId;
+    use serde_json::json;
+    use std::io::Read;
+    use std::time::Instant;
+
+    // Give the candidate a genuine peer PID and a listening endpoint.
+    // The peer reads the query but deliberately never sends an answer.
+    let area = Area::new();
+    let id = "a1000001";
+    let birth = Uuid::new_v4();
+    let endpoint = Endpoint::Seat(birth);
+    let me = ProcessId::current();
+    let dir = area.0.join("pty-supervisor").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let status = Status {
+        holder: me,
+        shell: me,
+        birth: birth.to_string(),
+        bytes: 0,
+        exited: false,
+    };
+    let intent = json!({
+        "area":area.0,"seat":id,"birth":status.birth,"host":me,"slot":"a",
+        "launcher":null,"digest":"0".repeat(64),"version":"0.5.1","protocol":1,"args":[]
+    });
+    fs::write(dir.join("intent"), intent.to_string()).unwrap();
+    fs::write(
+        dir.join("result"),
+        json!({"mediator":me,"started":me,"error":null}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("secret"), br#""secret""#).unwrap();
+    fs::write(
+        area.0.join("targets.json"),
+        json!([query::target(id, &status)]).to_string(),
+    )
+    .unwrap();
+    let listener = thread::spawn(move || {
+        transport::serve(endpoint, |link, _| {
+            let mut byte = [0];
+            if link.read_exact(&mut byte).is_err() {
+                return false;
+            }
+            if byte == [255] {
+                link.write_all(&byte).unwrap();
+                link.read_exact(&mut byte).unwrap();
+                return false;
+            }
+            thread::sleep(Duration::from_secs(7));
+            true
+        })
+        .unwrap();
+        #[cfg(unix)]
+        transport::cleanup(endpoint);
+    });
+    let start = Instant::now();
+    loop {
+        if let Ok(mut probe) = transport::connect(endpoint, me.pid) {
+            probe.write_all(&[255]).unwrap();
+            probe.read_exact(&mut [0]).unwrap();
+            probe.write_all(&[1]).unwrap();
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(20));
+    }
+    let out = area.invoke(Slot::A, id, "query", "");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("timed out"),
+        "{error}"
+    );
+    assert!(!dir.join("generation").exists());
+    assert_eq!(
+        selection::read(&area.install()).unwrap().confirmed(),
+        Slot::A
+    );
+    listener.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
