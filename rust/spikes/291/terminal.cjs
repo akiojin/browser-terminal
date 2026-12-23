@@ -8,7 +8,7 @@ const {isDeepStrictEqual: same} = require('node:util');
 const fields = ('scrollbackLimit termFg termBg cols rows scrollback grid altGrid keepScreen altActive ' +
   'cx cy wrapPending style saved altSaved scrollTop scrollBottom insertMode wrapMode originMode ' +
   'cursorShape cursorBlink focusReport appKeypad tabStops appCursor cursorVisible bracketedPaste ' +
-  'syncUpdate syncClosed mouseModes g0 g1 gl link lastCell lastCellRow lastChar sbAdded sbDropped ' +
+  'syncUpdate syncClosed mouseModes g0 g1 gl link lastCell lastCellRow lastChar sbAdded sbDropped sbFolds ' +
   'sbEpoch histMarks histBroken histOldest fed whole').split(' ');
 // Recreate page-local callbacks and caches. A ground-state boundary
 // needs no parser scratch, clipboard, bell or pending terminal response.
