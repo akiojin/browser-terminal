@@ -1741,6 +1741,9 @@ async fn ws_upgrade(
     // A plain request to /ws is just an unknown path.
     let Ok(upgrade) = upgrade else { return empty(StatusCode::NOT_FOUND) };
     if !is_authorized(&state, &Method::GET, uri.path(), &headers, uri.query(), true) {
+        if crate::applog::debug_on() {
+            strangers_request();
+        }
         return (StatusCode::UNAUTHORIZED, [(header::CONNECTION, "close")]).into_response();
     }
     // No attach before the restore at start has been executed: the client

@@ -107,9 +107,10 @@ fn the_log_says_more_in_developer_mode_and_never_the_token() {
     for n in 0..30 {
         product.ask(&format!("{} /nowhere/{n}", "M".repeat(50_000)));
     }
+    product.until("they are counted", |p| p.log().contains(" requests without the token"));
     std::thread::sleep(Duration::from_millis(300));
     let log = product.log();
-    assert!(log.contains(" requests without the token") && !log.contains("nowhere") && !log.contains("MMM") && log.len() < 100_000, "{log}");
+    assert!(!log.contains("nowhere") && !log.contains("MMM") && log.len() < 100_000, "{log}");
     assert!(log.contains("\tINFO\tbrowser-terminal v"), "the start is still there");
 
     // Off again: no line more.
