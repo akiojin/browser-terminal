@@ -216,7 +216,9 @@ fn seats(area: &Path) -> io::Result<Vec<String>> {
             continue;
         }
         let known = seat_dir(area, &name).is_ok() && entry.file_type()?.is_dir();
-        require(known, "something unknown is among them")?;
+        if !known {
+            return Err(io::Error::other(format!("something unknown is among them: {name:?}")));
+        }
         seats.push(name);
     }
     Ok(seats)

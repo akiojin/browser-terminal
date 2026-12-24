@@ -499,11 +499,21 @@ fn a_restart_does_not_leave_a_terminal_that_nobody_would_have() {
     let named = format!(r#"tab "{}": the process that keeps"#, before[1].1);
     assert!(code == 1 && said.contains(&named) && said.contains("goes on as before"), "{said}");
     kept.goes_on(&before, &shells, "still there");
+    // Nor can what was typed, before it has been taken. Nothing is given up
+    // then: every tab takes the next key as before, and gets this one.
+    signal("-STOP");
+    assert_eq!(world.exec_line(&before[1].0, "meanwhile").status, 200);
+    let (said, code) = restart(world);
+    signal("-CONT");
+    let named = format!(r#"tab "{}": what was typed into it has not been taken yet"#, before[1].1);
+    assert!(code == 1 && said.contains(&named) && said.contains("goes on as before"), "{said}");
+    kept.goes_on(&before, &shells, "as before");
+    assert!(world.transcript(&before[1].0).contains("got: meanwhile"));
     let strange = kept.state().join("strange");
     fs::create_dir(&strange).unwrap();
     let (said, code) = restart(world);
     fs::remove_dir(&strange).unwrap();
-    assert!(code == 1 && said.contains("something unknown is among them"), "{said}");
+    assert!(code == 1 && said.contains(r#"something unknown is among them: "strange""#), "{said}");
     assert_eq!(world.wait_serving(OLD), host.child.id());
     kept.goes_on(&before, &shells, "here too");
     let (said, code) = restart(world);

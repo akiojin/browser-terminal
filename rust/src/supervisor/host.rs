@@ -316,8 +316,11 @@ impl PtyBackend for Backend {
     }
 
     fn retake(&self) {
+        // Where nothing was given up, the holders still take what this host
+        // has open, and only that.
+        let left = self.has_left();
         handoff::retake(&self.writer);
-        if let Some(host) = self.host.get() {
+        if let Some(host) = self.host.get().filter(|_| left) {
             host.turn.fetch_add(1, Ordering::Release);
         }
     }
@@ -627,9 +630,11 @@ impl Kept {
     /// What is typed before the shell is there waits for it.
     fn typing(&mut self, act: impl FnOnce(&mut Typing) -> io::Result<()>) -> io::Result<()> {
         let turn = self.seat.host.turn.load(Ordering::Acquire);
-        let mut typing = match self.typing.take() {
-            Some((opened, typing)) if opened == turn => typing,
-            _ => {
+        // One from before is closed first: a holder serves one at a time.
+        let open = self.typing.take().filter(|(opened, _)| *opened == turn);
+        let mut typing = match open {
+            Some((_, typing)) => typing,
+            None => {
                 let state = self.seat.state.lock().unwrap();
                 let waits = |state: &mut State| state.begun.is_none();
                 drop(self.seat.changed.wait_while(state, waits).unwrap());
