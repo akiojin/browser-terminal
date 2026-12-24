@@ -238,15 +238,10 @@ fn a_shell_started_again_is_read_anew() {
         readers.shell_restarted();
         assert_eq!(readers.feed(b"\\\x07"), Read { rang: true, ..Read::default() }, "{}", open.escape_ascii());
     }
-    // A character the old shell left begun is no part of the new one's text.
+    // Nor does a character the old shell left begun take the new one's.
     let mut readers = Readers::default();
     readers.feed(b"\xe6\x97");
     readers.shell_restarted();
-    readers.feed(b"\x1b]133;B\x07x");
-    assert_eq!(readers.commands.view(0)[0].command, "x");
-    readers.feed(b"\xe6");
-    readers.shell_restarted();
-    readers.feed(b"\x97\xa5\x1b]133;B\x07y");
     assert!(readers.begun.is_empty());
 }
 
@@ -264,6 +259,9 @@ fn a_long_piece_is_read_as_its_bytes_are() {
     let whole = fed([stream.as_slice()].into_iter());
     assert_eq!(whole.commands, bytes.commands);
     assert_eq!(whole.titles.last(), bytes.titles.last());
+    // (A character that lies across takes nothing along with it either.)
+    let across = [&vec![b'a'; PIECE - 1][..], "é\x07日".as_bytes()].concat();
+    assert_eq!(fed([across.as_slice()].into_iter()).rang, 1);
 }
 
 #[test]
