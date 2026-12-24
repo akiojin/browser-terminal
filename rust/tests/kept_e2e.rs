@@ -545,6 +545,12 @@ fn a_tab_opens_also_where_nothing_can_keep_it() {
         assert!(!product.seat(&new).exists(), "{}", product.log());
         own.push(new);
         if n == 0 {
+            // (Only the opening of a tab that is kept waits for the save.)
+            let index = product.dir.join("sessions.index.json");
+            product.wait("it is not saved", || {
+                let saved = fs::read_to_string(&index);
+                saved.is_ok_and(|saved| own.iter().all(|id: &String| saved.contains(id)))
+            });
             product.wait("no recovery record", || !product.recorded().is_empty());
             product.lose_the_host();
             product.start();
