@@ -1255,7 +1255,32 @@ pub struct Writer {
     /// this one that ended between a history and its marks): the next
     /// marks are written behind a [`MarkKind::Break`].
     marks_joined: HashSet<String>,
+    /// Histories that a recovery record names a place in (BT-003 FR-87),
+    /// with the first byte its proof needs: however short the disk is, the
+    /// file keeps what follows it, and never leaves its name for a moment.
+    /// Only while a save of retained seats is under way.
+    proofs: HashMap<String, u64>,
+    /// The histories this writer flushed after the last byte it wrote to
+    /// them. What a writer before it left may never have reached the disk.
+    flushed: HashSet<String>,
 }
+
+/// Every step of a save that changes the disk passes here, so that a test
+/// can stop the save at each of them.
+#[cfg(not(test))]
+mod fault {
+    use super::*;
+    #[inline(always)]
+    pub(super) fn step() -> io::Result<()> {
+        Ok(())
+    }
+    #[inline(always)]
+    pub(super) fn put(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+        file.write_all(bytes)
+    }
+}
+#[cfg(test)]
+mod fault;
 
 fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
@@ -1265,10 +1290,12 @@ fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    fault::step()?;
     let mut file = options.open(path)?;
     for part in parts {
-        file.write_all(part)?;
+        fault::put(&mut file, part)?;
     }
+    fault::step()?;
     file.sync_all()
 }
 
@@ -1321,6 +1348,8 @@ impl Writer {
             valve: Arc::new(Valve::default()),
             ends: HashSet::new(),
             marks_joined: HashSet::new(),
+            proofs: HashMap::new(),
+            flushed: HashSet::new(),
         }
     }
 
@@ -1359,23 +1388,49 @@ impl Writer {
     fn hold_back(&mut self, name: &str, keep: u64, span: u64) -> io::Result<()> {
         let Some(state) = self.state(name) else { return Ok(()) };
         let end = state.origin + state.len;
-        let keep = keep.clamp(state.origin, end);
+        let proof = self.proofs.get(name).copied();
+        let keep = keep.min(proof.unwrap_or(keep)).clamp(state.origin, end);
         if keep - state.origin <= span.max(64 << 10) {
             return Ok(());
         }
         let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
         if !self.ends.contains(name) {
-            self.set_piece_aside(name, state)?;
+            if proof.is_some() {
+                self.piece_beside(name, state)?;
+            } else {
+                self.set_piece_aside(name, state)?;
+            }
         }
         self.rewrite(name, keep, &tail)?;
         self.ends.insert(name.to_string());
         Ok(())
     }
 
+    /// [`Writer::set_piece_aside`] for a file whose end is about to take
+    /// its place: it gets the piece's name as well, and keeps its own until
+    /// then. (Where the file system has no second names, it leaves its own:
+    /// a crash right then costs the proof, and the seat is held back.)
+    fn piece_beside(&mut self, name: &str, state: FileState) -> io::Result<()> {
+        let end = state.origin + state.len;
+        let piece = Piece { file: piece_name(name, state.origin, end), from: state.origin, end };
+        let path = self.dir.join(&piece.file);
+        // (A save that ended here once left it.)
+        let _ = fs::remove_file(&path);
+        if fault::step().and_then(|_| fs::hard_link(self.dir.join(name), &path)).is_err() {
+            return self.set_piece_aside(name, state);
+        }
+        let _ = fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece.file)));
+        self.pieces(name);
+        let pieces = self.pieces.get_or_insert_with(HashMap::new).entry(name.to_string()).or_default();
+        pieces.retain(|p| p.file != piece.file);
+        pieces.push(piece);
+        Ok(())
+    }
+
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), flushed: HashSet::new(), free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -1406,7 +1461,9 @@ impl Writer {
         // about it is no longer known to be true.)
         self.files.remove(name);
         write_private(&tmp, &[&header(origin), bytes])?;
+        fault::step()?;
         fs::rename(&tmp, &path)?;
+        self.flushed.insert(name.to_string());
         self.files.insert(name.to_string(), FileState { origin, len: bytes.len() as u64 });
         Ok(())
     }
@@ -1414,13 +1471,17 @@ impl Writer {
     /// `bytes` after the first `keep` bytes of what the file holds.
     fn append(&mut self, name: &str, state: FileState, keep: u64, bytes: &[u8]) -> io::Result<()> {
         self.files.remove(name);
+        self.flushed.remove(name);
         let mut file = fs::OpenOptions::new().write(true).open(self.dir.join(name))?;
         // At the end that is asked for — not wherever a write that
         // failed half-way left it.
+        fault::step()?;
         file.set_len(HEADER as u64 + keep)?;
         file.seek(SeekFrom::End(0))?;
-        file.write_all(bytes)?;
+        fault::put(&mut file, bytes)?;
+        fault::step()?;
         file.sync_all()?;
+        self.flushed.insert(name.to_string());
         self.files.insert(name.to_string(), FileState { origin: state.origin, len: keep + bytes.len() as u64 });
         Ok(())
     }
@@ -1457,6 +1518,7 @@ impl Writer {
         let piece = Piece { file: piece_name(name, state.origin, state.origin + state.len), from: state.origin, end: state.origin + state.len };
         self.pieces(name);
         self.files.remove(name);
+        fault::step()?;
         fs::rename(self.dir.join(name), self.dir.join(&piece.file))?;
         // (Its marks go with it: a piece is read as the file is.)
         if fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece.file))).is_err() {
@@ -1707,7 +1769,7 @@ impl Writer {
                 file.set_len(whole)?;
             }
             file.seek(SeekFrom::Start(whole))?;
-            file.write_all(&records)
+            fault::put(&mut file, &records)
         });
         if done.is_err() {
             self.marks_stale.insert(name.to_string());
@@ -1856,9 +1918,9 @@ impl Writer {
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         crate::supervisor::save_probe::before_index_swap(&tmp);
         if self.index.exists() {
-            let _ = fs::rename(&self.index, &bak);
+            let _ = fault::step().and_then(|_| fs::rename(&self.index, &bak));
         }
-        if let Err(e) = fs::rename(&tmp, &self.index) {
+        if let Err(e) = fault::step().and_then(|_| fs::rename(&tmp, &self.index)) {
             // The swap failed after the index was rotated away: put it
             // back, so that the store is not lost with this save.
             if !self.index.exists() && bak.exists() {
@@ -1870,6 +1932,7 @@ impl Writer {
             sync_dir(dir);
         }
 
+        let _ = fault::step();
         // Files nobody names: those that were nameless at the save before
         // as well go now.
         let named: HashSet<&str> = index
@@ -1929,6 +1992,7 @@ mod tests {
     use super::*;
 
     mod recovery;
+    mod retained;
 
     struct TempDir(PathBuf);
 

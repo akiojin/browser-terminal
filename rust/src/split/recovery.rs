@@ -3,16 +3,28 @@
 //! both image extractors can supply a converted interval with two points.
 //! This does not attest process liveness, grant input or replace the
 //! terminal-state record. Only the lab and tests compile this module.
+//!
+//! A host that retains seats saves with [`Writer::save_retained`]: the
+//! histories, then the index, then a record per seat, each of them durable
+//! before the next. The record names a place in the history and proves it
+//! with the bytes in front of that place. Whatever step the host dies at,
+//! the last record that was written still names bytes that are there: a
+//! history is appended to, and where it has to be cut short the bytes of
+//! the proof stay. The next host reads the pair back with [`restore`], and
+//! gets the place or the reason why there is none. It never guesses.
 
 pub use super::recovery_record::Seat;
 use super::recovery_record::{Record, MAX_RECORD};
 use super::{
-    file_name, history_dir, index_path, load_index, open_history, sha256_hex, FORMAT, HEADER,
+    fault, file_name, history_dir, index_path, load_index, open_history, sha256_hex, Index,
+    IndexSession, Saved, Snapshot, Writer, FORMAT, HEADER,
 };
+use crate::store::{Layout, StoreReading};
 use crate::supervisor::replay::{Birth, Point, TAIL};
+use crate::update::process::ProcessId;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 fn check(condition: bool) -> io::Result<()> {
     if condition {
@@ -45,6 +57,32 @@ impl Record {
             tail_sha256: sha256_hex(&point.tail),
         })
     }
+}
+
+fn current_index(store: &Path) -> io::Result<Index> {
+    let path = index_path(store);
+    check(fs::symlink_metadata(&path)?.is_file())?;
+    load_index(&path)
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)
+}
+
+fn same_launch(session: &IndexSession, seat: &Seat) -> bool {
+    let binding = session.binding.clone().unwrap_or_default();
+    binding.assignment == seat.assignment && binding.launch_revision == seat.launch_revision
+}
+
+fn same_lock(session: &IndexSession, seat: &Seat) -> bool {
+    session.lock.as_ref().map(|lock| &lock.info.revision) == seat.lock_revision.as_ref()
+}
+
+/// A rename is durable with its directory. (Windows has nothing to call.)
+fn sync_strictly(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Both points and the entire converted interval are transient. A lost
@@ -87,6 +125,51 @@ struct Evidence {
 }
 
 impl Evidence {
+    /// The open tab `id` as `index` names it, and the file of its history.
+    fn open<'a>(store: &Path, index: &'a Index, id: &str) -> io::Result<(Self, &'a IndexSession)> {
+        check(index.version == FORMAT)?;
+        let mut matches = index.sessions.iter().filter(|s| s.id == id);
+        let session = matches.next().ok_or_else(invalid)?;
+        check(matches.next().is_none() && session.alive)?;
+        let h = &session.history;
+        let dir = history_dir(store);
+        let name = file_name("open", id);
+        let path = dir.join(&name);
+        check(
+            h.file == name
+                && fs::symlink_metadata(dir)?.is_dir()
+                && fs::symlink_metadata(&path)?.is_file(),
+        )?;
+        let (file, origin, len) = open_history(&path)?;
+        let end = origin.checked_add(len).ok_or_else(invalid)?;
+        // (The file can begin behind what the index says: it was cut short
+        // for want of space, and the index was not written after that.)
+        check(
+            h.from.is_some_and(|from| from <= origin && from <= h.start)
+                && h.start <= h.end
+                && origin <= h.end
+                && h.end <= end,
+        )?;
+        let evidence = Evidence {
+            file,
+            origin,
+            indexed: h.end,
+            end,
+        };
+        Ok((evidence, session))
+    }
+
+    /// The end of the history up to `end`, if it is what `record` proves.
+    fn tail(&mut self, record: &Record) -> io::Result<Vec<u8>> {
+        check(record.history_end <= self.indexed)?;
+        let len = record.out.min(TAIL as u64);
+        self.seek(record.history_end.checked_sub(len).ok_or_else(invalid)?)?;
+        let mut tail = vec![0; len as usize];
+        self.file.read_exact(&mut tail)?;
+        check(sha256_hex(&tail) == record.tail_sha256)?;
+        Ok(tail)
+    }
+
     fn seek(&mut self, at: u64) -> io::Result<()> {
         let offset = at
             .checked_sub(self.origin)
@@ -109,78 +192,56 @@ impl Evidence {
     }
 }
 
+fn record_path(records: &Path, birth: Birth) -> PathBuf {
+    records.join(format!("{}.json", uuid::Uuid::from_bytes(birth)))
+}
+
+fn read_record(path: &Path) -> io::Result<Record> {
+    check(fs::symlink_metadata(path)?.is_file())?;
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_RECORD + 1)
+        .read_to_end(&mut bytes)?;
+    Record::read(&bytes).map_err(|_| invalid())
+}
+
 impl History {
     fn path(&self) -> PathBuf {
-        self.records
-            .join(format!("{}.json", uuid::Uuid::from_bytes(self.live.birth)))
+        record_path(&self.records, self.live.birth)
     }
 
     fn evidence(&self) -> io::Result<Evidence> {
+        self.evidence_in(&current_index(&self.store)?)
+    }
+
+    fn evidence_in(&self, index: &Index) -> io::Result<Evidence> {
         let seat = &self.live;
         check(
             self.saving == Saving::Enabled
-                && !seat.id.is_empty()
-                && seat.area != [0; 16]
-                && seat.boot != [0; 16]
-                && seat.birth != [0; 16]
-                && seat.holder.pid != 0
-                && seat.holder.created != 0
-                && (seat.assignment == 0
-                    || seat.assignment.as_str().is_some_and(|s| !s.is_empty()))
+                && seat.known()
                 && fs::symlink_metadata(&self.records)?.is_dir(),
         )?;
-        let path = index_path(&self.store);
-        check(fs::symlink_metadata(&path)?.is_file())?;
-        let index = load_index(&path)
-            .map_err(|_| invalid())?
-            .ok_or_else(invalid)?;
-        check(index.version == FORMAT)?;
-        let mut matches = index.sessions.into_iter().filter(|s| s.id == seat.id);
-        let session = matches.next().ok_or_else(invalid)?;
-        let binding = session.binding.unwrap_or_default();
-        check(
-            matches.next().is_none()
-                && session.alive
-                && binding.assignment == seat.assignment
-                && binding.launch_revision == seat.launch_revision
-                && session.lock.map(|lock| lock.info.revision) == seat.lock_revision,
-        )?;
-        let h = session.history;
-        let dir = history_dir(&self.store);
-        let name = file_name("open", &seat.id);
-        let path = dir.join(&name);
-        check(
-            h.file == name
-                && fs::symlink_metadata(dir)?.is_dir()
-                && fs::symlink_metadata(&path)?.is_file(),
-        )?;
-        let (file, origin, len) = open_history(&path)?;
-        let end = origin.checked_add(len).ok_or_else(invalid)?;
-        check(h.from == Some(origin) && origin <= h.start && h.start <= h.end && h.end <= end)?;
-        Ok(Evidence {
-            file,
-            origin,
-            indexed: h.end,
-            end,
-        })
+        let (evidence, session) = Evidence::open(&self.store, index, &seat.id)?;
+        check(same_launch(session, seat) && same_lock(session, seat))?;
+        Ok(evidence)
     }
 
     fn read(&self) -> io::Result<Record> {
-        let path = self.path();
-        check(fs::symlink_metadata(&path)?.is_file())?;
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_RECORD + 1)
-            .read_to_end(&mut bytes)?;
-        check(bytes.len() as u64 <= MAX_RECORD)?;
-        serde_json::from_slice(&bytes).map_err(|_| invalid())
+        read_record(&self.path())
     }
 
     fn publish(&self, record: &Record, first: bool) -> io::Result<()> {
         let path = self.path();
         let bytes = serde_json::to_vec(record)?;
         check(bytes.len() as u64 <= MAX_RECORD)?;
-        let tmp = self.records.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+        // One name per PTY, so that a host that died here leaves no more than
+        // one. It can be a second name of the record itself: never write to
+        // what is there.
+        let tmp = path.with_extension("tmp");
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -188,18 +249,23 @@ impl History {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        fault::step()?;
         let mut file = options.open(&tmp)?;
         let result = (|| {
-            file.write_all(&bytes)?;
+            fault::put(&mut file, &bytes)?;
+            fault::step()?;
             file.sync_all()?;
             drop(file);
+            fault::step()?;
             if first {
                 // An unknown prior record is never an empty history.
                 fs::hard_link(&tmp, &path)?;
+                fault::step()?;
                 fs::remove_file(&tmp)?;
             } else {
                 fs::rename(&tmp, &path)?;
             }
+            fault::step()?;
             self.sync_records()
         })();
         if result.is_err() {
@@ -209,9 +275,7 @@ impl History {
     }
 
     fn sync_records(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        File::open(&self.records)?.sync_all()?;
-        Ok(())
+        sync_strictly(&self.records)
     }
 
     /// Only for a new, positively identified PTY. Never create a missing
@@ -234,17 +298,8 @@ impl History {
     pub fn resume(&self, witness: [u8; 32]) -> io::Result<Point> {
         let mut disk = self.evidence()?;
         let saved = self.read()?;
-        check(
-            saved.version == 1
-                && saved.seat == self.live
-                && saved.history_end <= disk.indexed
-                && self.live.history_start.checked_add(saved.out) == Some(saved.history_end),
-        )?;
-        let len = saved.out.min(TAIL as u64);
-        disk.seek(saved.history_end - len)?;
-        let mut tail = vec![0; len as usize];
-        disk.file.read_exact(&mut tail)?;
-        check(sha256_hex(&tail) == saved.tail_sha256)?;
+        check(saved.seat == self.live)?;
+        let tail = disk.tail(&saved)?;
         Point::from_saved(
             self.live.birth,
             saved.raw,
@@ -304,4 +359,262 @@ impl History {
             out: to.out,
         })
     }
+}
+
+/// A seat of a save whose PTY a holder keeps.
+pub struct Retained {
+    /// As it is now: also the lock and the launch that the snapshot has.
+    pub seat: Seat,
+    /// The end of what the snapshot brings of the seat's history.
+    pub point: Point,
+    /// This host started the PTY itself. Of any other there must be a
+    /// record: one that is gone is not begun anew.
+    pub started: bool,
+}
+
+/// What came of [`Writer::save_retained`].
+pub struct Kept {
+    /// As [`Writer::save`] answers. A seat can be done although another
+    /// session's history was not written.
+    pub saved: io::Result<Saved>,
+    /// Per seat, in the order given: only a receipt may be passed on to the
+    /// holder. Without one the output stays where it is, and is offered
+    /// again.
+    pub seats: Vec<io::Result<Receipt>>,
+}
+
+impl Writer {
+    /// [`Writer::save`], and the recovery record of each of `seats` with it
+    /// (FR-87). `store` is what the writer was made for, `records` an
+    /// existing private directory. Not to be called while saving is off or
+    /// stopped (FR-35), like any save.
+    pub fn save_retained(
+        &mut self,
+        snapshot: &Snapshot,
+        store: &Path,
+        records: &Path,
+        seats: &[Retained],
+    ) -> Kept {
+        self.proofs.clear();
+        for kept in seats {
+            let begins = |end: u64, out: u64| end.saturating_sub(out.min(TAIL as u64));
+            let mut proof = begins(
+                kept.seat.history_start.saturating_add(kept.point.out),
+                kept.point.out,
+            );
+            // Until there is a new record, the one before has to hold.
+            if let Ok(before) = read_record(&record_path(records, kept.seat.birth)) {
+                proof = proof.min(begins(before.history_end, before.out));
+            }
+            self.proofs.insert(file_name("open", &kept.seat.id), proof);
+        }
+        let saved = self.save(snapshot);
+        self.proofs.clear();
+        if seats.is_empty() {
+            return Kept {
+                saved,
+                seats: Vec::new(),
+            };
+        }
+        // Go by the files, not by how the save went: it may have failed for
+        // another session, or behind the last step that counts.
+        let index = current_index(store).and_then(|index| {
+            sync_strictly(&history_dir(store))?;
+            sync_strictly(store.parent().ok_or_else(invalid)?)?;
+            Ok(index)
+        });
+        let seats = seats
+            .iter()
+            .map(|kept| {
+                let index = index
+                    .as_ref()
+                    .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                self.flush(store, &kept.seat.id)?;
+                let history = History {
+                    store: store.to_path_buf(),
+                    records: records.to_path_buf(),
+                    live: kept.seat.clone(),
+                    saving: Saving::Enabled,
+                };
+                history.settle(index, &kept.point, kept.started)
+            })
+            .collect();
+        Kept { saved, seats }
+    }
+
+    fn flush(&mut self, store: &Path, id: &str) -> io::Result<()> {
+        let name = file_name("open", id);
+        if !self.flushed.contains(&name) {
+            fault::step()?;
+            OpenOptions::new()
+                .write(true)
+                .open(history_dir(store).join(&name))?
+                .sync_all()?;
+            self.flushed.insert(name);
+        }
+        Ok(())
+    }
+}
+
+impl History {
+    /// The record for `point`, once the history and `index` end there.
+    fn settle(&self, index: &Index, point: &Point, started: bool) -> io::Result<Receipt> {
+        let mut disk = self.evidence_in(index)?;
+        let to = Record::at(&self.live, point)?;
+        check(disk.indexed == to.history_end && disk.end == to.history_end)?;
+        disk.compare(to.history_end - point.tail.len() as u64, &point.tail)?;
+        let before = match self.read() {
+            Ok(before) => Some(before),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && started => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(before) = &before {
+            check(before.leads_to(&to))?;
+        }
+        if before.as_ref() == Some(&to) {
+            self.sync_records()?;
+        } else {
+            self.publish(&to, before.is_none())?;
+        }
+        Ok(Receipt {
+            birth: self.live.birth,
+            raw: to.raw,
+            out: to.out,
+        })
+    }
+}
+
+impl Record {
+    /// The same PTY, and not an earlier place of it. The lock and the launch
+    /// may have changed since: the index says what they are.
+    fn leads_to(&self, to: &Self) -> bool {
+        let place = |r: &Self| (r.raw, r.out, r.last_id, r.tail_sha256.clone());
+        let (from, seat) = (&self.seat, &to.seat);
+        (from.area, from.boot, from.holder, from.birth)
+            == (seat.area, seat.boot, seat.holder, seat.birth)
+            && (&from.id, from.history_start) == (&seat.id, seat.history_start)
+            && self.raw <= to.raw
+            && self.out <= to.out
+            && self.last_id <= to.last_id
+            && (self.raw != to.raw || place(self) == place(to))
+    }
+}
+
+/// The PTY that a holder says it has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub area: [u8; 16],
+    pub boot: [u8; 16],
+    pub holder: ProcessId,
+    pub id: String,
+    pub birth: Birth,
+}
+
+/// Why a seat cannot be gone on with. It is held back (FR-86): nothing is
+/// started in its place, and nothing on disk is changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The store that is restored is not the one the records belong to, or
+    /// cannot be read.
+    Store,
+    NoRecord,
+    /// There is a record, and it is not a whole record of a known version.
+    BadRecord,
+    /// The record is of another PTY, holder, start of the computer or area.
+    OtherPty,
+    /// The index has no such open tab, or the history is not there.
+    NoHistory,
+    /// The history does not have the bytes that the record proves.
+    Unproved,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refused::Store => "the session store and the recovery records do not belong together",
+            Refused::NoRecord => "there is no recovery record",
+            Refused::BadRecord => "the recovery record is damaged or of an unknown version",
+            Refused::OtherPty => "the recovery record is of another terminal process",
+            Refused::NoHistory => "the saved history is missing",
+            Refused::Unproved => "the saved history does not match the recovery record",
+        })
+    }
+}
+
+/// A place in the output of a PTY that the history, the index and the record
+/// agree on. The holder has the last word: ask it for its proof of
+/// (`raw`, `out`), and make the point with it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Restored {
+    /// As the record has it.
+    pub seat: Seat,
+    pub raw: u64,
+    pub out: u64,
+    /// Where that is in the session's history.
+    pub history_end: u64,
+    /// So many bytes follow it in the file. They were written by a save that
+    /// did not get to its record, and the holder offers them again: see
+    /// [`History::remaining`].
+    pub behind: u64,
+    /// The index has the lock that the record names. Otherwise treat the
+    /// seat as locked (BT-010 FR-18).
+    pub lock_agrees: bool,
+    /// The same of the profile it was launched with (BT-011 FR-23).
+    pub launch_agrees: bool,
+    last_id: u64,
+    tail: Vec<u8>,
+}
+
+impl Restored {
+    pub fn point(&self, witness: [u8; 32]) -> io::Result<Point> {
+        Point::from_saved(
+            self.seat.birth,
+            self.raw,
+            self.out,
+            self.last_id,
+            self.tail.clone(),
+            witness,
+        )
+    }
+}
+
+/// Reads back what [`Writer::save_retained`] wrote of the PTY that `owner`
+/// has, from the store as `reading` found it. Reads only.
+pub fn restore(reading: &StoreReading, records: &Path, owner: &Owner) -> Result<Restored, Refused> {
+    // (A store in format 1 is one that a version without records wrote.)
+    if reading.layout != Layout::Split || reading.split_set_aside {
+        return Err(Refused::Store);
+    }
+    // The index that the tabs are restored from: also the generation before,
+    // when the host died between the two renames of a save.
+    let index = match load_index(&reading.read_from) {
+        Ok(Some(index)) => index,
+        _ => return Err(Refused::Store),
+    };
+    let record = match read_record(&record_path(records, owner.birth)) {
+        Ok(record) => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Refused::NoRecord),
+        Err(_) => return Err(Refused::BadRecord),
+    };
+    let seat = &record.seat;
+    if (seat.area, seat.boot, seat.holder, seat.birth)
+        != (owner.area, owner.boot, owner.holder, owner.birth)
+        || seat.id != owner.id
+    {
+        return Err(Refused::OtherPty);
+    }
+    let (mut disk, session) =
+        Evidence::open(&reading.path, &index, &owner.id).map_err(|_| Refused::NoHistory)?;
+    let tail = disk.tail(&record).map_err(|_| Refused::Unproved)?;
+    Ok(Restored {
+        raw: record.raw,
+        out: record.out,
+        history_end: record.history_end,
+        behind: disk.end - record.history_end,
+        lock_agrees: same_lock(session, seat),
+        launch_agrees: same_launch(session, seat),
+        last_id: record.last_id,
+        tail,
+        seat: record.seat,
+    })
 }
