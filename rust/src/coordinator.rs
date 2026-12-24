@@ -1984,7 +1984,7 @@ impl Core {
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
         let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
-        let starts = self.starts();
+        let mut starts = self.starts();
         let due = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
         let mut should_start = due && starts;
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
@@ -2090,6 +2090,7 @@ impl Core {
                     if new.restored.is_none() && pty.is_none() { return Err(format!("spawn shell failed: {e}")); }
                     no_shell = (pty.is_none() && !ends).then_some(why);
                     should_start &= !ends;
+                    starts &= !ends;
                 }
             }
         }
@@ -4252,6 +4253,8 @@ mod tests {
         kept_in: Mutex<Option<PathBuf>>,
         /// No tab gets a shell.
         starts_none: Mutex<bool>,
+        /// bt is asked to end while a shell is started, which fails.
+        ends_there: Mutex<Option<Arc<AtomicBool>>>,
         holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
         /// What an earlier host left; `None`: that cannot be said.
         left: Mutex<Option<Vec<crate::pty::Left>>>,
@@ -4363,6 +4366,10 @@ mod tests {
             self.kept_in.lock().unwrap().iter().map(|_| "a note".to_owned()).collect()
         }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
+            if let Some(ends) = &*self.ends_there.lock().unwrap() {
+                ends.store(true, Ordering::Release);
+                return Err(std::io::Error::other("bt is to end"));
+            }
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {
                 return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "File not found"));
             }
@@ -6608,6 +6615,28 @@ mod tests {
         assert_eq!(next.list().iter().map(|s| (s.id.as_str().to_string(), s.alive)).collect::<Vec<_>>(), [("aaaa1111".into(), true), ("bbbb2222".into(), true)]);
         next.core.input("aaaa1111", b"claude --resume\r".to_vec(), true);
         assert_eq!(next.ops(0, 1), [PtyOp::Write(b"claude --resume\r".to_vec())]);
+    }
+
+    /// BT-002 FR-49: a tab whose shell was not started because bt was asked to
+    /// end just then is as open as before, and nothing is said of it.
+    #[test]
+    fn an_end_while_a_shell_is_started_leaves_the_tab_as_it_was() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"one\r\n"), stored_record("bbbb2222", "shell-2", b"two\r\n")]).unwrap();
+        for _ in 0..2 {
+            let mut rig = p.rig();
+            *rig.backend.ends_there.lock().unwrap() = Some(rig.core.ends.clone());
+            assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 2);
+            let (reply, mut told) = oneshot::channel();
+            rig.core.handle(Command::Save { reply });
+            assert_eq!(told.try_recv(), Ok(Save::Done));
+            assert_eq!(p.saved().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        }
+        let mut next = p.started();
+        assert_eq!(next.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        let got = next.attach_to("aaaa1111").drain();
+        assert!(!got.iter().any(|m| matches!(m, Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start"))), "{got:?}");
+        assert!(!p.audit_lines().iter().any(|l| l.contains("could not start a shell")));
     }
 
     /// Issue #254, BT-003 FR-92: the tab says that it has no shell, why,
