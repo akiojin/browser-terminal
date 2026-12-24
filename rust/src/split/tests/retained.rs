@@ -385,6 +385,85 @@ fn a_tab_that_waits_keeps_its_whole_history() {
     }
 }
 
+/// The host could not read the history when it started: its memory has nothing
+/// of it. The file is still what the PTY put out, and stays that.
+#[test]
+fn a_tab_that_waits_with_no_history_read_loses_nothing_on_disk() {
+    for many in 0..5 {
+        for between_the_renames in [false, true] {
+            let mut host = saved_once();
+            host.put_out(300_000);
+            host.saved();
+            let point = host.point();
+            if between_the_renames {
+                let store = host.dir.store();
+                fs::rename(index_path(&store), index_backup_path(&store)).unwrap();
+            }
+            host.writer = writer_at(&host.dir, &host.room);
+            let mut snapshot = host.snapshot();
+            snapshot.open[1] = open(ID, 0, 0, b"");
+            snapshot.held.push(ID.to_owned());
+            let (store, records) = (host.dir.store(), records(&host.dir));
+            fault::unreadable(many);
+            for _ in 0..2 {
+                let kept = host.writer.save_retained(&snapshot, &store, &records, &[]);
+                fault::unreadable(0);
+                kept.saved.unwrap();
+                host.verified(&[&point]);
+            }
+            assert!(host.whole() == (host.stream.clone(), 0));
+        }
+    }
+}
+
+/// An ordinary tab goes on behind a write that failed, and its file is held
+/// short all the same.
+#[test]
+fn a_failed_write_does_not_let_an_ordinary_history_grow_on_a_short_disk() {
+    for step in 0..12 {
+        let mut host = Host::new();
+        host.memory = 100_000;
+        host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+        let mut save = |stop: Option<usize>| {
+            host.put_out(10_000);
+            let snapshot = host.snapshot();
+            let at = stop.unwrap_or(usize::MAX);
+            let saved = fault::at(at, Stop::Full(1), || host.writer.save(&snapshot)).0;
+            if saved.unwrap().is_ok() {
+                host.brought = host.stream.len();
+            }
+            fs::metadata(host.dir.history("open-seat-7.log")).unwrap().len()
+        };
+        save(None);
+        save(Some(step));
+        let most = (0..60).map(|_| save(None)).max().unwrap();
+        assert!(most < 300_000, "{step} {most}");
+    }
+}
+
+/// Nobody has what is missing between the file and what is brought. What an
+/// unfinished save left there is not kept as a piece either.
+#[test]
+fn a_history_that_goes_on_behind_a_hole_keeps_nothing_that_is_not_right() {
+    for step in 0..30 {
+        for many in 0..4 {
+            let mut host = unfinished();
+            host.taken_over();
+            host.put_out(300_000);
+            host.memory = 100_000;
+            host.brought = host.stream.len() - 100_000;
+            host.lost_to = Some(host.brought as u64);
+            fault::unreadable(many);
+            let kept = fault::at(step, Stop::Full(1), || host.save()).0.unwrap();
+            fault::unreadable(0);
+            let given = kept.seats[0].is_ok();
+            assert!(!given || host.true_to_the_stream(), "{step} {many}");
+            let done = (0..3).any(|_| host.save().seats[0].is_ok());
+            assert!(done && host.true_to_the_stream(), "{step} {many}");
+        }
+    }
+}
+
 /// The disk becomes short of space: the file begins again with what memory
 /// keeps, which is less than the proof of the record.
 fn short(memory: usize) -> (Host, Option<Point>) {

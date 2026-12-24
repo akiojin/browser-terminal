@@ -417,6 +417,7 @@ impl Writer {
         seats: &[Retained],
     ) -> Kept {
         self.proofs.clear();
+        self.waiting = snapshot.held.iter().map(|id| file_name("open", id)).collect();
         for id in &snapshot.held {
             let all = Proof {
                 from: 0,
@@ -429,6 +430,7 @@ impl Writer {
         }
         let saved = self.save(snapshot);
         self.proofs.clear();
+        self.waiting.clear();
         if seats.is_empty() {
             return Kept {
                 saved,
