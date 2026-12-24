@@ -86,6 +86,8 @@ pub struct Backend {
     keep: Mutex<Keep>,
     quit: Mutex<Option<quit::Quit>>,
     aside: bool,
+    /// Left with nothing kept, so that no controller knows of it.
+    left_bare: AtomicBool,
 }
 
 enum Op {
@@ -148,6 +150,7 @@ impl Backend {
             keep: Mutex::new(keep),
             quit: Mutex::default(),
             aside: false,
+            left_bare: AtomicBool::new(false),
         }
     }
 
@@ -418,6 +421,7 @@ impl PtyBackend for Backend {
 
     fn leave(&self) -> io::Result<()> {
         let Some(host) = self.host.get() else {
+            self.left_bare.store(true, Ordering::Release);
             return Ok(());
         };
         // One that is just ending would come back as a tab.
@@ -435,6 +439,7 @@ impl PtyBackend for Backend {
     fn retake(&self) {
         // (Refused before anything was let go: every connection is good. And
         // whoever still asks a holder that is silent is not waited for.)
+        self.left_bare.store(false, Ordering::Release);
         if !self.has_left() || !handoff::retake(&self.writer) {
             return;
         }
@@ -444,7 +449,7 @@ impl PtyBackend for Backend {
     }
 
     fn has_left(&self) -> bool {
-        handoff::has_left(&self.writer)
+        self.left_bare.load(Ordering::Acquire) || handoff::has_left(&self.writer)
     }
 
     fn settle(&self) -> Vec<String> {

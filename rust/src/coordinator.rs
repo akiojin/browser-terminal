@@ -3199,20 +3199,19 @@ impl Core {
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
         let left = self.backend.has_left();
-        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(|s| s.goes_on() || s.waits_with_input()) {
-            // Not handed over after all, and nothing goes on without a host:
-            // an ordinary stop.
-            self.guard.resume();
-        }
         self.opened_end();
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if let Some(target) = &self.cfg.store {
             crate::supervisor::save_probe::begin(&target.disk);
         }
         // The end of every program is asked for before that save, and does not
-        // depend on it (BT-005 FR-21).
+        // depend on it (BT-005 FR-21). Neither does it depend on what the tabs
+        // look like in the middle of an update that was not handed over.
+        let quitting = !left && self.backend.quit();
+        if quitting {
+            self.guard.resume();
+        }
         let handing_over = self.guard.state() == GuardState::Saved;
-        let quitting = !handing_over && self.backend.quit();
         self.persist_now();
         if quitting {
             crate::update::build::die_at("quit:saving");
