@@ -1198,6 +1198,8 @@ impl World {
         let mut started = Command::new(file).envs(self.env()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         std::thread::spawn(move || started.wait());
         let pid = self.wait_serving(version);
+        // (It says its version before the sessions are back.)
+        wait_for("the sessions", Duration::from_secs(30), || self.request("/sessions").is_some_and(|reply| reply.status == 200));
         assert_eq!(self.sessions(), ["sess0001", "sess0002"]);
         pid
     }
@@ -1434,6 +1436,110 @@ fn a_product_registered_with_arguments_is_named_as_what_it_is() {
         assert!(said.contains("the Rust version of browser-terminal as") && said.contains("without --from-node"), "{said}");
         assert!(!said.contains("the Node version is registered") && said.contains("Nothing was changed."), "{said}");
         assert_eq!(world.run_value(), registered);
+    }
+}
+
+/// So is one under the name a release gives its file.
+#[test]
+fn a_product_registered_under_another_file_name_is_named_as_what_it_is() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    let downloaded = world.root.join(if cfg!(windows) { "browser-terminal-0.5.6-x.exe" } else { "browser-terminal-0.5.6-x" });
+    fs::rename(&file, &downloaded).unwrap();
+    registry::write(&world.place(), &World::command_of(&downloaded)).unwrap();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+        let (code, said) = world.install(args, &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("the Rust version of browser-terminal as") && said.contains("without --from-node") && said.contains("Nothing was changed."), "{said}");
+        assert!(!layout::product_path(&world.install, Slot::A).exists(), "nothing was placed");
+    }
+}
+
+/// What a registration that is not taken over leads to where an older install
+/// is there already: that is brought up, the login is left alone (FR-22), and
+/// both are said.
+#[test]
+fn an_install_brought_up_with_nothing_registered_says_how_to_turn_that_on() {
+    let (world, _, _) = World::with_installed(OLDER);
+    registry::remove(&world.place()).unwrap();
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(world.run_value(), None);
+    let how = said.lines().find(|line| line.contains("start at login: off")).unwrap_or_else(|| panic!("{said}"));
+    let entry = how.split('"').nth(1).unwrap();
+    let ran = Command::new(entry).args(["autostart", "on"]).envs(world.env()).stdin(Stdio::null()).output().unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+    // Said only where it is so.
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("start at login: off"), "{said}");
+}
+
+/// An older install serves, the login starts a loose copy that is older
+/// still, and the run is cut off when nobody serves any more: there is
+/// nothing to go back to, and a second run goes on.
+#[test]
+fn a_run_cut_off_after_the_stop_of_an_older_install_is_completed_by_a_second_run() {
+    let (world, old, _) = World::with_installed(OLDER);
+    let loose = world.versioned("0.0.2");
+    let file = world.root.join("loose").join(layout::PRODUCT_FILE);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::copy(&loose, &file).unwrap();
+    registry::write(&world.place(), &World::command_of(&file)).unwrap();
+    let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-stopped")]);
+    assert_eq!(code, Some(97), "{said}");
+    assert_eq!(world.serving(), None);
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("still serves"), "{said}");
+    world.assert_lifted(&file, &loose, "second run");
+    assert!(world.slot_holds(Slot::A, &old));
+}
+
+/// The loose copy is alive and does not answer on the configured port. It has
+/// the data, so the new version could not start: nothing is placed.
+#[test]
+fn a_loose_copy_that_is_alive_without_serving_is_to_be_quit_first() {
+    let world = World::with_node_data();
+    let older = world.versioned(OLDER);
+    let (mut world, file) = World::with_loose(&older);
+    let pid = world.start_loose(&file, OLDER);
+    let port = unused_port();
+    let config = fs::read_to_string(world.config()).unwrap();
+    fs::write(world.config(), config.replace(&format!("port = {}", world.port), &format!("port = {port}"))).unwrap();
+    world.port = port;
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Quit") && said.contains("Nothing was changed.") && !said.contains("Node"), "{said}");
+    assert_eq!(fs::read_dir(&world.install).unwrap().count(), 1, "nothing was placed");
+    World::kill(pid);
+    wait_for("the loose copy to be gone", Duration::from_secs(10), || !world.still_runs(pid));
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, &older, "quit first");
+}
+
+/// The Node version is registered, and a loose Rust copy serves that the login
+/// does not start: both ways say to quit it, and then the switch goes on.
+#[test]
+fn a_loose_copy_that_serves_in_the_node_versions_place_is_to_be_quit_first() {
+    for version in [OLDER, browser_terminal::VERSION] {
+        let world = World::with_node_data();
+        let product = if version == OLDER { world.versioned(OLDER) } else { PathBuf::from(PRODUCT) };
+        let (world, file) = World::with_loose(&product);
+        registry::remove(&world.place()).unwrap();
+        world.node(&["autostart", "on"]);
+        let registered = world.run_value();
+        let pid = world.start_loose(&file, version);
+        let tree = world.node_tree.to_string_lossy().into_owned();
+        for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+            let (code, said) = world.install(args, &[]);
+            assert_eq!(code, Some(1), "{version}: {said}");
+            assert!(said.contains("Quit it first") && said.contains("Nothing was changed.") && !said.contains("--from-node"), "{version}: {said}");
+            assert_eq!(world.serving(), Some((version.to_string(), pid)), "{version}");
+            assert_eq!(world.run_value(), registered, "{version}");
+        }
     }
 }
 

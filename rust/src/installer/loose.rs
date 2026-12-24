@@ -16,8 +16,9 @@
 //! that passed all that is asked for its version, with `--launch-probe`,
 //! and only where it does not serve already and say it itself.
 
-use super::upgrade;
+use super::upgrade::{self, Direction};
 use crate::autostart;
+use bt_install::layout;
 use std::path::Path;
 
 /// How a loose copy goes into the install.
@@ -36,10 +37,18 @@ pub fn lift(file: &Path, version: &str, installer: &str, same: bool) -> Result<L
     if same {
         return Ok(Lift::Same);
     }
-    match upgrade::refusal(version, installer, file) {
-        None => Ok(Lift::Up),
-        Some(why) => Err(why),
-    }
+    let why = match upgrade::direction(version, installer) {
+        Direction::Up => return Ok(Lift::Up),
+        Direction::Down => format!("newer than this installer ({installer})"),
+        Direction::Same => "another build of this installer's version".to_string(),
+        Direction::Unknown => format!("which cannot be compared with this installer's ({installer})"),
+    };
+    Err(format!(
+        "the login starts a loose copy of browser-terminal, version {version} ({}), {why}: it is not replaced. Nothing was changed. \
+         To move it into an install as it is, use its own installer: \"{}\" install",
+        file.display(),
+        file.display()
+    ))
 }
 
 /// `--no-autostart`: the login would go on starting the loose copy, an
@@ -67,8 +76,9 @@ pub fn inside_its_session(file: &Path) -> String {
 pub fn unmovable(command: &str) -> String {
     format!(
         "the login starts the Rust version of browser-terminal as `{command}`. The installer takes over only a registration that is the path of one loose \
-         file, run at load, and nothing else: the fixed entry passes no arguments on. Quit that browser-terminal, take this registration ({:?}) away, and \
-         run the installer again without --from-node; it then registers its own entry. Nothing was changed.",
+         file named {}, run at load, and nothing else. Quit that browser-terminal, take this registration ({:?}) away, and run the installer again without \
+         --from-node; it then registers its own entry, or says how to where an install is there already. Nothing was changed.",
+        layout::PRODUCT_FILE,
         autostart::VALUE_NAME
     )
 }
@@ -85,13 +95,34 @@ pub fn beside_the_node_version(file: &Path, node: &[String]) -> String {
     )
 }
 
-/// The login starts a loose copy, and something that is not the Rust version
-/// has the port.
-pub fn port_is_taken(file: &Path, address: &str) -> String {
+/// The login starts a loose copy, and something else has the port — whatever
+/// it is, it has to go first. `who`: its pid and file, if it says one.
+pub fn port_is_taken(file: &Path, address: &str, who: Option<(u32, Option<&Path>)>) -> String {
+    let who = who.map(|(pid, image)| format!(", pid {pid}{}", image.map(|image| format!(", running from {}", image.display())).unwrap_or_default())).unwrap_or_default();
     format!(
-        "something that is not the Rust version of browser-terminal answers on the configured port ({address}), so the copy the login starts ({}) does not \
-         serve. End what has the port, and run the installer again. Nothing was changed.",
+        "something else than the copy of browser-terminal the login starts ({}) answers on the configured port ({address}{who}). \
+         Stop it first, and run the installer again. Nothing was changed.",
         file.display()
+    )
+}
+
+/// The loose copy does not answer, and a product is alive that has the data.
+pub fn alive_without_serving(file: &Path, why: &str) -> String {
+    format!(
+        "a browser-terminal is running but does not answer on the configured port (its server is stopped, or the config was changed), and the new version \
+         could not start next to it: {why} The login starts {}. Quit what runs — the tray menu's Quit — and run the installer again. Nothing was changed.",
+        file.display()
+    )
+}
+
+/// A copy of the Rust version serves that the login does not start, on a
+/// machine of the Node version: it is in the way of a first install and of the
+/// switch alike.
+pub fn quit_it_first(version: &str, pid: u32, image: &Path) -> String {
+    format!(
+        "a copy of the Rust version of browser-terminal, {version} (pid {pid}), serves on the configured port, and it is not what the login starts: it runs \
+         from {}. Quit it first — the tray menu's Quit — and run the same command again. Nothing was changed.",
+        image.display()
     )
 }
 
@@ -128,7 +159,7 @@ mod tests {
         assert_eq!(lift(file, "0.5.7", "0.5.7", true), Ok(Lift::Same));
         for (version, says) in [("0.5.8", "newer"), ("0.5.7", "another build"), ("what", "cannot be compared")] {
             let why = lift(file, version, "0.5.7", false).unwrap_err();
-            assert!(why.contains(says) && why.ends_with("Nothing was changed."), "{why}");
+            assert!(why.contains(says) && why.contains("Nothing was changed.") && why.ends_with("\"/x/browser-terminal\" install"), "{why}");
         }
     }
 
@@ -136,7 +167,7 @@ mod tests {
     #[test]
     fn what_is_said_about_a_loose_copy_names_it_and_does_not_send_to_the_node_version() {
         let file = Path::new("/x y/browser-terminal");
-        for said in [has_to_be_registered(file), inside_its_session(file), port_is_taken(file, "127.0.0.1:1"), another_install(file, Path::new("/an install"))] {
+        for said in [has_to_be_registered(file), inside_its_session(file), port_is_taken(file, "127.0.0.1:1", None), alive_without_serving(file, "PID 1."), another_install(file, Path::new("/an install"))] {
             assert!(said.contains("/x y/browser-terminal") && said.contains("Nothing was changed."), "{said}");
             assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
         }

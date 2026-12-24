@@ -83,7 +83,7 @@ pub fn why_not_installed(program: &Path, registered: Option<&str>) -> String {
     let first = match registered {
         Some(command) if loose_registered(command).is_some_and(is_this) => "",
         Some(command) if product_started(command).is_some_and(is_this) => {
-            "quit this browser-terminal, take its registration for the login away (it is more than this file's path, which the installer does not take over), then "
+            "quit this browser-terminal, take its registration for the login away (the installer takes over only one that is the path of a file named browser-terminal and nothing else), then "
         }
         _ => "quit this browser-terminal (the login does not start it, so the installer does not stop it), then ",
     };

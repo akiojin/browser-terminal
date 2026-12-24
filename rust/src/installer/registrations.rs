@@ -61,8 +61,8 @@ pub struct Found {
     /// install's slot (Issue #249; BT-007 FR-30).
     pub loose: Option<std::path::PathBuf>,
     /// The Rust product is registered in another form — with arguments, not
-    /// run at load, a slot's file —, which the installer does not take over
-    /// (FR-30): the command.
+    /// run at load, a slot's file, a file of another name —, which the
+    /// installer does not take over (FR-30): the command.
     pub unmovable: Option<String>,
 }
 
@@ -93,12 +93,12 @@ pub fn loose_registered(command: &str) -> Option<std::path::PathBuf> {
 }
 
 /// The product's file that a registered command starts, whatever else the
-/// command says and wherever the file is; read, not started, as above. (The
-/// line does not say where a path with a space in it ends: the file that is
+/// command says and whatever the file is called (a release's has its version
+/// in the name) and wherever it is; read, not started, as above. (The line does not say where a path with a space in it ends: the file that is
 /// there says it.)
 pub fn product_started(command: &str) -> Option<std::path::PathBuf> {
     let command = command.trim();
-    let is_product = |path: &Path| path.is_absolute() && is_named(path, layout::PRODUCT_FILE) && crate::install::is_product_file(path);
+    let is_product = |path: &Path| path.is_absolute() && crate::install::is_product_file(path);
     if let Some(rest) = command.strip_prefix('"') {
         return rest.split('"').next().map(Path::new).filter(|path| is_product(path)).map(Path::to_path_buf);
     }
@@ -290,8 +290,11 @@ mod loose_tests {
         // not taken over, and not called the Node version either.
         let slotted = layout::product_path(&dir, bt_install::selection::Slot::A);
         std::fs::write(&slotted, holds).unwrap();
-        #[cfg_attr(windows, allow(unused_mut))]
         let mut forms = vec![format!("{command} --config x"), format!("\"{command}\" --config \"x y\""), format!("{command} (not run at load)"), slotted.display().to_string()];
+        // Under the name a release gives its file.
+        let downloaded = dir.join("browser-terminal-0.5.6-macos-arm64");
+        std::fs::write(&downloaded, holds).unwrap();
+        forms.push(downloaded.display().to_string());
         #[cfg(unix)]
         {
             let link = root.path().join("linked").join(layout::PRODUCT_FILE);

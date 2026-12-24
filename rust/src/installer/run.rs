@@ -467,6 +467,9 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
             return Err(why);
         }
         if found.node_registered() {
+            if let Some(why) = unregistered_product_serves(machine, &options.dir) {
+                return Err(why);
+            }
             return Err(format!(
                 "the Node version is registered for the login ({}); switch from it with --from-node <its tree>. Nothing was changed.",
                 found.node.join("; ")
@@ -502,7 +505,13 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
         let placed = confirmed.is_file() && place::same_bytes(&this, &confirmed).map_err(|e| format!("cannot compare with {}: {e}", confirmed.display()))?;
         let another_serves = matches!(&serving, Serving::Ours { version, .. } if version != crate::update::build::version());
         if (confirmed.is_file() && !placed) || another_serves {
-            return bring_up(options, machine, record, &this, placed, serving);
+            bring_up(options, machine, record, &this, placed, serving)?;
+            // It leaves the login alone (FR-22), so it says so where that
+            // starts nothing.
+            if cfg!(any(windows, target_os = "macos")) && !machine.registered(&options.dir)?.entry {
+                say(format!("start at login: off; nothing starts it at the next login. To turn it on: \"{}\" autostart on", options.dir.join(if cfg!(windows) { "bt.exe" } else { "bt" }).display()));
+            }
+            return Ok(());
         }
     }
 
@@ -535,6 +544,16 @@ fn product_not_moved(found: &Found) -> Option<String> {
         return Some(loose::unmovable(command));
     }
     found.loose.as_ref().filter(|_| found.node_registered()).map(|file| loose::beside_the_node_version(file, &found.node))
+}
+
+/// The Node version is registered, and what serves is the Rust product from
+/// outside this install: neither way — a first install, the switch — ends
+/// that process, and each would send to the other.
+fn unregistered_product_serves(machine: &Machine, dir: &Path) -> Option<String> {
+    match machine.serving(dir) {
+        Serving::Elsewhere { pid, version, image: Some(image), .. } if install::is_product_file(&image) => Some(loose::quit_it_first(&version, pid, &image)),
+        _ => None,
+    }
 }
 
 // ---- an install of another version, brought up (FR-19 – FR-26) ----
@@ -667,7 +686,8 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
     // (1) – (5): not yet done by an earlier run.
     let (old, former) = if placed {
         let old = running.as_ref().map(|(_, version)| version.clone()).unwrap_or_else(|| "before".to_string());
-        say(format!("version {new} is placed in {} already (slot {}); version {old} still serves", dir.display(), record.confirmed()));
+        let serves = running.as_ref().map(|(_, version)| format!("; version {version} still serves")).unwrap_or_default();
+        say(format!("version {new} is placed in {} already (slot {}){serves}", dir.display(), record.confirmed()));
         (old, None)
     } else {
         let confirmed = layout::product_path(dir, record.confirmed());
@@ -803,9 +823,13 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
     // (Where nothing is to be started, nobody is in the way.)
     let mut serving = if options.start { answers } else { Serving::Nobody };
     let running = itself.clone().filter(|_| options.start);
+    let taken_by = |who: Option<(u32, Option<&Path>)>| loose::port_is_taken(file, &machine.address().map(|(address, _)| address).unwrap_or_default(), who);
     match &serving {
-        Serving::Stranger => return Err(loose::port_is_taken(file, &machine.address().map(|(address, _)| address).unwrap_or_default())),
-        Serving::Elsewhere { pid, version, image, .. } if running.is_none() => return Err(upgrade::elsewhere(version, *pid, image.as_deref(), dir)),
+        Serving::Stranger => return Err(taken_by(None)),
+        Serving::Elsewhere { pid, image, .. } if running.is_none() => return Err(taken_by(Some((*pid, image.as_deref())))),
+        // A product that is alive and does not answer keeps the data to
+        // itself, and the new version could not start next to it.
+        Serving::Nobody if options.start => data_is_free(machine).map_err(|why| loose::alive_without_serving(file, &why))?,
         _ => {}
     }
     let version = match &itself {
@@ -819,8 +843,10 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
     }
     // An install that is there already is this move's, begun by a run before
     // this one, if what it would go back to is the loose copy's own version.
-    // Another one is brought up only where its own product serves: that is
-    // what a failure goes back to then.
+    // Another one is brought up only where its own product serves — that is
+    // what a failure goes back to then — or where nobody serves and it is at
+    // this version already (a run that was cut off after the stop): then
+    // there is nothing to stop, and nothing to go back to.
     let there = dir.join(selection::FILE_NAME).exists();
     if there && !matches!(serving, Serving::Ours { .. }) {
         let record = selection::read(dir).map_err(|e| format!("the selection record: {e}. {nothing}"))?;
@@ -829,7 +855,8 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
             Ok::<_, String>(held.is_file() && same(what, &held)?)
         };
         let begun = holds(record.confirmed(), file)?
-            || (holds(record.confirmed(), &this)? && record.previous().map(|slot| holds(slot, file)).transpose()?.unwrap_or(false));
+            || (holds(record.confirmed(), &this)?
+                && (itself.is_none() || record.previous().map(|slot| holds(slot, file)).transpose()?.unwrap_or(false)));
         if !begun {
             return Err(loose::another_install(file, dir));
         }
@@ -882,6 +909,16 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
     say(format!("start at login: on ({})", autostart::command(dir)));
     say(format!("{} was not changed; nothing starts it any more", file.display()));
     Ok(())
+}
+
+/// Whether no product has the data directory (BT-001 FR-17): the lock of the
+/// writer is taken and given back. `Err`: who has it.
+fn data_is_free(machine: &Machine) -> Result<(), String> {
+    let area = machine.config_dir();
+    if !area.is_dir() {
+        return Ok(());
+    }
+    crate::supervisor::Writer::default().acquire(&crate::supervisor::data_dir(&area)?)
 }
 
 /// The loose copy is this very program: its process, if it serves, is
@@ -974,6 +1011,11 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
     }
     if let Some(file) = &found.loose {
         return Err(loose::is_not_the_node_version(file));
+    }
+    if found.elsewhere.is_none() {
+        if let Some(why) = unregistered_product_serves(machine, &options.dir) {
+            return Err(why);
+        }
     }
     if let Some(version) = node::without_command_line(&node.tree) {
         return Err(node::no_command_line(&node.tree, &version, &found.node));
