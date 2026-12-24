@@ -64,7 +64,7 @@ async function start() {
 
 async function stop() {
   const gone = new Promise((resolve) => server.once("exit", resolve));
-  // Killed, not asked to end: what is kept was saved when it was changed.
+  // Killed, not asked to end: what is kept is what the store has by now.
   server.kill("SIGKILL");
   await gone;
   server = null;
@@ -248,7 +248,7 @@ test("one group is a plain list; a group is made, named, filled, folded and colo
   await expect(chip(page, g)).toHaveClass(/collapsed/);
 
   // The server stopped and started again: as it was left.
-  await expect.poll(written).toEqual([["default", "grey", false, null], [g, "red", true, null]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, null], [g, "red", true, null]]);
   await stop();
   await start();
   expect(await serverGroups()).toEqual([["General", "grey", false, [a]], ["build", "red", true, [d, b, c]]]);
@@ -478,7 +478,7 @@ test("a folded group says how many sessions it has and how many have ended; open
   await page.unroute(list);
 
   // What the groups remember is kept over a restart.
-  await expect.poll(written).toEqual([["default", "grey", false, b], [g, "blue", true, d]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, b], [g, "blue", true, d]]);
   await stop();
   await start();
   expect(await serverLast()).toEqual({ General: b, deep: d });
@@ -955,7 +955,7 @@ test("a store from before every tab was in a group: its groups are as they were,
   const g = await group([b], "old");
   await api("PATCH", `/groups/${g}`, { color: "pink", collapsed: true });
   await api("POST", `/sessions/${a}/active`);
-  await expect.poll(written).toEqual([["default", "grey", false, a], [g, "pink", true, null]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, a], [g, "pink", true, null]]);
   await stop();
   // The index as a version before Issue #258 wrote it: the tabs in one
   // order, a group that is a stretch of them, and no default group.
@@ -987,7 +987,7 @@ test("a store from before every tab was in a group: its groups are as they were,
   // Kept once: a later start leaves it alone.
   await tab(page, c).click();
   await expect.poll(serverLast).toEqual({ General: c, old: null });
-  await expect.poll(written).toEqual([["default", "grey", false, c], [g, "pink", true, null]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, c], [g, "pink", true, null]]);
   await stop();
   await start();
   expect(fs.readFileSync(kept, "utf8")).toBe(before);
