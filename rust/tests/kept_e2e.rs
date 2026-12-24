@@ -648,8 +648,11 @@ fn a_restarted_shell_leaves_no_record_of_the_one_before() {
     body["confirmed"] = preview;
     let before = fs::read(product.seat(&id).join("intent")).unwrap();
     product.json("POST", "/profiles/restart", &body.to_string());
-    let after = fs::read(product.seat(&id).join("intent")).unwrap();
-    assert_ne!(before, after);
+    // (Where that takes long, the answer comes first.)
+    product.wait("no new shell", || {
+        let after = fs::read(product.seat(&id).join("intent"));
+        after.is_ok_and(|after| after != before)
+    });
     assert_eq!(product.session(&id).unwrap()["alive"], true);
     let line = "echo again";
     product.type_line(&id, line);
