@@ -2016,7 +2016,7 @@ impl Core {
             session.saved_to = saved_to;
             // The history on disk begins where the file does — or, with
             // no file yet, where memory's history does.
-            session.disk_from = restored.on_disk.filter(|d| d.saved).map_or(session.scrollback.base(), |d| d.from as usize);
+            session.disk_from = restored.on_disk.map_or(session.scrollback.base(), |d| d.from as usize);
             if let Some(to) = saved_to {
                 session.scrollback.mark_saved(to);
             }

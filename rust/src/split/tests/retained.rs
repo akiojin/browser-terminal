@@ -549,6 +549,87 @@ fn an_ordinary_history_is_not_taken_for_none_either() {
     }
 }
 
+/// One that is never readable again is put aside, whole, and its tab and the
+/// others are saved.
+#[test]
+fn a_history_that_stays_unreadable_is_kept_and_ends_nothing() {
+    let mut host = saved_once();
+    host.writer = writer_at(&host.dir, &host.room);
+    let there = fs::read(host.dir.history("open-seat-7.log")).unwrap();
+    host.memory = 10_000;
+    host.brought = host.stream.len() - host.memory;
+    let mut snapshot = host.snapshot();
+    snapshot.open.remove(0);
+    let mut refused = 0;
+    fault::unreadable(usize::MAX);
+    while host.writer.save(&snapshot).is_err() {
+        refused += 1;
+        assert!(refused < 50);
+    }
+    fault::unreadable(0);
+    assert!(refused > 1);
+    let read = read_store(&host.dir.store());
+    assert_eq!(read.plan.sessions[0].scrollback, host.stream[host.brought..]);
+    let dir = crate::split::history_dir(&host.dir.store());
+    for _ in 0..3 {
+        host.writer.save(&snapshot).unwrap();
+    }
+    let mut files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+    assert!(files.any(|f| fs::read(f).unwrap() == there));
+}
+
+/// A tab is closed while its history cannot be read: that waits for it.
+#[test]
+fn a_history_that_cannot_be_read_outlasts_its_tab() {
+    for many in 0..14 {
+        for start in [0, 90_000] {
+            let mut host = saved_once();
+            host.writer = writer_at(&host.dir, &host.room);
+            let end = host.stream.len();
+            let last = open(ID, start as u64, end as u64, b"");
+            let mut record = past(ID, &host.stream[start..]);
+            Arc::make_mut(&mut record).closed = Some(crate::split::Closed {
+                last,
+                disk_from: 0,
+            });
+            let snapshot = Snapshot {
+                past: vec![record],
+                ..Snapshot::default()
+            };
+            fault::unreadable(many);
+            for _ in 0..3 {
+                let _ = host.writer.save(&snapshot);
+            }
+            fault::unreadable(0);
+            for _ in 0..3 {
+                host.writer.save(&snapshot).unwrap();
+            }
+            let dir = crate::split::history_dir(&host.dir.store());
+            let files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+            let whole = files.filter(|f| fs::read(f).unwrap().ends_with(&host.stream));
+            assert_eq!(whole.count(), 1, "{many} {start}");
+        }
+    }
+}
+
+/// The file is longer than the memory that goes on from it knows, and holds
+/// something else there: what is brought is what counts.
+#[test]
+fn what_is_brought_is_not_mixed_with_what_a_longer_file_holds() {
+    for more in [100, 60_000, 200_000] {
+        let mut host = saved_once();
+        let known = host.stream.len();
+        host.put_out(50_000);
+        host.saved();
+        host.writer = writer_at(&host.dir, &host.room);
+        host.stream.truncate(known);
+        host.stream.extend((0..more).map(|n| b'a' + (n % 23) as u8));
+        host.brought = known;
+        host.writer.save(&host.snapshot()).unwrap();
+        assert!(host.whole() == (host.stream.clone(), 0), "{more}");
+    }
+}
+
 /// An ordinary tab goes on behind a write that failed, and its file is held
 /// short all the same.
 #[test]

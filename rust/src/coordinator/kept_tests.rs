@@ -1541,17 +1541,12 @@ fn a_new_tab_without_a_holder_is_answered_at_once() {
     assert_eq!(rig.core.save_count, 1);
 }
 
-/// `start`, while the history of the tab `id` is there and cannot be read (a
-/// directory has its name); and where it is.
+/// `start`, while no history can be read by it; and where that of `id` is.
 fn unread(p: &Persisted, id: &str, start: impl FnOnce() -> Rig) -> (Rig, PathBuf) {
-    let history = split::history_dir(&p.store());
-    let file = history.join(format!("open-{id}.log"));
-    std::fs::rename(&file, history.join("away")).unwrap();
-    std::fs::create_dir(&file).unwrap();
+    fault::unreadable(usize::MAX);
     let rig = start();
-    p.disk.flush();
-    std::fs::remove_dir(&file).unwrap();
-    std::fs::rename(history.join("away"), &file).unwrap();
+    fault::unreadable(0);
+    let file = split::history_dir(&p.store()).join(format!("open-{id}.log"));
     (rig, file)
 }
 /// The tab `id` has to wait, and its history could not be read just when the
@@ -1631,4 +1626,50 @@ fn an_ordinary_history_that_was_not_read_is_not_written_over() {
     save(&mut rig, &p);
     let bytes = std::fs::read(&file).unwrap();
     assert!(holds(&bytes, &before) && holds(&bytes, &more));
+}
+
+/// The host before had also died between a history and the index: the file is
+/// longer than the index says.
+#[test]
+fn an_unread_history_that_the_index_does_not_know_whole_is_gone_on_with() {
+    for kept in [false, true] {
+        let p = Persisted::new();
+        let mut rig = if kept { started(&p) } else { p.started() };
+        let id = rig.attach_new().session();
+        let puts_out = |rig: &mut Rig, n, bytes: &[u8]| match kept {
+            true => writes(rig, n, bytes),
+            false => rig.emit(n, PtyEvent::Output(bytes.to_vec())),
+        };
+        let (before, behind) = (lines("line", 5_000), lines("behind", 1_000));
+        puts_out(&mut rig, 0, &before);
+        save(&mut rig, &p);
+        let index = std::fs::read(p.index()).unwrap();
+        puts_out(&mut rig, 0, &behind);
+        save(&mut rig, &p);
+        let (mut rig, file) = match kept {
+            false => {
+                drop(rig);
+                std::fs::write(p.index(), index).unwrap();
+                unread(&p, &id, || p.started())
+            }
+            true => {
+                p.disk.flush();
+                std::fs::write(p.index(), index).unwrap();
+                let (mut rig, file) = started_without_its_history(&p, rig, &id);
+                rig.core.cfg.home = p.dir.clone();
+                rig.core.sessions[0].binding.profile_pending = true;
+                *holder(&rig, 0).gone.lock().unwrap() = true;
+                let start = serde_json::json!({"session": id, "profile_id": null});
+                rig.core.manage("/profiles/start", start, None).unwrap();
+                (rig, file)
+            }
+        };
+        let more = lines("new", 10_000);
+        let n = usize::from(kept);
+        puts_out(&mut rig, n, &more);
+        save(&mut rig, &p);
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(holds(&bytes, &before) && holds(&bytes, &behind));
+        assert!(holds(&bytes, &more), "{kept}");
+    }
 }
