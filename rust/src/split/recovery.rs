@@ -407,7 +407,8 @@ impl Writer {
     /// Every seat that has a record belongs in `seats`. Of one that is only
     /// in the snapshot nothing is protected: a save while the disk is short
     /// can let go of what its record needs. A seat that is held back, or
-    /// that no holder has answered for yet, must not be saved at all.
+    /// that no holder has answered for yet, must not be saved at all: the
+    /// snapshot names it in `held`.
     pub fn save_retained(
         &mut self,
         snapshot: &Snapshot,
@@ -416,6 +417,13 @@ impl Writer {
         seats: &[Retained],
     ) -> Kept {
         self.proofs.clear();
+        for id in &snapshot.held {
+            let all = Proof {
+                from: 0,
+                reached: 0,
+            };
+            self.proofs.insert(file_name("open", id), all);
+        }
         for kept in seats {
             self.prepare(kept, records);
         }
@@ -596,7 +604,9 @@ impl Record {
         let (from, seat) = (&self.seat, &to.seat);
         (from.area, from.boot, from.holder, from.birth)
             == (seat.area, seat.boot, seat.holder, seat.birth)
-            && (&from.id, from.history_start) == (&seat.id, seat.history_start)
+            && from.id == seat.id
+            // (Nothing of it had come: it had not begun anywhere yet.)
+            && (from.history_start == seat.history_start || (self.raw, self.out) == (0, 0))
             && self.raw <= to.raw
             && self.out <= to.out
             && self.last_id <= to.last_id

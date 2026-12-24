@@ -4,13 +4,14 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
-use super::holder::{Controller, Status, Typing};
+use super::holder::{left::Now, Controller, Status, Typing};
 use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
-    CwdReader, EndHandle, EventSink, Identity, KillHandle, Pty, PtyBackend, PtyEvent, Retained,
-    SpawnSpec, NOT_INHERITED,
+    CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty, PtyBackend,
+    PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
 };
+use crate::session_lock::Lock;
 use crate::update::process::ProcessId;
 use std::collections::HashMap;
 use std::io;
@@ -61,6 +62,7 @@ pub struct Backend {
 
 enum Op {
     Saved(u64, u64),
+    Lock(Option<Lock>),
     End,
     Release,
 }
@@ -71,7 +73,12 @@ struct Seat {
     birth: Uuid,
     /// Known once it has started.
     who: OnceLock<Status>,
+    /// Where the output of one that this host started began.
+    origin: OnceLock<Point>,
     ops: mpsc::Sender<Op>,
+    /// A tab of this host has it. (One that was left and could not be gone
+    /// on with is not touched when this host ends.)
+    taken: AtomicBool,
     released: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
@@ -172,7 +179,9 @@ impl PtyBackend for Backend {
             id: id.to_owned(),
             birth,
             who: OnceLock::new(),
+            origin: OnceLock::new(),
             ops,
+            taken: AtomicBool::new(true),
             released: AtomicBool::new(false),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -206,9 +215,81 @@ impl PtyBackend for Backend {
         Ok(Box::new(Kept { seat, typing: None }))
     }
 
+    fn left(&self) -> io::Result<Vec<Left>> {
+        let host = self.host()?;
+        let found = host.controller()?.left()?;
+        // Of a seat that is gone the record says nothing any more. (Of one that
+        // cannot be read it is not known which is its.)
+        let all = found
+            .iter()
+            .all(|f| f.birth.is_some() || matches!(f.now, Now::Gone));
+        let births: Vec<_> = found.iter().filter_map(|f| f.birth).collect();
+        for entry in std::fs::read_dir(&host.records).into_iter().flatten() {
+            let path = entry?.path();
+            let birth = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
+            let gone = |f: &super::holder::left::Found| matches!(f.now, Now::Gone);
+            if birth.is_some_and(|birth: Uuid| {
+                all && !births.contains(&birth)
+                    || found.iter().any(|f| f.birth == Some(birth) && gone(f))
+            }) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let _ = std::fs::remove_dir(&host.records);
+        let _ = std::fs::remove_dir(host.records.parent().unwrap());
+        let left = found.into_iter().map(|found| {
+            let now = match (found.now, found.birth) {
+                (Now::Gone, _) => LeftNow::Gone,
+                (Now::Here(status), Some(birth)) => {
+                    let (ops, rx) = mpsc::channel();
+                    let seat = Arc::new(Seat {
+                        host: host.clone(),
+                        id: found.seat.clone(),
+                        birth,
+                        who: status.into(),
+                        origin: OnceLock::new(),
+                        ops,
+                        taken: AtomicBool::new(false),
+                        released: AtomicBool::new(false),
+                        state: Mutex::new(State {
+                            begun: Some(Ok(())),
+                            open: true,
+                            gone: false,
+                        }),
+                        changed: Condvar::new(),
+                    });
+                    seat.control(rx)?;
+                    let mut seats = host.seats.lock().unwrap();
+                    seats.insert(found.seat.clone(), seat.clone());
+                    LeftNow::Here(seat)
+                }
+                (Now::Here(_), None) => LeftNow::Unsure("it has no identity".into()),
+                (Now::Unsure(why), _) => LeftNow::Unsure(why),
+            };
+            Ok(Left {
+                id: found.seat,
+                now,
+            })
+        });
+        left.collect()
+    }
+
+    fn resume(&self, id: &str, from: Point, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+        let seat = self.host()?.seats.lock().unwrap().get(id).cloned();
+        let seat = seat.ok_or_else(|| io::Error::other("nothing was left"))?;
+        let controller = seat.host.controller()?;
+        controller.keep(id, *self.keep.lock().unwrap())?;
+        seat.follow_from(Some(from), Arc::new(sink))?;
+        seat.taken.store(true, Ordering::Relaxed);
+        // (The first key opens the connection for typing, on the tab's own
+        // thread: a program that does not read keeps it waiting.)
+        Ok(Box::new(Kept { seat, typing: None }))
+    }
+
     fn settle(&self) {
         let Some(host) = self.host.get() else { return };
-        let seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
+        let mut seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
+        seats.retain(|seat| seat.taken.load(Ordering::Relaxed) || seat.released());
         seats.iter().for_each(|seat| seat.release());
         let until = Instant::now() + SETTLE;
         for seat in seats {
@@ -237,6 +318,27 @@ impl Seat {
         self.gone_within(limit)
     }
 
+    fn control(self: &Arc<Self>, ops: mpsc::Receiver<Op>) -> io::Result<()> {
+        let seat = self.clone();
+        thread::Builder::new()
+            .name(format!("seat-{}", self.id))
+            .spawn(move || seat.serve(&ops))
+            .map(drop)
+    }
+
+    /// Returns when the holder has accepted the place.
+    fn follow_from(self: &Arc<Self>, from: Option<Point>, sink: Arc<EventSink>) -> io::Result<()> {
+        let seat = self.clone();
+        let (tell, accepted) = mpsc::channel();
+        thread::Builder::new()
+            .name(format!("seat-output-{}", self.id))
+            .spawn(move || seat.follow(from, &sink, &tell))?;
+        match accepted.recv() {
+            Ok(answer) => answer,
+            Err(_) => Err(io::Error::other("the output is not followed")),
+        }
+    }
+
     /// Its holder may be running, as far as is known.
     fn runs(&self) -> bool {
         self.who.get().is_some_and(|who| who.holder.is_running())
@@ -249,12 +351,11 @@ impl Seat {
         let begun = (|| {
             let controller = self.host.controller()?;
             let status = controller.start(&self.id, self.birth, spec, keep)?;
+            // (Known before the seat counts as started.)
+            let origin = controller.origin(&self.id, self.birth);
+            let _ = origin.map(|origin| self.origin.set(origin));
             let _ = self.who.set(status);
-            let (seat, sink) = (self.clone(), sink.clone());
-            thread::Builder::new()
-                .name(format!("seat-output-{}", self.id))
-                .spawn(move || seat.follow(&sink))
-                .map(drop)
+            self.follow_from(None, sink.clone())
         })();
         let late = begun.as_ref().err().map(io::Error::to_string);
         if late.is_some() {
@@ -294,6 +395,16 @@ impl Seat {
                 Some(Op::Saved(raw, out)) => {
                     pause = AGAIN;
                     saved = Some((raw, out));
+                }
+                Some(Op::Lock(lock)) => {
+                    let kept = self
+                        .host
+                        .controller()
+                        .and_then(|c| c.keep_lock(&self.id, self.birth, &lock));
+                    if let Err(e) = kept {
+                        said.say(&self.id, format!("its lock was not kept: {e}"));
+                    }
+                    continue;
                 }
                 Some(Op::End) => {
                     let _ = self.host.controller().and_then(|c| c.end(&self.id));
@@ -345,8 +456,13 @@ impl Seat {
         Ok(())
     }
 
-    fn follow(&self, sink: &EventSink) {
-        let mut place: Option<Point> = None;
+    fn follow(
+        &self,
+        mut place: Option<Point>,
+        sink: &EventSink,
+        first: &mpsc::Sender<io::Result<()>>,
+    ) {
+        let mut accepted = false;
         let mut said = Said::default();
         loop {
             let ended = (|| -> io::Result<bool> {
@@ -354,6 +470,9 @@ impl Seat {
                 let mut stream = controller
                     .follow(&self.id, place.clone())?
                     .ok_or_else(|| io::Error::other("the place is not known"))?;
+                if !std::mem::replace(&mut accepted, true) {
+                    let _ = first.send(Ok(()));
+                }
                 loop {
                     let message = stream.next()?;
                     if let Some(chunk) = message.chunk {
@@ -365,6 +484,10 @@ impl Seat {
                     }
                 }
             })();
+            if !accepted {
+                let _ = first.send(ended.map(drop));
+                return;
+            }
             // An error: the holder was not answered in time, or it is on its
             // way to another host. Its end is the end of the terminal.
             if matches!(ended, Ok(true)) || !self.runs() {
@@ -414,6 +537,24 @@ impl Retained for Seat {
     }
     fn await_gone(self: Arc<Self>, limit: Duration, tell: Box<dyn FnOnce(bool) + Send>) {
         thread::spawn(move || tell(self.gone_within(limit)));
+    }
+    fn locked(&self, lock: Option<Lock>) {
+        let _ = self.ops.send(Op::Lock(lock));
+    }
+    fn lock(&self) -> io::Result<Option<Option<Lock>>> {
+        self.host.controller()?.kept_lock(&self.id, self.birth)
+    }
+    fn origin(&self) -> io::Result<Point> {
+        if let Some(origin) = self.origin.get() {
+            return Ok(origin.clone());
+        }
+        if self.who.get().is_none() {
+            return Err(io::Error::other("its program has not started yet"));
+        }
+        self.host.controller()?.origin(&self.id, self.birth)
+    }
+    fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
+        self.host.controller()?.witness(&self.id, raw, out)
     }
 }
 
