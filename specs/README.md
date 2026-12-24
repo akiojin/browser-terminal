@@ -56,7 +56,11 @@ API の要求を受ける bt を指す。席の ID はシェルを起動し直�
 共通設計は 1 席に保持側 1 個（BT-001 FR-14）、画像の抽出は保持側（BT-003 FR-89）とする。
 構成比較（順序 B）と[製品の受け入れ判定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7987767086)（順序 E）を区別する。
 [BT-008](BT-008-conformance-and-verification.md) FR-18〜21 に従い、ログアウト試験を含む
-順序 E の判定を経てから、条件を満たす経路で有効化する。出力保持の製品上限は別途決める。
+順序 E の判定を経てから、条件を満たす経路で有効化する。
+2026-12-24 の[オーナー決定](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-8024156281)により、未保存出力の上限は
+1 席ごととし、領域の合計には設けない（BT-003 FR-88）。タブは作成時に保存まで済ませる
+（BT-003 FR-91）。全終了では本体が回収を最大 15 秒待つ（BT-005 FR-21）。
+`pty-supervisor/` の規則は BT-001 FR-17 に置く。有効化の条件は変えない。
 
 ## 出典
 
