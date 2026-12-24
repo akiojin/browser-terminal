@@ -57,7 +57,35 @@ fn check_record(target: &Target) -> io::Result<u64> {
     Ok(r.raw)
 }
 
-fn exchange(area: &Path, expected: &Expected, raw: u64) -> io::Result<()> {
+fn transient(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+// A writer may still own the single pipe instance before Ready. Only
+// retry opening it, never replay a request or retry a peer mismatch.
+fn connect_until<T>(
+    deadline: Instant,
+    mut connect: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    while Instant::now() < deadline {
+        match connect() {
+            Err(e) if transient(&e) => thread::sleep(
+                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+fn exchange(area: &Path, expected: &Expected, raw: u64, deadline: Instant) -> io::Result<()> {
     let dir = seat_dir(area, &expected.id)?;
     let intent: Intent = load(&dir.join("intent"))?;
     intent.check(&dir)?;
@@ -82,7 +110,11 @@ fn exchange(area: &Path, expected: &Expected, raw: u64) -> io::Result<()> {
             seat: expected.id.clone(),
         },
     };
-    let mut link = transport::connect(intent.endpoint()?, holder.pid)?;
+    let endpoint = intent.endpoint()?;
+    let mut link = connect_until(deadline, || {
+        require(holder.is_running(), "holder changed")?;
+        transport::connect(endpoint, holder.pid)
+    })?;
     require(holder.is_running(), "holder changed")?;
     send(&mut link, &request)?;
     let answer: Answer = receive(&mut link)?;
@@ -101,6 +133,8 @@ fn exchange(area: &Path, expected: &Expected, raw: u64) -> io::Result<()> {
 
 const BLOCKED: &str = "update blocked; keep the seats and restart with a compatible version";
 
+/// The caller must supply the complete inventory. An empty list means
+/// positively no targets; discovery failures must be supplied as Err.
 /// The deadline covers the whole inventory, including a stuck connect or
 /// synchronous named-pipe read. On timeout the trial must exit before Commit.
 pub fn check(area: &Path, inventory: io::Result<Vec<Target>>) -> Result<(), String> {
@@ -124,7 +158,7 @@ pub fn check(area: &Path, inventory: io::Result<Vec<Target>>) -> Result<(), Stri
                     match check_record(target) {
                         Err(e) => Some(format!("{id}: {e}")),
                         // Never echo data read from the peer or secret files.
-                        Ok(raw) if exchange(&area, &target.expected, raw).is_err() => {
+                        Ok(raw) if exchange(&area, &target.expected, raw, deadline).is_err() => {
                             Some(format!("{id}: incompatible or unavailable holder"))
                         }
                         Ok(_) => None,
@@ -144,5 +178,43 @@ pub fn check(area: &Path, inventory: io::Result<Vec<Target>>) -> Result<(), Stri
         Ok(())
     } else {
         Err(format!("{}: {BLOCKED}", failures.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_connection_retries_only_until_the_inventory_deadline() {
+        #[cfg(windows)]
+        let busy =
+            || io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32);
+        #[cfg(not(windows))]
+        let busy = || io::Error::from(io::ErrorKind::WouldBlock);
+        let mut calls = 0;
+        connect_until(Instant::now() + Duration::from_secs(1), || {
+            calls += 1;
+            if calls == 1 {
+                Err(busy())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let stuck = connect_until(deadline, || Err::<(), _>(busy()));
+        assert_eq!(stuck.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
+        let expired = connect_until(deadline, || Ok(()));
+        assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let mut attempts = 0;
+        let bad = connect_until(Instant::now() + Duration::from_secs(1), || {
+            attempts += 1;
+            Err::<(), _>(io::Error::other("unexpected peer"))
+        });
+        assert_eq!(bad.unwrap_err().to_string(), "unexpected peer");
+        assert_eq!(attempts, 1);
     }
 }

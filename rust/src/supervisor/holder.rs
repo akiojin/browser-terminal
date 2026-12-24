@@ -198,6 +198,15 @@ impl<'a> Controller<'a> {
         Ok(done)
     }
     fn request(&self, dir: &Path, intent: &Intent, action: Action) -> io::Result<Status> {
+        self.request_with_ack(dir, intent, action, || Ok(()))
+    }
+    fn request_with_ack(
+        &self,
+        dir: &Path,
+        intent: &Intent,
+        action: Action,
+        before_ack: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Status> {
         intent.check(dir)?;
         let holder = identity(dir)?;
         let deadline = Instant::now() + spawn::RELAY_TIMEOUT;
@@ -225,6 +234,7 @@ impl<'a> Controller<'a> {
         };
         send(&mut link, &req)?;
         let status: Status = receive(&mut link)?;
+        before_ack()?;
         link.write_all(&[1])?;
         require(
             status.holder == holder && status.birth == req.birth,

@@ -50,6 +50,18 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
             status
         }
         Some("inspect") => host.reconnect(seat)?,
+        Some("overlap") => {
+            let dir = seat_dir(&area, seat)?;
+            let intent = load(&dir.join("intent"))?;
+            // Signal only after the holder has accepted the writer's
+            // Inspect. Keep the connection until the driver releases it.
+            host.request_with_ack(&dir, &intent, Action::Inspect, || {
+                io::stdout().write_all(&[1])?;
+                io::stdout().flush()?;
+                io::stdin().read_exact(&mut [0])
+            })?;
+            host.reconnect(seat)?
+        }
         Some("stop") if args.len() == 3 => host.stop(seat, &args[2].to_string_lossy())?,
         _ => return Err(io::Error::other("bad fixture action")),
     };

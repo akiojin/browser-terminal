@@ -356,3 +356,43 @@ fn a_silent_peer_blocks_the_trial_until_its_deadline() {
     listener.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_trial_can_query_during_an_active_writer_exchange() {
+    use browser_terminal::supervisor::holder::query::check;
+    use std::{io::Read, process::Stdio, time::Instant};
+
+    let area = Area::new();
+    let id = "a1000001";
+    let first = area.call(id, "start", "");
+    let targets = serde_json::from_value(serde_json::json!([query::target(id, &first)])).unwrap();
+    let mut writer = Command::new(layout::product_path(&area.install(), Slot::A))
+        .current_dir(&area.0)
+        .args(["--fixture-seat", "overlap", id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut [0])
+        .unwrap();
+    let mut release = writer.stdin.take().unwrap();
+    let start = Instant::now();
+    let ack = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        release.write_all(&[1]).unwrap();
+    });
+    let result = check(&area.0, Ok(targets));
+    let elapsed = start.elapsed();
+    ack.join().unwrap();
+    let output = writer.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let after: Status = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!((after.holder, after.shell), (first.holder, first.shell));
+    result.unwrap();
+    assert!(elapsed >= Duration::from_millis(300));
+    area.call(id, "stop", &first.birth);
+}
