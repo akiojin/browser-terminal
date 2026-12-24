@@ -4,7 +4,7 @@ use super::*;
 use crate::split::recovery_record::{Record, Seat as Expected, MAX_RECORD};
 use std::collections::HashSet;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub expected: Expected,
@@ -70,7 +70,7 @@ fn transient(error: &io::Error) -> bool {
 
 // A writer may still own the single pipe instance before Ready. Only
 // retry opening it, never replay a request or retry a peer mismatch.
-fn connect_until<T>(
+pub(super) fn connect_until<T>(
     deadline: Instant,
     mut connect: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {

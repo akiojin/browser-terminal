@@ -38,6 +38,9 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
     placement::confirmed()?;
     let writer = Writer::default();
     writer.acquire(&area).map_err(io::Error::other)?;
+    if args[0] == "handoff" {
+        return exercise_handoff(&writer, load(&area.join("targets.json"))?);
+    }
     let host = Controller::new(&writer)?;
     let seat = args[1]
         .to_str()
@@ -114,37 +117,127 @@ const SEAT: &str = "a1000001";
 // state in the real store until the later activation unit.
 static UPDATE_WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
 
+static OWNER_TARGETS: std::sync::OnceLock<Vec<query::Target>> = std::sync::OnceLock::new();
+static TRIAL_TARGETS: std::sync::OnceLock<(PathBuf, Vec<query::Target>)> =
+    std::sync::OnceLock::new();
+
+pub fn fixture_target(id: &str, status: &Status) -> serde_json::Value {
+    let seat = json!({
+        "area": vec![1u8; 16], "boot": vec![2u8; 16],
+        "holder": status.holder, "id": id,
+        "birth": uuid::Uuid::parse_str(&status.birth).unwrap().into_bytes(),
+        "assignment": 0, "launch_revision": null, "lock_revision": null, "history_start": 0
+    });
+    json!({"expected":seat, "record":{
+        "version":1,"seat":seat,"history_end":0,"raw":0,"out":0,"last_id":0,
+        "tail_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }})
+}
+
+fn fixture_inventory(dir: &Path) -> io::Result<Vec<query::Target>> {
+    let targets: Vec<query::Target> = load(&dir.join("targets.json"))?;
+    require(
+        targets.len() == 1 && targets[0].expected.id == SEAT,
+        "incomplete fixture inventory",
+    )?;
+    Ok(targets)
+}
+
+fn record_owner(dir: &Path, status: &Status) -> io::Result<()> {
+    save(
+        &dir.join(format!("seat-{}.json", std::process::id())),
+        status,
+    )
+}
+
+fn adopt(writer: &Writer, targets: &[query::Target]) -> io::Result<()> {
+    let (host, statuses) = Controller::take_over(writer, targets)?;
+    let initial = &statuses[0];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let next = host.reconnect(SEAT)?;
+        require(
+            !next.exited
+                && next.birth == initial.birth
+                && next.holder == initial.holder
+                && next.shell == initial.shell,
+            "seat changed or exited while waiting for output",
+        )?;
+        if next.bytes > initial.bytes {
+            return record_owner(host.area, &next);
+        }
+        require(Instant::now() < deadline, "no output after reconnect")?;
+    }
+}
+
 pub fn observe_update(dir: &Path) -> io::Result<()> {
     let writer = UPDATE_WRITER.get_or_init(Writer::default);
     writer.acquire(dir).map_err(io::Error::other)?;
-    let host = Controller::new(writer)?;
-    let status = if dir.join(super::super::STATE).try_exists()? {
-        // An update may finish between two one-second ticks. Observe
-        // output on the same PTY after attaching before sampling it.
-        let initial = host.reconnect(SEAT)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            thread::sleep(Duration::from_millis(100));
-            let next = host.reconnect(SEAT)?;
+    if OWNER_TARGETS.get().is_some() {
+        // The tray's Stop and Start: the same process still owns the seat.
+        let status = Controller::new(writer)?.reconnect(SEAT)?;
+        require(!status.exited, "seat no longer alive")?;
+        return record_owner(dir, &status);
+    }
+    let targets = if dir.join(super::super::STATE).try_exists()? || TRIAL_TARGETS.get().is_some() {
+        let targets = fixture_inventory(dir)?;
+        if let Some((area, trial)) = TRIAL_TARGETS.get() {
             require(
-                !next.exited
-                    && next.birth == initial.birth
-                    && next.holder == initial.holder
-                    && next.shell == initial.shell,
-                "seat changed or exited while waiting for output",
+                area == dir && trial == &targets,
+                "inventory changed after Commit",
             )?;
-            if next.bytes > initial.bytes {
-                break next;
-            }
-            require(Instant::now() < deadline, "no output after reconnect")?;
         }
+        adopt(writer, &targets)?;
+        targets
     } else {
-        start(&host, SEAT)?
+        let status = start(&Controller::new(writer)?, SEAT)?;
+        record_owner(dir, &status)?;
+        vec![serde_json::from_value(fixture_target(SEAT, &status))?]
     };
-    save(
-        &dir.join(format!("seat-{}.json", std::process::id())),
-        &status,
-    )
+    OWNER_TARGETS
+        .set(targets)
+        .map_err(|_| io::Error::other("already owned"))
+}
+
+pub fn surrender_update() -> io::Result<()> {
+    if let Some(writer) = UPDATE_WRITER.get() {
+        let targets = OWNER_TARGETS
+            .get()
+            .ok_or_else(|| io::Error::other("missing owner inventory"))?;
+        let host = Controller::new(writer)?;
+        host.surrender(targets)?;
+        require(
+            host.reconnect(SEAT).is_err(),
+            "suspended writer regained access",
+        )?;
+        let birth = Uuid::from_bytes(targets[0].expected.birth);
+        save(
+            &host
+                .area
+                .join(format!("detached-{}.json", std::process::id())),
+            &birth.to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn resume_update() -> io::Result<()> {
+    if let Some(writer) = UPDATE_WRITER.get() {
+        let targets = OWNER_TARGETS
+            .get()
+            .ok_or_else(|| io::Error::other("missing owner inventory"))?;
+        adopt(writer, targets)?;
+    }
+    Ok(())
+}
+
+pub fn committed_update() -> io::Result<bool> {
+    if let Some((dir, _)) = TRIAL_TARGETS.get() {
+        observe_update(dir)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub fn quit_update() -> io::Result<()> {
@@ -157,6 +250,13 @@ pub fn quit_update() -> io::Result<()> {
 }
 
 pub fn check_fixture_trial(area: &Path) -> Result<(), String> {
+    if let Some((dir, previous)) = TRIAL_TARGETS.get() {
+        let now = fixture_inventory(dir).map_err(|_| "update blocked: missing inventory")?;
+        if &now != previous || dir.parent() != Some(area) {
+            return Err("update blocked: changed inventory".into());
+        }
+        return query::check(dir, Ok(now));
+    }
     let Ok(run) = env::var("BT_DEBUG_SUPERVISOR_RUN") else {
         return Ok(());
     };
@@ -181,7 +281,65 @@ pub fn check_fixture_trial(area: &Path) -> Result<(), String> {
         .try_exists()
         .map_err(|_| "cannot check fixture inventory")?
     {
-        query::check(&dir, load(&dir.join("targets.json")))?;
+        let targets = fixture_inventory(&dir).map_err(|_| "update blocked: missing inventory")?;
+        query::check(&dir, Ok(targets.clone()))?;
+        TRIAL_TARGETS
+            .set((dir, targets))
+            .map_err(|_| "concurrent trial")?;
     }
+    Ok(())
+}
+
+// Exercise both a queued controller operation and an already-encoded
+// request. The latter is sent from the very same PID as the new owner.
+fn exercise_handoff(writer: &Writer, targets: Vec<query::Target>) -> io::Result<()> {
+    let (old, before) = Controller::take_over(writer, &targets)?;
+    let id = &targets
+        .first()
+        .ok_or_else(|| io::Error::other("empty inventory"))?
+        .expected
+        .id;
+    let dir = seat_dir(old.area, id)?;
+    let intent: Intent = load(&dir.join("intent"))?;
+    let delayed = Request {
+        generation: load(&dir.join("generation"))?,
+        holder: before[0].holder,
+        area: old.area.to_owned(),
+        birth: before[0].birth.clone(),
+        protocol: PROTOCOL,
+        secret: load(&dir.join("secret"))?,
+        action: Action::Stop,
+    };
+    old.surrender(&targets)?;
+    require(
+        Controller::new(writer).is_err(),
+        "reopened a suspended writer",
+    )?;
+    require(
+        Controller::take_over(writer, &targets[1..]).is_err(),
+        "resumed an incomplete inventory",
+    )?;
+    let (current, after) = Controller::take_over(writer, &targets)?;
+    require(
+        old.stop(id, &delayed.birth).is_err(),
+        "old controller still active",
+    )?;
+    let mut link = query::connect_until(Instant::now() + spawn::RELAY_TIMEOUT, || {
+        transport::connect(intent.endpoint()?, delayed.holder.pid)
+    })?;
+    send(&mut link, &delayed)?;
+    require(receive::<Status>(&mut link).is_err(), "stale stop accepted")?;
+    drop(link);
+    for (target, prior) in targets.iter().zip(before) {
+        let status = current.reconnect(&target.expected.id)?;
+        require(
+            status.holder == prior.holder
+                && status.shell == prior.shell
+                && status.birth == prior.birth
+                && !status.exited,
+            "lost a live seat",
+        )?;
+    }
+    println!("{}", serde_json::to_string(&after)?);
     Ok(())
 }

@@ -497,8 +497,10 @@ mod tests {
             let stop = |id: &str| {
                 let writer = Writer::default();
                 writer.acquire(&root).unwrap();
+                let epoch = writer.ownership.lock().unwrap().current().unwrap();
                 Controller {
-                    _writer: &writer,
+                    epoch,
+                    writer: &writer,
                     area: &root,
                     install: root.clone(),
                 }
@@ -529,5 +531,6 @@ mod tests {
     #[test]
     fn the_controller_cannot_operate_without_the_writer() {
         assert!(Controller::new(&Writer::default()).is_err());
+        assert!(Controller::take_over(&Writer::default(), &[]).is_err());
     }
 }

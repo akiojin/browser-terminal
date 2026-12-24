@@ -85,6 +85,8 @@ impl RestoreHold {
 #[derive(Default)]
 pub struct Writer {
     held: OnceLock<(PathBuf, File)>,
+    #[cfg(any(windows, target_os = "macos"))]
+    ownership: std::sync::Mutex<holder::Ownership>,
 }
 
 impl Writer {

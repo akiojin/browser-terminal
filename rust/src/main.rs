@@ -628,8 +628,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // show the hold, without ever giving a restore plan to the coordinator.
     let pending = Arc::new(supervisor::RestoreHold::default());
     let deferred = if on_trial { None } else { supervisor::check(&area).err() };
+    // An ordinary start comes here after a failed takeover too: a restart
+    // after the commit, or the confirmed version brought back once its
+    // predecessor was gone. We own the lock but not the seats: hold
+    // (BT-001 FR-17, BT-002 FR-47).
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-    if !on_trial && deferred.is_none() { comparison::owned(&area); }
+    let deferred = deferred.or_else(|| if on_trial { None } else { comparison::owned(&area).err() });
     let store_file = store::store_path(&area);
     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
     if let Some(why) = deferred {
@@ -781,7 +785,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     build::die_at("candidate:before-restore");
                     let deferred = supervisor::check(&data_dir).err();
                     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-                    if deferred.is_none() { comparison::owned(&data_dir); }
+                    if deferred.is_none() {
+                        let adopted = supervisor::holder::committed_update()
+                            .unwrap_or_else(|e| fail_on_trial(e, "holder takeover failed; restore deferred"));
+                        if !adopted {
+                            comparison::owned(&data_dir)
+                                .unwrap_or_else(|e| fail_on_trial(e, "holder takeover failed; restore deferred"));
+                        }
+                    }
                     // The predecessor is gone: what it saved last is what
                     // is restored. Exactly once.
                     let reading = persist.then(|| store::read_for_restore(&store_file, &display_dir));
@@ -982,6 +993,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         // Whatever was saved is on disk before the candidate reads it.
         let flushing = disk.clone();
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
+        #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+        supervisor::holder::surrender_update().unwrap_or_else(|e| fail(e));
         serving = Box::pin(std::future::pending());
         port_hold = None;
         let plan = handover::Plan {
@@ -1017,6 +1030,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
                     pending.record(reason, reading.as_ref());
                     resident.tray.restore_pending();
+                }
+                #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+                if deferred.is_none() {
+                    supervisor::holder::resume_update().unwrap_or_else(|e| fail(e));
                 }
                 let (listener, hold) =
                     bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
