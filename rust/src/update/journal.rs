@@ -254,6 +254,19 @@ impl Journal {
         }
     }
 
+    /// The most recent run in the record, read and nothing else: unlike
+    /// [`Journal::open`] a record that is not understood stays where it is.
+    pub fn last_run(install: &Path) -> Result<Option<Run>, String> {
+        match fs::read(Journal::path_in(install)) {
+            Ok(text) => match serde_json::from_slice::<OnDisk>(&text) {
+                Ok(mut disk) if disk.format == FORMAT => Ok(disk.runs.pop()),
+                _ => Err("the update record is not one this version understands".to_string()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("the update record cannot be read: {e}")),
+        }
+    }
+
     pub fn runs(&self) -> &[Run] {
         &self.runs
     }

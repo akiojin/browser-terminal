@@ -13,9 +13,11 @@
 
 use super::model::{self, Asked, ItemId, State, Update};
 use super::{desktop, Icon};
+use crate::{applog, bundle};
 use crate::autostart::{self, Place};
 use crate::config::{self, Config};
 use crate::coordinator::Coordinator;
+use crate::diagnostics;
 use crate::update::manifest::Channel;
 use crate::update::resident::{self, UpdateHost};
 use serde_json::{json, Value};
@@ -30,6 +32,8 @@ pub struct Serving {
     /// `None`: this copy applies no updates (not an installed copy, or
     /// not the install's host).
     pub update: Option<Arc<UpdateHost>>,
+    /// What is measured for the submenu for developers (FR-25).
+    pub diagnostics: diagnostics::Server,
 }
 
 pub struct Service {
@@ -46,12 +50,18 @@ pub struct Service {
     /// Said by the icon when its menu is about to open ([`Service::menu_opened`]
     /// is called for each, off the icon's thread).
     opened: std::sync::mpsc::Sender<()>,
+    /// Whoever measures ([`Service::keep_measured`]) is to look again now.
+    measure: tokio::sync::Notify,
     /// DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_SHOWN=<file>`): the title of the
     /// update item is added there, as a line, whenever the menu is sent a
     /// state. This is how a test reads the menu — the last line is what
     /// it says now, the lines before are what it said — there is no icon
     /// where tests run.
     shown: Option<PathBuf>,
+    /// DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_DEVELOPER=<file>`): the titles of
+    /// the submenu for developers, a line each, whenever the menu is sent
+    /// a state; an empty file while the submenu is not in the menu.
+    developer_shown: Option<PathBuf>,
 }
 
 impl Service {
@@ -66,14 +76,27 @@ impl Service {
             rc: false,
             version: crate::update::build::version().to_string(),
             update: Update::Unavailable,
+            diagnostics: None,
         };
         let (opened, menu_opened) = std::sync::mpsc::channel();
         if let Some(file) = std::env::var_os("BT_DEBUG_TRAY_PICKS").filter(|_| cfg!(debug_assertions)) {
             picks_from_file(file.into(), picks.clone(), opened.clone());
         }
         let shown = std::env::var_os("BT_DEBUG_TRAY_SHOWN").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
-        let service =
-            Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks, checks: Default::default(), opened, shown });
+        let developer_shown = std::env::var_os("BT_DEBUG_TRAY_DEVELOPER").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
+        let service = Arc::new(Service {
+            cfg_path,
+            install,
+            place,
+            state: Mutex::new(state),
+            icon: Mutex::new(None),
+            picks,
+            checks: Default::default(),
+            opened,
+            measure: Default::default(),
+            shown,
+            developer_shown,
+        });
         // The icon says "the menu opens" on its own thread, in the middle
         // of the click; what follows from it is done here, on a thread
         // that may wait for the icon. It ends with the service.
@@ -96,14 +119,16 @@ impl Service {
 
     /// Change what is shown. The icon is sent the state every time, also
     /// an unchanged one: a click flips a check mark by itself, and this
-    /// puts it back to what is the case.
+    /// puts it back to what is the case. One change at a time, from the
+    /// state to the icon: what the icon is sent last is what is the case.
     fn change(&self, change: impl FnOnce(&mut State)) {
+        let icon = self.icon.lock().unwrap();
         let state = {
             let mut state = self.state.lock().unwrap();
             change(&mut state);
             state.clone()
         };
-        if let Some(icon) = self.icon.lock().unwrap().as_ref() {
+        if let Some(icon) = icon.as_ref() {
             icon.show(&state);
         }
         if let Some(file) = &self.shown {
@@ -113,13 +138,24 @@ impl Service {
                 let _ = file.write_all(format!("{}\n", model::items(&state)[0].title).as_bytes());
             }
         }
+        if let Some(file) = &self.developer_shown {
+            let items = if model::shows_developer(&state) { model::developer_items(&state) } else { Vec::new() };
+            let _ = std::fs::write(file, items.iter().map(|item| format!("{}\n", item.title)).collect::<String>());
+        }
+    }
+
+    /// The directory of the config file.
+    fn config_dir(&self) -> &std::path::Path {
+        self.cfg_path.parent().unwrap_or(std::path::Path::new("."))
     }
 
     /// The menu is being opened (the icon said so). "Up to date" has been
     /// said by then: the menu that opens now still shows it — the icon
     /// takes a new state only when its menu has closed — and the next one
-    /// says "Check for updates" again (Issue #125).
+    /// says "Check for updates" again (Issue #125). (The same goes for
+    /// what is measured now.)
     pub fn menu_opened(&self) {
+        self.measure_now();
         if self.state().update != Update::Latest {
             return;
         }
@@ -150,10 +186,56 @@ impl Service {
             .is_some_and(|install| matches!(autostart::status(&self.place, install), Ok(autostart::Status::On)));
         self.change(|state| {
             state.has_config = cfg.is_some();
-            state.rc = cfg.as_ref().is_some_and(|cfg| cfg.update_channel.as_deref() == Some("rc"));
+            state.rc = cfg.as_ref().is_some_and(Config::developer_mode);
             state.autostart_available = available;
             state.autostart = registered;
+            // (Together with what is shown: the two never say different things.)
+            applog::set_debug(state.rc);
+            if !state.rc {
+                state.diagnostics = None;
+            }
         });
+        self.measure_now();
+    }
+
+    /// Have what the submenu for developers shows measured now, not when
+    /// its time comes. Nothing happens while Developer mode is off.
+    fn measure_now(&self) {
+        if model::shows_developer(&self.state()) {
+            self.measure.notify_one();
+        }
+    }
+
+    /// Whether to measure: Developer mode is on, somebody sees the menu,
+    /// and it is the server's state — serving or not — that is shown.
+    fn measures(&self, serving: bool) -> bool {
+        let state = self.state();
+        model::shows_developer(&state)
+            && state.serving == serving
+            && (self.developer_shown.is_some() || self.icon.lock().unwrap().is_some())
+    }
+
+    /// Keep what the submenu for developers shows up to date (FR-25):
+    /// measured every [`diagnostics::REFRESH_EVERY`], and at once when
+    /// Developer mode is switched on or the menu is about to open. While
+    /// there is nothing to measure for, this waits and looks at nothing.
+    /// `server`: the server while it serves, `None` while it is stopped;
+    /// whoever runs the one or the other drops this when that ends.
+    pub async fn keep_measured(&self, server: Option<&diagnostics::Server>) -> std::convert::Infallible {
+        loop {
+            if !self.measures(server.is_some()) {
+                self.measure.notified().await;
+                continue;
+            }
+            let measured = diagnostics::measure(server).await;
+            self.change(|state| {
+                // (Developer mode may have been left meanwhile.)
+                if model::shows_developer(state) && state.serving == server.is_some() {
+                    state.diagnostics = Some(measured);
+                }
+            });
+            let _ = tokio::time::timeout(diagnostics::REFRESH_EVERY, self.measure.notified()).await;
+        }
     }
 
     /// Put the icon up, once. A tray that cannot be shown is said and is
@@ -172,6 +254,8 @@ impl Service {
                 },
             )?);
         }
+        drop(icon);
+        self.measure_now();
         Ok(())
     }
 
@@ -188,7 +272,9 @@ impl Service {
         self.change(|state| {
             state.serving = true;
             state.update = if can_update { Update::UpToDate } else { Update::Unavailable };
+            state.diagnostics = None;
         });
+        self.measure_now();
     }
 
     /// Keep Open, Stop and Quit available while explaining why sessions
@@ -198,7 +284,9 @@ impl Service {
         self.change(|state| {
             state.serving = true;
             state.update = Update::RestorePending;
+            state.diagnostics = None;
         });
+        self.measure_now();
     }
 
     /// The server has stopped; the icon stays.
@@ -206,7 +294,11 @@ impl Service {
         self.change(|state| {
             state.serving = false;
             state.update = Update::Unavailable;
+            if let Some(measured) = &mut state.diagnostics {
+                measured.serving = diagnostics::Serving::Stopped;
+            }
         });
+        self.measure_now();
     }
 
     /// An update is being handed over to (whoever asked for it).
@@ -230,6 +322,11 @@ impl Service {
         let Some(host) = &serving.update else { return };
         let Some((look, before)) = self.begin_check() else { return };
         let (_, answer) = resident::check(host, &serving.cfg).await;
+        crate::log_debug!(
+            "update: looked for a newer version: {} {}",
+            answer["state"].as_str().unwrap_or("no answer"),
+            answer["error"].as_str().or(answer["version"].as_str()).unwrap_or_default()
+        );
         self.end_check(look, model::after_check(answer["state"].as_str(), answer["version"].as_str(), asked, &before));
     }
 
@@ -296,9 +393,46 @@ impl Service {
         }
     }
 
+    /// Write the diagnostics file and show the folder it is in (FR-26).
+    async fn export_diagnostics(&self, serving: Option<&Serving>) -> Result<(), String> {
+        let server = match serving {
+            None => bundle::Server::Stopped,
+            Some(_) if self.state().update == Update::RestorePending => bundle::Server::RestorePending,
+            // A server that hangs is one to write this file about: it is
+            // not waited for long.
+            Some(serving) => match tokio::time::timeout(std::time::Duration::from_secs(5), serving.coordinator.list_if_answered()).await {
+                Ok(Some(list)) => bundle::Server::Serving(list),
+                // (Also one that is gone: it has no list, not an empty one.)
+                Ok(None) | Err(_) => bundle::Server::Silent,
+            },
+        };
+        let asked = bundle::Asked {
+            config_file: self.cfg_path.clone(),
+            running: serving.map(|serving| serving.cfg.clone()),
+            server,
+            measured: diagnostics::measure(serving.map(|serving| &serving.diagnostics)).await,
+            install: self.install.clone(),
+        };
+        let written = tokio::task::spawn_blocking(move || bundle::export(asked)).await.unwrap_or_else(|e| Err(e.to_string()));
+        let path = written.map_err(|why| format!("the diagnostics were not exported: {why}"))?;
+        crate::log_info!("diagnostics: written to {}", path.display());
+        desktop::open_path(path.parent().unwrap_or(&path)).map_err(|why| format!("the diagnostics are written, but their folder was not opened: {why}"))
+    }
+
     /// Carry out a pick. `serving`: the server, if it serves.
     pub async fn handle(&self, pick: ItemId, serving: Option<&Serving>) -> Result<(), String> {
+        crate::log_debug!("tray: {} was picked", pick.name());
+        // What is there for developers is there in Developer mode only,
+        // however the pick came.
+        if pick.for_developers() && !model::shows_developer(&self.state()) {
+            return Err(format!("{} needs Developer mode", pick.name()));
+        }
         let result = match pick {
+            // To be read, not picked.
+            ItemId::Uptime | ItemId::Sessions | ItemId::Store | ItemId::Memory | ItemId::Clients => Ok(()),
+            ItemId::OpenLog => desktop::open_path(&applog::file(self.config_dir())),
+            ItemId::OpenLogFolder => desktop::open_path(&applog::dir(self.config_dir())),
+            ItemId::ExportDiagnostics => self.export_diagnostics(serving).await,
             ItemId::Open => match serving {
                 Some(serving) => {
                     let address = crate::update::local::address(&serving.cfg.bind, serving.cfg.port);
@@ -409,6 +543,8 @@ mod tests {
         #[cfg(windows)]
         root: String,
         place: Place,
+        /// (These tests turn Developer mode on and off, and the log with it.)
+        _switch: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Fixture {
@@ -430,6 +566,7 @@ mod tests {
                 #[cfg(windows)]
                 root,
                 place,
+                _switch: applog::switch_for_tests(),
             }
         }
 
@@ -465,6 +602,54 @@ mod tests {
         let why = service.handle(ItemId::Channel, None).await.unwrap_err();
         assert!(!why.contains("t0ken"), "{why}");
         assert!(!service.state().has_config);
+    }
+
+    /// FR-23 (Issue #222): a pick for developers counts in Developer mode
+    /// only, and the log is the one beside this config.
+    #[tokio::test]
+    async fn the_log_is_opened_in_developer_mode_only() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        for &pick in model::DEVELOPER {
+            assert_eq!(service.handle(pick, None).await.unwrap_err(), format!("{} needs Developer mode", pick.name()));
+        }
+        assert!(!bundle::dir(&f.dir).exists(), "a pick that does not count writes nothing");
+        service.handle(ItemId::Channel, None).await.unwrap();
+        // (There is no log here: nothing is opened, and the reason names it.)
+        let why = service.handle(ItemId::OpenLog, None).await.unwrap_err();
+        assert_eq!(why, format!("{} is not there", f.dir.join("logs").join("bt.log").display()));
+        let why = service.handle(ItemId::OpenLogFolder, None).await.unwrap_err();
+        assert_eq!(why, format!("{} is not there", f.dir.join("logs").display()));
+        // Off again: as before.
+        service.handle(ItemId::Channel, None).await.unwrap();
+        assert!(service.handle(ItemId::OpenLog, None).await.is_err_and(|why| why.contains("needs Developer mode")));
+    }
+
+    /// FR-25 (Issue #223): without Developer mode nothing is measured, nor
+    /// with it where no menu is shown; what was measured goes with the
+    /// mode. (That the values appear: `tests/diagnostics_e2e.rs`.)
+    #[tokio::test]
+    async fn nothing_is_measured_for_nobody() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        let a_while = std::time::Duration::from_millis(300);
+        assert!(!service.measures(false));
+        service.handle(ItemId::Channel, None).await.unwrap();
+        assert!(!service.measures(false), "there is no icon");
+        assert!(tokio::time::timeout(a_while, service.keep_measured(None)).await.is_err());
+        assert_eq!(service.state().diagnostics, None);
+        // As if it had been measured while the server served.
+        service.serving(false);
+        let sessions = Some(diagnostics::Sessions { open: 1, running: 1 });
+        let serving = diagnostics::Serving::Now { sessions, clients: 1, store: diagnostics::StoreSize::Off };
+        service.change(|state| state.diagnostics = Some(diagnostics::Diagnostics { serving, ..Default::default() }));
+        service.stopped();
+        assert_eq!(service.state().diagnostics.unwrap().serving, diagnostics::Serving::Stopped);
+        // Picked, an item that is to be read does nothing.
+        service.handle(ItemId::Memory, None).await.unwrap();
+        service.handle(ItemId::Channel, None).await.unwrap();
+        assert_eq!(service.state().diagnostics, None);
+        assert!(service.handle(ItemId::Memory, None).await.is_err_and(|why| why.contains("needs Developer mode")));
     }
 
     /// AC-1 without the icon: the toggle goes to the registration, and
