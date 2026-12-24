@@ -197,6 +197,18 @@ pub trait PtyBackend: Send + Sync {
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
     fn settle(&self) {}
+    /// Another host is to follow, and takes up what is kept: this one does
+    /// nothing to it any more. An error: something did not confirm that it was
+    /// let go, and no other host may be started.
+    fn leave(&self) -> io::Result<()> {
+        Ok(())
+    }
+    /// That host did not come.
+    fn retake(&self) {}
+    /// Between the two.
+    fn has_left(&self) -> bool {
+        false
+    }
     /// The store is not to be written in this run (BT-003 FR-35), and neither
     /// is any output. Said before the first shell starts.
     fn pause_saving(&self) {}

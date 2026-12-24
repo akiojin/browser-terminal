@@ -45,7 +45,7 @@ use transport::Endpoint;
 mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
-mod handoff;
+pub mod handoff;
 pub(super) use handoff::Ownership;
 pub mod left;
 mod placement;
@@ -292,10 +292,7 @@ impl<'a> Controller<'a> {
     /// Where the output of the seat began: its first recovery record.
     pub fn origin(&self, seat: &str, birth: Uuid) -> io::Result<Point> {
         let reply = self.ask(seat, Action::Inspect)?;
-        require(
-            reply.status.birth == birth.to_string(),
-            "seat was replaced",
-        )?;
+        require(reply.status.birth == birth.to_string(), "seat was replaced")?;
         Ok(Point::origin(birth.into_bytes(), reply.images))
     }
     /// The output from there on: after the last chunk that this host has, a

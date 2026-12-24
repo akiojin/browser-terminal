@@ -26,6 +26,8 @@ pub struct TicketSession {
     /// Whether the working directory is being tracked (a shell that
     /// reports it). If not, the restored session starts where it started.
     pub cwd_tracked: bool,
+    /// Its shell goes on over the update, and what runs in it (FR-28).
+    pub kept: bool,
     /// Something runs in it: its shell has a child process (FR-21). The
     /// update is not held back for it; it is what the notice is for.
     pub busy: bool,
@@ -77,9 +79,13 @@ impl Ticket {
     /// The confirmation text (FR-1, FR-15, FR-16), one statement per line.
     /// Empty when nothing needs confirming.
     pub fn confirmation(&self) -> Vec<String> {
-        let alive: Vec<&TicketSession> = self.alive().collect();
+        let (kept, alive): (Vec<_>, Vec<_>) = self.alive().partition(|s| s.kept);
+        let goes_on = (!kept.is_empty()).then(|| {
+            let (keep, them) = if kept.len() == 1 { ("session keeps", "it") } else { ("sessions keep", "them") };
+            format!("{} {keep} running, with everything in {them}. Pages are disconnected for a moment.", kept.len())
+        });
         if alive.is_empty() {
-            return Vec::new();
+            return goes_on.into_iter().collect();
         }
         let n = alive.len();
         let (sessions, them) = if n == 1 { ("session", "it") } else { ("sessions", "them") };
@@ -95,6 +101,12 @@ impl Ticket {
             }
         } else {
             lines.push("History is not restored (saving sessions is off).".to_string());
+        }
+        if let Some(goes_on) = goes_on {
+            // Which ones end is what matters then.
+            let names: Vec<&str> = alive.iter().map(|s| s.name.as_str()).collect();
+            lines.insert(1, format!("Ended: {}.", names.join(", ")));
+            lines.push(goes_on);
         }
         lines
     }
@@ -265,7 +277,7 @@ mod tests {
     use super::*;
 
     fn session(id: &str, name: &str, alive: bool, cwd_tracked: bool) -> TicketSession {
-        TicketSession { id: id.into(), name: name.into(), alive, cwd_tracked, busy: false }
+        TicketSession { id: id.into(), name: name.into(), alive, cwd_tracked, kept: false, busy: false }
     }
 
     fn two_alive() -> Vec<TicketSession> {
@@ -415,6 +427,18 @@ mod tests {
         let guard = Guard::new("boot-1");
         let text = guard.ticket(true, two_alive()).confirmation();
         assert_eq!(text, ["2 sessions will be ended, together with every process running in them.", "Names, working directories and history are restored afterwards."]);
+
+        // FR-28: what is kept, and what is not.
+        let keep = |mut s: TicketSession| {
+            s.kept = true;
+            s
+        };
+        let text = guard.ticket(true, vec![keep(session("s1", "build", true, true)), session("s2", "logs", true, true)]).confirmation();
+        assert_eq!(text[..2], ["1 session will be ended, together with every process running in it.", "Ended: logs."]);
+        assert_eq!(text[3], "1 session keeps running, with everything in it. Pages are disconnected for a moment.");
+        let kept = guard.ticket(true, two_alive().into_iter().map(keep).collect());
+        assert!(kept.needs_confirmation());
+        assert_eq!(kept.confirmation(), ["2 sessions keep running, with everything in them. Pages are disconnected for a moment."]);
 
         let one = guard.ticket(true, vec![session("s1", "build", true, true), session("s0", "old", false, false)]).confirmation();
         assert_eq!(one, ["1 session will be ended, together with every process running in it.", "Names, working directories and history are restored afterwards."]);

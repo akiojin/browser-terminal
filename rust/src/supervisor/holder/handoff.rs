@@ -68,6 +68,50 @@ impl<'a> Controller<'a> {
         Ok(())
     }
 
+    /// Another host is to follow. From here on this one does nothing to any
+    /// seat, whatever the answer, until it has taken them back
+    /// ([`retake`]). `seats`: all that it has. An error: a holder that runs did
+    /// not confirm that nothing of this host reaches it any more.
+    pub fn leave(&self, seats: &[(String, Uuid)]) -> io::Result<()> {
+        let mut gate = self.writer.ownership.write().unwrap();
+        require(gate.is(self.epoch), "superseded writer")?;
+        *gate = Ownership::Paused(vec![]);
+        // Side by side: one that does not answer costs its time only once.
+        thread::scope(|scope| {
+            let all: Vec<_> = seats
+                .iter()
+                .map(|(seat, birth)| (seat, scope.spawn(|| self.let_go(seat, *birth))))
+                .collect();
+            all.into_iter().try_for_each(|(seat, done)| {
+                let done = done.join().unwrap();
+                done.map_err(|e| io::Error::other(format!("terminal {seat}: {e}")))
+            })
+        })
+    }
+
+    fn let_go(&self, seat: &str, birth: Uuid) -> io::Result<()> {
+        let dir = seat_dir(self.area, seat)?;
+        let intent: Intent = match load(&dir.join("intent")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            intent => intent?,
+        };
+        if intent.birth != birth.to_string() {
+            return Ok(());
+        }
+        let holder = identity(&dir)?;
+        if !holder.is_running() {
+            return Ok(());
+        }
+        match self.request(&dir, &intent, Action::Detach) {
+            Err(_) if !holder.is_running() => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => require(
+                load::<Option<Generation>>(&dir.join("generation"))?.is_none(),
+                "it did not let go",
+            ),
+        }
+    }
+
     /// A confirmed successor after durable Commit, or the confirmed
     /// predecessor after refusal. The caller supplies the complete snapshot.
     pub fn take_over(writer: &'a Writer, targets: &[Target]) -> io::Result<(Self, Vec<Status>)> {
@@ -128,4 +172,16 @@ impl<'a> Controller<'a> {
         *gate = Ownership::Active(host.epoch);
         Ok((host, statuses))
     }
+}
+
+/// The other host did not come after all ([`Controller::leave`]).
+pub fn retake(writer: &Writer) {
+    let mut gate = writer.ownership.write().unwrap();
+    if matches!(&*gate, Ownership::Paused(targets) if targets.is_empty()) {
+        *gate = Ownership::Active(Uuid::new_v4());
+    }
+}
+/// Whether this host has given its seats up.
+pub fn has_left(writer: &Writer) -> bool {
+    matches!(&*writer.ownership.read().unwrap(), Ownership::Paused(_))
 }

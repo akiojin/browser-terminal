@@ -75,13 +75,23 @@ fn exchange(area: &Path, expected: &Expected, raw: u64, deadline: Instant) -> io
     let dir = seat_dir(area, &expected.id)?;
     let intent: Intent = load(&dir.join("intent"))?;
     intent.check(&dir)?;
-    let holder = identity(&dir)?;
     require(
-        expected.holder == holder
-            && holder.is_running()
+        expected.holder == identity(&dir)?
             && Uuid::from_bytes(expected.birth).to_string() == intent.birth,
         "unexpected holder or PTY",
     )?;
+    ask(area, &dir, &intent, expected.holder, raw, deadline)
+}
+
+fn ask(
+    area: &Path,
+    dir: &Path,
+    intent: &Intent,
+    holder: ProcessId,
+    raw: u64,
+    deadline: Instant,
+) -> io::Result<()> {
+    require(holder.is_running(), "unexpected holder or PTY")?;
     let request = Request {
         generation: Generation {
             host: ProcessId::current(),
@@ -93,7 +103,7 @@ fn exchange(area: &Path, expected: &Expected, raw: u64, deadline: Instant) -> io
         protocol: PROTOCOL,
         secret: load(&dir.join("secret"))?,
         action: Action::Query {
-            seat: expected.id.clone(),
+            seat: intent.seat.clone(),
         },
     };
     let endpoint = intent.endpoint()?;
@@ -119,6 +129,88 @@ fn exchange(area: &Path, expected: &Expected, raw: u64, deadline: Instant) -> io
 
 const BLOCKED: &str = "update blocked; keep the seats and restart with a compatible version";
 
+/// Whether this version can go on with everything that is kept there. Nothing
+/// is changed, and what the predecessor holds for good is no hindrance: only
+/// a holder that runs has to answer.
+pub fn check_left(area: &Path) -> Result<(), String> {
+    let area = area.to_owned();
+    within(move |deadline| {
+        let seats = match seats(&area) {
+            Ok(seats) => seats,
+            Err(e) => return vec![format!("the kept terminals cannot be told ({e})")],
+        };
+        // Side by side, so each has the whole time.
+        thread::scope(|scope| {
+            let asked: Vec<_> = seats
+                .iter()
+                .map(|seat| (seat, scope.spawn(|| check_seat(&area, seat, deadline))))
+                .collect();
+            let answers = asked.into_iter().map(|(seat, done)| {
+                let error = done.join().unwrap().err()?;
+                Some(format!("{seat}: {error}"))
+            });
+            answers.flatten().collect()
+        })
+    })
+}
+
+fn seats(area: &Path) -> io::Result<Vec<String>> {
+    let state = area.join(super::super::STATE);
+    match state.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+        Ok(there) => require(there.is_dir(), "their place is no directory")?,
+    }
+    let mut seats = vec![];
+    for entry in fs::read_dir(&state)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == super::super::RECORDS || placement::visitor(&name) {
+            continue;
+        }
+        let known = seat_dir(area, &name).is_ok() && entry.file_type()?.is_dir();
+        require(known, "something unknown is among them")?;
+        seats.push(name);
+    }
+    Ok(seats)
+}
+
+fn check_seat(area: &Path, seat: &str, deadline: Instant) -> io::Result<()> {
+    let dir = seat_dir(area, seat)?;
+    let intent: Intent = match load(&dir.join("intent")) {
+        // (Nothing was started without it.)
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        intent => intent?,
+    };
+    intent.check(&dir)?;
+    if intent.boot != super::super::identity::boot()? {
+        return Ok(());
+    }
+    let holder = identity(&dir)?;
+    if !holder.is_running() {
+        return Ok(());
+    }
+    let records = area
+        .join(super::super::STATE)
+        .join(super::super::RECORDS)
+        .join(format!("{}.json", intent.birth));
+    let raw = match fs::read(records) {
+        // (Nothing of it has been saved yet.)
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        record => {
+            let record = Record::read(&record?).map_err(io::Error::other)?;
+            require(
+                record.seat.id == seat
+                    && record.seat.holder == holder
+                    && Uuid::from_bytes(record.seat.birth).to_string() == intent.birth,
+                "another seat's recovery record",
+            )?;
+            record.raw
+        }
+    };
+    ask(area, &dir, &intent, holder, raw, deadline)
+}
+
 /// The caller must supply the complete inventory. An empty list means
 /// positively no targets; discovery failures must be supplied as Err.
 /// The deadline covers the whole inventory, including a stuck connect or
@@ -126,35 +218,45 @@ const BLOCKED: &str = "update blocked; keep the seats and restart with a compati
 pub fn check(area: &Path, inventory: io::Result<Vec<Target>>) -> Result<(), String> {
     let targets = inventory.map_err(|_| format!("holder inventory unavailable: {BLOCKED}"))?;
     let area = area.to_owned();
+    within(move |deadline| {
+        let mut seen = HashSet::new();
+        let mut failures = Vec::new();
+        for (index, target) in targets.iter().enumerate() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let id = &target.expected.id;
+            let reason = if seat_dir(&area, id).is_err() || !seen.insert(id) {
+                Some(format!("invalid or duplicate target #{}", index + 1))
+            } else {
+                match check_record(target) {
+                    Err(e) => Some(format!("{id}: {e}")),
+                    // Never echo data read from the peer or secret files.
+                    Ok(raw) if exchange(&area, &target.expected, raw, deadline).is_err() => {
+                        Some(format!("{id}: incompatible or unavailable holder"))
+                    }
+                    Ok(_) => None,
+                }
+            };
+            if let Some(reason) = reason {
+                failures.push(reason);
+            }
+        }
+        failures
+    })
+}
+
+/// A connection or a read that is stuck cannot be ended: it is left behind.
+fn within(work: impl FnOnce(Instant) -> Vec<String> + Send + 'static) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let deadline = Instant::now() + Duration::from_secs(5);
     thread::Builder::new()
         .name("holder-query".into())
         .spawn(move || {
-            let mut seen = HashSet::new();
-            let mut failures = Vec::new();
-            for (index, target) in targets.iter().enumerate() {
-                if Instant::now() >= deadline {
-                    return;
-                }
-                let id = &target.expected.id;
-                let reason = if seat_dir(&area, id).is_err() || !seen.insert(id) {
-                    Some(format!("invalid or duplicate target #{}", index + 1))
-                } else {
-                    match check_record(target) {
-                        Err(e) => Some(format!("{id}: {e}")),
-                        // Never echo data read from the peer or secret files.
-                        Ok(raw) if exchange(&area, &target.expected, raw, deadline).is_err() => {
-                            Some(format!("{id}: incompatible or unavailable holder"))
-                        }
-                        Ok(_) => None,
-                    }
-                };
-                if let Some(reason) = reason {
-                    failures.push(reason);
-                }
+            let failures = work(deadline);
+            if Instant::now() < deadline {
+                let _ = tx.send(failures);
             }
-            let _ = tx.send(failures);
         })
         .map_err(|_| format!("cannot start holder query: {BLOCKED}"))?;
     let failures = rx
@@ -209,6 +311,76 @@ mod tests {
         let mut other = target(|_| {});
         other.expected.birth = [4; 16];
         assert!(check_record(&other).is_err());
+    }
+
+    /// BT-002 AC-13: what is a reason not to commit, and what is none.
+    #[test]
+    fn only_what_may_run_has_to_be_understood() {
+        let area = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&area).unwrap();
+        let area = area.canonicalize().unwrap();
+        check_left(&area).unwrap();
+        let dir = seat_dir(&area, "a1000001").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        // (Nothing was started yet.)
+        check_left(&area).unwrap();
+        let intent = |protocol, boot| {
+            let intent = Intent {
+                area: area.clone(),
+                seat: "a1000001".into(),
+                birth: Uuid::new_v4().to_string(),
+                host: ProcessId::current(),
+                boot,
+                slot: "a".into(),
+                launcher: None,
+                digest: "0".repeat(64),
+                version: build::version().into(),
+                protocol,
+                args: vec![],
+            };
+            save(&dir.join("intent"), &intent).unwrap();
+        };
+        let boot = super::super::super::identity::boot().unwrap();
+        let refused = |why: &str| {
+            let error = check_left(&area).unwrap_err();
+            assert!(
+                error.contains(why) && error.contains("update blocked"),
+                "{error}"
+            );
+        };
+        intent(PROTOCOL + 1, boot);
+        refused("incompatible holder record");
+        // Its holder may run, and cannot be asked.
+        intent(PROTOCOL, boot);
+        refused("a1000001");
+        // Of another start of the computer nothing runs.
+        intent(PROTOCOL, [7; 16]);
+        check_left(&area).unwrap();
+        intent(PROTOCOL, boot);
+        let holder = |id: ProcessId| {
+            let result = spawn::RelayResult {
+                mediator: id,
+                started: Some(id),
+                error: None,
+            };
+            save(&dir.join("result"), &result).unwrap();
+        };
+        holder(ProcessId {
+            pid: u32::MAX,
+            created: 1,
+        });
+        check_left(&area).unwrap();
+        // One that runs, and is none.
+        save(&dir.join("secret"), &String::new()).unwrap();
+        holder(ProcessId::current());
+        refused("a1000001");
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(dir.parent().unwrap().join(".DS_Store"), b"").unwrap();
+        check_left(&area).unwrap();
+        assert!(dir.parent().unwrap().join(".DS_Store").exists());
+        fs::write(dir.parent().unwrap().join("what is this"), b"").unwrap();
+        refused("cannot be told");
+        fs::remove_dir_all(area).unwrap();
     }
 
     #[test]

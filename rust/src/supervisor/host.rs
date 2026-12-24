@@ -4,7 +4,7 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
-use super::holder::{forget_visitors, left::Now, Controller, Status, Typing};
+use super::holder::{forget_visitors, handoff, left::Now, Controller, Status, Typing};
 use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
@@ -16,7 +16,7 @@ use crate::update::process::ProcessId;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -48,6 +48,9 @@ struct Host {
     records: PathBuf,
     area: [u8; 16],
     boot: [u8; 16],
+    /// How often this host has taken the seats back. A connection from before
+    /// that is cut.
+    turn: AtomicU64,
 }
 impl Host {
     fn controller(&self) -> io::Result<Controller<'_>> {
@@ -136,6 +139,7 @@ impl Backend {
             boot: identity::boot()?,
             writer: self.writer.clone(),
             seats: Mutex::default(),
+            turn: AtomicU64::new(0),
         };
         Ok(self.host.get_or_init(|| Arc::new(host)))
     }
@@ -293,8 +297,31 @@ impl PtyBackend for Backend {
         Ok(Box::new(Kept { seat, typing: None }))
     }
 
+    fn leave(&self) -> io::Result<()> {
+        let Some(host) = self.host.get() else {
+            return Ok(());
+        };
+        let seats = host.seats.lock().unwrap();
+        let seats: Vec<_> = seats.values().map(|s| (s.id.clone(), s.birth)).collect();
+        host.controller()?.leave(&seats)
+    }
+
+    fn retake(&self) {
+        handoff::retake(&self.writer);
+        if let Some(host) = self.host.get() {
+            host.turn.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn has_left(&self) -> bool {
+        handoff::has_left(&self.writer)
+    }
+
     fn settle(&self) {
         let Some(host) = self.host.get() else { return };
+        if self.has_left() {
+            return;
+        }
         let mut seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
         seats.retain(|seat| seat.taken.load(Ordering::Relaxed) || seat.released());
         seats.iter().for_each(|seat| seat.release());
@@ -577,7 +604,8 @@ impl Retained for Seat {
 
 struct Kept {
     seat: Arc<Seat>,
-    typing: Option<Typing>,
+    /// …and in which turn of this host it was opened.
+    typing: Option<(u64, Typing)>,
 }
 impl Kept {
     /// A connection that failed is not used again: what was sent on it may
@@ -585,9 +613,10 @@ impl Kept {
     ///
     /// What is typed before the shell is there waits for it.
     fn typing(&mut self, act: impl FnOnce(&mut Typing) -> io::Result<()>) -> io::Result<()> {
+        let turn = self.seat.host.turn.load(Ordering::Acquire);
         let mut typing = match self.typing.take() {
-            Some(typing) => typing,
-            None => {
+            Some((opened, typing)) if opened == turn => typing,
+            _ => {
                 let state = self.seat.state.lock().unwrap();
                 let waits = |state: &mut State| state.begun.is_none();
                 drop(self.seat.changed.wait_while(state, waits).unwrap());
@@ -601,7 +630,7 @@ impl Kept {
             }
             return Err(e);
         }
-        self.typing = Some(typing);
+        self.typing = Some((turn, typing));
         Ok(())
     }
 }
