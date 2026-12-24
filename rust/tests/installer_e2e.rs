@@ -117,3 +117,37 @@ fn something_that_is_not_a_launcher_fails_the_placement_with_the_entrys_name() {
     let failed = place(&Placement { install: &install, product: Path::new(PRODUCT), launchers: &not_launchers, probe: &probe }).unwrap_err();
     assert!(matches!(&failed, PlaceError::EntryFails { entry, .. } if entry == ENTRY_FILES[0]), "{failed}");
 }
+
+/// Issue #249, on every system: a product that runs from no install says
+/// once, where it starts, why it applies no updates and what to do; the
+/// command line says the same. (Its menu can only show the items grey.)
+#[test]
+fn a_loose_product_says_why_it_applies_no_updates_and_the_way_out() {
+    let root = Scratch::new("loose");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (config, output) = (root.0.join("config.toml"), root.0.join("output"));
+    fs::write(&config, format!("port = {port}\ntoken = \"loose-e2e-token\"\nbind = \"127.0.0.1\"\npersist_sessions = false\n")).unwrap();
+    let command = |args: &[&str]| {
+        let mut command = std::process::Command::new(PRODUCT);
+        command.args(args).arg("--config").arg(&config).env("BT_NO_TRAY", "1").stdin(std::process::Stdio::null());
+        command
+    };
+    let mut product = command(&[]).stdout(std::process::Stdio::null()).stderr(fs::File::create(&output).unwrap()).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let ran = loop {
+        let ran = command(&["update", "status"]).output().unwrap();
+        if ran.status.success() || std::time::Instant::now() > deadline {
+            break ran;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let _ = product.kill();
+    let _ = product.wait();
+    let status = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let said = fs::read_to_string(&output).unwrap();
+    let way_out = |text: &str| text.contains("applies no updates") && text.contains("\" install");
+    assert!(way_out(&status), "update status: {status} {}", String::from_utf8_lossy(&ran.stderr));
+    assert!(way_out(&said), "at the start: {said}");
+    assert_eq!(said.matches("applies no updates").count(), 1, "{said}");
+    assert!(!said.contains("loose-e2e-token"), "{said}");
+}

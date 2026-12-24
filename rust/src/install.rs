@@ -72,6 +72,24 @@ impl LaunchInfo {
     }
 }
 
+/// Why the running product applies no updates and has no "start at login"
+/// of its own when it is a loose copy, and the way out (Issue #249): said
+/// where its server starts, by `update` and by `autostart`.
+pub fn why_not_installed(program: &Path) -> String {
+    format!(
+        "not an installed copy: this program runs from {} and not from an install's slot (<install>/slots/<a|b|c>/{}), so it applies no updates \
+         and cannot change start at login. To move it into an install that does, run this in a terminal outside browser-terminal: \"{}\" install",
+        program.display(),
+        layout::PRODUCT_FILE,
+        program.display()
+    )
+}
+
+/// [`why_not_installed`] for the running product.
+pub fn why_this_is_not_installed() -> String {
+    why_not_installed(&std::env::current_exe().unwrap_or_else(|_| PathBuf::from(layout::PRODUCT_FILE)))
+}
+
 /// The install directory and slot of the running product, if it runs from
 /// an install (`<install>/slots/<slot>/browser-terminal`).
 pub fn current_install() -> Option<(PathBuf, Slot)> {
@@ -79,6 +97,26 @@ pub fn current_install() -> Option<(PathBuf, Slot)> {
 }
 
 // ---- the launch probe ----
+
+/// What every product since the first one with a launch probe holds in its
+/// file: the beginning of the report it answers with, and the name of the
+/// launcher's variable it reads.
+const CARRIED: [&[u8]; 2] = [b"probe=ok\nproduct_version=", names::LAUNCHER_VERSION.as_bytes()];
+
+/// Whether the file `program` is a build of this product, by what it holds:
+/// it is read, and NOT started. A name proves nothing; a program that does
+/// not know `--launch-probe` may do anything when it is started with it, so
+/// this is asked before a program outside an install is probed.
+pub fn is_product_file(program: &Path) -> bool {
+    // (A product is some megabytes; a file of another order is none.)
+    const LARGEST: u64 = 256 * 1024 * 1024;
+    let Ok(metadata) = std::fs::metadata(program) else { return false };
+    if !metadata.is_file() || metadata.len() > LARGEST {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(program) else { return false };
+    CARRIED.iter().all(|text| bytes.windows(text.len()).any(|window| window == *text))
+}
 
 /// What a product started with `--launch-probe` answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +335,37 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[1].starts_with("WARNING: this is the PREVIOUS version (slot b)"), "{}", lines[1]);
         assert!(lines[1].contains("(confirmed-refused:os_error=193)"), "{}", lines[1]);
+    }
+
+    /// Issue #249: a program outside an install is the product by what its
+    /// file holds, not by its name — and it is not started to find out.
+    #[test]
+    fn a_product_file_is_known_by_what_it_holds() {
+        let report = ProbeReport { product_version: "0.5.0".into(), launch: None }.to_text();
+        assert!(report.as_bytes().starts_with(CARRIED[0]), "{report}");
+        let dir = std::env::temp_dir().join(format!("bt-product-file-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(layout::PRODUCT_FILE);
+        assert!(!is_product_file(&file), "nothing there");
+        assert!(!is_product_file(&dir), "a directory");
+        for (holds, product) in [
+            (&b"#!/bin/sh\ntouch started\n"[..], false),
+            (CARRIED[0], false),
+            (CARRIED[1], false),
+            (&[b"\0\x01".as_slice(), CARRIED[1], b"..", CARRIED[0], b"\0"].concat(), true),
+        ] {
+            std::fs::write(&file, holds).unwrap();
+            assert_eq!(is_product_file(&file), product, "{:?}", String::from_utf8_lossy(holds));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_loose_copy_says_where_it_runs_from_and_the_way_into_an_install() {
+        let said = why_not_installed(Path::new("/Users/x y/.local/share/browser-terminal/browser-terminal"));
+        assert!(said.starts_with("not an installed copy"), "{said}");
+        assert!(said.contains("applies no updates") && said.contains("start at login"), "{said}");
+        assert!(said.ends_with("\"/Users/x y/.local/share/browser-terminal/browser-terminal\" install"), "{said}");
     }
 
     #[test]

@@ -117,7 +117,9 @@ fn report(verb: &Verb, status: u16, answer: &Value, own_session: Option<&str>) -
         (Verb::Status, _) => {
             let mut lines = vec![format!("browser-terminal v{version}")];
             if !is_true(answer, "installed") {
-                lines.push("not an installed copy: updates do not apply".to_string());
+                // (An older product gives no reason.)
+                let reason = text(answer, "reason");
+                lines.push(if reason.is_empty() { "not an installed copy: updates do not apply".to_string() } else { reason });
             }
             if let Some(latest) = answer.get("latest").filter(|l| l.is_object()) {
                 lines.push(format!("last update ({} -> {}): {}", text(latest, "from"), text(latest, "to"), text(latest, "headline")));
@@ -211,8 +213,7 @@ fn ask(cfg: &Config, method: &str, path: &str, body: Option<&Value>, timeout: Du
 /// With no product running: stage, and stop there (FR-12).
 fn stage_only(cfg: &Config) -> (Vec<String>, i32) {
     let Some((install, _slot)) = crate::install::current_install() else {
-        let line = "no product is running, and this is not an installed copy: there is nothing to update";
-        return (vec![line.to_string()], EXIT_FAILED);
+        return (vec![format!("no product is running, and this is {}", crate::install::why_this_is_not_installed())], EXIT_FAILED);
     };
     let Some(version) = Version::parse(build::version()) else {
         return (vec![format!("this build's version {:?} is not a release version", build::version())], EXIT_FAILED);
@@ -498,5 +499,12 @@ mod tests {
             ("browser-terminal v0.5.1 | last update (0.5.0 -> 0.5.1): update to 0.5.1 committed; service failed".into(), 0)
         );
         assert!(line(Verb::Status, 200, json!({ "version": "0.5.0", "installed": false })).0.contains("not an installed copy"));
+        // Issue #249: with the reason and the way out, where it is given.
+        let why = crate::install::why_not_installed(std::path::Path::new("/x/browser-terminal"));
+        assert_eq!(
+            line(Verb::Status, 200, json!({ "version": "0.5.7", "installed": false, "reason": why })),
+            (format!("browser-terminal v0.5.7 | {why}"), 0)
+        );
+        assert!(line(Verb::Check, 409, json!({ "state": "error", "error": why })).0.contains("\"/x/browser-terminal\" install"));
     }
 }

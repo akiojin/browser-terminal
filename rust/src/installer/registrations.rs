@@ -12,7 +12,8 @@
 //!   registered under this very value, so what the value HOLDS decides:
 //!   this install's entry is the entry's registration, anything else
 //!   counts as the Node version's (it is what the Node version's
-//!   `autostart off` removes).
+//!   `autostart off` removes) — but for the Rust product itself: another
+//!   install's entry, or a loose copy of the product.
 //!
 //! macOS, the Node version's forms — LaunchAgents of the user, two labels:
 //!
@@ -34,6 +35,7 @@
 //! Linux: not implemented yet.
 
 use crate::autostart::{self, Place};
+use bt_install::layout;
 use std::path::Path;
 
 /// The Node version's scheduled task.
@@ -55,6 +57,33 @@ pub struct Found {
     /// The fixed entry of ANOTHER install is registered: the Rust
     /// version, somewhere else — not the Node version (Issue #127).
     pub elsewhere: Option<std::path::PathBuf>,
+    /// A loose copy of the Rust product is registered: its file, in no
+    /// install's slot (Issue #249; BT-007 FR-30).
+    pub loose: Option<std::path::PathBuf>,
+}
+
+/// The one program a registered command is, if it is an absolute path and
+/// nothing else.
+fn whole_program(command: &str) -> Option<&Path> {
+    let command = command.trim();
+    let program = command.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).filter(|inner| !inner.contains('"')).unwrap_or(command);
+    Some(Path::new(program)).filter(|path| path.is_absolute())
+}
+
+fn is_named(path: &Path, wanted: &str) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| if cfg!(windows) { name.eq_ignore_ascii_case(wanted) } else { name == wanted })
+}
+
+/// The loose copy of the product that what is registered starts, if it
+/// starts one: the product's file and nothing else, in no slot, and a
+/// build of the product by what the file holds — it is read, not started
+/// ([`crate::install::is_product_file`]). A program that only has the name
+/// is not one, nor is a command with arguments (the fixed entry that is to
+/// take its place passes none on).
+pub fn loose_registered(command: &str) -> Option<std::path::PathBuf> {
+    let path = whole_program(command)?;
+    let outside = is_named(path, layout::PRODUCT_FILE) && layout::install_of_product(path).is_none();
+    (outside && crate::install::is_product_file(path)).then(|| path.to_path_buf())
 }
 
 /// The fixed entry what is registered starts, if it starts one: the
@@ -62,21 +91,21 @@ pub struct Found {
 /// `bt`), and it is the whole of the command. The Node version registers
 /// a script host or `node` with a script, never this.
 pub fn entry_registered(command: &str) -> Option<std::path::PathBuf> {
-    let command = command.trim();
-    let program = command.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).filter(|inner| !inner.contains('"')).unwrap_or(command);
-    let path = Path::new(program);
-    let entry = if cfg!(windows) { "btw.exe" } else { "bt" };
-    let named = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| if cfg!(windows) { name.eq_ignore_ascii_case(entry) } else { name == entry });
-    (named && path.is_absolute()).then(|| path.to_path_buf())
+    let path = whole_program(command)?;
+    is_named(path, if cfg!(windows) { "btw.exe" } else { "bt" }).then(|| path.to_path_buf())
 }
 
 /// What is registered under the product's name and is not this install's
-/// entry: another install's entry, or the Node version's.
+/// entry: another install's entry, a loose copy of the product, or the
+/// Node version's.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn of_other(value: String, described: String, found: &mut Found) {
-    match entry_registered(&value) {
-        Some(entry) => found.elsewhere = Some(entry),
-        None => found.node.push(described),
+    if let Some(entry) = entry_registered(&value) {
+        found.elsewhere = Some(entry);
+    } else if let Some(file) = loose_registered(&value) {
+        found.loose = Some(file);
+    } else {
+        found.node.push(described);
     }
 }
 
@@ -186,6 +215,73 @@ pub fn set_aside_server_agent(place: &Place, into: &Path) -> Result<Option<std::
     }
 }
 
+/// Keep what is registered under the product's name before the fixed entry
+/// takes its place: a copy in `into` (macOS: the agent's file as it is — one
+/// written by hand may say more than this product reads; Windows: the text of
+/// the value). Returns the copy's path; `None` if nothing is registered.
+pub fn keep_copy(place: &Place, into: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(registered) = autostart::registry::read(place)? else { return Ok(None) };
+    std::fs::create_dir_all(into).map_err(|e| format!("{} cannot be created: {e}", into.display()))?;
+    #[cfg(target_os = "macos")]
+    let (name, bytes) = {
+        let _ = registered;
+        let file = autostart::registry::file(place);
+        (format!("{}.plist", place.value), std::fs::read(&file).map_err(|e| format!("{} cannot be read: {e}", file.display()))?)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (name, bytes) = (format!("{}.txt", place.value), format!("{registered}\r\n").into_bytes());
+    let to = into.join(format!("{}-{name}", crate::update::now_ms()));
+    std::fs::write(&to, bytes).map_err(|e| format!("{} cannot be written: {e}", to.display()))?;
+    Ok(Some(to))
+}
+
+#[cfg(test)]
+mod loose_tests {
+    use super::super::testing::Scratch;
+    use super::*;
+
+    fn seen(command: &str) -> Found {
+        let mut found = Found::default();
+        of_other(command.to_string(), "described".into(), &mut found);
+        found
+    }
+
+    /// Issue #249: the login starts the single binary itself. That is not
+    /// the Node version — if the file is the product, not if it only has
+    /// its name.
+    #[test]
+    fn a_registered_loose_product_is_neither_the_node_version_nor_an_entry() {
+        let root = Scratch::new("loose");
+        let dir = root.path().join("x y").join("browser-terminal");
+        std::fs::create_dir_all(dir.join("slots").join("a")).unwrap();
+        let loose = dir.join(layout::PRODUCT_FILE);
+        let holds = b"\0 BT_LAUNCHER_VERSION \0 probe=ok\nproduct_version= \0";
+        std::fs::write(&loose, holds).unwrap();
+        let command = loose.display().to_string();
+        let expected = Found { loose: Some(loose.clone()), ..Found::default() };
+        assert_eq!(seen(&command), expected);
+        assert_eq!(seen(&format!("\"{command}\"")), expected);
+        assert!(!seen(&command).node_registered());
+
+        // With arguments, not run at load, relative, in a slot, not there.
+        let slotted = layout::product_path(&dir, bt_install::selection::Slot::A);
+        std::fs::write(&slotted, holds).unwrap();
+        for other in [
+            format!("{command} --config x"),
+            format!("{command} (not run at load)"),
+            layout::PRODUCT_FILE.to_string(),
+            slotted.display().to_string(),
+            dir.join("missing").join(layout::PRODUCT_FILE).display().to_string(),
+            format!("/opt/homebrew/bin/node {command}"),
+        ] {
+            assert_eq!(seen(&other), Found { node: vec!["described".into()], ..Found::default() }, "{other}");
+        }
+        // The name alone: somebody else's program.
+        std::fs::write(&loose, b"#!/bin/sh\nexec something else\n").unwrap();
+        assert_eq!(seen(&command), Found { node: vec!["described".into()], ..Found::default() });
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
     use super::*;
@@ -250,7 +346,7 @@ mod macos_tests {
         // This install's entry — under the same label.
         registry::remove(&fixture.place).unwrap();
         autostart::set(&fixture.place, &fixture.install, true).unwrap();
-        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true, elsewhere: None });
+        assert_eq!(fixture.inspect(), Found { entry: true, ..Found::default() });
 
         // Another install's entry — the Rust version somewhere else, not
         // the Node version (Issue #127).
@@ -301,7 +397,7 @@ mod macos_tests {
         assert_eq!(moved, aside.join("com.akiojin.browser-terminal.plist"));
         assert_eq!(std::fs::read_to_string(&moved).unwrap(), text);
         assert!(!older.exists());
-        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true, elsewhere: None });
+        assert_eq!(fixture.inspect(), Found { entry: true, ..Found::default() });
         // The entry's agent and the renamed copy are where they were.
         assert!(fixture.agents().join("com.browser-terminal.plist").is_file());
         assert!(fixture.agents().join("com.browser-terminal.plist.disabled").is_file());
@@ -361,7 +457,7 @@ mod tests {
 
         // This install's entry — which the Node version would call its own.
         autostart::set(&fixture.place, &fixture.install, true).unwrap();
-        assert_eq!(fixture.inspect(), Found { node: vec![], entry: true, elsewhere: None });
+        assert_eq!(fixture.inspect(), Found { entry: true, ..Found::default() });
 
         // Another install's entry is not this one's.
         registry::write(&fixture.place, r#""C:\elsewhere\btw.exe""#).unwrap();

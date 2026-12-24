@@ -172,7 +172,7 @@ pub fn ticket_json(ticket: &Ticket) -> Value {
 /// `GET /update/status`.
 pub async fn status(host: Option<&UpdateHost>) -> Value {
     let Some(host) = host else {
-        return json!({ "version": build::version(), "installed": false });
+        return json!({ "version": build::version(), "installed": false, "reason": crate::install::why_this_is_not_installed() });
     };
     let install = host.install.clone();
     let latest = tokio::task::spawn_blocking(move || {

@@ -26,10 +26,33 @@
 //! the entry's registration.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The Node version's command-line program, inside its tree.
 pub const CLI: &str = "src/tray.js";
+
+/// Whether `tree` is a Node version from before it had a command line
+/// (0.2.0 and earlier, Issue #249): its version. Such a tree is the Node
+/// version by its `package.json` and its server — and there is nothing in
+/// it the switch could ask for its status, stop or take out of the login.
+pub fn without_command_line(tree: &Path) -> Option<String> {
+    if tree.join(CLI).exists() || !tree.join("src").join("server.js").is_file() {
+        return None;
+    }
+    let package: serde_json::Value = serde_json::from_slice(&std::fs::read(tree.join("package.json")).ok()?).ok()?;
+    (package["name"] == "browser-terminal").then(|| package["version"].as_str().unwrap_or("?").to_string())
+}
+
+/// What to do with such a tree: it kept no sessions, so there is nothing to
+/// carry over, and its own script takes it down.
+pub fn no_command_line(tree: &Path, version: &str) -> String {
+    format!(
+        "{} is Node version {version}, which has no command line ({CLI}) for the switch to work with. It keeps no sessions, so nothing is lost by \
+         taking it down first: run `node \"{}\" uninstall` (or end its server, if it was started by hand), then this installer without --from-node. Nothing was changed.",
+        tree.display(),
+        tree.join("scripts").join("install-service.js").display()
+    )
+}
 
 /// A command of the Node version's CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +190,6 @@ pub fn parse_status(output: &str) -> Result<Status, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     const RUNNING: &str = "config: C:\\Users\\x y\\AppData\\Roaming\\browser-terminal\\config.toml (present)\r\nversion: v0.4.0\r\nserver: running (port 17337)\r\nautostart: tray\r\n";
 
@@ -212,6 +234,27 @@ mod tests {
         assert!(parse_status("").is_err());
         // An error printed before the lines does not stand in for them.
         assert!(parse_status("warning: config: x (present)\n").is_err());
+    }
+
+    /// Issue #249: a tree without the command line is told from a directory
+    /// that is no Node version at all.
+    #[test]
+    fn a_node_version_without_a_command_line_is_recognized_by_its_package() {
+        let root = super::super::testing::Scratch::new("node-tree");
+        let tree = root.path();
+        assert_eq!(without_command_line(tree), None);
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src").join("server.js"), "").unwrap();
+        assert_eq!(without_command_line(tree), None, "no package");
+        std::fs::write(tree.join("package.json"), r#"{"name":"another","version":"0.2.0"}"#).unwrap();
+        assert_eq!(without_command_line(tree), None, "another package");
+        std::fs::write(tree.join("package.json"), r#"{"name":"browser-terminal","version":"0.2.0"}"#).unwrap();
+        assert_eq!(without_command_line(tree).as_deref(), Some("0.2.0"));
+        let said = no_command_line(tree, "0.2.0");
+        assert!(said.contains("install-service.js") && said.contains("without --from-node") && said.contains("Nothing was changed."), "{said}");
+        // With the command line it is an ordinary tree.
+        std::fs::write(tree.join("src").join("tray.js"), "").unwrap();
+        assert_eq!(without_command_line(tree), None);
     }
 
     #[test]
