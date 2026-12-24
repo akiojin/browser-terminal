@@ -84,7 +84,7 @@ pub struct Request {
     version: u32,
     #[serde(with = "text")]
     pub id: Uuid,
-    /// The writer's generation in this area, and its process.
+    /// The shutdown it belongs to (see [`accept`]), and the writer's process.
     #[serde(with = "text")]
     pub epoch: Uuid,
     pub writer: ProcessId,
@@ -324,9 +324,10 @@ pub fn requests(area: &Path) -> io::Result<Requests> {
 
 /// FR-21 step 1. The caller owns the data writer and has stopped creating
 /// and taking over seats: `targets` is everything that is held. The final
-/// save is no condition. Returned: this process's requests about them,
-/// normally one. Asking again for the same changes nothing; no target, no
-/// request. On `Err` nothing new was accepted: the caller says so and ends
+/// save is no condition. `epoch` tells one shutdown of this process from
+/// the next: two ways to quit at once use the same. Returned: its requests
+/// about them, normally one. Asking again for the same changes nothing; no
+/// target, no request. On `Err` nothing new was accepted: the caller says so and ends
 /// the seats directly.
 pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<Request>> {
     if targets.is_empty() {
@@ -343,7 +344,7 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
     let _turn = turn();
     let found = requests(area)?.readable;
     let mut asked = found.clone();
-    asked.retain(|r| r.writer == writer && r.targets.iter().any(|t| targets.contains(t)));
+    asked.retain(|r| r.writer == writer && r.epoch == epoch && r.targets.iter().any(|t| targets.contains(t)));
     let new: Vec<_> = targets.into_iter().filter(|t| !asked.iter().any(|r| r.targets.contains(t))).collect();
     if new.is_empty() {
         return Ok(asked);
@@ -360,22 +361,42 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
     }
     // A holder that has said its word to an older request may be gone before
     // it sees this one. (It looks for this one after its word: see `tell_all`.)
-    // Only what is final: a holder that could not confirm its seat may be
-    // saying more this very moment. What is not carried over can still be
-    // seen by a writer.
     for older in &found {
-        for target in request.targets.iter().filter(|t| older.targets.contains(t)) {
-            let (holders, writers) = (target.birth.to_string(), format!("{}{GONE}", target.birth));
-            if let Word::Is(said @ Reclaim { outcome: Outcome::Reclaimed, .. }) = word(&dir(area, older.id).join(&holders)) {
-                let _ = save(&own.join(&holders), &said);
-            }
-            if let Word::Is(said) = word::<Gone>(&dir(area, older.id).join(&writers)) {
-                let _ = save(&own.join(&writers), &said);
-            }
-        }
+        carry(area, older, &request);
     }
     asked.push(request);
     Ok(asked)
+}
+
+/// What is final about a start in one request, for another that names it and
+/// has no such word. Not what a holder could not confirm: it may be saying
+/// more this very moment. What is not carried over can still be seen by a
+/// writer.
+fn carry(area: &Path, from: &Request, to: &Request) {
+    for target in to.targets.iter().filter(|t| from.targets.contains(t)) {
+        let (holders, writers) = (target.birth.to_string(), format!("{}{GONE}", target.birth));
+        let (from, to) = (dir(area, from.id), dir(area, to.id));
+        if let Word::Is(said @ Reclaim { outcome: Outcome::Reclaimed, .. }) = word(&from.join(&holders)) {
+            let _ = save(&to.join(&holders), &said);
+        }
+        if let Word::Is(said) = word::<Gone>(&from.join(&writers)) {
+            let _ = save(&to.join(&writers), &said);
+        }
+    }
+}
+
+/// Have every request that names a start know what is final about it: a
+/// word can have reached one of them and not the other. Only for the data
+/// writer.
+pub fn share(area: &Path) -> io::Result<()> {
+    let _turn = turn();
+    let found = requests(area)?.readable;
+    for (from, to) in found.iter().flat_map(|a| found.iter().map(move |b| (a, b))).filter(|(a, b)| a.id != b.id) {
+        if !standing(area, to).open().is_empty() {
+            carry(area, from, to);
+        }
+    }
+    Ok(())
 }
 
 fn private(path: &Path) -> io::Result<()> {

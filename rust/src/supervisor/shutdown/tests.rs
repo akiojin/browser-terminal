@@ -54,8 +54,12 @@ fn seats(n: usize) -> Vec<Target> {
     let holder = ended();
     (0..n).map(|i| Target { seat: format!("{i:08x}"), birth: Uuid::new_v4(), holder }).collect()
 }
+const EPOCH: Uuid = Uuid::from_u128(1);
 fn accepted(area: &Area, targets: &[Target]) -> Request {
-    let mut asked = accept(&area.0, Uuid::new_v4(), targets.to_vec()).unwrap();
+    accepted_in(EPOCH, area, targets)
+}
+fn accepted_in(epoch: Uuid, area: &Area, targets: &[Target]) -> Request {
+    let mut asked = accept(&area.0, epoch, targets.to_vec()).unwrap();
     assert_eq!(asked.len(), 1);
     asked.remove(0)
 }
@@ -95,8 +99,8 @@ fn a_shutdown_is_accepted_once_and_before_any_save() {
     assert_eq!((&first.targets, first.writer), (&targets, ProcessId::current()));
     assert_eq!(area.files(&first), [REQUEST]);
     // The tray's Quit after Ctrl+C: nothing new. Nor for some of them.
-    assert_eq!(accept(&area.0, Uuid::new_v4(), targets.clone()).unwrap(), std::slice::from_ref(&first));
-    assert_eq!(accept(&area.0, Uuid::new_v4(), targets[..1].to_vec()).unwrap(), std::slice::from_ref(&first));
+    assert_eq!(accept(&area.0, EPOCH, targets.clone()).unwrap(), std::slice::from_ref(&first));
+    assert_eq!(accept(&area.0, EPOCH, targets[..1].to_vec()).unwrap(), std::slice::from_ref(&first));
     assert_eq!(requests(&area.0).unwrap(), only(&first));
     #[cfg(unix)]
     for private in [quit(&area.0), dir(&area.0, first.id)] {
@@ -167,6 +171,28 @@ fn a_word_said_before_is_not_lost_to_a_later_request() {
     assert_eq!(open(&area, &third), [other]);
 }
 
+/// The next shutdown of the same process has its own save, as that of any
+/// other has. A word that reached one of the two only is shared.
+#[test]
+fn each_shutdown_has_its_own_results_and_shares_the_seats() {
+    let area = Area::new();
+    let targets = seats(2);
+    let first = accepted(&area, &targets);
+    saved(&area.0, &first, Save::Failed).unwrap();
+    let second = accepted_in(Uuid::from_u128(2), &area, &targets);
+    assert_ne!(first.id, second.id);
+    saved(&area.0, &second, Save::Done).unwrap();
+    assert_eq!([&first, &second].map(|r| standing(&area.0, r).saved), [Word::Is(Save::Failed), Word::Is(Save::Done)]);
+    reclaim(&area, &targets[0]).unwrap();
+    word_of(&area, &targets[1], &Reclaim { outcome: Outcome::Unconfirmed("x".into()), ..done(Reason::Saved) }).unwrap();
+    for request in [&first, &second] {
+        fs::remove_file(dir(&area.0, request.id).join(targets[0].birth.to_string())).unwrap();
+        assert_eq!(open(&area, request).len(), 2);
+        share(&area.0).unwrap();
+        assert_eq!(open(&area, request), targets[1..]);
+    }
+}
+
 /// …and one that comes while the word is being said hears it too.
 #[test]
 fn a_word_reaches_a_request_that_comes_meanwhile() {
@@ -208,12 +234,12 @@ fn two_quits_at_once_do_not_spoil_each_others_records() {
 #[test]
 fn nothing_is_written_when_nothing_is_held() {
     let area = Area::new();
-    assert_eq!(accept(&area.0, Uuid::new_v4(), vec![]).unwrap(), []);
+    assert_eq!(accept(&area.0, EPOCH, vec![]).unwrap(), []);
     assert_eq!(names(&area.state()), [""; 0]);
     fs::remove_dir(area.state()).unwrap();
-    assert_eq!(accept(&area.0, Uuid::new_v4(), vec![]).unwrap(), []);
+    assert_eq!(accept(&area.0, EPOCH, vec![]).unwrap(), []);
     // Targets without the state of any holder: an error, and nothing made up.
-    assert!(accept(&area.0, Uuid::new_v4(), seats(1)).is_err());
+    assert!(accept(&area.0, EPOCH, seats(1)).is_err());
     assert!(!area.state().exists());
 }
 
@@ -224,7 +250,7 @@ fn a_request_that_cannot_be_written_is_no_request() {
     // A file where the directory belongs.
     let area = Area::new();
     fs::write(quit(&area.0), "x").unwrap();
-    assert!(accept(&area.0, Uuid::new_v4(), seats(1)).is_err());
+    assert!(accept(&area.0, EPOCH, seats(1)).is_err());
     assert!(requests(&area.0).is_err() && sweep(&area.0).is_err());
     assert!(reclaim(&area, &seats(1)[0]).is_err());
     assert!(Watch::new(&area.0, Uuid::new_v4()).poll().is_err());
@@ -243,7 +269,7 @@ fn a_request_that_cannot_be_written_is_no_request() {
     let area = Area::new();
     let mut unknown = seats(2);
     unknown[1].holder.created = 0;
-    assert!(accept(&area.0, Uuid::new_v4(), unknown).is_err());
+    assert!(accept(&area.0, EPOCH, unknown).is_err());
     assert_eq!(names(&area.state()), [""; 0]);
 }
 
@@ -295,11 +321,11 @@ fn what_cannot_be_relied_on_is_neither_a_request_nor_none() {
         assert!(sweep(&area.0).is_err());
         let area = Area::new();
         symlink(quit(&elsewhere.0), quit(&area.0)).unwrap();
-        assert!(requests(&area.0).is_err() && accept(&area.0, Uuid::new_v4(), me.clone()).is_err());
+        assert!(requests(&area.0).is_err() && accept(&area.0, EPOCH, me.clone()).is_err());
         let area = Area::new();
         fs::remove_dir(area.state()).unwrap();
         symlink(elsewhere.state(), area.state()).unwrap();
-        assert!(requests(&area.0).is_err() && sweep(&area.0).is_err() && accept(&area.0, Uuid::new_v4(), me).is_err());
+        assert!(requests(&area.0).is_err() && sweep(&area.0).is_err() && accept(&area.0, EPOCH, me).is_err());
         assert_eq!(names(&real), [REQUEST]);
     }
 }
@@ -559,7 +585,7 @@ fn quitting_and_clearing_up_do_not_get_in_each_others_way() {
                 sweep(&area.0).unwrap();
             }
         });
-        let both: Vec<_> = (0..2).map(|_| s.spawn(|| (0..40).map(|_| accept(&area.0, Uuid::new_v4(), targets.clone()).map_err(|e| e.to_string())).collect::<Vec<_>>())).collect();
+        let both: Vec<_> = (0..2).map(|_| s.spawn(|| (0..40).map(|_| accept(&area.0, EPOCH, targets.clone()).map_err(|e| e.to_string())).collect::<Vec<_>>())).collect();
         let answers: Vec<_> = both.into_iter().flat_map(|t| t.join().unwrap()).collect();
         over.store(true, std::sync::atomic::Ordering::Relaxed);
         let first = answers[0].as_ref().unwrap();
