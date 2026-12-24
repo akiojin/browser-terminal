@@ -214,75 +214,13 @@ fn said(e: &io::Error) -> String {
     }
 }
 
-/// Whether anything of the terminal session that `leader` began still runs.
-/// The number is not given out again before that.
+/// Whether anything of its terminal's session still runs.
 #[cfg(unix)]
 fn has_session(leader: ProcessId) -> io::Result<bool> {
-    if created_at(leader.pid).is_some() {
-        return Ok(false);
-    }
-    let session = leader.pid as libc::pid_t;
-    // SAFETY: asks for a number only.
-    let of = |pid: libc::pid_t| unsafe { libc::getsid(pid) };
-    // (One that has ended and that nobody has asked about yet does nothing
-    // any more.)
-    Ok(processes()?
-        .into_iter()
-        .any(|pid| pid > 0 && of(pid) == session && !ended(pid)))
+    crate::pty::family::session_runs(leader.pid as libc::pid_t)
 }
 /// The holder had them in a job that ends with it.
 #[cfg(windows)]
 fn has_session(_: ProcessId) -> io::Result<bool> {
     Ok(false)
-}
-
-#[cfg(target_os = "macos")]
-fn ended(pid: libc::pid_t) -> bool {
-    // SAFETY: plain data, filled in by the call for its size.
-    unsafe {
-        let mut info: libc::proc_bsdshortinfo = std::mem::zeroed();
-        let size = std::mem::size_of_val(&info) as libc::c_int;
-        let got = libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdshortinfo).cast(),
-            size,
-        );
-        got == size && info.pbsi_status == libc::SZOMB
-    }
-}
-#[cfg(all(unix, not(target_os = "macos")))]
-fn ended(pid: libc::pid_t) -> bool {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    // (The name before it can hold anything.)
-    stat.rsplit(')')
-        .next()
-        .is_some_and(|rest| rest.trim_start().starts_with('Z'))
-}
-
-#[cfg(target_os = "macos")]
-fn processes() -> io::Result<Vec<libc::pid_t>> {
-    // SAFETY: without a buffer the call only counts.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // (Some may have been added since.)
-    let mut pids = vec![0 as libc::pid_t; count as usize + 256];
-    let size = std::mem::size_of_val(&pids[..]) as libc::c_int;
-    // SAFETY: a buffer of the size given.
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    if count <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    pids.truncate(count as usize);
-    Ok(pids)
-}
-#[cfg(all(unix, not(target_os = "macos")))]
-fn processes() -> io::Result<Vec<libc::pid_t>> {
-    let all = fs::read_dir("/proc")?.flatten();
-    Ok(all
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .collect())
 }
