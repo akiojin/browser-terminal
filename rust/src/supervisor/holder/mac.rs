@@ -9,7 +9,7 @@ use std::os::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
     fs,
     io::{self, Read},
@@ -135,22 +135,26 @@ impl Listener {
             lent,
         })
     }
-    /// Whether somebody comes before it is time to look.
-    fn somebody(&self) -> bool {
+    /// Whether somebody comes within `waits`.
+    fn somebody(&self, waits: Duration) -> bool {
         let mut poll = libc::pollfd {
             fd: self.place.from.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        let waits = self.looks.as_millis() as libc::c_int;
+        let waits = waits.as_millis() as libc::c_int;
         // SAFETY: one descriptor, open as long as `self` is. (An error is left
         // to the accept that follows.)
         unsafe { libc::poll(&mut poll, 1, waits) != 0 }
     }
     pub fn serve(mut self, mut session: impl FnMut(&mut Link, u32) -> bool) {
+        // (Also where somebody comes all the time.)
+        let mut looked = Instant::now();
         loop {
-            if !self.somebody() {
+            let waits = self.looks.saturating_sub(looked.elapsed());
+            if waits.is_zero() || !self.somebody(waits) {
                 let _ = self.place.stay();
+                looked = Instant::now();
                 continue;
             }
             let Ok((mut link, _)) = self.place.from.accept() else {
@@ -251,9 +255,9 @@ mod tests {
             UnixStream::connect(self.socket()).is_ok()
         }
         fn comes(&self) {
-            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let until = Instant::now() + Duration::from_secs(10);
             while !self.socket().exists() {
-                assert!(std::time::Instant::now() < until, "it does not come back");
+                assert!(Instant::now() < until, "it does not come back");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -265,10 +269,18 @@ mod tests {
             while fs::remove_dir_all(&self.1).is_err() {}
             self.comes();
             assert_eq!(fs::metadata(&self.1).unwrap().mode() & 0o777, 0o700);
-            // Nor is it taken for old.
-            let old = fs::metadata(self.socket()).unwrap().mtime_nsec();
-            std::thread::sleep(SOON * 5);
-            assert_ne!(fs::metadata(self.socket()).unwrap().mtime_nsec(), old);
+            self.gets_younger(|| ());
+        }
+        /// It is not taken for old, while `meanwhile` is done again and again.
+        fn gets_younger(&self, mut meanwhile: impl FnMut()) {
+            let made = || fs::metadata(self.socket()).unwrap().modified().unwrap();
+            let old = made();
+            let until = Instant::now() + Duration::from_secs(10);
+            while made() == old {
+                assert!(Instant::now() < until, "it is not seen to");
+                meanwhile();
+                std::thread::sleep(SOON / 10);
+            }
         }
     }
     impl Drop for Tried {
@@ -329,6 +341,23 @@ mod tests {
         drop(third);
         done.join().unwrap();
         assert!(!tried.1.exists());
+    }
+
+    /// A tab that prints all the time: its host asks again and again.
+    #[test]
+    fn a_place_stays_where_somebody_comes_all_the_time() {
+        let tried = Tried::new();
+        let listener = tried.listener();
+        let over = Arc::new(Mutex::new(false));
+        let ends = over.clone();
+        let done = std::thread::spawn(move || listener.serve(|_, _| *ends.lock().unwrap()));
+        let comes = || drop(connect(tried.0, std::process::id()).unwrap());
+        for _ in 0..3 {
+            tried.gets_younger(comes);
+        }
+        *over.lock().unwrap() = true;
+        comes();
+        done.join().unwrap();
     }
 
     #[test]

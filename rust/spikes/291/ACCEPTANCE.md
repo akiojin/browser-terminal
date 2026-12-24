@@ -29,7 +29,7 @@ GitHub の検査と、実機の上で機械だけで進む。
 
 #### 本人の PC で何が動くか
 
-- **使うアカウント**は、そのログオンでサインイン済みの Claude Code と Codex。`ANTHROPIC_API_KEY`、`OPENAI_API_KEY` などが環境にあれば、始めずに止まる（キーに課金されるため）。
+- **使うアカウント**は、そのログオンでサインイン済みの Claude Code と Codex。`ANTHROPIC`、`CLAUDE`、`OPENAI`、`CODEX` で始まる環境変数が（`CODEX_HOME` のほかに）1 つでもあれば、名前を出して、始めずに止まる（キーに課金されたり、別の接続先や設定で動いたりするため）。**試験の環境だけでなく、bt のタブの中でも**、CLI を始める直前に確かめる。タブのシェルは本人の起動ファイル（`.zshrc`、`$PROFILE` など）を読み、そこで設定した値が勝つからである。`CODEX_HOME` は、試験と同じ値かも見る。キーの値は、どこにも書かない。
 - **利用枠を使う。** 量は測っていない。1 回の試験で 10〜20 回のやり取り、12 回で 100〜250 回ほどと見ている。枠を超えると追加料金になる設定なら、費用が出る。**モデル（`BT_ACCEPT_MODEL`）と回数を持ち主に確かめてから始める。** 途中で失敗したら、次の回へ進まずに止まる。
 - **本人の設定は使わない。** Claude Code は `--safe-mode --setting-sources= --strict-mcp-config` で、フック、MCP、CLAUDE.md、プラグイン、設定にある許可を外す。動かせる道具は Bash だけで、許してあるのは頼まれた 1 つのコマンドだけである（読むだけの一部のコマンドは、Claude Code が自分の判断で聞かずに動かすことがある）。Codex は、**この試験専用の `CODEX_HOME`** で動かし、本人の `~/.codex`（設定、フック、`notify`、MCP、プラグイン、AGENTS.md）を初めから読ませない。その上で同じものを `-c` でも切る。会社などが機械全体に入れた設定は、どちらも外れない。
 - **Codex は、作業フォルダーの中ならどのコマンドも聞かずに動かす**（`--ask-for-approval never --sandbox workspace-write`）。書けるのはそのフォルダーと一時フォルダーだけで（専用の `CODEX_HOME` に、書ける場所を足す設定がないため）、ネットワークは使えない。
@@ -51,19 +51,19 @@ export BT_ACCEPT_OUT=<結果を置くフォルダー>
 export CODEX_HOME=<試験専用の、Codex の置き場>
 ```
 
-3. **Codex だけ、本人が**同じ窓で `codex login` を打ってサインインする。普段の `auth.json` を写さない。代わりにサインインもしない。
-4. 何で始めるかを出す。CLI もモデルも始まらない（Codex は `codex mcp list` だけを動かす）。`CODEX_HOME` に試験に要らない物があるときや、切れていない MCP サーバーがあるときは、ここで失敗する。
+3. **Codex だけ、本人が**同じ窓で `codex login` を打ってサインインする。ChatGPT のアカウントを選び、API キーでは入らない（キーに課金される）。普段の `auth.json` を写さない。代わりにサインインもしない。
+4. 何で始めるかを出し、使い捨ての bt のタブを 1 つ開いて、中の設定が試験と同じかを確かめる。CLI の画面もモデルも始まらない（Codex は `codex mcp list` だけを動かす）。違う設定があれば、名前を出して失敗する。**起動ファイルの中の設定が理由なら、書き換えずに知らせる**（直すかどうかは持ち主が決める）。`CODEX_HOME` に試験に要らない物があるときや、切れていない MCP サーバーがあるときは、ここで失敗する。
 
 ```sh
 cargo test --locked --features supervisor-lab --test update_e2e what_a_real_cli -- --ignored --nocapture
 ```
 
-5. `BT_ACCEPT_DIR` に移り、**4 で出た `command` の行をそのまま打って**開く。フォルダーを信頼するかの質問に**本人が**答える。`/hooks` と `/mcp` を見て、何も入っていないことを確かめ、何も頼まずに閉じる。Codex の指定は公開の説明から書いたもので、まだ実物で見ていない。1 つでも入っていれば、始めずに知らせる。
+5. `BT_ACCEPT_DIR` に移り、**4 で出た `command` の行をそのまま打って**（プログラムの場所から始まる。同じ名前の alias を通らないため）開く。フォルダーを信頼するかの質問に**本人が**答える。`/hooks` と `/mcp` を見て、何も入っていないことを確かめ、何も頼まずに閉じる。Codex の指定は公開の説明から書いたもので、まだ実物で見ていない。1 つでも入っていれば、始めずに知らせる。
 
 #### 動かす
 
 ```sh
-cargo test --locked --features supervisor-lab --test update_e2e a_real_cli -- --ignored --nocapture
+cargo test --locked --features supervisor-lab --test update_e2e a_real_cli_goes -- --ignored --nocapture
 ```
 
 PowerShell では `$env:BT_ACCEPT_CLI = 'claude'` のように書く。Windows は、出力先を C: の短いパスにする。
@@ -75,7 +75,7 @@ PowerShell では `$env:BT_ACCEPT_CLI = 'claude'` のように書く。Windows �
 #### 終わったあとの片付け
 
 1. 続いている物がないこと：`BT_ACCEPT_OUT` に `running` がない。
-2. Codex：同じ窓で**本人が** `codex logout` を打ってから、専用の `CODEX_HOME` のフォルダーを消す。サインインの情報が入っているので、残したり、ほかへ写したりしない。先に `echo $CODEX_HOME`（PowerShell は `$env:CODEX_HOME`）で、普段の `~/.codex` でないことを見る。`codex logout` がほかの所のサインインに影響するかは、公開の説明では分からない。気になるときは、フォルダーを消すだけでよい。
+2. Codex：同じ窓で**本人が** `codex logout` を打ってから、専用の `CODEX_HOME` のフォルダーを消す。サインインの情報が入っているので、残したり、ほかへ写したりしない。先に `echo $CODEX_HOME`（PowerShell は `$env:CODEX_HOME`）で、普段の `~/.codex` でないことを見る。`codex logout` がほかの所のサインインに影響するかは、公開の説明では分からない。気になるときは、フォルダーを消すだけでよい。ただし、設定によってはサインインの情報が OS の鍵の保管場所に入り、フォルダーを消しても残る。
 3. `BT_ACCEPT_DIR` のフォルダーを消す。Claude Code には、そこを信頼した記録と会話の記録が残る。
 
 まだ自動で見ないもの：

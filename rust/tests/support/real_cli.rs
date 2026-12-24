@@ -4,15 +4,17 @@
 //!
 //! `BT_ACCEPT_CLI`: `claude`, `codex`, or `stand-in` to try the test itself,
 //! which counts for nothing. `BT_ACCEPT_MODEL`: the model, which settles what a
-//! run costs. `BT_ACCEPT_DIR`: the folder the CLI works in, for this test only;
-//! it asks whether that is trusted, so open it there once before.
+//! run costs. `BT_ACCEPT_DIR`: the folder the CLI works in, for this test only,
+//! which the CLI trusts already (how: `spikes/291/ACCEPTANCE.md`, and not by
+//! opening it plainly).
 //! `BT_ACCEPT_OUT`: where the results and pictures go. `BT_ACCEPT_RUNS`: of each
 //! kind (3). `BT_ACCEPT_WAY`: only `handover` or only `lost`.
 //! For Codex `CODEX_HOME` has to be a folder for this test only, too.
 //! `BT_ACCEPT_PAGE=0`: without a browser, and `BT_ACCEPT_COMMAND`: something
 //! else in place of the CLI. Neither counts.
 //!
-//! [`what_a_real_cli_is_started_with`] shows that and asks no model.
+//! [`what_a_real_cli_is_started_with`] shows that, looks whether a tab has the
+//! same settings as this test, and asks no model.
 use super::*;
 
 const KEEP: (&str, &str) = ("BT_DEBUG_KEEP_TERMINALS", "1");
@@ -34,6 +36,15 @@ fn ask_cli(line: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&done.stdout).trim().to_owned())
 }
 
+/// The program itself: an alias or a function of that name, from the startup
+/// files that a tab's shell reads, is not asked.
+fn program(cli: &str) -> String {
+    let line = if cfg!(windows) { format!("(Get-Command {cli} -CommandType ExternalScript,Application -ErrorAction Stop)[0].Source") } else { format!("command -v {cli}") };
+    let path = ask_cli(&line).unwrap_or_else(|| panic!("{cli} is not there"));
+    assert!(Path::new(&path).is_absolute() && !path.contains(['\'', '\n']), "{cli} is {path:?}: start this from where it is a program");
+    if cfg!(windows) { format!("& '{path}'") } else { format!("'{path}'") }
+}
+
 /// How the CLI is started: signed in as its user is, and without what that
 /// user has it do besides (hooks, notifications, servers of tools, standing
 /// instructions), which could write somewhere else.
@@ -50,13 +61,14 @@ fn command(cli: &str) -> String {
         // The one command it is asked to run goes without a question. Of the
         // user's own settings, permissions included, none is read.
         "claude" => format!(
-            r#"claude --safe-mode --setting-sources= --strict-mcp-config --permission-mode manual --tools Bash --allowedTools "Bash(node step.cjs:*)" --model '{}'"#,
+            r#"{} --safe-mode --setting-sources= --strict-mcp-config --permission-mode manual --tools Bash --allowedTools "Bash(node step.cjs:*)" --model '{}'"#,
+            program(cli),
             model()
         ),
         // Any command goes without a question, but writes only in the folder,
         // and has no network.
         "codex" => {
-            let mut all = format!("codex --ask-for-approval never --sandbox workspace-write --model '{}'", model());
+            let mut all = format!("{} --ask-for-approval never --sandbox workspace-write --model '{}'", program(cli), model());
             let off = [
                 "notify=[]", "features.hooks=false", "features.apps=false", "features.remote_plugin=false",
                 "features.memories=false", "features.multi_agent=false", "web_search=disabled",
@@ -75,7 +87,7 @@ fn command(cli: &str) -> String {
 
 /// The servers of tools that Codex would start with `set`.
 fn servers(set: &str) -> Vec<String> {
-    let listed = ask_cli(&format!("codex {set} mcp list --json")).expect("codex mcp list --json does not work here");
+    let listed = ask_cli(&format!("{} {set} mcp list --json", program("codex"))).expect("codex mcp list --json does not work here");
     let listed: Value = serde_json::from_str(&listed).expect("codex mcp list --json says something else than expected");
     let on = listed.as_array().expect("a list").iter().filter(|one| one["enabled"] != false);
     let names: Vec<String> = on.map(|one| one["name"].as_str().expect("a name").to_owned()).collect();
@@ -94,9 +106,59 @@ fn ready_for(cli: &str) {
         let home = setting("CODEX_HOME").expect("CODEX_HOME: a folder for this test only, so that nothing of your own Codex runs");
         assert_eq!(not_for_a_test(Path::new(&home)), Vec::<String>::new(), "CODEX_HOME is not for this test only");
     }
-    for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"] {
-        assert!(setting(key).is_none(), "{key} is set: the runs would be charged to that key");
+    let said = Command::new("node").arg(spike("tab.cjs")).output().expect("node");
+    let here: Value = serde_json::from_slice(&said.stdout).expect("what tab.cjs says");
+    let none: [&str; 0] = [];
+    assert_eq!(strange(cli, &here), none, "set where this test runs: take it away, or start from a terminal window of its own");
+}
+
+fn spike(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/291").join(name)
+}
+
+/// What would lead `cli` elsewhere, of what `tab.cjs` says: a key that is
+/// charged, another service, another folder with settings. None may be set.
+fn strange(cli: &str, said: &Value) -> Vec<String> {
+    let names = said["names"].as_array().expect("names").iter();
+    let mut found: Vec<String> = names.map(|name| name.as_str().expect("a name").to_owned()).collect();
+    if cli == "codex" && said["codex_home"].as_str() != setting("CODEX_HOME").as_deref() {
+        found.push("CODEX_HOME, which is another".into());
     }
+    found
+}
+
+/// A tab has what this test has: its shell has read the startup files of its
+/// user, and what they set wins. Asked in the tab itself, before a CLI starts.
+fn same_in_the_tab(cli: &str, work: &Path, enter: impl FnOnce(&str)) {
+    enter("node tab.cjs tab");
+    let read = || serde_json::from_slice::<Value>(&fs::read(work.join("tab")).ok()?).ok();
+    wait_for("what is set in the tab", Duration::from_secs(60), || read().is_some());
+    if cli != "stand-in" {
+        let none: [&str; 0] = [];
+        assert_eq!(strange(cli, &read().unwrap()), none, "set in the tab, by the startup files of its shell: nothing was started");
+    }
+}
+
+#[test]
+fn a_tab_with_other_settings_is_refused() {
+    let home = setting("CODEX_HOME");
+    let none: [&str; 0] = [];
+    assert_eq!(strange("codex", &json!({"names": [], "codex_home": home})), none);
+    let other = json!({"names": ["OPENAI_API_KEY"], "codex_home": "/somewhere/else"});
+    assert_eq!(strange("codex", &other), ["OPENAI_API_KEY", "CODEX_HOME, which is another"]);
+    assert_eq!(strange("claude", &other), ["OPENAI_API_KEY"]);
+    // What is said of a key is its name.
+    let asked = |set: &[(&str, &str)]| {
+        let mut ask = Command::new("node");
+        ask.arg(spike("tab.cjs")).env_clear().envs(std::env::vars().filter(|(name, _)| {
+            let name = name.to_uppercase();
+            !["ANTHROPIC", "CLAUDE", "OPENAI", "CODEX"].iter().any(|of| name.starts_with(of))
+        }));
+        String::from_utf8(ask.envs(set.iter().copied()).output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(asked(&[]).trim(), r#"{"names":[],"codex_home":null}"#);
+    let said = asked(&[("OPENAI_API_KEY", "a-secret"), ("ANTHROPIC_BASE_URL", "http://x"), ("CODEX_HOME", "/h")]);
+    assert_eq!(said.trim(), r#"{"names":["ANTHROPIC_BASE_URL","OPENAI_API_KEY"],"codex_home":"/h"}"#);
 }
 
 /// What makes `home` more than a place to be signed in and to trust a folder:
@@ -152,7 +214,7 @@ fn about(cli: &str) -> Value {
     json!({
         "commit": git("rev-parse HEAD"), "changed": git("status --porcelain").is_none_or(|said| !said.is_empty()),
         "bt": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "os_build": ask_cli(system),
-        "cli_version": (cli != "stand-in").then(|| ask_cli(&format!("{cli} --version"))),
+        "cli_version": (cli != "stand-in").then(|| ask_cli(&format!("{} --version", program(cli)))),
         "started_from": "the console entry, by the test",
         "command": command(cli),
     })
@@ -404,7 +466,7 @@ fn end_what_a_broken_run_left(note: &Path) {
 
 /// The folder is this test's own: whatever else is in it stays, and stops it.
 fn take_folder(work: &Path) {
-    const OWN: [&str; 8] = [".bt-acceptance", "step.cjs", "stand-in.cjs", "log", "nonce", "stop", "watch", "seen"];
+    const OWN: [&str; 11] = [".bt-acceptance", "step.cjs", "stand-in.cjs", "tab.cjs", "log", "nonce", "stop", "watch", "seen", "tab", "tab.new"];
     fs::create_dir_all(work).unwrap();
     let names = fs::read_dir(work).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned());
     // (A CLI has a folder of its own there.)
@@ -413,8 +475,11 @@ fn take_folder(work: &Path) {
     let strange = if taken { other } else { OWN[1..].iter().map(|n| n.to_string()).filter(|n| work.join(n).exists()).chain(other).collect() };
     assert!(strange.is_empty(), "{} is not this test's own: {strange:?}", work.display());
     fs::write(work.join(OWN[0]), "for rust/tests/support/real_cli.rs only\n").unwrap();
-    for name in ["log", "nonce", "stop", "watch", "seen"] {
+    for name in ["log", "nonce", "stop", "watch", "seen", "tab", "tab.new"] {
         let _ = fs::remove_file(work.join(name));
+    }
+    for name in ["step.cjs", "stand-in.cjs", "tab.cjs"] {
+        fs::copy(spike(name), work.join(name)).unwrap();
     }
 }
 
@@ -434,10 +499,6 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
     take_folder(&work);
     let note = out.join("running");
     note_what_runs(&note, &world, None);
-    let spike = Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/291");
-    for name in ["step.cjs", "stand-in.cjs"] {
-        fs::copy(spike.join(name), work.join(name)).unwrap();
-    }
     fs::write(work.join("nonce"), number()).unwrap();
     let pictures = out.join(format!("{cli}-{way}-{n}"));
     fs::create_dir_all(&pictures).unwrap();
@@ -458,6 +519,9 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
     }
     t.wait_quiet();
     t.enter(&format!("cd '{}'", t.work.display()));
+    let work = t.work.clone();
+    same_in_the_tab(cli, &work, |line| t.enter(line));
+    t.wait_quiet();
     t.enter(&command(cli));
     t.wait_quiet();
     // What is there before it is asked anything is the CLI; what comes after
@@ -640,10 +704,15 @@ fn counts(cli: &str) -> bool {
     cli != "stand-in" && with_page() && setting("BT_ACCEPT_COMMAND").is_none()
 }
 
-/// What `BT_ACCEPT_CLI` would be started with. No model is asked.
+/// Both tests by hand use the same folder: one after the other.
+static FOLDER: Mutex<()> = Mutex::new(());
+
+/// What `BT_ACCEPT_CLI` would be started with, and whether a tab has the same
+/// settings. No CLI is opened and no model is asked.
 #[test]
 #[ignore = "by hand, before a real CLI runs (BT-008 FR-20)"]
 fn what_a_real_cli_is_started_with() {
+    let _one = FOLDER.lock();
     let cli = setting("BT_ACCEPT_CLI").expect("BT_ACCEPT_CLI: claude, codex or stand-in");
     ready_for(&cli);
     eprintln!("BT291_CLI {}", about(&cli));
@@ -651,11 +720,23 @@ fn what_a_real_cli_is_started_with() {
         let (_, set) = command(&cli).split_once(" -c ").map(|(a, b)| (a.to_owned(), format!("-c {b}"))).unwrap();
         assert_eq!(servers(&set), Vec::<String>::new(), "still switched on");
     }
+    let world = World::with_shell(None);
+    let work = setting("BT_ACCEPT_DIR").map_or(world.root.join("work"), PathBuf::from);
+    take_folder(&work);
+    let _host = world.start_host(&[]);
+    world.wait_serving(OLD);
+    let tab = world.create_session("settings");
+    let enter = |line: &str| assert_eq!(world.exec_line(&tab, line).status, 200);
+    enter(&format!("cd '{}'", work.display()));
+    same_in_the_tab(&cli, &work, enter);
+    let _ = world.request("DELETE", &format!("/sessions/{tab}"), None);
+    eprintln!("a tab has the same settings");
 }
 
 #[test]
 #[ignore = "by hand, with a real CLI (BT-008 FR-20)"]
 fn a_real_cli_goes_on_without_its_host() {
+    let _one = FOLDER.lock();
     let cli = setting("BT_ACCEPT_CLI").expect("BT_ACCEPT_CLI: claude, codex or stand-in");
     ready_for(&cli);
     let runs = setting("BT_ACCEPT_RUNS").map_or(3, |n| n.parse().unwrap());
