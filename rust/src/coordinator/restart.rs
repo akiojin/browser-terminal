@@ -159,7 +159,9 @@ impl Core {
         key: Option<&str>,
         live: bool,
     ) -> Result<Plan, Error> {
-        if !self.accepts_work() {
+        // (Not whether anybody is served: a restart that was accepted goes on
+        // to its new shell.)
+        if !self.guard.accepts_work() {
             return Err(Error::Unavailable);
         }
         let id = body["session"].as_str().ok_or(Error::Invalid)?;

@@ -936,13 +936,15 @@ fn what_comes_while_the_server_is_stopping_counts() {
     #[cfg(unix)]
     {
         let slow = asks(&product);
+        let before = product.log().len();
         product.pick("stop");
-        product.wait("the port is still served", RECLAIM, || {
-            TcpStream::connect(("127.0.0.1", product.port)).is_err()
-        });
+        // (The picks are read every few hundred milliseconds.)
+        thread::sleep(Duration::from_secs(2));
+        assert!(!product.log()[before..].contains("the tray stays"), "it has stopped already");
         let child = product.child.as_ref().unwrap().id();
         signal(ProcessId { pid: child, created: created_at(child).unwrap() }, "-TERM");
-        assert_eq!(product.ended().0, 0, "{}", product.log());
+        let (code, took) = product.ended();
+        assert!(code == 0 && took < Duration::from_secs(5), "{code} after {took:?}\n{}", product.log());
         drop(slow);
         product.nothing_is_left(std::slice::from_ref(&tab));
         product.start("");
@@ -951,7 +953,8 @@ fn what_comes_while_the_server_is_stopping_counts() {
     product.finish();
 }
 
-/// Where no terminal went on, a start takes all of the config.
+/// Where no terminal went on, a start takes all of the config, also whether
+/// the sessions are saved.
 #[test]
 fn a_start_without_terminals_is_a_start_like_any_other() {
     let mut product = Product::new("");

@@ -2938,8 +2938,9 @@ impl Core {
         if !self.backend.keeps() {
             return None;
         }
-        // (Of one that is held it is not known that it has ended.)
-        let runs = self.sessions.iter().filter(|s| s.alive || s.held.is_some());
+        // (Of one that is held it is not known that it has ended.
+        // One between two shells gets its new one.)
+        let runs = self.sessions.iter().filter(|s| s.alive || s.held.is_some() || s.restarting);
         Some(if self.restore_executed { Running::Tabs(runs.count()) } else { Running::Unknown })
     }
 

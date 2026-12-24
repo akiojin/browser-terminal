@@ -732,8 +732,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     if let Some(never) = kept.take_if(|kept| !kept.restored) {
         never.coordinator.abandon().await;
     }
-    // Nothing went on: this is a start like any other, with all of the config.
-    if let Some(none) = kept.take_if(|kept| *kept.coordinator.running().borrow() == Some(Running::Tabs(0))) {
+    // Whether the sessions are saved is settled anew only where nothing went
+    // on: that is a start like any other.
+    if let Some(none) = kept.take_if(|kept| {
+        kept.persist != cfg.persist_sessions && *kept.coordinator.running().borrow() == Some(Running::Tabs(0))
+    }) {
         none.quit().await;
     }
     if let Some(kept) = kept.as_ref().filter(|kept| kept.persist != cfg.persist_sessions) {

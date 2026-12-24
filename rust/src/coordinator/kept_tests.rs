@@ -1269,6 +1269,12 @@ fn the_terminals_that_go_on_are_counted() {
     assert_eq!(rig.core.running(), Some(Running::Tabs(2)));
     rig.emit(0, PtyEvent::Exited);
     assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+    // Between two shells.
+    let left = rig.core.sessions.last_mut().unwrap();
+    (left.alive, left.restarting) = (false, true);
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+    let left = rig.core.sessions.last_mut().unwrap();
+    (left.alive, left.restarting) = (true, false);
     save(&mut rig, &p);
     let rig = after(&p, rig, |_| LeftNow::Unsure("nobody answers".into()));
     assert!(matches!(rig.core.running(), Some(Running::Tabs(1..))), "{:?}", rig.core.running());

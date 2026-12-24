@@ -633,3 +633,25 @@ fn in_flight_cast_cannot_cross_a_same_assignment_restart() {
         assert_eq!(r.ops(i, 1), [PtyOp::Write(b"cast".to_vec())]);
     }
 }
+
+/// BT-005 FR-19 (Issue #400): the server stops between the two shells. The
+/// tab gets its new one all the same, and counts meanwhile.
+#[test]
+fn a_restart_that_was_accepted_goes_on_while_the_server_is_stopped() {
+    let p = Persisted::new();
+    let mut r = setup(&p, true);
+    std::fs::create_dir(p.dir.join("project")).unwrap();
+    let id = r.attach_new().session();
+    let mut answer = restart(&mut r, &id, None, "saved");
+    p.disk.flush();
+    r.pump();
+    assert_eq!(r.ops(0, 1), [PtyOp::Kill]);
+    assert_eq!(r.core.stop_serving(), Some(true));
+    // One that is asked for only now is refused.
+    let (reply, mut late) = oneshot::channel();
+    r.core.begin_restart(json!({"session": id}), None, reply);
+    assert!(late.try_recv().unwrap().is_err());
+    r.emit(0, PtyEvent::Exited);
+    assert!(answer.try_recv().unwrap().is_ok());
+    assert!(r.core.sessions[0].alive && !r.core.sessions[0].restarting);
+}

@@ -148,6 +148,23 @@ impl UpdateHost {
         self.notice.subscribe()
     }
 
+    /// Say that `version` is applied after `length`. Which announcement it is;
+    /// `None`: the server stops, and nothing is announced.
+    fn announce(&self, coordinator: &Coordinator, version: &str, length: Duration) -> Option<u64> {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seconds = length.as_secs_f64().ceil() as u64;
+        // (All of it before whoever takes it back can.)
+        let mut announced = self.announced.lock().unwrap();
+        if self.stops() {
+            return None;
+        }
+        *announced = Some(Announced { serial, version: version.to_string(), due: Instant::now() + length });
+        self.notice.send_replace(Some(Notice { version: version.to_string(), seconds }));
+        coordinator.tell_pages(notice_msg(version, seconds));
+        Some(serial)
+    }
+
     /// Take the announcement back, if there is one. Returns its version.
     fn withdraw(&self, coordinator: &Coordinator) -> Option<String> {
         let announced = self.announced.lock().unwrap().take()?;
@@ -352,16 +369,9 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
             if !busy.is_empty() {
                 let length = notice_length();
                 let seconds = length.as_secs_f64().ceil() as u64;
-                static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut announced = host.announced.lock().unwrap();
-                if host.stops() {
+                let Some(serial) = host.announce(coordinator, &version, length) else {
                     return (503, json!({ "state": "error", "error": STOPPING }));
-                }
-                *announced = Some(Announced { serial, version: version.clone(), due: Instant::now() + length });
-                drop(announced);
-                host.notice.send_replace(Some(Notice { version: version.clone(), seconds }));
-                coordinator.tell_pages(notice_msg(&version, seconds));
+                };
                 tokio::spawn(apply_when_due(host.clone(), coordinator.clone(), serial));
                 return (200, json!({ "state": "announced", "version": version, "seconds": seconds, "busy": busy }));
             }
@@ -551,12 +561,11 @@ mod tests {
         let host = UpdateHost::new(dir.clone(), Slot::A, true, None, handover);
         let coordinator = coordinator(&dir);
         let mut notice = host.notice();
-        let announce = || {
-            *host.announced.lock().unwrap() = Some(Announced { serial: 1, version: "9.9.9".into(), due: Instant::now() });
-            host.notice.send_replace(Some(Notice { version: "9.9.9".into(), seconds: 30 }));
-        };
-        announce();
+        assert!(host.announce(&coordinator, "9.9.9", NOTICE).is_some());
+        assert_eq!(notice.borrow_and_update().as_ref().unwrap().seconds, 30);
         host.stopping(&coordinator, true);
+        // (One that was being prepared at the stop.)
+        assert_eq!(host.announce(&coordinator, "9.9.9", NOTICE), None);
         assert!(host.announced.lock().unwrap().is_none());
         assert_eq!(*notice.borrow_and_update(), None);
         let staged = || Staged { slot: Slot::B, path: dir.join("new"), size: 1, sha256: String::new(), selection: Selection::new(Slot::A, None).unwrap() };
