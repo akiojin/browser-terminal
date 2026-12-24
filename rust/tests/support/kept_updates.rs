@@ -415,6 +415,67 @@ fn not_read_yet(point: &str, change: impl Fn(&Kept, &Host, bool)) {
     }
 }
 
+/// A program that prints `<1>`, `<2>` and so on until it is told to stop, so
+/// that how fast a machine starts programs (each of its turns starts one, which
+/// a busy Mac does slowly) decides nothing.
+#[cfg(unix)]
+struct Counts<'a> {
+    world: &'a World,
+    id: &'a str,
+    enough: PathBuf,
+}
+#[cfg(unix)]
+impl<'a> Counts<'a> {
+    fn start(world: &'a World, id: &'a str) -> Self {
+        let enough = world.root.join("enough");
+        let count = format!(
+            "n=0; while [ ! -e '{}' ]; do n=$((n+1)); echo \"<$n>\"; sleep 0.003; done; echo \"all $n.\"",
+            enough.display()
+        );
+        assert_eq!(world.exec_line(id, &count).status, 200);
+        let counts = Self { world, id, enough };
+        counts.wait_past(100);
+        counts
+    }
+    fn wait_past(&self, n: u32) {
+        wait_for(&format!("number {n}"), Duration::from_secs(30), || {
+            self.world.transcript(self.id).contains(&format!("<{n}>"))
+        });
+    }
+    /// How far it is.
+    fn now(&self) -> u32 {
+        *numbers(&self.world.transcript(self.id)).last().unwrap()
+    }
+    /// It printed on up to here, goes on, and ends when it is told to: every
+    /// number is there, once and in its order.
+    fn finish(self, host: &Host) -> String {
+        self.wait_past(self.now() + 100);
+        fs::write(&self.enough, []).unwrap();
+        let mut last = None;
+        wait_for("the rest", Duration::from_secs(30), || {
+            let text = self.world.transcript(self.id);
+            last = text
+                .split("all ")
+                .find_map(|t| t.split_once('.')?.0.parse().ok());
+            last.is_some()
+        });
+        let text = self.world.transcript(self.id);
+        let said = numbers(&text);
+        assert!(
+            said.iter().copied().eq(1..=last.unwrap()),
+            "{last:?} {said:?}\n{}",
+            host.output()
+        );
+        text
+    }
+}
+#[cfg(unix)]
+fn numbers(text: &str) -> Vec<u32> {
+    text.split('<')
+        .filter_map(|t| t.split_once('>')?.0.parse().ok())
+        .collect()
+}
+
 /// What a program prints while nobody serves is there afterwards, once and in
 /// its order; saved or not.
 #[cfg(unix)]
@@ -432,33 +493,12 @@ fn a_program_prints_on_while_an_update_is_applied() {
         let host = world.start_host(&[KEEP]);
         world.wait_serving(OLD);
         let id = world.create_session("build");
-        let count = "i=0; while [ $i -lt 4000 ]; do i=$((i+1)); echo \"<$i>\"; sleep 0.003; done";
-        assert_eq!(world.exec_line(&id, count).status, 200);
-        wait_for("output", Duration::from_secs(20), || {
-            world.transcript(&id).contains("<100>")
-        });
+        let counts = Counts::start(world, &id);
         world.releases.publish("0.5.1", Wrong::Nothing);
         let (code, answer) = world.apply();
         assert_eq!(code, 202, "{answer}");
         world.wait_serving("0.5.1");
-        let so_far = world.transcript(&id);
-        assert!(
-            !so_far.contains("<4000>"),
-            "it was over too early to say anything"
-        );
-        wait_for("the rest", Duration::from_secs(60), || {
-            world.transcript(&id).contains("<4000>")
-        });
-        let text = world.transcript(&id);
-        let said = text
-            .split('<')
-            .filter_map(|t| t.split('>').next()?.parse().ok());
-        let said: Vec<u32> = said.collect();
-        assert!(
-            said.iter().copied().eq(1..=4000),
-            "{said:?}\n{}",
-            host.output()
-        );
+        let text = counts.finish(&host);
         assert!(!text.contains("restored"));
         kept.close();
     }
