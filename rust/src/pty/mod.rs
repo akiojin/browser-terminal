@@ -195,6 +195,11 @@ pub trait PtyBackend: Send + Sync {
         let _ = (id, from, sink);
         Err(io::Error::other("nothing was left"))
     }
+    /// Whether the programs can go on without a server: the end of the serving
+    /// need not be theirs (BT-005 FR-19).
+    fn keeps(&self) -> bool {
+        false
+    }
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
     /// Returned: what went wrong, for the record.

@@ -16,14 +16,14 @@ use super::{desktop, Icon};
 use crate::{applog, bundle};
 use crate::autostart::{self, Place};
 use crate::config::{self, Config};
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Coordinator, Running};
 use crate::diagnostics;
 use crate::update::manifest::Channel;
 use crate::update::resident::{self, UpdateHost};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// The server, while it serves.
 pub struct Serving {
@@ -62,6 +62,9 @@ pub struct Service {
     /// the submenu for developers, a line each, whenever the menu is sent
     /// a state; an empty file while the submenu is not in the menu.
     developer_shown: Option<PathBuf>,
+    /// DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_SERVER=<file>`): the titles of Start
+    /// and Quit, a line each, whenever the menu is sent a state.
+    server_shown: Option<PathBuf>,
 }
 
 impl Service {
@@ -76,6 +79,7 @@ impl Service {
             rc: false,
             version: crate::update::build::version().to_string(),
             update: Update::Unavailable,
+            running: None,
             diagnostics: None,
         };
         let (opened, menu_opened) = std::sync::mpsc::channel();
@@ -84,6 +88,7 @@ impl Service {
         }
         let shown = std::env::var_os("BT_DEBUG_TRAY_SHOWN").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
         let developer_shown = std::env::var_os("BT_DEBUG_TRAY_DEVELOPER").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
+        let server_shown = std::env::var_os("BT_DEBUG_TRAY_SERVER").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
         let service = Arc::new(Service {
             cfg_path,
             install,
@@ -96,6 +101,7 @@ impl Service {
             measure: Default::default(),
             shown,
             developer_shown,
+            server_shown,
         });
         // The icon says "the menu opens" on its own thread, in the middle
         // of the click; what follows from it is done here, on a thread
@@ -141,6 +147,23 @@ impl Service {
         if let Some(file) = &self.developer_shown {
             let items = if model::shows_developer(&state) { model::developer_items(&state) } else { Vec::new() };
             let _ = std::fs::write(file, items.iter().map(|item| format!("{}\n", item.title)).collect::<String>());
+        }
+        if let Some(file) = &self.server_shown {
+            let items = model::items(&state).into_iter().filter(|item| matches!(item.id, ItemId::Start | ItemId::Quit));
+            let _ = std::fs::write(file, items.map(|item| format!("{}\n", item.title)).collect::<String>());
+        }
+    }
+
+    /// Keep saying how many terminals go on without the server.
+    pub async fn follow_running(&self, mut running: watch::Receiver<Option<Running>>) -> std::convert::Infallible {
+        loop {
+            let now = *running.borrow_and_update();
+            if self.state().running != now {
+                self.change(|state| state.running = now);
+            }
+            if running.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 

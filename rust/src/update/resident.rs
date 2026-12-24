@@ -68,6 +68,8 @@ pub struct UpdateHost {
     announced: Mutex<Option<Announced>>,
     /// What [`UpdateHost::notice`] hands out.
     notice: tokio::sync::watch::Sender<Option<Notice>>,
+    /// The server stops and its sessions go on: nothing is applied to them.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 /// An update that is announced: applied when the notice is over, unless
@@ -121,6 +123,17 @@ impl UpdateHost {
             channel: Mutex::new(None),
             announced: Mutex::new(None),
             notice: tokio::sync::watch::channel(None).0,
+            stopping: Default::default(),
+        }
+    }
+
+    /// The server is about to stop, and its sessions go on (BT-005 FR-19):
+    /// what is announced is taken back, and what is being prepared is not
+    /// applied. `false`: it does not stop after all.
+    pub fn stopping(&self, coordinator: &Coordinator, stops: bool) {
+        self.stopping.store(stops, std::sync::atomic::Ordering::SeqCst);
+        if let Some(version) = stops.then(|| self.withdraw(coordinator)).flatten() {
+            crate::log_info!("update: v{version} was announced and is not applied: the server stops");
         }
     }
 
@@ -461,6 +474,12 @@ async fn go(host: &UpdateHost, coordinator: &Coordinator, version: &str, staged:
         })
     };
 
+    // (Nothing is waited for between this and the question: one that comes
+    // after the stop is refused there.)
+    if host.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = close_run(UpdateOutcome::Skipped, "the server was stopped").await;
+        return Ok((503, json!({ "state": "error", "error": "the server is stopping" })));
+    }
     match coordinator.update_proceed(token).await {
         HandoverStep::Reconfirm(fresh) => {
             let _ = close_run(UpdateOutcome::Skipped, "the sessions changed while the confirmation was shown").await;

@@ -297,6 +297,10 @@ impl PtyBackend for Backend {
         Ok(Box::new(Kept { seat, typing: None }))
     }
 
+    fn keeps(&self) -> bool {
+        true
+    }
+
     fn quit(&self) -> bool {
         // (A trial has no data directory.)
         let Some(area) = self.writer.area() else {

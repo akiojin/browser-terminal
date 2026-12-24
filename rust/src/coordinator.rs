@@ -55,7 +55,7 @@ mod kept;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Appended to the stream when the shell exits.
 pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
@@ -747,7 +747,24 @@ pub enum Command {
     /// The old host is about to give up its port: every attached page is
     /// told that this is an update, and its connection is closed.
     UpdateDisconnect { reply: oneshot::Sender<()> },
+    /// Nobody is served any more, and the terminals go on. Answers whether
+    /// the restore was executed; `None`: an update is being applied, and
+    /// nothing has changed.
+    StopServing { reply: oneshot::Sender<Option<bool>> },
+    /// After that: with the config as it is now.
+    ServeAgain { cfg: Box<CoreConfig>, reply: oneshot::Sender<()> },
+    /// The actor ends, and touches no terminal.
+    Abandon { reply: oneshot::Sender<()> },
     Shutdown { reply: oneshot::Sender<()> },
+}
+
+/// How many terminals go on without the server, and end with Quit (BT-005
+/// FR-19, FR-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Running {
+    Tabs(usize),
+    /// Nobody has looked: the restore is not executed.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -1206,6 +1223,8 @@ pub struct Core {
     /// saved: a save before the restore would replace the stored sessions
     /// with whatever exists so far (BT-003 FR-20).
     restore_executed: bool,
+    /// Between [`Command::StopServing`] and [`Command::ServeAgain`].
+    stopped: bool,
     /// PTYs that a holder keeps, of tabs that are gone: the next save takes
     /// them along.
     over: Vec<split::Link>,
@@ -1263,6 +1282,7 @@ impl Core {
             next_client: 0,
             id_source: Box::new(random_session_id),
             restore_executed: false,
+            stopped: false,
             over: Vec::new(),
             persist_due: None,
             saves_blocked: false,
@@ -1314,6 +1334,11 @@ impl Core {
     /// shells follow from it, one event at a time.
     fn update_proceed(&mut self, token: Option<&Token>, reply: oneshot::Sender<HandoverStep>) {
         if self.restart.is_some() {
+            let _ = reply.send(HandoverStep::AlreadyUnderWay);
+            return;
+        }
+        // (There is nobody who could hand over.)
+        if self.stopped {
             let _ = reply.send(HandoverStep::AlreadyUnderWay);
             return;
         }
@@ -2141,6 +2166,11 @@ impl Core {
             let _ = client.send(Outbound::Text(json(&ErrorMsg { kind: "error", code, message })));
             let _ = client.send(Outbound::Close);
         };
+        if self.stopped {
+            // Let in just before the end of the serving. The page tries again.
+            let _ = client.send(Outbound::Close);
+            return None;
+        }
         if !self.guard.accepts_work() && matches!(target, AttachTarget::New { .. }) {
             // Not a failure of the session: the page tries again when the
             // update is through.
@@ -2903,6 +2933,42 @@ impl Core {
         }
     }
 
+    /// `None`: they end with the server.
+    fn running(&self) -> Option<Running> {
+        if !self.backend.keeps() {
+            return None;
+        }
+        // (Of one that is held it is not known that it has ended.)
+        let runs = self.sessions.iter().filter(|s| s.alive || s.held.is_some());
+        Some(if self.restore_executed { Running::Tabs(runs.count()) } else { Running::Unknown })
+    }
+
+    /// The tabs stay as they are, and what their programs say is taken and
+    /// saved as before (BT-005 FR-19). Only the pages go.
+    fn stop_serving(&mut self) -> Option<bool> {
+        if !self.guard.accepts_work() {
+            return None;
+        }
+        self.stopped = true;
+        for session in &mut self.sessions {
+            session.broadcast(&Outbound::Close);
+            session.clients.clear();
+            session.away.clear();
+        }
+        self.audit("server", "server", "server stopped: its terminals go on");
+        self.persist_now();
+        Some(self.restore_executed)
+    }
+
+    fn serve_again(&mut self, cfg: CoreConfig) {
+        // (Whether the sessions are saved, and where, is settled when they
+        // are taken up.)
+        self.cfg = CoreConfig { store: self.cfg.store.take(), ..cfg };
+        self.stopped = false;
+        self.reload_catalog();
+        self.audit("server", "server", "server started again: its terminals went on");
+    }
+
     /// What became of the save that was just made. Waits for it.
     fn final_save_outcome(&self) -> Save {
         let Some(target) = self.cfg.store.as_ref().filter(|_| self.restore_executed && !self.saves_blocked) else {
@@ -3475,6 +3541,17 @@ impl Core {
                 }
                 let _ = reply.send(());
             }
+            Command::StopServing { reply } => {
+                let _ = reply.send(self.stop_serving());
+            }
+            Command::ServeAgain { cfg, reply } => {
+                self.serve_again(*cfg);
+                let _ = reply.send(());
+            }
+            Command::Abandon { reply } => {
+                let _ = reply.send(());
+                return false;
+            }
             Command::Shutdown { reply } => {
                 self.shutdown();
                 let _ = reply.send(());
@@ -3490,6 +3567,7 @@ impl Core {
 pub struct Coordinator {
     tx: mpsc::UnboundedSender<Command>,
     updating: Arc<AtomicBool>,
+    running: watch::Receiver<Option<Running>>,
 }
 
 impl Coordinator {
@@ -3498,6 +3576,7 @@ impl Coordinator {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
         let updating = core.updating_flag();
+        let (tell, running) = watch::channel(core.running());
         tokio::spawn(async move {
             loop {
                 // Commands, and the delayed save when one is pending.
@@ -3513,9 +3592,31 @@ impl Coordinator {
                 if !core.handle(cmd) {
                     break;
                 }
+                let now = core.running();
+                tell.send_if_modified(|was| std::mem::replace(was, now) != now);
             }
         });
-        Coordinator { tx, updating }
+        Coordinator { tx, updating, running }
+    }
+
+    /// The terminals that go on without the server, as their number changes.
+    /// `None`, and that for good: they end with it.
+    pub fn running(&self) -> watch::Receiver<Option<Running>> {
+        self.running.clone()
+    }
+
+    /// See [`Command::StopServing`]. Only where the terminals can go on.
+    pub async fn stop_serving(&self) -> Option<bool> {
+        self.ask(|reply| Command::StopServing { reply }).await.flatten()
+    }
+
+    pub async fn serve_again(&self, cfg: CoreConfig) {
+        self.ask(|reply| Command::ServeAgain { cfg: Box::new(cfg), reply }).await;
+    }
+
+    /// Only one that never executed the restore: it has no terminals.
+    pub async fn abandon(&self) {
+        self.ask(|reply| Command::Abandon { reply }).await;
     }
 
     /// An update handover is under way: creations and input are refused.
@@ -3817,6 +3918,9 @@ mod tests {
         fn pause_saving(&self) {
             assert!(self.spawns.lock().unwrap().is_empty());
             *self.saving_paused.lock().unwrap() = true;
+        }
+        fn keeps(&self) -> bool {
+            self.kept_in.lock().unwrap().is_some()
         }
         fn quit(&self) -> bool {
             let ops = self.spawns.lock().unwrap().iter().map(|s| s.ops.lock().unwrap().len()).sum::<usize>();

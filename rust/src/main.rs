@@ -364,6 +364,9 @@ fn reside(args: Args) {
             }
             Served::Paused => {
                 if !runtime.block_on(while_stopped(&mut resident)) {
+                    if let Some(kept) = resident.kept.take() {
+                        runtime.block_on(kept.quit());
+                    }
                     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
                     comparison::quit();
                     resident.tray.close();
@@ -399,6 +402,26 @@ struct Resident {
     picks: tokio::sync::mpsc::UnboundedReceiver<ItemId>,
     /// The server has served and stopped before in this process.
     again: bool,
+    /// What goes on while the server is stopped (BT-005 FR-19).
+    kept: Option<KeptOn>,
+}
+
+/// The tabs whose terminals do not end with the server, and what they are
+/// saved with.
+struct KeptOn {
+    coordinator: Coordinator,
+    disk: DiskQueue,
+    /// Whether they are saved. That is settled for as long as they go on.
+    persist: bool,
+    /// The coordinator has them. (Not where the restore was on hold: then
+    /// they are only what Quit ends.)
+    restored: bool,
+}
+impl KeptOn {
+    async fn quit(self) {
+        self.coordinator.shutdown().await;
+        let _ = tokio::task::spawn_blocking(move || self.disk.flush()).await;
+    }
 }
 
 /// How one serving ended.
@@ -483,6 +506,7 @@ fn enter(args: &Args) -> Resident {
         tray,
         picks,
         again: false,
+        kept: None,
     }
 }
 
@@ -496,10 +520,18 @@ async fn while_stopped(resident: &mut Resident) -> bool {
     let tray = resident.tray.clone();
     let measuring = tray.keep_measured(None);
     tokio::pin!(measuring);
+    let counting = async {
+        match &resident.kept {
+            Some(kept) => tray.follow_running(kept.coordinator.running()).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(counting);
     loop {
         let pick = tokio::select! {
             _ = &mut interrupt => return false,
             never = &mut measuring => match never {},
+            never = &mut counting => match never {},
             pick = resident.picks.recv() => pick,
         };
         match pick {
@@ -553,6 +585,9 @@ enum Stop {
     GaveUp { why: String, predecessor_gone: bool },
     /// "Stop server" in the tray: the serving ends, the process stays.
     Paused,
+    /// The same, and the terminals go on. In it: whether the restore was
+    /// executed.
+    PausedAlone(bool),
 }
 
 /// Serve, once: from reading the config to giving up the port. `resident`
@@ -596,7 +631,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     if loaded.created {
         log_warn!("created config at {}", cfg_path.display());
     }
-    let cfg = loaded.cfg;
+    let mut cfg = loaded.cfg;
     // Keep the user's spelling for logs (including Windows short names).
     // Lock and access the session data through the same resolved directory.
     let config_dir = loaded.dir;
@@ -649,21 +684,31 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         applog::start(&config_dir, &cfg.token);
         applog::set_debug(cfg.developer_mode());
     }
+    // The tabs went on while the server was stopped: nothing is read or
+    // started for them. Where they were never taken up, all is looked at anew.
+    let mut kept = resident.kept.take();
+    if let Some(never) = kept.take_if(|kept| !kept.restored) {
+        never.coordinator.abandon().await;
+    }
+    if let Some(kept) = kept.as_ref().filter(|kept| kept.persist != cfg.persist_sessions) {
+        cfg.persist_sessions = kept.persist;
+        log_warn!("persist_sessions = {} counts from the next start of bt on: terminals are running", !kept.persist);
+    }
     // A trial must refuse an incompatible handover. An owner can instead
     // show the hold, without ever giving a restore plan to the coordinator.
     let pending = Arc::new(supervisor::RestoreHold::default());
     // A quit that was not seen to its end holds the restore only for as long
     // as a terminal of it is not confirmed to be over (BT-005 FR-21).
-    let (last_quit, over) = if on_trial { (vec![], Ok(())) } else { last_quit(&writer, cfg.persist_sessions) };
+    let (last_quit, over) = if on_trial || kept.is_some() { (vec![], Ok(())) } else { last_quit(&writer, cfg.persist_sessions) };
     let deferred = if on_trial { None } else { over.and_then(|()| left_behind(&area)).err() };
     // An ordinary start comes here after a failed takeover too: a restart
     // after the commit, or the confirmed version brought back once its
     // predecessor was gone. We own the lock but not the seats: hold
     // (BT-001 FR-17, BT-002 FR-47).
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-    let deferred = deferred.or_else(|| if on_trial { None } else { comparison::owned(&area).err() });
+    let deferred = deferred.or_else(|| if on_trial || kept.is_some() { None } else { comparison::owned(&area).err() });
     let store_file = store::store_path(&area);
-    let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
+    let reading = (cfg.persist_sessions && kept.is_none()).then(|| store::read_for_restore(&store_file, &config_dir));
     if let Some(why) = deferred {
         pending.record(&why, reading.as_ref());
     }
@@ -692,21 +737,26 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         });
     tokio::pin!(interrupt);
 
-    let disk = DiskQueue::start();
+    let disk = kept.as_ref().map_or_else(DiskQueue::start, |kept| kept.disk.clone());
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
-    let coordinator = Coordinator::start(
-        CoreConfig {
-            profiles_path: Some(area.join("profiles.json")),
-            shell: pty::shell_command(cfg.shell.as_deref()),
-            scrollback_cap: cfg.scrollback_bytes,
-            machine: config::resolve_machine_label(&cfg),
-            home: config::home_dir(),
-            store: cfg.persist_sessions.then(|| StoreTarget::new(store_file.clone(), disk.clone())),
-            audit: Some(audit.clone()),
-            profiles: cfg.profiles.iter().map(|profile| pty::profile_of(profile, cfg!(windows))).collect(),
-        },
-        terminals(&writer, cfg.persist_sessions),
-    );
+    let core = CoreConfig {
+        profiles_path: Some(area.join("profiles.json")),
+        shell: pty::shell_command(cfg.shell.as_deref()),
+        scrollback_cap: cfg.scrollback_bytes,
+        machine: config::resolve_machine_label(&cfg),
+        home: config::home_dir(),
+        store: (cfg.persist_sessions && kept.is_none()).then(|| StoreTarget::new(store_file.clone(), disk.clone())),
+        audit: Some(audit.clone()),
+        profiles: cfg.profiles.iter().map(|profile| pty::profile_of(profile, cfg!(windows))).collect(),
+    };
+    let went_on = kept.is_some();
+    let coordinator = match kept {
+        Some(kept) => {
+            kept.coordinator.serve_again(core).await;
+            kept.coordinator
+        }
+        None => Coordinator::start(core, terminals(&writer, cfg.persist_sessions)),
+    };
 
     for line in last_quit {
         log_warn!("{line}");
@@ -739,7 +789,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
     };
 
-    let ready = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(went_on));
     let (gave_up_tx, mut gave_up) = tokio::sync::mpsc::channel::<(String, bool)>(1);
     let mut trial_state = None;
     if let Some(candidate) = candidate.clone() {
@@ -864,6 +914,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 }
             }
         });
+    } else if went_on {
+        log_info!("the terminals that went on are served again");
     } else if pending.sessions().is_none() {
         if !again {
             keep_house();
@@ -933,7 +985,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // this process serves.
     let measure_task = tokio::spawn({
         let (tray, serving_now) = (resident.tray.clone(), serving_now.clone());
-        async move { tray.keep_measured(Some(&serving_now.diagnostics)).await }
+        async move {
+            let running = serving_now.coordinator.running();
+            tokio::join!(tray.keep_measured(Some(&serving_now.diagnostics)), tray.follow_running(running)).0
+        }
     });
     let tray_task = tokio::spawn({
         let (tray, serving_now, ready, trial_state) = (resident.tray.clone(), serving_now.clone(), state.ready.clone(), trial_state.clone());
@@ -999,7 +1054,16 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let address = browser_terminal::update::local::address(&cfg.bind, cfg.port);
 
     type ServeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
-    let mut serving: ServeFuture = Box::pin(axum::serve(listener, router(state.clone())).into_future());
+    // Said when the server stops and its process and tabs stay: a connection
+    // that a browser keeps open would go on asking the server that was.
+    let (end_service, service_ends) = tokio::sync::oneshot::channel::<()>();
+    let service_ends = async move {
+        if service_ends.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let mut serving: ServeFuture =
+        Box::pin(axum::serve(listener, router(state.clone())).with_graceful_shutdown(service_ends).into_future());
     enum Event {
         Handover(HandoverRequest),
         Picked(ItemId),
@@ -1015,7 +1079,23 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let request = match event {
             Event::Handover(request) => request,
             Event::Picked(ItemId::Quit) => break Stop::Asked(Ok(())),
-            Event::Picked(ItemId::Stop) => break Stop::Paused,
+            Event::Picked(ItemId::Stop) if coordinator.running().borrow().is_none() => break Stop::Paused,
+            Event::Picked(ItemId::Stop) => {
+                let update = state.update.as_ref();
+                if let Some(update) = update {
+                    update.stopping(&coordinator, true);
+                }
+                match coordinator.stop_serving().await {
+                    Some(restored) => break Stop::PausedAlone(restored),
+                    None => {
+                        if let Some(update) = update {
+                            update.stopping(&coordinator, false);
+                        }
+                        log_warn!("the server is not stopped: an update is being applied");
+                        continue;
+                    }
+                }
+            }
             Event::Picked(ItemId::Start) => continue,
             Event::Picked(pick) => {
                 // Off this loop: an update asked for here comes back to
@@ -1122,11 +1202,27 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Stop::HandedOver => "handed over to the next version",
             Stop::GaveUp { .. } => "the candidate was not confirmed",
             Stop::Paused => "Stop server",
+            Stop::PausedAlone(_) => "Stop server; its terminals go on",
         }
     );
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
     tray_task.abort();
     measure_task.abort();
+
+    if let Stop::PausedAlone(restored) = stop {
+        // Nothing of the tabs ends here (BT-005 FR-19): the pages go, and
+        // the port.
+        let _ = end_service.send(());
+        let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, async { tokio::join!(serving, sockets.drained()) }).await;
+        let flushing = disk.clone();
+        let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
+        backlog.remove_own();
+        drop(port_hold);
+        resident.kept = Some(KeptOn { coordinator, disk, persist: cfg.persist_sessions, restored });
+        resident.tray.stopped();
+        log_info!("stopped, and the terminals go on; the tray stays (Start server serves them again)");
+        return Served::Paused;
+    }
 
     // Stop the shells before the process goes, on every path: a session
     // must not outlive the server that owns it. `shutdown` runs after a
@@ -1163,6 +1259,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             resident.tray.close();
             fail(format!("server error: {e}"))
         }
+        Stop::PausedAlone(_) => unreachable!("it has returned"),
         Stop::Asked(Ok(())) | Stop::HandedOver => Served::Exit(0),
         Stop::Paused => {
             // The sessions are saved and their shells have ended, as at

@@ -1112,6 +1112,10 @@ menu's code. They differ in where the icon lives:
   and the icon. Start is a fresh start from the same process: the tabs
   are restored. A start that cannot begin (the port is taken, the config
   does not read) says so and leaves the process stopped. Quit is Ctrl+C.
+  Where holders keep the terminals (Issue #291; no ordinary build yet),
+  Stop ends only the serving: the coordinator stays, takes the output and
+  saves it, and Start gives it the config as it is then. Start and Quit
+  say how many terminals go on, or end.
 - **Developer mode** is `update_channel = "rc"` in the config file: that
   one line comes or goes, the rest of the file stays byte for byte
   (`config::set_update_channel`), and the running update host asks the

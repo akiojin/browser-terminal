@@ -1216,3 +1216,87 @@ fn what_was_lost_while_no_page_was_there_is_said_later() {
     };
     assert_eq!((said(&mut rig), said(&mut rig)), (1, 0));
 }
+
+/// BT-005 FR-19: the pages go, and nothing of the tabs does. What their
+/// programs say meanwhile is taken and saved; with the next start the same
+/// tab goes on, without a marker.
+#[test]
+fn a_stopped_server_keeps_its_terminals_and_what_they_say() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut page = rig.attach_new();
+    let id = page.session();
+    page.drain();
+    writes(&mut rig, 0, b"before ");
+    page.drain();
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+    let told = rig.ops(0, 0).len();
+
+    assert_eq!(rig.core.stop_serving(), Some(true));
+    assert_eq!(page.drain(), [Outbound::Close]);
+    writes(&mut rig, 0, b"meanwhile");
+    assert_eq!(page.drain(), []);
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, b"before meanwhile");
+    assert!(holder(&rig, 0).heard().contains(&"saved 16 16".to_owned()), "{:?}", holder(&rig, 0).heard());
+    // One that was let in just before.
+    let mut late = rig.attach_to(&id);
+    assert!(late.attached.is_none());
+    assert_eq!(late.drain(), [Outbound::Close]);
+
+    // The config was changed meanwhile. Where it is saved stays.
+    let mut cfg = rig.core.cfg.clone();
+    cfg.store = None;
+    cfg.machine = "another name".into();
+    rig.core.serve_again(cfg);
+    assert_eq!(rig.core.cfg.machine, "another name");
+    assert!(rig.core.cfg.store.is_some());
+    assert_eq!(shown(&mut rig, &id), b"before meanwhile");
+    assert_eq!(rig.ops(0, 0).len(), told, "the shell was told something");
+    assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
+    assert!(rig.backend.ending.lock().unwrap().is_empty());
+}
+
+/// A shell that ends while nobody is served closes its tab as ever, and a
+/// tab that is held may still run: Quit ends that one too.
+#[test]
+fn the_terminals_that_go_on_are_counted() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.attach_new();
+    rig.attach_new();
+    rig.core.stop_serving();
+    assert_eq!(rig.core.running(), Some(Running::Tabs(2)));
+    rig.emit(0, PtyEvent::Exited);
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+    save(&mut rig, &p);
+    let rig = after(&p, rig, |_| LeftNow::Unsure("nobody answers".into()));
+    assert!(matches!(rig.core.running(), Some(Running::Tabs(1..))), "{:?}", rig.core.running());
+
+    assert_eq!(p.rig().core.running(), None, "they end with the server");
+}
+
+/// An update and the stop: whichever comes first goes on.
+#[test]
+fn the_server_does_not_stop_in_the_middle_of_an_update() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut page = rig.attach_new();
+    page.drain();
+    rig.core.stop_serving();
+    let ask = |rig: &mut Rig| {
+        let (reply, mut answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        answer.try_recv()
+    };
+    assert!(matches!(ask(&mut rig), Ok(HandoverStep::AlreadyUnderWay)));
+    assert!(rig.core.guard.accepts_work());
+
+    let cfg = rig.core.cfg.clone();
+    rig.core.serve_again(cfg);
+    let mut page = rig.attach_new();
+    page.drain();
+    assert!(ask(&mut rig).is_err(), "it is under way");
+    assert_eq!(rig.core.stop_serving(), None);
+    assert!(!page.drain().contains(&Outbound::Close));
+}

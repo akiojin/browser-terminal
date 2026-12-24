@@ -1,7 +1,8 @@
 //! BT-005 FR-21 (AC-14), Issue #383: the product is quit while holders keep
 //! its tabs' terminals. Whatever happens on the way, no shell, no holder and
 //! no folder of a terminal stays, and what was on the tabs is there again at
-//! the next start. Only the comparison build can be told to keep them.
+//! the next start. "Stop server" in the tray is no quit: the terminals go on
+//! (FR-19, AC-13; Issue #400). Only the comparison build can be told to keep them.
 #![cfg(all(
     feature = "supervisor-lab",
     debug_assertions,
@@ -38,6 +39,9 @@ struct Tab {
     holder: ProcessId,
 }
 impl Tab {
+    fn runs(&self) -> bool {
+        self.shell.is_running() && self.holder.is_running()
+    }
     fn over(&self) -> bool {
         !self.shell.is_running() && !self.holder.is_running()
     }
@@ -109,6 +113,7 @@ impl Product {
                 .env("BT_NO_TRAY", "1")
                 .env("BT_DEBUG_KEEP_TERMINALS", "1")
                 .env("BT_DEBUG_TRAY_PICKS", self.dir.join("picks"))
+                .env("BT_DEBUG_TRAY_SERVER", self.dir.join("tray"))
                 .env("BT_DEBUG_UPDATE_DIE_AT", die_at)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
@@ -228,6 +233,41 @@ impl Product {
             .open(self.dir.join("picks"))
             .unwrap();
         writeln!(picks, "{item}").unwrap();
+    }
+    /// "Stop server": nobody is answered any more.
+    fn stop(&self) {
+        let before = self.log().len();
+        self.pick("stop");
+        self.wait("the server did not stop", QUIT, || {
+            self.log()[before..].contains("the tray stays")
+        });
+        assert!(TcpStream::connect(("127.0.0.1", self.port)).is_err());
+    }
+    /// "Start server".
+    fn serve_again(&self) {
+        self.pick("start");
+        self.wait("the server did not start again", RECLAIM, || {
+            self.call("GET", "/sessions", "")
+                .is_some_and(|(s, _)| s == 200)
+        });
+    }
+    /// The same shell is in the tab, and nothing says that it was another.
+    fn went_on(&self, tab: &Tab) {
+        assert!(tab.runs(), "{}", self.log());
+        self.print(tab, &format!("still here {}", Uuid::new_v4()));
+        let text = self.text(&tab.id);
+        assert!(!text.contains("restored after restart"), "{text}");
+        let all = self.json("GET", "/sessions", "");
+        let mine = all.as_array().unwrap().iter().filter(|s| s["id"] == *tab.id);
+        assert_eq!(mine.count(), 1, "{all}");
+    }
+    /// What Start and Quit say in the tray.
+    fn says(&self, start: &str, quit: &str) {
+        let mut said = String::new();
+        self.wait(&format!("{start:?}, {quit:?}"), RECLAIM, || {
+            said = fs::read_to_string(self.dir.join("tray")).unwrap_or_default();
+            said == format!("{start}\n{quit}\n")
+        });
     }
     fn ended(&mut self) -> (i32, Duration) {
         let from = Instant::now();
@@ -373,11 +413,8 @@ fn quitting_while_the_server_is_stopped_leaves_nothing() {
     for tab in &tabs {
         product.print(tab, "last words");
     }
-    product.pick("stop");
-    product.wait("the server did not stop", QUIT, || {
-        product.log().contains("stopped; the tray stays")
-    });
-    product.nothing_is_left(&tabs);
+    product.stop();
+    assert!(tabs.iter().all(Tab::runs), "{}", product.log());
     product.quit();
     product.nothing_is_left(&tabs);
     product.start("");
@@ -723,5 +760,182 @@ fn a_program_that_is_only_being_started_does_not_outlive_the_quit() {
     product.wait("the holder stayed", RECLAIM, || !holder.is_running());
     let heard = product.next_start();
     assert!(!heard.contains("deferred"), "{heard}");
+    product.finish();
+}
+
+/// A program that writes a line again and again until it is told to stop.
+fn counts(product: &Product, tab: &Tab) {
+    product.type_line(
+        &tab.id,
+        if cfg!(windows) {
+            "$n = 0; while (!(Test-Path enough)) { $n++; 'number ' + $n + '.'; sleep -m 50 }; ni counted | out-null"
+        } else {
+            "n=0; while [ ! -e enough ]; do n=$((n+1)); echo \"number $n.\"; sleep 0.05; done; : > counted"
+        },
+    );
+    product.wait("it does not count", RECLAIM, || product.text(&tab.id).contains("number 5."));
+}
+/// The highest number, and that none before it is missing.
+fn counted(text: &str) -> usize {
+    let mut n = 0;
+    while text.contains(&format!("number {}.", n + 1)) {
+        n += 1;
+    }
+    let last = text.rsplit("number ").find_map(|t| t.split_once('.')?.0.parse().ok());
+    assert_eq!(last, Some(n), "{text}");
+    n
+}
+
+#[test]
+fn a_stopped_server_leaves_its_terminals_running_and_loses_nothing() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    let ends = "Quit (ends 2 terminals and the work in them)";
+    product.says("Start server", ends);
+    counts(&product, &tabs[0]);
+    // A browser keeps its connection: it must not go on asking a server that
+    // is not there any more.
+    let mut browser = TcpStream::connect(("127.0.0.1", product.port)).unwrap();
+    browser.set_read_timeout(Some(RECLAIM)).unwrap();
+    write!(browser, "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let mut some = [0; 4096];
+    assert!(browser.read(&mut some).unwrap() > 0);
+
+    product.stop();
+    while browser.read(&mut some).unwrap() > 0 {}
+    product.says("Start server (2 terminals keep running)", ends);
+    let at_stop = Instant::now();
+    thread::sleep(Duration::from_secs(3));
+    fs::write(product.dir.join("enough"), "").unwrap();
+    product.wait("it stopped counting", RECLAIM, || product.dir.join("counted").exists());
+    assert!(tabs.iter().all(Tab::runs), "{}", product.log());
+
+    product.serve_again();
+    product.says("Start server", ends);
+    let n = counted(&product.text(&tabs[0].id));
+    assert!(n > 20, "{n} in {:?}", at_stop.elapsed());
+    tabs.iter().for_each(|tab| product.went_on(tab));
+    // Again, and what was typed after the first time is there too.
+    product.stop();
+    product.serve_again();
+    tabs.iter().for_each(|tab| product.went_on(tab));
+    product.finish();
+}
+
+/// The port is taken, or the config cannot be read: the terminals wait for the
+/// next try, and take the config as it is then.
+#[test]
+fn a_start_that_fails_leaves_the_terminals_running() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.stop();
+    let fails = |product: &Product, why: &str| {
+        product.pick("start");
+        product.wait(why, RECLAIM, || product.log().contains(why));
+        assert!(tab.runs(), "{}", product.log());
+    };
+    let taken = TcpListener::bind(("127.0.0.1", product.port)).unwrap();
+    fails(&product, "not started: failed to bind");
+    let config = product.dir.join("config.toml");
+    let good = fs::read_to_string(&config).unwrap();
+    fs::write(&config, "port = \"?\"").unwrap();
+    fails(&product, "not started: failed to load config");
+
+    // (The other port is still taken.)
+    let old = product.port;
+    product.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let new = good
+        .replace(&format!("port = {old}"), &format!("port = {}", product.port))
+        .replace("persist_sessions = true", "persist_sessions = false");
+    fs::write(&config, new).unwrap();
+    product.serve_again();
+    drop(taken);
+    assert!(product.log().contains("counts from the next start of bt on"), "{}", product.log());
+    product.went_on(&tab);
+    // (What was said of saving holds: it is still there after a quit.)
+    product.print(&tab, "last words");
+    fs::write(&config, good.replace(&format!("port = {old}"), &format!("port = {}", product.port))).unwrap();
+    product.quit();
+    product.start("");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
+/// A shell that ends by itself meanwhile, and the end of the process: a kill
+/// leaves the others to the next start, a signal ends them.
+#[test]
+fn what_happens_while_the_server_is_stopped_counts() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open(), product.open()];
+    product.type_line(
+        &tabs[0].id,
+        if cfg!(windows) {
+            "while (!(Test-Path enough)) { sleep -m 50 }; exit"
+        } else {
+            "while [ ! -e enough ]; do sleep 0.05; done; exit"
+        },
+    );
+    product.stop();
+    fs::write(product.dir.join("enough"), "").unwrap();
+    product.says(
+        "Start server (2 terminals keep running)",
+        "Quit (ends 2 terminals and the work in them)",
+    );
+    product.wait("the terminal stayed", RECLAIM, || tabs[0].over());
+
+    product.kill();
+    product.start("");
+    let list = product.json("GET", "/sessions", "").to_string();
+    assert!(!list.contains(&tabs[0].id), "{list}");
+    tabs[1..].iter().for_each(|tab| product.went_on(tab));
+    #[cfg(unix)]
+    {
+        product.stop();
+        let child = product.child.as_ref().unwrap().id();
+        let host = ProcessId { pid: child, created: created_at(child).unwrap() };
+        signal(host, "-TERM");
+        assert_eq!(product.ended().0, 0, "{}", product.log());
+        product.nothing_is_left(&tabs);
+        product.start("");
+        product.is_back(&tabs[1..], "still here");
+    }
+    product.finish();
+}
+
+/// While the restore is on hold nobody knows the tabs, and their programs run
+/// on: "Stop server" does not end them either, and Quit does.
+#[test]
+fn a_hold_and_a_stop_leave_the_terminals_alone() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    thread::sleep(Duration::from_secs(2)); // (that is saved)
+    product.kill();
+    let odd = product.area().join("quit").join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&odd).unwrap();
+    fs::write(odd.join("request"), "?").unwrap();
+    product.start("");
+    assert!(product.log().contains("deferred"), "{}", product.log());
+    product.stop();
+    product.says(
+        "Start server (terminals may be running)",
+        "Quit (ends every terminal and the work in it)",
+    );
+    assert!(tab.runs(), "{}", product.log());
+    // The hold is looked at anew.
+    fs::remove_dir_all(&odd).unwrap();
+    product.serve_again();
+    product.went_on(&tab);
+
+    product.kill();
+    fs::create_dir_all(&odd).unwrap();
+    fs::write(odd.join("request"), "?").unwrap();
+    product.start("");
+    product.stop();
+    product.quit();
+    assert!(tab.over(), "{}", product.log());
+    fs::remove_dir_all(&odd).unwrap();
+    product.start("");
+    product.is_back(&[tab], "last words");
     product.finish();
 }
