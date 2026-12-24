@@ -175,10 +175,11 @@ test("the replay begins inside a line: the older lines join on to it, and the fi
   expect(hello.from, "the replay is the last part of it").toBeGreaterThan(256 * 1024);
   const s0 = await state(page);
   expect(s0.oldest).toBe(0);
-  // 20,000 lines of 42 bytes: the replay's first byte is where a line
+  // 20,000 lines of 42 bytes (43 where the terminal makes CR CR LF of
+  // the program's CR LF: all but Windows): the replay's first byte is where a line
   // begins only by chance. The screen's first line is a whole one.
   expect(s0.from).toBeGreaterThanOrEqual(hello.from);
-  expect(s0.from - hello.from).toBeLessThan(42);
+  expect(s0.from - hello.from).toBeLessThan(process.platform === "win32" ? 42 : 43);
   let held = await wideRows(page);
   expect(held.other, "no half of a line is held").toEqual([]);
   await toTop(page);
@@ -190,7 +191,9 @@ test("the replay begins inside a line: the older lines join on to it, and the fi
   held = await wideRows(page);
   expect(held.other, "no line is in two halves where the older lines join on").toEqual([]);
   expect(held.numbers, "every line once, in order").toEqual(upTo(20000));
-  expect(held.rows[0], "the first output: the command that printed them").toContain("wide 20000");
+  // (The command is longer than a row where the path of the temporary directory is long.)
+  const command = held.rows.slice(0, held.rows.findIndex((row) => row.startsWith("wide-000001-"))).join("");
+  expect(command, "the first output: the command that printed them").toContain("wide 20000");
   await toTop(page);
   await expect(band(page)).toBeHidden();
 });

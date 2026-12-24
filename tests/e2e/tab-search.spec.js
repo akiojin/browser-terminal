@@ -159,7 +159,7 @@ test("Alt+Shift+F opens the list; Up and Down choose, a click goes, Esc leaves t
   await page.locator("#tabsq").fill("shell " + number);
   await expect(picks(page)).toHaveCount(1);
   expect(await pickedId(page)).toBe(ids[2]);
-  await page.locator("#tabsq").fill("three 2");
+  await page.locator("#tabsq").fill("three nosuchword");
   await expect(picks(page)).toHaveCount(0);
   await expect(page.locator("#tabslist")).toContainText("No tab matches.");
   await page.keyboard.press("Enter"); // (nothing is chosen: nothing happens)

@@ -159,7 +159,7 @@ test("the history keys reach the program after header buttons, a selection and a
   // lets the selection go, as it always did), and the program gets no key.
   await page.evaluate(() => document.addEventListener("copy", () => { window.copied = (window.copied || 0) + 1; }));
   const before = (await got(page)).length;
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press("ControlOrMeta+c");
   await expect.poll(() => page.evaluate(() => window.copied || 0)).toBe(1);
   await page.waitForTimeout(300);
   expect((await got(page)).length).toBe(before);

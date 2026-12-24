@@ -319,7 +319,7 @@ test("the default group is named and coloured, is not deleted, has no heading wh
   await chip(page, "default").click({ button: "right" });
   await menu(page, "rename").click();
   await expect(page.locator("#tabs .tginput")).toBeFocused();
-  await page.keyboard.press("Control+A");
+  await page.keyboard.press("ControlOrMeta+A");
   await page.keyboard.type("Inbox");
   await page.keyboard.press("Enter");
   await expect.poll(serverGroups).toEqual([["Inbox", "grey", false, [a]], ["work", "blue", false, [b]]]);
