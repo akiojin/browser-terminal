@@ -22,6 +22,15 @@ pub enum Over {
     Seen,
 }
 
+/// What is known of one start of a seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Life {
+    Running,
+    /// Its program has ended; its holder has the output.
+    Exited,
+    Over(Over),
+}
+
 impl Controller<'_> {
     /// Tells one time of owning the area from another.
     pub fn epoch(&self) -> Uuid {
@@ -59,41 +68,59 @@ impl Controller<'_> {
         Ok(held)
     }
 
-    /// Every start that is there, or of which an open request (`asked`) has
-    /// to hear; `true`: nothing of its program runs any more. An error: that
-    /// cannot be told of all of them.
-    pub fn there(&self, asked: &[Target]) -> io::Result<Vec<(Target, bool)>> {
+    /// Every start that is there, and each of `known`, which is only looked at
+    /// again. Nothing is cleared away. An error: that cannot be told of all of
+    /// them.
+    pub fn there(&self, known: &[Target]) -> io::Result<Vec<(Target, Life)>> {
+        self.go_on_clearing()?;
+        self.seats()?; // (Nothing unknown is among them.)
         let held = self.held()?;
         let not = |seat: &str, why| io::Error::other(format!("terminal {seat}: {why}"));
         for seat in &held.unknown {
-            match self.look(seat).now {
+            match self.find(seat, false).now {
                 left::Now::Gone => {}
                 left::Now::Here(_) => return Err(not(seat, "it has only just started".into())),
                 left::Now::Unsure(why) => return Err(not(seat, why)),
             }
         }
         let mut all = held.targets;
-        all.extend(asked.iter().filter(|a| !all.contains(a)).cloned().collect::<Vec<_>>());
+        for target in known {
+            if !all.contains(target) {
+                all.push(target.clone());
+            }
+        }
         let mut there = vec![];
         for target in all {
-            let ended = match target.holder.is_running() {
-                true => match self.look(&target.seat).now {
-                    left::Now::Here(status) => status.exited,
-                    // (It went just now.)
-                    left::Now::Gone => true,
-                    left::Now::Unsure(why) => return Err(not(&target.seat, why)),
-                },
-                false => match self.over(&target, false) {
-                    Ok(_) => true,
-                    Err(why) => return Err(not(&target.seat, why.to_string())),
-                },
-            };
-            if !target.holder.is_running() && ended && !asked.contains(&target) {
-                continue; // (Nothing is left of it.)
+            let life = self.life(&target).map_err(|why| not(&target.seat, why.to_string()))?;
+            if life != Life::Over(Over::Said) || known.contains(&target) {
+                there.push((target, life));
             }
-            there.push((target, ended));
         }
         Ok(there)
+    }
+
+    fn life(&self, target: &Target) -> io::Result<Life> {
+        let said = Ok(Life::Over(Over::Said));
+        let dir = seat_dir(self.area, &target.seat)?;
+        // (A folder goes only when nothing of its seat runs any more.)
+        let intent = match load::<Intent>(&dir.join("intent")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.try_exists()? => return said,
+            other => other?,
+        };
+        if intent.birth != target.birth.to_string() {
+            return said;
+        }
+        if !target.holder.is_running() && load::<Status>(&dir.join(FINISHED)).is_ok() {
+            return said;
+        }
+        let program = matches!(load::<Option<ProcessId>>(&dir.join(left::SHELL)), Ok(Some(_)));
+        match self.find(&target.seat, false).now {
+            left::Now::Here(status) if status.exited => Ok(Life::Exited),
+            left::Now::Here(_) => Ok(Life::Running),
+            left::Now::Gone if program => Ok(Life::Over(Over::Seen)),
+            left::Now::Gone => said,
+            left::Now::Unsure(why) => Err(io::Error::other(why)),
+        }
     }
 
     /// Whether this start of the seat is over, all of it: its holder is gone,

@@ -42,6 +42,10 @@ struct Lab {
     save: Save,
     /// Nothing can be saved, and that is known before.
     full: bool,
+    /// Seats whose output cannot be saved, and whether that is agreed to.
+    unsaved: Vec<String>,
+    lose: bool,
+    at_prepare: Option<Box<dyn FnOnce(&mut Vec<Held>)>>,
     /// The requests that were there before this attempt.
     before: usize,
     /// The seats that end when they are told that the save is over.
@@ -59,7 +63,7 @@ impl Lab {
         let area = std::env::temp_dir().join(format!("bt-rollback-{}", Uuid::new_v4()));
         fs::create_dir_all(&area).unwrap();
         let mut lab = Lab {
-            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, late_save: None, looks: 0, fails_at: 0, save: Save::Done, full: false, before: 0, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
+            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, late_save: None, looks: 0, fails_at: 0, save: Save::Done, full: false, unsaved: vec![], lose: false, at_prepare: None, before: 0, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
         };
         for i in 0..n {
             let seat = lab.seat(&format!("{i:08x}"));
@@ -74,7 +78,7 @@ impl Lab {
         let holder = ProcessId { pid: child.id(), created: crate::update::process::created_at(child.id()).unwrap() };
         let birth = Uuid::new_v4();
         self.holders.lock().unwrap().insert(birth, child);
-        Held { target: Target { seat: id.into(), birth, holder }, lock: None, name: Some("one".into()), ended: false }
+        Held { target: Target { seat: id.into(), birth, holder }, lock: None, name: Some("one".into()), ended: false, lost: false }
     }
     fn go(&mut self, answer: bool) -> Result<Vec<Word<Save>>, Refused> {
         self.within(LONG, answer)
@@ -84,10 +88,15 @@ impl Lab {
         let asked = Cell::new(0);
         let want = self.seats.clone();
         self.before = shutdown::requests(&area).map_or(0, |found| found.readable.len());
-        let result = make_way(&area, Uuid::new_v4(), self, limit, |shown| {
+        let (lose, unsaved) = (self.lose, self.unsaved.clone());
+        let agree = |shown: &[Held]| {
             asked.set(asked.get() + 1);
             assert_eq!(shown, want, "all of them are shown");
             answer
+        };
+        let result = make_way(&area, Uuid::new_v4(), self, limit, agree, |shown| {
+            assert_eq!(shown.iter().map(|s| s.target.seat.clone()).collect::<Vec<_>>(), unsaved);
+            lose
         });
         assert!(asked.get() <= 1);
         self.calls.insert(0, format!("asked {}", asked.get()));
@@ -122,12 +131,15 @@ impl Holders for Lab {
         }
         Ok(self.seats.clone())
     }
-    fn prepare(&mut self) -> io::Result<()> {
+    fn prepare(&mut self, seats: &[Held]) -> io::Result<Vec<Held>> {
         assert_eq!(shutdown::requests(&self.area).unwrap().readable.len(), self.before, "before the end is on record");
         if self.full {
             return Err(io::Error::other("no space"));
         }
-        Ok(())
+        if let Some(change) = self.at_prepare.take() {
+            change(&mut self.seats);
+        }
+        Ok(seats.iter().filter(|s| self.unsaved.contains(&s.target.seat)).cloned().collect())
     }
     fn save(&mut self, seats: &[Held]) -> (Save, BTreeSet<Uuid>) {
         // BT-005 FR-21: it is on record before anything is saved.
@@ -490,4 +502,34 @@ fn an_end_that_cannot_be_put_on_record_ends_nothing() {
     lab.seats[0].target.holder.created = 0; // (its end could not be told from its life)
     assert!(matches!(lab.go(true), Err(Refused::NotAccepted(_))));
     assert!(lab.untouched());
+}
+
+/// Taking their output in takes its time: what ended or was lost meanwhile
+/// is not what the user agreed to.
+#[test]
+fn what_changed_while_the_output_was_taken_in_is_asked_again() {
+    for lost in [false, true] {
+        let mut lab = Lab::new(2);
+        lab.at_prepare = Some(Box::new(move |seats| match lost {
+            true => seats[1].lost = true,
+            false => drop(seats.pop()),
+        }));
+        let gone = lab.seats[1].clone();
+        let Err(Refused::Changed(changes)) = lab.go(true) else { panic!() };
+        assert_eq!(if lost { changes.other } else { changes.ended }, [gone.target.seat.clone()]);
+        if !lost {
+            lab.seats.push(gone);
+        }
+        assert!(lab.untouched());
+    }
+}
+
+#[test]
+fn output_that_cannot_be_saved_is_lost_only_for_who_says_so() {
+    let mut lab = Lab::new(2);
+    lab.unsaved = vec!["00000001".into()];
+    assert_eq!(lab.go(true), Err(Refused::Declined));
+    assert!(lab.untouched());
+    lab.lose = true;
+    assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Done)]));
 }

@@ -310,6 +310,7 @@ fn a_silent_peer_blocks_the_trial_until_its_deadline() {
         shell: me,
         birth: birth.to_string(),
         bytes: 0,
+        ready: 0,
         exited: false,
     };
     let intent = json!({

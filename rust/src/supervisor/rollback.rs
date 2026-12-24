@@ -32,6 +32,9 @@ pub struct Held {
     /// Its shell and all descendants are gone: its holder has left that on
     /// record in the seat's directory. It may still have output to save.
     pub ended: bool,
+    /// Its holder was lost, and nothing of it runs any more: what it still had
+    /// is lost with it.
+    pub lost: bool,
 }
 
 /// The way to the holders. Everything is asked of them anew each time.
@@ -40,9 +43,10 @@ pub trait Holders {
     /// ended too. `Err`: that cannot be told completely — one that does not
     /// answer and has left no record, a directory that cannot be read.
     fn seats(&mut self) -> io::Result<Vec<Held>>;
-    /// Take in what the holders have and save it, before any end is on
-    /// record. What cannot be saved now is no reason to end anything.
-    fn prepare(&mut self) -> io::Result<()>;
+    /// Take in what the holders of these seats have and save it, before any
+    /// end is on record. Returned: those whose output cannot be saved. `Err`:
+    /// nothing can. Asked again, it does the same again.
+    fn prepare(&mut self, seats: &[Held]) -> io::Result<Vec<Held>>;
     /// The final save of these seats, history and what the holders still
     /// have or have left behind, and the starts (`birth`) whose output is in it.
     fn save(&mut self, seats: &[Held]) -> (Save, BTreeSet<Uuid>);
@@ -94,12 +98,14 @@ pub enum Refused {
     Remains { why: String, shutdowns: Vec<Standing> },
 }
 
-/// Show the seats, ask, look again, end them, and make sure of it. `agree`
-/// is asked once, also where no seat is held: a rollback has other
-/// consequences to agree to (BT-011 FR-18). Every attempt has an `epoch` of
+/// Show the seats, ask, take their output in, look again, end them, and make
+/// sure of it. `agree` is asked once, also where no seat is held: a rollback
+/// has other consequences to agree to (BT-011 FR-18). `lose`: only where the
+/// output of some cannot be saved, about those. Every attempt has an `epoch` of
 /// its own, and with it its own word on its save.
 pub fn make_way(
     area: &Path, epoch: Uuid, holders: &mut impl Holders, limit: Duration, agree: impl FnOnce(&[Held]) -> bool,
+    lose: impl FnOnce(&[Held]) -> bool,
 ) -> Result<Ended, Refused> {
     let unknown = |e: io::Error| Refused::Unknown(e.to_string());
     shutdown::share(area).map_err(unknown)?;
@@ -118,15 +124,20 @@ pub fn make_way(
     if !agree(&shown) {
         return Err(Refused::Declined);
     }
-    // FR-29: right before the request. No host runs, but a holder does.
-    let now = look(holders).map_err(unknown)?;
-    let changes = compare(&shown, &now);
-    if changes != Changes::default() {
-        return Err(Refused::Changed(changes));
+    let still = |holders: &mut _| {
+        let now = look(holders).map_err(unknown)?;
+        let changes = compare(&shown, &now);
+        if changes == Changes::default() { Ok(now) } else { Err(Refused::Changed(changes)) }
+    };
+    let now = still(holders)?;
+    let unsaved = holders.prepare(&now).map_err(|e| Refused::NotSaved(e.to_string()))?;
+    if !unsaved.is_empty() && !lose(&unsaved) {
+        return Err(Refused::Declined);
     }
+    // FR-29: right before the request. No host runs, but a holder does.
+    let now = still(holders)?;
     let mut way = Way { area, asked: vec![], told: BTreeMap::new(), saved: now.iter().filter(|s| s.ended).cloned().collect() };
     if !now.is_empty() {
-        holders.prepare().map_err(|e| Refused::NotSaved(e.to_string()))?;
         let targets = now.iter().map(|s| s.target.clone()).collect();
         way.asked = shutdown::accept(area, epoch, targets).map_err(|e| Refused::NotAccepted(e.to_string()))?;
         // BT-005 FR-21: accepted first, then saved; the seats do not live on for it.
@@ -200,7 +211,8 @@ impl Way<'_> {
         }
         let mut result = Ok(());
         for seat in &ended {
-            result = result.and(shutdown::gone(self.area, seat.target.birth, "on record in the directory of the seat"));
+            let evidence = if seat.lost { shutdown::LOST } else { "on record in the directory of the seat" };
+            result = result.and(shutdown::gone(self.area, seat.target.birth, evidence));
         }
         result
     }
@@ -286,7 +298,7 @@ fn compare(shown: &[Held], now: &[Held]) -> Changes {
     for (id, seat) in &after {
         match before.get(id) {
             None => changes.new.push(id.to_string()),
-            Some(was) if (&was.target, &was.lock) != (&seat.target, &seat.lock) => changes.other.push(id.to_string()),
+            Some(was) if (&was.target, &was.lock, was.lost) != (&seat.target, &seat.lock, seat.lost) => changes.other.push(id.to_string()),
             Some(_) => {}
         }
     }

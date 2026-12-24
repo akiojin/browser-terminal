@@ -6,7 +6,7 @@
 //! process. That they are told directly as well only makes it quicker.
 use super::super::{
     holder::{forget_visitors, Controller, Over},
-    shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Target, Word},
+    shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Target, Word, LOST},
     Writer, RECORDS, STATE,
 };
 use crate::update::build;
@@ -20,7 +20,7 @@ use std::{
 use uuid::Uuid;
 
 /// How long a start waits for seats that are just ending.
-const JUST_ENDING: Duration = Duration::from_secs(3);
+pub(super) const JUST_ENDING: Duration = Duration::from_secs(3);
 const LOOK: Duration = Duration::from_millis(50);
 /// How long the end of a program can come after its holder's.
 const DYING: Duration = Duration::from_secs(1);
@@ -112,7 +112,7 @@ const NOT_ACCEPTED: &str = "quit: the request to end the terminals is not on rec
 
 /// For as long as time can still change something: while a holder is there,
 /// and a moment longer for what it had started.
-fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Instant) {
+pub(super) fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Instant) {
     let mut last = Instant::now();
     loop {
         let open: Vec<_> = requests
@@ -160,8 +160,6 @@ fn see(controller: &Controller, area: &Path, request: &Request) {
         let _ = shutdown::gone(area, target.birth, evidence);
     }
 }
-/// The holder had no time to say how much output it still had.
-pub(super) const LOST: &str = "its holder was lost, and nothing of it runs any more";
 
 /// Only of one of which everything is confirmed. Returned: what went wrong.
 fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<String> {

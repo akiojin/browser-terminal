@@ -35,6 +35,21 @@ impl Controller<'_> {
     /// told to be a seat, and nothing may be restored or started.
     pub fn left(&self) -> io::Result<Vec<Found>> {
         let _owner = self.active()?;
+        self.go_on_clearing()?;
+        let seats = self.seats()?;
+        // Side by side: one that does not answer costs its time only once.
+        Ok(thread::scope(|scope| {
+            let looks: Vec<_> = seats
+                .iter()
+                .map(|seat| scope.spawn(move || self.look(seat)))
+                .collect();
+            let found = looks.into_iter().map(|look| look.join().unwrap());
+            found.collect()
+        }))
+    }
+
+    /// What had been cleared away only in part when it was cut off.
+    pub(super) fn go_on_clearing(&self) -> io::Result<()> {
         for seat in placement::receipts(self.area)? {
             // (If it fails its folder is still there, or the receipt: the
             // seat cannot be used again before that.)
@@ -42,6 +57,11 @@ impl Controller<'_> {
                 crate::log_warn!("terminal {seat}: clearing it away failed: {e}");
             }
         }
+        Ok(())
+    }
+
+    /// The folders of the seats. An error: something unknown is among them.
+    pub(super) fn seats(&self) -> io::Result<Vec<String>> {
         let state = self.area.join(super::super::STATE);
         match state.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
@@ -61,15 +81,7 @@ impl Controller<'_> {
             require(known, "something unknown is among the terminals")?;
             seats.push(name);
         }
-        // Side by side: one that does not answer costs its time only once.
-        Ok(thread::scope(|scope| {
-            let looks: Vec<_> = seats
-                .iter()
-                .map(|seat| scope.spawn(move || self.look(seat)))
-                .collect();
-            let found = looks.into_iter().map(|look| look.join().unwrap());
-            found.collect()
-        }))
+        Ok(seats)
     }
 
     /// Beside the seat, for whoever comes when this host is gone. (Only the
@@ -110,10 +122,15 @@ impl Controller<'_> {
         }
     }
 
-    pub(super) fn look(&self, seat: &str) -> Found {
+    fn look(&self, seat: &str) -> Found {
+        self.find(seat, true)
+    }
+
+    /// `clear`: what is left of one that is gone goes now.
+    pub(super) fn find(&self, seat: &str, clear: bool) -> Found {
         let mut birth = None;
         let now = self
-            .judge(seat, &mut birth)
+            .judge(seat, &mut birth, clear)
             .unwrap_or_else(|e| Now::Unsure(said(&e)));
         Found {
             seat: seat.to_owned(),
@@ -122,12 +139,15 @@ impl Controller<'_> {
         }
     }
 
-    fn judge(&self, seat: &str, birth: &mut Option<Uuid>) -> io::Result<Now> {
+    fn judge(&self, seat: &str, birth: &mut Option<Uuid>, clear: bool) -> io::Result<Now> {
         let dir = seat_dir(self.area, seat)?;
         placement::forget_visitors(&dir);
         let half = placement::cut_off(&dir)?;
         if fs::read_dir(&dir)?.count() == half.len() {
             // It could not even be said what was about to start.
+            if !clear {
+                return Ok(Now::Gone);
+            }
             half.iter().try_for_each(fs::remove_file)?;
             fs::remove_dir(&dir)?;
             return Ok(Now::Gone);
@@ -144,7 +164,9 @@ impl Controller<'_> {
         })?;
         *birth = Some(Uuid::parse_str(&intent.birth).map_err(io::Error::other)?);
         let gone = |holder, shell| {
-            placement::abandon(&self.install, &dir, &intent, holder, shell)?;
+            if clear {
+                placement::abandon(&self.install, &dir, &intent, holder, shell)?;
+            }
             Ok(Now::Gone)
         };
         let nobody = ProcessId { pid: 0, created: 0 };

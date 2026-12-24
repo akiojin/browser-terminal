@@ -1955,6 +1955,8 @@ impl Core {
             images: Images::numbered_apart(),
             profile: profile.map(|p| p.name.clone()).or_else(|| match &new.profile {
                 Some(Choice::Managed(id)) => self.catalog.as_ref()?.deleted_name(id).map(str::to_owned),
+                // (Whoever starts its shell looks for it, and says so.)
+                Some(Choice::Config(name) | Choice::Named(name)) if !starts => Some(name.clone()),
                 _ => None,
             }),
             pinned: false,
@@ -2983,7 +2985,9 @@ impl Core {
             } else {
                 // Attached clients see why the session ended, then the close.
                 session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
-                self.audit(&session.name, "server", "session closed: server stopped");
+                if self.backend.starts() {
+                    self.audit(&session.name, "server", "session closed: server stopped");
+                }
             }
             session.broadcast(&Outbound::Close);
             if let Some(pty) = session.pty.take() {

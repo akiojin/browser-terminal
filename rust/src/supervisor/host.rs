@@ -545,7 +545,7 @@ impl Seat {
             controller.clear(&self.id, self.birth)?;
             if let Some(area) = self.host.writer.area().filter(|_| self.who.get().is_some()) {
                 // (Only a quit that asked for its end hears it.)
-                let _ = shutdown::gone(area, self.birth, quit::LOST);
+                let _ = shutdown::gone(area, self.birth, shutdown::LOST);
             }
         }
         let records = &self.host.records;

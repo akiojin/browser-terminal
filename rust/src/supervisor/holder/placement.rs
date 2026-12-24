@@ -290,6 +290,7 @@ pub(super) fn abandon(
         shell,
         birth: intent.birth.clone(),
         bytes: 0,
+        ready: 0,
         exited: true,
     };
     save(&path, &(root, intent, done))?;
@@ -539,6 +540,7 @@ mod tests {
             shell: intent.host,
             birth: intent.birth.clone(),
             bytes: 0,
+            ready: 0,
             exited: true,
         };
         finish(&first);
@@ -637,6 +639,7 @@ mod tests {
                     shell: dead,
                     birth: birth.clone(),
                     bytes: 123,
+                    ready: 0,
                     exited: true,
                 },
             )

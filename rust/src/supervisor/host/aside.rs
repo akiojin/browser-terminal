@@ -4,11 +4,11 @@
 //! have comes into the history, but no tab gets a shell. Nothing is ended
 //! from here: the holders do that themselves, on the request.
 use super::super::{
-    holder::Controller,
+    holder::{Controller, Life, Over},
     output::Keep,
     replay::Point,
     rollback::{Held, Holders},
-    shutdown::{self, Save, Standing, Target},
+    shutdown::{self, Save, Standing, Target, LOST},
     Writer,
 };
 use super::{quit, Backend};
@@ -16,6 +16,7 @@ use crate::{
     coordinator::{CoreConfig, Coordinator},
     pty::{EventSink, Left, Pty, PtyBackend, PtyEvent, SpawnSpec},
     store,
+    update::process::ProcessId,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,11 +43,6 @@ struct TakenUp {
     /// Told of the last save.
     saved: Mutex<Option<Save>>,
 }
-impl TakenUp {
-    fn births(&self) -> BTreeSet<Uuid> {
-        self.host.taken()
-    }
-}
 impl PtyBackend for TakenUp {
     fn spawn(&self, _: &SpawnSpec, _: EventSink) -> io::Result<Box<dyn Pty>> {
         Err(io::Error::other("no program is started for a rollback"))
@@ -63,7 +59,6 @@ impl PtyBackend for TakenUp {
         let sink: EventSink = Box::new(move |event| {
             let after = match &event {
                 PtyEvent::Kept(chunk) => chunk.after.raw,
-                PtyEvent::Exited => u64::MAX,
                 _ => 0,
             };
             sink(event);
@@ -104,6 +99,8 @@ pub struct Aside {
     up: Option<Up>,
     /// What the final save has.
     covered: BTreeSet<Uuid>,
+    /// Those that were lost, also when nothing is there any more to see it by.
+    lost: Vec<Target>,
 }
 
 impl Aside {
@@ -127,7 +124,17 @@ impl Aside {
                 .collect(),
             up: None,
             covered: BTreeSet::new(),
+            lost: vec![],
         })
+    }
+
+    /// What is only just ending from an earlier quit gets its moment, as at
+    /// any start.
+    pub fn settle(&self) -> io::Result<()> {
+        let asked = shutdown::requests(&self.area)?.readable;
+        let until = Instant::now() + quit::JUST_ENDING;
+        quit::wait(&self.controller()?, &self.area, &asked, until);
+        Ok(())
     }
 
     pub fn epoch(&self) -> io::Result<Uuid> {
@@ -140,10 +147,17 @@ impl Aside {
 
     /// What the user is to know of what has ended.
     pub fn said(&self, ended: &[Standing]) -> Vec<String> {
-        let mut lines = vec![];
-        for line in ended.iter().flat_map(|s| quit::said(s, self.persist)) {
-            if !lines.contains(&line) {
-                lines.push(line);
+        let (mut lines, mut told) = (vec![], BTreeSet::new());
+        let me = ProcessId::current();
+        for of in ended {
+            for line in quit::said(of, self.persist) {
+                // (Two of them can name the same seat.)
+                if told.insert(line.clone()) {
+                    lines.push(match of.request.writer == me {
+                        true => line,
+                        false => format!("the last quit: {line}"),
+                    });
+                }
             }
         }
         lines
@@ -155,67 +169,62 @@ impl Aside {
         Ok(open.collect())
     }
 
-    /// Until what each had when it was asked is here.
-    fn take_over(&self, backend: &TakenUp) -> io::Result<()> {
-        let taken = backend.at.lock().unwrap().clone();
-        let mut open = vec![];
-        for (seat, at) in taken {
-            // (One that went meanwhile has said its last.)
-            if let Ok(status) = self.controller()?.reconnect(&seat) {
-                open.push((seat, at, status.bytes));
+    /// Until what each has now is here. Returned: those of which it does not
+    /// come, and why. (Of one whose holder is gone nothing more can come.)
+    fn take_over(&self, backend: &TakenUp, seats: &[Held]) -> io::Result<Vec<(Uuid, String)>> {
+        struct Behind<'a> {
+            target: &'a Target,
+            at: Arc<AtomicU64>,
+            to: u64,
+            last: u64,
+            moved: Instant,
+        }
+        let not = |target: &Target, why| (target.birth, format!("terminal {}: {why}", target.seat));
+        let (mut missing, mut open) = (vec![], vec![]);
+        for target in seats.iter().map(|s| &s.target) {
+            let Some(at) = backend.at.lock().unwrap().get(&target.seat).cloned() else {
+                continue;
+            };
+            match self.controller()?.reconnect(&target.seat) {
+                Ok(status) => open.push(Behind {
+                    target,
+                    at,
+                    to: status.ready,
+                    last: 0,
+                    moved: Instant::now(),
+                }),
+                Err(e) if target.holder.is_running() => missing.push(not(target, e.to_string())),
+                Err(_) => {}
             }
         }
-        let far = |open: &[(String, Arc<AtomicU64>, u64)]| -> Vec<u64> {
-            open.iter().map(|(_, at, _)| at.load(Ordering::Acquire)).collect()
-        };
-        let (mut last, mut moved) = (far(&open), Instant::now());
-        loop {
-            let now = far(&open);
-            let Some(behind) = open.iter().zip(&now).position(|((_, _, to), at)| at < to) else {
-                return Ok(());
-            };
-            if now != last {
-                (last, moved) = (now, Instant::now());
-            }
-            if moved.elapsed() > STILL {
-                let seat = &open[behind].0;
-                return Err(io::Error::other(format!("the output of terminal {seat} does not come")));
-            }
+        while !open.is_empty() {
+            open.retain_mut(|seat| {
+                let now = seat.at.load(Ordering::Acquire);
+                if now >= seat.to || !seat.target.holder.is_running() {
+                    return false;
+                }
+                if now != seat.last {
+                    (seat.last, seat.moved) = (now, Instant::now());
+                }
+                let still = seat.moved.elapsed() > STILL;
+                if still {
+                    missing.push(not(seat.target, "its output does not come".into()));
+                }
+                !still
+            });
             thread::sleep(LOOK);
         }
-    }
-}
-
-impl Holders for Aside {
-    fn seats(&mut self) -> io::Result<Vec<Held>> {
-        let controller = self.controller()?;
-        let there = controller.there(&self.asked()?)?;
-        let held = there.into_iter().map(|(target, ended)| {
-            let (name, stored) = self.tabs.get(&target.seat).cloned().unzip();
-            let lock = match controller.kept_lock(&target.seat, target.birth) {
-                Ok(Some(lock)) => lock.map(|lock| lock.info.revision),
-                // (None was kept beside it yet, or its folder is gone.)
-                Ok(None) => stored.flatten(),
-                Err(_) if ended => stored.flatten(),
-                Err(e) => return Err(e),
-            };
-            Ok(Held {
-                name,
-                target,
-                lock,
-                ended,
-            })
-        });
-        held.collect()
+        Ok(missing)
     }
 
-    fn prepare(&mut self) -> io::Result<()> {
-        let Some(cfg) = self.cfg.take().filter(|_| self.persist) else {
-            return Ok(());
-        };
-        let reading = store::read_for_restore(&self.store, &self.area);
+    fn take_up(&mut self) -> io::Result<()> {
         let mut host = Backend::new(self.writer.clone(), Keep::Disk);
         host.aside = true;
+        let Some(cfg) = self.cfg.take().filter(|_| self.persist) else {
+            // (Nothing is saved: only what is over is cleared away.)
+            return host.left().map(drop);
+        };
+        let reading = store::read_for_restore(&self.store, &self.area);
         let backend = Arc::new(TakenUp {
             host,
             at: Mutex::default(),
@@ -229,22 +238,76 @@ impl Holders for Aside {
             let _in = runtime.enter();
             Coordinator::start(cfg, backend.clone())
         };
-        let no = || io::Error::other("the tabs could not be taken up");
-        runtime
-            .block_on(coordinator.begin_restore(Some(reading)))
-            .map_err(|_| no())?;
-        self.take_over(&backend)?;
-        let saved = runtime.block_on(coordinator.save());
+        let restored = runtime.block_on(coordinator.begin_restore(Some(reading)));
         // (Kept, for its threads: whatever comes now, nothing has ended.)
         self.up = Some(Up {
             runtime,
             coordinator,
             backend,
         });
-        match saved {
-            Some(Save::Done) => Ok(()),
-            _ => Err(io::Error::other("the tabs and their output could not be saved")),
+        restored
+            .map(drop)
+            .map_err(|_| io::Error::other("the tabs could not be taken up"))
+    }
+}
+
+impl Holders for Aside {
+    fn seats(&mut self) -> io::Result<Vec<Held>> {
+        let mut known = self.asked()?;
+        known.extend(self.lost.iter().cloned());
+        let there = self.controller()?.there(&known)?;
+        for (target, life) in &there {
+            if *life == Life::Over(Over::Seen) && !self.lost.contains(target) {
+                self.lost.push(target.clone());
+            }
         }
+        let controller = self.controller()?;
+        let held = there.into_iter().map(|(target, life)| {
+            let (name, stored) = self.tabs.get(&target.seat).cloned().unzip();
+            let lock = match controller.kept_lock(&target.seat, target.birth) {
+                Ok(Some(lock)) => lock.map(|lock| lock.info.revision),
+                // (None was kept beside it yet, or its folder is gone.)
+                Ok(None) => stored.flatten(),
+                Err(_) if matches!(life, Life::Over(_)) => stored.flatten(),
+                Err(e) => return Err(e),
+            };
+            Ok(Held {
+                name,
+                lock,
+                ended: life != Life::Running,
+                lost: self.lost.contains(&target),
+                target,
+            })
+        });
+        held.collect()
+    }
+
+    fn prepare(&mut self, seats: &[Held]) -> io::Result<Vec<Held>> {
+        // On record while there is something of them to see it by, for the next
+        // start if this goes no further.
+        let asked = shutdown::requests(&self.area)?.readable;
+        for lost in &self.lost {
+            if asked.iter().any(|r| r.targets.contains(lost)) {
+                shutdown::gone(&self.area, lost.birth, LOST)?;
+            }
+        }
+        if self.up.is_none() {
+            self.take_up()?;
+        }
+        let Some(up) = &self.up else {
+            return Ok(vec![]);
+        };
+        if let Some((_, why)) = self.take_over(&up.backend, seats)?.pop() {
+            return Err(io::Error::other(why));
+        }
+        match up.runtime.block_on(up.coordinator.save()) {
+            Some(Save::Done) => {}
+            _ => return Err(io::Error::other("the tabs and their output could not be saved")),
+        }
+        // (One that went meanwhile is seen at the next look.)
+        let taken = up.backend.host.taken();
+        let not = |s: &&Held| s.target.holder.is_running() && !taken.contains(&s.target.birth);
+        Ok(seats.iter().filter(not).cloned().collect())
     }
 
     fn save(&mut self, seats: &[Held]) -> (Save, BTreeSet<Uuid>) {
@@ -257,8 +320,11 @@ impl Holders for Aside {
             let how = if all { Save::Done } else { Save::Failed };
             return (how, self.covered.clone());
         };
-        let _ = self.take_over(&up.backend);
-        let covered = up.backend.births();
+        let mut covered = up.backend.host.taken();
+        match self.take_over(&up.backend, seats) {
+            Ok(missing) => covered.retain(|birth| missing.iter().all(|(m, _)| m != birth)),
+            Err(_) => covered.clear(),
+        }
         up.runtime.block_on(up.coordinator.shutdown());
         up.runtime.shutdown_background();
         let how = up.backend.saved.lock().unwrap().unwrap_or(Save::Failed);
@@ -282,7 +348,11 @@ pub fn listed(seats: &[Held]) -> Vec<String> {
     let line = |s: &Held| {
         let name = s.name.as_deref().unwrap_or("(not saved yet)");
         let locked = if s.lock.is_some() { ", locked" } else { "" };
-        let ended = if s.ended { ", its program has ended" } else { "" };
+        let ended = match (s.lost, s.ended) {
+            (true, _) => ", its terminal was lost: the last output may be missing",
+            (_, true) => ", its program has ended",
+            _ => "",
+        };
         format!("  {}  {name}{locked}{ended}", s.target.seat)
     };
     let mut lines: Vec<_> = seats.iter().map(line).collect();

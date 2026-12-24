@@ -500,6 +500,10 @@ pub(super) fn reclaimed_by(me: ProcessId, area: &Path, birth: Uuid, reclaim: &Re
     })
 }
 
+/// The evidence where the holder had no time to say how much output it still
+/// had.
+pub const LOST: &str = "its holder was lost, and nothing of it runs any more";
+
 /// The data writer has seen for itself that the shell and all descendants
 /// of this start are gone (BT-003 FR-86), where the holder could not say so
 /// any more: it was ended with the system, or its disk was full. That the

@@ -32,7 +32,6 @@ use super::manifest::{Installed, STORE_FORMAT};
 use super::version::Version;
 use super::{build, local, stage};
 use crate::config::{self, Config};
-use bt_install::selection::Slot;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod kept;
@@ -267,19 +266,22 @@ fn rollback(loaded: &config::Loaded) -> Result<String, String> {
     writer.acquire(&dir)?;
     crate::supervisor::left_behind(&dir)?;
     let reading = store::read_store(&store::store_path(&dir));
-    if reading.failure.is_some() { return Err("cannot reliably count affected sessions".into()); }
+    // (Without persistence there may never have been one.)
+    let none = |f: &store::LoadFailure| f.kind == store::FailureKind::Missing && !loaded.cfg.persist_sessions;
+    if reading.failure.as_ref().is_some_and(|f| !none(f)) { return Err("cannot reliably count affected sessions".into()); }
     let affected = reading.bindings.values().filter(|b| b.profile_ref.is_some() || b.assignment != 0).count();
     let mut deferred = None;
     let swapped = super::permit::manual_rollback(&install, &current, affected, |warning| {
-        let agree = || confirmed(warning, previous);
+        let question = format!("Switch to slot {previous}?");
         #[cfg(any(windows, target_os = "macos"))]
         if crate::supervisor::keeps() {
-            return kept::make_way(loaded, &dir, &writer, agree).unwrap_or_else(|why| {
+            return kept::make_way(loaded, &dir, &writer, confirmed, (warning, &question)).unwrap_or_else(|why| {
                 deferred = Some(why);
                 false
             });
         }
-        if !agree() {
+        println!("{warning}");
+        if !confirmed(&question, "ROLLBACK") {
             return false;
         }
         deferred = crate::supervisor::check(&dir).err();
@@ -289,12 +291,11 @@ fn rollback(loaded: &config::Loaded) -> Result<String, String> {
     swapped.map(|_| format!("selected slot {previous}")).ok_or_else(|| "rollback cancelled".into())
 }
 
-fn confirmed(warning: &str, previous: Slot) -> bool {
+fn confirmed(question: &str, word: &str) -> bool {
     use std::io::Write;
-    println!("{warning}");
-    print!("Switch to slot {previous}? Type ROLLBACK to confirm: ");
+    print!("{question} Type {word} to confirm: ");
     let mut line = String::new();
-    std::io::stdout().flush().is_ok() && std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "ROLLBACK"
+    std::io::stdout().flush().is_ok() && std::io::stdin().read_line(&mut line).is_ok() && line.trim() == word
 }
 
 fn run(command: &Command) -> (Vec<String>, i32) {

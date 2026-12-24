@@ -9,7 +9,7 @@ use crate::{
     pty, store,
     supervisor::{
         host::{listed, Aside},
-        rollback::{self, Changes, Refused},
+        rollback::{self, Changes, Held, Refused},
         shutdown::RECLAIM_WAIT,
         Writer,
     },
@@ -25,7 +25,8 @@ pub(super) fn make_way(
     loaded: &Loaded,
     area: &Path,
     writer: &Arc<Writer>,
-    agree: impl Fn() -> bool,
+    ask: impl Fn(&str, &str) -> bool,
+    (warning, question): (&str, &str),
 ) -> Result<bool, String> {
     let cfg = &loaded.cfg;
     let disk = DiskQueue::start();
@@ -50,18 +51,30 @@ pub(super) fn make_way(
     let cannot = |e: std::io::Error| format!("the terminals that are kept cannot be told: {e}");
     let mut seats = Aside::new(writer.clone(), store, core).map_err(cannot)?;
     let epoch = seats.epoch().map_err(cannot)?;
+    seats.settle().map_err(cannot)?;
+    let then = match cfg.persist_sessions {
+        true => "The tabs and their output are kept",
+        false => "Nothing of them is saved (persist_sessions is off): the tabs and their output are gone afterwards",
+    };
     let mut result = Ok(false);
     for _ in 0..ASKED {
-        let way = rollback::make_way(area, epoch, &mut seats, RECLAIM_WAIT, |held| {
+        let agree = |held: &[Held]| {
             if !held.is_empty() {
                 println!(
-                    "{} The other version does not know them, so they end first, and the work in them ends. The tabs and their output are kept:",
-                    running(held.len())
+                    "{} The other version does not know them, so they end first, and the work in them ends. {then}:",
+                    counted(held.len())
                 );
                 listed(held).iter().for_each(|line| println!("{line}"));
             }
-            agree()
-        });
+            println!("{warning}");
+            ask(question, "ROLLBACK")
+        };
+        let lose = |held: &[Held]| {
+            println!("What these terminals put out since their last save cannot be saved, and is lost if you go on:");
+            listed(held).iter().for_each(|line| println!("{line}"));
+            ask("Go on without it?", "LOSE")
+        };
+        let way = rollback::make_way(area, epoch, &mut seats, RECLAIM_WAIT, agree, lose);
         let say = |ended: &[_]| {
             for line in seats.said(ended) {
                 println!("{line}");
@@ -108,10 +121,10 @@ pub(super) fn make_way(
     result
 }
 
-fn running(n: usize) -> String {
+fn counted(n: usize) -> String {
     match n {
-        1 => "1 terminal is still running.".into(),
-        n => format!("{n} terminals are still running."),
+        1 => "1 terminal is kept.".into(),
+        n => format!("{n} terminals are kept."),
     }
 }
 
