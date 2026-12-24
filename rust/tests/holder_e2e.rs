@@ -525,3 +525,69 @@ fn a_silent_peer_does_not_keep_the_writer_out() {
     }
     area.call(id, "stop", &first.birth);
 }
+
+/// BT-002 AC-13 (#356). The record here is never changed. The holder of
+/// another version is asked over its own channel, and refuses.
+#[test]
+fn a_holder_refuses_another_protocol_over_the_wire() {
+    use browser_terminal::supervisor::holder::transport::{self, Endpoint};
+    use browser_terminal::update::process::ProcessId;
+    use serde_json::{json, Value};
+    use std::io::Read;
+    use std::time::Instant;
+
+    let area = Area::new();
+    let id = "a1000001";
+    let first = area.call(id, "start", "");
+    let dir = area.0.join("pty-supervisor").join(id);
+    let load = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap()
+    };
+    let intent = load("intent");
+    let common = intent["protocol"].as_u64().unwrap();
+    let endpoint = Endpoint::Seat(Uuid::parse_str(&first.birth).unwrap());
+    let ask = |protocol: u64| -> Option<Value> {
+        let start = Instant::now();
+        let mut link = loop {
+            match transport::connect(endpoint, first.holder.pid) {
+                Ok(link) => break link,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(5), "{e}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let request = json!({
+            "generation":{"host":ProcessId::current(),"nonce":"trial"},
+            "holder":first.holder,"area":intent["area"],"birth":first.birth,
+            "protocol":protocol,"secret":load("secret"),"action":{"Query":{"seat":id}}
+        })
+        .to_string();
+        link.write_all(&(request.len() as u32).to_le_bytes())
+            .unwrap();
+        link.write_all(request.as_bytes()).unwrap();
+        let asked = Instant::now();
+        let mut size = [0; 4];
+        if link.read_exact(&mut size).is_err() {
+            // The holder closed it. It did not just fail to answer.
+            assert!(asked.elapsed() < Duration::from_secs(3));
+            return None;
+        }
+        let mut answer = vec![0; u32::from_le_bytes(size) as usize];
+        link.read_exact(&mut answer).unwrap();
+        link.write_all(&[1]).unwrap();
+        Some(serde_json::from_slice(&answer).unwrap())
+    };
+    let generation = fs::read(dir.join("generation")).unwrap();
+    for other in [common - 1, common + 1] {
+        assert_eq!(ask(other), None, "answered version {other}");
+    }
+    // Only the version made the difference.
+    let answer = ask(common).expect("refused its own version");
+    assert_eq!(answer["protocol"], common);
+    assert_eq!(answer["nonce"], "trial");
+    assert_eq!(answer["birth"], first.birth);
+    assert_eq!(fs::read(dir.join("generation")).unwrap(), generation);
+    let again = area.call(id, "inspect", "");
+    assert_eq!((again.holder, again.shell), (first.holder, first.shell));
+    assert!(!again.exited);
+    area.call(id, "stop", &first.birth);
+}
