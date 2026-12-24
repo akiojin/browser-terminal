@@ -110,9 +110,10 @@ function holders(dir) {
     if (fs.existsSync(path.join(area, seat, "finished"))) return null;
     let text;
     try { text = fs.readFileSync(path.join(area, seat, "result"), "utf8"); } catch (e) { absent(e); return null; }
-    let pid = null;
-    try { pid = JSON.parse(text).started.pid; } catch (e) { /* said below */ }
-    if (!Number.isInteger(pid)) throw new Error(`which process holds the session ${seat} cannot be read`);
+    let said = {};
+    try { said = JSON.parse(text) || {}; } catch (e) { /* said below */ }
+    const pid = said.started && said.started.pid;
+    if (!Number.isInteger(pid)) throw new Error(`which process holds the session ${seat} cannot be read: ${JSON.stringify(said.error) || "its record is damaged"}`);
     return pid;
   }).filter(Boolean);
 }
@@ -225,10 +226,10 @@ function installed(file) {
 
 async function round(opt) {
   const server = opt.live ? installed(opt.config) : await ownServer(opt.server);
-  let ws = null, id = null, proc = null, lost = false;
+  let ws = null, id = null, proc = null, open = false, lost = false;
   const headers = { Authorization: `Bearer ${server.token}` };
   const api = async (where, method = "GET") => {
-    const res = await fetch(`http://127.0.0.1:${server.port}${where}`, { method, headers });
+    const res = await fetch(`http://127.0.0.1:${server.port}${where}`, { method, headers, signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`${method} ${where}: ${res.status}`);
     return method === "GET" ? res.json() : null;
   };
@@ -257,6 +258,7 @@ async function round(opt) {
       if (marks) said = marks[marks.length - 1].slice(5);
       tail = tail.slice(-11);
     };
+    ws.onopen = () => { open = true; };
     ws.onclose = () => { lost = true; };
     const until = async (what, ready, seconds) => {
       for (const end = Date.now() + seconds * 1000; !ready();) {
@@ -295,7 +297,7 @@ async function round(opt) {
     // (Stopped before the server has said which session is this round's: it
     // is made all the same, so its name is waited for.)
     for (const end = Date.now() + 5000; opt.live && ws && !id && !lost && Date.now() < end;) await pause(50);
-    let left = ws && !id ? "it is not known which" : null;
+    let left = open && !id ? "it is not known which" : null;
     for (let i = 0; id && i < 5; i++) {
       if (i) await pause(2000);
       left = await api(`/sessions/${id}`, "DELETE").then(() => null, (e) => (/: 404$/.test(e.message) ? null : e.message));
@@ -325,4 +327,6 @@ function table(report) {
   const report = await round(opt);
   if (opt.out) fs.writeFileSync(opt.out, JSON.stringify(report, null, 1) + "\n");
   console.log(table(report));
-})().catch((e) => { console.error(String(e.message || e)); process.exitCode = 1; });
+})().catch((e) => { console.error(String(e.message || e)); process.exitCode = 1; })
+  // (A socket or a sampler that does not end keeps node here no longer than this.)
+  .finally(() => setTimeout(() => process.exit(), 5000).unref());
