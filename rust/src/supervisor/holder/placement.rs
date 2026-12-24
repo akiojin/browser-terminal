@@ -266,22 +266,14 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent, done: &Status) -
     require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
     let path = receipt(&intent.area, &intent.seat);
     require(!path.try_exists()?, "release already pending")?;
+    say_login_end(dir, intent);
     save(&path, &(root, intent, done))?;
     finish_release(root, dir, intent, &path)
 }
 
-/// Of a seat whose holder is gone, or never came, and of which nothing runs:
-/// the caller has made sure of that.
-pub(super) fn abandon(
-    root: &Path,
-    dir: &Path,
-    intent: &Intent,
-    holder: ProcessId,
-    shell: ProcessId,
-) -> io::Result<()> {
-    let _guard = guard(root)?;
+/// Nobody reads it after this: the folder goes.
+fn say_login_end(dir: &Path, intent: &Intent) {
     if let Ok(note) = load::<Note>(&dir.join(LOGIN_END)) {
-        // (Nobody reads it after this.)
         match note {
             Note::Ended { how, reaped: true } => {
                 crate::log_info!("terminal {}: ended with its login ({how})", intent.seat)
@@ -294,6 +286,19 @@ pub(super) fn abandon(
             }
         }
     }
+}
+
+/// Of a seat whose holder is gone, or never came, and of which nothing runs:
+/// the caller has made sure of that.
+pub(super) fn abandon(
+    root: &Path,
+    dir: &Path,
+    intent: &Intent,
+    holder: ProcessId,
+    shell: ProcessId,
+) -> io::Result<()> {
+    let _guard = guard(root)?;
+    say_login_end(dir, intent);
     let path = receipt(&intent.area, &intent.seat);
     let done = Status {
         holder,
