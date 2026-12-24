@@ -19,6 +19,7 @@ jobs:
         with:
           node-version: 22
       - run: node tests/term-core.test.js
+      - run: node tests/terminal-state.test.js
       - run: node --test rust/spikes/291/terminal.test.cjs
 
   # The product (rust/): build and tests on Windows, Linux and macOS, then
