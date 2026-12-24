@@ -185,6 +185,9 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // product a seat before the rollout gates have been met.
 pub mod replay;
 pub mod output;
+// Files and decisions only (BT-005 FR-21). Nothing calls it yet.
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+pub mod shutdown;
 
 // BT-009 FR-51/52. Only for the tabs whose PTY a holder keeps.
 pub mod terminal;
