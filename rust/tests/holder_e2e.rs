@@ -907,6 +907,10 @@ mod operator {
             assert!(code != 0 && all.contains("A quit is not settled"), "{all}");
         }
         shutdown::gone(&area.0, one.birth, "seen by the test").unwrap();
+        // What a server left that was cut off while it cleared a seat away.
+        let records = area.0.join("pty-supervisor/records");
+        fs::create_dir(&records).unwrap();
+        fs::write(records.join(format!("{}.json", one.birth)), "{}").unwrap();
         let (all, code) = supervisor(&area, &["quit"]);
         assert!(code == 0 && all.contains("confirmed now"), "{all}");
         assert!(!area.0.join("pty-supervisor").exists());

@@ -406,6 +406,13 @@ fn a_tab_without_a_holder_leaves_no_trace_of_one() {
     lines(&Product::new(false));
 }
 
+fn everything(dir: &std::path::Path, all: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        all.push(entry.path());
+        everything(&entry.path(), all);
+    }
+}
+
 fn end(pid: u32) {
     let done = if cfg!(windows) {
         Command::new("taskkill")
@@ -882,7 +889,8 @@ fn an_operator_ends_one_tab_through_the_server_that_has_it() {
     let (all, code) = product.run(&config, &["supervisor", "stop", &other]);
     assert!(code == 0 && all.contains("the server closed its tab"), "{all}");
     assert!(product.session(&other).is_none() && product.session(&one).is_some());
-    assert!(!product.seat(&other).join("intent").exists());
+    // (Its folder goes a moment after its holder.)
+    product.wait("its place was not cleared", || !product.seat(&other).exists());
     assert!(product.json("GET", "/past-sessions", "").to_string().contains(&other));
 
     // With its key, or nothing of it could be cleaned up here.
@@ -926,7 +934,9 @@ fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
     let args = ["supervisor", "quit", "--config", config.to_str().unwrap()].map(String::from);
     let shown = terminal::on_a_terminal(&product.dir, program.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"));
     assert!(shown.contains("ended: 2"), "{shown}");
-    assert!(!product.dir.join("pty-supervisor").exists());
+    let mut left = vec![];
+    everything(&product.dir.join("pty-supervisor"), &mut left);
+    assert!(left.is_empty() && !product.dir.join("pty-supervisor").exists(), "{left:?}");
     product.start();
     for id in [&locked, &other] {
         assert_eq!(product.session(id).unwrap()["alive"], true);

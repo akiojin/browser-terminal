@@ -288,8 +288,31 @@ fn settle(area: &Path) -> bool {
     for request in shutdown::requests(area).unwrap_or_default().readable {
         let _ = shutdown::clear(area, &request);
     }
+    let _ = forget_all(area);
     let _ = shutdown::sweep(area);
     shutdown::requests(area).is_ok_and(|left| left.readable.is_empty() && left.unreadable.is_empty())
+}
+
+/// A server that ended while it cleared a seat away can have left the
+/// recovery record. Where no seat is left at all it is about nothing.
+fn forget_all(area: &Path) -> io::Result<()> {
+    let state = area.join(super::super::STATE);
+    let records = state.join(super::super::RECORDS);
+    for entry in fs::read_dir(&state)? {
+        let name = entry?.file_name();
+        if name != super::super::RECORDS && name != shutdown::DIR {
+            return Ok(());
+        }
+    }
+    for entry in fs::read_dir(&records)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let birth = name.to_str().and_then(|name| name.split_once(".json"));
+        if birth.is_some_and(|(birth, _)| Uuid::parse_str(birth).is_ok()) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir(records)
 }
 
 /// The same where there is no seat any more. The caller owns the area.
