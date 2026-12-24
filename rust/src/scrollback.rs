@@ -276,7 +276,7 @@ pub(crate) mod cut {
     pub struct Head {
         scanner: Scanner,
         continuations: u8,
-        /// Bytes of the control string that is open.
+        /// Length of the control string that is open.
         string: usize,
     }
     impl Default for Head {
@@ -303,10 +303,11 @@ pub(crate) mod cut {
             // One that goes on longer than an image can be is taken to be
             // over, as where the images are lifted out (FR-80).
             self.string = match self.scanner.state {
-                State::Osc | State::OscEsc => self.string + 1,
+                // (With the two bytes that opened it, as there.)
+                State::Osc | State::OscEsc => self.string.max(1) + 1,
                 _ => 0,
             };
-            if self.string > STRING_MAX {
+            if self.string >= STRING_MAX {
                 self.scanner.state = State::Ground;
                 self.string = 0;
             }

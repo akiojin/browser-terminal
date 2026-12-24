@@ -12,27 +12,93 @@
 //! * `at`: after the images became references, including what was lost.
 //! * `out`: what the history of this PTY holds up to there.
 //!
-//! In memory only. This grants no input and says nothing about the state
-//! of the terminal at a boundary (BT-009 FR-51).
+//! The newest of it is in memory, what is older in files (`Keep`). Nothing in
+//! here reads or writes one: `work` and `Next::Fetch` say what is to be done,
+//! and the reader of the PTY waits for neither. This grants no input and says
+//! nothing about the state of the terminal at a boundary (BT-009 FR-51).
 use super::replay::{Birth, Loss, Notice, Point};
 use crate::image::{Image, Images};
 use crate::scrollback::cut::Head;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
-/// The most unsaved output of one seat that is kept in memory (owner's
-/// decision of 2026-12-24, #291). What arrives counts, not what was sent.
-pub const MEMORY: usize = 8 * 1024 * 1024;
+/// The most unsaved output of one seat (owner's decision of 2026-12-24,
+/// #291). What arrives counts, not what was sent.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub memory: usize,
+    /// With the files, and what is in memory.
+    pub disk: usize,
+    /// So much is moved to a file, or given up, at once.
+    pub part: usize,
+    /// Boundaries closer together than this are not all remembered.
+    pub spacing: u64,
+}
+pub const LIMITS: Limits = Limits {
+    memory: 8 * 1024 * 1024,
+    disk: 64 * 1024 * 1024,
+    part: 256 * 1024,
+    spacing: 16 * 1024,
+};
 /// A chunk is no longer than this, unless a single control string is.
 pub const CHUNK: usize = 256 * 1024;
-/// Boundaries closer together than this are not all remembered.
-const SPACING: u64 = 16 * 1024;
 /// Without a save (persistence off) the ends of chunks would pile up.
 const GIVEN: usize = 4096;
-/// The string terminator. The chunk before a loss can end inside a sequence
-/// or a character, whose rest is gone: it must not swallow what follows.
-/// Without one open, a terminal ignores it.
-const CLOSED: &[u8] = b"\x1b\\";
+/// Closes whatever is open, and shows nothing. The chunk before a loss can
+/// end inside a sequence or a character, whose rest is gone: it must not
+/// swallow what follows. (`ESC \` alone would show the `\` after `ESC (`. The
+/// same bytes are tried on the page's emulator in tests/term-core.test.js.)
+const CLOSED: &[u8] = b"\x1b\x1b\x1b\\";
+
+/// Where the host lets the output be kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Keep {
+    /// Persistence is off. Files there already go when they were given.
+    Memory,
+    Disk,
+    /// The store must not be written (BT-003 FR-35): no new file, and those
+    /// there stay as they are.
+    Paused,
+}
+
+/// What is to be done with the files, by the place where they begin.
+pub enum Work {
+    Write(u64, Arc<Vec<u8>>),
+    Remove(u64),
+}
+
+pub enum Next {
+    Chunk(Chunk),
+    /// This file is needed first.
+    Fetch(u64),
+    Nothing,
+}
+
+struct Part {
+    at: u64,
+    len: usize,
+    /// The first place in it where a sequence or a character can begin.
+    safe: Option<u64>,
+    body: Body,
+}
+enum Body {
+    Memory(Arc<Vec<u8>>),
+    File(Option<Vec<u8>>),
+}
+impl Part {
+    fn end(&self) -> u64 {
+        self.at + self.len as u64
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        match &self.body {
+            Body::Memory(bytes) => Some(bytes),
+            Body::File(bytes) => bytes.as_deref(),
+        }
+    }
+    fn in_memory(&self) -> bool {
+        matches!(self.body, Body::Memory(_))
+    }
+}
 
 /// Where the output could be cut without splitting an image sequence.
 struct Mark {
@@ -61,26 +127,20 @@ pub struct Chunk {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Default)]
-struct Seek {
-    /// The parser's state at `at`.
-    head: Head,
-    at: u64,
-    found: Option<u64>,
-}
-
 pub struct Output {
-    limit: usize,
+    limits: Limits,
+    keep: Keep,
     images: Images,
     raw: u64,
-    bytes: VecDeque<u8>,
-    /// `at` of the first byte kept.
-    start: u64,
-    /// The parser's state at `start`.
-    head: Head,
-    /// The search for a place to go on after a loss. It follows the output
-    /// once, however often it is asked for.
-    seek: Seek,
+    /// `at` after the last byte.
+    end: u64,
+    /// Up to here it is saved.
+    released: u64,
+    /// In order. Where one does not begin at the end of the one before,
+    /// what was between them is lost. The last one is in memory, and grows.
+    parts: VecDeque<Part>,
+    /// The parser's state at `end`.
+    tail: Head,
     marks: VecDeque<Mark>,
     origin: Point,
     /// The end of the last chunk, where the next one begins.
@@ -90,20 +150,35 @@ pub struct Output {
     given: VecDeque<Given>,
     settled: u64,
     finished: bool,
+    /// The part that is being written to its file.
+    writing: Option<u64>,
+    /// Files whose part is gone.
+    removed: VecDeque<u64>,
+    /// Files cannot be written for now.
+    stalled: bool,
+}
+
+/// Where the output goes on after a place.
+struct Place {
+    /// Something in between is lost, up to here at least.
+    lost_to: Option<u64>,
+    /// Unknown while what remains is inside a sequence.
+    from: Option<u64>,
 }
 
 impl Output {
     /// `last_id`: the images of this PTY are numbered after it.
-    pub fn new(birth: Birth, last_id: u64, limit: usize) -> Self {
+    pub fn new(birth: Birth, last_id: u64, limits: Limits, keep: Keep) -> Self {
         let origin = Point::origin(birth, last_id);
         Self {
-            limit,
+            limits,
+            keep,
             images: Images::numbered_after(last_id),
             raw: 0,
-            bytes: VecDeque::new(),
-            start: 0,
-            head: Head::default(),
-            seek: Seek::default(),
+            end: 0,
+            released: 0,
+            parts: VecDeque::new(),
+            tail: Head::default(),
             marks: VecDeque::new(),
             cursor: origin.clone(),
             cursor_at: 0,
@@ -118,28 +193,159 @@ impl Output {
             origin,
             settled: 0,
             finished: false,
-        }
-    }
-
-    fn end(&self) -> u64 {
-        self.start + self.bytes.len() as u64
-    }
-
-    fn drop_front(&mut self, n: usize) {
-        self.head.consume(self.bytes.drain(..n));
-        self.start += n as u64;
-        while self.marks.front().is_some_and(|m| m.at < self.start) {
-            self.marks.pop_front();
+            writing: None,
+            removed: VecDeque::new(),
+            stalled: false,
         }
     }
 
     /// Never refuses: the reader of the PTY must not stop (FR-88).
     pub fn push(&mut self, read: &[u8]) {
         self.raw += read.len() as u64;
-        self.bytes.extend(self.images.lift(read));
-        let over = self.bytes.len().saturating_sub(self.limit);
-        self.drop_front(over);
+        let lifted = self.images.lift(read);
+        let mut rest = &lifted[..];
+        while !rest.is_empty() {
+            if self.parts.back().is_none_or(|p| p.len >= self.limits.part) {
+                self.parts.push_back(Part {
+                    at: self.end,
+                    len: 0,
+                    safe: None,
+                    body: Body::Memory(Arc::default()),
+                });
+            }
+            let part = self.parts.back_mut().unwrap();
+            let (now, later) = rest.split_at(rest.len().min(self.limits.part - part.len));
+            for (i, &b) in now.iter().enumerate() {
+                if part.safe.is_none() && self.tail.starts(b) {
+                    part.safe = Some(self.end + i as u64);
+                }
+                self.tail.consume([b].into_iter());
+            }
+            let Body::Memory(bytes) = &mut part.body else {
+                unreachable!("only a full part goes to a file");
+            };
+            Arc::make_mut(bytes).extend_from_slice(now);
+            part.len += now.len();
+            self.end += now.len() as u64;
+            rest = later;
+        }
+        self.fit();
         self.mark();
+    }
+
+    /// Unsaved bytes of the parts that `which` names.
+    fn unsaved(&self, which: impl Fn(&Part) -> bool) -> usize {
+        self.parts
+            .iter()
+            .filter(|p| which(p))
+            .map(|p| (p.end() - p.at.max(self.released)) as usize)
+            .sum()
+    }
+
+    /// Gives up the oldest of what does not fit: of everything, or of what
+    /// is in memory if that is what has no room.
+    fn fit(&mut self) {
+        while self.parts.len() > 1 {
+            let oldest = if self.keep == Keep::Disk && self.unsaved(|_| true) > self.limits.disk {
+                0
+            } else if self.unsaved(Part::in_memory) > self.limits.memory {
+                match self.parts.iter().position(Part::in_memory) {
+                    Some(i) if i + 1 < self.parts.len() => i,
+                    _ => return,
+                }
+            } else {
+                return;
+            };
+            self.give_up(oldest);
+        }
+    }
+
+    fn give_up(&mut self, i: usize) {
+        let part = self.parts.remove(i).unwrap();
+        // Nothing ends at a boundary without the output before it.
+        let begins = i == 0 || self.parts[i - 1].end() < part.at;
+        self.marks
+            .retain(|m| m.at < part.at || m.at >= part.end() || (m.at == part.at && !begins));
+        self.forget(&part);
+    }
+
+    fn forget(&mut self, part: &Part) {
+        if !part.in_memory() {
+            self.removed.push_back(part.at);
+        }
+    }
+
+    pub fn keep(&mut self, keep: Keep) {
+        self.keep = keep;
+        self.fit();
+        self.drop_given();
+    }
+
+    /// The reader of the PTY should wait a moment for the files, or it will
+    /// have to give something up.
+    pub fn crowded(&self) -> bool {
+        self.keep == Keep::Disk
+            && !self.stalled
+            && self.unsaved(Part::in_memory) + self.limits.part > self.limits.memory
+    }
+
+    /// The files are not written, or not fast enough. Until `retry`, or
+    /// until the one under way is there after all, memory has to do.
+    pub fn stall(&mut self) {
+        self.stalled = true;
+    }
+    pub fn retry(&mut self) {
+        self.stalled = false;
+    }
+
+    /// The next thing to do with the files. A `Write` is answered by `wrote`.
+    pub fn work(&mut self) -> Option<Work> {
+        if let Some(at) = self.removed.pop_front() {
+            return Some(Work::Remove(at));
+        }
+        // Not before it is worth it: a host that keeps up needs none.
+        if self.keep != Keep::Disk
+            || self.stalled
+            || self.writing.is_some()
+            || self.unsaved(Part::in_memory) <= self.limits.memory / 8
+        {
+            return None;
+        }
+        let last = self.parts.len() - 1;
+        let part = self.parts.iter().take(last).find(|p| p.in_memory())?;
+        let Body::Memory(bytes) = &part.body else {
+            return None;
+        };
+        self.writing = Some(part.at);
+        Some(Work::Write(part.at, bytes.clone()))
+    }
+
+    pub fn wrote(&mut self, at: u64, done: bool) {
+        self.writing = None;
+        self.stalled = !done;
+        // It may have been saved or given up meanwhile. What a failed
+        // attempt left behind is not needed either.
+        match self.parts.iter_mut().find(|p| p.at == at) {
+            Some(part) if done => part.body = Body::File(None),
+            _ => self.removed.push_back(at),
+        }
+    }
+
+    /// The answer to `Fetch`: what `Write` said, or nothing if the file does
+    /// not have that any more. Then it is lost.
+    pub fn fetched(&mut self, at: u64, bytes: Option<Vec<u8>>) {
+        let Some(i) = self.parts.iter().position(|p| p.at == at && !p.in_memory()) else {
+            return;
+        };
+        match bytes.filter(|bytes| bytes.len() == self.parts[i].len) {
+            Some(bytes) => self.parts[i].body = Body::File(Some(bytes)),
+            None => {
+                self.give_up(i);
+                if self.keep == Keep::Paused {
+                    self.removed.pop_back();
+                }
+            }
+        }
     }
 
     /// The stream is over. A sequence it left open is none, as when the
@@ -159,10 +365,10 @@ impl Output {
         let Some(last_id) = self.images.boundary() else {
             return;
         };
-        let at = self.end();
+        let at = self.end;
         let n = self.marks.len();
         if self.marks.back().is_some_and(|m| m.at == at)
-            || (n >= 2 && at - self.marks[n - 2].at < SPACING)
+            || (n >= 2 && at - self.marks[n - 2].at < self.limits.spacing)
         {
             self.marks.pop_back();
         }
@@ -173,78 +379,97 @@ impl Output {
         });
     }
 
-    /// The first place from `start` on where a sequence or a character can
-    /// begin. A program that has ended inside a control string leaves no
-    /// other place than the end.
-    fn resume(&mut self) -> Option<u64> {
-        if let Some(found) = self.seek.found.filter(|&at| at >= self.start) {
-            return Some(found);
+    /// `broken`: what follows `at` directly cannot be used.
+    fn place(&self, at: u64, broken: bool) -> Place {
+        let next = self.parts.iter().position(|p| p.end() > at);
+        let Some(i) = next.filter(|&i| broken || self.parts[i].at > at) else {
+            return Place {
+                lost_to: None,
+                from: Some(at),
+            };
+        };
+        // A program that has ended inside a control string leaves no other
+        // place than the end.
+        let end = || (self.finished || self.tail.complete()).then_some(self.end);
+        Place {
+            lost_to: Some(self.parts[i].at),
+            from: self.parts.range(i..).find_map(|p| p.safe).or_else(end),
         }
-        if self.seek.at < self.start {
-            self.seek.at = self.start;
-            self.seek.head = self.head.clone();
-        }
-        let skip = (self.seek.at - self.start) as usize;
-        for &b in self.bytes.range(skip..) {
-            if self.seek.head.starts(b) {
-                self.seek.found = Some(self.seek.at);
-                return self.seek.found;
-            }
-            self.seek.head.consume([b].into_iter());
-            self.seek.at += 1;
-        }
-        // Not kept as found: the next byte can still belong to this one.
-        (self.finished || self.seek.head.complete()).then_some(self.seek.at)
     }
 
     /// Lost after the last chunk, as far as it is known. `resume` is unknown
     /// while the output that remains begins inside a sequence.
-    pub fn notice(&mut self) -> Option<Notice> {
-        let (from, evicted_to) = (self.cursor_at, self.start);
-        (evicted_to > from).then(|| Notice {
-            from,
+    pub fn notice(&self) -> Option<Notice> {
+        let place = self.place(self.cursor_at, false);
+        place.lost_to.map(|evicted_to| Notice {
+            from: self.cursor_at,
             evicted_to,
-            resume: self.resume(),
+            resume: place.from,
         })
     }
 
     /// Bytes that no history will ever hold, up to now.
     pub fn lost(&self) -> u64 {
+        let there: u64 = self
+            .parts
+            .iter()
+            .map(|p| p.end().saturating_sub(p.at.max(self.cursor_at)))
+            .sum();
         self.settled
             + self.given.iter().map(|g| g.lost).sum::<u64>()
-            + self.start.saturating_sub(self.cursor_at)
+            + (self.end - self.cursor_at - there)
     }
 
     /// What follows the cursor, if any of it can be given yet.
-    pub fn next(&mut self, max: usize) -> Option<Chunk> {
-        let loss = if self.start > self.cursor_at {
-            Some(Loss {
+    pub fn next(&mut self, max: usize) -> Next {
+        let (mut at, mut broken) = (self.cursor_at, false);
+        let (loss, from, to) = loop {
+            let place = self.place(at, broken);
+            let Some(from) = place.from else {
+                return Next::Nothing;
+            };
+            let loss = place.lost_to.map(|evicted_to| Loss {
                 from: self.cursor_at,
-                evicted_to: self.start,
-                resume: self.resume()?,
-            })
-        } else {
-            None
+                evicted_to,
+                resume: from,
+            });
+            // Up to where nothing is missing.
+            let mut whole = from;
+            for part in self.parts.iter().filter(|p| p.end() > from) {
+                if part.at > whole {
+                    break;
+                }
+                whole = part.end();
+            }
+            let mut to = None;
+            for m in &self.marks {
+                if m.at < from || m.raw <= self.cursor.raw {
+                    continue;
+                }
+                if m.at > whole || (to.is_some() && m.at - from > max as u64) {
+                    break;
+                }
+                to = Some(Mark { ..*m });
+            }
+            match to {
+                Some(to) => break (loss, from, to),
+                // A control string whose middle is lost.
+                None if whole < self.end => (at, broken) = (whole, true),
+                None => return Next::Nothing,
+            }
         };
-        let from = loss.map_or(self.cursor_at, |l| l.resume);
-        let mut to = None;
-        for m in &self.marks {
-            if m.at < from || m.raw <= self.cursor.raw {
-                continue;
-            }
-            if to.is_some() && m.at - from > max as u64 {
-                break;
-            }
-            to = Some(m);
-        }
-        let to = to?;
-        let range = (from - self.start) as usize..(to.at - self.start) as usize;
         let closed = if loss.is_some() { CLOSED } else { &[] };
-        let bytes: Vec<u8> = closed
-            .iter()
-            .chain(self.bytes.range(range))
-            .copied()
-            .collect();
+        let mut bytes = Vec::with_capacity(closed.len() + (to.at - from) as usize);
+        bytes.extend(closed);
+        for part in &self.parts {
+            let (a, b) = (from.max(part.at), to.at.min(part.end()));
+            if a < b {
+                let Some(there) = part.bytes() else {
+                    return Next::Fetch(part.at);
+                };
+                bytes.extend(&there[(a - part.at) as usize..(b - part.at) as usize]);
+            }
+        }
         let after = self.cursor.append(to.raw, to.last_id, &bytes);
         let chunk = Chunk {
             proof: self.cursor.proof(self.cursor.out, &bytes),
@@ -266,7 +491,26 @@ impl Output {
             let old = self.given.remove(1).unwrap();
             self.given[1].lost += old.lost;
         }
-        Some(chunk)
+        self.drop_given();
+        Next::Chunk(chunk)
+    }
+
+    /// What was read back from files is needed only until it was given. So
+    /// are the files themselves without persistence, where no save follows.
+    fn drop_given(&mut self) {
+        let at = self.cursor_at;
+        for part in self.parts.iter_mut().take_while(|p| p.end() <= at) {
+            if let Body::File(bytes) = &mut part.body {
+                *bytes = None;
+            }
+        }
+        while self.keep == Keep::Memory {
+            let gone = |p: &Part| p.end() <= at && !p.in_memory();
+            let Some(i) = self.parts.iter().position(gone) else {
+                break;
+            };
+            self.give_up(i);
+        }
     }
 
     fn find(&self, raw: u64, out: u64) -> Option<usize> {
@@ -293,6 +537,11 @@ impl Output {
         self.given.truncate(i + 1);
         self.cursor_at = self.given[i].at;
         self.cursor = point;
+        for part in &mut self.parts {
+            if let Body::File(bytes) = &mut part.body {
+                *bytes = None;
+            }
+        }
         true
     }
 
@@ -305,13 +554,24 @@ impl Output {
         };
         self.settled += self.given.drain(..i).map(|g| g.lost).sum::<u64>();
         self.settled += std::mem::take(&mut self.given[0].lost);
-        let n = self.given[0].at.saturating_sub(self.start);
-        self.drop_front(n as usize);
+        self.released = self.given[0].at;
+        while self.parts.front().is_some_and(|p| p.end() <= self.released) {
+            // The last one can still grow.
+            if self.parts.len() == 1 && self.parts[0].len < self.limits.part {
+                break;
+            }
+            let part = self.parts.pop_front().unwrap();
+            self.forget(&part);
+        }
+        while self.marks.front().is_some_and(|m| m.at < self.released) {
+            self.marks.pop_front();
+        }
         true
     }
 
+    /// Unsaved, wherever it is.
     pub fn kept(&self) -> usize {
-        self.bytes.len()
+        self.unsaved(|_| true)
     }
 
     pub fn image(&self, id: u64) -> Option<Image> {

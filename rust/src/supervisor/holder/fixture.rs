@@ -82,8 +82,10 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
             require(started.is_err(), "started without a place for its output")?;
             return Ok(());
         }
+        Some("flood") => start_flood(&host, seat, Keep::Disk)?,
+        Some("flood-memory") => start_flood(&host, seat, Keep::Memory)?,
         // Each step is a host of its own, and ends without a farewell.
-        Some("first" | "gone" | "second" | "stuck" | "last") => {
+        Some("drain" | "first" | "gone" | "second" | "stuck" | "last") => {
             exercise_output(&host, seat, args[0].to_str().unwrap())?
         }
         Some("stop") if args.len() == 3 => host.stop(seat, &args[2].to_string_lossy())?,
@@ -172,6 +174,12 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
             read_until(&mut stream, &mut kept, "<three>")?;
             std::process::exit(0);
         }
+        "drain" => {
+            read_until(&mut stream, &mut kept, "<done>")?;
+            save(&path, &kept)?;
+            let point = kept.point.clone().unwrap();
+            require(host.saved(seat, point.raw, point.out)?, "not released")?;
+        }
         "second" => {
             read_until(&mut stream, &mut kept, "<three>")?;
             save(&path, &kept)?;
@@ -201,35 +209,52 @@ fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<
     start_as(host, seat, Uuid::new_v4(), listen)
 }
 
+/// More than the holder keeps in memory while files can be written.
+fn start_flood(host: &Controller<'_>, seat: &str, keep: Keep) -> io::Result<Status> {
+    #[cfg(unix)]
+    let program = "seq -w 1 250000; echo '<done>'; sleep 600";
+    #[cfg(windows)]
+    let program = "$t = [Text.StringBuilder]::new(); foreach ($i in 1..250000) { [void]$t.Append($i.ToString('d6')).Append(\"`r`n\"); if ($i % 1000 -eq 0) { [Console]::Write($t.ToString()); [void]$t.Clear() } }; [Console]::WriteLine('<done>'); [Threading.Thread]::Sleep(600000)";
+    start_shell(host, seat, Uuid::new_v4(), program, keep)
+}
+
 fn start_as(host: &Controller<'_>, seat: &str, birth: Uuid, listen: bool) -> io::Result<Status> {
     #[cfg(unix)]
-    let (program, args) = (
-        "/bin/sh",
-        vec![
-            "-c",
-            if listen {
-                "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; stty raw; echo '<raw>'; sleep 600"
-            } else {
-                "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done"
-            },
-        ],
-    );
+    let program = if listen {
+        "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; stty raw; echo '<raw>'; sleep 600"
+    } else {
+        "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done"
+    };
+    // Exercise ConPTY with distinct visible changes on each tick.
+    #[cfg(windows)]
+    let program = if listen {
+        "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Console]::WriteLine('<raw>'); [Threading.Thread]::Sleep(600000)"
+    } else {
+        "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }"
+    };
+    start_shell(host, seat, birth, program, Keep::Disk)
+}
+
+fn start_shell(
+    host: &Controller<'_>,
+    seat: &str,
+    birth: Uuid,
+    command: &str,
+    keep: Keep,
+) -> io::Result<Status> {
+    #[cfg(unix)]
+    let (program, args) = ("/bin/sh", ["-c", command]);
+    // Avoid pipeline formatting and cmdlet discovery in the relay's
+    // intentionally minimal environment.
     #[cfg(windows)]
     let (program, args) = (
         "powershell.exe",
-        vec![
+        [
             "-NoProfile",
             "-NoLogo",
             "-NonInteractive",
             "-Command",
-            // Exercise ConPTY with distinct visible changes on each tick.
-            // Avoid pipeline formatting and cmdlet discovery in the relay's
-            // intentionally minimal environment.
-            if listen {
-                "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Console]::WriteLine('<raw>'); [Threading.Thread]::Sleep(600000)"
-            } else {
-                "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }"
-            },
+            command,
         ],
     );
     host.start(
@@ -237,13 +262,14 @@ fn start_as(host: &Controller<'_>, seat: &str, birth: Uuid, listen: bool) -> io:
         birth,
         SpawnSpec {
             program: program.into(),
-            args: args.into_iter().map(str::to_owned).collect(),
+            args: args.map(str::to_owned).into(),
             cwd: host.area.to_owned(),
             env: vec![],
             unset: vec![],
             cols: 80,
             rows: 24,
         },
+        keep,
     )
 }
 

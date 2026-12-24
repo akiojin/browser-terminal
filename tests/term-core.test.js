@@ -54,6 +54,16 @@ function ok(cond, name) { eq(!!cond, true, name); }
   eq(t.lineText(0), "aXc", "backspace overwrite");
 }
 
+// 3d. What the holder writes after a loss (`CLOSED` in
+// rust/src/supervisor/output.rs) closes whatever was cut off, and shows nothing.
+for (const [name, cut] of [["nothing", ""], ["a CSI", "\x1b[38;5;1"], ["ESC (", "\x1b("],
+  ["ESC )", "\x1b)"], ["ESC #", "\x1b#"], ["an ESC", "\x1b"], ["an OSC", "\x1b]0;ti"], ["a DCS", "\x1bPq"]]) {
+  const t = new TermCore(80, 24);
+  t.feed("text" + cut);
+  t.feed("\x1b\x1b\x1b\\ABC");
+  eq(t.lineText(0), "textABC", "a loss after " + name + " swallows nothing and shows nothing");
+}
+
 // 4. SGR colors land on cells
 {
   const t = new TermCore(80, 24);

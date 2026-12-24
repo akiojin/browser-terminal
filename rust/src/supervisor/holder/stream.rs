@@ -3,7 +3,7 @@
 //! Windows does one thing at a time.
 use super::*;
 use crate::supervisor::{
-    output::{Chunk, CHUNK, MEMORY},
+    output::{Chunk, Next, CHUNK, LIMITS},
     replay::Notice,
 };
 
@@ -42,11 +42,11 @@ fn follow(link: &mut transport::Link, peer: u32, gate: &Gate, kept: &Kept) -> io
     let Action::Follow(from) = request.action else {
         return Err(io::Error::other("wrong channel"));
     };
-    let attached = {
+    let (time, attached) = {
         gate.current(&request.generation)?;
         let mut output = kept.output.lock().unwrap();
-        gate.attached(&request.generation)?;
-        output.attach(from)
+        let time = gate.attached(&request.generation)?;
+        (time, output.attach(from))
     };
     send(link, &attached)?;
     link.read_exact(&mut [0])?;
@@ -57,9 +57,21 @@ fn follow(link: &mut transport::Link, peer: u32, gate: &Gate, kept: &Kept) -> io
         let mut output = kept.output.lock().unwrap();
         let mut chunk;
         loop {
+            chunk = None;
             // Under the lock that a handoff takes: after it, nothing.
-            gate.attached(&request.generation)?;
-            chunk = output.next(CHUNK);
+            require(gate.attached(&request.generation)? == time, "stale writer")?;
+            match output.next(CHUNK) {
+                Next::Chunk(next) => chunk = Some(next),
+                Next::Fetch(at) => {
+                    // Slow, perhaps: nobody else has to wait for it.
+                    drop(output);
+                    let bytes = kept.files.read(at);
+                    output = kept.output.lock().unwrap();
+                    output.fetched(at, bytes);
+                    continue;
+                }
+                Next::Nothing => {}
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if chunk.is_some() || left.is_zero() || output.over() {
                 break;
@@ -122,7 +134,7 @@ impl<'c, 'w> Stream<'c, 'w> {
     pub(super) fn next_unchecked(&mut self) -> io::Result<Message> {
         let mut message: Message = receive(&mut self.link)?;
         if let Some(chunk) = &mut message.chunk {
-            chunk.bytes = payload(&mut self.link, message.payload, MEMORY + CHUNK)?;
+            chunk.bytes = payload(&mut self.link, message.payload, LIMITS.disk + CHUNK)?;
         }
         self.link.write_all(&[1])?;
         Ok(message)

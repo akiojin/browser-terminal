@@ -6,7 +6,7 @@
 //! trial and the operator all come this way. The other carries the output
 //! to the one host that owns the seat, for as long as that host lives.
 use super::{
-    output::{Output, MEMORY},
+    output::{Keep, Output, LIMITS},
     replay::Point,
     Writer,
 };
@@ -42,6 +42,7 @@ use std::{
 use uuid::Uuid;
 pub mod transport;
 use transport::Endpoint;
+mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
 mod handoff;
@@ -132,7 +133,8 @@ impl Intent {
 
 #[derive(Serialize, Deserialize)]
 enum Action {
-    Start(SpawnSpec),
+    Start(SpawnSpec, Keep),
+    Keep(Keep),
     Inspect,
     Detach,
     Query {
@@ -237,11 +239,17 @@ impl<'a> Controller<'a> {
             install: root,
         })
     }
-    pub fn start(&self, seat: &str, birth: Uuid, spec: SpawnSpec) -> io::Result<Status> {
+    pub fn start(
+        &self,
+        seat: &str,
+        birth: Uuid,
+        spec: SpawnSpec,
+        keep: Keep,
+    ) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         placement::launch(&self.install, &dir, self.area, seat, birth)?;
-        self.request(&dir, &load(&dir.join("intent"))?, Action::Start(spec))
+        self.request(&dir, &load(&dir.join("intent"))?, Action::Start(spec, keep))
     }
     pub fn reconnect(&self, seat: &str) -> io::Result<Status> {
         let _owner = self.active()?;
@@ -263,6 +271,10 @@ impl<'a> Controller<'a> {
     /// (BT-003 FR-87). The holder forgets the output up to there.
     pub fn saved(&self, seat: &str, raw: u64, out: u64) -> io::Result<bool> {
         Ok(self.ask(seat, Action::Saved { raw, out })?.done)
+    }
+    /// Where unsaved output may be kept from now on.
+    pub fn keep(&self, seat: &str, keep: Keep) -> io::Result<()> {
+        self.ask(seat, Action::Keep(keep)).map(drop)
     }
     pub fn image(&self, seat: &str, id: u64) -> io::Result<Option<Vec<u8>>> {
         let _owner = self.active()?;
@@ -416,7 +428,9 @@ fn identity(dir: &Path) -> io::Result<ProcessId> {
 /// given to the old one after it.
 struct Kept {
     output: Mutex<Output>,
+    /// It has changed.
     grown: Condvar,
+    files: files::Files,
 }
 
 struct Seat {
@@ -428,25 +442,27 @@ struct Seat {
     exited: bool,
 }
 impl Seat {
-    fn start(spec: SpawnSpec, birth: Uuid) -> io::Result<Self> {
+    fn start(spec: SpawnSpec, birth: Uuid, keep: Keep, dir: &Path) -> io::Result<Self> {
         let bytes = Arc::new(AtomicU64::new(0));
         let count = bytes.clone();
         let kept = Arc::new(Kept {
             output: Mutex::new(Output::new(
                 birth.into_bytes(),
                 Images::first_apart(),
-                MEMORY,
+                LIMITS,
+                keep,
             )),
             grown: Condvar::new(),
+            files: files::Files::new(dir),
         });
+        files::serve(kept.clone())?;
         let sink_to = kept.clone();
         let (tx, exit) = mpsc::channel();
         let sink: pty::EventSink = Box::new(move |event| match event {
             PtyEvent::Output(data) => {
                 // Counted first: a record never names more than a query sees.
                 count.fetch_add(data.len() as u64, Ordering::Relaxed);
-                sink_to.output.lock().unwrap().push(&data);
-                sink_to.grown.notify_all();
+                sink_to.push(&data);
             }
             PtyEvent::Exited => {
                 sink_to.output.lock().unwrap().finish();
@@ -501,7 +517,7 @@ impl Seat {
         let mut witness = None;
         let mut payload = vec![];
         match action {
-            Action::Start(_) | Action::Inspect | Action::Detach => {}
+            Action::Start(..) | Action::Inspect | Action::Detach => {}
             Action::Query { .. } | Action::Follow(_) => {
                 return Err(io::Error::other("wrong channel"));
             }
@@ -509,7 +525,8 @@ impl Seat {
                 witness = kept.output.lock().unwrap().witness(raw, out);
                 done = witness.is_some();
             }
-            Action::Saved { raw, out } => done = kept.output.lock().unwrap().saved(raw, out),
+            Action::Saved { raw, out } => done = kept.saved(raw, out),
+            Action::Keep(keep) => kept.keep(keep),
             Action::Image { id } => match kept.output.lock().unwrap().image(id) {
                 Some(image) => payload = image.bytes.to_vec(),
                 None => done = false,
@@ -541,13 +558,16 @@ struct Gate {
     /// The writer that has given the seats up, from before the record says
     /// so. Read and changed under the lock of the output.
     detached: Mutex<Option<Generation>>,
+    /// How often that has happened. A stream is of one time only: the last
+    /// writer to go may not be the one it belongs to.
+    handoffs: AtomicU64,
 }
 impl Gate {
-    fn attached(&self, generation: &Generation) -> io::Result<()> {
-        require(
-            self.detached.lock().unwrap().as_ref() != Some(generation),
-            "stale writer",
-        )
+    /// Which time it is, if this writer has not given the seat up.
+    fn attached(&self, generation: &Generation) -> io::Result<u64> {
+        let held = self.detached.lock().unwrap();
+        require(held.as_ref() != Some(generation), "stale writer")?;
+        Ok(self.handoffs.load(Ordering::Relaxed))
     }
     /// Fences delayed messages, and the output channel, before the handoff
     /// is acknowledged. The query of a trial intentionally accepts no owner.
@@ -555,6 +575,7 @@ impl Gate {
         let put = |value| {
             let held = kept.map(|kept| kept.output.lock().unwrap());
             *self.detached.lock().unwrap() = value;
+            self.handoffs.fetch_add(1, Ordering::Relaxed);
             drop(held);
         };
         put(Some(generation));
@@ -615,6 +636,7 @@ pub fn run() -> io::Result<()> {
         secret: load(&dir.join("secret"))?,
         me: startup.process,
         detached: Mutex::new(None),
+        handoffs: AtomicU64::new(0),
         intent,
         dir,
     });
@@ -664,7 +686,7 @@ pub fn run() -> io::Result<()> {
             if matches!(request.action, Action::Detach) {
                 gate.detach(request.generation.clone(), seat.as_ref().map(|s| &*s.kept))?;
             }
-            if let Action::Start(spec) = &request.action {
+            if let Action::Start(spec, keep) = &request.action {
                 require(
                     seat.is_none() && gate.intent.host == request.generation.host,
                     "duplicate launch",
@@ -673,7 +695,7 @@ pub fn run() -> io::Result<()> {
                 // leaving the reservation for inspection instead of retrying.
                 finished = true;
                 started.send(()).map_err(io::Error::other)?;
-                let live = Seat::start(spec.clone(), birth)?;
+                let live = Seat::start(spec.clone(), birth, *keep, &gate.dir)?;
                 let output = output.take().ok_or_else(|| io::Error::other("no output"))?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
                 seat = Some(live);
@@ -703,4 +725,57 @@ pub fn run() -> io::Result<()> {
         transport::cleanup(Endpoint::Output(birth));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_ends_with_the_writer_it_belongs_to_however_many_follow() {
+        let dir = env::temp_dir().join(format!("bt-gate-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let me = ProcessId::current();
+        let writer = |nonce: &str| Generation {
+            host: me,
+            nonce: nonce.into(),
+        };
+        let gate = Gate {
+            dir: dir.clone(),
+            intent: Intent {
+                area: dir.clone(),
+                seat: "a1000001".into(),
+                birth: Uuid::new_v4().to_string(),
+                host: me,
+                slot: "a".into(),
+                launcher: None,
+                digest: "0".repeat(64),
+                version: "0".into(),
+                protocol: PROTOCOL,
+                args: vec![],
+            },
+            secret: String::new(),
+            me,
+            detached: Mutex::new(None),
+            handoffs: AtomicU64::new(0),
+        };
+        let first = gate.attached(&writer("first")).unwrap();
+        assert_eq!(gate.attached(&writer("first")).unwrap(), first);
+        gate.detach(writer("first"), None).unwrap();
+        assert!(gate.attached(&writer("first")).is_err());
+        assert_ne!(gate.attached(&writer("second")).unwrap(), first);
+        gate.detach(writer("second"), None).unwrap();
+        assert!(gate
+            .attached(&writer("first"))
+            .is_ok_and(|time| time != first));
+        assert!(gate.current(&writer("first")).is_err());
+        // It could not be written: the writer still has the seat, and opens
+        // its stream again.
+        fs::remove_file(dir.join("generation")).unwrap();
+        fs::create_dir_all(dir.join("generation").join("in the way")).unwrap();
+        let third = gate.attached(&writer("third")).unwrap();
+        gate.detach(writer("third"), None).unwrap_err();
+        assert_ne!(gate.attached(&writer("third")).unwrap(), third);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

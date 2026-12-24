@@ -488,6 +488,57 @@ fn the_output_waits_for_the_next_host_and_the_input_arrives() {
     assert!(!first.holder.is_running());
 }
 
+/// BT-003 FR-88. Nobody is there while the program writes a lot.
+#[test]
+fn what_memory_has_no_room_for_waits_in_files_for_the_next_host() {
+    let area = Area::new();
+    let files = |id: &str| {
+        let dir = area.0.join("pty-supervisor").join(id).join("output");
+        fs::read_dir(dir).map_or(0, |entries| entries.count())
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{what}");
+    };
+    let (kept, off) = ("a1000001", "b2000002");
+    let first = area.call(kept, "flood", "");
+    let second = area.call(off, "flood-memory", "");
+    // Every line is there, whatever else a console adds.
+    let all = 250_000 * 7;
+    wait("too little output", &|| {
+        [kept, off]
+            .iter()
+            .all(|id| area.call(id, "inspect", "").bytes >= all)
+    });
+    wait("no files", &|| files(kept) >= 2);
+    assert!(!area
+        .0
+        .join("pty-supervisor")
+        .join(off)
+        .join("output")
+        .exists());
+    area.call(kept, "drain", "");
+    let notes: serde_json::Value =
+        serde_json::from_slice(&fs::read(area.0.join("kept.json")).unwrap()).unwrap();
+    let bytes: Vec<u8> = serde_json::from_value(notes["history"].clone()).unwrap();
+    assert_eq!(notes["point"]["out"], bytes.len());
+    // The console of Windows writes a screen, not the lines of a program.
+    if cfg!(unix) {
+        let lines: String = (1..=250_000).map(|i| format!("{i:06}\r\n")).collect();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text == lines + "<done>\r\n");
+    }
+    wait("saved output still in files", &|| files(kept) == 0);
+    area.call(kept, "stop", &first.birth);
+    area.call(off, "stop", &second.birth);
+    assert!(!area.0.join("pty-supervisor").exists());
+}
+
 /// A seat whose output nobody could fetch must not start.
 #[test]
 fn no_program_starts_when_the_place_of_its_output_is_taken() {

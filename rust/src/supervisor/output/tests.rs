@@ -5,8 +5,27 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 const BIRTH: Birth = [7; 16];
 const AFTER: u64 = 1 << 42;
 
-fn output(limit: usize) -> Output {
-    Output::new(BIRTH, AFTER, limit)
+const MEMORY: usize = LIMITS.memory;
+
+/// In memory only, and exact to the byte.
+fn output(memory: usize) -> Output {
+    parts(memory, if memory < 100_000 { 1 } else { LIMITS.part })
+}
+fn parts(memory: usize, part: usize) -> Output {
+    let limits = Limits {
+        memory,
+        disk: memory,
+        part,
+        ..LIMITS
+    };
+    Output::new(BIRTH, AFTER, limits, Keep::Memory)
+}
+fn next(o: &mut Output, max: usize) -> Option<Chunk> {
+    match o.next(max) {
+        Next::Chunk(chunk) => Some(chunk),
+        Next::Fetch(_) => panic!("a file without persistence"),
+        Next::Nothing => None,
+    }
 }
 
 fn png() -> &'static [u8] {
@@ -50,7 +69,7 @@ impl Host {
         assert!(o.attach(Some(self.record.clone())));
     }
     fn drain(&mut self, o: &mut Output, max: usize) {
-        while let Some(chunk) = o.next(max) {
+        while let Some(chunk) = next(o, max) {
             self.save(&chunk);
             assert!(o.saved(chunk.after.raw, chunk.after.out));
         }
@@ -69,14 +88,14 @@ fn program(chunk: &Chunk) -> &[u8] {
 fn chunks_follow_each_other_and_only_a_save_releases_them() {
     let mut o = output(100);
     o.push(b"one ");
-    let one = o.next(CHUNK).unwrap();
+    let one = next(&mut o, CHUNK).unwrap();
     o.push(b"two ");
-    let two = o.next(CHUNK).unwrap();
+    let two = next(&mut o, CHUNK).unwrap();
     assert_eq!(
         (&one.bytes[..], &two.bytes[..]),
         (&b"one "[..], &b"two "[..])
     );
-    assert!(o.next(CHUNK).is_none());
+    assert!(next(&mut o, CHUNK).is_none());
     assert_eq!(o.kept(), 8);
     // Not an end of a chunk, another count, and a boundary not given yet.
     o.push(b"three");
@@ -90,7 +109,7 @@ fn chunks_follow_each_other_and_only_a_save_releases_them() {
     assert!(o.saved(8, 8));
     assert!(!o.saved(4, 4), "an older notice moved the position back");
     assert_eq!(o.kept(), 5);
-    assert_eq!(o.next(CHUNK).unwrap().bytes, b"three");
+    assert_eq!(next(&mut o, CHUNK).unwrap().bytes, b"three");
     assert_eq!(o.lost(), 0);
 }
 
@@ -103,7 +122,10 @@ fn an_image_split_by_a_change_of_hosts_becomes_one_reference() {
         o.push(b"before");
         host.drain(&mut o, CHUNK);
         o.push(&osc[..cut]);
-        assert!(o.next(CHUNK).is_none(), "a part of an image was given");
+        assert!(
+            next(&mut o, CHUNK).is_none(),
+            "a part of an image was given"
+        );
         // The host is gone. The rest arrives, and then a new one.
         o.push(&osc[cut..]);
         o.push(b"after");
@@ -133,10 +155,10 @@ fn a_host_lost_at_any_step_is_followed_without_a_gap_or_a_repeat() {
             all.extend(&bytes);
             o.push(&bytes);
             // Two chunks are under way when it dies.
-            let first = o.next(2000).unwrap();
+            let first = next(&mut o, 2000).unwrap();
             o.push(&[b'A' + round]);
             all.push(b'A' + round);
-            let _ = o.next(2000);
+            let _ = next(&mut o, 2000);
             if lost_at > 0 {
                 host.save(&first);
             }
@@ -158,7 +180,7 @@ fn a_record_that_the_holder_cannot_prove_is_no_place_to_go_on() {
     o.push(b"saved");
     host.drain(&mut o, CHUNK);
     o.push(b"more");
-    let more = o.next(CHUNK).unwrap();
+    let more = next(&mut o, CHUNK).unwrap();
     // The same counts over another text, another start of the PTY, a
     // boundary nobody was given, and the beginning, which is released.
     let origin = Point::origin(BIRTH, AFTER);
@@ -169,9 +191,9 @@ fn a_record_that_the_holder_cannot_prove_is_no_place_to_go_on() {
         assert!(!o.attach(bad));
     }
     // A refusal changes nothing.
-    assert!(o.next(CHUNK).is_none());
+    assert!(next(&mut o, CHUNK).is_none());
     assert!(o.attach(Some(host.record.clone())));
-    assert_eq!(o.next(CHUNK).unwrap().bytes, b"more");
+    assert_eq!(next(&mut o, CHUNK).unwrap().bytes, b"more");
     assert!(o.saved(more.after.raw, more.after.out));
 }
 
@@ -203,15 +225,15 @@ fn the_limit_is_exact_and_what_was_lost_is_counted_once() {
 #[test]
 fn more_than_the_limit_at_once_is_read_to_the_end() {
     let mut o = output(1000);
-    o.push(&[b'x'; 64 * 1024]);
-    assert_eq!((o.kept(), o.lost()), (1000, 64 * 1024 - 1000));
+    o.push(&[b'x'; 5000]);
+    assert_eq!((o.kept(), o.lost()), (1000, 4000));
 }
 
 #[test]
 fn what_a_host_already_has_is_not_lost_when_the_holder_drops_it() {
     let mut o = output(10);
     o.push(b"0123456789");
-    let first = o.next(CHUNK).unwrap();
+    let first = next(&mut o, CHUNK).unwrap();
     o.push(b"abcdefghij");
     assert_eq!((o.lost(), o.notice()), (0, None));
     let mut host = Host::new();
@@ -224,14 +246,14 @@ fn what_a_host_already_has_is_not_lost_when_the_holder_drops_it() {
     // Had that host died before its save, it would have been.
     let mut o = output(10);
     o.push(b"0123456789");
-    o.next(CHUNK).unwrap();
+    next(&mut o, CHUNK).unwrap();
     o.push(b"abcdefghij");
-    let mut next = old;
-    next.attach(&mut o);
+    let mut second = old;
+    second.attach(&mut o);
     assert_eq!(o.lost(), 10);
-    next.drain(&mut o, CHUNK);
+    second.drain(&mut o, CHUNK);
     assert_eq!(
-        (next.history.as_slice(), next.lost),
+        (second.history.as_slice(), second.lost),
         (&b"abcdefghij"[..], 10)
     );
 }
@@ -267,11 +289,11 @@ fn after_a_loss_the_output_goes_on_at_a_whole_character_or_sequence() {
 fn an_unfinished_sequence_holds_back_the_chunk_but_not_the_reader() {
     let mut o = output(100);
     o.push(b"text\x1b]52;c;");
-    assert!(o.next(CHUNK).is_none());
+    assert!(next(&mut o, CHUNK).is_none());
     o.push(&[b'A'; 300]);
     let n = o.notice().unwrap();
     assert_eq!((n.from, n.resume), (0, None));
-    assert!(o.next(CHUNK).is_none());
+    assert!(next(&mut o, CHUNK).is_none());
     o.push(b"\x07ok");
     let mut host = Host::new();
     host.drain(&mut o, CHUNK);
@@ -279,7 +301,7 @@ fn an_unfinished_sequence_holds_back_the_chunk_but_not_the_reader() {
     // The seat ended inside an image: its last words are given, and what
     // was no image is not.
     o.push(b"bye\x1b]1337;File=inline=1:AAAA");
-    assert!(o.next(CHUNK).is_none());
+    assert!(next(&mut o, CHUNK).is_none());
     o.finish();
     host.drain(&mut o, CHUNK);
     assert_eq!(host.history, b"okbye");
@@ -296,7 +318,7 @@ fn a_control_string_without_an_end_does_not_keep_the_output_for_ever() {
         host.drain(&mut o, CHUNK);
         o.push(open);
         o.push(&[b'q'; 5000]);
-        assert!(o.next(CHUNK).is_none() && !o.over());
+        assert!(next(&mut o, CHUNK).is_none() && !o.over());
         o.finish();
         assert!(!o.over(), "over before the loss was told");
         host.drain(&mut o, CHUNK);
@@ -312,32 +334,20 @@ fn a_control_string_without_an_end_does_not_keep_the_output_for_ever() {
     let mut o = output(100_000);
     let mut host = Host::new();
     o.push(b"\x1bP");
-    let block = [b'q'; 64 * 1024];
-    let mut n = 2;
-    while n <= crate::image::STRING_MAX + 2 * block.len() {
-        o.push(&block);
-        n += block.len();
+    let most = crate::image::STRING_MAX;
+    for block in vec![b'q'; most - 3].chunks(64 * 1024) {
+        o.push(block);
     }
+    assert_eq!(o.notice().unwrap().resume, None);
+    o.push(b"q");
+    assert_eq!(o.notice().unwrap().resume, Some(most as u64));
+    // The very next byte is no part of it, for the images as for the rest.
+    o.push(&osc());
     o.push(b"after");
     host.drain(&mut o, CHUNK);
-    assert!(host.history.ends_with(b"after"));
-    assert_eq!(host.history.len() + host.lost as usize, n + 5);
-    assert!(host.lost as usize >= crate::image::STRING_MAX);
-}
-
-#[test]
-fn the_search_for_a_place_after_a_loss_follows_the_output_once() {
-    let mut o = output(MEMORY);
-    o.push(b"\x1bP");
-    o.push(&vec![b'q'; MEMORY]);
-    assert_eq!(o.notice().unwrap().resume, None);
-    let at = o.seek.at;
-    for _ in 0..1000 {
-        o.push(b"q");
-        assert!(o.next(CHUNK).is_none());
-        assert_eq!(o.seek.at, o.end());
-    }
-    assert_eq!(o.seek.at, at + 1000);
+    let text = String::from_utf8(host.history).unwrap();
+    assert!(text.starts_with("\x1b]7373;bt;image;") && text.ends_with("\x07after"));
+    assert_eq!(host.lost as usize, most);
 }
 
 #[test]
@@ -346,15 +356,15 @@ fn what_was_cut_off_by_a_loss_does_not_swallow_what_follows() {
         let mut o = output(20);
         o.push(b"text");
         o.push(cut);
-        let first = o.next(CHUNK).unwrap();
+        let first = next(&mut o, CHUNK).unwrap();
         o.push(&[b'x'; 40]);
         o.push(b"ABC");
-        let next = o.next(CHUNK).unwrap();
-        assert!(first.bytes.ends_with(cut) && next.loss.is_some());
+        let more = next(&mut o, CHUNK).unwrap();
+        assert!(first.bytes.ends_with(cut) && more.loss.is_some());
         let mut head = Head::default();
         head.consume(first.bytes.iter().chain(CLOSED).copied());
-        assert!(head.complete() && next.bytes.starts_with(CLOSED));
-        assert!(next.bytes.ends_with(b"ABC"));
+        assert!(head.complete() && more.bytes.starts_with(CLOSED));
+        assert!(more.bytes.ends_with(b"ABC"));
     }
 }
 
@@ -372,7 +382,7 @@ fn chunks_keep_to_the_size_asked_for_except_inside_one_sequence() {
     o.push(&long);
     let mut host = Host::new();
     let mut longest = 0;
-    while let Some(chunk) = o.next(CHUNK) {
+    while let Some(chunk) = next(&mut o, CHUNK) {
         if chunk.bytes.len() > CHUNK {
             assert!(chunk.bytes.ends_with(b"\x07"));
             longest = longest.max(chunk.bytes.len());
@@ -387,21 +397,21 @@ fn chunks_keep_to_the_size_asked_for_except_inside_one_sequence() {
 
 #[test]
 fn without_a_save_the_next_host_gets_what_memory_still_holds() {
-    let mut o = output(20_000);
+    let mut o = parts(18_000, 9);
     let mut all: Vec<u8> = vec![];
     for i in 0..GIVEN + 100 {
         let line = format!("{i:07}\r\n");
         all.extend(line.as_bytes());
         o.push(line.as_bytes());
-        assert_eq!(o.next(CHUNK).unwrap().bytes, line.as_bytes());
+        assert_eq!(next(&mut o, CHUNK).unwrap().bytes, line.as_bytes());
         assert!(o.given.len() <= GIVEN + 1);
     }
     let mut host = Host::new();
     assert!(o.attach(None));
-    while let Some(chunk) = o.next(CHUNK) {
+    while let Some(chunk) = next(&mut o, CHUNK) {
         host.save(&chunk);
     }
-    let lost = all.len() - 20_000;
+    let lost = all.len() - 18_000;
     assert_eq!(host.lost as usize, lost);
     assert!(host.history == all[lost..]);
 }
@@ -418,7 +428,7 @@ fn random_failures_never_lose_or_repeat_a_byte_silently() {
         seed % n
     };
     for _ in 0..200 {
-        let mut o = output(700);
+        let mut o = parts(700, 10);
         let mut host = Host::new();
         // Text without sequences: `at` is `raw`, and each byte tells where
         // it was written.
@@ -436,7 +446,7 @@ fn random_failures_never_lose_or_repeat_a_byte_silently() {
                     o.push(&bytes);
                 }
                 3 | 4 => {
-                    if let Some(chunk) = o.next(random(300) as usize) {
+                    if let Some(chunk) = next(&mut o, random(300) as usize) {
                         let start = chunk.loss.map_or(from, |l| {
                             assert_eq!((l.from, l.evicted_to), (from, l.resume));
                             l.resume
@@ -467,7 +477,7 @@ fn random_failures_never_lose_or_repeat_a_byte_silently() {
         under_way.clear();
         from = host.record.raw;
         host.attach(&mut o);
-        while let Some(chunk) = o.next(CHUNK) {
+        while let Some(chunk) = next(&mut o, CHUNK) {
             let start = chunk.loss.map_or(from, |l| l.resume);
             from = start + program(&chunk).len() as u64;
             kept.push(start as usize..from as usize);
@@ -483,5 +493,308 @@ fn random_failures_never_lose_or_repeat_a_byte_silently() {
         assert!(host.history == expected);
         assert_eq!(host.lost as usize, written.len() - expected.len());
         assert_eq!(o.lost(), host.lost);
+    }
+}
+
+/// The files, and a thread that serves them, as far as `Output` can tell.
+struct Disk {
+    files: std::collections::HashMap<u64, Arc<Vec<u8>>>,
+    writes: usize,
+    fails: bool,
+}
+impl Disk {
+    fn new() -> Self {
+        Self {
+            files: Default::default(),
+            writes: 0,
+            fails: false,
+        }
+    }
+    fn serve(&mut self, o: &mut Output) {
+        while let Some(work) = o.work() {
+            match work {
+                Work::Write(at, bytes) => {
+                    if !self.fails {
+                        assert!(self.files.insert(at, bytes).is_none());
+                        self.writes += 1;
+                    }
+                    o.wrote(at, !self.fails);
+                }
+                Work::Remove(at) => {
+                    self.files.remove(&at);
+                }
+            }
+        }
+    }
+    fn next(&mut self, o: &mut Output, max: usize) -> Option<Chunk> {
+        loop {
+            match o.next(max) {
+                Next::Chunk(chunk) => return Some(chunk),
+                Next::Fetch(at) => {
+                    o.fetched(at, self.files.get(&at).map(|b| b.to_vec()));
+                }
+                Next::Nothing => return None,
+            }
+        }
+    }
+}
+
+const SMALL: Limits = Limits {
+    memory: 1000,
+    disk: 5000,
+    part: 100,
+    spacing: 0,
+};
+
+/// Every byte tells its place, and no two hundred of them are alike.
+fn text(from: usize, n: usize) -> Vec<u8> {
+    (from..from + n)
+        .map(|i| b'0' + ((i / 97 * 31 + i) % 75) as u8)
+        .collect()
+}
+
+#[test]
+fn what_memory_has_no_room_for_waits_in_files_and_goes_when_it_is_saved() {
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    let mut disk = Disk::new();
+    for i in 0..50 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+        assert!(o.unsaved(Part::in_memory) <= SMALL.memory / 8 + SMALL.part);
+    }
+    // Exactly full: nothing is lost, and it is all there for the next host.
+    assert_eq!((o.kept(), o.lost()), (5000, 0));
+    assert!(disk.files.len() >= 48);
+    let mut host = Host::new();
+    while let Some(chunk) = disk.next(&mut o, 333) {
+        host.save(&chunk);
+        // A new host each time, and the notice only sometimes.
+        host.attach(&mut o);
+        if chunk.after.raw % 3 == 0 {
+            assert!(o.saved(chunk.after.raw, chunk.after.out));
+            disk.serve(&mut o);
+        }
+    }
+    assert!(host.history == text(0, 5000) && host.lost == 0);
+    assert!(o.saved(host.record.raw, host.record.out));
+    disk.serve(&mut o);
+    assert!(disk.files.is_empty() && o.kept() == 0);
+    // One byte more than there is room for costs the oldest part.
+    for i in 50..100 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+    }
+    assert_eq!(o.lost(), 0);
+    o.push(b"x");
+    disk.serve(&mut o);
+    assert_eq!((o.kept(), o.lost()), (4901, 100));
+    assert!(!disk.files.contains_key(&5000));
+}
+
+#[test]
+fn a_host_that_keeps_up_needs_no_files() {
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    let (mut disk, mut host) = (Disk::new(), Host::new());
+    for i in 0..200 {
+        o.push(&text(i * 100, 100));
+        host.drain(&mut o, CHUNK);
+        disk.serve(&mut o);
+    }
+    assert_eq!((disk.writes, host.history.len()), (0, 20_000));
+}
+
+#[test]
+fn a_disk_that_fails_costs_only_what_memory_cannot_hold() {
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    let mut disk = Disk::new();
+    for i in 0..20 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+    }
+    disk.fails = true;
+    for i in 0..20 {
+        o.push(&text(2000 + i * 100, 100));
+        disk.serve(&mut o);
+        assert!(!o.crowded(), "the reader would wait again");
+        assert!(o.unsaved(Part::in_memory) <= SMALL.memory);
+    }
+    // What was in files already is still given, then the gap, then the rest.
+    let mut host = Host::new();
+    let mut gaps = vec![];
+    while let Some(chunk) = disk.next(&mut o, CHUNK) {
+        gaps.extend(chunk.loss.map(|l| l.resume - l.from));
+        host.save(&chunk);
+    }
+    assert_eq!(host.lost, o.lost());
+    assert_eq!(host.history.len() as u64 + host.lost, 4000);
+    assert_eq!(gaps, [4000 - 1000 - disk.files.len() as u64 * 100]);
+    assert!(host.history.ends_with(&text(3000, 1000)));
+    // The disk is back.
+    disk.fails = false;
+    o.retry();
+    disk.serve(&mut o);
+    assert!(o.unsaved(Part::in_memory) <= SMALL.memory / 8 + SMALL.part);
+}
+
+#[test]
+fn a_file_that_is_not_what_was_written_is_lost_and_nothing_else() {
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    let mut disk = Disk::new();
+    for i in 0..20 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+    }
+    disk.files.remove(&500);
+    let mut host = Host::new();
+    let mut losses = vec![];
+    while let Some(chunk) = disk.next(&mut o, CHUNK) {
+        losses.extend(chunk.loss);
+        host.save(&chunk);
+    }
+    let loss = Loss {
+        from: 500,
+        evicted_to: 600,
+        resume: 600,
+    };
+    assert_eq!((losses, o.lost()), (vec![loss], 100));
+    assert!(host.history == [text(0, 500), text(600, 1400)].concat());
+}
+
+#[test]
+fn without_persistence_there_are_no_files_and_a_pause_leaves_them_alone() {
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Memory);
+    let mut disk = Disk::new();
+    for i in 0..30 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+    }
+    assert_eq!((disk.writes, o.kept(), o.lost()), (0, 1000, 2000));
+
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    for i in 0..20 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+    }
+    let there = disk.files.clone();
+    let writes = disk.writes;
+    o.keep(Keep::Paused);
+    for i in 20..200 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+        assert!(o.unsaved(Part::in_memory) <= SMALL.memory);
+    }
+    assert!(disk.files == there && disk.writes == writes);
+    assert!(o.marks.len() < 100 && o.parts.len() < 40);
+    let first = there.len() as u64 * 100;
+    let mut host = Host::new();
+    while let Some(chunk) = disk.next(&mut o, CHUNK) {
+        if let Some(loss) = chunk.loss {
+            assert_eq!((loss.from, loss.resume), (first, 19_000));
+        }
+        host.save(&chunk);
+    }
+    assert_eq!((host.lost, o.lost()), (19_000 - first, 19_000 - first));
+    disk.serve(&mut o);
+    assert!(disk.files == there);
+    // Persistence was turned off: they go once a host has them.
+    host = Host::new();
+    assert!(o.attach(None));
+    o.keep(Keep::Memory);
+    disk.serve(&mut o);
+    assert!(disk.files == there);
+    while let Some(chunk) = disk.next(&mut o, CHUNK) {
+        host.save(&chunk);
+        disk.serve(&mut o);
+    }
+    assert!(disk.files.is_empty());
+    assert!(host.history.starts_with(&text(0, first as usize)));
+}
+
+#[test]
+fn a_control_string_with_a_hole_in_it_is_lost_as_a_whole() {
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    let mut disk = Disk::new();
+    let string = [b"\x1b]52;c;".as_slice(), &[b'A'; 1200], b"\x07"].concat();
+    o.push(b"before");
+    for part in string.chunks(100) {
+        o.push(part);
+        disk.serve(&mut o);
+    }
+    o.push(b"after");
+    disk.files.remove(&600);
+    let mut host = Host::new();
+    while let Some(chunk) = disk.next(&mut o, CHUNK) {
+        host.save(&chunk);
+    }
+    assert_eq!(host.history, b"beforeafter");
+    assert_eq!(
+        (host.lost, o.lost()),
+        (string.len() as u64, string.len() as u64)
+    );
+}
+
+/// As `random_failures_never_lose_or_repeat_a_byte_silently`, with files
+/// that are written late, fail, and get lost.
+#[test]
+fn random_failures_of_the_disk_are_all_accounted_for() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for _ in 0..30 {
+        let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+        let (mut disk, mut host) = (Disk::new(), Host::new());
+        let mut written: Vec<u8> = vec![];
+        let mut history: Vec<u8> = vec![];
+        let mut end = false;
+        for step in 0..400 {
+            match random(10) {
+                0..=4 if step < 380 => {
+                    let n = random(400) as usize;
+                    let bytes = text(written.len(), n);
+                    written.extend(&bytes);
+                    o.push(&bytes);
+                }
+                5 => {
+                    disk.fails = random(3) == 0;
+                    o.retry();
+                    disk.serve(&mut o);
+                }
+                6 if random(4) == 0 => {
+                    let at = disk.files.keys().next().copied();
+                    at.and_then(|at| disk.files.remove(&at));
+                }
+                7 => host.attach(&mut o),
+                _ => end = step >= 380,
+            }
+            if random(4) == 0 || end {
+                while let Some(chunk) = disk.next(&mut o, 1 + random(700) as usize) {
+                    let from = chunk
+                        .loss
+                        .map_or(o.cursor_at - program(&chunk).len() as u64, |l| l.resume);
+                    let from = from as usize;
+                    assert!(program(&chunk) == &written[from..from + program(&chunk).len()]);
+                    history.extend(program(&chunk));
+                    host.save(&chunk);
+                    if random(3) == 0 {
+                        assert!(o.saved(chunk.after.raw, chunk.after.out));
+                    }
+                }
+            }
+            assert!(o.unsaved(Part::in_memory) <= SMALL.memory);
+            assert!(o.kept() <= SMALL.disk);
+        }
+        while let Some(chunk) = disk.next(&mut o, CHUNK) {
+            host.save(&chunk);
+        }
+        assert_eq!(host.lost as usize + host.history.len(), written.len());
+        assert_eq!(o.lost(), host.lost);
+        assert!(o.saved(host.record.raw, host.record.out));
+        disk.fails = false;
+        disk.serve(&mut o);
+        assert!(disk.files.is_empty());
     }
 }

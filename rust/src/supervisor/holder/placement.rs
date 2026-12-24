@@ -18,7 +18,7 @@ fn hash(path: &Path) -> io::Result<String> {
     io::copy(&mut File::open(path)?, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
 }
-fn directory(dir: &Path) -> io::Result<()> {
+pub(super) fn directory(dir: &Path) -> io::Result<()> {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -283,6 +283,11 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         if entry.try_exists()? {
             remove_released(&entry, fs::remove_file)?;
         }
+    }
+    // The holder is gone, and with it whatever these were kept for.
+    let output = dir.join(super::files::DIR);
+    if output.try_exists()? {
+        remove_released(&output, fs::remove_dir_all)?;
     }
     if dir.try_exists()? {
         remove_released(dir, fs::remove_dir)?;
