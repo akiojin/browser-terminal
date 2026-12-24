@@ -346,6 +346,39 @@ async function open(options = {}) {
     eq(t.connected(), "aaaa0001", "a kept tab " + what + ": Try again opens it, whatever the poll says meanwhile");
   }
   {
+    // A restart begins between the connection and its hello, and the poll says so.
+    const t = await open();
+    const tab = t.server.tab("aaaa0001");
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    const Socket = t.page.WebSocket;
+    t.page.WebSocket = class extends Socket {
+      constructor(url) {
+        super(url);
+        t.page.WebSocket = Socket;
+        Object.assign(tab, { alive: false, restarting: true, run: "run-x", kept: undefined });
+        t.api.refreshSessions();
+      }
+    };
+    t.server.hello = (is) => { Object.assign(tab, { alive: true, restarting: undefined, run: "run-a2", kept: true }); return { ...is, alive: false, run: "run-x", kept: undefined }; };
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.server.hello = null;
+    await t.wait(6000);
+    eq([t.connected(), t.page.WebSocket === Socket], ["aaaa0001", true], "a kept tab: a restart that begins on the way back is gone back to");
+  }
+  {
+    // Only the hello knows that no shell is there.
+    const t = await open();
+    const tab = t.server.tab("aaaa0001");
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.server.hello = (is) => ({ ...is, alive: false, run: "run-x", kept: undefined });
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq([t.connected(), t.api.why], [null, "gone"], "a kept tab without a shell: the same where only the hello says so");
+  }
+  {
     // A tab that was not known for a kept one, and only the hello says that it waits.
     const t = await open();
     t.server.hello = (is) => ({ ...is, alive: false, held: "its holder does not answer" });

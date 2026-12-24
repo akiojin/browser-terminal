@@ -3533,8 +3533,8 @@ function seatHeld(seat, now) {
 }
 // What to do about `seat`, its connection being gone, as the list of the
 // open tabs stands: "attach"; "other" (another shell runs in it); "restarting"
-// or "stopped" (no shell runs in it now); "gone" (the same, and the one that
-// was on show will not run again); "held" (it is on hold: its shell may
+// or "stopped" (no shell runs in it now); "gone" (the same, and the page would
+// not go back to another one by itself); "held" (it is on hold: its shell may
 // still run); "absent" (it is not listed, which does not say that it ended).
 function seatVerdict(seat, list) {
   const now = Array.isArray(list) ? list.find((s) => s && s.id === seat.id) : null;
@@ -3542,7 +3542,7 @@ function seatVerdict(seat, list) {
   if (now.restarting) return "restarting";
   if (sessionHeld(now)) return seatHeld(seat, now) ? "held" : "attach";
   // (One that was on show without a shell is shown so again.)
-  if (!now.alive) return seat.any || (seat.shown && !seat.alive) ? "attach" : seatSame(seat, now) ? "stopped" : "gone";
+  if (!now.alive) return seat.any || (seat.shown && !seat.alive) ? "attach" : seat.shown && seat.kept ? "gone" : "stopped";
   return seatSame(seat, now) ? "attach" : "other";
 }
 // What is said of it, over its last screen if it was on show: { title, note }.
@@ -10639,10 +10639,10 @@ async function refreshSessions() {
     }
     // (As in seatJudge. Once the restart is over, the shell it left — a new
     // one, or the old one if it did not happen — is the one gone back to.
-    // While the page is on its way back, its hello says what is there.)
-    if (cur && ws && seat && seat.id === cur.id && seatState !== "lost") {
-      if (seat.any && !cur.restarting) { seat.run = cur.run; seat.assignment = cur.assignment; }
-      seat.any = !!cur.restarting;
+    // What the user asked for on the way back holds until the hello.)
+    if (cur && ws && seat && seat.id === cur.id) {
+      if (cur.restarting) seat.any = true;
+      else if (seat.any && seatState !== "lost") { seat.run = cur.run; seat.assignment = cur.assignment; seat.any = false; }
     }
     seatPolled(sessionList, gen);
     return true;
