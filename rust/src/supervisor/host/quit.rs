@@ -5,7 +5,7 @@
 //! The holders act on the request by themselves, whatever becomes of this
 //! process. That they are told directly as well only makes it quicker.
 use super::super::{
-    holder::{Controller, Over},
+    holder::{forget_visitors, Controller, Over},
     shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Word},
     Writer, RECORDS, STATE,
 };
@@ -182,7 +182,9 @@ fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<S
 }
 
 fn tidy(controller: &Controller, area: &Path) -> Option<String> {
-    let _ = fs::remove_dir(area.join(STATE).join(RECORDS)); // (only if it is empty)
+    let records = area.join(STATE).join(RECORDS);
+    forget_visitors(&records);
+    let _ = fs::remove_dir(records); // (only if it is empty)
     let swept = shutdown::sweep(area);
     controller.tidy();
     swept.err().map(|e| format!("quit: clearing up: {e}"))

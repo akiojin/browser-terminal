@@ -449,6 +449,36 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
     assert!(!shown.contains("session restored"), "{shown}");
 }
 
+/// A tab whose opening was answered is there after a crash at that very
+/// moment (BT-003 AC-79).
+#[test]
+fn a_tab_that_was_just_opened_is_there_after_a_crash() {
+    let mut product = Product::new(true);
+    let mut ids = vec![];
+    for page in [false, true, false] {
+        if page {
+            let shown = Page::open(&product, "new");
+            product.wait("no hello", || shown.shown().contains("replay_bytes"));
+        } else {
+            ids.push(product.made());
+        }
+        product.lose_the_host();
+        product.start();
+        let all = product.json("GET", "/sessions", "");
+        let all = all.as_array().unwrap();
+        for id in &ids {
+            assert!(all.iter().any(|tab| tab["id"] == **id), "{id}: {all:?}");
+        }
+        if page {
+            assert_eq!(all.len(), ids.len() + 1);
+            ids = all
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().into())
+                .collect();
+        }
+    }
+}
+
 /// What ended while no host was there is over, with its last output.
 #[test]
 fn a_program_that_ended_meanwhile_leaves_a_past_session() {
@@ -551,7 +581,14 @@ fn a_tab_with_a_damaged_record_is_held_and_can_be_closed() {
     for record in product.recorded() {
         fs::write(record, b"{}").unwrap();
     }
+    // Somebody looked at all that with the Finder.
+    let seat = product.seat(&id);
+    let state = seat.parent().unwrap();
+    for place in [&seat, state, &state.join("records")] {
+        fs::write(place.join(".DS_Store"), b"").unwrap();
+    }
     product.start();
+    fs::write(seat.join(".DS_Store"), b"").unwrap();
     let tab = product.session(&id).unwrap();
     assert_eq!(tab["alive"], false);
     assert!(tab["held"].is_string(), "{tab}");
@@ -566,6 +603,8 @@ fn a_tab_with_a_damaged_record_is_held_and_can_be_closed() {
     assert_eq!(status / 100, 2);
     product.wait("it is still there", || !product.seat(&id).exists());
     assert!(product.session(&id).is_none());
+    product.call("DELETE", &format!("/sessions/{other}"), "");
+    product.nothing_is_left();
 }
 
 /// A program that cannot be started: the same answer, and the tab's place is
@@ -716,6 +755,33 @@ fn a_holder_that_was_killed_leaves_nothing_behind() {
         assert!(since.elapsed() < Duration::from_secs(8), "{since:?}");
         assert!(!product.dir.join("pty-supervisor").exists());
     }
+}
+
+/// The third audit of #387: the stop does not wait for a program that nobody
+/// can end any more, and the next host looks after it.
+#[cfg(unix)]
+#[test]
+fn a_program_that_outlives_its_holder_does_not_hold_the_stop_up() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.type_line(&id, "(trap '' HUP; exec sleep 300) & echo child-$!-");
+    let mut child = 0;
+    product.wait("no child", || {
+        let text = product.text(&id);
+        let mut found = text.split("child-").skip(1);
+        let number = found.find_map(|t| t.split('-').next()?.parse().ok());
+        child = number.unwrap_or(0);
+        child != 0
+    });
+    signal(product.holder(&id), "-KILL");
+    product.wait("the tab is still open", || product.session(&id).is_none());
+    let since = Instant::now();
+    product.quit();
+    assert!(since.elapsed() < Duration::from_secs(8), "{since:?}");
+    assert!(product.seat(&id).exists());
+    end(child);
+    product.start();
+    product.nothing_is_left();
 }
 
 /// N2: a holder stops answering just before it is told to start the shell, and

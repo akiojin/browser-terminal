@@ -59,11 +59,20 @@ impl Area {
         .unwrap();
     }
     fn invoke(&self, slot: Slot, seat: &str, action: &str, birth: &str) -> Output {
-        Command::new(layout::product_path(&self.install(), slot))
-            .current_dir(&self.0)
-            .args(["--fixture-seat", action, seat, birth])
-            .output()
-            .unwrap()
+        // (While another test copies its product, what this one starts has
+        // that open for a moment: some systems do not run it then.)
+        loop {
+            let out = Command::new(layout::product_path(&self.install(), slot))
+                .current_dir(&self.0)
+                .args(["--fixture-seat", action, seat, birth])
+                .output();
+            match out {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                out => return out.unwrap(),
+            }
+        }
     }
     fn call(&self, seat: &str, action: &str, birth: &str) -> Status {
         let out = self.invoke(
@@ -152,10 +161,15 @@ fn retained_seats_survive_restart_and_replacement_and_release_only_after_drain()
         (&updated.birth, updated.holder, updated.shell)
     );
     assert!(updated.bytes > again.bytes && !updated.exited);
-    // Leave an unexpected entry so the seat directory cannot be removed
-    // after all its normal records have gone. Retry from a fresh host.
+    // An unexpected entry is not removed, and here it cannot be put aside:
+    // the seat directory stays after all its normal records have gone. Retry
+    // from a fresh host.
     let obstruction = dir.join("keep");
     fs::write(&obstruction, b"keep").unwrap();
+    let aside = format!("pty-supervisor-other-files-{}", first.birth);
+    let aside = area.0.join(aside);
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("taken"), b"").unwrap();
     assert!(!area
         .invoke(Slot::B, a, "stop", &first.birth)
         .status
@@ -166,8 +180,9 @@ fn retained_seats_survive_restart_and_replacement_and_release_only_after_drain()
         .invoke(Slot::B, a, "stop", &second.birth)
         .status
         .success());
-    fs::remove_file(obstruction).unwrap();
+    fs::remove_dir_all(&aside).unwrap();
     let done = area.call(a, "stop", &first.birth);
+    assert_eq!(fs::read(aside.join("keep")).unwrap(), b"keep");
     assert!(done.exited && done.bytes >= updated.bytes);
     assert!(!first.holder.is_running() && !first.shell.is_running());
     assert!(binary.is_file());
