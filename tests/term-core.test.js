@@ -1942,6 +1942,7 @@ function splitAfter(s, marker) { // [through marker, rest]
   v = h.loadingView({ ...base, updating: true }, 1000 + h.LOAD_STALL_MS * 2);
   eq(v.state, "busy", "loading: an update is not a stall");
   ok(/being updated/.test(v.title), "loading: the update is said (" + v.title + ")");
+  ok(/^Nothing typed here is sent\./.test(v.note), "loading: …and that nothing typed is sent meanwhile (" + v.note + ")");
 
   v = h.loadingView({ ...base, updating: true, tray: true }, 121000);
   ok(/Stop server.*Start server/.test(v.note) && /bt update status/.test(v.note), "loading: recovery after a long update");

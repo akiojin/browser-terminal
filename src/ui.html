@@ -450,7 +450,7 @@
   /* Two panes side by side (BT-009 FR-33): the terminal of this page on the
      left; on the right this same page once more, in a frame, as a pane —
      its header is not shown — on another session. */
-  html.pane header, html.pane #tabnote { display: none; }
+  html.pane header, html.pane #tabnote:not(.own) { display: none; }
   #panes { flex: 1; display: flex; min-height: 0; min-width: 0; }
   #panes > #termwrap { min-width: 0; }
   #panesplit { flex: none; width: 5px; cursor: col-resize; background: var(--border); touch-action: none; }
@@ -3757,9 +3757,9 @@ function loadingView(l, now) {
     view.note = "No progress for " + Math.floor(quiet / 1000) + " s — this may be stuck. It is still being waited for.";
   } else {
     const secs = Math.floor(Math.max(0, now - l.since) / 1000);
-    view.note = l.updating && secs >= 120
+    view.note = ((l.updating ? SEAT_KEPT : "") + (l.updating && secs >= 120
       ? secs + " s — Still waiting for the server. " + updateRecovery(l.tray)
-      : secs >= 1 ? secs + " s" : "";
+      : secs >= 1 ? secs + " s" : "")).trim();
   }
   return view;
 }
@@ -7368,7 +7368,7 @@ function seatTrying() { return (seatState === "lost" ? SEAT_KEPT : "") + "Trying
 function seatUnsent() {
   // The notice went with the break. When something was typed during it, that
   // it was not sent is said once more.
-  if (seatDropped) tabNote("What was typed while the connection was gone was not sent.");
+  if (seatDropped) tabNote("What was typed while the connection was gone was not sent.", true);
   seatDropped = false;
 }
 function seatLost() {
@@ -7426,7 +7426,7 @@ async function seatLook() {
   // Ask for the list, then see about the tab. The user may pick another
   // tab meanwhile, and another look may begin: then this one is void.
   if (restoreHeld || seatState !== "lost" || ws) return;
-  const turn = ++seatTurn, gen = attachGen;
+  const turn = ++seatTurn, gen = attachGen, seq = ++sessionListSeq;
   const over = () => turn !== seatTurn || gen !== attachGen || restoreHeld;
   let list = null, why = "silent", updating = false;
   try {
@@ -7443,6 +7443,7 @@ async function seatLook() {
     }
   } catch (e) { /* unreachable */ }
   if (over()) return;
+  sessionListHeard = Math.max(sessionListHeard, seq);
   if (list) { seatJudge(list); return; }
   if (updating) { noteUpdating(); planReconnect(); return; }
   seatNote(why);
@@ -7983,6 +7984,7 @@ var castSupported = false;
 // so that a session into which nothing else went counts as one nobody
 // typed into (BT-003 FR-82); a server that does not know it reads past it.
 function sendInput(data, typed, auto) {
+  if (typed && data && seatState === "lost") seatDropped = true; // (before anything below gives up on it)
   if (ws !== inputSocket) return false;
   if (readOnlySession(sessionList.find((s) => s.id === sessionId))) return false;
   if (typed) sayTyped = true; // (its echo is not read out: BT-009 FR-42)
@@ -8007,7 +8009,6 @@ function sendInput(data, typed, auto) {
     if (typed) seatUsed();
     return true;
   }
-  if (typed && data && seatState === "lost") seatDropped = true;
   // Not sent, and said (Issue #120): there is a session, no connection to
   // it, and nothing on show that says so yet.
   if (data && sessionId && !load && !(ws && ws.readyState === WebSocket.CONNECTING)) {
@@ -8237,7 +8238,12 @@ ime.addEventListener("compositionend", (e) => {
   preeditText = "";
   requestRender();
   if (inputGuarded() || inputReadOnly()) { ime.value = ""; return; } // stray switch or read-only text
-  if (compositionOwner !== inputOwner()) { ime.value = ""; return; }
+  if (compositionOwner !== inputOwner()) {
+    // (Begun before the connection broke: the shell on show may be a new one.)
+    if (e.data && (seatState === "lost" || seatBack)) { seatDropped = true; if (seatBack) seatUnsent(); }
+    ime.value = "";
+    return;
+  }
   if (e.data) sendInput(e.data, true);
   ime.value = ""; // (sent or not: as above)
 });
@@ -9125,6 +9131,7 @@ let pastList = [];         // the last list /past-sessions answered
 let pastRetentionDays = 0;  // how long the server keeps a past session
 let sessionListSeq = 0;     // numbers the list requests, in the order they were made
 let sessionListShown = 0;   // the request whose answer the tabs show
+let sessionListHeard = 0;   // the newest request that is known to have succeeded or failed
 let tabsSignature = "";
 let pastSignature = "";
 // The previews of the past sessions (BT-003 FR-58), by id: asked for one
@@ -9415,10 +9422,12 @@ function paintTabMarks() {
 // while (FR-69).
 const tabNoteEl = document.getElementById("tabnote");
 let tabNoteTimer = null;
-function tabNote(text) {
+// `own`: about this page's own connection, so a side pane shows it too.
+function tabNote(text, own) {
   clearTimeout(tabNoteTimer);
+  tabNoteEl.classList.toggle("own", !!own);
   document.getElementById("tabnotetext").textContent = text || "";
-  document.getElementById("tabnotepast").hidden = !pastSupported;
+  document.getElementById("tabnotepast").hidden = !pastSupported || !!own;
   tabNoteEl.hidden = !text;
   if (text) tabNoteTimer = setTimeout(() => tabNote(""), 12000);
 }
@@ -10518,7 +10527,10 @@ async function refreshSessions() {
   // dropped, or a tab closed in between would come back for a while.
   const seq = ++sessionListSeq;
   const gen = attachGen;
-  const missed = (why) => { if (seq === sessionListSeq) seatPolled(null, gen, why); }; // (not when a newer request is on its way)
+  // (A failure is told unless a newer request is over: one that is only on
+  // its way does not count, or a silent server, whose requests run out later
+  // than the next poll begins, would never be told of.)
+  const missed = (why) => { if (seq > sessionListHeard) { sessionListHeard = seq; seatPolled(null, gen, why); } };
   try {
     // The groups with the tabs (Issue #169). A server without groups
     // (404) is not asked again; an answer that did not come leaves the
@@ -10541,6 +10553,7 @@ async function refreshSessions() {
     }
     if (restoreHeld || seq < sessionListShown) return false;
     sessionListShown = seq;
+    sessionListHeard = Math.max(sessionListHeard, seq);
     if (res.headers.get("x-bt-restore-pending") === "1") {
       showRestoreHold(list);
       return false;

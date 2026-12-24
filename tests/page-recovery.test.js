@@ -113,7 +113,7 @@ async function open(options = {}) {
     clearTimeout: (id) => { timers.delete(id); },
     sessionStorage: options.storage || { getItem: () => null, setItem: noop, removeItem: noop },
     localStorage: { setItem: noop },
-    PANE: !!options.pane, notes: [], tabNote(text) { page.notes.push(text); }, outer: [], toOuter(m) { page.outer.push(m); },
+    PANE: !!options.pane, notes: [], tabNote(text, own) { page.notes.push(own ? text : "(not in a pane) " + text); }, outer: [], toOuter(m) { page.outer.push(m); },
     sessionId: "aaaa0001", token: "", newSessionWanted: false, newProfile: null, newCwdOf: null, newGroup: null,
     ws: null, inputSocket: null, lastHello: null, sessionList: [], pastList: [], pastSupported: true, pastPreviewOff: false,
     load: null, term: { cols: 80, rows: 24, feed: noop, setHistoryStart: noop }, viewOffset: 0, screenSession: "aaaa0001",
@@ -122,13 +122,15 @@ async function open(options = {}) {
     sideId: null, groupsOff: true, groupList: [], groupRecent: [], groupsKnown: false, activePending: null, serverHasTray: false, currentAlive: false,
     castIds: new Set(), castSupported: false, sayTyped: false, boxSel: null, olderAsked: false, errorAlertArmed: false,
     closeFailureText: null, lastErrorText: "", awaitingReplay: false, replayRestored: false, olderAfterAttach: null, helloHistory: { from: 0, oldest: 0 },
-    closedTabPending: null, sessionListShown: 0, sessionListSeq: 0, LAST_SESSION_KEY: "last",
+    closedTabPending: null, sessionListShown: 0, sessionListSeq: 0, sessionListHeard: 0, LAST_SESSION_KEY: "last",
     status: "", setStatus(text) { page.status = text; },
     loadFail(error, note) { if (!page.load || page.load.state !== "failed") page.load = { state: "failed", error: "", note: "" }; if (!page.load.error) page.load.error = error; if (note !== undefined) page.load.note = note; },
     loadDone() { page.load = null; }, loadReset() { page.load = null; }, loadUpdating() { page.load = { state: "busy", updating: true }; },
     authQuery: () => "", signedOut: 0, notLetIn() { page.signedOut++; },
     async fetchWithin(url) {
       if (page.slow) await page.slow;
+      // (As the page's own: given up on after eight seconds.)
+      if (server.silent) await new Promise((_, no) => { page.setTimeout(() => no(new Error("timeout")), 8000); });
       if (!server.up) throw new Error("unreachable");
       if (server.status !== 200) return answer(server.status, server.updating ? { updating: true } : {});
       if (url.startsWith("/past-sessions")) return answer(200, { sessions: server.past });
@@ -244,10 +246,63 @@ async function open(options = {}) {
     t.server.up = true;
     await t.wait(9000);
     eq(t.connected(), "aaaa0001", "typed while away, " + name + ": back");
-    ok(t.page.notes.length === 1 && /was not sent/.test(t.page.notes[0]), "typed while away, " + name + ": that it was not sent is said, once");
+    ok(t.page.notes.length === 1 && /^What was typed .* was not sent/.test(t.page.notes[0]), "typed while away, " + name + ": that it was not sent is said, once");
     t.type("l");
     t.compose("\u3042");
     eq(t.server.inputs, [["aaaa0001", "a"], ["aaaa0001", "l"], ["aaaa0001", "\u3042"]], "typed while away, " + name + ": only what is typed afterwards is sent");
+  }
+  // …with an empty field at the break, whenever it is typed, and however.
+  for (const pane of [false, true]) for (const [name, act] of [["a word", (t) => t.type("rm x")], ["a composition", (t) => t.compose("\u524a")], ["a key", (t) => t.api.sendInput("\r", true)], ["nothing", () => {}], ["an answer of the page's own", (t) => t.api.sendInput("\x1b[I", false, true)]]) {
+    for (const [when, resumed, ms] of [["at once", true, 0], ["at once, new attach", false, 0], ["after 25 s", false, 25000]]) {
+      const t = await open({ pane });
+      t.server.up = false; t.server.cut();
+      if (!resumed) t.server.resumable = null;
+      await t.wait(ms);
+      act(t);
+      await t.wait(100);
+      t.server.up = true;
+      await t.wait(9000);
+      const said = /nothing|own/.test(name) ? 0 : 1;
+      eq([t.connected(), t.page.notes.filter((n) => /^What was typed/.test(n)).length, t.page.notes.length, t.server.inputs.length], ["aaaa0001", said, said, 0],
+        (pane ? "pane: " : "") + name + " " + when + " after the break: " + (said ? "said once after the return" : "nothing to say"));
+    }
+  }
+  {
+    // A composition that the break came into, confirmed after the return.
+    const t = await open();
+    t.page.ime.on.compositionstart({}); t.page.composing = true;
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq([t.connected(), t.page.notes], ["aaaa0001", []], "a composition over the break: back");
+    t.page.ime.on.compositionend({ data: "\u524a" });
+    eq([t.server.inputs, t.page.notes.length], [[], 1], "a composition over the break: not sent, and said");
+    t.api.sendInput("l", true);
+    t.page.ime.on.compositionstart({}); t.page.sessionList = []; t.page.ime.on.compositionend({ data: "x" });
+    eq(t.page.notes.length, 1, "…and not said of anything later");
+  }
+  {
+    // A composition dropped for another reason says nothing at a later break.
+    const t = await open();
+    t.page.ime.on.compositionstart({}); t.page.composing = true;
+    t.server.tab("aaaa0001").assignment = "x";
+    await t.api.refreshSessions();
+    t.page.ime.on.compositionend({ data: "x" });
+    t.server.cut();
+    await t.wait(1000);
+    eq([t.connected(), t.server.inputs, t.page.notes], ["aaaa0001", [], []], "a composition dropped while connected: no word of a break");
+  }
+  {
+    // Another tab picked after typing: the note is not about that one.
+    const t = await open();
+    t.server.refuse = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.type("rm x");
+    t.server.refuse = false;
+    t.choose("bbbb0002");
+    await t.wait(100);
+    t.server.cut();
+    await t.wait(3000);
+    eq([t.connected(), t.page.notes], ["bbbb0002", []], "typed while away, then another tab picked: no note there, nor after a later break");
   }
   {
     // (Nor what is typed before the session is there for the first time, as ever.)
@@ -395,6 +450,56 @@ async function open(options = {}) {
     t.server.tab("aaaa0001").alive = true;
     await t.wait(6000);
     eq(t.connected(), "aaaa0001", "started: back");
+  }
+
+  // A server that does not answer at all: each request outlasts the poll.
+  {
+    const t = await open();
+    const [mine, other] = t.server.tabs;
+    t.server.cut(); t.server.resumable = null;
+    t.server.tabs = [other];
+    await t.wait(30000);
+    eq(t.page.load.error, "The server does not list this tab now.", "not listed, then silence: what it said last");
+    t.server.silent = true;
+    await t.wait(20000);
+    eq(t.page.load.error, "The server did not answer.", "…is not said any longer");
+    t.server.silent = false; t.server.tabs = [mine, other];
+    await t.wait(6000);
+    eq(t.connected(), "aaaa0001", "…and back");
+  }
+  {
+    // A request that fails late does not cover what a newer one said.
+    const t = await open();
+    t.server.refuse = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(30000);
+    t.server.tabs = [t.server.tabs[1]];
+    t.server.silent = true;
+    t.api.refreshSessions();
+    t.server.silent = false;
+    await t.api.refreshSessions();
+    await t.wait(100);
+    eq(t.page.load.error, "The server does not list this tab now.", "a newer answer is shown");
+    t.page.document.hidden = false;
+    const said = [];
+    const fail = t.page.loadFail;
+    t.page.loadFail = (error, note) => { said.push(error); fail(error, note); };
+    await t.wait(9000);
+    ok(said.every((e) => e === "The server does not list this tab now."), "…and an older request that fails after it changes nothing (" + said + ")");
+  }
+
+  {
+    // (Nor what the last of the quick tries said.)
+    const t = await open();
+    t.server.refuse = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(9800);
+    t.server.silent = true; // (the polls at 10 s and 15 s; the last quick try is at 15.5 s)
+    await t.wait(5400);
+    t.server.silent = false; t.server.tabs = [t.server.tabs[1]];
+    const said = [];
+    const fail = t.page.loadFail;
+    t.page.loadFail = (error, note) => { said.push(error); fail(error, note); };
+    await t.wait(4500);
+    eq([...new Set(said)], ["The server does not list this tab now."], "an older request that fails after the last quick try changes nothing");
   }
 
   // A tab whose shell outlives the server: only the same start.

@@ -209,6 +209,11 @@ async function waitPastDialog(page, pred, timeoutMs = 15000) {
   throw new CheckError(`the Past sessions dialog never got there: ${JSON.stringify(last)}`);
 }
 
+// (In the page.) The note after a return: what was typed meanwhile was not sent.
+const notSent = () => {
+  const note = document.getElementById('tabnote');
+  return note.getClientRects().length > 0 && /was not sent/.test(note.textContent);
+};
 const UI_CHECKS = [
   {
     id: 'U01', title: 'the page, opened with the token and session=new, creates a session',
@@ -1693,13 +1698,14 @@ const UI_CHECKS = [
         await page.keyboard.type('typed-while-away', { delay: 5 });
         await page.keyboard.press('Enter');
         await sleep(10000);
-        const away = await page.evaluate(() => ({ id: sessionId, ws: ws === null, note: document.getElementById('loadnote').textContent, rows: Array.from(document.querySelectorAll('#term > .trow')).map((el) => el.textContent.trimEnd()) }));
-        assertEq([away.id, away.ws], [mine, true], 'while the server is away');
+        const away = await page.evaluate(() => ({ id: sessionId, ws: ws === null, slow: seatSlow, note: document.getElementById('loadnote').textContent, rows: Array.from(document.querySelectorAll('#term > .trow')).map((el) => el.textContent.trimEnd()) }));
+        assertEq([away.id, away.ws, away.slow], [mine, true, true], 'while the server is away (its quick tries used up)');
         assert(!/Gave up/.test(away.note) && away.rows.includes('before-stop'), `its last screen, and no giving up: ${JSON.stringify(away)}`);
         next = await startServer({ api: true, dir, port });
         const since = Date.now();
         await page.waitForFunction((id) => sessionId === id && ws && ws.readyState === 1 && inputSocket === ws, mine, { timeout: 30000 });
         const took = Date.now() - since;
+        await page.waitForFunction(notSent, null, { timeout: 5000 });
         await type(page, "echo ('af'+'ter-stop')");
         assert(await waitRows(page, (r) => r.includes('after-stop')), 'typing after the return');
         assert(!(await allLines(page)).some((l) => l.includes('typed-while-away')), 'what was typed while away reached the shell');
@@ -1751,6 +1757,7 @@ const UI_CHECKS = [
         await page.keyboard.type('typed-in-the-gap', { delay: 5 });
         shut = false;
         await page.waitForFunction((id) => sessionId === id && ws && ws.readyState === 1 && inputSocket === ws, mine, { timeout: 30000 });
+        await page.waitForFunction(notSent, null, { timeout: 5000 });
         await type(page, "echo ('back'+'-again')");
         assert(await waitRows(page, (r) => r.includes('back-again')), 'typing after the return');
         assert(!(await allLines(page)).some((l) => l.includes('typed-in-the-gap')), 'what was typed in the gap was sent after it');
