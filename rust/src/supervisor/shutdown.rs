@@ -466,7 +466,8 @@ pub fn reclaimed(area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> 
     reclaimed_by(ProcessId::current(), area, birth, reclaim)
 }
 
-fn reclaimed_by(me: ProcessId, area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
+/// (By name only where a holder is made up.)
+pub(super) fn reclaimed_by(me: ProcessId, area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
     tell_all(area, birth, &birth.to_string(), reclaim, |target| {
         if target.holder == me { Ok(()) } else { Err(invalid("another process holds it")) }
     })
