@@ -590,6 +590,11 @@ fn a_tab_opens_also_where_nothing_can_keep_it() {
         product.type_line(&new, "echo he''re");
         product.wait("no shell", || product.text(&new).contains("here"));
         assert!(!product.seat(&new).exists(), "{}", product.log());
+        // (Nobody waits for the save of a tab that is not kept.)
+        product.wait("it is not saved", || {
+            let index = fs::read_to_string(product.dir.join("sessions.index.json"));
+            index.is_ok_and(|index| index.contains(&new))
+        });
         own.push(new);
         if n == 0 {
             product.wait("no recovery record", || !product.recorded().is_empty());
