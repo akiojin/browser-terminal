@@ -1523,7 +1523,8 @@ impl OtherHolder {
         let save = |name: &str, v: Value| fs::write(dir.join(name), v.to_string()).unwrap();
         save("intent", json!({
             "area":area,"seat":"a1000001","birth":birth,"host":me,"slot":"a",
-            "launcher":null,"digest":"0".repeat(64),"version":VERSION,"protocol":common,"args":[]
+            "launcher":null,"digest":"0".repeat(64),"version":VERSION,"protocol":common,"args":[],
+            "boot":browser_terminal::supervisor::identity::boot().unwrap()
         }));
         save("result", json!({"mediator":me,"started":me,"error":null}));
         save("secret", json!("secret"));
