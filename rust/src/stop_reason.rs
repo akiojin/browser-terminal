@@ -4,9 +4,15 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// The process that sent each of the three signals last; 0: none did, or
-/// it was the system (a Ctrl+C typed at the terminal, a terminal that went
-/// away).
+/// The process that sent each of the three signals last, or 0.
+///
+/// What the system itself sends — a Ctrl+C typed at the terminal, a
+/// terminal that went away — has no sender on Linux. macOS names the
+/// process that caused it: the terminal application the key was typed in,
+/// or whichever closed the terminal. It also keeps one sender for all the
+/// signals of a process, so that two of them close together, or a child
+/// that ends just then, can put another process in its place. There the
+/// sender is a hint, not a proof.
 static SENDERS: [(i32, AtomicI32); 3] =
     [(libc::SIGINT, AtomicI32::new(0)), (libc::SIGTERM, AtomicI32::new(0)), (libc::SIGHUP, AtomicI32::new(0))];
 
@@ -29,8 +35,8 @@ pub fn note_senders() {
 }
 
 /// `name` (of `signal`), and who sent it where that is known:
-/// `SIGTERM from pid 501 (launchd)`. The name of the process is missing
-/// when it is gone already.
+/// `SIGTERM from pid 1 (launchd)`. The name of the process is missing
+/// when it is gone already, as `kill` is.
 pub fn describe(name: &str, signal: i32) -> String {
     let pid = SENDERS.iter().find(|(known, _)| *known == signal).map_or(0, |(_, sender)| sender.load(Ordering::Acquire));
     if pid <= 0 {
@@ -42,17 +48,49 @@ pub fn describe(name: &str, signal: i32) -> String {
     }
 }
 
-/// The short name of a running process, on one line.
+/// The short name of a running process, on one line. It may be another
+/// user's — launchd's, above all.
 fn process_name(pid: i32) -> Option<String> {
     #[cfg(target_os = "macos")]
     let raw = {
-        let mut buffer = [0u8; 256];
+        // By its path: `proc_name` answers for the processes of the same
+        // user only.
+        let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: the buffer is as long as the call is told.
-        let length = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-        buffer.get(..usize::try_from(length).ok()?)?.to_vec()
+        let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        let path = buffer.get(..usize::try_from(length).ok()?)?;
+        path.rsplit(|&b| b == b'/').next()?.to_vec()
     };
     #[cfg(not(target_os = "macos"))]
     let raw = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
     let name = String::from_utf8_lossy(&raw).trim().replace(char::is_control, " ");
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The process a logout or `launchctl` has its signals from runs as
+    /// root, and this test as an ordinary user.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchd_is_named_though_it_is_another_users_process() {
+        assert_eq!(process_name(1).as_deref(), Some("launchd"));
+    }
+
+    #[test]
+    fn a_running_process_is_named_and_one_that_is_gone_is_not() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        // (Its own program may not have replaced the test's yet.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while process_name(pid).as_deref() != Some("sleep") {
+            assert!(std::time::Instant::now() < deadline, "{:?}", process_name(pid));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(process_name(pid), None);
+    }
 }
