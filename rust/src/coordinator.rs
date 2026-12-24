@@ -429,6 +429,18 @@ struct Hello<'a> {
     /// says so.
     cast: bool,
     assignment: &'a Json,
+    /// The experiments that are on (BT-006 FR-35). None: the field is not
+    /// there, and the hello is what it was before there were any.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    experiments: &'a [&'static str],
+}
+
+/// To every page, when what is on of the experiments has changed.
+#[derive(Serialize)]
+struct ExperimentsMsg<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    experiments: &'a [&'static str],
 }
 
 /// To every page, when histories stop being kept whole and when they
@@ -625,6 +637,8 @@ pub enum Command {
     /// A message for every attached page (the notice of an update that
     /// is about to be applied, BT-004 FR-23). Changes nothing.
     TellPages { text: String },
+    /// These experiments are on from now on (BT-006 FR-35).
+    Experiments { on: Vec<&'static str> },
     /// The disk thread's report on the final save.
     FinalSaved { saved: bool },
     /// The handover did not happen: take up service again.
@@ -1052,6 +1066,8 @@ pub struct Core {
     /// Histories are not kept whole (the disk is short of space), as the
     /// pages were told last.
     history_stopped: bool,
+    /// The experiments that are on, as the pages were told last.
+    experiments: Vec<&'static str>,
     /// The session guard (BT-004): the ticket's generation, and whether a
     /// handover is under way.
     guard: Guard,
@@ -1096,6 +1112,7 @@ impl Core {
             save_count: 0,
             resync_seen: 0,
             history_stopped: false,
+            experiments: Vec::new(),
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
             handover_reply: None,
             updating: Arc::new(AtomicBool::new(false)),
@@ -1131,6 +1148,16 @@ impl Core {
         for session in &mut self.sessions {
             session.broadcast(msg);
         }
+    }
+
+    /// The pages that are here are told, if anything has changed; one that
+    /// comes later reads it in its hello.
+    fn set_experiments(&mut self, on: Vec<&'static str>) {
+        if on == self.experiments {
+            return;
+        }
+        self.broadcast_all(&Outbound::Text(json(&ExperimentsMsg { kind: "experiments", experiments: &on })));
+        self.experiments = on;
     }
 
     /// Going on with a ticket (BT-004 FR-9, FR-10). The comparison and the
@@ -1982,6 +2009,7 @@ impl Core {
             history_stopped,
             cast: true,
             assignment: &session.binding.assignment,
+            experiments: &self.experiments,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -3108,6 +3136,7 @@ impl Core {
             }
             Command::UpdateProceed { token, reply } => self.update_proceed(token.as_ref(), reply),
             Command::TellPages { text } => self.broadcast_all(&Outbound::Text(text)),
+            Command::Experiments { on } => self.set_experiments(on),
             Command::FinalSaved { saved } => self.final_saved(saved),
             Command::UpdateResume { reply } => {
                 self.update_resume();
@@ -3178,6 +3207,11 @@ impl Coordinator {
     /// Send `text` to every attached page.
     pub fn tell_pages(&self, text: String) {
         self.send(Command::TellPages { text });
+    }
+
+    /// These experiments are on from now on: every page is told.
+    pub fn set_experiments(&self, on: Vec<&'static str>) {
+        self.send(Command::Experiments { on });
     }
 
     /// Go on — with a ticket: only if the sessions are still the ones it
@@ -3647,6 +3681,33 @@ mod tests {
         );
         assert_eq!(id.len(), 8);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// BT-006 FR-35, AC-37 (Issue #225): with no experiment on, nothing a
+    /// page gets differs from before (the hello byte for byte: the test
+    /// above). One that is switched on or off is told to the pages that
+    /// are here, and is in the hello of those that come later.
+    #[test]
+    fn the_pages_are_told_which_experiments_are_on() {
+        let mut rig = rig();
+        let mut c = rig.attach_new();
+        let id = c.session();
+        let Outbound::Text(before) = c.drain().remove(0) else { panic!("hello must be text") };
+        // None on, as before: nothing is said.
+        rig.core.handle(Command::Experiments { on: vec![] });
+        assert_eq!(c.drain(), []);
+        rig.core.handle(Command::Experiments { on: vec!["sample"] });
+        assert_eq!(c.drain(), [Outbound::Text(r#"{"type":"experiments","experiments":["sample"]}"#.into())]);
+        // The same again: nothing has changed.
+        rig.core.handle(Command::Experiments { on: vec!["sample"] });
+        assert_eq!(c.drain(), []);
+        // The hello of a later page: the same, with one field more.
+        let Outbound::Text(hello) = rig.attach_to(&id).drain().remove(0) else { panic!("hello must be text") };
+        assert_eq!(hello, format!(r#"{},"experiments":["sample"]}}"#, before.strip_suffix('}').unwrap()));
+        // Off: said, and the hello is the old one again.
+        rig.core.handle(Command::Experiments { on: vec![] });
+        assert_eq!(c.drain(), [Outbound::Text(r#"{"type":"experiments","experiments":[]}"#.into())]);
+        assert_eq!(rig.attach_to(&id).drain()[0], Outbound::Text(before));
     }
 
     #[test]

@@ -391,15 +391,18 @@ mod tests {
             autostart: false,
             autostart_available: true,
             rc: false,
+            experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
         };
         let icon = Icon::start(&state, |_| {}).expect("the icon starts");
         assert_eq!(icon.read().unwrap(), model::items(&state));
         assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
-        let steps: [&dyn Fn(&mut State); 11] = [
+        let steps: [&dyn Fn(&mut State); 13] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
+            &|s| s.experiments = vec!["sample"],
+            &|s| s.experiments = Vec::new(),
             &|s| s.update = Update::Checking,
             &|s| s.update = Update::Latest,
             &|s| s.update = Update::UpToDate,

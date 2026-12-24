@@ -16,6 +16,7 @@
 //! * [`store`] — `sessions.json`: reading (pure), saving, quarantine
 //! * [`audit`] — the audit log
 //! * [`applog`] — `logs/bt.log`, what the product says about itself
+//! * [`experiments`] — the features that are on in Developer mode only
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
 //! * [`perf`] — `perf.log`, the page's performance snapshots
@@ -41,6 +42,7 @@ pub mod commands;
 pub mod config;
 pub mod coordinator;
 pub mod disk;
+pub mod experiments;
 pub mod gate;
 pub mod guard;
 pub mod image;

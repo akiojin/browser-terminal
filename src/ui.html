@@ -6112,6 +6112,24 @@ async function programCopies(screen, text) {
   } catch (e) { /* (said below) */ }
   progNote(done ? osc52Said(Array.from(text).length) : "A program tried to copy to the clipboard, but the browser did not let this page write to it (the page must be the one in front).", done ? 4000 : 9000);
 }
+// --- experiments (BT-006 FR-35) ----------------------------------------------
+// Which are on is the server's to say: in its hello, and when it changes.
+// What belongs to one is made while it is on, and is not in the page while
+// it is off.
+var experiments = [];
+function experimentOn(id) { return experiments.includes(id); }
+function noteExperiments(on) {
+  experiments = Array.isArray(on) ? on : []; // (a server without experiments says nothing)
+  const sample = document.getElementById("expsample");
+  if (sample && !experimentOn("sample")) sample.remove();
+  else if (!sample && experimentOn("sample")) {
+    const row = document.createElement("div");
+    row.id = "expsample";
+    row.className = "setrow";
+    row.textContent = "Sample experiment";
+    document.getElementById("setkeys").before(row);
+  }
+}
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
   keyAsk = null;
@@ -7640,6 +7658,7 @@ function connect() {
           // server that does not say has nothing older to give.
           helloHistory = historyPositions(msg);
           noteHistoryHello(msg);
+          noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None
@@ -7697,6 +7716,8 @@ function connect() {
           refreshSessions();
         } else if (msg.type === "profiles_changed") {
           loadProfiles();
+        } else if (msg.type === "experiments") {
+          noteExperiments(msg.experiments);
         } else if (msg.type === "input-rejected" && msg.code === "assignment_mismatch") {
           tabNote("Input refused. Check the target profiles before typing again.");
           castIds.clear();

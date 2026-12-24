@@ -44,6 +44,7 @@ fn main() {
             autostart: false,
             autostart_available: true,
             rc: false,
+            experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
         };
@@ -57,9 +58,11 @@ fn main() {
         assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
         // One icon at a time.
         assert!(Icon::start(&state, |_| {}).is_err());
-        let steps: [&dyn Fn(&mut State); 11] = [
+        let steps: [&dyn Fn(&mut State); 13] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
+            &|s| s.experiments = vec!["sample"],
+            &|s| s.experiments = Vec::new(),
             &|s| s.update = Update::Checking,
             &|s| s.update = Update::Latest,
             &|s| s.update = Update::UpToDate,

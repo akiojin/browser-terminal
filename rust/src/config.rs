@@ -34,6 +34,9 @@ pub struct Config {
     /// `[[profiles]]`: the shells a new tab can be opened with besides
     /// the one of `shell` (BT-006 FR-28).
     pub profiles: Vec<ProfileConfig>,
+    /// `experiments = ["<id>", …]`: the names as they are written, known
+    /// or not. What is on is [`crate::experiments`]'s to say.
+    pub experiments: Vec<String>,
 }
 
 /// One `[[profiles]]` table: a shell with a name.
@@ -80,6 +83,11 @@ fn parse_profiles(value: Option<&toml::Value>) -> Vec<ProfileConfig> {
         profiles.push(ProfileConfig { name, program, args, cwd: text("cwd") });
     }
     profiles
+}
+
+/// The names in `experiments`; `None`: it is not a list of names.
+fn experiment_names(value: &toml::Value) -> Option<Vec<String>> {
+    value.as_array()?.iter().map(|name| name.as_str().map(str::to_string)).collect()
 }
 
 impl Config {
@@ -167,6 +175,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         update_channel: string("update_channel").filter(|s| !s.is_empty()),
         tray_enabled: raw.get("tray_enabled") != Some(&toml::Value::Boolean(false)),
         profiles: parse_profiles(raw.get("profiles")),
+        experiments: raw.get("experiments").and_then(experiment_names).unwrap_or_default(),
     };
     if cfg.token.is_empty() {
         return Err("config has an empty token".to_string());
@@ -193,63 +202,103 @@ fn write_new_private(path: &Path, text: &str) -> io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
-/// `text` — a config file — with the release-candidate channel switched
-/// on (`update_channel = "rc"`) or off (no such key). Every other line
-/// stays as it is, byte for byte.
-pub fn with_update_channel(text: &str, rc: bool) -> String {
+/// The comment at the end of a line `key = value`, with the space before
+/// it; empty when there is none.
+fn comment_of(line: &str) -> &str {
+    // (A `#` can be in a string: the comment is where the line reads
+    // without the rest.)
+    let at = line.match_indices('#').map(|(at, _)| at).find(|&at| line[..at].parse::<toml::Table>().is_ok());
+    at.map_or("", |at| line[line[..at].trim_end().len()..].trim_end())
+}
+
+/// `text` — a config file — with the line of `key` saying `value`, or
+/// with no such line. Every other line stays as it is, byte for byte.
+fn with_root_key(text: &str, key: &str, value: Option<&str>) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let is_key = |line: &str| line.trim_start().strip_prefix("update_channel").is_some_and(|rest| rest.trim_start().starts_with('='));
+    let is_key = |line: &str| line.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='));
     let is_table = |line: &str| line.trim_start().starts_with('[');
-    let wanted = format!("update_channel = \"rc\"{eol}");
+    let mut wanted = value.map(|value| format!("{key} = {value}"));
     let mut out = String::new();
     // The key belongs to the root table: before the first `[table]`.
-    let (mut in_root, mut placed) = (true, false);
+    let mut in_root = true;
     for line in text.split_inclusive('\n') {
         if in_root && is_table(line) {
-            if rc && !placed {
-                out.push_str(&wanted);
-                placed = true;
+            if let Some(wanted) = wanted.take() {
+                out.push_str(&format!("{wanted}{eol}"));
             }
             in_root = false;
         }
         if in_root && is_key(line) {
-            if rc && !placed {
-                out.push_str(&wanted);
-                placed = true;
+            if let Some(wanted) = wanted.take() {
+                out.push_str(&format!("{wanted}{}{eol}", comment_of(line)));
             }
             continue;
         }
         out.push_str(line);
     }
-    if rc && !placed {
+    if let Some(wanted) = wanted {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push_str(eol);
         }
-        out.push_str(&wanted);
+        out.push_str(&format!("{wanted}{eol}"));
     }
     out
 }
 
-/// Switch the release-candidate channel in the config file at `path` on
-/// or off. The file is replaced only by a text that reads as a config with
-/// exactly that channel and nothing else changed; otherwise it is left.
-pub fn set_update_channel(path: &Path, rc: bool) -> Result<(), String> {
+/// Change the line of `key` in the config file at `path`. `change` is
+/// given what the file says and answers with the value the key is to
+/// have, or `None` for no such key. The file is replaced only by a text
+/// that reads as the same config with exactly that change; otherwise it
+/// is left.
+fn set_root_key(path: &Path, key: &str, change: impl FnOnce(&toml::Table) -> Result<Option<toml::Value>, String>) -> Result<(), String> {
+    // One change at a time: each is made to what the one before wrote.
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = CHANGING.lock().unwrap();
     let text = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // (What is wrong with a config quotes the config: not repeated here.)
-    let before = parse_config(&text).map_err(|_| format!("{} is not a valid config; it was not changed", path.display()))?;
-    let changed = with_update_channel(&text, rc);
-    let after = parse_config(&changed).map_err(|_| "the changed config would not be valid; the file was not changed".to_string())?;
-    let expected = Config { update_channel: rc.then(|| "rc".to_string()), ..before };
-    if after != expected {
-        return Err("the config could not be changed line by line; set update_channel in the file by hand".to_string());
-    }
-    if changed == text {
+    let invalid = || format!("{} is not a valid config; it was not changed", path.display());
+    parse_config(&text).map_err(|_| invalid())?;
+    let mut table: toml::Table = text.parse().map_err(|_| invalid())?;
+    let value = change(&table)?;
+    if table.get(key) == value.as_ref() {
         return Ok(());
+    }
+    let changed = with_root_key(&text, key, value.as_ref().map(toml::Value::to_string).as_deref());
+    match value {
+        Some(value) => table.insert(key.to_string(), value),
+        None => table.remove(key),
+    };
+    if changed.parse::<toml::Table>().ok() != Some(table) {
+        return Err(format!("the config could not be changed line by line; set {key} in the file by hand"));
     }
     let temporary = path.with_extension("toml.new");
     write_new_private(&temporary, &changed)
         .and_then(|()| fs::rename(&temporary, path))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Switch the release-candidate channel in the config file at `path` on
+/// (`update_channel = "rc"`) or off (no such key).
+pub fn set_update_channel(path: &Path, rc: bool) -> Result<(), String> {
+    set_root_key(path, "update_channel", |_| Ok(rc.then(|| "rc".into())))
+}
+
+/// Switch the experiment `id` in the config file at `path` on (its name
+/// is in `experiments`) or off (it is not; no name left: no such key).
+/// The other names stay, also those this version does not know.
+pub fn set_experiment(path: &Path, id: &str, on: bool) -> Result<(), String> {
+    set_root_key(path, "experiments", |table| {
+        let mut names = match table.get("experiments") {
+            None => Vec::new(),
+            Some(value) => experiment_names(value).ok_or("experiments in the config is not a list of names; the file was not changed")?,
+        };
+        if !on {
+            names.retain(|name| name != id);
+        } else if !names.iter().any(|name| name == id) {
+            names.push(id.to_string());
+        }
+        Ok((!names.is_empty()).then(|| names.into()))
+    })
 }
 
 /// Read the config, creating it (with a fresh token, in the Node server's
@@ -278,6 +327,7 @@ pub fn load_or_create(path: &Path) -> Result<Loaded, String> {
                 update_channel: None,
                 tray_enabled: true,
                 profiles: Vec::new(),
+                experiments: Vec::new(),
             };
             let text = format!(
                 "port = {}\ntoken = \"{}\"\nbind = \"{}\"\napi_enabled = false\ntray_enabled = true\n\
@@ -371,23 +421,85 @@ mod tests {
     /// the file — comments, tables, line endings — stays.
     #[test]
     fn the_channel_is_switched_by_one_line() {
+        let channel_line = |text: &str, rc: bool| with_root_key(text, "update_channel", rc.then_some("\"rc\""));
         let plain = "# mine\nport = 18000\ntoken = \"t\"\n";
-        let on = with_update_channel(plain, true);
+        let on = channel_line(plain, true);
         assert_eq!(on, "# mine\nport = 18000\ntoken = \"t\"\nupdate_channel = \"rc\"\n");
-        assert_eq!(with_update_channel(&on, true), on);
-        assert_eq!(with_update_channel(&on, false), plain);
-        assert_eq!(with_update_channel(plain, false), plain);
+        assert_eq!(channel_line(&on, true), on);
+        assert_eq!(channel_line(&on, false), plain);
+        assert_eq!(channel_line(plain, false), plain);
         // An existing value is replaced where it stands.
-        assert_eq!(with_update_channel("update_channel=\"stable\"\ntoken = \"t\"\n", true), "update_channel = \"rc\"\ntoken = \"t\"\n");
+        assert_eq!(channel_line("update_channel=\"stable\"\ntoken = \"t\"\n", true), "update_channel = \"rc\"\ntoken = \"t\"\n");
         // Before the first table, never inside it; a table's own key of
         // that name is not the root's.
         let tabled = "token = \"t\"\r\n\r\n[other]\r\nupdate_channel = \"x\"\r\n";
-        let on = with_update_channel(tabled, true);
+        let on = channel_line(tabled, true);
         assert_eq!(on, "token = \"t\"\r\n\r\nupdate_channel = \"rc\"\r\n[other]\r\nupdate_channel = \"x\"\r\n");
         assert_eq!(parse_config(&on).unwrap().update_channel.as_deref(), Some("rc"));
-        assert_eq!(with_update_channel(&on, false), tabled);
+        assert_eq!(channel_line(&on, false), tabled);
         // No newline at the end.
-        assert_eq!(with_update_channel("token = \"t\"", true), "token = \"t\"\nupdate_channel = \"rc\"\n");
+        assert_eq!(channel_line("token = \"t\"", true), "token = \"t\"\nupdate_channel = \"rc\"\n");
+    }
+
+    /// BT-006 FR-13, FR-35: the line of the experiments comes, changes
+    /// and goes; everything else in the file stays, byte for byte.
+    #[test]
+    fn an_experiment_is_switched_by_one_line() {
+        let dir = std::env::temp_dir().join(format!("bt-config-experiments-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let set = |text: &str, id: &str, on: bool| {
+            fs::write(&path, text).unwrap();
+            let answer = set_experiment(&path, id, on);
+            assert!(!path.with_extension("toml.new").exists());
+            answer.map(|()| fs::read_to_string(&path).unwrap())
+        };
+        // Comments, CRLF, a table with a key of that name, no newline at the end.
+        let plain = "# mine\r\ntoken = \"t\" # the token\r\n\r\n[other]\r\nexperiments = [\"x\"]\r\nlast = 1";
+        let on = set(plain, "sample", true).unwrap();
+        assert_eq!(on, "# mine\r\ntoken = \"t\" # the token\r\n\r\nexperiments = [\"sample\"]\r\n[other]\r\nexperiments = [\"x\"]\r\nlast = 1");
+        assert_eq!(parse_config(&on).unwrap().experiments, ["sample"]);
+        assert_eq!(set(&on, "sample", true).unwrap(), on);
+        assert_eq!(set(&on, "sample", false).unwrap(), plain);
+        assert_eq!(set(plain, "sample", false).unwrap(), plain);
+        assert_eq!(set("token = \"t\"", "sample", true).unwrap(), "token = \"t\"\nexperiments = [\"sample\"]\n");
+        // A line that is there is changed where it stands. The names this
+        // version does not know stay, and so does the line's own comment.
+        for (line, on, off) in [
+            ("experiments=[]", "experiments = [\"sample\"]", None),
+            ("  experiments = ['old']", "experiments = [\"old\", \"sample\"]", Some("experiments = [\"old\"]")),
+            ("experiments\t= [ \"a#b\", ] # mine", "experiments = [\"a#b\", \"sample\"] # mine", Some("experiments = [\"a#b\"] # mine")),
+        ] {
+            let file = |line: &str| format!("{line}\ntoken = \"t\"\n# end\n");
+            assert_eq!(set(&file(line), "sample", true).unwrap(), file(on), "{line}");
+            let off = off.map_or("token = \"t\"\n# end\n".to_string(), file);
+            assert_eq!(set(&file(on), "sample", false).unwrap(), off, "{line}");
+        }
+        // What this way of changing a line would damage is left alone:
+        // several lines, a quoted key, something else than names, a line
+        // that is inside a text.
+        for text in [
+            "experiments = [\n  \"old\", # why\n]\ntoken = \"t\"\n",
+            "\"experiments\" = [\"old\"]\ntoken = \"t\"\n",
+            "experiments = \"old\"\ntoken = \"t\"\n",
+            "experiments = [\"old\", 1]\ntoken = \"t\"\n",
+            "experiments.old = true\ntoken = \"t\"\n",
+            "token = \"t\"\nmore = [\n  [1],\n]\n",
+            "token = \"t\"\nnote = \"\"\"\nexperiments = [\"old\"]\n\"\"\"\n",
+            "token = \"s3cret\" trailing\n",
+        ] {
+            let why = set(text, "sample", true).unwrap_err();
+            assert!(!why.contains("s3cret"), "{why}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        // A text that only looks like the key, beside the key: neither is touched.
+        let both = "token = \"t\"\nnote = \"\"\"\nexperiments = [\"sample\"]\n\"\"\"\nexperiments = [\"sample\"]\n";
+        set(both, "sample", false).unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), both);
+        // Nothing to change: nothing is written, whatever the spelling.
+        let spread = "experiments = [\n  \"sample\",\n]\ntoken = \"t\"\n";
+        assert_eq!(set(spread, "sample", true).unwrap(), spread);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

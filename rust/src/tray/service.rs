@@ -17,12 +17,13 @@ use crate::applog;
 use crate::autostart::{self, Place};
 use crate::config::{self, Config};
 use crate::coordinator::Coordinator;
+use crate::experiments;
 use crate::update::manifest::Channel;
 use crate::update::resident::{self, UpdateHost};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// The server, while it serves.
 pub struct Serving {
@@ -57,6 +58,11 @@ pub struct Service {
     /// the submenu for developers, a line each, whenever the menu is sent
     /// a state; an empty file while the submenu is not in the menu.
     developer_shown: Option<PathBuf>,
+    /// The experiments that are on ([`Service::experiments`]).
+    experiments: watch::Sender<Vec<&'static str>>,
+    /// Held while the settings are read and shown: of two readings at
+    /// once, what is shown last is what was read last.
+    reading: Mutex<()>,
 }
 
 impl Service {
@@ -69,6 +75,7 @@ impl Service {
             autostart: false,
             autostart_available: false,
             rc: false,
+            experiments: Vec::new(),
             version: crate::update::build::version().to_string(),
             update: Update::Unavailable,
         };
@@ -89,6 +96,8 @@ impl Service {
             opened,
             shown,
             developer_shown,
+            experiments: watch::channel(Vec::new()).0,
+            reading: Mutex::new(()),
         });
         // The icon says "the menu opens" on its own thread, in the middle
         // of the click; what follows from it is done here, on a thread
@@ -108,6 +117,12 @@ impl Service {
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    /// The experiments that are on, as they change. The server tells its
+    /// pages; nobody but the tray and the config file turns one on.
+    pub fn experiments(&self) -> watch::Receiver<Vec<&'static str>> {
+        self.experiments.subscribe()
     }
 
     /// Change what is shown. The icon is sent the state every time, also
@@ -167,14 +182,18 @@ impl Service {
     /// Read what the settings are — from the config file and from the
     /// registration, not from memory — and show that.
     pub fn read_settings(&self) {
+        let _one = self.reading.lock().unwrap();
         let cfg = config::load_existing(&self.cfg_path).ok().map(|loaded| loaded.cfg);
         let available = self.install.as_deref().is_some_and(|install| autostart::available(install).is_ok());
         let registered = self
             .install
             .as_deref()
             .is_some_and(|install| matches!(autostart::status(&self.place, install), Ok(autostart::Status::On)));
+        let experiments = cfg.as_ref().map(experiments::on).unwrap_or_default();
+        self.experiments.send_if_modified(|on| std::mem::replace(on, experiments.clone()) != experiments);
         self.change(|state| {
             state.has_config = cfg.is_some();
+            state.experiments = experiments;
             state.rc = cfg.as_ref().is_some_and(Config::developer_mode);
             state.autostart_available = available;
             state.autostart = registered;
@@ -332,6 +351,11 @@ impl Service {
         let result = match pick {
             ItemId::OpenLog => desktop::open_path(&applog::file(self.config_dir())),
             ItemId::OpenLogFolder => desktop::open_path(&applog::dir(self.config_dir())),
+            // (Read back below: the pages are told by what the file says.)
+            ItemId::Experiment(_) => {
+                let on = !self.state().experiments.contains(&pick.name());
+                config::set_experiment(&self.cfg_path, pick.name(), on)
+            }
             ItemId::Open => match serving {
                 Some(serving) => {
                     let address = crate::update::local::address(&serving.cfg.bind, serving.cfg.port);
@@ -518,6 +542,44 @@ mod tests {
         // Off again: as before.
         service.handle(ItemId::Channel, None).await.unwrap();
         assert!(service.handle(ItemId::OpenLog, None).await.is_err_and(|why| why.contains("needs Developer mode")));
+    }
+
+    /// FR-27 (Issue #225): an experiment is switched by its item, in
+    /// Developer mode only; what is on is said by the config, and to who
+    /// tells the pages.
+    #[tokio::test]
+    async fn an_experiment_is_switched_in_developer_mode_only() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        let told = service.experiments();
+        let config = || std::fs::read_to_string(f.dir.join("config.toml")).unwrap();
+        let on = || {
+            assert_eq!(*told.borrow(), service.state().experiments);
+            told.borrow().clone()
+        };
+        let none: [&str; 0] = [];
+        let (sample, other) = (ItemId::from_name("sample").unwrap(), ItemId::from_name("only-in-tests").unwrap());
+        assert_eq!(service.handle(sample, None).await.unwrap_err(), "sample needs Developer mode");
+        assert_eq!(config(), "port = 18000\ntoken = \"t0ken\"\n");
+        // Developer mode alone turns none on.
+        service.handle(ItemId::Channel, None).await.unwrap();
+        assert_eq!(on(), none);
+        service.handle(other, None).await.unwrap();
+        service.handle(sample, None).await.unwrap();
+        assert_eq!(on(), ["sample", "only-in-tests"]);
+        // Developer mode off: none is on. The config still names them, and
+        // on again they are back.
+        service.handle(ItemId::Channel, None).await.unwrap();
+        assert_eq!(on(), none);
+        assert!(service.handle(sample, None).await.is_err());
+        assert_eq!(config(), "port = 18000\ntoken = \"t0ken\"\nexperiments = [\"only-in-tests\", \"sample\"]\n");
+        service.handle(ItemId::Channel, None).await.unwrap();
+        assert_eq!(on(), ["sample", "only-in-tests"]);
+        service.handle(other, None).await.unwrap();
+        assert_eq!(on(), ["sample"]);
+        service.handle(sample, None).await.unwrap();
+        assert_eq!(on(), none);
+        assert_eq!(config(), "port = 18000\ntoken = \"t0ken\"\nupdate_channel = \"rc\"\n");
     }
 
     /// AC-1 without the icon: the toggle goes to the registration, and

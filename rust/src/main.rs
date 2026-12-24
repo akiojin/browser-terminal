@@ -680,6 +680,19 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         pty::native_backend(),
     );
 
+    // Which experiments are on (BT-006 FR-35): known before the first page
+    // is here, and told to the pages whenever it changes.
+    let mut experiments = resident.tray.experiments();
+    coordinator.set_experiments(experiments.borrow_and_update().clone());
+    let experiments_task = tokio::spawn({
+        let coordinator = coordinator.clone();
+        async move {
+            while experiments.changed().await.is_ok() {
+                coordinator.set_experiments(experiments.borrow_and_update().clone());
+            }
+        }
+    });
+
     stages::startup_at("bound");
     println!("browser-terminal v{version} listening on http://{addr}/?token=<redacted>");
     println!("config: {}", cfg_path.display());
@@ -1067,6 +1080,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     if matches!(stop, Stop::Asked(Ok(()))) { comparison::quit(); }
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
     tray_task.abort();
+    experiments_task.abort();
 
     // Stop the shells before the process goes, on every path: a session
     // must not outlive the server that owns it. `shutdown` runs after a
