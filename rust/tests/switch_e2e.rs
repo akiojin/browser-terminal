@@ -96,8 +96,12 @@ struct World {
 impl World {
     fn new() -> World {
         static N: AtomicUsize = AtomicUsize::new(0);
+        // A run that was cut off (Ctrl-C, a time limit) had no end to clean
+        // up at: the next one does it for it, before it starts anything.
+        static CUT_OFF: std::sync::Once = std::sync::Once::new();
+        CUT_OFF.call_once(clean_up_after_runs_that_were_cut_off);
         let id = format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        let root = std::env::temp_dir().join(format!("bt 切替 e2e-{id}"));
+        let root = std::env::temp_dir().join(format!("{ROOT_PREFIX}{id}"));
         let _ = fs::remove_dir_all(&root);
         let config_dir = if cfg!(windows) {
             root.join("appdata").join("browser-terminal")
@@ -118,7 +122,7 @@ impl World {
             node_tree,
             port,
             token: "switch-e2e-token-0123456789abcdef".to_string(),
-            key_root: format!(r"Software\browser-terminal-test\switch-{id}"),
+            key_root: key_root(&id),
             task: format!("browser-terminal-test-switch-{id}"),
             root,
             seen: Default::default(),
@@ -309,18 +313,9 @@ impl World {
         }
     }
 
-    /// The stand-in's server, if the process its pid file names is still
-    /// it: a `node` that was created before the file was written. (The
-    /// file stays when the server is ended, and its number goes on to
-    /// other processes — to another machine's stand-in among them.)
+    /// The stand-in's server, if it still runs.
     fn node_server(&self) -> Option<ProcessId> {
-        let file = self.root.join("node state").join("server.pid");
-        let pid = fs::read_to_string(&file).ok()?.trim().parse().ok()?;
-        let written = fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        // In the unit of `ProcessId::created` (Windows: FILETIME; macOS:
-        // microseconds since the epoch).
-        let written = if cfg!(windows) { written.as_nanos() as u64 / 100 + 116_444_736_000_000_000 } else { written.as_micros() as u64 };
-        World::process(pid, NODE_IMAGE).filter(|server| server.created <= written)
+        node_server_of(&self.root)
     }
 
     fn kill_rust(&self) {
@@ -367,17 +362,112 @@ impl Drop for World {
         for product in self.seen.lock().unwrap().drain(..) {
             product.kill();
         }
-        if let Some(server) = self.node_server() {
-            server.kill();
-        }
+        // And whatever else runs from this machine's directory: a product
+        // that does not answer on the port was never seen (Issue #244).
+        let left = clean_up(&self.root);
         #[cfg(windows)]
         registry::remove_key(&self.key_root);
-        for _ in 0..20 {
-            if fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+        // (A second panic while one is under way would end the whole run.)
+        if !std::thread::panicking() {
+            assert!(left.is_empty(), "the test leaves processes running: {left:?}");
         }
+    }
+}
+
+// ---- the end of a machine, and of those a run that was cut off left ----
+
+const ROOT_PREFIX: &str = "bt 切替 e2e-";
+
+fn key_root(id: &str) -> String {
+    format!(r"Software\browser-terminal-test\switch-{id}")
+}
+
+/// Every process of this system that may be asked, by its number.
+fn all_pids() -> Vec<u32> {
+    let listed = if cfg!(windows) { Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() } else { Command::new("ps").args(["-axo", "pid="]).output() };
+    let listed = listed.expect("the list of processes");
+    // (`"image","pid",…` — the numbers are ASCII whatever the code page
+    // of the names is.)
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| if cfg!(windows) { line.split("\",\"").nth(1)?.parse().ok() } else { line.trim().parse().ok() })
+        .collect()
+}
+
+/// The processes whose program lies in `root`, as the system says.
+fn running_from(root: &Path) -> Vec<(ProcessId, PathBuf)> {
+    // (The system names files with every link resolved.)
+    let Ok(root) = fs::canonicalize(root) else { return Vec::new() };
+    let of = |pid| {
+        let created = process::created_at(pid)?;
+        let image = process::image_path(pid)?;
+        let inside = fs::canonicalize(&image).is_ok_and(|image| image.starts_with(&root));
+        (inside && process::created_at(pid) == Some(created)).then_some((ProcessId { pid, created }, image))
+    };
+    all_pids().into_iter().filter_map(of).collect()
+}
+
+/// The stand-in's server of the machine in `root`, if the process its
+/// pid file names is still it: a `node` that was created before the file
+/// was written. (The file stays when the server is ended, and its number
+/// goes on to other processes — to another machine's stand-in among them.)
+fn node_server_of(root: &Path) -> Option<ProcessId> {
+    let file = root.join("node state").join("server.pid");
+    let pid = fs::read_to_string(&file).ok()?.trim().parse().ok()?;
+    let written = fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    // In the unit of `ProcessId::created` (Windows: FILETIME; macOS:
+    // microseconds since the epoch).
+    let written = if cfg!(windows) { written.as_nanos() as u64 / 100 + 116_444_736_000_000_000 } else { written.as_micros() as u64 };
+    World::process(pid, NODE_IMAGE).filter(|server| server.created <= written)
+}
+
+/// End what runs from `root`, then remove it. The processes that could
+/// not be ended are returned — and the directory is left then: it is what
+/// they are found by.
+fn clean_up(root: &Path) -> Vec<(ProcessId, PathBuf)> {
+    let mut left = Vec::new();
+    for _ in 0..20 {
+        if let Some(server) = node_server_of(root) {
+            server.kill();
+        }
+        // (A launcher may have started its product between the look and
+        // its end: looked at again until nothing is there.)
+        left = running_from(root);
+        if left.is_empty() && (fs::remove_dir_all(root).is_ok() || !root.exists()) {
+            break;
+        }
+        for (process, _) in &left {
+            process.kill();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    left
+}
+
+/// The number in the name of a machine's directory (`<prefix><pid>-<n>`):
+/// the test run that made it. `None`: not such a name.
+fn made_by(root: &Path) -> Option<u32> {
+    let (pid, n) = root.file_name()?.to_str()?.strip_prefix(ROOT_PREFIX)?.split_once('-')?;
+    n.parse::<usize>().ok()?;
+    pid.parse().ok()
+}
+
+/// Whether the run that made `root` is over. A number that another run of
+/// these tests has by now counts as still running: that machine is left
+/// for a later run.
+fn is_cut_off(root: &Path) -> bool {
+    let runs = |pid| process::image_path(pid).and_then(|image| Some(image.file_name()?.to_string_lossy().starts_with("switch_e2e"))).unwrap_or(false);
+    made_by(root).is_some_and(|pid| pid != std::process::id() && !runs(pid))
+}
+
+fn clean_up_after_runs_that_were_cut_off() {
+    for root in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|root| is_cut_off(root)) {
+        let left = clean_up(&root);
+        #[cfg(windows)]
+        if let Some(id) = root.file_name().and_then(|name| name.to_str()?.strip_prefix(ROOT_PREFIX)) {
+            registry::remove_key(&key_root(id));
+        }
+        eprintln!("cleaned up after a run that was cut off: {} (still running: {left:?})", root.display());
     }
 }
 
@@ -1196,6 +1286,59 @@ fn the_cleanup_leaves_a_later_process_with_a_seen_number_alone() {
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(world.who(), Who::Rust(pid), "this machine's product was ended by another machine's cleanup");
     assert!(product.is_running());
+}
+
+/// Issue #244: a product nobody asked, and which does not answer on the
+/// machine's port, is ended with its machine as well.
+#[test]
+fn the_cleanup_ends_a_product_that_was_never_seen_answering() {
+    let (world, unseen, root) = world_with_an_unseen_product();
+    drop(world);
+    assert!(!unseen.is_running(), "the test's product runs on after the test");
+    assert!(!root.exists());
+}
+
+/// Issue #244: what a run that was cut off left behind — products, and
+/// the stand-in's server — is found by the directory it runs from.
+#[test]
+fn what_a_run_that_was_cut_off_left_is_ended_by_the_next_one() {
+    // A run that is over: its number, and that of this one.
+    let mut over = Command::new("node").args(["-e", ""]).stdin(Stdio::null()).spawn().unwrap();
+    let of = |pid: u32| std::env::temp_dir().join(format!("{ROOT_PREFIX}{pid}-0"));
+    let gone = of(over.id());
+    let _ = over.wait();
+    assert!(is_cut_off(&gone));
+    assert!(!is_cut_off(&of(std::process::id())), "a machine of this run");
+    for other in ["bt 切替 e2e-", "bt 切替 e2e-12", "bt 切替 e2e-x-1", "bt 切替 e2e-12-x", "bt 更新 e2e-12-1", "12-1"] {
+        assert!(!is_cut_off(&std::env::temp_dir().join(other)), "{other}");
+    }
+
+    // Cut off: nothing of the machine is dropped.
+    let (world, unseen, root) = world_with_an_unseen_product();
+    let node = World::with_node_data();
+    node.node(&["start"]);
+    let server = node.node_server().expect("the stand-in's server");
+    let node_root = node.root.clone();
+    std::mem::forget((world, node));
+    assert!(running_from(&root).iter().any(|(process, _)| *process == unseen), "found by its directory");
+    assert!(clean_up(&root).is_empty() && clean_up(&node_root).is_empty());
+    assert!(!unseen.is_running() && !server.is_running());
+    assert!(!root.exists() && !node_root.exists());
+}
+
+/// A machine whose product serves on a port the machine's config does
+/// not name any more, and which no look has noted.
+fn world_with_an_unseen_product() -> (World, ProcessId, PathBuf) {
+    let mut world = World::with_node_data();
+    let (code, said) = world.install(&["--no-autostart"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    let answer = world.request("/version").unwrap().json().unwrap();
+    let product = World::process(answer["pid"].as_u64().unwrap() as u32, layout::PRODUCT_FILE).expect("the product that answers");
+    world.port = unused_port();
+    assert_eq!(world.who(), Who::Nobody);
+    assert!(product.is_running() && world.seen.lock().unwrap().is_empty());
+    let root = world.root.clone();
+    (world, product, root)
 }
 
 /// BT-007 FR-27: even an interrupted upgrade must not select a build that
