@@ -185,6 +185,9 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // product a seat before the rollout gates have been met.
 pub mod replay;
 pub mod output;
+// Files and decisions only (BT-005 FR-21). Nothing calls it yet.
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+pub mod shutdown;
 
 // BT-005 FR-22. A holder watches its login only where its host says so, and
 // no host does before that is proven on a real computer (`watches_login`).
