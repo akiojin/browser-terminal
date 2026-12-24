@@ -32,7 +32,7 @@ const PREFIX: &[u8] = b"\x1b]1337;File=";
 /// The most bytes of a control string that is followed to its end: one
 /// that goes on longer is taken to be over (a string that never ends
 /// must not keep every later image from being shown).
-const STRING_MAX: usize = 16 * 1024 * 1024;
+pub(crate) const STRING_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -101,7 +101,7 @@ pub struct Images {
 impl Images {
     /// Restarting a decoder here cannot reinterpret a partial OSC as
     /// text. This says nothing about terminal or UTF-8 decoder state.
-    #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+    #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
     pub(crate) fn boundary(&self) -> Option<u64> {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
     }
@@ -119,10 +119,15 @@ impl Images {
     /// clock says and however many images a run showed. (Between 2^41
     /// and 2^52: a page reads the number without losing any of it.)
     pub fn numbered_apart() -> Self {
+        Images::numbered_after(Images::first_apart())
+    }
+
+    /// That number.
+    pub fn first_apart() -> u64 {
         const FROM: u64 = 1 << 41;
         const TO: u64 = 1 << 52;
         let drawn = uuid::Uuid::new_v4().as_u128() as u64;
-        Images::numbered_after(FROM + drawn % (TO - FROM - (1 << 32)))
+        FROM + drawn % (TO - FROM - (1 << 32))
     }
 
     /// The output with every image sequence that ended in it replaced by
