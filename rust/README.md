@@ -1405,9 +1405,10 @@ what it always writes).
 To come back to the Rust version, run the switch again (`install
 --from-node <tree>`, FR-34): the record of the first switch does not stand in
 the way, an older version in the install is brought up on the way, and the
-Rust version restores the sessions the Node version saved last. In an install
-the Rust version was used from, the installer stops what holds the port only
-where the system says that it is a `node` program.
+Rust version restores the sessions the Node version saved last. (Step 1 above
+has to be done: with the entry still registered the installer says so and
+changes nothing.) What holds the port is stopped only where the system says
+that it is a `node` program.
 
 ### By hand
 

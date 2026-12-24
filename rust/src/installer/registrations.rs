@@ -138,6 +138,34 @@ impl Found {
     }
 }
 
+/// The Rust version serves from `install`, and the login (also) starts the
+/// Node version: how to leave only the fixed entry registered; empty where
+/// nothing of the Node version is. The entry's own command replaces what is
+/// under the product's name. The Node version's `autostart off` is named for
+/// the scheduled task alone, which only that takes away: on macOS it unloads
+/// the job of that name, which may be the Rust version that serves.
+pub fn way_out(found: &Found, install: &Path, cli: &Path) -> String {
+    if !found.node_registered() {
+        return String::new();
+    }
+    let has = |text: &str| found.node.iter().any(|one| one.contains(text));
+    let (task, older) = (has(TASK_IS), has(NODE_SERVER_AGENT));
+    let mut steps = Vec::new();
+    if task {
+        steps.push(format!("run `node \"{}\" autostart off`", cli.display()));
+    }
+    if older {
+        steps.push(format!("move {NODE_SERVER_AGENT}.plist out of the LaunchAgents directory"));
+    }
+    if task || !found.entry {
+        steps.push(format!("run `\"{}\" autostart on`", install.join(super::upgrade::BT).display()));
+    }
+    format!("The Node version is still registered for the login ({}). To leave only the Rust version registered: {}.", found.node.join("; "), steps.join(", then "))
+}
+
+/// How a scheduled task is described in [`Found::node`].
+const TASK_IS: &str = "the scheduled task";
+
 /// What the value under the `Run` key means.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn of_run_value(status: autostart::Status, found: &mut Found) {
@@ -179,7 +207,7 @@ pub fn inspect(place: &Place, install: &Path, task: &str) -> Result<Found, Strin
     {
         let mut found = Found::default();
         if task_exists(task)? {
-            found.node.push(format!("the scheduled task {task:?}"));
+            found.node.push(format!("{TASK_IS} {task:?}"));
         }
         of_run_value(autostart::status(place, install)?, &mut found);
         Ok(found)
@@ -224,7 +252,11 @@ pub fn set_aside_server_agent(place: &Place, into: &Path) -> Result<Option<std::
             return Ok(None);
         }
         std::fs::create_dir_all(into).map_err(|e| format!("{} cannot be created: {e}", into.display()))?;
-        let to = into.join(format!("{NODE_SERVER_AGENT}.plist"));
+        let mut to = into.join(format!("{NODE_SERVER_AGENT}.plist"));
+        if to.exists() {
+            // (Kept by an earlier switch.)
+            to = into.join(format!("{}-{NODE_SERVER_AGENT}.plist", crate::update::now_ms()));
+        }
         // (A copy and a removal where a rename cannot be: another volume.)
         std::fs::rename(&from, &to)
             .or_else(|_| std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from)))
@@ -318,6 +350,27 @@ mod loose_tests {
         // The name alone: somebody else's program.
         std::fs::write(&loose, b"#!/bin/sh\nexec something else\n").unwrap();
         assert_eq!(seen(&command), Found { node: vec!["described".into()], ..Found::default() });
+    }
+}
+
+#[cfg(test)]
+mod way_out_tests {
+    use super::*;
+
+    #[test]
+    fn only_what_the_entry_does_not_replace_is_taken_away_by_other_means() {
+        let install = Path::new("the install");
+        let cli = Path::new("tree/src/tray.js");
+        let said = |node: &[&str], entry: bool| way_out(&Found { node: node.iter().map(|one| one.to_string()).collect(), entry, ..Found::default() }, install, cli);
+        let older = format!("the LaunchAgent {NODE_SERVER_AGENT:?} (/x/y.plist)");
+        assert_eq!(said(&[], false), "");
+        let under_the_name = said(&["the LaunchAgent \"com.browser-terminal\" starts node"], false);
+        assert!(under_the_name.contains("autostart on") && !under_the_name.contains("autostart off") && !under_the_name.contains("move "), "{under_the_name}");
+        let agent = said(&[&older], true);
+        assert!(agent.contains("move com.akiojin") && !agent.contains("autostart o"), "{agent}");
+        // The Node version's command takes the entry's registration as well.
+        let task = said(&["the scheduled task \"browser-terminal\""], true);
+        assert!(task.contains("autostart off`, then run") && task.contains("autostart on"), "{task}");
     }
 }
 

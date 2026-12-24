@@ -158,50 +158,48 @@ pub fn alive_without_serving(install: &Path) -> String {
     )
 }
 
-/// A switch is asked for, and the Rust version serves already. `registered`:
-/// what is registered for the login of the Node version, described; `cli` is
-/// that version's command line. Its `autostart off` does not stop a server;
-/// what it takes away of the entry's, a first install registers again (and
-/// it does not know macOS's older agent).
-pub fn serves_already(version: &str, pid: u32, cli: &Path, registered: &[String]) -> String {
+/// A switch is asked for, and the Rust version serves already. `way_out`:
+/// what to do about a registration of the Node version that is left
+/// ([`super::registrations::way_out`]).
+pub fn serves_already(version: &str, pid: u32, way_out: &str) -> String {
     let serves = format!("the Rust version already serves on the port ({version}, pid {pid}); there is nothing to switch.");
-    if registered.is_empty() {
-        return format!("{serves} Nothing was changed.");
-    }
-    let older = super::registrations::NODE_SERVER_AGENT;
-    let agent = if registered.iter().any(|one| one.contains(older)) { format!(", and move {older}.plist out of the LaunchAgents directory") } else { String::new() };
+    if way_out.is_empty() { format!("{serves} Nothing was changed.") } else { format!("{serves} {way_out} Nothing was changed.") }
+}
+
+/// The Node version serves or is registered, and the login starts this
+/// install's fixed entry (FR-34).
+pub fn entry_beside_the_node_version(install: &Path) -> String {
     format!(
-        "{serves} The Node version is still registered for the login ({}). To take that away, run `node \"{}\" autostart off`{agent}; \
-         then run the installer again without --from-node, which registers the Rust version. Nothing was changed.",
-        registered.join("; "),
-        cli.display()
+        "the login still starts the Rust version in {}, next to the Node version. Take that away first: \"{}\" autostart off. \
+         Then run the same command again; the switch registers it anew. Nothing was changed.",
+        install.display(),
+        install.join(BT).display()
     )
 }
 
-/// The Rust version was in use in this install, and what serves now is not
-/// seen to be the Node version (FR-34).
-pub fn not_seen_to_be_node() -> String {
-    "something serves on the configured port, and it is not seen to be the Node version (a `node` program), so the switch does not stop it. \
-     End it yourself, then run the installer again without --from-node. Nothing was changed."
-        .to_string()
-}
+/// The entry for a terminal.
+pub const BT: &str = if cfg!(windows) { "bt.exe" } else { "bt" };
 
-/// A switch that was begun goes on, and the Rust product serves where the
-/// Node version did.
-pub fn rust_in_the_way() -> String {
-    "a Rust version of browser-terminal serves on the configured port, not the Node version, so the switch does not stop it. \
-     Quit it (its tray menu's Quit), then run the same command again: the switch goes on from where it is."
-        .to_string()
+/// What is on the port runs from `images` and is not (seen to be) the Node
+/// version: the switch does not stop it (FR-34).
+pub fn not_the_node_version(images: &[Option<std::path::PathBuf>]) -> String {
+    let named: Vec<String> = images.iter().flatten().map(|image| image.display().to_string()).collect();
+    let runs = if named.is_empty() { "what it runs from cannot be seen".to_string() } else { format!("it runs from {}", named.join(", ")) };
+    format!(
+        "what serves on the configured port is not seen to be the Node version (a `node` program): {runs}. The switch does not stop it. \
+         End it yourself (a Rust version: its tray menu's Quit), then run the same command again."
+    )
 }
 
 /// The install holds a version this installer does not replace (`why`): that
 /// version's own file does the switch.
-pub fn switch_with_the_installed(why: &str, installed: &Path, install: &Path, tree: &Path) -> String {
+pub fn switch_with_the_installed(why: &str, installed: &Path, install: &Path, node: &super::node::NodeInstall) -> String {
+    let program = if node.node == Path::new("node") { String::new() } else { format!(" --node \"{}\"", node.node.display()) };
     format!(
-        "{why} To switch from the Node version to the installed one, run: \"{}\" install --dir \"{}\" --from-node \"{}\"",
+        "{why} To switch from the Node version to the installed one, run: \"{}\" install --dir \"{}\" --from-node \"{}\"{program}",
         installed.display(),
         install.display(),
-        tree.display()
+        node.tree.display()
     )
 }
 
