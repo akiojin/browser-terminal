@@ -1317,6 +1317,9 @@ pub struct Writer {
     /// By the past session's id: the file its history still has from when its
     /// tab was open. It could not be given the past session's name yet.
     elsewhere: HashMap<String, String>,
+    /// By a past session's id: the one that it went on from itself, while its
+    /// tab was open, and that it has not taken over yet.
+    went_on: HashMap<String, String>,
     /// Those of the host before have been looked for.
     recalled: bool,
     /// The first byte of each history's file, at the last save.
@@ -1445,6 +1448,7 @@ impl Writer {
             refused: HashMap::new(),
             patience: REFUSED_AT_MOST,
             elsewhere: HashMap::new(),
+            went_on: HashMap::new(),
             recalled: false,
             origins: HashMap::new(),
             flushed: HashSet::new(),
@@ -1550,7 +1554,7 @@ impl Writer {
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashMap::new(), known: HashSet::new(), refused: HashMap::new(), patience: self.patience, elsewhere: HashMap::new(), recalled: true, origins: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashMap::new(), known: HashSet::new(), refused: HashMap::new(), patience: self.patience, elsewhere: HashMap::new(), went_on: HashMap::new(), recalled: true, origins: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -1652,10 +1656,9 @@ impl Writer {
     /// to be written next cannot be joined to it.
     fn set_piece_aside(&mut self, name: &str, state: FileState) -> io::Result<()> {
         if state.len == 0 {
-            // (Nothing to keep.)
-            self.files.remove(name);
-            let _ = fs::remove_file(self.dir.join(marks_name(name)));
-            return fs::remove_file(self.dir.join(name));
+            // (Nothing to keep. It stays until the next one has its place: a
+            // history with pieces alone is not found by its name.)
+            return Ok(());
         }
         let piece = Piece { file: piece_name(name, state.origin, state.origin + state.len), from: state.origin, end: state.origin + state.len };
         self.pieces(name);
@@ -2022,8 +2025,6 @@ impl Writer {
             Some(past)
         } else if let Some(closed) = &adopt.closed {
             // Closed and opened again before its last save was written.
-            // (Only this save says which file it has.)
-            self.elsewhere.insert(adopt.past_id.clone(), file_name("open", &closed.last.id));
             self.closed_file(closed, None, saved)?
         } else {
             None
@@ -2034,10 +2035,15 @@ impl Writer {
             Some(source) if self.read_state(&source)?.is_none() && self.pieces(&source).is_empty() => None,
             source => source,
         };
+        // (But the session it went on from has something.)
+        if let (None, Some(before)) = (&source, self.went_on.get(&adopt.past_id).cloned()) {
+            self.adopt(name, &Adopt { past_id: before, closed: None }, saved)?;
+        }
         if let Some(source) = source.filter(|source| source != name) {
             self.link_history(&source, name)?;
         }
         self.elsewhere.remove(&adopt.past_id);
+        self.went_on.remove(&adopt.past_id);
         Ok(())
     }
 
@@ -2103,22 +2109,43 @@ impl Writer {
             self.elsewhere.extend(past.filter(|p| p.history.file.starts_with("open-")).map(|p| (p.id, p.history.file)));
         }
         // (Of the past sessions, and of those that a tab was opened again
-        // from, also one that is closed by now.)
-        let closed = |p: &Arc<PastRecord>| p.closed.as_ref().and_then(|closed| closed.last.adopt.clone());
-        let adopts = snapshot.open.iter().filter_map(|open| open.adopt.clone()).chain(snapshot.past.iter().filter_map(closed));
+        // from, also one that is closed by now. Which file a session has that
+        // was closed and opened again, and what it went on from itself, only
+        // one save says: this one may be refused.)
+        let closed = |p: &&Arc<PastRecord>| !self.past.contains(&file_name("past", &p.id));
+        let closed = snapshot.past.iter().filter(closed).filter_map(|p| p.closed.as_ref()).map(|closed| &closed.last);
         let mut wanted: HashSet<String> = snapshot.past.iter().map(|p| p.id.clone()).collect();
-        for first in adopts {
-            let mut next = Some(first);
+        for tab in snapshot.open.iter().chain(closed) {
+            let mut next = tab.adopt.as_deref();
             while let Some(adopt) = next {
                 wanted.insert(adopt.past_id.clone());
-                next = adopt.closed.as_ref().and_then(|closed| closed.last.adopt.clone());
+                next = None;
+                if let Some(closed) = &adopt.closed {
+                    self.elsewhere.insert(adopt.past_id.clone(), file_name("open", &closed.last.id));
+                    next = closed.last.adopt.as_deref();
+                    if let Some(before) = next {
+                        self.went_on.insert(adopt.past_id.clone(), before.past_id.clone());
+                    }
+                }
+            }
+            let mut last = tab.adopt.as_ref().map(|adopt| &adopt.past_id);
+            while let Some(before) = last.and_then(|id| self.went_on.get(id)) {
+                wanted.insert(before.clone());
+                last = Some(before);
             }
         }
         self.elsewhere.retain(|id, _| wanted.contains(id));
+        self.went_on.retain(|id, _| wanted.contains(id));
         let mut sessions = Vec::with_capacity(snapshot.open.len());
         for open in &snapshot.open {
             let history = match self.save_open(open, &mut saved) {
-                Ok(history) => history,
+                Ok(history) => {
+                    if let Some(adopt) = &open.adopt {
+                        self.elsewhere.remove(&adopt.past_id);
+                        self.went_on.remove(&adopt.past_id);
+                    }
+                    history
+                }
                 Err(e) => {
                     // The other sessions are still saved; this one is
                     // brought whole the next time.

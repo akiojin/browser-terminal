@@ -786,6 +786,90 @@ fn a_tab_closed_and_opened_again_in_a_refused_save_keeps_its_history() {
     }
 }
 
+/// The same disk, and the tab of a long history is closed on it, whose file is
+/// a piece by then: the next host finds all of it.
+#[test]
+fn a_tab_closed_on_a_nearly_full_disk_is_whole_for_the_next_host() {
+    let mut host = saved_once();
+    host.put_out(200_000);
+    host.saved();
+    let end = host.stream.len();
+    host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+    fault::room(8_000);
+    host.stream.extend(vec![b'n'; 300_000]);
+    let start = host.stream.len() - 70_000;
+    let tab = || open(ID, start as u64, start as u64, &host.stream[start..]);
+    let mut snapshot = Snapshot {
+        open: vec![tab()],
+        ..Snapshot::default()
+    };
+    for _ in 0..2 {
+        assert!(host.writer.save(&snapshot).is_err());
+    }
+    let mut record = past(ID, &host.stream[start..]);
+    Arc::make_mut(&mut record).closed = Some(crate::split::Closed { last: tab(), disk_from: 0 });
+    snapshot.open.clear();
+    snapshot.past.push(record);
+    for _ in 0..2 {
+        assert!(host.writer.save(&snapshot).is_err());
+    }
+    fault::room(usize::MAX);
+
+    host.writer = writer_at(&host.dir, &host.room);
+    let read = read_store(&host.dir.store()).plan.past.remove(0);
+    let file = read.on_disk.as_ref().unwrap().file.clone();
+    assert!(file.exists(), "{file:?}");
+    let record = Arc::make_mut(&mut snapshot.past[0]);
+    (record.closed, record.on_disk) = (None, read.on_disk);
+    record.scrollback.clear();
+    for _ in 0..3 {
+        host.writer.save(&snapshot).unwrap();
+    }
+    let next = opened_again(start, start, &host.stream, None);
+    for _ in 0..4 {
+        host.writer.save(&next).unwrap();
+    }
+    assert!(all_but(&host, "sessions", end..start));
+}
+
+/// Closed and opened again twice while nothing can be taken over: what the
+/// first tab had is still found.
+#[test]
+fn a_tab_opened_again_twice_while_nothing_can_be_read_keeps_its_history() {
+    let adopt = |past_id: &str, closed| {
+        let past_id = past_id.to_owned();
+        Some(Arc::new(crate::split::Adopt { past_id, closed }))
+    };
+    for refused in [1, 2] {
+        let mut host = saved_once();
+        let end = host.stream.len();
+        let start = end - 1_000;
+        let last = open(ID, start as u64, end as u64, b"");
+        let mut second = open("second", start as u64, end as u64, b"");
+        second.adopt = adopt(ID, Some(crate::split::Closed { last, disk_from: 0 }));
+        let mut third = open("third", start as u64, end as u64, b"");
+        third.adopt = adopt("second", Some(crate::split::Closed { last: second, disk_from: 0 }));
+        let mut snapshot = Snapshot {
+            open: vec![third],
+            ..Snapshot::default()
+        };
+        for _ in 0..refused {
+            fault::unreadable(1_000);
+            assert!(host.writer.save(&snapshot).is_err());
+            fault::unreadable(0);
+            snapshot.open[0] = open("third", start as u64, start as u64, &host.stream[start..]);
+            snapshot.open[0].adopt = adopt("second", None);
+        }
+        for _ in 0..4 {
+            host.writer.save(&snapshot).unwrap();
+        }
+        assert!(all_there(&host, "sessions"));
+        let left = fs::read_dir(crate::split::history_dir(&host.dir.store())).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        assert!(left.iter().all(|name| name.to_string_lossy().contains("third")), "{left:?}");
+    }
+}
+
 /// The past session's file can't be read for a while when its tab is opened
 /// again: it is still there for the save that can.
 #[test]
