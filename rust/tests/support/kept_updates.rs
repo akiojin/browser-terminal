@@ -285,8 +285,12 @@ fn a_held_tab_stops_no_update_after_one_that_failed() {
             fs::read_to_string(history(id)).is_ok_and(|text| text.contains("got: "))
         })
     });
-    host.child.kill().unwrap();
+    // (On Windows the process that was started is not the server itself.)
+    let pid = world.wait_serving(OLD);
+    let created = browser_terminal::update::process::created_at(pid).unwrap();
+    ProcessId { pid, created }.kill();
     host.child.wait().unwrap();
+    world.wait_nobody_answers();
     fs::remove_file(history(&before[1].0)).unwrap();
     let host = world.start_host(&fails);
     world.wait_serving(OLD);
@@ -483,7 +487,8 @@ fn restarts_in_a_row_end_nothing_that_is_kept() {
     let (mut host, before) = world.host_with_two_tabs(&[KEEP]);
     let (shells, selection) = (kept.shells(), world.selection());
     let page = world.attach(&before[0].0);
-    let mut pid = host.child.id();
+    // (On Windows that is not the process that was started, but its child.)
+    let mut pid = world.wait_serving(OLD);
     for n in 1..=2 {
         let (said, code) = restart(world);
         assert_eq!(code, 0, "{said}\n{}", host.output());
@@ -518,11 +523,11 @@ fn a_restart_that_fails_ends_nothing_that_is_kept() {
     let kept = Kept(World::new());
     let world = &kept.0;
     let (host, before) = world.host_with_two_tabs(&[KEEP, ("BT_DEBUG_UPDATE_DIE_AT", "successor:before-ready")]);
-    let shells = kept.shells();
+    let (shells, pid) = (kept.shells(), world.wait_serving(OLD));
     for n in 1..=2 {
         let (said, code) = restart(world);
         assert!(code == 1 && said.contains("goes on as before"), "{said}");
-        assert_eq!(world.wait_serving(OLD), host.child.id());
+        assert_eq!(world.wait_serving(OLD), pid, "{}", host.output());
         kept.goes_on(&before, &shells, &format!("attempt {n}"));
     }
     kept.close();
