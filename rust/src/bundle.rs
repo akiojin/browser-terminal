@@ -637,6 +637,7 @@ mod tests {
             restarting: false,
             cast_revision: None,
             run: "run-marker".into(),
+            kept: false,
         }
     }
 

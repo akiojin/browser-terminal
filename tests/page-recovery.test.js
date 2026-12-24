@@ -92,7 +92,7 @@ async function open(options = {}) {
         if (!tab) { this.say({ type: "error", code: "no_such_session", message: "no such session" }); this.end(); return; }
         this.tab = tab.id;
         const hello = server.hello ? server.hello(tab) : tab;
-        this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, replay_bytes: 0 });
+        this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, held: hello.held, replay_bytes: 0 });
       } });
     }
     say(msg) { this.seq++; this.onmessage && this.onmessage({ data: JSON.stringify(msg) }); }
@@ -147,7 +147,7 @@ async function open(options = {}) {
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
     "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
     "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
-  const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatNotice, SEAT_KEPT };")();
+  const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatHeld, seatNotice, SEAT_KEPT, sessionHeld, heldNote };")();
   Object.assign(page, helpers);
   const scope = new Proxy(page, {
     has: (_, name) => name !== Symbol.unscopables,
@@ -193,8 +193,12 @@ async function open(options = {}) {
     eq(h.seatVerdict(plain, [{ ...now, alive: false, restarting: true }]), "restarting", "verdict: its shell is being restarted");
     eq([h.seatVerdict(plain, [{ id: "b", alive: true }]), h.seatVerdict(plain, []), h.seatVerdict(plain, null)], ["absent", "absent", "absent"], "verdict: not in the list");
     eq(h.seatVerdict({ ...plain, any: true }, [{ ...now, alive: false }]), "attach", "verdict: …which the user may ask to see as it is");
+    const held = { id: "a", alive: false, held: "its holder does not answer", run: "r9", assignment: 0 };
+    eq([h.seatVerdict(kept, [held]), h.seatVerdict(plain, [held])], ["held", "held"], "verdict: on hold is neither another shell nor none");
+    eq([h.seatVerdict({ ...kept, any: true }, [held]), h.seatVerdict({ ...plain, alive: false }, [held])], ["attach", "attach"], "verdict: …and is shown as it is where that is asked for, or was on show");
+    ok(/may still be running/.test(h.seatNotice("held", true, true).note), "notice: what is on hold is not said to be over");
     ok(/last screen/.test(h.seatNotice("ended", true, true).note) && !/last screen/.test(h.seatNotice("ended", true, false).note), "notice: a last screen only where there was one");
-    for (const why of ["ended", "other", "restarting", "stopped", "absent", "starting", "signin", "silent", ""]) {
+    for (const why of ["ended", "other", "restarting", "stopped", "held", "absent", "starting", "signin", "silent", ""]) {
       const n = h.seatNotice(why, true, true);
       ok(n.title && n.note, "notice: " + (why || "(none)") + " says what and what now");
     }
@@ -290,6 +294,52 @@ async function open(options = {}) {
     t.server.cut();
     await t.wait(1000);
     eq([t.connected(), t.server.inputs, t.page.notes], ["aaaa0001", [], []], "a composition dropped while connected: no word of a break");
+  }
+  {
+    // On hold after the server is back: the last screen stays, until it is
+    // found again or the user asks for the tab as it is.
+    const t = await open();
+    const tab = t.server.tab("aaaa0001");
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq(t.connected(), "aaaa0001", "a kept tab: back, and known for one");
+    t.server.cut(); t.server.resumable = null;
+    Object.assign(tab, { alive: false, held: "its holder does not answer", run: "run-x", kept: undefined });
+    await t.wait(60000);
+    eq([t.connected(), t.api.why, t.page.load.error], [null, "held", "This tab is on hold."], "on hold: the page waits and says so");
+    Object.assign(tab, { alive: true, held: undefined, run: "run-a", kept: true });
+    await t.wait(6000);
+    eq(t.connected(), "aaaa0001", "on hold: back when it was found again");
+    t.server.cut(); t.server.resumable = null;
+    Object.assign(tab, { alive: false, held: "its holder does not answer", run: "run-x", kept: undefined });
+    // (The list said it runs; the hello knows better.)
+    const list = { ...tab, alive: true, held: undefined, run: "run-a" };
+    t.server.tabs[0] = list; t.server.hello = () => tab;
+    await t.wait(1000);
+    eq([t.connected(), t.api.why], [null, "held"], "on hold: the same where only the hello says so");
+    t.server.tabs[0] = tab;
+    t.api.retryNow();
+    await t.wait(100);
+    eq(t.connected(), "aaaa0001", "on hold: Try again opens it as it is");
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq(t.connected(), "aaaa0001", "on hold: …and from then on the page goes back to it as it is");
+  }
+  {
+    // Another shell, on somebody's word: the server says so, and closes.
+    const t = await open();
+    const tab = t.server.tab("aaaa0001");
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    tab.run = "run-a2"; tab.assignment = "x";
+    t.sockets.find((s) => s.tab === "aaaa0001" && s.readyState === 1).say({ type: "renewed" });
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq(t.connected(), "aaaa0001", "a kept tab: the new shell that was asked for is gone back to");
+    tab.run = "run-a3";
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq([t.connected(), t.api.why], [null, "other"], "a kept tab: not one that nobody spoke of");
   }
   {
     // Another tab picked after typing: the note is not about that one.

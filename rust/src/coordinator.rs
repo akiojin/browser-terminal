@@ -87,6 +87,10 @@ pub const TAB_MARKS_MSG: &str = r#"{"type":"tab_marks"}"#;
 
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
+/// To the pages of a tab whose hello said that its shell outlives the server:
+/// the tab gets another one now, because somebody asked for that. They go back
+/// to it by themselves, though it is not the one they know (BT-009 FR-50).
+pub const RENEWED_MSG: &str = r#"{"type":"renewed"}"#;
 
 /// The environment variable a session's shell is started with: the
 /// session's id.
@@ -429,6 +433,9 @@ pub struct SessionInfo {
     pub cast_revision: Option<String>,
     /// Which start of the tab's shell this is ([`run_mark`]; BT-006 FR-31).
     pub run: String,
+    /// That shell goes on when the server's own process ends.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// What tells a page one start of a tab's shell from another (BT-006
@@ -558,6 +565,8 @@ struct Hello<'a> {
     /// As in [`SessionInfo`]: the page goes back by itself only to the
     /// start it was showing (BT-009 FR-50).
     run: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kept: bool,
     /// The experiments that are on (BT-006 FR-35). None: the field is not
     /// there, and the hello is what it was before there were any.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -818,6 +827,8 @@ struct Session {
     pty: Option<PtyWorker>,
     /// Its PTY is kept by a holder.
     kept: Option<KeptSeat>,
+    /// A page was told so.
+    kept_said: bool,
     /// Why the tab waits: an earlier host's PTY may still be there, and it
     /// is not certain that it can be gone on with (BT-003 FR-86).
     held: Option<String>,
@@ -953,6 +964,12 @@ impl Session {
         self.keep_lock();
     }
 
+    /// Whether its shell goes on without the server, as far as is known. (Of
+    /// a tab on hold it is not.)
+    fn outlives(&self) -> bool {
+        self.kept.is_some() && self.held.is_none()
+    }
+
     /// The end of its output in the save that is being made, if a holder
     /// keeps it.
     fn kept_save(&self) -> Option<split::KeptSave> {
@@ -1067,6 +1084,7 @@ impl Session {
             restarting: self.restarting,
             cast_revision: self.cast_revision.clone(),
             run: run_mark(self.generation),
+            kept: self.outlives(),
             profile: self.profile.clone(),
             title: self.title.clone(),
             pinned: self.pinned,
@@ -1957,6 +1975,7 @@ impl Core {
             alive: pty.is_some(),
             pty: None,
             kept: None,
+            kept_said: false,
             held: None,
             lost_unsaid: 0,
             cwd: cwd.to_string_lossy().into_owned(),
@@ -2297,6 +2316,7 @@ impl Core {
         // What the store holds in front of it. (With no store: nothing.)
         let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
         let history_stopped = self.history_stopped;
+        session.kept_said |= session.outlives();
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -2315,6 +2335,7 @@ impl Core {
             cast: true,
             assignment: &session.binding.assignment,
             run: run_mark(session.generation),
+            kept: session.outlives(),
             experiments: &self.experiments,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
