@@ -688,7 +688,7 @@ struct Session {
     /// from a past one.
     untouched: bool,
     /// Reads the bell, the title, the cwd and the shell's commands out of
-    /// the output (BT-003 FR-68, FR-71, FR-72, FR-91).
+    /// the output (BT-003 FR-68, FR-71, FR-72, FR-92).
     readers: Readers,
     /// A page has shown this tab in this run. One that was never shown
     /// is not marked: what a shell prints as it starts is not news.

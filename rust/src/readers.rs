@@ -1,6 +1,6 @@
 //! What is read out of a session's output as it goes by: the bell (BT-003
 //! FR-68), the shell's commands (FR-71), the title (FR-72) and the working
-//! directory (FR-91).
+//! directory (FR-92).
 //!
 //! The control sequences are taken apart by `vte`, Alacritty's parser, in
 //! one pass for all four. It says what a sequence is; what the sequence

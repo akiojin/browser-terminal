@@ -53,7 +53,7 @@ temp directory and a free port.
 | `audit` | `audit.log`, in the Node server's line format. |
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
-| `readers` | What is read out of a session's output as it goes by, in one pass of `vte`: the bell, the shell's marks, the title, the working directory (BT-003 FR-68, FR-71, FR-72, FR-91). `commands`, `title` and `osc7` say what was read. |
+| `readers` | What is read out of a session's output as it goes by, in one pass of `vte`: the bell, the shell's marks, the title, the working directory (BT-003 FR-68, FR-71, FR-72, FR-92). `commands`, `title` and `osc7` say what was read. |
 | `osc7` | What a working-directory report from the shell says. |
 | `perf` | `POST /perf`: the line format and the append to `perf.log`. |
 | `stages` | How long the stages of the first read take (the store at startup, a save, a replay), written to `perf.log` when the server is started with `BT_PERF_STAGES=1` (Issue #124). |
