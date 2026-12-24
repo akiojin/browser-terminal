@@ -6988,7 +6988,9 @@ function showTerminalState(screen, sent) {
   }
 }
 function takeTerminalStep(msg) {
-  if (replayPieces) replayPieces.steps.push({ pos: replayPieces.text.length, what: msg.what || {} });
+  const what = msg.what || {};
+  if (replayPieces) replayPieces.steps.push({ pos: replayPieces.text.length, what });
+  else enqueueAction(() => { terminalStep(term, what); requestRender(); });
 }
 function takeTerminalState(sent) {
   if (replayPieces) {

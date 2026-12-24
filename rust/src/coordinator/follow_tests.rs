@@ -81,6 +81,8 @@ impl Page {
                 }
                 self.hello = message;
             }
+            // (In a page that is served already: the state follows.)
+            "terminal_step" if self.terminal.is_none() => self.said.push(message),
             "terminal_step" => {
                 let what = &message["what"];
                 let terminal = self.terminal.as_mut().unwrap();
@@ -186,6 +188,17 @@ fn states(rig: &Rig, n: usize) -> Vec<PathBuf> {
     let files = files.map(|f| f.unwrap().path());
     files.filter(|f| f.to_string_lossy().contains(".state")).collect()
 }
+/// A tab of an earlier host that nothing was recorded of.
+fn unrecorded(p: &Persisted) -> (Rig, String) {
+    let (mut rig, id) = at_work(p);
+    save(&mut rig, p);
+    for file in states(&rig, 0) {
+        std::fs::remove_file(file).unwrap();
+    }
+    (after(p, rig, here), id)
+}
+/// Its size depends on the page's font: nobody else knows the screen then.
+const IMAGE: &[u8] = b"\x1b]7373;bt;image;1;90;90;auto;auto;1;0\x07";
 fn held(rig: &mut Rig, id: &str) -> Option<&'static str> {
     rig.list().iter().find(|t| t.id == id).unwrap().input_held
 }
@@ -549,8 +562,7 @@ fn a_page_that_cannot_be_told_the_state_does_not_type() {
     let mut rig = after(&p, rig, here);
     let mut page = Page::opens(&mut rig, &id);
     page.answers(&mut rig, &id);
-    let image = b"\x1b]7373;bt;image;1;90;90;auto;auto;1;0\x07";
-    writes(&mut rig, 0, image);
+    writes(&mut rig, 0, IMAGE);
     let mut second = Page::opens(&mut rig, &id);
     assert_eq!(second.holds(), ["image-size"]);
     assert!(second.asked.is_none() && !second.types(&mut rig, &id));
@@ -558,7 +570,7 @@ fn a_page_that_cannot_be_told_the_state_does_not_type() {
     assert_eq!(held(&mut rig, &id), None);
     // The program resets its terminal, and is at it again before the page
     // was asked; then once more.
-    writes(&mut rig, 0, &[b"\x1bc", &image[..]].concat());
+    writes(&mut rig, 0, &[b"\x1bc", IMAGE].concat());
     second.reads(&mut rig, &id);
     writes(&mut rig, 0, b"\x1bcdone");
     second.is_asked(&mut rig, &id);
@@ -567,7 +579,7 @@ fn a_page_that_cannot_be_told_the_state_does_not_type() {
     assert_eq!(second.holds().last(), Some(&Json::Null));
     assert!(second.types(&mut rig, &id));
     // The person can do it as well.
-    writes(&mut rig, 0, image);
+    writes(&mut rig, 0, IMAGE);
     let mut third = Page::opens(&mut rig, &id);
     assert_eq!(third.holds(), ["image-size"]);
     third.resets(&mut rig, &id, None);
@@ -684,4 +696,146 @@ fn a_state_that_comes_late_is_saved_after_all() {
             save(&mut rig, &p);
         }
     }
+}
+
+/// The second audit of #403, 1: another page that ends the hold proves nothing
+/// for a page that was never asked, or has not answered.
+#[test]
+fn a_page_types_only_after_an_answer_of_its_own() {
+    let p = Persisted::new();
+    let (mut rig, id) = unrecorded(&p);
+    let mut page = Page::opens(&mut rig, &id);
+    let mut silent = Page::opens(&mut rig, &id);
+    page.resets(&mut rig, &id, None);
+    writes(&mut rig, 0, IMAGE);
+    let mut late = Page::opens(&mut rig, &id);
+    assert!(late.asked.is_none());
+    for viewing in [false, true] {
+        let (session, client) = (id.clone(), silent.number());
+        rig.core.handle(Command::Viewing {
+            session,
+            client,
+            viewing,
+        });
+    }
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    assert_eq!(held(&mut rig, &id), None);
+    for other in [&mut late, &mut silent] {
+        other.reads(&mut rig, &id);
+        assert!(!other.types(&mut rig, &id));
+        assert_eq!(other.holds().last(), Some(&json!("image-size")));
+    }
+}
+
+/// 2: asked again before the first state had come. What was printed in
+/// between is shown once.
+#[test]
+fn output_between_two_questions_is_not_shown_twice() {
+    let p = Persisted::new();
+    let (mut rig, id) = unrecorded(&p);
+    let mut page = Page::opens(&mut rig, &id);
+    let terminal = rig.core.sessions[0].terminal.as_ref().unwrap();
+    let stuck = terminal.stuck();
+    page.printed.clear();
+    for text in ["one ", "two ", "three"] {
+        let (session, client) = (id.clone(), page.number());
+        let key = None;
+        rig.core.handle(Command::TerminalReset {
+            session,
+            client,
+            key,
+        });
+        writes(&mut rig, 0, text.as_bytes());
+    }
+    drop(stuck);
+    page.reads(&mut rig, &id);
+    assert_eq!(page.printed, b"one two three");
+    page.answers(&mut rig, &id);
+    assert_eq!(page.screen(), "three");
+    assert!(page.types(&mut rig, &id));
+    let mut second = Page::opens(&mut rig, &id);
+    second.answers(&mut rig, &id);
+    assert_eq!(second.screen(), "three");
+}
+
+/// 3: what a page is told of the hold is true of that page.
+#[test]
+fn a_page_that_is_barred_is_told_so_until_it_is_not() {
+    let p = Persisted::new();
+    let (mut rig, id) = unrecorded(&p);
+    let mut wrong = Page::opens(&mut rig, &id);
+    let mut right = Page::opens(&mut rig, &id);
+    writes(&mut rig, 0, b"\x1bcnew");
+    wrong.is_asked(&mut rig, &id);
+    right.is_asked(&mut rig, &id);
+    let mut other = wrong.asked.clone().unwrap().1;
+    other["app_cursor"] = json!(true);
+    wrong.answers_with(&mut rig, &id, other.clone());
+    // The first one to answer is wrong; the other one still counts.
+    right.answers(&mut rig, &id);
+    assert_eq!(right.holds(), [Json::Null]);
+    assert!(right.types(&mut rig, &id));
+    wrong.reads(&mut rig, &id);
+    assert_eq!(wrong.holds(), ["state-mismatch"]);
+    assert!(!wrong.types(&mut rig, &id));
+    // Its hold ends while a page waits for a state that nobody has.
+    let (mut rig, id) = unrecorded(&Persisted::new());
+    let mut right = Page::opens(&mut rig, &id);
+    writes(&mut rig, 0, b"\x1bcnew");
+    right.is_asked(&mut rig, &id);
+    writes(&mut rig, 0, IMAGE);
+    let mut late = Page::attaches(&mut rig, &id);
+    let (case, state) = right.asked.take().unwrap();
+    let (session, client) = (id.clone(), right.number());
+    rig.core.handle(Command::TerminalAnswer {
+        session,
+        client,
+        case,
+        state: follow::theirs(&state.to_string()),
+    });
+    late.reads(&mut rig, &id);
+    assert!(late.hello.get("input_held").is_none());
+    assert_eq!(late.holds(), ["image-size"]);
+    assert!(!late.types(&mut rig, &id));
+    // A reset of which one page shows something else is not over with that.
+    let mut wrong = Page::opens(&mut rig, &id);
+    wrong.resets(&mut rig, &id, None);
+    late.reads(&mut rig, &id);
+    wrong.answers_with(&mut rig, &id, other.clone());
+    assert_eq!(held(&mut rig, &id), Some("resetting"));
+    late.answers(&mut rig, &id);
+    assert!(late.types(&mut rig, &id) && !wrong.types(&mut rig, &id));
+    assert_eq!(wrong.holds().last(), Some(&json!("state-mismatch")));
+    // Of which all do, it is.
+    drop((late, right));
+    for client in rig.core.sessions[0].clients.iter().map(|c| c.0).collect::<Vec<_>>() {
+        if client != wrong.number() {
+            let session = id.clone();
+            rig.core.handle(Command::Detach { session, client });
+        }
+    }
+    wrong.resets(&mut rig, &id, None);
+    wrong.answers_with(&mut rig, &id, other);
+    assert_eq!(held(&mut rig, &id), Some("restart-needed"));
+    wrong.resets(&mut rig, &id, None);
+    wrong.answers(&mut rig, &id);
+    assert!(wrong.types(&mut rig, &id));
+    assert_eq!(wrong.holds().last(), Some(&Json::Null));
+}
+
+/// Another shell in the tab: whatever a page showed or was told is over.
+#[test]
+fn a_new_program_frees_the_pages_of_its_tab() {
+    let p = Persisted::new();
+    let (mut rig, id) = unrecorded(&p);
+    let mut page = Page::opens(&mut rig, &id);
+    let session = rig.core.session_mut(&id).unwrap();
+    session.follow_program();
+    page.is_asked(&mut rig, &id);
+    assert_eq!(page.heard("terminal_step"), [json!({"type": "terminal_step", "what": {"below": true}})]);
+    assert!(!page.types(&mut rig, &id));
+    page.answers(&mut rig, &id);
+    assert_eq!(page.holds(), [Json::Null]);
+    assert!(page.types(&mut rig, &id));
 }

@@ -113,6 +113,7 @@ impl Following {
             Ask::Below(at) => {
                 let (cols, rows) = self.about.size;
                 self.of = Follower::below(cols, rows, at);
+                self.told = false;
                 self.step(What::Below);
             }
             Ask::State(reply) => reply.give(Some(self.now())),
@@ -163,27 +164,54 @@ impl Follow {
     }
 }
 
-/// A page that is to be sent the state, and shows then that it has it.
+/// A page of the tab. One that is not in the list shows what there is, and
+/// has been told of no hold.
 struct Page {
     client: u64,
-    /// Which state it waits for: not one that was asked for before.
-    turn: u64,
-    /// The hold there was when it was asked for. What comes proves nothing
-    /// about a later one.
-    case: Case,
-    /// It is sent nothing of the tab until then, not even the history.
-    attaches: bool,
-    /// What it is sent after the state.
-    after: Vec<Outbound>,
+    step: Showing,
+    /// Why nothing it sends is taken, whatever becomes of the tab: it showed
+    /// something else, or could not be told the state. Until it shows it.
+    barred: Option<&'static str>,
+    /// What it was last told of that, and of the tab's hold.
+    told: Option<&'static str>,
 }
-/// A page that has been sent the state, and was not heard of yet.
-struct Expected {
-    client: u64,
-    /// What it was asked: its answer names it.
-    number: u64,
-    case: Case,
-    at: u64,
-    state: State,
+enum Showing {
+    /// What the program has. (Or it is barred.)
+    It,
+    /// It is to be sent the state.
+    Waits {
+        /// Which one: not one that was asked for before.
+        turn: u64,
+        /// The hold there was when it was asked for. What comes proves
+        /// nothing about a later one.
+        case: Case,
+        /// It is sent nothing of the tab until then, not even the history.
+        attaches: bool,
+        /// What it is sent before the state, and after it.
+        before: Vec<Outbound>,
+        after: Vec<Outbound>,
+    },
+    /// It was sent the state, and was not heard of yet.
+    Asked {
+        /// Its answer names it.
+        number: u64,
+        case: Case,
+        at: u64,
+        state: Box<State>,
+    },
+}
+impl Page {
+    fn new(client: u64) -> Self {
+        Self {
+            client,
+            step: Showing::It,
+            barred: None,
+            told: None,
+        }
+    }
+    fn is_open(&self) -> bool {
+        !matches!(self.step, Showing::It)
+    }
 }
 
 /// The terminal of a tab, and who may type into it.
@@ -199,10 +227,6 @@ pub(super) struct Terminal {
     reset: Option<(Ticket, Option<String>)>,
     pages: Vec<Page>,
     turn: u64,
-    expected: Vec<Expected>,
-    /// Pages that show something else, or could not be told the state. They
-    /// know why.
-    barred: Vec<u64>,
     /// The state in the store is not this one.
     changed: Arc<AtomicBool>,
     /// The place it was last recorded for.
@@ -224,8 +248,6 @@ impl Terminal {
             reset: None,
             pages: Vec::new(),
             turn: 0,
-            expected: Vec::new(),
-            barred: Vec::new(),
             changed: Arc::new(AtomicBool::new(true)),
             recorded: None,
         }
@@ -278,7 +300,8 @@ impl Terminal {
 
     #[cfg(test)]
     pub(super) fn is_served(&self) -> bool {
-        self.pages.is_empty()
+        let waits = |p: &Page| matches!(p.step, Showing::Waits { .. });
+        !self.pages.iter().any(waits)
     }
 
     /// Nobody follows the output (any more).
@@ -320,27 +343,33 @@ impl Terminal {
     pub(super) fn held(&self) -> Option<&'static str> {
         self.hold.why().map(Held::id)
     }
+    fn page(&mut self, client: u64) -> &mut Page {
+        let at = self.pages.iter().position(|p| p.client == client);
+        let at = at.unwrap_or_else(|| {
+            self.pages.push(Page::new(client));
+            self.pages.len() - 1
+        });
+        &mut self.pages[at]
+    }
     /// This page's terminal is the one the program has.
     pub(super) fn shown_by(&self, client: u64) -> bool {
-        !self.pages.iter().any(|p| p.client == client)
-            && !self.expected.iter().any(|e| e.client == client)
-            && !self.barred.contains(&client)
+        let page = self.pages.iter().find(|p| p.client == client);
+        page.is_none_or(|p| !p.is_open() && p.barred.is_none())
     }
     pub(super) fn left(&mut self, client: u64) {
         self.pages.retain(|p| p.client != client);
-        self.expected.retain(|e| e.client != client);
-        self.barred.retain(|c| *c != client);
     }
     /// Whether `message` waits until the page has the state.
     pub(super) fn keeps(&mut self, client: u64, message: &Outbound) -> bool {
         let page = self.pages.iter_mut().find(|p| p.client == client);
+        let Some(Showing::Waits { attaches, after, .. }) = page.map(|p| &mut p.step) else {
+            return false;
+        };
         // (An attach brings the history as it is then.)
-        page.map(|page| {
-            if !page.attaches || !matches!(message, Outbound::Binary(_)) {
-                page.after.push(message.clone());
-            }
-        })
-        .is_some()
+        if !*attaches || !matches!(message, Outbound::Binary(_)) {
+            after.push(message.clone());
+        }
+        true
     }
 }
 
@@ -472,7 +501,8 @@ impl Session {
         (to as usize - bytes.len(), bytes)
     }
 
-    /// A program was started in the tab, below what its history shows.
+    /// A program was started in the tab, below what its history shows. (The
+    /// pages have been sent all of that.)
     pub(super) fn follow_program(&mut self) {
         if self.kept.is_none() {
             self.terminal = None;
@@ -481,11 +511,42 @@ impl Session {
         let end = self.end();
         let size = self.size;
         let terminal = self.terminal.get_or_insert_with(|| Terminal::begun(size));
-        if end > 0 {
-            // (What the one before it had set is nothing to it.)
-            terminal.ask(Ask::Below(end));
-            terminal.hold = Hold::none();
-            terminal.reset = None;
+        if end == 0 {
+            return;
+        }
+        // (What the one before it had set is nothing to it.)
+        terminal.ask(Ask::Below(end));
+        terminal.hold = Hold::none();
+        terminal.reset = None;
+        if terminal.by_state {
+            // They are asked as soon as it is followed.
+            for (client, _) in &self.clients {
+                terminal.page(*client).barred = Some(Held::Resetting.id());
+            }
+            self.broadcast(&step_message(What::Below));
+        }
+    }
+
+    /// Every page is told why nothing it sends is taken, or that it is again,
+    /// if it was told something else.
+    fn tell_holds(&mut self) {
+        let Some(terminal) = &mut self.terminal else {
+            return;
+        };
+        let held = terminal.held();
+        for (client, tx) in &self.clients {
+            let page = terminal.page(*client);
+            let why = held.or(page.barred);
+            // (What it was told goes on until it has answered.)
+            let open = match page.step {
+                Showing::It => false,
+                Showing::Waits { .. } => true,
+                Showing::Asked { .. } => held.is_none(),
+            };
+            if !open && page.told != why {
+                page.told = why;
+                let _ = tx.send(hold_message(why));
+            }
         }
     }
 
@@ -558,18 +619,19 @@ pub(super) fn replay(client: &ClientTx, from: u64, bytes: &[u8], steps: &[Step])
     };
     for step in steps {
         send(((step.at - from) as usize).min(bytes.len()));
-        let what = match step.what {
-            What::Size(cols, rows) => serde_json::json!({ "size": [cols, rows] }),
-            What::Below => serde_json::json!({ "below": true }),
-            What::Reset => serde_json::json!({ "reset": true }),
-        };
-        let _ = client.send_on_attach(Outbound::Text(
-            serde_json::json!({ "type": "terminal_step", "what": what }).to_string(),
-        ));
+        let _ = client.send_on_attach(step_message(step.what));
     }
     send(bytes.len());
 }
 
+fn step_message(what: What) -> Outbound {
+    let what = match what {
+        What::Size(cols, rows) => serde_json::json!({ "size": [cols, rows] }),
+        What::Below => serde_json::json!({ "below": true }),
+        What::Reset => serde_json::json!({ "reset": true }),
+    };
+    Outbound::Text(serde_json::json!({ "type": "terminal_step", "what": what }).to_string())
+}
 fn hold_message(why: Option<&str>) -> Outbound {
     Outbound::Text(serde_json::json!({ "type": "terminal_hold", "why": why }).to_string())
 }
@@ -589,8 +651,7 @@ impl Core {
         terminal.by_state = true;
         terminal.hold.hold(Held::Unknown(Reason::OutputGap));
         terminal.watch(&session.id, &events);
-        let held = terminal.held();
-        session.broadcast(&hold_message(held));
+        session.tell_holds();
     }
 
     /// `true`: the page `client` is sent the history when the state of the
@@ -605,13 +666,14 @@ impl Core {
             return false; // (as it always was)
         }
         terminal.turn += 1;
-        terminal.pages.push(Page {
-            client,
-            turn: terminal.turn,
-            case: terminal.hold.case(),
+        let (turn, case) = (terminal.turn, terminal.hold.case());
+        terminal.page(client).step = Showing::Waits {
+            turn,
+            case,
             attaches: true,
+            before: Vec::new(),
             after: Vec::new(),
-        });
+        };
         self.ask_state(&id, vec![client]);
         true
     }
@@ -634,38 +696,46 @@ impl Core {
 
     /// These pages of the tab are to be sent the state at this place of the
     /// output, which is asked for next.
-    fn show_state(&mut self, id: &str, whom: impl Fn(&Terminal, u64) -> bool) -> Vec<u64> {
+    fn show_state(&mut self, id: &str, whom: impl Fn(&Page) -> bool) -> Vec<u64> {
         let Some(session) = self.session_mut(id) else {
             return Vec::new();
         };
         let Some(terminal) = &mut session.terminal else {
             return Vec::new();
         };
-        let clients = session.clients.iter().map(|(client, _)| *client);
-        let clients: Vec<u64> = clients.filter(|c| whom(terminal, *c)).collect();
         terminal.turn += 1;
-        let (turn, case) = (terminal.turn, terminal.hold.case());
-        terminal.expected.retain(|e| !clients.contains(&e.client));
-        for client in &clients {
-            match terminal.pages.iter_mut().find(|p| p.client == *client) {
-                Some(page) => (page.turn, page.case) = (turn, case),
-                None => terminal.pages.push(Page {
-                    client: *client,
-                    turn,
-                    case,
+        let (now, its) = (terminal.turn, terminal.hold.case());
+        let mut asked = Vec::new();
+        for (client, _) in &session.clients {
+            let page = terminal.page(*client);
+            if !whom(page) {
+                continue;
+            }
+            asked.push(*client);
+            if let Showing::Waits { turn, case, before, after, .. } = &mut page.step {
+                // (What it was to have after the other state it has before
+                // this one.)
+                (*turn, *case) = (now, its);
+                before.append(after);
+            } else {
+                page.step = Showing::Waits {
+                    turn: now,
+                    case: its,
                     attaches: false,
+                    before: Vec::new(),
                     after: Vec::new(),
-                }),
+                };
             }
         }
-        clients
+        asked
     }
 
     /// A page is back that had lost its connection. What it was asked, or its
     /// answer, may have been lost with it.
     pub(super) fn terminal_page_back(&mut self, id: &str, client: u64) {
-        let asked = |t: &Terminal, c: u64| {
-            c == client && (t.barred.contains(&c) || t.expected.iter().any(|e| e.client == c))
+        let asked = |p: &Page| {
+            let lost = matches!(p.step, Showing::Asked { .. }) || p.barred.is_some();
+            p.client == client && lost && !matches!(p.step, Showing::Waits { .. })
         };
         let clients = self.show_state(id, asked);
         if !clients.is_empty() {
@@ -686,12 +756,7 @@ impl Core {
             // In the middle of a sequence. The person can ask again.
             let reset = |t: &mut Terminal| t.reset.take().map(|(ticket, _)| t.hold.failed(ticket));
             let terminal = self.session_mut(id).and_then(|s| s.terminal.as_mut());
-            if let Some(Some(())) = terminal.map(reset) {
-                if let Some(session) = self.session_mut(id) {
-                    let held = session.input_held();
-                    session.broadcast(&hold_message(held));
-                }
-            }
+            terminal.map(reset);
         }
         for client in clients {
             let Some(index) = self.sessions.iter().position(|s| s.id == id) else {
@@ -701,64 +766,66 @@ impl Core {
             let Some(terminal) = &mut session.terminal else {
                 return;
             };
-            let Some(at) = terminal.pages.iter().position(|p| p.client == client && p.turn == turn) else {
-                continue; // (it has gone, or waits for another one)
+            let waits = |p: &Page| {
+                p.client == client && matches!(p.step, Showing::Waits { turn: of, .. } if of == turn)
             };
-            let page = terminal.pages.remove(at);
-            let Some((_, tx)) = session.clients.iter().find(|(c, _)| *c == client).cloned() else {
+            if !terminal.pages.iter().any(waits) {
+                continue; // (it has gone, or waits for another one)
+            }
+            let page = terminal.page(client);
+            let Showing::Waits { case, attaches, before, after, .. } = std::mem::replace(&mut page.step, Showing::It)
+            else {
                 continue;
             };
             let state = now.as_ref().and_then(|now| {
                 let (at, state) = now.terminal.state.as_ref().ok()?;
                 Some((*at, state, now))
             });
-            match state {
-                Some((at, state, now)) => {
-                    let number = number();
-                    terminal.expected.push(Expected {
-                        client,
-                        number,
-                        case: page.case,
-                        at,
-                        state: state.clone(),
-                    });
-                    let state = state.encode().unwrap_or_default();
-                    let message = format!(
-                        r#"{{"type":"terminal_state","case":{number},"state":{}}}"#,
-                        String::from_utf8_lossy(&state)
-                    );
-                    let to = if page.attaches {
-                        self.greet(index, &tx, Some((at, &now.terminal.about)));
-                        self.sessions[index].end()
-                    } else {
-                        now.read
-                    };
-                    let _ = tx.send_on_attach(Outbound::Text(message));
-                    let tail = self.sessions[index].history(at, to);
-                    if !tail.is_empty() {
-                        let _ = tx.send_on_attach(Outbound::Binary(tail));
-                    }
-                }
-                None => {
-                    // It cannot be told what the program has. (The others go
-                    // on: they have followed it.)
-                    let why = now.as_ref().and_then(|n| n.terminal.state.as_ref().err());
-                    let why = why.copied().unwrap_or(Reason::NoRecord);
-                    let alone = terminal.held().is_none();
-                    if alone && !terminal.barred.contains(&client) {
-                        terminal.barred.push(client);
-                    }
-                    if page.attaches {
-                        self.greet(index, &tx, None);
-                    }
-                    if alone {
-                        let _ = tx.send_on_attach(hold_message(Some(why.id())));
-                    }
+            let number = number();
+            if let Some((at, state, _)) = state {
+                let state = Box::new(state.clone());
+                page.step = Showing::Asked { number, case, at, state };
+            } else {
+                // It cannot be told what the program has. (The others go on:
+                // they have followed it.)
+                let why = now.as_ref().and_then(|n| n.terminal.state.as_ref().err());
+                page.barred = Some(why.copied().unwrap_or(Reason::NoRecord).id());
+            }
+            let Some((_, tx)) = session.clients.iter().find(|(c, _)| *c == client).cloned() else {
+                continue;
+            };
+            if attaches {
+                let of = state.map(|(at, _, now)| (at, &now.terminal.about));
+                self.greet(index, &tx, of);
+                let session = &mut self.sessions[index];
+                let held = session.input_held();
+                if let Some(terminal) = &mut session.terminal {
+                    terminal.page(client).told = held;
                 }
             }
-            for message in page.after {
+            for message in before {
                 let _ = tx.send(message);
             }
+            if let Some((at, state, now)) = state {
+                let state = state.encode().unwrap_or_default();
+                let message = format!(
+                    r#"{{"type":"terminal_state","case":{number},"state":{}}}"#,
+                    String::from_utf8_lossy(&state)
+                );
+                let _ = tx.send_on_attach(Outbound::Text(message));
+                let session = &self.sessions[index];
+                let to = if attaches { session.end() } else { now.read };
+                let tail = session.history(at, to);
+                if !tail.is_empty() {
+                    let _ = tx.send_on_attach(Outbound::Binary(tail));
+                }
+            }
+            for message in after {
+                let _ = tx.send(message);
+            }
+        }
+        if let Some(session) = self.session_mut(id) {
+            session.tell_holds();
         }
     }
 
@@ -767,8 +834,8 @@ impl Core {
     pub(super) fn terminal_known(&mut self, id: &str) {
         let terminal = self.session_mut(id).and_then(|s| s.terminal.as_ref());
         if terminal.is_some_and(|t| t.reset.is_none()) {
-            let whom = |t: &Terminal, c: u64| t.held().is_some() || t.barred.contains(&c);
-            let clients = self.show_state(id, whom);
+            let held = terminal.is_some_and(|t| t.held().is_some());
+            let clients = self.show_state(id, |p| held || p.barred.is_some());
             if !clients.is_empty() {
                 self.ask_state(id, clients);
             }
@@ -784,46 +851,44 @@ impl Core {
         let Some(terminal) = &mut session.terminal else {
             return;
         };
-        let sent = |e: &Expected| e.client == client && e.number == number;
-        let Some(at) = terminal.expected.iter().position(sent) else {
+        let page = terminal.page(client);
+        match &page.step {
+            Showing::Asked { number: of, .. } if *of == number => {}
+            _ => return,
+        }
+        let Showing::Asked { case, at, state, .. } = std::mem::replace(&mut page.step, Showing::It) else {
             return;
         };
-        let expected = terminal.expected.remove(at);
         let differs = match &theirs {
-            Ok(theirs) => expected.state.on_page().compare(&theirs.on_page()).err().map(|d| d.what),
+            Ok(theirs) => state.on_page().compare(&theirs.on_page()).err().map(|d| d.what),
             Err(e) => Some(e.reason.id()),
         };
-        let ours = Witness::of(expected.at, &expected.state);
-        let theirs = theirs.map(|theirs| Witness::of(expected.at, &theirs));
+        page.barred = differs.map(|_| Held::Mismatch.id());
         let was_held = terminal.held();
         let mut reset = false;
-        if let (Some(_), Ok(theirs)) = (was_held, theirs) {
-            let case = expected.case;
-            match terminal.reset.take() {
-                Some((ticket, key)) => {
-                    let allowed = || lock.as_ref().is_none_or(|l| l.accepts(key.as_deref()));
-                    reset = terminal.hold.confirm(ticket, ours, theirs, allowed);
+        match theirs {
+            Ok(theirs) if differs.is_none() && was_held.is_some() => {
+                let (ours, theirs) = (Witness::of(at, &state), Witness::of(at, &theirs));
+                match terminal.reset.take() {
+                    Some((ticket, key)) => {
+                        let allowed = || lock.as_ref().is_none_or(|l| l.accepts(key.as_deref()));
+                        reset = terminal.hold.confirm(ticket, ours, theirs, allowed);
+                    }
+                    None => drop(terminal.hold.known(case, ours, theirs, || true)),
                 }
-                None => drop(terminal.hold.known(case, ours, theirs, || true)),
+            }
+            // This page proves nothing. Another one still may.
+            _ => {
+                if differs.is_some() && !terminal.pages.iter().any(Page::is_open) {
+                    if let Some((ticket, _)) = terminal.reset.take() {
+                        terminal.hold.failed(ticket);
+                    }
+                }
             }
         }
         let held = terminal.held();
-        let was_barred = terminal.barred.contains(&client);
-        terminal.barred.retain(|c| *c != client);
-        if differs.is_some() {
-            terminal.barred.push(client);
-        }
         let name = session.name.clone();
-        if held != was_held {
-            session.broadcast(&hold_message(held));
-        }
-        if held.is_none() && (differs.is_some() || was_barred) {
-            let why = differs.map(|_| Held::Mismatch.id());
-            let page = session.clients.iter().find(|(c, _)| *c == client);
-            if let Some((_, tx)) = page {
-                let _ = tx.send(hold_message(why));
-            }
-        }
+        session.tell_holds();
         if let Some(what) = differs {
             let line = format!("terminal: a page does not show what was recorded ({what}); its input is held");
             self.audit(&name, "server", &line);
@@ -873,7 +938,7 @@ impl Core {
             return;
         };
         terminal.reset = Some((ticket, key));
-        let clients = self.show_state(id, |_, _| true);
+        let clients = self.show_state(id, |_| true);
         let Some(terminal) = self.session_mut(id).and_then(|s| s.terminal.as_mut()) else {
             return;
         };

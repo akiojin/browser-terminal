@@ -1560,8 +1560,8 @@ impl Core {
                     // The next attach is a restored session's first one:
                     // its replay is sealed before the new console draws.
                     session.restored_pending_seal = true;
-                    session.follow_program();
                     session.broadcast(&Outbound::Binary(suffix));
+                    session.follow_program();
                 }
                 Err(e) => {
                     if session.binding.managed_id().is_some() {
