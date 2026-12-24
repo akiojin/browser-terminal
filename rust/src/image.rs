@@ -92,6 +92,9 @@ pub struct Images {
     over: bool,
     /// The bytes of the control string that is being followed.
     string_len: usize,
+    /// The string that the ESC being looked at would end. It goes on when
+    /// that ESC is an image's and nothing of the image is left.
+    outer: State,
     last_id: u64,
     kept: VecDeque<Image>,
     kept_bytes: usize,
@@ -100,7 +103,8 @@ pub struct Images {
 impl Images {
     /// No control string is open here, and a decoder restarted here lifts
     /// what this one would. This says nothing about the terminal's other
-    /// sequences or the UTF-8 decoder's state.
+    /// sequences or the UTF-8 decoder's state. (Not seen: a string whose
+    /// ESC has a control character or a byte of the text behind it.)
     #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
     pub(crate) fn boundary(&self) -> Option<u64> {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
@@ -178,6 +182,7 @@ impl Images {
                 // Not the opening after all: what was held back is output.
                 out.extend_from_slice(&PREFIX[..self.matched]);
                 let held = std::mem::take(&mut self.matched);
+                self.outer = State::Ground;
                 if held >= 2 {
                     // (`ESC ]` and then something else: another OSC.)
                     (self.state, self.string_len) = (State::Osc, held);
@@ -192,8 +197,12 @@ impl Images {
                 }
             }
             State::Osc | State::Str => {
-                if byte == 0x1b || self.string_len >= STRING_MAX {
+                if self.string_len >= STRING_MAX {
                     self.state = State::Ground;
+                    return self.take(byte, out);
+                }
+                if byte == 0x1b {
+                    (self.outer, self.state) = (self.state, State::Ground);
                     return self.take(byte, out);
                 }
                 out.push(byte);
@@ -204,7 +213,7 @@ impl Images {
             }
             State::Args => match byte {
                 b':' => self.state = State::Data,
-                0x07 => self.restart(), // (ended before any data: nothing)
+                0x07 => self.leave_nothing(), // (ended before any data)
                 0x20..=0x7e if self.args.len() < ARGS_MAX => self.args.push(byte),
                 _ => self.give_up(byte, out),
             },
@@ -236,8 +245,16 @@ impl Images {
     /// The sequence is none (it does not go on as one): what was taken
     /// for it is dropped, and `byte` is read as output.
     fn give_up(&mut self, byte: u8, out: &mut Vec<u8>) {
-        self.restart();
+        self.leave_nothing();
         self.take(byte, out);
+    }
+
+    /// Nothing of the sequence is output, its ESC neither: a string that
+    /// was open before it still is, for whoever reads the output.
+    fn leave_nothing(&mut self) {
+        let (outer, string_len) = (self.outer, self.string_len);
+        self.restart();
+        (self.state, self.string_len) = (outer, string_len);
     }
 
     /// The sequence ended: the image is kept and its reference is output.
@@ -245,11 +262,12 @@ impl Images {
         let args = String::from_utf8_lossy(&std::mem::take(&mut self.args)).into_owned();
         let data = std::mem::take(&mut self.data);
         let over = self.over;
-        self.restart();
+        self.leave_nothing();
         let arg = |name: &str| args.split(';').find_map(|pair| pair.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')));
         if arg("inline") != Some("1") {
             return; // a file to download: none is written, and nothing is shown
         }
+        self.state = State::Ground; // (what is said of the image begins with an ESC)
         let refused = |why: &str, out: &mut Vec<u8>| out.extend_from_slice(format!("\x1b]7373;bt;image;0;{why}\x07").as_bytes());
         if over {
             return refused("big", out);
@@ -285,7 +303,7 @@ impl Images {
 
     /// The shell was started again: a sequence the old one left open is none.
     pub fn restart(&mut self) {
-        (self.state, self.matched, self.over, self.string_len) = (State::Ground, 0, false, 0);
+        (self.state, self.matched, self.over, self.string_len, self.outer) = (State::Ground, 0, false, 0, State::Ground);
         self.args.clear();
         self.data = Vec::new();
     }
@@ -426,6 +444,10 @@ mod tests {
         for (stream, closed) in [
             ("text", true), ("\x1b]52;c;QUJD", false), ("\x1b]52;c;QUJD\x07", true), ("\x1b]0;t\x1b\\", true), ("\x1b]0;t\x18", true),
             ("\x1bPq", false), ("\x1bPq\x07", false), ("\x1bPq\x1a", true), ("\x1b_x\x1b\\", true), ("\x1b_x\x1b[1m", true), ("\x1b]0;t\x1b", false),
+            // An image that leaves nothing behind leaves the string open; a reference ends it.
+            ("\x1bPq\x1b]1337;File=:QUJD\x07", false), ("\x1b]0;a\x1b]1337;File=name=x:QUJD\x07", false), ("\x1b_x\x1b]1337;File=a\x07", false),
+            ("\x1bPq\x1b]1337;File=inline=1:QU\nJD", false), ("\x1bPq\x1b]1337;File=inline=1:QU\x18", true), ("\x1bPq\x1b]1337;File=inline=1:QUJD\x07", true),
+            ("\x1bPq\x1b]1337;File=:QUJD\x07\x1b\\", true), ("\x1bPq\x1b\x1b]1337;File=:QUJD\x07", true),
         ] {
             for step in [1, 3, 4096] {
                 let mut images = Images::default();
