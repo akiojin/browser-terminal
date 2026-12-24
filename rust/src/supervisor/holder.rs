@@ -1,10 +1,19 @@
 //! Per-seat holder lifecycle (BT-001 FR-14/15, #330). Not wired into
 //! session creation or restore. Only the instrumented driver exercises
-//! this boundary until product acceptance. No output store or image parser.
-use super::Writer;
+//! this boundary until product acceptance.
+//!
+//! Two channels per seat. One takes requests, a connection each: a host, a
+//! trial and the operator all come this way. The other carries the output
+//! to the one host that owns the seat, for as long as that host lives.
+use super::{
+    output::{Output, MEMORY},
+    replay::Point,
+    Writer,
+};
 use crate::{
+    image::Images,
     install,
-    pty::{self, PtyEvent, SpawnSpec},
+    pty::{self, PtyEvent, PtyOp, PtyWorker, SpawnSpec},
     update::{
         build,
         journal::write_atomically,
@@ -25,7 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -39,16 +48,21 @@ mod handoff;
 pub(super) use handoff::Ownership;
 mod placement;
 pub mod query;
+mod stream;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 pub use fixture::{
     answer_fixture, check_fixture_trial, committed_update, fixture_target, observe_update,
     quit_update, resume_update, surrender_update,
 };
+pub use stream::Stream;
 
-// v2 requires acknowledged detach and stable writer generations.
-const PROTOCOL: u32 = 2;
+// v2 requires acknowledged detach and stable writer generations. v3 keeps
+// the output for the next host and takes input.
+const PROTOCOL: u32 = 3;
 const PROBE: &str = "--holder-capabilities";
 const RUN: &str = "--seat-holder";
+/// One request carries at most this much input.
+pub const INPUT: usize = 256 * 1024;
 
 fn require(ok: bool, why: &'static str) -> io::Result<()> {
     ok.then_some(()).ok_or_else(|| io::Error::other(why))
@@ -121,10 +135,50 @@ enum Action {
     Start(SpawnSpec),
     Inspect,
     Detach,
-    Query { seat: String },
+    Query {
+        seat: String,
+    },
+    /// The proof of the boundary that a record names.
+    Witness {
+        raw: u64,
+        out: u64,
+    },
+    /// Only on the output channel, and answered until the host leaves:
+    /// everything after this place, or from the beginning.
+    Follow(Option<Point>),
+    Saved {
+        raw: u64,
+        out: u64,
+    },
+    Image {
+        id: u64,
+    },
+    Input(#[serde(with = "text")] Vec<u8>),
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    /// End the program and read its last output, but keep that for the
+    /// host (FR-90). Stop also gives up the seat.
+    End,
     Stop,
 }
-#[derive(Serialize, Deserialize, PartialEq)]
+
+/// JSON would spend up to four bytes on each byte of a number array.
+mod text {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(data))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(D::Error::custom)
+    }
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Generation {
     host: ProcessId,
     nonce: String,
@@ -146,6 +200,19 @@ pub struct Status {
     pub birth: String,
     pub bytes: u64,
     pub exited: bool,
+}
+
+/// What every request of a writer is answered with. `done` is false where
+/// the holder understood the request and refused it: a position it cannot
+/// prove, an image it no longer has. `payload` bytes follow.
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    status: Status,
+    done: bool,
+    witness: Option<[u8; 32]>,
+    /// Bytes that no history will hold.
+    lost: u64,
+    payload: u32,
 }
 
 /// The borrow prevents any request after surrendering the data writer.
@@ -180,6 +247,52 @@ impl<'a> Controller<'a> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         self.request(&dir, &load(&dir.join("intent"))?, Action::Inspect)
+    }
+    /// The holder's proof of the boundary that a recovery record names, to
+    /// check the record with. `None`: it cannot be continued from there.
+    pub fn witness(&self, seat: &str, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
+        Ok(self.ask(seat, Action::Witness { raw, out })?.witness)
+    }
+    /// The output from there on: after the last chunk that this host has, a
+    /// record it checked, or the beginning. `None`: the holder cannot prove
+    /// that place, and nothing changed.
+    pub fn follow(&self, seat: &str, from: Option<Point>) -> io::Result<Option<Stream<'_, 'a>>> {
+        Stream::open(self, seat, from)
+    }
+    /// Call only when the history, the index and the record are durable
+    /// (BT-003 FR-87). The holder forgets the output up to there.
+    pub fn saved(&self, seat: &str, raw: u64, out: u64) -> io::Result<bool> {
+        Ok(self.ask(seat, Action::Saved { raw, out })?.done)
+    }
+    pub fn image(&self, seat: &str, id: u64) -> io::Result<Option<Vec<u8>>> {
+        let _owner = self.active()?;
+        let dir = seat_dir(self.area, seat)?;
+        let intent = load(&dir.join("intent"))?;
+        let mut image = vec![];
+        let reply = self.exchange(&dir, &intent, Action::Image { id }, |link, reply| {
+            image = payload(link, reply.payload, crate::image::IMAGE_MAX)?;
+            Ok(())
+        })?;
+        Ok(reply.done.then_some(image))
+    }
+    /// At most once: after an error it is not known whether the program got
+    /// it, so it must not be sent again.
+    pub fn input(&self, seat: &str, data: &[u8]) -> io::Result<()> {
+        for part in data.chunks(INPUT) {
+            self.ask(seat, Action::Input(part.to_vec()))?;
+        }
+        Ok(())
+    }
+    pub fn resize(&self, seat: &str, cols: u16, rows: u16) -> io::Result<()> {
+        self.ask(seat, Action::Resize { cols, rows }).map(drop)
+    }
+    pub fn end(&self, seat: &str) -> io::Result<Status> {
+        Ok(self.ask(seat, Action::End)?.status)
+    }
+    fn ask(&self, seat: &str, action: Action) -> io::Result<Reply> {
+        let _owner = self.active()?;
+        let dir = seat_dir(self.area, seat)?;
+        self.exchange(&dir, &load(&dir.join("intent"))?, action, |_, _| Ok(()))
     }
     pub fn stop(&self, seat: &str, birth: &str) -> io::Result<Status> {
         let _owner = self.active()?;
@@ -220,12 +333,41 @@ impl<'a> Controller<'a> {
         action: Action,
         before_ack: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Status> {
+        Ok(self
+            .exchange(dir, intent, action, |_, _| before_ack())?
+            .status)
+    }
+    fn exchange(
+        &self,
+        dir: &Path,
+        intent: &Intent,
+        action: Action,
+        before_ack: impl FnOnce(&mut transport::Link, &Reply) -> io::Result<()>,
+    ) -> io::Result<Reply> {
+        let (mut link, holder) = self.open(dir, intent, intent.endpoint()?, action)?;
+        let reply: Reply = receive(&mut link)?;
+        before_ack(&mut link, &reply)?;
+        link.write_all(&[1])?;
+        require(
+            reply.status.holder == holder && reply.status.birth == intent.birth,
+            "wrong holder response",
+        )?;
+        Ok(reply)
+    }
+    /// Connect as the current writer, and send the request.
+    fn open(
+        &self,
+        dir: &Path,
+        intent: &Intent,
+        endpoint: Endpoint,
+        action: Action,
+    ) -> io::Result<(transport::Link, ProcessId)> {
         intent.check(dir)?;
         let holder = identity(dir)?;
         let deadline = Instant::now() + spawn::RELAY_TIMEOUT;
         let mut link = loop {
             require(holder.is_running(), "holder unavailable")?;
-            match transport::connect(intent.endpoint()?, holder.pid) {
+            match transport::connect(endpoint, holder.pid) {
                 Ok(link) => break link,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
                 Err(e) => return Err(e),
@@ -235,12 +377,10 @@ impl<'a> Controller<'a> {
             host: ProcessId::current(),
             nonce: self.epoch.to_string(),
         };
-        if matches!(action, Action::Detach) {
-            require(
-                load::<Generation>(&dir.join("generation"))? == generation,
-                "not the current owner",
-            )?;
-        } else {
+        // Written through to the disk, so not again for every key.
+        let current = load::<Generation>(&dir.join("generation")).ok();
+        if current.as_ref() != Some(&generation) {
+            require(!matches!(action, Action::Detach), "not the current owner")?;
             save(&dir.join("generation"), &generation)?;
         }
         let req = Request {
@@ -253,15 +393,15 @@ impl<'a> Controller<'a> {
             action,
         };
         send(&mut link, &req)?;
-        let status: Status = receive(&mut link)?;
-        before_ack()?;
-        link.write_all(&[1])?;
-        require(
-            status.holder == holder && status.birth == req.birth,
-            "wrong holder response",
-        )?;
-        Ok(status)
+        Ok((link, holder))
     }
+}
+fn payload(link: &mut impl Read, len: u32, most: usize) -> io::Result<Vec<u8>> {
+    let len = len as usize;
+    require(len <= most, "oversized holder message")?;
+    let mut bytes = vec![0; len];
+    link.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 fn identity(dir: &Path) -> io::Result<ProcessId> {
     let result: spawn::RelayResult = load(&dir.join("result"))?;
@@ -271,23 +411,46 @@ fn identity(dir: &Path) -> io::Result<ProcessId> {
         .ok_or_else(|| io::Error::other("unconfirmed holder identity"))
 }
 
+/// The output of the seat, for the thread that reads the PTY and the two
+/// channels. A change of the writer is made under this lock, so nothing is
+/// given to the old one after it.
+struct Kept {
+    output: Mutex<Output>,
+    grown: Condvar,
+}
+
 struct Seat {
-    pty: Box<dyn pty::Pty>,
+    pty: PtyWorker,
     shell: ProcessId,
     bytes: Arc<AtomicU64>,
+    kept: Arc<Kept>,
     exit: mpsc::Receiver<()>,
     exited: bool,
 }
 impl Seat {
-    fn start(spec: SpawnSpec) -> io::Result<Self> {
+    fn start(spec: SpawnSpec, birth: Uuid) -> io::Result<Self> {
         let bytes = Arc::new(AtomicU64::new(0));
         let count = bytes.clone();
+        let kept = Arc::new(Kept {
+            output: Mutex::new(Output::new(
+                birth.into_bytes(),
+                Images::first_apart(),
+                MEMORY,
+            )),
+            grown: Condvar::new(),
+        });
+        let sink_to = kept.clone();
         let (tx, exit) = mpsc::channel();
         let sink: pty::EventSink = Box::new(move |event| match event {
             PtyEvent::Output(data) => {
+                // Counted first: a record never names more than a query sees.
                 count.fetch_add(data.len() as u64, Ordering::Relaxed);
+                sink_to.output.lock().unwrap().push(&data);
+                sink_to.grown.notify_all();
             }
             PtyEvent::Exited => {
+                sink_to.output.lock().unwrap().finish();
+                sink_to.grown.notify_all();
                 let _ = tx.send(());
             }
         });
@@ -301,30 +464,124 @@ impl Seat {
             created: created_at(pid).ok_or_else(|| io::Error::other("unknown shell identity"))?,
         };
         Ok(Self {
-            pty,
+            // On a thread of its own: a program that does not read its
+            // input must not keep the request to end it from arriving.
+            pty: PtyWorker::start(pty),
             shell,
             bytes,
+            kept,
             exit,
             exited: false,
         })
     }
-    fn report(&mut self, birth: &str, stop: bool) -> io::Result<Status> {
+    fn status(&mut self, birth: &str) -> Status {
         self.exited |= self.exit.try_recv().is_ok();
-        if stop {
-            self.pty.kill();
-            self.pty.end_handle()();
-            if !self.exited {
-                self.exit.recv().map_err(io::Error::other)?;
-                self.exited = true;
-            }
-        }
-        Ok(Status {
+        Status {
             holder: ProcessId::current(),
             shell: self.shell,
             birth: birth.to_owned(),
             bytes: self.bytes.load(Ordering::Relaxed),
             exited: self.exited,
-        })
+        }
+    }
+    /// The end of the program, and of its output.
+    fn end(&mut self) -> io::Result<()> {
+        self.exited |= self.exit.try_recv().is_ok();
+        self.pty.kill();
+        self.pty.end();
+        if !self.exited {
+            self.exit.recv().map_err(io::Error::other)?;
+            self.exited = true;
+        }
+        Ok(())
+    }
+    fn act(&mut self, action: Action, birth: &str) -> io::Result<(Reply, Vec<u8>)> {
+        let kept = self.kept.clone();
+        let mut done = true;
+        let mut witness = None;
+        let mut payload = vec![];
+        match action {
+            Action::Start(_) | Action::Inspect | Action::Detach => {}
+            Action::Query { .. } | Action::Follow(_) => {
+                return Err(io::Error::other("wrong channel"));
+            }
+            Action::Witness { raw, out } => {
+                witness = kept.output.lock().unwrap().witness(raw, out);
+                done = witness.is_some();
+            }
+            Action::Saved { raw, out } => done = kept.output.lock().unwrap().saved(raw, out),
+            Action::Image { id } => match kept.output.lock().unwrap().image(id) {
+                Some(image) => payload = image.bytes.to_vec(),
+                None => done = false,
+            },
+            Action::Input(data) => self.pty.send(PtyOp::Write(data)),
+            Action::Resize { cols, rows } => {
+                require(cols > 0 && rows > 0, "no size")?;
+                self.pty.send(PtyOp::Resize(cols, rows));
+            }
+            Action::End | Action::Stop => self.end()?,
+        }
+        let reply = Reply {
+            status: self.status(birth),
+            done,
+            witness,
+            lost: kept.output.lock().unwrap().lost(),
+            payload: payload.len() as u32,
+        };
+        Ok((reply, payload))
+    }
+}
+
+/// Who may ask, on either channel.
+struct Gate {
+    dir: PathBuf,
+    intent: Intent,
+    secret: String,
+    me: ProcessId,
+    /// The writer that has given the seats up, from before the record says
+    /// so. Read and changed under the lock of the output.
+    detached: Mutex<Option<Generation>>,
+}
+impl Gate {
+    fn attached(&self, generation: &Generation) -> io::Result<()> {
+        require(
+            self.detached.lock().unwrap().as_ref() != Some(generation),
+            "stale writer",
+        )
+    }
+    /// Fences delayed messages, and the output channel, before the handoff
+    /// is acknowledged. The query of a trial intentionally accepts no owner.
+    fn detach(&self, generation: Generation, kept: Option<&Kept>) -> io::Result<()> {
+        let put = |value| {
+            let held = kept.map(|kept| kept.output.lock().unwrap());
+            *self.detached.lock().unwrap() = value;
+            drop(held);
+        };
+        put(Some(generation));
+        let saved = save(&self.dir.join("generation"), &Option::<Generation>::None);
+        if saved.is_err() {
+            put(None);
+        }
+        saved
+    }
+    fn admit(&self, request: &Request, peer: u32) -> io::Result<()> {
+        require(
+            request.protocol == PROTOCOL
+                && request.secret == self.secret
+                && request.area == self.intent.area
+                && request.birth == self.intent.birth
+                && request.holder == self.me
+                && request.generation.host.pid == peer
+                && request.generation.host.is_running()
+                && identity(&self.dir)? == self.me,
+            "stale or unauthorized connection",
+        )
+    }
+    fn current(&self, generation: &Generation) -> io::Result<()> {
+        require(
+            *generation == load(&self.dir.join("generation"))?,
+            "stale writer",
+        )
     }
 }
 
@@ -352,8 +609,22 @@ pub fn run() -> io::Result<()> {
                     .is_some_and(|flags| flags & crate::update::verdict::JOB_KILL_ON_CLOSE == 0)),
         "holder not isolated",
     )?;
-    let secret: String = load(&dir.join("secret"))?;
     let endpoint = intent.endpoint()?;
+    let birth = Uuid::parse_str(&intent.birth).map_err(io::Error::other)?;
+    let gate = Arc::new(Gate {
+        secret: load(&dir.join("secret"))?,
+        me: startup.process,
+        detached: Mutex::new(None),
+        intent,
+        dir,
+    });
+    // Both places are taken before there is a PTY, or there will be none: a
+    // seat whose output nobody can fetch must not start.
+    let mut output = Some(transport::Listener::bind(Endpoint::Output(birth))?);
+    let requests = transport::Listener::bind(endpoint).inspect_err(|_| {
+        #[cfg(unix)]
+        transport::cleanup(Endpoint::Output(birth));
+    })?;
     // If the initiating host disappears before sending Start, there is
     // no PTY to retain. Once Start is accepted, host absence has no limit.
     let (started, pending) = mpsc::sync_channel(0);
@@ -365,69 +636,61 @@ pub fn run() -> io::Result<()> {
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
                 #[cfg(unix)]
-                transport::cleanup(endpoint);
+                {
+                    transport::cleanup(endpoint);
+                    transport::cleanup(Endpoint::Output(birth));
+                }
                 std::process::exit(1);
             }
         })?;
     let mut seat: Option<Seat> = None;
-    let result = transport::serve(endpoint, |link, peer| {
+    requests.serve(|link, peer| {
         let mut finished = false;
         let mut exchange = || -> io::Result<()> {
             let request: Request = receive(link)?;
-            require(
-                request.protocol == PROTOCOL
-                    && request.secret == secret
-                    && request.area == intent.area
-                    && request.birth == intent.birth
-                    && request.holder == startup.process
-                    && request.generation.host.pid == peer
-                    && request.generation.host.is_running()
-                    && identity(&dir)? == startup.process,
-                "stale or unauthorized connection",
-            )?;
+            gate.admit(&request, peer)?;
             // A candidate proves its identity but never acquires a write
-            // generation. In particular do not poll Seat::report (it can
-            // consume the exit notification) or dispatch a writer action.
+            // generation. In particular do not ask the seat for its status
+            // (it can consume the exit) or dispatch a writer action.
             if let Action::Query { seat: id } = &request.action {
-                require(id == &intent.seat, "wrong seat")?;
+                require(id == &gate.intent.seat, "wrong seat")?;
                 let active = seat
                     .as_ref()
                     .ok_or_else(|| io::Error::other("no active PTY"))?;
                 query::reply(link, &request, active.bytes.load(Ordering::Relaxed))?;
                 return link.read_exact(&mut [0]);
             }
-            require(
-                request.generation == load(&dir.join("generation"))?,
-                "stale writer",
-            )?;
+            gate.current(&request.generation)?;
             if matches!(request.action, Action::Detach) {
-                // Fence delayed messages before acknowledging the handoff.
-                // The read-only query path intentionally accepts no owner.
-                save(&dir.join("generation"), &Option::<Generation>::None)?;
+                gate.detach(request.generation.clone(), seat.as_ref().map(|s| &*s.kept))?;
             }
-            let stop = matches!(request.action, Action::Stop);
-            if let Action::Start(spec) = request.action {
+            if let Action::Start(spec) = &request.action {
                 require(
-                    seat.is_none() && intent.host == request.generation.host,
+                    seat.is_none() && gate.intent.host == request.generation.host,
                     "duplicate launch",
                 )?;
                 // Disarm before spawning. A failed spawn ends this attempt,
                 // leaving the reservation for inspection instead of retrying.
                 finished = true;
                 started.send(()).map_err(io::Error::other)?;
-                seat = Some(Seat::start(spec)?);
+                let live = Seat::start(spec.clone(), birth)?;
+                let output = output.take().ok_or_else(|| io::Error::other("no output"))?;
+                stream::serve(gate.clone(), output, live.kept.clone())?;
+                seat = Some(live);
                 finished = false;
             }
-            let status = seat
+            let stop = matches!(request.action, Action::Stop);
+            let (reply, payload) = seat
                 .as_mut()
                 .ok_or_else(|| io::Error::other("no active PTY"))?
-                .report(&intent.birth, stop)?;
+                .act(request.action, &gate.intent.birth)?;
             if stop {
                 drop(seat.take());
-                save(&dir.join("finished"), &status)?;
+                save(&gate.dir.join("finished"), &reply.status)?;
                 finished = true;
             }
-            send(link, &status)?;
+            send(link, &reply)?;
+            link.write_all(&payload)?;
             // A named pipe disconnect discards unread bytes.
             link.read_exact(&mut [0])
         };
@@ -435,6 +698,9 @@ pub fn run() -> io::Result<()> {
         finished
     });
     #[cfg(unix)]
-    transport::cleanup(endpoint);
-    result
+    {
+        transport::cleanup(endpoint);
+        transport::cleanup(Endpoint::Output(birth));
+    }
+    Ok(())
 }

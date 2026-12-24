@@ -89,6 +89,7 @@ fn main() {
             assert_eq!(native.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL);
             // The submenu for developers: there in Developer mode only (FR-23).
             assert_eq!(icon.read_developer().unwrap(), state.rc.then(|| model::developer_items(&state)), "{state:?}");
+            assert_eq!(icon.read_order().unwrap(), model::order(&state), "{state:?}");
         }
         // Nothing was picked: showing a state is not a pick.
         assert!(picked.try_recv().is_err());

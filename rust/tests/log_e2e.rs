@@ -61,9 +61,15 @@ impl Product {
 
     /// `GET <path>` with the token in the query, as the page is opened.
     fn get(&self, path: &str) -> String {
+        self.ask(&format!("GET {path}?token={TOKEN}"))
+    }
+
+    /// `<method> <path>`, and the answer. (A server that refuses the
+    /// request may close before it has read all of it.)
+    fn ask(&self, what: &str) -> String {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        write!(stream, "GET {path}?token={TOKEN} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let _ = write!(stream, "{what} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let mut answer = String::new();
         let _ = stream.read_to_string(&mut answer);
         answer
@@ -95,6 +101,16 @@ fn the_log_says_more_in_developer_mode_and_never_the_token() {
     product.until("the submenu is there", |p| p.developer().contains("Open log\nOpen log folder\n"));
     product.get("/version");
     product.until("a request is a line", |p| p.log().contains("\tDEBUG\thttp: GET /version -> 200"));
+
+    // Who has no token cannot fill the log: not with one request, not
+    // with many.
+    for n in 0..30 {
+        product.ask(&format!("{} /nowhere/{n}", "M".repeat(50_000)));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let log = product.log();
+    assert!(log.contains(" requests without the token") && !log.contains("nowhere") && !log.contains("MMM") && log.len() < 100_000, "{log}");
+    assert!(log.contains("\tINFO\tbrowser-terminal v"), "the start is still there");
 
     // Off again: no line more.
     product.pick("channel");

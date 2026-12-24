@@ -9,26 +9,32 @@
 //! does. The level is one switch, changed while the product runs.
 //!
 //! What a line may hold: versions, addresses, paths, session ids, counts,
-//! times, the system's errors. Never what was typed or shown in a
+//! times, the system's errors, the names of tabs. Never what was typed or shown in a
 //! terminal, the text of a config, a query string or a key. (The audit log
 //! holds what was typed; it is another file.) As a second line of
 //! defence the token is taken out of every line before it is written.
 //!
 //! A thread of its own writes the lines, in the order they were said, so
 //! no caller waits for the disk. A file that has reached [`MAX_BYTES`]
-//! becomes `bt.log.1`, in the place of the one before it: the two never
-//! hold more than about twice that. A line that cannot be written is
-//! dropped: logging must not stop the product.
+//! becomes `bt.log.1`, in the place of the one before it: the two hold
+//! about twice that. A line that cannot be written is dropped, and counted:
+//! logging must not stop the product.
 
 use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// How large the file grows before it is put aside.
+/// How large the file grows before it is put aside. (Where it cannot be —
+/// a program on Windows has it open and does not let it be renamed — it
+/// grows to twice this.)
 pub const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The longest text of a line, in characters: whatever a line is made of,
+/// one of them does not push the others out of the file.
+const MAX_TEXT: usize = 2000;
 
 /// The lines that can wait for the disk. More than that are dropped, and
 /// the log says how many.
@@ -78,7 +84,7 @@ pub fn earlier_file(config_dir: &Path) -> PathBuf {
 /// A line break in the text would forge a second line: each control
 /// character becomes a space.
 fn format_line(time: &str, level: Level, text: &str) -> String {
-    let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let clean: String = text.chars().take(MAX_TEXT).map(|c| if c.is_control() { ' ' } else { c }).collect();
     format!("{time}\t{}\t{clean}\n", level.name())
 }
 
@@ -95,17 +101,26 @@ pub fn without_secret(text: &str, secret: &str) -> String {
 /// would grow past `max` is put aside first.
 fn append(config_dir: &Path, lines: &str, max: u64) -> std::io::Result<()> {
     let dir = dir(config_dir);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&dir)?;
+    // (One level only: a config directory that is gone is not made again.)
+    match builder.create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
     let path = file(config_dir);
-    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0 && meta.len() + lines.len() as u64 > max) {
-        std::fs::rename(&path, earlier_file(config_dir))?;
+    let len = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+    if len > 0 && len + lines.len() as u64 > max {
+        if let Err(e) = std::fs::rename(&path, earlier_file(config_dir)) {
+            if len + lines.len() as u64 > 2 * max {
+                return Err(e);
+            }
+        }
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -159,13 +174,16 @@ enum Job {
 /// The log of one config directory, and the thread that writes it.
 struct Log {
     tx: mpsc::SyncSender<Job>,
-    /// Lines that found the queue full, not yet said.
-    dropped: AtomicU64,
+    /// Lines that found the queue full or could not be written, not yet
+    /// said.
+    dropped: Arc<AtomicU64>,
 }
 
 impl Log {
     fn start(config_dir: PathBuf, max: u64) -> std::io::Result<Log> {
         let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let lost = dropped.clone();
         std::thread::Builder::new().name("log-writer".into()).spawn(move || {
             while let Ok(job) = rx.recv() {
                 let (mut lines, mut waiting) = (String::new(), Vec::new());
@@ -179,14 +197,16 @@ impl Log {
                     next = if lines.len() < 64 * 1024 { rx.try_recv().ok() } else { None };
                 }
                 if !lines.is_empty() {
-                    let _ = append(&config_dir, &lines, max);
+                    if append(&config_dir, &lines, max).is_err() {
+                        lost.fetch_add(lines.lines().count() as u64, Ordering::AcqRel);
+                    }
                 }
                 for done in waiting {
                     let _ = done.send(());
                 }
             }
         })?;
-        Ok(Log { tx, dropped: AtomicU64::new(0) })
+        Ok(Log { tx, dropped })
     }
 
     fn line(&self, level: Level, text: &str) {
@@ -196,7 +216,7 @@ impl Log {
     fn line_at(&self, time: &str, level: Level, text: &str) {
         let dropped = self.dropped.swap(0, Ordering::AcqRel);
         if dropped > 0 {
-            let said = format_line(time, Level::Warn, &format!("log: {dropped} lines were dropped, the disk did not keep up"));
+            let said = format_line(time, Level::Warn, &format!("log: {dropped} lines before this one could not be written"));
             if self.tx.try_send(Job::Line(said)).is_err() {
                 self.dropped.fetch_add(dropped, Ordering::AcqRel);
             }
@@ -253,6 +273,13 @@ pub fn debug_on() -> bool {
     DEBUG.load(Ordering::Acquire)
 }
 
+/// `text` as it can be shown at the most: without the token — taken out
+/// first, so that no piece of it is left at the end — and cut at `max`
+/// characters. For what somebody else chose (the path of a request).
+pub fn clipped(text: &str, max: usize) -> String {
+    without_secret(text, &SECRET.lock().unwrap_or_else(|e| e.into_inner())).chars().take(max).collect()
+}
+
 /// Put a line into the log, and nowhere else. (For a line that is printed
 /// as well: [`log_info!`], [`log_warn!`].)
 pub fn write(level: Level, text: impl Display) {
@@ -260,6 +287,11 @@ pub fn write(level: Level, text: impl Display) {
         return;
     }
     let Some(log) = LOG.get() else {
+        if level == Level::Debug {
+            // (Steps before the start of the service would only push out
+            // what is worth keeping.)
+            return;
+        }
         // (Held for the whole look: `start` empties the list and sets the
         // log under the same lock, so no line falls between the two.)
         let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,6 +348,14 @@ macro_rules! log_debug {
     };
 }
 
+/// The switch is one for the process, and unit tests share a process: a
+/// test that turns it holds this meanwhile.
+#[cfg(test)]
+pub(crate) fn switch_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +383,8 @@ mod tests {
     fn a_line_is_a_time_a_level_and_one_line_of_text() {
         assert_eq!(format_line("T", Level::Info, "listening"), "T\tINFO\tlistening\n");
         assert_eq!(format_line("T", Level::Debug, "a\r\nT\tWARN\tforged\x1b[2J"), "T\tDEBUG\ta  T WARN forged [2J\n");
+        // One line cannot fill the file.
+        assert_eq!(format_line("T", Level::Info, &"長".repeat(300_000)), format!("T\tINFO\t{}\n", "長".repeat(MAX_TEXT)));
     }
 
     #[test]
@@ -391,15 +433,32 @@ mod tests {
         log.line(Level::Info, "kept");
         log.flush();
         assert!(dir.text().ends_with("\tINFO\tkept\n") && !dir.text().contains("lost"));
+        assert!(dir.text().contains("\tWARN\tlog: 1 lines before this one could not be written\n"), "{}", dir.text());
+    }
+
+    /// A program that has the file open can keep it from being put aside
+    /// (Windows): the lines go on into the same file, up to twice its size.
+    #[test]
+    fn a_file_that_cannot_be_put_aside_is_written_on_up_to_a_limit() {
+        let dir = Dir::new();
+        // (Something that no file can be renamed over.)
+        std::fs::create_dir_all(earlier_file(&dir.0).join("in the way")).unwrap();
+        append(&dir.0, &"a".repeat(90), 100).unwrap();
+        append(&dir.0, &"b".repeat(90), 100).unwrap();
+        assert!(append(&dir.0, &"c".repeat(90), 100).is_err());
+        assert_eq!(dir.text(), "a".repeat(90) + &"b".repeat(90));
     }
 
     /// The one test of the switch and the log of the process itself (other
     /// tests may say lines too: only this one's are looked at).
     #[test]
     fn what_is_said_early_is_kept_and_debug_lines_come_only_in_developer_mode() {
+        let _switch = switch_for_tests();
         let dir = Dir::new();
         let token = "0123456789abcdef";
         let mark = uuid::Uuid::new_v4().simple().to_string();
+        set_debug(true);
+        crate::log_debug!("{mark} too early");
         write(Level::Info, format_args!("{mark} early, with {token}"));
         start(&dir.0, token);
         set_debug(false);
@@ -413,6 +472,8 @@ mod tests {
         let text = dir.text();
         let said: Vec<&str> = text.lines().filter(|line| line.contains(&mark)).map(|line| line.split_once('\t').unwrap().1).collect();
         assert_eq!(said, [format!("INFO\t{mark} early, with <redacted>"), format!("DEBUG\t{mark} step"), format!("WARN\t{mark} wrong")]);
+        // (Cut after the token is out: no piece of it is left.)
+        assert_eq!(clipped(&format!("/{token}/x"), 6), "/<reda");
         assert!(text.contains("log level: debug (Developer mode is on)") && text.contains("log level: info (Developer mode is off)"));
     }
 
