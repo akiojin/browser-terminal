@@ -238,4 +238,39 @@ fn a_shell_started_again_is_read_anew() {
         readers.shell_restarted();
         assert_eq!(readers.feed(b"\\\x07"), Read { rang: true, ..Read::default() }, "{}", open.escape_ascii());
     }
+    // A character the old shell left begun is no part of the new one's text.
+    let mut readers = Readers::default();
+    readers.feed(b"\xe6\x97");
+    readers.shell_restarted();
+    readers.feed(b"\x1b]133;B\x07x");
+    assert_eq!(readers.commands.view(0)[0].command, "x");
+    readers.feed(b"\xe6");
+    readers.shell_restarted();
+    readers.feed(b"\x97\xa5\x1b]133;B\x07y");
+    assert!(readers.begun.is_empty());
+}
+
+#[test]
+fn a_long_piece_is_read_as_its_bytes_are() {
+    // In pieces that a character, a sequence and a held OSC lie across.
+    let mut stream = b"\x1b]133;B\x07x\r\n\x1b]133;C\x07".to_vec();
+    for n in 0..PIECE {
+        stream.extend_from_slice(if n % 3 == 0 { "日".as_bytes() } else { b"\x1b[1mab" });
+        if n % 100 == 0 {
+            stream.extend_from_slice(format!("\x1b]2;{n}\x1b\\").as_bytes());
+        }
+    }
+    let bytes = fed(stream.chunks(1));
+    let whole = fed([stream.as_slice()].into_iter());
+    assert_eq!(whole.commands, bytes.commands);
+    assert_eq!(whole.titles.last(), bytes.titles.last());
+}
+
+#[test]
+fn a_character_begun_behind_another_that_was_begun_holds_nothing_up() {
+    // (Of two at the end of a piece only the last may still go on.)
+    for stream in [&b"\xe6\x97\xe6"[..], b"\xe6\xe6\xe6", b"\xf0\x9f\x9a\xc3", b"\xc3\xe6\x97\xf0\x9f\x9a"] {
+        assert_eq!(rings(&[stream, b"\x07"].concat()), 1, "{}", stream.escape_ascii());
+        assert_eq!(output(&[stream, b"a"].concat()).chars().last(), Some('a'), "{}", stream.escape_ascii());
+    }
 }

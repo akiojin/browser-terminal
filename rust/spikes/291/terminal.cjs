@@ -13,7 +13,7 @@ const fields = ('scrollbackLimit termFg termBg cols rows scrollback grid altGrid
 // Recreate page-local callbacks and caches. A ground-state boundary
 // needs no parser scratch, clipboard, bell or pending terminal response.
 const transient = ('rowVer onResponse onClipboard onImageRefused onCellSize bells csiInter state escBuf ' +
-  'csiPrefix oscBuf oscKind oscMax oscOver replayGuard').split(' ');
+  'csiPrefix oscBuf oscMax oscOver replayGuard').split(' ');
 const known = new Set([...fields,...transient]);
 const keys = {kitty:false,flags:0,stack:[],depth:0,modifyOtherKeys:0};
 const offset = n => Number.isSafeInteger(n) && n>=0;

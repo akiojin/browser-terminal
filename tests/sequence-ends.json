@@ -4,6 +4,8 @@
   {"name": "an OSC ended by ST, its ESC doubled", "text": "\u001b]0;t\u001b\u001b\\.", "row": ".", "bells": 0, "said": ["0;t"]},
   {"name": "CAN cancels an OSC", "text": "\u001b]0;t\u0018.\u0007", "row": ".", "bells": 1, "said": []},
   {"name": "SUB cancels an OSC", "text": "\u001b]0;t\u001a.\u0007", "row": ".", "bells": 1, "said": []},
+  {"name": "a \\ behind the CAN makes no ST of it", "text": "\u001b]0;t\u0018\\.", "row": "\\.", "bells": 0, "said": []},
+  {"name": "... nor does an ESC \\", "text": "\u001b]0;t\u0018\u001b\\.", "row": ".", "bells": 0, "said": []},
   {"name": "an ESC that begins something else cuts an OSC off", "text": "\u001b]0;t\u001b[1Cx\u0007", "row": " x", "bells": 1, "said": []},
   {"name": "... another OSC too", "text": "\u001b]0;t\u001b]2;u\u0007.", "row": ".", "bells": 0, "said": ["2;u"]},
   {"name": "... an APC too, though a \\ comes behind the next ESC", "text": "\u001b]0;t\u001b_u\u001b\\.", "row": ".", "bells": 0, "said": []},

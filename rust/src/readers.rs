@@ -24,6 +24,11 @@ const OSC_MAX: usize = 8192;
 /// The most fields `vte` gives of an OSC. It drops the text after them.
 const OSC_FIELDS: usize = 16;
 
+/// The most bytes `vte` is given at a time. Behind a byte that is not UTF-8
+/// it looks through all it was given for the next ESC: of much text in
+/// another encoding, given at once, the time grows with the square.
+const PIECE: usize = 1024;
+
 /// What a piece of output said. Of several, the last one.
 #[derive(Debug, Default, PartialEq)]
 pub struct Read {
@@ -82,7 +87,11 @@ impl Readers {
                 self.parser.advance(&mut Passed, &whole[at..=at]);
                 at += 1;
             } else {
-                at += self.parser.advance_until_terminated(&mut sink, &whole[at..]);
+                let mut piece = &whole[at..];
+                if piece.len() > PIECE {
+                    piece = &piece[..PIECE - begun_character(&piece[..PIECE])];
+                }
+                at += self.parser.advance_until_terminated(&mut sink, piece);
             }
         }
         self.begun.extend_from_slice(begun);

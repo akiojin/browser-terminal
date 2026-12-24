@@ -6448,6 +6448,23 @@ mod tests {
     /// The candidate did not come up: the old host takes up service again
     /// and every tab gets a shell back, under its id, with the marker.
     #[test]
+    fn what_the_old_shell_left_open_is_over_when_a_handover_is_resumed() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let _a = rig.attach_new();
+        rig.output(0, b"PS> \x1b]0;left open");
+        let ticket = rig.core.ticket();
+        let _answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        rig.emit(0, PtyEvent::Exited);
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        // Were it read on, the fresh shell's bell would end that title.
+        rig.output(1, b"new\x07");
+        assert_eq!(rig.list()[0].title, "");
+    }
+
+    #[test]
     fn resuming_after_a_handover_gives_every_tab_a_fresh_shell() {
         let p = Persisted::new();
         let mut rig = p.started();

@@ -1,4 +1,5 @@
-//! Scrollback trimming for session replay — a port of `src/scrollback.js`.
+//! Scrollback trimming for session replay — a port of `src/scrollback.js`,
+//! but for where a sequence ends: that is the page's rule (BT-009 FR-53).
 //!
 //! The server keeps the last `cap` bytes of PTY output per session and
 //! replays them verbatim when a tab reattaches. Cutting at an arbitrary byte
@@ -1323,6 +1324,9 @@ mod tests {
         // of the terminal puts everything back.
         assert_eq!(after(b"\x1b(0"), 0);
         assert!(after(b"\x1b(0lqqk\x1b(B") >= 3);
+        // (A set named by two characters: nothing is known of it.)
+        assert_eq!(after(b"\x1b(%5"), 0);
+        assert!(after(b"\x1b(%5\x1b(B") >= 3);
         assert!(after(b"\x1b[31m\x1b(0\x1bc") >= 3);
         // The same for G1 and its calling (SO): a reader that began after
         // them would draw the text of G1 as plain text, or — begun between
@@ -1761,6 +1765,15 @@ mod tests {
     #[test]
     fn doubled_esc_still_parses_the_csi() {
         assert_eq!(scrollback_cut_offset(&with_tail("\x1b\x1b[31m"), 100), 206);
+    }
+
+    #[test]
+    fn a_span_that_cuts_a_string_off_is_kept_from_its_own_esc() {
+        // (The ESC that ends what was open is the entry's.)
+        for open in ["\x1b]0;title", "\x1bPq", "\x1b(", "\x1b[3", "\x1b\x1b"] {
+            let full = b(&format!("prompt{open}\x1b[?1049h{}", "\x1b[2;2Hframe".repeat(40)));
+            assert_eq!(scrollback_cut_offset(&full, 100), "prompt".len() + open.len(), "{open:?}");
+        }
     }
 
     #[test]

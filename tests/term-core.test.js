@@ -1058,6 +1058,10 @@ function splitAfter(s, marker) { // [through marker, rest]
     eq(s4.blocks.length, 0, "scan: a cancelled sequence opens no block");
     s4.scan("\x1b]0;t\x18\x1b[?2026h");
     eq(s4.blocks.length, 1, "scan: ... and one behind a cancelled string is seen");
+    // A control character behind the ESC does not end the sequence.
+    const s6 = new SyncScan();
+    s6.scan("\x1b\x07[?2026h");
+    eq(s6.syncOpen, true, "scan: a BEL between the ESC and its [");
     // "ESC ( 0" is over at its 0: a letter behind it is text.
     const s5 = new SyncScan();
     s5.scan("\x1b(0\x1b[?2026h");

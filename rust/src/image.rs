@@ -69,7 +69,7 @@ enum State {
     Ground,
     Args,
     Data,
-    /// `ESC` inside the sequence: `\` ends it.
+    /// `ESC` (or several) inside the sequence: `\` ends it.
     Esc,
 }
 
@@ -177,7 +177,7 @@ impl Images {
             State::Esc => {
                 if byte == b'\\' {
                     self.end(out);
-                } else {
+                } else if byte != 0x1b {
                     // The ESC began something else: that is read.
                     self.give_up(0x1b, out);
                     self.take(byte, out);
@@ -452,6 +452,9 @@ mod tests {
         // An ESC that is not the end of it: the sequence it begins is read.
         assert_eq!(lifted(&mut images, b"\x1b]1337;File=inline=1:QUJD\x1b[31mred", 4), "\x1b[31mred");
         assert_eq!(lifted(&mut images, b"\x1b]1337;File=inline=1:QUJD\x1b]0;t\x07", 4), "\x1b]0;t\x07");
+        // (Of an ESC that is doubled the last one counts: BT-009 FR-53.)
+        assert_eq!(lifted(&mut images, b"\x1b]1337;File=inline=1:Q\x1b\x1b\\.", 1), "\x1b]7373;bt;image;0;data\x07.");
+        assert_eq!(lifted(&mut images, b"\x1b]1337;File=inline=1:QUJD\x1b\x1b[31mred", 1), "\x1b[31mred");
         // In the arguments: a control character, or more than they can be.
         assert_eq!(lifted(&mut images, b"\x1b]1337;File=inline=1\x07next", 4), "next");
         assert_eq!(lifted(&mut images, b"\x1b]1337;File=inline=1\nnext", 4), "\nnext");

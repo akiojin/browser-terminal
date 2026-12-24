@@ -733,6 +733,8 @@ mod tests {
         // BT-003 FR-80: the reference the server leaves for an image.
         same_in_any_pieces(b"plot: \x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\r\nnext\r\n", "plot: [image 640x480]\nnext\n");
         same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b\\b\r\n", "a[image 2x3]b\n");
+        // One that is cut off is none (BT-009 FR-53).
+        same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x18b\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b[1mc\r\n", "abc\n");
         // One that could not be shown, other OSCs, and what only looks like one: nothing.
         same_in_any_pieces(b"a\x1b]7373;bt;image;0;big\x07b\x1b]0;title\x07c\x1b]7373;bt;image;1;x;2\x07d\x1b]7373;bt;image;1;640\x07e\r\n", "abcde\n");
         // In the alternate screen nothing is text.
