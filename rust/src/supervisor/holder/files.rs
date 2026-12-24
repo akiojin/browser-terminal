@@ -5,7 +5,7 @@
 //! (FR-89): both are lifted out before.
 use super::*;
 use crate::split::{free_space, EASED_FROM, SHORT_BELOW};
-use crate::supervisor::output::{Keep, Work};
+use crate::supervisor::output::{File as Part, Keep, Work};
 use std::collections::HashMap;
 
 pub(super) const DIR: &str = "output";
@@ -19,7 +19,7 @@ const READS: u32 = 10;
 
 pub(super) struct Files {
     dir: PathBuf,
-    proofs: Mutex<HashMap<u64, [u8; 32]>>,
+    proofs: Mutex<HashMap<Part, [u8; 32]>>,
     /// What the disk does instead, or before.
     #[cfg(test)]
     fault: Mutex<Option<tests::Fault>>,
@@ -38,10 +38,10 @@ impl Files {
         let fault = self.fault.lock().unwrap().clone();
         fault.map_or(Ok(()), |fault| fault(act))
     }
-    fn path(&self, at: u64) -> PathBuf {
-        self.dir.join(format!("{at:016x}"))
+    fn path(&self, part: Part) -> PathBuf {
+        self.dir.join(format!("{:016x}-{}", part.at, part.attempt))
     }
-    fn write(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+    fn write(&self, part: Part, bytes: &[u8]) -> io::Result<()> {
         #[cfg(test)]
         self.fault("write")?;
         placement::directory(&self.dir)?;
@@ -52,18 +52,18 @@ impl Files {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options.open(self.path(at))?.write_all(bytes)?;
+        options.open(self.path(part))?.write_all(bytes)?;
         let proof = Sha256::digest(bytes).into();
-        self.proofs.lock().unwrap().insert(at, proof);
+        self.proofs.lock().unwrap().insert(part, proof);
         Ok(())
     }
     /// What was written there, or nothing. A file that is there but cannot
     /// be read for the moment is tried again.
-    pub(super) fn read(&self, at: u64) -> Option<Vec<u8>> {
-        let proof = self.proofs.lock().unwrap().get(&at).copied()?;
+    pub(super) fn read(&self, part: Part) -> Option<Vec<u8>> {
+        let proof = self.proofs.lock().unwrap().get(&part).copied()?;
         let mut tries = 1;
         let bytes = loop {
-            match self.read_once(at) {
+            match self.read_once(part) {
                 Ok(bytes) => break bytes,
                 Err(e) if e.kind() == io::ErrorKind::NotFound || tries == READS => return None,
                 Err(_) => thread::sleep(PATIENCE / READS),
@@ -72,23 +72,23 @@ impl Files {
         };
         (<[u8; 32]>::from(Sha256::digest(&bytes)) == proof).then_some(bytes)
     }
-    fn read_once(&self, at: u64) -> io::Result<Vec<u8>> {
+    fn read_once(&self, part: Part) -> io::Result<Vec<u8>> {
         #[cfg(test)]
         self.fault("read")?;
         let mut bytes = vec![];
-        File::open(self.path(at))?
+        File::open(self.path(part))?
             .take(LIMITS.part as u64 + 1)
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     }
     /// Whether it is gone.
-    fn remove(&self, at: u64) -> bool {
-        self.proofs.lock().unwrap().remove(&at);
+    fn remove(&self, part: Part) -> bool {
+        self.proofs.lock().unwrap().remove(&part);
         #[cfg(test)]
         if self.fault("remove").is_err() {
             return false;
         }
-        match fs::remove_file(self.path(at)) {
+        match fs::remove_file(self.path(part)) {
             Ok(()) => true,
             Err(e) => e.kind() == io::ErrorKind::NotFound,
         }
@@ -102,54 +102,46 @@ pub(super) fn serve(kept: Arc<Kept>) -> io::Result<()> {
         .spawn(move || {
             // Too little room on the volume, as for the histories (FR-57).
             let mut short = false;
-            // Files that something else holds open, perhaps.
-            let mut left: Vec<u64> = vec![];
-            let mut again = Instant::now();
+            // When files that could not be removed are tried again: something
+            // else holds them open, perhaps.
+            let mut again: Option<Instant> = None;
             loop {
-                if !left.is_empty() && again <= Instant::now() {
-                    left.retain(|&at| !kept.files.remove(at));
-                    again = Instant::now() + AGAIN;
-                }
                 let mut output = kept.output.lock().unwrap();
                 let work = loop {
+                    if again.is_some_and(|again| again <= Instant::now()) {
+                        output.again();
+                        again = None;
+                    }
+                    if again.is_none() && output.stuck() {
+                        again = Some(Instant::now() + AGAIN);
+                    }
                     if let Some(work) = output.work() {
-                        break Some(work);
+                        break work;
                     }
-                    if left.is_empty() {
-                        output = kept.grown.wait(output).unwrap();
-                        continue;
-                    }
-                    let rest = again.saturating_duration_since(Instant::now());
-                    if rest.is_zero() {
-                        break None;
-                    }
-                    output = kept.grown.wait_timeout(output, rest).unwrap().0;
+                    output = match again {
+                        None => kept.grown.wait(output).unwrap(),
+                        Some(again) => {
+                            let rest = again.saturating_duration_since(Instant::now());
+                            kept.grown.wait_timeout(output, rest).unwrap().0
+                        }
+                    };
                 };
                 drop(output);
                 match work {
-                    None => {}
-                    Some(Work::Remove(at)) => {
-                        if !kept.files.remove(at) {
-                            if left.is_empty() {
-                                again = Instant::now() + AGAIN;
-                            }
-                            left.push(at);
-                        }
-                        // The reader may have stopped waiting for this.
-                        kept.output.lock().unwrap().retry();
-                        kept.grown.notify_all();
+                    Work::Remove(part) => {
+                        let done = kept.files.remove(part);
+                        kept.output.lock().unwrap().cleared(part, done);
                     }
-                    Some(Work::Write(at, bytes)) => {
+                    Work::Write(part, bytes) => {
                         let least = if short { EASED_FROM } else { SHORT_BELOW };
                         let area = kept.files.dir.parent().unwrap();
                         short = free_space(area).is_some_and(|free| free < least);
-                        let done = !short && kept.files.write(at, &bytes).is_ok();
+                        let done = !short && kept.files.write(part, &bytes).is_ok();
                         drop(bytes);
-                        kept.output.lock().unwrap().wrote(at, done);
+                        kept.output.lock().unwrap().wrote(part, done);
                         kept.grown.notify_all();
                         if !done {
                             thread::sleep(AGAIN);
-                            kept.output.lock().unwrap().retry();
                         }
                     }
                 }
@@ -333,7 +325,11 @@ mod tests {
         let rig = Rig::new();
         rig.push(3000);
         rig.wait("no files", |r| r.files().len() >= 28);
-        let read = |at| rig.0.files.read(at);
+        let part = |at| {
+            let attempt = at / 100;
+            Part { at, attempt }
+        };
+        let read = |at| rig.0.files.read(part(at));
         assert_eq!(read(100), Some(vec![b'x'; 100]));
         fs::write(&rig.files()[1], [[b'x'; 99].as_slice(), b"y"].concat()).unwrap();
         assert_eq!(read(100), None);
@@ -386,6 +382,58 @@ mod tests {
         assert!(silent >= 3, "{silent}");
         assert_eq!(chunk.bytes.len(), 3000 + 7 + 6);
         assert!(chunk.loss.is_none());
+    }
+
+    /// The second audit of #381: the removal is slow only when it is tried
+    /// again.
+    #[test]
+    fn a_slow_second_removal_does_not_end_the_use_of_files() {
+        let rig = Rig::new();
+        rig.push(3000);
+        rig.wait("no files", |r| r.files().len() >= 28);
+        rig.disk(|act| match act {
+            "remove" => Err(io::Error::other("held by something else")),
+            _ => Ok(()),
+        });
+        rig.take();
+        rig.wait("not tried", |r| {
+            let output = r.0.output.lock().unwrap();
+            output.stuck() && !output.crowded()
+        });
+        thread::sleep(Duration::from_millis(200));
+        let (go, reached) = hang(&rig, "remove");
+        reached.recv_timeout(Duration::from_secs(20)).unwrap();
+        rig.push(3000);
+        assert!(rig.lost() > 0);
+        drop(go);
+        rig.take();
+        rig.wait("files stay", |r| {
+            r.files().is_empty() && !r.0.output.lock().unwrap().stalled()
+        });
+        let lost = rig.lost();
+        rig.push(3000);
+        rig.wait("no files after that", |r| r.files().len() >= 28);
+        assert_eq!((rig.take(), rig.lost()), (3000, lost));
+    }
+
+    /// The same audit: a write fails, then the removal of what it left, and
+    /// then the part is written.
+    #[test]
+    fn a_removal_that_is_tried_again_hits_no_later_file() {
+        let rig = Rig::new();
+        let (writes, removals) = (AtomicU64::new(0), AtomicU64::new(0));
+        rig.disk(move |act| match act {
+            "write" if writes.fetch_add(1, Ordering::SeqCst) == 0 => Err(io::Error::other("away")),
+            "remove" if removals.fetch_add(1, Ordering::SeqCst) == 0 => {
+                Err(io::Error::other("away"))
+            }
+            _ => Ok(()),
+        });
+        rig.push(900);
+        rig.wait("no files", |r| r.files().len() >= 7);
+        rig.wait("not tried again", |r| !r.0.output.lock().unwrap().stuck());
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!((rig.take(), rig.lost()), (900, 0));
     }
 
     #[test]

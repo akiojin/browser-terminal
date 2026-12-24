@@ -61,16 +61,31 @@ pub enum Keep {
     Paused,
 }
 
-/// What is to be done with the files, by the place where they begin.
+/// One attempt to put a part, which begins `at`, into a file. No two attempts
+/// have the same name: what a failed one left behind is in nobody's way, and
+/// when it is removed, that hits no other.
+///
+/// A file is, from the moment it is asked for until it is gone, in exactly one
+/// place: `writing`; the body of its part; or `removed`, `spared` or `stuck`,
+/// which only a removal that succeeded leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct File {
+    pub at: u64,
+    pub attempt: u64,
+}
+
+/// What is to be done with the files.
 pub enum Work {
-    Write(u64, Arc<Vec<u8>>),
-    Remove(u64),
+    /// Answered by `wrote`.
+    Write(File, Arc<Vec<u8>>),
+    /// Answered by `cleared`.
+    Remove(File),
 }
 
 pub enum Next {
     Chunk(Chunk),
     /// This file is needed first.
-    Fetch(u64),
+    Fetch(File),
     Nothing,
 }
 
@@ -83,17 +98,12 @@ struct Part {
 }
 enum Body {
     Memory(Arc<Vec<u8>>),
-    File(Option<Vec<u8>>),
+    /// And what was read back from it.
+    File(File, Option<Vec<u8>>),
 }
 impl Part {
     fn end(&self) -> u64 {
         self.at + self.len as u64
-    }
-    fn bytes(&self) -> Option<&[u8]> {
-        match &self.body {
-            Body::Memory(bytes) => Some(bytes),
-            Body::File(bytes) => bytes.as_deref(),
-        }
     }
     fn in_memory(&self) -> bool {
         matches!(self.body, Body::Memory(_))
@@ -151,11 +161,18 @@ pub struct Output {
     settled: u64,
     finished: bool,
     /// The part that is being written to its file.
-    writing: Option<u64>,
+    writing: Option<File>,
+    attempts: u64,
     /// Files whose part is gone.
-    removed: VecDeque<u64>,
+    removed: VecDeque<File>,
     /// The same, but not to be touched while saving is paused.
-    spared: Vec<u64>,
+    spared: Vec<File>,
+    /// The same, but it could not be removed.
+    stuck: VecDeque<File>,
+    /// So many of those are to be tried again now.
+    due: usize,
+    /// The last thing that was asked for was a removal.
+    clearing: bool,
     /// Files cannot be written for now.
     stalled: bool,
 }
@@ -196,16 +213,23 @@ impl Output {
             settled: 0,
             finished: false,
             writing: None,
+            attempts: 0,
             removed: VecDeque::new(),
             spared: vec![],
+            stuck: VecDeque::new(),
+            due: 0,
+            clearing: false,
             stalled: false,
         }
     }
 
     /// Never refuses: the reader of the PTY must not stop (FR-88).
     pub fn push(&mut self, read: &[u8]) {
+        let (raw, end) = (self.raw, self.end);
         self.raw += read.len() as u64;
-        let lifted = self.images.lift(read);
+        // A read can end inside an image although others ended in it: where
+        // they come one after the other, every one may.
+        let (lifted, cut) = self.images.lift_to(read);
         let mut rest = &lifted[..];
         while !rest.is_empty() {
             if self.parts.back().is_none_or(|p| p.len >= self.limits.part) {
@@ -232,8 +256,14 @@ impl Output {
             self.end += now.len() as u64;
             rest = later;
         }
+        if let Some(cut) = cut {
+            self.mark(Mark {
+                at: end + cut.out as u64,
+                raw: raw + cut.read as u64,
+                last_id: cut.last_id,
+            });
+        }
         self.fit();
-        self.mark();
     }
 
     /// Unsaved bytes of the parts that `which` names.
@@ -273,8 +303,8 @@ impl Output {
     }
 
     fn forget(&mut self, part: &Part) {
-        if !part.in_memory() {
-            self.removed.push_back(part.at);
+        if let Body::File(file, _) = part.body {
+            self.removed.push_back(file);
         }
     }
 
@@ -296,60 +326,108 @@ impl Output {
     }
 
     /// The files are not written, or not fast enough. Memory has to do
-    /// until `retry`: when the disk has answered, whatever it was doing.
+    /// until the disk has answered, whatever it was doing.
     pub fn stall(&mut self) {
         self.stalled = true;
-    }
-    pub fn retry(&mut self) {
-        self.stalled = false;
     }
     #[cfg(all(test, any(windows, target_os = "macos")))]
     pub fn stalled(&self) -> bool {
         self.stalled
     }
 
-    /// The next thing to do with the files. A `Write` is answered by `wrote`.
+    /// The next thing to do with the files, one at a time: whoever asks has
+    /// done the one before. So the disk is not busy now, and nothing that
+    /// takes long, a removal included, ends the use of files for good.
     pub fn work(&mut self) -> Option<Work> {
-        if let Some(at) = self.removed.pop_front() {
-            return Some(Work::Remove(at));
+        debug_assert!(self.writing.is_none());
+        self.stalled = false;
+        // In turns: removals that take long must not keep the writes waiting
+        // until memory is full.
+        let none = self.removed.is_empty() && self.due == 0;
+        if self.clearing || none {
+            self.clearing = false;
+            if let Some(write) = self.write() {
+                return Some(write);
+            }
         }
+        let file = match self.removed.pop_front() {
+            Some(file) => file,
+            None if self.due > 0 => {
+                self.due -= 1;
+                self.stuck.pop_front()?
+            }
+            None => return None,
+        };
+        self.clearing = true;
+        Some(Work::Remove(file))
+    }
+
+    fn write(&mut self) -> Option<Work> {
         // Not before it is worth it: a host that keeps up needs none.
-        if self.keep != Keep::Disk
-            || self.stalled
-            || self.writing.is_some()
-            || self.unsaved(Part::in_memory) <= self.limits.memory / 8
-        {
+        if self.keep != Keep::Disk || self.unsaved(Part::in_memory) <= self.limits.memory / 8 {
             return None;
+        }
+        // What cannot be removed takes room on the disk too. Without any left,
+        // memory has to do.
+        if !self.stuck.is_empty() {
+            let written = self.parts.iter().filter(|p| !p.in_memory());
+            let written: usize = written.map(|p| p.len).sum();
+            let stuck = self.stuck.len() * self.limits.part;
+            if written + stuck + self.limits.part > self.limits.disk {
+                self.stalled = true;
+                return None;
+            }
         }
         let last = self.parts.len() - 1;
         let part = self.parts.iter().take(last).find(|p| p.in_memory())?;
         let Body::Memory(bytes) = &part.body else {
             return None;
         };
-        self.writing = Some(part.at);
-        Some(Work::Write(part.at, bytes.clone()))
+        let file = File {
+            at: part.at,
+            attempt: self.attempts,
+        };
+        self.attempts += 1;
+        self.writing = Some(file);
+        Some(Work::Write(file, bytes.clone()))
     }
 
-    pub fn wrote(&mut self, at: u64, done: bool) {
+    /// After a failure the reader does not wait for the next attempt.
+    pub fn wrote(&mut self, file: File, done: bool) {
         self.writing = None;
         self.stalled = !done;
         // It may have been saved or given up meanwhile, or files are not
         // wanted any more. What a failed attempt left behind is not needed
         // either.
-        match self.parts.iter_mut().find(|p| p.at == at) {
-            Some(part) if done && self.keep == Keep::Disk => part.body = Body::File(None),
-            _ => self.removed.push_back(at),
+        match self.parts.iter_mut().find(|p| p.at == file.at) {
+            Some(part) if done && self.keep == Keep::Disk => part.body = Body::File(file, None),
+            _ => self.removed.push_back(file),
         }
+    }
+
+    pub fn cleared(&mut self, file: File, done: bool) {
+        if !done {
+            self.stuck.push_back(file);
+        }
+    }
+    /// Some files could not be removed.
+    pub fn stuck(&self) -> bool {
+        !self.stuck.is_empty()
+    }
+    /// It is time to try those again.
+    pub fn again(&mut self) {
+        self.due = self.stuck.len();
     }
 
     /// The answer to `Fetch`: what `Write` said, or nothing if the file does
     /// not have that any more. Then it is lost.
-    pub fn fetched(&mut self, at: u64, bytes: Option<Vec<u8>>) {
-        let Some(i) = self.parts.iter().position(|p| p.at == at && !p.in_memory()) else {
+    pub fn fetched(&mut self, file: File, bytes: Option<Vec<u8>>) {
+        let here = |p: &Part| matches!(p.body, Body::File(f, _) if f == file);
+        let Some(i) = self.parts.iter().position(here) else {
             return;
         };
         match bytes.filter(|bytes| bytes.len() == self.parts[i].len) {
-            Some(bytes) => self.parts[i].body = Body::File(Some(bytes)),
+            Some(bytes) => self.parts[i].body = Body::File(file, Some(bytes)),
             None => {
                 self.give_up(i);
                 if self.keep == Keep::Paused {
@@ -363,7 +441,11 @@ impl Output {
     /// shell of a tab is started again, so its last bytes can be given.
     pub fn finish(&mut self) {
         self.images.restart();
-        self.mark();
+        self.mark(Mark {
+            at: self.end,
+            raw: self.raw,
+            last_id: self.images.last_id(),
+        });
         self.finished = true;
     }
 
@@ -372,22 +454,14 @@ impl Output {
         self.finished && self.marks.back().is_none_or(|m| m.raw <= self.cursor.raw)
     }
 
-    fn mark(&mut self) {
-        let Some(last_id) = self.images.boundary() else {
-            return;
-        };
-        let at = self.end;
+    fn mark(&mut self, mark: Mark) {
         let n = self.marks.len();
-        if self.marks.back().is_some_and(|m| m.at == at)
-            || (n >= 2 && at - self.marks[n - 2].at < self.limits.spacing)
+        if self.marks.back().is_some_and(|m| m.at == mark.at)
+            || (n >= 2 && mark.at - self.marks[n - 2].at < self.limits.spacing)
         {
             self.marks.pop_back();
         }
-        self.marks.push_back(Mark {
-            at,
-            raw: self.raw,
-            last_id,
-        });
+        self.marks.push_back(mark);
     }
 
     /// `broken`: what follows `at` directly cannot be used.
@@ -475,8 +549,10 @@ impl Output {
         for part in &self.parts {
             let (a, b) = (from.max(part.at), to.at.min(part.end()));
             if a < b {
-                let Some(there) = part.bytes() else {
-                    return Next::Fetch(part.at);
+                let there = match &part.body {
+                    Body::File(file, None) => return Next::Fetch(*file),
+                    Body::File(_, Some(bytes)) => bytes,
+                    Body::Memory(bytes) => &**bytes,
                 };
                 bytes.extend(&there[(a - part.at) as usize..(b - part.at) as usize]);
             }
@@ -511,7 +587,7 @@ impl Output {
     fn drop_given(&mut self) {
         let at = self.cursor_at;
         for part in self.parts.iter_mut().take_while(|p| p.end() <= at) {
-            if let Body::File(bytes) = &mut part.body {
+            if let Body::File(_, bytes) = &mut part.body {
                 *bytes = None;
             }
         }
@@ -549,7 +625,7 @@ impl Output {
         self.cursor_at = self.given[i].at;
         self.cursor = point;
         for part in &mut self.parts {
-            if let Body::File(bytes) = &mut part.body {
+            if let Body::File(_, bytes) = &mut part.body {
                 *bytes = None;
             }
         }

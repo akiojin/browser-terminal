@@ -289,22 +289,26 @@ fn after_a_loss_the_output_goes_on_at_a_whole_character_or_sequence() {
 fn an_unfinished_sequence_holds_back_the_chunk_but_not_the_reader() {
     let mut o = output(100);
     o.push(b"text\x1b]52;c;");
-    assert!(next(&mut o, CHUNK).is_none());
-    o.push(&[b'A'; 300]);
-    let n = o.notice().unwrap();
-    assert_eq!((n.from, n.resume), (0, None));
-    assert!(next(&mut o, CHUNK).is_none());
-    o.push(b"\x07ok");
+    // What came before it does not wait for its end.
     let mut host = Host::new();
     host.drain(&mut o, CHUNK);
-    assert_eq!(host.history, b"ok");
+    assert_eq!(host.history, b"text");
+    o.push(&[b'A'; 300]);
+    let n = o.notice().unwrap();
+    assert_eq!((n.from, n.resume), (4, None));
+    assert!(next(&mut o, CHUNK).is_none());
+    o.push(b"\x07ok");
+    host.drain(&mut o, CHUNK);
+    assert_eq!(host.history, b"textok");
     // The seat ended inside an image: its last words are given, and what
     // was no image is not.
     o.push(b"bye\x1b]1337;File=inline=1:AAAA");
-    assert!(next(&mut o, CHUNK).is_none());
+    host.drain(&mut o, CHUNK);
+    assert_eq!(host.history, b"textokbye");
+    assert_ne!(host.record.raw, o.raw);
     o.finish();
     host.drain(&mut o, CHUNK);
-    assert_eq!(host.history, b"okbye");
+    assert_eq!(host.history, b"textokbye");
     assert_eq!(host.record.raw, o.raw);
 }
 
@@ -498,7 +502,7 @@ fn random_failures_never_lose_or_repeat_a_byte_silently() {
 
 /// The files, and a thread that serves them, as far as `Output` can tell.
 struct Disk {
-    files: std::collections::HashMap<u64, Arc<Vec<u8>>>,
+    files: std::collections::HashMap<File, Arc<Vec<u8>>>,
     writes: usize,
     fails: bool,
 }
@@ -510,6 +514,10 @@ impl Disk {
             fails: false,
         }
     }
+    /// The file of the part that begins there.
+    fn at(&self, at: u64) -> Option<File> {
+        self.files.keys().find(|f| f.at == at).copied()
+    }
     fn serve(&mut self, o: &mut Output) {
         while let Some(work) = o.work() {
             match work {
@@ -519,9 +527,13 @@ impl Disk {
                         self.writes += 1;
                     }
                     o.wrote(at, !self.fails);
+                    if self.fails {
+                        break; // (the thread rests)
+                    }
                 }
                 Work::Remove(at) => {
                     self.files.remove(&at);
+                    o.cleared(at, true);
                 }
             }
         }
@@ -588,7 +600,7 @@ fn what_memory_has_no_room_for_waits_in_files_and_goes_when_it_is_saved() {
     o.push(b"x");
     disk.serve(&mut o);
     assert_eq!((o.kept(), o.lost()), (4901, 100));
-    assert!(!disk.files.contains_key(&5000));
+    assert!(disk.at(5000).is_none());
 }
 
 #[test]
@@ -631,7 +643,6 @@ fn a_disk_that_fails_costs_only_what_memory_cannot_hold() {
     assert!(host.history.ends_with(&text(3000, 1000)));
     // The disk is back.
     disk.fails = false;
-    o.retry();
     disk.serve(&mut o);
     assert!(o.unsaved(Part::in_memory) <= SMALL.memory / 8 + SMALL.part);
 }
@@ -644,7 +655,7 @@ fn a_file_that_is_not_what_was_written_is_lost_and_nothing_else() {
         o.push(&text(i * 100, 100));
         disk.serve(&mut o);
     }
-    disk.files.remove(&500);
+    disk.files.remove(&disk.at(500).unwrap());
     let mut host = Host::new();
     let mut losses = vec![];
     while let Some(chunk) = disk.next(&mut o, CHUNK) {
@@ -721,7 +732,7 @@ fn a_control_string_with_a_hole_in_it_is_lost_as_a_whole() {
         disk.serve(&mut o);
     }
     o.push(b"after");
-    disk.files.remove(&600);
+    disk.files.remove(&disk.at(600).unwrap());
     let mut host = Host::new();
     while let Some(chunk) = disk.next(&mut o, CHUNK) {
         host.save(&chunk);
@@ -760,7 +771,6 @@ fn random_failures_of_the_disk_are_all_accounted_for() {
                 }
                 5 => {
                     disk.fails = random(3) == 0;
-                    o.retry();
                     disk.serve(&mut o);
                 }
                 6 if random(4) == 0 => {
@@ -828,10 +838,218 @@ fn a_change_of_persistence_catches_what_is_under_way() {
         disk.serve(&mut o);
     }
     o.keep(Keep::Paused);
-    o.fetched(500, None);
+    let wrong = disk.at(500).unwrap();
+    o.fetched(wrong, None);
     disk.serve(&mut o);
-    assert!(disk.files.contains_key(&500));
+    assert!(disk.at(500).is_some());
     o.keep(Keep::Disk);
     disk.serve(&mut o);
-    assert!(!disk.files.contains_key(&500));
+    assert!(disk.at(500).is_none());
+}
+
+/// Strings and images one directly after the other, so that no read ends
+/// between two of them, and a host that takes everything: nothing waits for
+/// a pause, and nothing is lost.
+#[test]
+fn strings_without_a_pause_reach_a_host_that_keeps_up() {
+    let sixel = [b"\x1b[H\x1bPq".as_slice(), &[b'~'; 20_000], b"\x1b\\"].concat();
+    let image = osc();
+    // One string that memory alone could not hold.
+    let long = [b"\x1bPq".as_slice(), &vec![b'~'; 12 << 20], b"\x1b\\"].concat();
+    for (one, times, most_allowed) in [
+        (sixel, 200, 30_000),
+        (image, 3000, 64),
+        (long, 1, (1 << 20) + 9000),
+    ] {
+        let mut o = Output::new(BIRTH, AFTER, LIMITS, Keep::Memory);
+        let mut lift = Images::numbered_after(AFTER);
+        let (mut host, mut expected) = (Host::new(), vec![]);
+        let mut most = 0;
+        // (Reads of a length that no end of a string fits.)
+        for piece in one
+            .iter()
+            .copied()
+            .cycle()
+            .take(one.len() * times)
+            .collect::<Vec<_>>()
+            .chunks(8191)
+        {
+            o.push(piece);
+            expected.extend(lift.lift(piece));
+            while let Next::Chunk(chunk) = o.next(CHUNK) {
+                host.save(&chunk);
+                assert!(o.saved(chunk.after.raw, chunk.after.out));
+            }
+            most = most.max(expected.len() - host.history.len());
+        }
+        assert_eq!((o.lost(), host.lost), (0, 0));
+        assert!(host.history == expected);
+        assert!(most < most_allowed, "{most} bytes waited");
+    }
+}
+
+/// What the thread of the files, the reader, a host and a change of `Keep` do
+/// comes in every order: a write or a removal is under way for a while, ends
+/// well or not, and a failed write leaves something behind or nothing.
+#[test]
+fn the_files_are_accounted_for_in_every_order() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let known = |o: &Output| {
+        let body = |p: &Part| match p.body {
+            Body::File(file, _) => Some(file),
+            Body::Memory(_) => None,
+        };
+        let parts: Vec<_> = o.parts.iter().filter_map(body).collect();
+        let waiting = o.removed.iter().chain(&o.spared).chain(&o.stuck);
+        let all = waiting.chain(&o.writing).chain(&parts).copied();
+        (parts.clone(), all.collect::<Vec<_>>())
+    };
+    for round in 0..400 {
+        let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+        let (mut disk, mut host) = (Disk::new(), Host::new());
+        let (mut written, mut busy) = (0, None);
+        for _ in 0..200 {
+            match random(12) {
+                0..=3 => {
+                    let n = random(300) as usize;
+                    // (The reader waited as long as it does.)
+                    if o.crowded() {
+                        o.stall();
+                    }
+                    o.push(&text(written, n));
+                    written += n;
+                }
+                4..=6 => match busy.take() {
+                    None => busy = o.work(),
+                    Some(Work::Write(file, bytes)) => {
+                        let done = random(4) != 0;
+                        if done || random(2) == 0 {
+                            assert!(disk.files.insert(file, bytes).is_none());
+                        }
+                        o.wrote(file, done);
+                    }
+                    Some(Work::Remove(file)) => {
+                        let done = random(3) != 0;
+                        if done {
+                            disk.files.remove(&file);
+                        }
+                        o.cleared(file, done);
+                    }
+                },
+                7 => o.again(),
+                8 if random(3) == 0 => {
+                    o.keep([Keep::Disk, Keep::Memory, Keep::Paused][random(3) as usize]);
+                }
+                9 => host.attach(&mut o),
+                10 | 11 => {
+                    if let Some(chunk) = disk.next(&mut o, 1 + random(900) as usize) {
+                        host.save(&chunk);
+                        if random(2) == 0 {
+                            assert!(o.saved(chunk.after.raw, chunk.after.out));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let (parts, mut all) = known(&o);
+            if let Some(Work::Remove(file)) = &busy {
+                all.push(*file);
+            }
+            let once: std::collections::HashSet<_> = all.iter().collect();
+            assert_eq!(
+                once.len(),
+                all.len(),
+                "round {round}: one file in two places"
+            );
+            assert!(
+                parts.iter().all(|f| disk.files.contains_key(f)),
+                "round {round}: gone"
+            );
+            assert!(
+                disk.files.keys().all(|f| once.contains(f)),
+                "round {round}: forgotten"
+            );
+        }
+        // The disk is well, and used again.
+        match busy.take() {
+            Some(Work::Write(file, _)) => o.wrote(file, false),
+            Some(Work::Remove(file)) => o.cleared(file, false),
+            None => {}
+        }
+        o.keep(Keep::Disk);
+        o.again();
+        disk.serve(&mut o);
+        let lost = o.lost();
+        for i in 0..20 {
+            o.push(&text(written + i * 100, 100));
+            disk.serve(&mut o);
+        }
+        written += 2000;
+        assert!(o.unsaved(Part::in_memory) <= SMALL.memory / 8 + SMALL.part);
+        while let Some(chunk) = disk.next(&mut o, CHUNK) {
+            host.save(&chunk);
+        }
+        assert!(host.history.ends_with(&text(written - 2000, 2000)));
+        assert_eq!(host.lost as usize + host.history.len(), written);
+        assert_eq!((o.lost(), host.lost), (o.lost().max(lost), o.lost()));
+        assert!(o.saved(host.record.raw, host.record.out));
+        disk.serve(&mut o);
+        assert!(disk.files.is_empty(), "round {round}: files stay");
+    }
+}
+
+/// Files that cannot be removed count: the disk is not filled up with them.
+#[test]
+fn files_that_stay_take_no_more_than_their_share_of_the_disk() {
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    let (mut disk, mut host, mut n) = (Disk::new(), Host::new(), 0);
+    let mut round = |o: &mut Output, disk: &mut Disk, sticks: bool| {
+        for _ in 0..8 {
+            assert!(!o.crowded());
+            o.push(&text(n, 100));
+            n += 100;
+            for _ in 0..4 {
+                match o.work() {
+                    Some(Work::Write(file, bytes)) => {
+                        disk.files.insert(file, bytes);
+                        o.wrote(file, true);
+                    }
+                    Some(Work::Remove(file)) => {
+                        if !sticks {
+                            disk.files.remove(&file);
+                        }
+                        o.cleared(file, !sticks);
+                    }
+                    None => {}
+                }
+            }
+        }
+        while let Some(chunk) = disk.next(o, CHUNK) {
+            host.save(&chunk);
+            assert!(o.saved(chunk.after.raw, chunk.after.out));
+        }
+        o.again();
+        assert_eq!(host.lost, 0);
+        disk.files.values().map(|b| b.len()).sum::<usize>()
+    };
+    let most = (0..50).map(|_| round(&mut o, &mut disk, true)).max();
+    let most = most.unwrap();
+    assert!(
+        (SMALL.disk - 2 * SMALL.part..=SMALL.disk).contains(&most),
+        "{most}"
+    );
+    for _ in 0..50 {
+        round(&mut o, &mut disk, false);
+    }
+    while let Some(Work::Remove(file)) = o.work() {
+        disk.files.remove(&file);
+        o.cleared(file, true);
+    }
+    assert!(!o.stuck() && disk.files.is_empty());
 }
