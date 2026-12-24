@@ -48,7 +48,12 @@ async function stop() {
 }
 
 test.beforeAll(async () => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-e2e-tabfind-"));
+  // (The filter looks in the directory too: a digit in its random name would
+  // match the number that a test looks for.)
+  do {
+    if (tmp) fs.rmdirSync(tmp);
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bt-e2e-tabfind-"));
+  } while (/\d/.test(path.basename(tmp).replace("bt-e2e-tabfind-", "")));
   const bytes = path.join(tmp, "bytes.js");
   fs.writeFileSync(bytes, `
 if (process.stdin.setRawMode) process.stdin.setRawMode(true);

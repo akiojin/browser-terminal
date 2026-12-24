@@ -31,6 +31,9 @@ jobs:
       - run: npm ci
       - run: npx playwright test --shard=${{ matrix.shard }}/3
       - run: npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=20
+        if: always()
+      - run: npx playwright test tests/e2e/tab-search.spec.js --repeat-each=5
+        if: always()
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
