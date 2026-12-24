@@ -7980,7 +7980,7 @@ function connect() {
         } else if (msg.type === "renewed") {
           // It gets another shell now, on somebody's word: that one is gone
           // back to, when this connection has been closed for it.
-          if (seat && seat.id === sessionId && seat.shown) seat.any = true;
+          if (seat && seat.id === sessionId && seat.shown) { seat.any = true; seat.after = sessionListSeq; }
         } else if (msg.type === "not_saved") {
           // The new tab works, and the store does not have it yet (BT-003 FR-91).
           tabNote("This new tab could not be saved yet. It works, and the server goes on trying. Until then it may not come back after a crash.");
@@ -10642,7 +10642,8 @@ async function refreshSessions() {
     // What the user asked for on the way back holds until the hello.)
     if (cur && ws && seat && seat.id === cur.id) {
       if (cur.restarting) seat.any = true;
-      else if (seat.any && seatState !== "lost") { seat.run = cur.run; seat.assignment = cur.assignment; seat.kept = cur.kept === true; seat.any = false; }
+      // (A list that was asked for before the word of a new shell may not know it.)
+      else if (seat.any && seatState !== "lost" && seq > (seat.after || 0)) { seat.run = cur.run; seat.assignment = cur.assignment; seat.kept = cur.kept === true; seat.any = false; }
     }
     seatPolled(sessionList, gen);
     return true;

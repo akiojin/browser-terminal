@@ -135,7 +135,9 @@ async function open(options = {}) {
       if (server.status !== 200) return answer(server.status, server.updating ? { updating: true } : {});
       if (url.startsWith("/past-sessions")) return answer(200, { sessions: server.past });
       server.lists++;
-      return answer(200, server.tabs, server.held ? { "x-bt-restore-pending": "1" } : {});
+      const said = answer(200, page.late ? structuredClone(server.tabs) : server.tabs, server.held ? { "x-bt-restore-pending": "1" } : {});
+      if (page.late) await page.late; // (as it was when it was asked for)
+      return said;
     },
     async refreshPast() { try { const r = await page.fetchWithin("/past-sessions"); if (!r.ok) return false; page.pastList = (await r.json()).sessions; return true; } catch { return false; } },
     showScreen() { page.load = null; },
@@ -416,6 +418,26 @@ async function open(options = {}) {
     t.server.cut(); t.server.resumable = null;
     await t.wait(1000);
     eq(t.connected(), "aaaa0001", "a tab that is kept no more: gone back to after the next break");
+  }
+  {
+    // …nor do the words of a list that was asked for before.
+    const t = await open();
+    const tab = t.server.tabs[0];
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    let arrive;
+    t.page.late = new Promise((r) => { arrive = r; });
+    const old = t.api.refreshSessions();
+    await t.wait(10);
+    t.page.late = null;
+    tab.run = "run-a2"; tab.kept = false;
+    t.sockets.find((s) => s.tab === "aaaa0001" && s.readyState === 1).say({ type: "renewed" });
+    arrive(); await old;
+    await t.api.refreshSessions();
+    tab.run = "run-a3";
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq(t.connected(), "aaaa0001", "a tab that is kept no more: a list from before that word is not believed");
   }
   {
     // Another tab picked after typing: the note is not about that one.
