@@ -600,6 +600,22 @@ fn a_holder_alone_that_cannot_write_its_end_down_goes_once_it_can() {
     jammed("quit:recorded");
 }
 
+/// Killed while it clears a terminal away that is over: the next start does
+/// the rest, and gives the tab a shell at once.
+#[test]
+fn a_host_that_is_killed_while_it_clears_away_holds_up_no_tab() {
+    let mut product = Product::new("clear:half");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    product.pick("quit");
+    product.ended();
+    assert!(tab.over() && product.area().join(&tab.id).exists(), "{:?}", product.files());
+    let heard = product.next_start();
+    assert!(!heard.contains("deferred"), "{heard}");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
 /// The holder does not answer, and is killed after the host has gone: nobody
 /// can say any more what it still had. What is seen is that nothing of it runs.
 #[cfg(unix)]

@@ -104,6 +104,8 @@ pub struct Aside {
     how: Save,
     /// Those that were lost, also when nothing is there any more to see it by.
     lost: Vec<Target>,
+    /// Those whose holder was there at the last look.
+    held: BTreeSet<Uuid>,
 }
 
 impl Aside {
@@ -130,6 +132,7 @@ impl Aside {
             covered: BTreeSet::new(),
             how: Save::Failed,
             lost: vec![],
+            held: BTreeSet::new(),
         })
     }
 
@@ -232,7 +235,9 @@ impl Aside {
 
     /// One that was lost since the look, and was cleared away with that.
     fn see_lost(&mut self, seats: &[Held]) -> io::Result<()> {
-        for seat in seats.iter().filter(|s| !s.ended && !s.target.holder.is_running()) {
+        let had = |s: &&Held| self.held.contains(&s.target.birth);
+        let gone: Vec<_> = seats.iter().filter(had).filter(|s| !s.target.holder.is_running()).collect();
+        for seat in gone {
             let over = self.controller()?.is_over(&seat.target);
             if over.is_ok() && !self.lost.contains(&seat.target) {
                 self.lost.push(seat.target.clone());
@@ -280,6 +285,8 @@ impl Holders for Aside {
         let mut known = self.asked()?;
         known.extend(self.lost.iter().cloned());
         let there = self.controller()?.there(&known)?;
+        let held = there.iter().filter(|(_, life)| !matches!(life, Life::Over(_)));
+        self.held = held.map(|(target, _)| target.birth).collect();
         for (target, life) in &there {
             if *life == Life::Over(Over::Seen) && !self.lost.contains(target) {
                 self.lost.push(target.clone());

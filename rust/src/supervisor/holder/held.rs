@@ -99,8 +99,13 @@ impl Controller<'_> {
         Ok(there)
     }
 
-    /// [`Controller::over`], and nothing is cleared away.
+    /// [`Controller::over`], and nothing is cleared away but what was being
+    /// cleared away already: that had a confirmed end.
     pub fn is_over(&self, target: &Target) -> io::Result<Over> {
+        let birth = target.birth.to_string();
+        if placement::resume(&self.install, self.area, &target.seat, Some(&birth))?.is_some() {
+            return Ok(Over::Said);
+        }
         match self.life(target)? {
             Life::Over(over) => Ok(over),
             _ => Err(io::Error::other("its holder answers")),

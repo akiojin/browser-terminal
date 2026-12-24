@@ -412,6 +412,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
             remove_released(&entry, fs::remove_file)?;
         }
     }
+    crate::update::build::die_at("clear:half");
     // The holder is gone, and with it whatever these were kept for.
     let output = dir.join(super::files::DIR);
     if output.try_exists()? {
