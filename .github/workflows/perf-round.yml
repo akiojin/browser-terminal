@@ -36,8 +36,11 @@ jobs:
         with:
           node-version: 22
       - name: the last formal release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(git tag --list 'v*' --sort=-v:refname | grep -v -- - | head -1)
+          # (What is published, not only tagged.)
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           echo "comparing with $tag"
           git worktree add --detach ../released "$tag"
       - name: build both

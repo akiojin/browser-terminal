@@ -99,14 +99,21 @@ async function load(mode, seconds) {
 
 // --- the processes ----------------------------------------------------------
 // The holders of the sessions, where there are any: each session's directory
-// says which process was started for it.
+// says which process was started for it. Only what is not there is "none":
+// a holder that cannot be read would be missing from the sum unseen.
 function holders(dir) {
+  const absent = (e) => { if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e; };
   const area = path.join(dir, "pty-supervisor");
   let seats = [];
-  try { seats = fs.readdirSync(area); } catch (e) { return []; /* none */ }
+  try { seats = fs.readdirSync(area); } catch (e) { absent(e); return []; }
   return seats.map((seat) => {
     if (fs.existsSync(path.join(area, seat, "finished"))) return null;
-    try { return JSON.parse(fs.readFileSync(path.join(area, seat, "result"), "utf8")).started.pid; } catch (e) { return null; }
+    let text;
+    try { text = fs.readFileSync(path.join(area, seat, "result"), "utf8"); } catch (e) { absent(e); return null; }
+    let pid = null;
+    try { pid = JSON.parse(text).started.pid; } catch (e) { /* said below */ }
+    if (!Number.isInteger(pid)) throw new Error(`which process holds the session ${seat} cannot be read`);
+    return pid;
   }).filter(Boolean);
 }
 
@@ -165,7 +172,8 @@ async function sample(process_, ws, seconds) {
   for (let i = 1; i <= seconds; i++) {
     const got = ws.received;
     await sleep(Math.max(0, start + i * 1000 - performance.now()));
-    const now = performance.now(), is = await process_.read();
+    // (The time is taken after the read, as the first one was.)
+    const is = await process_.read(), now = performance.now();
     const s = (now - at) / 1000;
     const core = 100 * (is.cpu - was.cpu) / s;
     out.push({ seconds: s, core, cpu: core / cores, ws: is.ws / MIB, private: is.private === null ? null : is.private / MIB, received: ws.received - got });
@@ -217,7 +225,7 @@ function installed(file) {
 
 async function round(opt) {
   const server = opt.live ? installed(opt.config) : await ownServer(opt.server);
-  let ws = null, id = null, proc = null;
+  let ws = null, id = null, proc = null, lost = false;
   const headers = { Authorization: `Bearer ${server.token}` };
   const api = async (where, method = "GET") => {
     const res = await fetch(`http://127.0.0.1:${server.port}${where}`, { method, headers });
@@ -249,7 +257,6 @@ async function round(opt) {
       if (marks) said = marks[marks.length - 1].slice(5);
       tail = tail.slice(-11);
     };
-    let lost = false;
     ws.onclose = () => { lost = true; };
     const until = async (what, ready, seconds) => {
       for (const end = Date.now() + seconds * 1000; !ready();) {
@@ -285,7 +292,16 @@ async function round(opt) {
     return report;
   } finally {
     if (proc) proc.close();
-    if (id) await api(`/sessions/${id}`, "DELETE").catch((e) => opt.live && console.error(`the session of this round is still open: ${e.message}`));
+    // (Stopped before the server has said which session is this round's: it
+    // is made all the same, so its name is waited for.)
+    for (const end = Date.now() + 5000; opt.live && ws && !id && !lost && Date.now() < end;) await pause(50);
+    let left = ws && !id ? "it is not known which" : null;
+    for (let i = 0; id && i < 5; i++) {
+      if (i) await pause(2000);
+      left = await api(`/sessions/${id}`, "DELETE").then(() => null, (e) => (/: 404$/.test(e.message) ? null : e.message));
+      if (!left || !opt.live) break;
+    }
+    if (left && opt.live) { console.error(`the session of this round may still be open, close its tab: ${left}`); process.exitCode = 1; }
     if (ws) ws.close();
     await server.close();
   }
