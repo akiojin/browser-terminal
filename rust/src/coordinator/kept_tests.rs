@@ -1162,3 +1162,171 @@ fn what_was_lost_while_no_page_was_there_is_said_later() {
     };
     assert_eq!((said(&mut rig), said(&mut rig)), (1, 0));
 }
+
+/// BT-003 FR-91, AC-79: a new tab, by each of the ways there are.
+#[test]
+fn a_new_tab_is_answered_when_it_is_in_the_store() {
+    let ask = |rig: &mut Rig, way: &str, past: &str| {
+        let (client, mut sent) = client_channel();
+        let (page, made, again) = (oneshot::channel(), oneshot::channel(), oneshot::channel());
+        rig.core.handle(match way {
+            "page" => Command::Attach {
+                target: AttachTarget::New {
+                    name: None,
+                    profile: None,
+                    cwd_of: None,
+                    group: None,
+                },
+                client,
+                reply: page.0,
+            },
+            "api" => Command::Create {
+                name: None,
+                subtitle: None,
+                profile: None,
+                cwd_of: None,
+                group: None,
+                reply: made.0,
+            },
+            _ => Command::Act {
+                id: past.into(),
+                key: None,
+                action: Action::Reopen { api: true },
+                reply: again.0,
+            },
+        });
+        let (mut page, mut made, mut again) = (page.1, made.1, again.1);
+        // The answer, if there is one: the tab, and whether it is saved.
+        move || -> Option<(String, bool)> {
+            let info = |info: SessionInfo| (info.id, info.saved.is_none());
+            if let Ok(done) = made.try_recv() {
+                return done.ok().map(info);
+            }
+            if let Ok(Ok(Outcome::Info(done))) = again.try_recv() {
+                return Some(info(done));
+            }
+            let mut said = vec![];
+            while let Some(message) = sent.try_recv() {
+                said.push(message);
+            }
+            let Ok(done) = page.try_recv() else {
+                assert!(said.is_empty(), "{said:?}");
+                return None;
+            };
+            let not = |m: &Outbound| matches!(m, Outbound::Text(t) if t.contains("not_saved"));
+            Some((done.unwrap().session, !said.iter().any(not)))
+        }
+    };
+    let events = |rig: &mut Rig| {
+        while let Ok(command) = rig.rx.try_recv() {
+            rig.core.handle(command);
+        }
+    };
+    for way in ["page", "api", "reopen"] {
+        for fails in [false, true] {
+            let p = Persisted::new();
+            let mut rig = started(&p);
+            let past = rig.attach_new().session();
+            writes(&mut rig, 0, b"before");
+            rig.emit(0, PtyEvent::Exited);
+            save(&mut rig, &p);
+            let saves = rig.core.save_count;
+            let mut new = p.index().into_os_string();
+            new.push(".tmp");
+            let new = PathBuf::from(new);
+            if fails {
+                std::fs::create_dir_all(new.join("taken")).unwrap();
+            }
+            let release = p.hold_writes();
+            let mut answer = ask(&mut rig, way, &past);
+            events(&mut rig);
+            assert_eq!(answer(), None, "{way}");
+            // The others go on meanwhile.
+            assert_eq!(rig.list().len(), 1);
+            drop(release);
+            p.disk.flush();
+            // Killed right here, the tab comes back.
+            let stored = store::read_store(&p.store()).plan.sessions.len();
+            events(&mut rig);
+            let (id, saved) = answer().unwrap();
+            assert_eq!((saved, stored), (!fails, usize::from(!fails)), "{way}");
+            assert_eq!(rig.core.save_count, saves + 1, "{way}");
+            assert_eq!(rig.list()[0].id, id);
+            assert!(rig.core.persist_due().is_some() || !fails);
+        }
+    }
+}
+
+/// FR-91: a store that does not answer does not keep the tab from anybody.
+#[test]
+fn a_new_tab_does_not_wait_for_ever_or_after_its_end() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let new = |rig: &mut Rig| {
+        let (client, sent) = client_channel();
+        let (reply, answer) = oneshot::channel();
+        let target = AttachTarget::New {
+            name: None,
+            profile: None,
+            cwd_of: None,
+            group: None,
+        };
+        rig.core.handle(Command::Attach {
+            target,
+            client,
+            reply,
+        });
+        (sent, answer)
+    };
+    let text = |sent: &mut ClientRx| {
+        let mut all = String::new();
+        while let Some(message) = sent.try_recv() {
+            all += &format!("{message:?}\n");
+        }
+        all
+    };
+    let held = p.hold_writes();
+    let (mut sent, mut answer) = new(&mut rig);
+    rig.core.opened_overdue();
+    assert!(answer.try_recv().is_err());
+    let due = rig.core.opened_due().unwrap();
+    assert!(due > Instant::now() && due < Instant::now() + Duration::from_secs(6));
+    rig.core.waiting[0].overdue();
+    rig.core.opened_overdue();
+    assert!(answer.try_recv().unwrap().is_some());
+    assert!(text(&mut sent).contains("not_saved"));
+    assert_eq!(rig.core.opened_due(), None);
+    // Its program ends at once: the page still sees what it said.
+    let (mut sent, mut answer) = new(&mut rig);
+    writes(&mut rig, 1, b"only this");
+    rig.emit(1, PtyEvent::Exited);
+    assert!(answer.try_recv().unwrap().is_some());
+    let said = text(&mut sent);
+    assert!(said.contains("replay_bytes") && said.contains("closed"));
+    // bt stops.
+    let (mut sent, mut answer) = new(&mut rig);
+    drop(held);
+    rig.core.shutdown();
+    assert!(answer.try_recv().unwrap().is_some());
+    assert!(text(&mut sent).contains("replay_bytes"));
+    assert_eq!(rig.core.opened_due(), None);
+}
+
+/// Without a holder nothing is waited for: as ever.
+#[test]
+fn a_new_tab_without_a_holder_is_answered_at_once() {
+    let p = Persisted::new();
+    let mut rig = p.started();
+    let _held = p.hold_writes();
+    let (reply, mut answer) = oneshot::channel();
+    rig.core.handle(Command::Create {
+        name: None,
+        subtitle: None,
+        profile: None,
+        cwd_of: None,
+        group: None,
+        reply,
+    });
+    assert_eq!(answer.try_recv().unwrap().unwrap().saved, None);
+    assert_eq!(rig.core.save_count, 1);
+}

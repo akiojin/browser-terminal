@@ -7723,6 +7723,9 @@ function connect() {
           refreshSessions();
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
+        } else if (msg.type === "not_saved") {
+          // The new tab works, and the store does not have it yet (BT-003 FR-91).
+          tabNote("This new tab could not be saved yet. It works, and the server goes on trying. Until then it may not come back after a crash.");
         } else if (msg.type === "history_lost") {
           noteHistoryLost(msg);
         } else if (msg.type === "update-notice") {

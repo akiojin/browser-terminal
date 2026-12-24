@@ -620,6 +620,7 @@ mod tests {
             created_at: "T".into(),
             alive: true,
             held: None,
+            saved: None,
             cwd: cwd.into(),
             unseen: false,
             bell: false,

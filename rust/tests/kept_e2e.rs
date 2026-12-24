@@ -449,6 +449,33 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
     assert!(!shown.contains("session restored"), "{shown}");
 }
 
+/// A tab whose opening was answered is there after a crash at that very
+/// moment (BT-003 AC-79).
+#[test]
+fn a_tab_that_was_just_opened_is_there_after_a_crash() {
+    let mut product = Product::new(true);
+    let mut ids = vec![];
+    for page in [false, true, false] {
+        if page {
+            let shown = Page::open(&product, "new");
+            product.wait("no hello", || shown.shown().contains("replay_bytes"));
+        } else {
+            ids.push(product.made());
+        }
+        product.lose_the_host();
+        product.start();
+        let all = product.json("GET", "/sessions", "");
+        let all = all.as_array().unwrap();
+        for id in &ids {
+            assert!(all.iter().any(|tab| tab["id"] == **id), "{id}: {all:?}");
+        }
+        if page {
+            assert_eq!(all.len(), ids.len() + 1);
+            ids = all.iter().map(|t| t["id"].as_str().unwrap().into()).collect();
+        }
+    }
+}
+
 /// What ended while no host was there is over, with its last output.
 #[test]
 fn a_program_that_ended_meanwhile_leaves_a_past_session() {

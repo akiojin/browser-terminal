@@ -51,6 +51,7 @@ pub mod group_close;
 mod profile_actions;
 mod restart;
 mod recovery;
+mod created;
 mod kept;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -390,6 +391,10 @@ pub struct SessionInfo {
     /// (BT-003 FR-86).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Only in the answer to who opened the tab: `false`, it is not in the
+    /// store yet (BT-003 FR-91).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<bool>,
     pub cwd: String,
     /// There was output since the tab was last looked at, while nobody
     /// was looking (BT-003 FR-68).
@@ -724,6 +729,7 @@ pub enum Command {
     /// what was lost in front of it.
     KeptOutput { id: String, generation: uuid::Uuid, data: Waiting, end: Box<Point>, loss: Option<Loss> },
     PtyExited { id: String, generation: uuid::Uuid },
+    Opened { id: String, saved: bool },
     PtyNotStarted { id: String, generation: uuid::Uuid, why: String },
     /// A client's connection broke and its place is kept, or it is back.
     Viewing { session: String, client: u64, viewing: bool },
@@ -1013,6 +1019,7 @@ impl Session {
             created_at: self.created_at.clone(),
             alive: self.alive,
             held: self.held.clone(),
+            saved: None,
             cwd: self.cwd.clone(),
             unseen: self.unseen,
             bell: self.bell,
@@ -1205,6 +1212,10 @@ pub struct Core {
     /// PTYs that a holder keeps, of tabs that are gone: the next save takes
     /// them along.
     over: Vec<split::Link>,
+    /// A tab is being made: whether a save was asked for meanwhile.
+    opening: Option<bool>,
+    /// New tabs whose first save is under way.
+    waiting: Vec<created::Waiting>,
     /// When the delayed save is due, while one is pending.
     persist_due: Option<Instant>,
     /// The store was unusable and could not be preserved: nothing is
@@ -1260,6 +1271,8 @@ impl Core {
             id_source: Box::new(random_session_id),
             restore_executed: false,
             over: Vec::new(),
+            opening: None,
+            waiting: Vec::new(),
             persist_due: None,
             saves_blocked: false,
             #[cfg(test)]
@@ -1506,21 +1519,30 @@ impl Core {
     /// here, in order with every other state change; writing it is the
     /// disk thread's work.
     fn persist_now(&mut self) {
+        match &mut self.opening {
+            Some(asked) => *asked = true,
+            None => drop(self.persist(None)),
+        }
+    }
+
+    /// [`Core::persist_now`]; `tell`: a tab, and who hears whether it is on
+    /// disk after this. `false`: nothing is saved now.
+    fn persist(&mut self, tell: Option<(String, created::Saved)>) -> bool {
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if crate::supervisor::save_probe::defer() {
-            return;
+            return false;
         }
         if !self.restore_executed || self.saves_blocked || !self.guard.accepts_work() {
             // (During a handover the final save is the last one: what it
             // holds is what was confirmed, and what the next version
             // reads — BT-004 FR-11.)
-            return;
+            return false;
         }
         // Retention is evaluated when the store is saved (BT-003 FR-27).
         self.expire_past(chrono::Utc::now());
         self.prune_deleted_profiles();
         if self.cfg.store.is_none() {
-            return;
+            return false;
         }
         #[cfg(test)]
         { self.save_count += 1; }
@@ -1529,7 +1551,7 @@ impl Core {
         // server's `sessionRecords` asks the same way).
         self.refresh_cwds();
         let (snapshot, copy_ms) = stages::timed(|| self.snapshot());
-        let Some(target) = &self.cfg.store else { return };
+        let Some(target) = &self.cfg.store else { return false };
         if let Some(copy_ms) = copy_ms {
             // (In the coordinator's thread: nothing else moves meanwhile.)
             stages::line(
@@ -1542,7 +1564,11 @@ impl Core {
                 ],
             );
         }
-        target.save(snapshot);
+        match tell {
+            Some((tab, done)) => target.save_and_report(snapshot, Some(tab), done),
+            None => target.save(snapshot),
+        }
+        true
     }
 
     /// What a save writes: every open tab with what the store does not
@@ -2132,7 +2158,9 @@ impl Core {
         })
     }
 
-    fn attach(&mut self, target: AttachTarget, client: ClientTx) -> Option<Attached> {
+    /// The tab that a page asks for, or a new one: its place. `None`: the page
+    /// was told why not.
+    fn for_page(&mut self, target: AttachTarget, client: &ClientTx) -> Option<usize> {
         let error = |code: &str, message: &str| {
             let _ = client.send(Outbound::Text(json(&ErrorMsg { kind: "error", code, message })));
             let _ = client.send(Outbound::Close);
@@ -2143,7 +2171,7 @@ impl Core {
             error("updating", UPDATING_REFUSAL);
             return None;
         }
-        let index = match target {
+        Some(match target {
             AttachTarget::New { name, profile, cwd_of, group } => match self.create_session(NewSession { name, profile, cwd_of, group, ..Default::default() }) {
                 Ok(index) => index,
                 Err(message) => {
@@ -2160,7 +2188,11 @@ impl Core {
                     return None;
                 }
             },
-        };
+        })
+    }
+
+    fn attach(&mut self, target: AttachTarget, client: ClientTx) -> Option<Attached> {
+        let index = self.for_page(target, &client)?;
         self.next_client += 1;
         let client_id = self.next_client;
         let machine = self.cfg.machine.clone();
@@ -2402,6 +2434,7 @@ impl Core {
     // Update membership before a save or an early return (including a
     // discarded untouched tab). Other pages refresh through tabs_moved.
     fn remove_tab(&mut self, index: usize) -> Session {
+        self.opened_goes(index);
         let mut layout = self.layout();
         let mut session = self.sessions.remove(index);
         self.release(session.kept.take());
@@ -2846,6 +2879,7 @@ impl Core {
     /// would replace it with an empty list). The caller must let the disk
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
+        self.opened_end();
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if let Some(target) = &self.cfg.store {
             crate::supervisor::save_probe::begin(&target.disk);
@@ -3296,9 +3330,17 @@ impl Core {
     /// Handle one command. Returns `false` once the actor should stop.
     pub fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
-            Command::Attach { target, client, reply } => {
+            Command::Attach { target: target @ AttachTarget::Existing(_), client, reply } => {
                 let _ = reply.send(self.attach(target, client));
             }
+            Command::Attach { target, client, reply } => match self.opening(|core| core.for_page(target, &client).ok_or(())) {
+                Ok(index) => {
+                    let id = self.sessions[index].id.clone();
+                    self.opened(&id, created::Asked::Page(client, reply));
+                }
+                Err(()) => drop(reply.send(None)),
+            },
+            Command::Opened { id, saved } => self.opened_saved(&id, saved),
             Command::Detach { session, client } => {
                 if let Some(s) = self.session_mut(&session) {
                     s.clients.retain(|(id, _)| *id != client);
@@ -3330,6 +3372,12 @@ impl Core {
             }
             Command::List { reply } => {
                 let _ = reply.send(self.list());
+            }
+            Command::Act { id, key, action: action @ Action::Reopen { .. }, reply } => {
+                match self.opening(|core| core.act(&id, key.as_deref(), action)) {
+                    Ok(Outcome::Info(info)) => self.opened(&info.id, created::Asked::Reopen(reply)),
+                    other => drop(reply.send(other)),
+                }
             }
             Command::Act { id, key, action, reply } => {
                 let _ = reply.send(self.act(&id, key.as_deref(), action));
@@ -3368,7 +3416,10 @@ impl Core {
                 let _ = reply.send(self.execute_startup_restore(reading));
             }
             Command::Create { name, subtitle, profile, cwd_of, group, reply } => {
-                let _ = reply.send(self.create_in(name, subtitle, profile, cwd_of, group));
+                match self.opening(|core| core.create_in(name, subtitle, profile, cwd_of, group)) {
+                    Ok(info) => self.opened(&info.id, created::Asked::Api(reply)),
+                    Err(e) => drop(reply.send(Err(e))),
+                }
             }
             Command::Image { session, image, reply } => {
                 let Some(session) = self.sessions.iter().find(|s| s.id == session) else {
@@ -3477,10 +3528,15 @@ impl Coordinator {
             loop {
                 // Commands, and the delayed save when one is pending.
                 let due = core.persist_due().map(tokio::time::Instant::from_std);
+                let overdue = core.opened_due().map(tokio::time::Instant::from_std);
                 let cmd = tokio::select! {
                     cmd = rx.recv() => cmd,
                     _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
                         core.persist_timer_fired();
+                        continue;
+                    }
+                    _ = async { tokio::time::sleep_until(overdue.unwrap()).await }, if overdue.is_some() => {
+                        core.opened_overdue();
                         continue;
                     }
                 };
