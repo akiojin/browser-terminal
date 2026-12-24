@@ -403,6 +403,21 @@ async function open(options = {}) {
     eq([t.connected(), t.api.why], [null, "other"], "a kept tab: not one that nobody spoke of");
   }
   {
+    // The same without a new connection: nothing could keep the tab, and it has
+    // got a shell that ends with the server.
+    const t = await open();
+    const tab = t.server.tabs[0];
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    tab.run = "run-a2"; tab.kept = false;
+    t.sockets.find((s) => s.tab === "aaaa0001" && s.readyState === 1).say({ type: "renewed" });
+    await t.wait(6000);
+    tab.run = "run-a3";
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq(t.connected(), "aaaa0001", "a tab that is kept no more: gone back to after the next break");
+  }
+  {
     // Another tab picked after typing: the note is not about that one.
     const t = await open();
     t.server.refuse = true; t.server.cut(); t.server.resumable = null;

@@ -10642,7 +10642,7 @@ async function refreshSessions() {
     // What the user asked for on the way back holds until the hello.)
     if (cur && ws && seat && seat.id === cur.id) {
       if (cur.restarting) seat.any = true;
-      else if (seat.any && seatState !== "lost") { seat.run = cur.run; seat.assignment = cur.assignment; seat.any = false; }
+      else if (seat.any && seatState !== "lost") { seat.run = cur.run; seat.assignment = cur.assignment; seat.kept = cur.kept === true; seat.any = false; }
     }
     seatPolled(sessionList, gen);
     return true;
