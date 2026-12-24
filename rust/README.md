@@ -237,7 +237,7 @@ body before the normal checks, so malformed JSON returns 400 and JSON
 | `DELETE /api/groups/:id` | Delete an empty group. A nonempty group returns 409 with `code: confirmation_required` and `count`. |
 | `POST /api/groups/:id/move` | Move before `before_group` (group ID) or `before` (tab ID), or to the end with `null`. Returns the session list. |
 | `POST /api/groups/:id/ungroup` | Move members to the default group in order and dissolve the group. No tab closes. |
-| `PATCH /api/sessions/:id` | Edit `name`, `subtitle`, `pinned` or `color`. Returns the updated session. |
+| `PATCH /api/sessions/:id` | Edit `name`, `subtitle`, `pinned` or `color`. A field left out stays as it is, and `null` clears `name`, `subtitle` or `color`. A body with none of the four is refused with 400. Returns the updated session. |
 | `POST /api/sessions/:id/move` | Move before tab `before` or to the end. Set `group` to an ID or `null` for default. Omit it to follow the placement. |
 | `POST /api/sessions/:id/close` | Close a single tab under the conditions below. |
 | `GET /api/past-sessions` | Retention period and records, newest closed first. |

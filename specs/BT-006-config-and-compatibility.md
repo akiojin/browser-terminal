@@ -1,8 +1,10 @@
 # BT-006 設定と互換
 
-- 版: 28
+- 版: 29
 - 状態: 確定
-- 版 28 の出典: Issue #134（停止の契機を監査ログに残す。FR-9、AC-35）
+- 版 29 の出典: Issue #134（停止の契機を監査ログに残す。FR-9、AC-35）
+- 版 28 の出典: Issue #292（`PATCH /api/sessions/:id` は、編集できる項目を 1 つも含まない本文を断る。
+  FR-11 項目 23）。
 - 版 27 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
   [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 版 26 の出典: [Issue #229 の設計合意](https://github.com/akiojin/browser-terminal/issues/229#issuecomment-7801438938)
@@ -136,7 +138,7 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
     （トレイの「Copy token」と同じ実装）。ほかの OS では、できない旨を言って 1。
 - FR-9: 監査ログの形式を現行と互換に保つ。テキストフレームは記録し、バイナリは
   記録しない（現行仕様）。
-  - 版 28（Issue #134）：サーバーを止めるときは、シェルを終える前に、止める契機を
+  - 版 29（Issue #134）：サーバーを止めるときは、シェルを終える前に、止める契機を
     `session=server`、`via=server` の 1 行 `server stopping: <契機>` として記録する。
     契機は、受けたシグナル（`SIGINT`・`SIGTERM`・`SIGHUP`。Windows は Ctrl+C、
     Ctrl+Break、窓を閉じる操作、ログオフ、シャットダウン）、トレイの Quit と
@@ -481,7 +483,7 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
 | `DELETE /api/groups/:id` | 追加 | 空のグループを削除し、`{"ok":true}` を返す |
 | `POST /api/groups/:id/move` | 追加 | `before_group`（グループ id）または従来の `before`（タブ id）で移動し、移動後のセッション一覧を返す |
 | `POST /api/groups/:id/ungroup` | 追加 | 本文なし。席を閉じずに既定へ移して解体し、`{"ok":true}` を返す |
-| `PATCH /api/sessions/:id` | 追加 | `name`、`subtitle`、`pinned`、`color` を編集し、更新後の `SessionInfo` を返す |
+| `PATCH /api/sessions/:id` | 追加 | `name`、`subtitle`、`pinned`、`color` を編集し、更新後の `SessionInfo` を返す。どれも無い本文は下記のとおり 400 |
 | `POST /api/sessions/:id/move` | 追加 | `before` と `group` でタブを移動し、移動後のセッション一覧を返す |
 | `POST /api/sessions/:id/close` | 追加 | 下記の条件で 1 席を閉じ、`{"ok":true}` を返す |
 | `GET /api/past-sessions` | 追加 | `{retention_days, sessions}`。閉じた時刻の新しい順（BT-003 FR-30） |
@@ -518,6 +520,11 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
 項目 7・8・22 と BT-003 FR-83〜FR-84 を適用する。移動先の指定が古く、
 直前に置く相手が消えていれば 409。対象のタブやグループが無ければ 404。
 タブ移動の `group` を省けば配置に従い、`null` なら既定のグループを指す。
+`PATCH /api/sessions/:id` は、`name`・`subtitle`・`pinned`・`color` のどれも無い本文
+（`{}`、項目名の書き間違いだけの本文）を 400 とし、何も変えない（版 28、#292）。
+項目 18 の「どちらも無い本文は名前の変更」は UI の `PATCH /sessions/:id` だけに残す。
+表示名を消すには `{"name": null}` を送る。知らない項目は、4 つのどれかと一緒に
+あるときは、これまでどおり読み飛ばす。
 API の操作を人によるタブの選択として記録しない。覚えているタブが閉じたときや
 別のグループへ移ったときは、そのグループの `last_active` を消す。
 
