@@ -527,6 +527,9 @@ async fn while_stopped(resident: &mut Resident) -> bool {
     let measuring = tray.keep_measured(None);
     tokio::pin!(measuring);
     loop {
+        if restart::asked_to_end() {
+            return false;
+        }
         let pick = tokio::select! {
             _ = &mut interrupt => return false,
             never = &mut measuring => match never {},

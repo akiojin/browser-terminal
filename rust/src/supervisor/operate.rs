@@ -137,17 +137,21 @@ fn report(found: &[Found], name: impl Fn(&str) -> Option<String>, now: SystemTim
     (lines, if sure { 0 } else { EXIT_UNSURE })
 }
 
-/// What the store says of the seat's lock. The holder has no record of it,
-/// so where the store cannot say it, nobody can (BT-010 FR-18).
+/// The lock of a seat without a server: what the store says of it, and what
+/// the server had noted beside its terminal. Where the two do not name the
+/// same, or one cannot be read, it is locked, and nobody has a key for it
+/// here (BT-010 FR-18).
+#[derive(Debug)]
 enum Known {
     Open,
     Locked(Lock),
     Unknown(&'static str),
 }
 
-fn lock_of(cfg: &Config, area: &Path, seat: &str) -> Known {
+/// `None`: it is not among the saved sessions.
+fn stored_lock(cfg: &Config, area: &Path, seat: &str) -> Result<Option<Option<Lock>>, &'static str> {
     if !cfg.persist_sessions {
-        return Known::Unknown("sessions are not saved here, so its lock was known only to the server that is gone");
+        return Ok(None);
     }
     let reading = store::read_store(&store::store_path(area));
     // The generation before it may be from before the lock.
@@ -155,14 +159,27 @@ fn lock_of(cfg: &Config, area: &Path, seat: &str) -> Known {
     // that file is newer: such a version knows nothing of kept sessions.
     let older = reading.source == store::Source::Backup || reading.layout == store::Layout::One || reading.split_set_aside;
     if reading.failure.is_some() || older {
-        return Known::Unknown("the saved sessions cannot be read as they were last saved");
+        return Err("the saved sessions cannot be read as they were last saved");
     }
     let open = reading.plan.sessions.into_iter().filter(|s| s.id == seat).map(|s| s.lock);
     let past = reading.plan.past.into_iter().filter(|s| s.id == seat).map(|s| s.lock);
-    match open.chain(past).next() {
-        Some(None) => Known::Open,
-        Some(Some(lock)) => Known::Locked(lock),
-        None => Known::Unknown("it is not among the saved sessions"),
+    Ok(open.chain(past).next())
+}
+
+fn lock_of(cfg: &Config, area: &Path, seat: &str) -> Known {
+    let stored = match stored_lock(cfg, area, seat) {
+        Ok(stored) => stored,
+        Err(why) => return Known::Unknown(why),
+    };
+    let Ok(kept) = absent::kept_lock(area, seat) else {
+        return Known::Unknown("the lock that was noted beside its terminal cannot be read");
+    };
+    match (kept, stored) {
+        (None, None) => Known::Unknown("it is not among the saved sessions"),
+        (None | Some(None), Some(None)) | (Some(None), None) => Known::Open,
+        (None, Some(Some(lock))) => Known::Locked(lock),
+        (Some(Some(kept)), Some(Some(stored))) if kept.agrees(&stored) => Known::Locked(kept),
+        _ => Known::Unknown("the saved session and the note beside its terminal do not name the same lock"),
     }
 }
 
@@ -430,6 +447,15 @@ fn end_all(cfg: &Config, area: &Path, writer: &Writer, found: &[Found]) -> Answe
 /// for a restart: its successor ends them, and does not serve (BT-005
 /// FR-20). It was asked for there, so nothing is asked here.
 pub(super) fn quit_after(cfg: &Config, area: &Path) -> Answer {
+    let answer = quit_unasked(cfg, area);
+    if answer.1 != 0 {
+        // Nobody reads what this process prints.
+        record(cfg, area, "server", &format!("quit during a restart: {}", answer.0.join(" ")));
+    }
+    answer
+}
+
+fn quit_unasked(cfg: &Config, area: &Path) -> Answer {
     let writer = Writer::default();
     let deadline = Instant::now() + Duration::from_secs(20);
     // The one before it is gone, its locks perhaps a moment later.
@@ -446,6 +472,9 @@ pub(super) fn quit_after(cfg: &Config, area: &Path) -> Answer {
     let found: Vec<_> = found.into_iter().filter(|f| !matches!(f.state, State::Released | State::Foreign)).collect();
     if found.is_empty() {
         return (vec![NONE.into()], 0);
+    }
+    if found.iter().any(|f| f.state == State::Elsewhere) {
+        return failed(format!("{NOT_YOURS}. Nothing was ended"));
     }
     record(cfg, area, "server", &format!("quit during a restart: asked for, {} sessions", found.len()));
     end_all(cfg, area, &writer, &found)
@@ -560,7 +589,24 @@ mod tests {
         std::fs::remove_file(&store).unwrap();
         std::fs::write(&index, "{").unwrap();
         assert!(matches!(known(&cfg), Known::Unknown(_)), "unreadable");
+        // BT-010 FR-18: the note beside the terminal has to name the same.
+        let seat = area.join("pty-supervisor/a1000001");
+        std::fs::create_dir_all(&seat).unwrap();
+        let note = |lock: Option<&Lock>| std::fs::write(seat.join("lock"), serde_json::to_vec(&lock).unwrap()).unwrap();
+        write(&index, Some(&lock), false);
+        note(Some(&lock));
+        assert!(matches!(known(&cfg), Known::Locked(_)));
+        note(Some(&Lock::issue("me".into()).0));
+        assert!(matches!(known(&cfg), Known::Unknown(_)), "another key");
+        note(None);
+        assert!(matches!(known(&cfg), Known::Unknown(_)), "unlocked, or not yet saved");
         write(&index, None, false);
+        assert!(matches!(known(&cfg), Known::Open));
+        note(Some(&lock));
+        assert!(matches!(known(&cfg), Known::Unknown(_)), "locked since it was saved");
+        std::fs::write(seat.join("lock"), "{").unwrap();
+        assert!(matches!(known(&cfg), Known::Unknown(_)), "unreadable note");
+        std::fs::remove_dir_all(area.join("pty-supervisor")).unwrap();
         cfg.persist_sessions = false;
         assert!(matches!(known(&cfg), Known::Unknown(_)), "not saved");
         std::fs::remove_dir_all(&area).unwrap();

@@ -587,17 +587,19 @@ fn a_silent_peer_does_not_keep_the_writer_out() {
     area.call(id, "stop", &first.birth);
 }
 
+#[path = "support/terminal.rs"]
+mod terminal;
+
 /// BT-006 FR-30, AC-33: seen and ended without a host.
 mod operator {
-    use super::*;
+    use super::{terminal::on_a_terminal, *};
     use browser_terminal::{
-        pty::{self, PtyEvent, PtyOp, PtyWorker, SpawnSpec},
         session_lock::Lock,
         store,
         supervisor::Writer,
         update::lock,
     };
-    use std::{collections::BTreeMap, path::Path, sync::mpsc, time::Instant};
+    use std::{collections::BTreeMap, path::Path};
 
     const SEAT: &str = "a1000001";
     const TOKEN: &str = "test-token-12345678901234567890";
@@ -682,49 +684,7 @@ mod operator {
         all.extend(args.iter().map(|a| a.to_string()));
         all.extend(["--config".into(), area.0.join("config.toml").to_str().unwrap().into()]);
         let program = layout::product_path(&area.install(), Slot::A);
-        on_a_terminal(area, program.to_str().unwrap(), all, prompt, Some(answer))
-    }
-
-    /// `None`: it is asked, and not answered.
-    fn on_a_terminal(area: &Area, program: &str, args: Vec<String>, prompt: &str, answer: Option<&str>) -> String {
-        let (tx, rx) = mpsc::channel();
-        let spec = SpawnSpec {
-            program: program.into(),
-            args,
-            cwd: area.0.clone(),
-            env: vec![],
-            unset: vec!["BROWSER_TERMINAL_SESSION".into()],
-            cols: 200,
-            rows: 24,
-        };
-        let sink: pty::EventSink = Box::new(move |event| drop(tx.send(event)));
-        let terminal = PtyWorker::start(pty::native_backend().spawn(&spec, sink).unwrap());
-        let (mut shown, mut asked) = (String::new(), false);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(PtyEvent::Output(bytes)) => shown += &String::from_utf8_lossy(&bytes),
-                Ok(PtyEvent::Exited) => break,
-                Ok(_) => {}
-                Err(e) => {
-                    terminal.end();
-                    panic!("{e}: {shown}");
-                }
-            }
-            // The console of Windows asks its terminal where the cursor is.
-            if shown.contains("\x1b[6n") {
-                shown = shown.replace("\x1b[6n", "");
-                terminal.send(PtyOp::Write(b"\x1b[1;1R".to_vec()));
-            }
-            if !asked && shown.contains(prompt) {
-                asked = true;
-                if let Some(answer) = answer {
-                    terminal.send(PtyOp::Write(format!("{answer}\r").into_bytes()));
-                }
-            }
-        }
-        assert!(asked, "{shown}");
-        shown
+        on_a_terminal(&area.0, program.to_str().unwrap(), all, prompt, Some(answer))
     }
 
     fn files(dir: &Path, all: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -801,15 +761,15 @@ mod operator {
         let (area, first) = kept(Some(locked));
         let (all, code) = supervisor(&area, &["stop", SEAT]);
         assert!(code == 1 && all.contains("no operation key was given on a terminal"), "{all}");
-        let shown = typed(&area, &["stop", SEAT], "(not shown): ", &wrong);
+        let shown = typed(&area, &["stop", SEAT], "(not shown):", &wrong);
         assert!(shown.contains("not its operation key") && !shown.contains(&wrong), "{shown}");
-        let shown = typed(&area, &["stop", SEAT], "(not shown): ", "\x03");
+        let shown = typed(&area, &["stop", SEAT], "(not shown):", "\x03");
         assert!(shown.contains("no operation key was given"), "{shown}");
         assert!(first.shell.is_running());
         let log = audit(&area);
         assert_eq!(log.matches("lock denied supervisor stop").count(), 1, "{log}");
 
-        let shown = typed(&area, &["stop", SEAT], "(not shown): ", &key);
+        let shown = typed(&area, &["stop", SEAT], "(not shown):", &key);
         assert!(shown.contains("has ended") && shown.contains("locked by agent-7") && !shown.contains(&key), "{shown}");
         assert!(!first.shell.is_running());
         let mut all = BTreeMap::new();
@@ -871,13 +831,13 @@ mod operator {
 
         let (all, code) = supervisor(&area, &["quit"]);
         assert!(code == 1 && all.contains("confirmed on a terminal"), "{all}");
-        let shown = typed(&area, &["quit"], "Type QUIT to confirm: ", "yes");
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "yes");
         assert!(shown.contains("2 will be ended") && shown.contains("nothing was ended"), "{shown}");
         let own = command(&area, &["quit"]).env("BROWSER_TERMINAL_SESSION", "b2000002").output().unwrap();
         assert!(!own.status.success() && String::from_utf8_lossy(&own.stderr).contains("inside one of those sessions"));
         assert!(all_run() && !area.0.join("pty-supervisor/quit").exists());
 
-        let shown = typed(&area, &["quit"], "Type QUIT to confirm: ", "QUIT");
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
         assert!(shown.contains("ended: 2") && !shown.contains(&key), "{shown}");
         for one in [&first, &second] {
             assert!(!one.shell.is_running() && !one.holder.is_running());
@@ -902,7 +862,7 @@ mod operator {
         let (all, code) = supervisor(&area, &["quit"]);
         assert!(code == 1 && all.contains("kept by a version") && all.contains("nothing was ended"), "{all}");
         let second = area.call("b2000002", "start", "");
-        let shown = typed(&area, &["quit"], "Type QUIT to confirm: ", "QUIT");
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
         assert!(shown.contains("1 will be ended") && shown.contains("1 cannot be told to end from here"), "{shown}");
         assert!(shown.contains("ended: 1") && shown.contains("NOT confirmed to have ended: a1000001"), "{shown}");
         assert!(!second.holder.is_running() && first.holder.is_running() && first.shell.is_running());
@@ -934,7 +894,7 @@ mod operator {
             "sh -c '(sleep 2; kill $$) & exec \"{}\" supervisor stop {SEAT} --config config.toml'; stty -a; echo over",
             product.display()
         );
-        let shown = on_a_terminal(&area, "/bin/sh", vec!["-c".into(), script], "(not shown): ", None);
+        let shown = on_a_terminal(&area.0, "/bin/sh", vec!["-c".into(), script], "(not shown):", None);
         assert!(shown.contains("no operation key was given") && shown.contains("over"), "{shown}");
         for mode in ["echo", "icanon", "isig"] {
             assert!(shown.split_whitespace().any(|word| word == mode), "{mode}: {shown}");

@@ -88,6 +88,7 @@ fn find(area: &Path, only: Option<&str>) -> io::Result<Option<Vec<Found>>> {
         released.retain(|seat| seat == only);
     }
     names.sort();
+    released.sort();
     let (tx, rx) = mpsc::channel();
     let deadline = Instant::now() + LOOK;
     let mut found = Vec::new();
@@ -290,6 +291,16 @@ pub struct Quit {
     pub open: Vec<String>,
     /// Whether the request was on disk. If not, nobody goes on with it.
     pub recorded: io::Result<()>,
+}
+
+/// The lock of its tab as the host noted it beside the seat (BT-010 FR-18).
+/// `None`: none was.
+pub fn kept_lock(area: &Path, seat: &str) -> io::Result<Option<Option<crate::session_lock::Lock>>> {
+    match load(&seat_dir(area, seat)?.join(left::LOCK)) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// End the program of exactly this birth. The holder stays: it has the last

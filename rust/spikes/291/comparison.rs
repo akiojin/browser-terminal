@@ -1480,6 +1480,14 @@ fn product_holder_explicit_restart_replaces_only_the_host() {
     fs::write(&lab.world.config, config.replace(&lab.world.token, "another-token-0123456789abcdef")).unwrap();
     let (said, code) = restart_command(&lab);
     assert!(code == 1 && said.contains("does not accept the token"), "{said}");
+    // A successor that could not serve says why, and this host goes on.
+    fs::write(&lab.world.config, "port = 'none'").unwrap();
+    assert_eq!(lab.world.post("/restart", json!({})).status, 202);
+    wait_for("the reason", Duration::from_secs(60), || {
+        let reply = lab.world.request("GET", "/restart", None).ok();
+        reply.and_then(|r| r.json()).is_some_and(|v| v["error"].as_str().is_some_and(|why| why.contains("the successor cannot take over: the config")))
+    });
+    assert_eq!(lab.world.wait_serving(OLD), pid);
     fs::write(&lab.world.config, config).unwrap();
 
     let (said, code) = restart_command(&lab);

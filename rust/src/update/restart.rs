@@ -314,11 +314,11 @@ fn ask(cfg: &Config, patience: Duration) -> Result<Answer, String> {
             held = None;
         } else if held.get_or_insert_with(Instant::now).elapsed() > HELD {
             let what = if now == before { "NOT restarted: the server is still the same" } else { "The server was replaced, but the new one holds its restore" };
-            return Ok((vec![format!("{what} (PID {now}). Nothing asked the kept sessions to end; `supervisor list` shows them")], super::cli::EXIT_FAILED));
+            return Ok((vec![format!("{what} (PID {now}). The restart ends no kept session; `supervisor list` shows them")], super::cli::EXIT_FAILED));
         }
     }
-    let kept = "Nothing asked the kept sessions to end; `supervisor list` shows them";
-    Err(format!("no server serves in its place yet. {kept}. If none does, start the server"))
+    // Somebody can have asked for the end of all meanwhile: then this is it.
+    Err("no server serves in its place yet. The restart itself ends no kept session, but a quit in the meantime does; `supervisor list` shows what is there. If no server comes, start it".into())
 }
 
 /// `restart` as the first argument: answer it and exit.
