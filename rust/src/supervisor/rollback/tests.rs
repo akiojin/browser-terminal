@@ -32,6 +32,8 @@ struct Lab {
     area: PathBuf,
     holders: Processes,
     seats: Vec<Held>,
+    /// What becomes of any save after the first.
+    late_save: Option<Save>,
     at_save: Option<Box<dyn FnOnce(&mut Vec<Held>)>>,
     /// What happens between the question and the second look.
     meanwhile: Option<Box<dyn FnOnce(&mut Vec<Held>)>>,
@@ -53,7 +55,7 @@ impl Lab {
         let area = std::env::temp_dir().join(format!("bt-rollback-{}", Uuid::new_v4()));
         fs::create_dir_all(&area).unwrap();
         let mut lab = Lab {
-            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, looks: 0, fails_at: 0, save: Save::Done, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
+            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, late_save: None, looks: 0, fails_at: 0, save: Save::Done, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
         };
         for i in 0..n {
             let seat = lab.seat(&format!("{i:08x}"));
@@ -141,7 +143,8 @@ impl Holders for Lab {
                 }
             });
         }
-        self.save
+        let first = !self.calls[..self.calls.len() - 1].iter().any(|c| c.starts_with("save"));
+        self.late_save.filter(|_| !first).unwrap_or(self.save)
     }
     fn release(&mut self, ended: &Target) -> io::Result<()> {
         self.calls.push(format!("release {}", ended.seat));
@@ -243,7 +246,7 @@ fn seats_that_cannot_be_told_are_not_ended_and_not_passed_over() {
 
 fn left(result: Result<Vec<Word<Save>>, Refused>) -> (Vec<(String, &'static str)>, Vec<Word<Save>>) {
     match result {
-        Err(Refused::Left { seats, shutdowns }) => (seats, shutdowns.into_iter().map(|s| s.saved).collect()),
+        Err(Refused::Left { seats, shutdowns, .. }) => (seats, shutdowns.into_iter().map(|s| s.saved).collect()),
         other => panic!("{other:?}"),
     }
 }
@@ -314,7 +317,10 @@ fn a_seat_that_ended_by_itself_is_in_nobodys_way() {
             _ => lab.at_save = Some(end_it),
         }
         assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Done)]), "{when}");
-        assert_eq!(lab.calls, ["asked 1", "save 2", "release 00000000", "release 00000001"], "{when}");
+        // Output that came after the final save is saved before it goes.
+        let late: &[&str] = if when == 2 { &["save 1"] } else { &[] };
+        let calls = [&["asked 1", "save 2"], late, &["release 00000000", "release 00000001"]].concat();
+        assert_eq!(lab.calls, calls, "{when}");
         assert!(!state(&lab.area).exists(), "{when}");
     }
 }
@@ -330,7 +336,7 @@ fn a_holder_that_is_still_there_is_left_whatever_it_has_written() {
     assert_eq!(left(lab.within(Duration::from_secs(4), true)), (open, vec![Word::Is(Save::Failed)]));
     assert_eq!(lab.calls, ["asked 1", "save 2", "release 00000001"]);
     kill(&lab.holders, &lab.seats[0].target);
-    assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Failed)]));
+    assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Failed); 2]), "one word for each attempt");
     assert!(!state(&lab.area).exists());
 }
 
@@ -343,12 +349,47 @@ fn a_failed_save_is_told_where_it_cannot_be_recorded() {
     assert_eq!(left(lab.within(SHORT, true)).1, [Word::Is(Save::Failed)]);
     let ended = lab.seats.remove(0).target;
     end(&lab.area, &lab.holders, &ended);
-    // The next attempt saves the other one, and can say so.
+    // The next attempt saves the other one, and says so of itself only.
     let request = shutdown::requests(&lab.area).unwrap().readable.remove(0);
     fs::remove_dir_all(state(&lab.area).join("quit").join(request.id.to_string()).join("saved")).unwrap();
     (lab.save, lab.spoil) = (Save::Done, false);
     lab.obey = |_| true;
+    let words = lab.go(true).unwrap();
+    assert!(words.len() == 2 && words.contains(&Word::Is(Save::Done)) && words.contains(&Word::None), "{words:?}");
+    // What came after the save, of a seat that ended by itself.
+    let mut lab = Lab::new(1);
+    lab.obey = |_| false;
+    let holders = lab.holders.clone();
+    lab.late_save = Some(Save::Failed);
+    lab.at_save = Some(Box::new(move |seats| {
+        kill(&holders, &seats[0].target);
+        seats[0].ended = true;
+    }));
     assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Failed)]));
+    assert_eq!(lab.calls, ["asked 1", "save 1", "save 1", "release 00000000"]);
+}
+
+/// A word can reach one request and not the other. Nothing of the seat is
+/// taken away before all of them know.
+#[test]
+fn a_seat_that_one_request_takes_for_open_is_not_taken_away() {
+    let mut lab = Lab::new(1);
+    lab.obey = |_| false;
+    let target = lab.seats[0].target.clone();
+    assert_eq!(left(lab.within(SHORT, true)).0.len(), 1);
+    let first = shutdown::requests(&lab.area).unwrap().readable.remove(0);
+    assert_eq!(left(lab.within(SHORT, true)).0.len(), 1);
+    // The first one cannot take it up.
+    let word = state(&lab.area).join("quit").join(first.id.to_string()).join(target.birth.to_string());
+    fs::create_dir_all(word.join("x")).unwrap();
+    let said = Reclaim { reason: Reason::Saved, outcome: Outcome::Reclaimed, unsaved_bytes: 0 };
+    assert!(shutdown::reclaimed_by(target.holder, &lab.area, target.birth, &said).is_err());
+    kill(&lab.holders, &target);
+    assert_eq!(left(lab.go(true)).0.len(), 1);
+    assert!(state(&lab.area).join("00000000").exists() && !lab.calls.iter().any(|c| c.starts_with("release")));
+    fs::remove_dir_all(word).unwrap();
+    assert!(lab.go(true).is_ok());
+    assert!(!state(&lab.area).exists());
 }
 
 #[test]

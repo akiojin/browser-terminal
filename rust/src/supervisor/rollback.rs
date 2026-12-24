@@ -75,8 +75,9 @@ pub enum Refused {
     /// (A host that quits ends its seats all the same, BT-005 FR-21. Here
     /// there is no need to: everything can stay as it is.)
     NotAccepted(String),
-    /// Seats are ending or have ended, and these are not confirmed.
-    Left { seats: Vec<(String, &'static str)>, shutdowns: Vec<Standing> },
+    /// Seats are ending or have ended, and these are not confirmed. `why`:
+    /// what else went wrong, if anything did.
+    Left { seats: Vec<(String, &'static str)>, why: Option<String>, shutdowns: Vec<Standing> },
     /// Every seat has ended, and what they left cannot be taken away: the
     /// other version would hold its restore back for ever.
     Remains { why: String, shutdowns: Vec<Standing> },
@@ -84,7 +85,8 @@ pub enum Refused {
 
 /// Show the seats, ask, look again, end them, and make sure of it. `agree`
 /// is asked once, also where no seat is held: a rollback has other
-/// consequences to agree to (BT-011 FR-18).
+/// consequences to agree to (BT-011 FR-18). Every attempt has an `epoch` of
+/// its own, and with it its own word on its save.
 pub fn make_way(
     area: &Path, epoch: Uuid, holders: &mut impl Holders, limit: Duration, agree: impl FnOnce(&[Held]) -> bool,
 ) -> Result<Ended, Refused> {
@@ -110,27 +112,15 @@ pub fn make_way(
     if changes != Changes::default() {
         return Err(Refused::Changed(changes));
     }
-    let (mut asked, mut told) = (Vec::new(), BTreeMap::new());
+    let mut way = Way { area, asked: vec![], told: BTreeMap::new(), saved: now.iter().filter(|s| s.ended).cloned().collect() };
     if !now.is_empty() {
         let targets = now.iter().map(|s| s.target.clone()).collect();
-        asked = shutdown::accept(area, epoch, targets).map_err(|e| Refused::NotAccepted(e.to_string()))?;
+        way.asked = shutdown::accept(area, epoch, targets).map_err(|e| Refused::NotAccepted(e.to_string()))?;
         // BT-005 FR-21: accepted first, then saved; the seats do not live on for it.
-        let how = holders.save(&now);
-        for request in &asked {
-            // An attempt before this one, of this same process: what it could
-            // not save, or did not say, of the seats that have ended since is
-            // not made good by saving the others.
-            let before = shutdown::standing(area, request).saved;
-            let good = !earlier.readable.contains(request) || matches!(before, Word::Is(Save::Done | Save::NotKept));
-            let how = if good { how } else { Save::Failed };
-            if shutdown::saved(area, request, how).is_err() {
-                // (The holders wait for this process, or their grace.)
-                told.insert(request.id, how);
-            }
-        }
-        let _ = shutdown::wait(area, &asked, limit);
+        way.record(holders.save(&now));
+        let _ = shutdown::wait(area, &way.asked, limit);
     }
-    finish(area, holders, &asked, &told)
+    way.finish(holders)
 }
 
 /// The seats, one start of each.
@@ -142,67 +132,102 @@ fn look(holders: &mut impl Holders) -> io::Result<Vec<Held>> {
     Ok(seats)
 }
 
-/// What every shutdown on record has come to, this one (`asked`) and those
-/// before. None goes off the record before all that is left of its seats is
-/// gone: it is the only word there is that they have ended. `told`: how the
-/// final save went, where that could not be put on record.
-fn finish(area: &Path, holders: &mut impl Holders, asked: &[Request], told: &BTreeMap<Uuid, Save>) -> Result<Ended, Refused> {
-    let mut trouble = Ok(());
-    let mut note = |e: io::Error| {
-        if trouble.is_ok() {
-            trouble = Err(e.to_string());
+struct Way<'a> {
+    area: &'a Path,
+    /// The requests of this attempt.
+    asked: Vec<Request>,
+    /// How the final save went, where that could not be put on record.
+    told: BTreeMap<Uuid, Save>,
+    /// The seats that had ended before the final save: all of their output is in it.
+    saved: Vec<Held>,
+}
+impl Way<'_> {
+    fn record(&mut self, how: Save) {
+        for request in &self.asked {
+            if shutdown::saved(self.area, request, how).is_err() {
+                // (The holders wait for this process, or their grace.)
+                self.told.insert(request.id, how);
+            }
         }
-    };
-    let mut requests = asked.to_vec();
-    match shutdown::requests(area) {
-        Ok(found) => requests.extend(found.readable.into_iter().filter(|r| !asked.contains(r))),
-        Err(e) => note(e),
     }
-    let standings = || -> Vec<Standing> {
-        let mut all: Vec<_> = requests.iter().map(|r| shutdown::standing(area, r)).collect();
+
+    fn standings(&self, requests: &[Request]) -> Vec<Standing> {
+        let mut all: Vec<_> = requests.iter().map(|r| shutdown::standing(self.area, r)).collect();
         for shutdown in &mut all {
-            if let Some(how) = told.get(&shutdown.request.id) {
+            if let Some(how) = self.told.get(&shutdown.request.id) {
                 shutdown.saved = Word::Is(*how);
             }
         }
         all
-    };
-    // One that ended before its holder saw the request has said so in its
-    // directory only.
-    let open: Vec<_> = standings().iter().flat_map(Standing::open).collect();
-    if !open.is_empty() {
-        match look(holders) {
-            Ok(seats) => {
-                for seat in seats.iter().filter(|s| s.ended && open.contains(&s.target)) {
-                    // (Not while its holder is there: it is not confirmed then.)
-                    let _ = shutdown::gone(area, seat.target.birth, "on record in the directory of the seat");
-                }
+    }
+
+    /// The seats that ended without a word to the requests: before their
+    /// holder saw one, or because that could not be written. It has said so
+    /// in the directory of the seat. What came after the final save is saved
+    /// now, before anything of them goes.
+    fn confirm(&mut self, holders: &mut impl Holders, open: &[Target]) -> io::Result<()> {
+        // (Not while its holder is there: it is not confirmed then.)
+        let mut ended = look(holders)?;
+        ended.retain(|s| s.ended && open.contains(&s.target) && !s.target.holder.is_running());
+        let late: Vec<_> = ended.iter().filter(|s| !self.saved.iter().any(|b| b.target == s.target)).cloned().collect();
+        if !late.is_empty() && holders.save(&late) == Save::Failed {
+            self.record(Save::Failed);
+        }
+        let mut result = Ok(());
+        for seat in &ended {
+            result = result.and(shutdown::gone(self.area, seat.target.birth, "on record in the directory of the seat"));
+        }
+        result
+    }
+
+    /// What every shutdown on record has come to, this one and those before.
+    /// None goes off the record before all that is left of its seats is gone:
+    /// it is the only word there is that they have ended.
+    fn finish(mut self, holders: &mut impl Holders) -> Result<Ended, Refused> {
+        let mut trouble: Result<(), String> = Ok(());
+        let mut note = |result: io::Result<()>| {
+            if let (Ok(()), Err(e)) = (&trouble, result) {
+                trouble = Err(e.to_string());
             }
-            Err(e) => note(e),
+        };
+        let mut requests = self.asked.clone();
+        match shutdown::requests(self.area) {
+            Ok(found) => requests.extend(found.readable.into_iter().filter(|r| !self.asked.contains(r))),
+            Err(e) => note(Err(e)),
         }
-    }
-    let shutdowns = standings();
-    let mut left = BTreeMap::new();
-    for (target, state) in shutdowns.iter().flat_map(|s| &s.seats) {
-        if !state.confirmed() {
-            left.insert(target.seat.clone(), say(state));
-        } else if let Err(e) = holders.release(target) {
-            note(e);
+        note(shutdown::share(self.area));
+        let open: Vec<_> = self.standings(&requests).iter().flat_map(Standing::open).collect();
+        if !open.is_empty() {
+            note(self.confirm(holders, &open));
         }
-    }
-    if !left.is_empty() {
-        return Err(Refused::Left { seats: left.into_iter().collect(), shutdowns });
-    }
-    let cleared = |()| -> Result<(), String> {
-        for request in &requests {
-            shutdown::clear(area, request).map_err(|e| e.to_string())?;
+        let shutdowns = self.standings(&requests);
+        let (mut left, mut ended) = (BTreeMap::new(), Vec::new());
+        for (target, state) in shutdowns.iter().flat_map(|s| &s.seats) {
+            if !state.confirmed() {
+                left.insert(target.seat.clone(), say(state));
+            } else if !ended.contains(target) {
+                ended.push(target.clone());
+            }
         }
-        shutdown::sweep(area).map_err(|e| e.to_string())?;
-        super::check(area)
-    };
-    match trouble.and_then(cleared) {
-        Ok(()) => Ok(shutdowns),
-        Err(why) => Err(Refused::Remains { why, shutdowns }),
+        // (Not one that some request still takes for open: its directory is
+        // what the next attempt can tell its end by.)
+        for target in ended.iter().filter(|t| !shutdowns.iter().any(|s| s.open().contains(t))) {
+            note(holders.release(target));
+        }
+        if !left.is_empty() {
+            return Err(Refused::Left { seats: left.into_iter().collect(), why: trouble.err(), shutdowns });
+        }
+        let cleared = |()| -> Result<(), String> {
+            for request in &requests {
+                shutdown::clear(self.area, request).map_err(|e| e.to_string())?;
+            }
+            shutdown::sweep(self.area).map_err(|e| e.to_string())?;
+            super::check(self.area)
+        };
+        match trouble.and_then(cleared) {
+            Ok(()) => Ok(shutdowns),
+            Err(why) => Err(Refused::Remains { why, shutdowns }),
+        }
     }
 }
 
