@@ -23,7 +23,6 @@ use windows_sys::Win32::{
             ProcessIdToSessionId, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
             NOTIFY_FOR_THIS_SESSION,
         },
-        Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
         StationsAndDesktops::{
             GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
         },
@@ -133,17 +132,6 @@ fn on_a_desktop() -> Result<(), String> {
     }
     Ok(())
 }
-
-/// "Ending the terminal sessions", should the system show it.
-const REASON: &[u16] = &{
-    let (text, mut wide) = (b"Ending the terminal sessions", [0u16; 29]);
-    let mut i = 0;
-    while i < text.len() {
-        wide[i] = text[i] as u16;
-        i += 1;
-    }
-    wide
-};
 
 struct Watched {
     session: u32,
@@ -301,19 +289,11 @@ unsafe extern "system" fn procedure(
     };
     match messages::meaning(message, wparam, lparam, session) {
         Meaning::Other => DefWindowProcW(window, message, wparam, lparam),
-        Meaning::Agree => {
-            // It holds nothing up. A program without a visible window is
-            // given 5 s for its end, and with a reason as long as others.
-            ShutdownBlockReasonCreate(window, REASON.as_ptr());
-            1
-        }
-        Meaning::Refuse => 0,
-        Meaning::GoesOn => {
-            if message == WM_ENDSESSION {
-                ShutdownBlockReasonDestroy(window);
-            }
-            0
-        }
+        // (No ShutdownBlockReasonCreate, which would give more time: after
+        // 5 s the user is then asked, and can cancel a sign-out that we
+        // were told was final.)
+        Meaning::Agree => 1,
+        Meaning::Refuse | Meaning::GoesOn => 0,
         Meaning::Ended(how) => {
             // The system waits for this answer.
             call.tell(Event::Ended(how));

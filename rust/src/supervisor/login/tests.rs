@@ -394,7 +394,7 @@ fn lab_watch_this_login() {
     let watch = watch(&login, move |event| {
         heard(&format!("{event:?}"));
         // How long the system lets it go on.
-        for i in 1..=120 {
+        for i in 1..=180 {
             std::thread::sleep(Duration::from_millis(250));
             heard(&format!("still running {} ms after", i * 250));
         }

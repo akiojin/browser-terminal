@@ -126,13 +126,13 @@ impl Drop for Watch {
 /// Call `on_end` once, on a thread of its own, when `login` (the one this
 /// process belongs to) ends. That can be before this returns. On Windows
 /// the process may be ended by the system as soon as the callback returns,
-/// and some time after it began (30 s as documented, not measured; 5 s if
-/// the system did not ask before): reap inside it, not after it. It must
-/// not panic: on Windows that aborts the process.
+/// and about 5 s after it began (as documented, not measured): reap inside
+/// it, not after it. It must not panic: on Windows that aborts the process.
 ///
 /// On Windows this also moves the whole process behind the ordinary
 /// programs in the order of a sign-out: they are asked, and can still
-/// cancel it, before this one is told of an end.
+/// cancel it, before this one is told of an end. And right after a logon
+/// this can take 5 s, until the service it needs runs.
 pub fn watch(
     login: &Login,
     on_end: impl FnOnce(Event) + Send + 'static,
