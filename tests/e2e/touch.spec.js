@@ -90,7 +90,7 @@ const got = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "");
 // One finger, sent to the browser as touches.
 async function finger(page) {
   const cdp = await page.context().newCDPSession(page);
-  const send = (type, points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })) });
+  const send = (type, points, timestamp) => cdp.send("Input.dispatchTouchEvent", { type, timestamp, touchPoints: points.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })) });
   let at = null;
   return {
     async down(p) { at = { ...p }; await send("touchStart", [at]); },
@@ -104,6 +104,15 @@ async function finger(page) {
       }
     },
     async up() { await send("touchEnd", []); at = null; },
+    // From `a` to `b` in 64 ms, and off. The page goes by the times that the
+    // events carry: sent as they come, a machine that is busy for 80 ms
+    // makes a finger that rested out of it.
+    async flick(a, b) {
+      const start = Date.now() / 1000 - 0.1;
+      await send("touchStart", [a], start);
+      for (let i = 1; i <= 8; i++) await send("touchMove", [{ x: a.x + (b.x - a.x) * i / 8, y: a.y + (b.y - a.y) * i / 8 }], start + i * 0.008);
+      await send("touchEnd", [], start + 0.072);
+    },
   };
 }
 
@@ -156,18 +165,14 @@ test("let go while moving, the history glides on and comes to rest; a touch stop
   await openWithRows(page, 600);
   const f = await finger(page), mid = await middle(page), lh = await lineHeight(page);
   // A flick down: 160 px in a few moves, and off.
-  await f.down({ x: mid.x, y: mid.y - 80 });
-  await f.move({ x: mid.x, y: mid.y + 80 }, 8, 8);
-  await f.up();
+  await f.flick({ x: mid.x, y: mid.y - 80 }, { x: mid.x, y: mid.y + 80 });
   const under = Math.ceil(160 / lh);
   await expect.poll(() => offset(page), { timeout: 5000 }).toBeGreaterThan(under + 3);
   // It comes to rest.
   let was = -1;
   await expect.poll(async () => { const now = await offset(page); const same = now === was; was = now; return same; }, { timeout: 8000, intervals: [400] }).toBe(true);
   // Another flick, stopped by a finger put down.
-  await f.down({ x: mid.x, y: mid.y - 80 });
-  await f.move({ x: mid.x, y: mid.y + 80 }, 8, 8);
-  await f.up();
+  await f.flick({ x: mid.x, y: mid.y - 80 }, { x: mid.x, y: mid.y + 80 });
   await f.down(mid);
   const held = await offset(page);
   await page.waitForTimeout(600);
@@ -193,9 +198,7 @@ test("a glide is of the tab it began in: another tab, switched to meanwhile, sta
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("PRINTED-600");
   // A flick in the first — and, while it glides, over to the second.
   const f = await finger(page), mid = await middle(page);
-  await f.down({ x: mid.x, y: mid.y - 80 });
-  await f.move({ x: mid.x, y: mid.y + 80 }, 8, 8);
-  await f.up();
+  await f.flick({ x: mid.x, y: mid.y - 80 }, { x: mid.x, y: mid.y + 80 });
   expect(await page.evaluate(() => touchGlideFrame !== 0), "it glides").toBe(true);
   await page.evaluate((id) => switchToSession(id), second);
   await expect(tab(page, second)).toHaveClass(/active/);
