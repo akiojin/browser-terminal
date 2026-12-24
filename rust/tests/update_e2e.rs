@@ -2613,6 +2613,8 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
         let _ = world.request("DELETE", &format!("/sessions/{id}"), None);
     }
     wait_for("the shells to go", Duration::from_secs(20), || !shells().iter().any(|pid| stub_runs(*pid)));
+    // (Where they were kept: also those that kept them.)
+    wait_for("the holders to go", Duration::from_secs(20), || !world.config_dir.join("pty-supervisor").exists());
 }
 
 #[test]
