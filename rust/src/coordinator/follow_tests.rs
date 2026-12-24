@@ -991,6 +991,11 @@ fn a_new_program_is_too_large(dies: bool) {
     let mut late = Page::attaches(&mut rig, &id);
     if dies {
         rig.core.sessions[0].terminal.as_mut().unwrap().dies();
+        // (What that one says at its end is over before the new program.)
+        for _ in 0..60 {
+            rig.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     rig.core.session_mut(&id).unwrap().follow_program();
     writes(&mut rig, 0, b"$ ");
