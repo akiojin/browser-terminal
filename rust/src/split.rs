@@ -1429,7 +1429,8 @@ impl Writer {
     /// [`Writer::set_piece_aside`] for a file whose end is about to take
     /// its place: it gets the piece's name as well, and keeps its own until
     /// then. (Where the file system has no second names, it leaves its own:
-    /// a crash right then costs the proof, and the seat is held back.)
+    /// a crash or a write that fails right then costs the proof, and the seat
+    /// is held back until the proof has been written again.)
     fn piece_beside(&mut self, name: &str, state: FileState) -> io::Result<()> {
         let end = state.origin + state.len;
         let piece = Piece { file: piece_name(name, state.origin, end), from: state.origin, end };
