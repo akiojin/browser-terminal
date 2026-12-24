@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The process that sent each of the three signals last, or 0.
 ///
-/// What the system itself sends — a Ctrl+C typed at the terminal, a
-/// terminal that went away — has no sender on Linux. macOS names the
-/// process that caused it: the terminal application the key was typed in,
-/// or whichever closed the terminal. It also keeps one sender for all the
-/// signals of a process, so that two of them close together, or a child
-/// that ends just then, can put another process in its place. There the
-/// sender is a hint, not a proof.
+/// A Ctrl+C typed at the terminal has no sender on Linux; macOS names the
+/// process that wrote the key to it, the terminal application. When the
+/// terminal goes away, a shell this server was started from may pass the
+/// SIGHUP on to it (bash does), and is then the sender, on both. So a
+/// sender does not say that the server was stopped on purpose. macOS also
+/// keeps one sender for all the signals of a process, so that two of them
+/// close together, or a child that ends just then, can put another
+/// process in its place: there it is a hint, not a proof.
 static SENDERS: [(i32, AtomicI32); 3] =
     [(libc::SIGINT, AtomicI32::new(0)), (libc::SIGTERM, AtomicI32::new(0)), (libc::SIGHUP, AtomicI32::new(0))];
 
@@ -35,8 +36,8 @@ pub fn note_senders() {
 }
 
 /// `name` (of `signal`), and who sent it where that is known:
-/// `SIGTERM from pid 1 (launchd)`. The name of the process is missing
-/// when it is gone already, as `kill` is.
+/// `SIGTERM from pid 1 (launchd)`. The name of the process may be
+/// missing, above all when it is gone already, as `kill` is.
 pub fn describe(name: &str, signal: i32) -> String {
     let pid = SENDERS.iter().find(|(known, _)| *known == signal).map_or(0, |(_, sender)| sender.load(Ordering::Acquire));
     if pid <= 0 {
