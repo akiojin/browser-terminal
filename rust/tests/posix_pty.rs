@@ -638,21 +638,50 @@ fn ending_a_kept_terminal_ends_all_that_its_program_has_started() {
     let _ = other.wait();
 }
 
+/// The audit of #405, R1: it was not ended the first time (the system may
+/// need long for one that waits for a disk). Each request goes at it again.
+#[test]
+fn what_was_not_ended_is_ended_when_it_is_asked_for_again() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static STAYS: AtomicI32 = AtomicI32::new(0);
+    let (sink, rx) = collecting_sink();
+    let script = format!("{APART} sleep 1; echo all up; sleep 600");
+    let may_be_ended = |pid| pid != STAYS.load(Ordering::SeqCst);
+    let (_pty, end) = browser_terminal::pty::unix::retained_where(&sh_spec(&script), sink, may_be_ended).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "all up", LONG);
+    let text = text(&seen);
+    let pid: libc::pid_t = text.split('<').nth(1).unwrap().split('>').next().unwrap().parse().unwrap();
+    let _left = KillOnDrop(pid);
+    STAYS.store(pid, Ordering::SeqCst);
+    for _ in 0..2 {
+        let why = end().unwrap_err().to_string();
+        assert!(why.ends_with(&format!("PID {pid}")), "{why}");
+        assert!(runs(pid));
+    }
+    STAYS.store(0, Ordering::SeqCst);
+    let started = Instant::now();
+    assert_eq!(end().unwrap(), Vec::<u32>::new());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!runs(pid));
+}
+
 #[test]
 fn what_obeys_the_hangup_may_finish_first() {
     // The session of its own hears nothing of the terminal: it is told.
     let dir = std::env::temp_dir().join(format!("bt-hup-{}", std::process::id()));
     let _ = std::fs::remove_file(&dir);
+    // (Also where the shell itself ignores the hangup: recommendation 3.)
     let script = format!(
-        "perl -MPOSIX -e 'POSIX::setsid(); $SIG{{HUP}}=sub {{ open F, \">\", \"{}\"; print F \"done\"; close F; exit }}; $|=1; print \"<$$>\"; sleep 600' & \
-         sleep 1; echo all up; sleep 600",
+        "trap '' HUP; perl -MPOSIX -e 'POSIX::setsid(); $SIG{{HUP}}=sub {{ open F, \">\", \"{}\"; print F \"done\"; close F; exit }}; $|=1; print \"<$$>\"; sleep 600' & \
+         sleep 1; echo all up; while :; do sleep 1; done",
         dir.display()
     );
     let (_pty, end, _rx, pids) = kept(&script, 1);
     let _left = KillOnDrop(pids[0]);
     let started = Instant::now();
     end().unwrap();
-    assert!(started.elapsed() < browser_terminal::pty::unix::KILL_GRACE, "waited {:?}", started.elapsed());
+    assert!(started.elapsed() < browser_terminal::pty::unix::KILL_GRACE + Duration::from_secs(1), "waited {:?}", started.elapsed());
     assert_eq!(std::fs::read_to_string(&dir).unwrap(), "done");
     std::fs::remove_file(&dir).unwrap();
 }

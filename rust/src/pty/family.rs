@@ -21,11 +21,14 @@ struct Entry {
     session: libc::pid_t,
     /// Who may end it.
     user: libc::uid_t,
+    /// A debugger has it, and is listed as its parent.
+    traced: bool,
 }
 
 pub(crate) struct Family {
     /// Every process found so far, and when it was created. (0: that may not
-    /// be asked, as it belongs to another user.)
+    /// be asked, as it belongs to another user. Such a number says nothing of
+    /// a later look.)
     known: HashMap<libc::pid_t, u64>,
     sessions: HashSet<libc::pid_t>,
 }
@@ -61,7 +64,7 @@ impl Family {
             .collect();
         // A number that another process has by now stands for nothing of ours.
         // (The number of a session is not given out while anything is in it.)
-        self.known.retain(|pid, at| created.get(pid).is_none_or(|now| now == at));
+        self.known.retain(|pid, at| *at != 0 && created.get(pid).is_none_or(|now| now == at));
         self.sessions.retain(|id| created.get(id).is_none_or(|_| self.known.contains_key(id)));
         loop {
             let before = self.known.len();
@@ -70,14 +73,15 @@ impl Family {
                     continue;
                 }
                 let at = || created_at(e.pid as u32).unwrap_or(0);
-                if self.sessions.contains(&e.session) {
+                // (One found before may have begun a session since, and ended.)
+                if self.sessions.contains(&e.session) || self.known.contains_key(&e.session) {
                     self.known.insert(e.pid, at());
                 } else if let Some(parent) = self.known.get(&e.parent) {
-                    // (A debugger is listed as the parent of what it was
-                    // attached to: that is older, or in a session that
-                    // others began.)
+                    // Only what is certain to be a child of that very process.
+                    // (What a debugger was attached to is none; what it has
+                    // started ends with it.)
                     let at = at();
-                    if at == 0 || at >= *parent {
+                    if *parent != 0 && !e.traced && (at == 0 || at >= *parent) {
                         self.known.insert(e.pid, at);
                         if e.session == e.pid {
                             self.sessions.insert(e.session);
@@ -112,6 +116,7 @@ impl Family {
 
 /// Whether anything of the terminal session that this process began still
 /// runs. The number is not given out again before that.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (no holder there)
 pub(crate) fn session_runs(leader: libc::pid_t) -> io::Result<bool> {
     if created_at(leader as u32).is_some() {
         return Ok(false);
@@ -140,6 +145,10 @@ fn processes() -> io::Result<Vec<Entry>> {
     Ok(pids.into_iter().filter_map(entry).collect())
 }
 
+/// `sys/proc_info.h`.
+#[cfg(target_os = "macos")]
+const PROC_FLAG_TRACED: u32 = 1;
+
 #[cfg(target_os = "macos")]
 fn entry(pid: libc::pid_t) -> Option<Entry> {
     // SAFETY: plain data, filled in by the call for its size; the other call
@@ -155,6 +164,7 @@ fn entry(pid: libc::pid_t) -> Option<Entry> {
             parent: info.pbsi_ppid as libc::pid_t,
             session: libc::getsid(pid),
             user: info.pbsi_ruid,
+            traced: info.pbsi_flags & PROC_FLAG_TRACED != 0,
         })
     }
 }
@@ -177,5 +187,5 @@ fn entry(pid: libc::pid_t) -> Option<Entry> {
     }
     let parent = fields.next()?.parse().ok()?;
     let session = fields.nth(1)?.parse().ok()?;
-    Some(Entry { pid, parent, session, user: std::fs::metadata(path).ok()?.uid() })
+    Some(Entry { pid, parent, session, user: std::fs::metadata(path).ok()?.uid(), traced: false })
 }

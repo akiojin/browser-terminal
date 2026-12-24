@@ -84,8 +84,9 @@ pub fn retained(spec: &SpawnSpec, sink: EventSink) -> io::Result<(Box<dyn Pty>, 
     Ok((Box::new(pty), Box::new(move || end_all(&process, &console))))
 }
 
-/// How long the system gets to end what was in the Job of a seat.
-const END_ALL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the system gets to end what was in the Job of a seat: the shell,
+/// and then the rest. (The host waits 10 s for the answer.)
+const END_ALL: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// End everything in the seat's Job, and be sure of it: the Job counts what
 /// still runs. Whatever the shell started is in it, and cannot leave it.
