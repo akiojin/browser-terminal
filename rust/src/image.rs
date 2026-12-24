@@ -29,6 +29,10 @@ pub const SESSION_IMAGES_MAX: usize = 32 * 1024 * 1024;
 const SIDE_MAX: u32 = 16384;
 const ARGS_MAX: usize = 1024;
 const PREFIX: &[u8] = b"\x1b]1337;File=";
+/// The most bytes of a control string that is followed to its end: one
+/// that goes on longer is taken to be over (a string that never ends must
+/// not hold the output back for ever, where one that is open does).
+pub(crate) const STRING_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -60,17 +64,21 @@ pub struct Image {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum State {
-    /// Outside: this many bytes of the opening have been seen. (Whatever
-    /// the output is in the middle of there: the opening's ESC ends every
-    /// string and every sequence, here as on a page — BT-009 FR-53 — so
-    /// that an opening is one wherever it comes. The two must agree, or a
-    /// page would show nothing of an image left in the output.)
+    /// Outside: this many bytes of the opening have been seen.
     #[default]
     Ground,
     Args,
     Data,
     /// `ESC` (or several) inside the sequence: `\` ends it.
     Esc,
+    /// Inside another control string: an OSC that is no image, or a DCS,
+    /// SOS, PM or APC. It goes through as it is, up to what ends it for a
+    /// page (BT-009 FR-53): an ESC, CAN or SUB, of an OSC also a BEL. The
+    /// ESC may be an image's: an opening is one wherever it comes. (The
+    /// two must agree, or a page would show nothing of an image left in
+    /// the output.)
+    Osc,
+    Str,
 }
 
 /// One session's images, and the reader that lifts them out of its output.
@@ -82,15 +90,17 @@ pub struct Images {
     data: Vec<u8>,
     /// More data than an image can be: it is no longer kept.
     over: bool,
+    /// The bytes of the control string that is being followed.
+    string_len: usize,
     last_id: u64,
     kept: VecDeque<Image>,
     kept_bytes: usize,
 }
 
 impl Images {
-    /// Restarting a decoder here lifts what this one would. This says
-    /// nothing about terminal or UTF-8 decoder state: the output may be
-    /// in the middle of another string.
+    /// No control string is open here, and a decoder restarted here lifts
+    /// what this one would. This says nothing about the terminal's other
+    /// sequences or the UTF-8 decoder's state.
     #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
     pub(crate) fn boundary(&self) -> Option<u64> {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
@@ -136,6 +146,18 @@ impl Images {
                     break;
                 }
             }
+            // (Inside another string, up to what may end it: as it is.)
+            if matches!(self.state, State::Osc | State::Str) {
+                // (No further than the most a string is followed for.)
+                let most = at + STRING_MAX.saturating_sub(self.string_len).min(bytes.len() - at);
+                let next = bytes[at..most].iter().position(|&b| matches!(b, 0x07 | 0x18 | 0x1a | 0x1b)).map_or(most, |i| at + i);
+                out.extend_from_slice(&bytes[at..next]);
+                self.string_len += next - at;
+                at = next;
+                if at == bytes.len() {
+                    break;
+                }
+            }
             let byte = bytes[at];
             at += 1;
             self.take(byte, &mut out);
@@ -155,9 +177,29 @@ impl Images {
                 }
                 // Not the opening after all: what was held back is output.
                 out.extend_from_slice(&PREFIX[..self.matched]);
-                self.matched = usize::from(byte == PREFIX[0]);
-                if self.matched == 0 {
+                let held = std::mem::take(&mut self.matched);
+                if held >= 2 {
+                    // (`ESC ]` and then something else: another OSC.)
+                    (self.state, self.string_len) = (State::Osc, held);
+                    self.take(byte, out);
+                } else if held == 1 && matches!(byte, b'P' | b'X' | b'^' | b'_') {
+                    (self.state, self.string_len) = (State::Str, 2);
                     out.push(byte);
+                } else if byte == PREFIX[0] {
+                    self.matched = 1;
+                } else {
+                    out.push(byte);
+                }
+            }
+            State::Osc | State::Str => {
+                if byte == 0x1b || self.string_len >= STRING_MAX {
+                    self.state = State::Ground;
+                    return self.take(byte, out);
+                }
+                out.push(byte);
+                self.string_len += 1;
+                if matches!(byte, 0x18 | 0x1a) || (byte == 0x07 && self.state == State::Osc) {
+                    self.state = State::Ground;
                 }
             }
             State::Args => match byte {
@@ -243,7 +285,7 @@ impl Images {
 
     /// The shell was started again: a sequence the old one left open is none.
     pub fn restart(&mut self) {
-        (self.state, self.matched, self.over) = (State::Ground, 0, false);
+        (self.state, self.matched, self.over, self.string_len) = (State::Ground, 0, false, 0);
         self.args.clear();
         self.data = Vec::new();
     }
@@ -376,6 +418,30 @@ mod tests {
                 let out = lifted(&mut images, format!("{before}{image}visible\x1b\\after").as_bytes(), step);
                 assert_eq!(out, format!("{before}\x1b]7373;bt;image;1;640;480;auto;auto;1;0\x07visible\x1b\\after"), "{before:?} in pieces of {step}");
             }
+        }
+    }
+
+    #[test]
+    fn it_is_known_where_no_string_is_open() {
+        for (stream, closed) in [
+            ("text", true), ("\x1b]52;c;QUJD", false), ("\x1b]52;c;QUJD\x07", true), ("\x1b]0;t\x1b\\", true), ("\x1b]0;t\x18", true),
+            ("\x1bPq", false), ("\x1bPq\x07", false), ("\x1bPq\x1a", true), ("\x1b_x\x1b\\", true), ("\x1b_x\x1b[1m", true), ("\x1b]0;t\x1b", false),
+        ] {
+            for step in [1, 3, 4096] {
+                let mut images = Images::default();
+                lifted(&mut images, stream.as_bytes(), step);
+                assert_eq!(images.boundary().is_some(), closed, "{stream:?} in pieces of {step}");
+            }
+        }
+        // One that does not end is over at its most, whatever the pieces.
+        for step in [1 << 20, usize::MAX] {
+            let mut stream = b"\x1bPq".to_vec();
+            stream.resize(STRING_MAX + 1, b'x');
+            let mut images = Images::default();
+            for piece in stream.chunks(step.min(stream.len())) {
+                images.lift(piece);
+            }
+            assert!(images.boundary().is_some(), "in pieces of {step}");
         }
     }
 

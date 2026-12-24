@@ -314,7 +314,7 @@ fn a_control_string_without_an_end_does_not_keep_the_output_for_ever() {
     o.push(b"\x1bP");
     let block = [b'q'; 64 * 1024];
     let mut n = 2;
-    while n <= crate::scrollback::cut::STRING_MAX + 2 * block.len() {
+    while n <= crate::image::STRING_MAX + 2 * block.len() {
         o.push(&block);
         n += block.len();
     }
@@ -322,7 +322,7 @@ fn a_control_string_without_an_end_does_not_keep_the_output_for_ever() {
     host.drain(&mut o, CHUNK);
     assert!(host.history.ends_with(b"after"));
     assert_eq!(host.history.len() + host.lost as usize, n + 5);
-    assert!(host.lost as usize >= crate::scrollback::cut::STRING_MAX);
+    assert!(host.lost as usize >= crate::image::STRING_MAX);
 }
 
 #[test]

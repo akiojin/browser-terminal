@@ -293,13 +293,7 @@ impl Scanner {
 #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub(crate) mod cut {
     use super::{Scanner, State};
-
-    /// The most bytes of a control string that is followed to its end: an
-    /// image is no longer. One that goes on is taken to be over, or a
-    /// program that never ends one would keep all that follows from being
-    /// given out again. (What is given then begins with an ST: whatever is
-    /// open on the page ends there.)
-    pub(crate) const STRING_MAX: usize = 16 * 1024 * 1024;
+    use crate::image::STRING_MAX;
 
     #[derive(Clone)]
     pub struct Head {
@@ -329,6 +323,8 @@ pub(crate) mod cut {
                 0x80..=0xbf => self.continuations.saturating_sub(1),
                 _ => 0,
             };
+            // One that goes on longer than an image can be is taken to be
+            // over, as where the images are lifted out (FR-80).
             self.string = match self.scanner.state {
                 State::Osc | State::Str => self.string + 1,
                 _ => 0,
