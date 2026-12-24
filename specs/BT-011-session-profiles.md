@@ -1,7 +1,9 @@
 # BT-011 セッションプロファイル
 
-- 版: 2
+- 版: 3
 - 状態: 確定
+- 版 3 の出典: Issue #365（FR-11 の起動番号に、ページへ渡す印との関係を追記。
+  2026-12-24 15:58 のオーナー委任による）。
 - 版 2 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
   [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 出典: [Issue #277](https://github.com/akiojin/browser-terminal/issues/277)（2026-12-16）の
@@ -135,7 +137,7 @@
   | `revision` | 管理定義の編集を確定 | 編集競合の検出 |
   | `launch_revision` | 管理側は環境変数の名前・値、`unset`、シェル・引数、WSL へ渡す選択の変更。config 側は実効プログラム・引数の変更 | 適用済みの版と最新の版の比較 |
   | `assignment` | 初期は 0。実際に適用した `(source, key, launch_revision)` が変わるたびに新しい一意な値を発行 | 同じセッション ID への古い入力の拒否 |
-  | 起動番号 | シェルの起動ごと | 古い出力・終了通知の識別。内部のみ |
+  | 起動番号 | シェルの起動ごと | 古い出力・終了通知の識別。番号そのものは内部のみ。ページには、番号から作った印を渡す（BT-006 FR-31） |
 
   表示名と作業フォルダだけの編集では起動版を変えない。Past の再オープンでは
   新しいセッション ID を発行するため、割当番号は 0 から始める。

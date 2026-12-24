@@ -16,7 +16,7 @@ the server core (Node-internal, page-only, or a later phase); **PART** partly
 covered — what is missing is in the note.
 
 Check ids: P/A/R `protocol.js`, X `persistence.js`, U `ui.js`, F
-`features.js` (with R01–R08 of `resume.js`), W `shells.js`, H `heavy.js`,
+`features.js` (with R01–R10 of `resume.js`), W `shells.js`, H `heavy.js`,
 O `posix.js`.
 
 Removed with the Node implementation, because they ran both servers side
