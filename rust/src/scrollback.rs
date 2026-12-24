@@ -22,7 +22,7 @@ enum State {
 
 /// Byte-level scanner mirroring TermCore's parser states (`src/ui.html`).
 #[cfg_attr(
-    any(test, all(debug_assertions, feature = "supervisor-lab")),
+    any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")),
     derive(Clone)
 )]
 struct Scanner {
@@ -264,23 +264,27 @@ impl Scanner {
     }
 }
 
-// The comparison's FIFO can evict the start of a character or escape.
+// A bounded queue can evict the start of a character or escape.
 // Follow its head with the same parser as scrollback. Reaching Ground
 // establishes framing only, never the terminal's modes or input safety.
-#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub(crate) mod cut {
     use super::{Scanner, State};
+    use crate::image::STRING_MAX;
 
     #[derive(Clone)]
     pub struct Head {
         scanner: Scanner,
         continuations: u8,
+        /// Bytes of the control string that is open.
+        string: usize,
     }
     impl Default for Head {
         fn default() -> Self {
             Self {
                 scanner: Scanner::new(),
                 continuations: 0,
+                string: 0,
             }
         }
     }
@@ -296,23 +300,41 @@ pub(crate) mod cut {
                 0x80..=0xbf => self.continuations.saturating_sub(1),
                 _ => 0,
             };
+            // One that goes on longer than an image can be is taken to be
+            // over, as where the images are lifted out (FR-80).
+            self.string = match self.scanner.state {
+                State::Osc | State::OscEsc => self.string + 1,
+                _ => 0,
+            };
+            if self.string > STRING_MAX {
+                self.scanner.state = State::Ground;
+                self.string = 0;
+            }
         }
         pub fn consume(&mut self, bytes: impl Iterator<Item = u8>) {
             for b in bytes {
                 self.feed(b);
             }
         }
+        /// A sequence or a character can begin with this byte here.
+        pub fn starts(&self, next: u8) -> bool {
+            self.scanner.state == State::Ground && next & 0xc0 != 0x80
+        }
+        /// Nothing is open.
+        pub fn complete(&self) -> bool {
+            self.scanner.state == State::Ground && self.continuations == 0
+        }
         pub fn safe_offset(&self, bytes: impl Iterator<Item = u8>) -> Option<usize> {
             let mut head = self.clone();
             let mut skipped = 0;
             for b in bytes {
-                if head.scanner.state == State::Ground && b & 0xc0 != 0x80 {
+                if head.starts(b) {
                     return Some(skipped);
                 }
                 head.feed(b);
                 skipped += 1;
             }
-            (head.scanner.state == State::Ground && head.continuations == 0).then_some(skipped)
+            head.complete().then_some(skipped)
         }
     }
 }
