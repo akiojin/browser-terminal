@@ -3283,7 +3283,12 @@ impl Coordinator {
     }
 
     pub async fn list(&self) -> Vec<SessionInfo> {
-        self.ask(|reply| Command::List { reply }).await.unwrap_or_default()
+        self.list_if_answered().await.unwrap_or_default()
+    }
+
+    /// `None`: nobody answers — which is not the same as no sessions.
+    pub async fn list_if_answered(&self) -> Option<Vec<SessionInfo>> {
+        self.ask(|reply| Command::List { reply }).await
     }
 
     /// See [`Command::SessionCounts`]. `None`: the server is stopping.

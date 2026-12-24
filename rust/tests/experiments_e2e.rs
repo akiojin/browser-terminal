@@ -170,8 +170,10 @@ fn an_experiment_is_switched_in_the_tray_and_the_open_pages_follow() {
     // Without Developer mode there is no submenu, and the pick counts for nothing.
     product.pick("sample");
     assert_eq!(product.submenu(), "");
+    wait_for("the pick to be refused", || {
+        std::fs::read_to_string(product.dir.join("logs").join("bt.log")).is_ok_and(|log| log.contains("tray: sample needs Developer mode"))
+    });
     // Developer mode: the submenu is there with the item. It alone turns nothing on.
-    std::thread::sleep(Duration::from_millis(500));
     product.pick("channel");
     wait_for("the submenu", || product.submenu().lines().any(|title| title == "Sample experiment"));
     assert_eq!(product.config(), format!("{plain}update_channel = \"rc\"\n"));

@@ -127,13 +127,17 @@ fn parse_args() -> Result<Args, String> {
 /// takes the reason when it cannot go on (it has no console).
 static ON_TRIAL_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// End the process with `message` on its console.
-///
-/// Nothing is written to a file here: a message may quote what it read
-/// (a config's line, with its token). What a candidate leaves in its log
-/// is said separately — [`fail_on_trial`].
+/// End the process with `message` on its console and in the product's log
+/// (if that is written yet). A message that may quote what was read — a
+/// config's line, with its token — goes through [`fail_on_trial`], which
+/// is given what may be kept.
 fn fail(message: impl std::fmt::Display) -> ! {
+    end(&message, &message)
+}
+
+fn end(message: &dyn std::fmt::Display, kept: &dyn std::fmt::Display) -> ! {
     eprintln!("{message}");
+    applog::write(applog::Level::Warn, format_args!("cannot go on: {kept}"));
     applog::flush();
     std::process::exit(1);
 }
@@ -146,8 +150,7 @@ fn fail_on_trial(message: impl std::fmt::Display, kept: impl std::fmt::Display) 
     if let Some(install) = ON_TRIAL_IN.get() {
         trial::log(install, &format!("cannot go on: {kept}"));
     }
-    applog::write(applog::Level::Warn, format_args!("cannot go on: {kept}"));
-    fail(message)
+    end(&message, &kept)
 }
 
 fn trim_stdin(cap: usize) -> ! {
@@ -584,7 +587,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 applog::write(applog::Level::Warn, format_args!("not started: the config {} cannot be used", cfg_path.display()));
                 return Served::Paused;
             }
-            Err(e) => fail(format!("failed to load config {}: {e}", cfg_path.display())),
+            Err(e) => {
+                let failed = format!("failed to load config {}", cfg_path.display());
+                fail_on_trial(format!("{failed}: {e}"), failed)
+            }
         }
     };
     if loaded.created {
@@ -1162,7 +1168,6 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     match stop {
         Stop::Asked(Err(e)) => {
             resident.tray.close();
-            applog::write(applog::Level::Warn, format_args!("server error: {e}"));
             fail(format!("server error: {e}"))
         }
         Stop::Asked(Ok(())) | Stop::HandedOver => Served::Exit(0),

@@ -505,12 +505,13 @@ async fn agent_close(req: Request, query: Option<&str>) -> Option<Close> {
 /// connection with no byte of the answer).
 async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    // (The path alone: a query can carry the token, or words searched for.)
-    let asked = crate::applog::debug_on().then(|| (std::time::Instant::now(), format!("{} {:.200}", parts.method, parts.uri.path())));
+    let asked = crate::applog::debug_on().then(|| asked_for(&state, &parts));
     let body = Arc::new(std::sync::Mutex::new(body));
     let response = answer(state, Request::from_parts(parts, Body::new(SharedBody(body.clone())))).await;
-    if let Some((from, asked)) = asked {
-        crate::log_debug!("http: {asked} -> {} in {} ms", response.status().as_u16(), from.elapsed().as_millis());
+    match asked {
+        Some(Some((from, asked))) => crate::log_debug!("http: {asked} -> {} in {} ms", response.status().as_u16(), from.elapsed().as_millis()),
+        Some(None) => strangers_request(),
+        None => {}
     }
     // (The handler is done with the request: nobody else holds the body.
     // If somebody did, it is theirs to read.)
@@ -522,6 +523,28 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         }
     }
     response
+}
+
+/// A request as the log says it, and when it came; `None` for one without
+/// the token. (The path alone: a query can carry the token, or words
+/// searched for.)
+fn asked_for(state: &AppState, parts: &axum::http::request::Parts) -> Option<(std::time::Instant, String)> {
+    let path = parts.uri.path();
+    is_authorized(state, &parts.method, path, &parts.headers, parts.uri.query(), false)
+        .then(|| (std::time::Instant::now(), format!("{:.16} {}", parts.method.as_str(), crate::applog::clipped(path, 200))))
+}
+
+/// Requests without the token are only counted, and the count is a line
+/// once a minute at the most: who has no token must not be able to push
+/// the other lines out of the log.
+fn strangers_request() {
+    static SEEN: std::sync::Mutex<(u64, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.0 += 1;
+    if seen.1.is_none_or(|said| said.elapsed() >= Duration::from_secs(60)) {
+        crate::log_debug!("http: {} requests without the token since the last such line", seen.0);
+        *seen = (0, Some(std::time::Instant::now()));
+    }
 }
 
 async fn answer(state: Arc<AppState>, req: Request) -> Response {
@@ -956,7 +979,13 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             let marks = pinned.is_some() || color.is_some();
             // (The name first: the answer of what comes last is the tab as it is then.)
             let mut answer = None;
-            // Preserve the legacy empty-body rename, but a subtitle alone leaves the name intact.
+            // Through `/api`, a body that names nothing this route edits (`{}`,
+            // a misspelt field) is a mistake and changes nothing (BT-006
+            // FR-11, item 23; Issue #292): `{"name": null}` clears the name.
+            if api && !marks && subtitle.is_none() && !body.contains_key("name") {
+                return empty(StatusCode::BAD_REQUEST);
+            }
+            // The page's own route keeps the legacy empty-body rename. A subtitle alone leaves the name intact.
             let name = (body.contains_key("name") || (!marks && subtitle.is_none())).then_some(name);
             if name.is_some() || subtitle.is_some() {
                 match state.coordinator.act(id.clone(), operation_key, Action::Rename { name, subtitle, api }).await {

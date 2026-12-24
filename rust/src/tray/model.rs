@@ -359,6 +359,17 @@ pub fn shows_developer(state: &State) -> bool {
     state.rc
 }
 
+/// The ids of what is in the menu, top to bottom: every item, and the
+/// submenu for developers under "Developer mode" while it is there.
+pub fn order(state: &State) -> Vec<String> {
+    let mut ids: Vec<String> = ItemId::ALL.iter().map(|id| id.name().to_string()).collect();
+    if shows_developer(state) {
+        let above = ItemId::ALL.iter().position(|id| *id == ItemId::Channel).expect("it is an item");
+        ids.insert(above + 1, DEVELOPER_ID.to_string());
+    }
+    ids
+}
+
 /// The icon carries the update badge (FR-7): a newer version is offered.
 pub fn badge(state: &State) -> bool {
     matches!(state.update, Update::Available(_) | Update::Held { .. } | Update::Announced { .. })
@@ -467,10 +478,12 @@ mod tests {
             assert!(items.iter().all(|item| item.checked.is_some() == item.id.checkable()));
             items[DEVELOPER.len()..].iter().map(|item| (item.id.name(), item.title.clone(), item.enabled, item.checked)).collect::<Vec<_>>()
         };
-        let (sample, other) = ("Sample experiment".to_string(), "Only in tests".to_string());
-        assert_eq!(switches(&state), [("sample", sample.clone(), true, Some(false)), ("only-in-tests", other.clone(), true, Some(false))]);
+        // (From the one list there is: a new experiment changes no test.)
+        let expected = |on: &str| experiments::ALL.iter().map(|e| (e.id, e.title.to_string(), true, Some(e.id == on))).collect::<Vec<_>>();
+        assert_eq!(switches(&state), expected(""));
         state.experiments = vec!["only-in-tests"];
-        assert_eq!(switches(&state), [("sample", sample, true, Some(false)), ("only-in-tests", other, true, Some(true))]);
+        assert_eq!(switches(&state), expected("only-in-tests"));
+        assert!(expected("").len() >= 2);
     }
 
     /// FR-6, AC-1: whatever the state, the same items in the same order.

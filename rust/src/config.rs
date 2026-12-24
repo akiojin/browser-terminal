@@ -281,7 +281,8 @@ fn set_root_key(path: &Path, key: &str, change: impl FnOnce(&toml::Table) -> Res
         Some(value) => table.insert(key.to_string(), value),
         None => table.remove(key),
     };
-    if changed.parse::<toml::Table>().ok() != Some(table) {
+    // (As texts: a `nan` somewhere in the file is not equal to itself.)
+    if changed.parse::<toml::Table>().map(|table| table.to_string()).ok() != Some(table.to_string()) {
         return Err(format!("the config could not be changed line by line; set {key} in the file by hand"));
     }
     let temporary = path.with_extension("toml.new");
@@ -512,6 +513,7 @@ mod tests {
         // Nothing to change: nothing is written, whatever the spelling.
         let spread = "experiments = [\n  \"sample\",\n]\ntoken = \"t\"\n";
         assert_eq!(set(spread, "sample", true).unwrap(), spread);
+        assert_eq!(set("token = \"t\"\nx = nan\n", "sample", true).unwrap(), "token = \"t\"\nx = nan\nexperiments = [\"sample\"]\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 

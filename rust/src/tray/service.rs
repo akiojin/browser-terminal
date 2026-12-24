@@ -208,11 +208,12 @@ impl Service {
             state.rc = cfg.as_ref().is_some_and(Config::developer_mode);
             state.autostart_available = available;
             state.autostart = registered;
+            // (Together with what is shown: the two never say different things.)
+            applog::set_debug(state.rc);
             if !state.rc {
                 state.diagnostics = None;
             }
         });
-        applog::set_debug(cfg.as_ref().is_some_and(Config::developer_mode));
         self.measure_now();
     }
 
@@ -418,9 +419,10 @@ impl Service {
             Some(_) if self.state().update == Update::RestorePending => bundle::Server::RestorePending,
             // A server that hangs is one to write this file about: it is
             // not waited for long.
-            Some(serving) => match tokio::time::timeout(std::time::Duration::from_secs(5), serving.coordinator.list()).await {
-                Ok(list) => bundle::Server::Serving(list),
-                Err(_) => bundle::Server::Silent,
+            Some(serving) => match tokio::time::timeout(std::time::Duration::from_secs(5), serving.coordinator.list_if_answered()).await {
+                Ok(Some(list)) => bundle::Server::Serving(list),
+                // (Also one that is gone: it has no list, not an empty one.)
+                Ok(None) | Err(_) => bundle::Server::Silent,
             },
         };
         let asked = bundle::Asked {
@@ -565,6 +567,8 @@ mod tests {
         #[cfg(windows)]
         root: String,
         place: Place,
+        /// (These tests turn Developer mode on and off, and the log with it.)
+        _switch: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Fixture {
@@ -586,6 +590,7 @@ mod tests {
                 #[cfg(windows)]
                 root,
                 place,
+                _switch: applog::switch_for_tests(),
             }
         }
 
