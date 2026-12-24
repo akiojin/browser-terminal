@@ -8,6 +8,7 @@ name: Release
 #   develop stops producing RCs for it. After the stable release is public,
 #   Version Release pushes the next patch version to develop, starting
 #   the next RC cycle. This workflow never bumps the version itself.
+#   Where only documents changed since the last RC, there is no new one.
 # - Pushing the tag vX.Y.Z publishes the release itself. The tag must be
 #   Cargo.toml's version.
 #
@@ -16,9 +17,16 @@ name: Release
 # its detached signature. Installed products accept an update only when
 # the manifest is signed by a key built into them.
 #
-# The jobs: plan -> build (per target; no secret) -> sign (the only job
+# The jobs: plan -> verify (every check of ci.yml on Windows, Linux and
+# macOS) and, beside it, build (per target; no secret) -> sign (the only job
 # that reads the signing key) -> publish (draft, fetch back, check again,
 # then make it public).
+#
+# Pull requests run most checks on Linux only. So `verify` is the one place
+# where every change has to pass on Windows and macOS, and nothing is signed
+# or published without it. A tag on the commit of a published RC is not
+# checked a second time: that RC could be published only because the very
+# same commit had passed. Any other tagged commit is.
 #
 # A pull request that changes the release pipeline runs plan and build
 # only (a rehearsal: nothing is signed with the real key, nothing is
@@ -35,8 +43,6 @@ on:
       - .github/windows-system-dlls.txt
       - rust/build.rs
       - rust/rust-toolchain.toml
-      - rust/Cargo.toml
-      - rust/Cargo.lock
       - rust/src/bin/**
       - rust/src/update/publish.rs
       - rust/src/update/manifest.rs
@@ -59,6 +65,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
       skip: ${{ steps.plan.outputs.skip }}
+      verified: ${{ steps.plan.outputs.verified }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -80,6 +87,12 @@ jobs:
               exit 1
             fi
             PRERELEASE=false
+            # An RC's tag is made when the RC is published.
+            RC="$(git tag --points-at "$GITHUB_SHA" -l "v$BASE-rc.*" | head -n 1)"
+            if [ -n "$RC" ]; then
+              echo "::notice::this commit passed every check as $RC"
+              echo "verified=true" >> "$GITHUB_OUTPUT"
+            fi
           else
             # Rehearse even on a tagged base. Only push runs can sign or publish.
             if [ "$GITHUB_EVENT_NAME" = push ] && git rev-parse -q --verify "refs/tags/v$BASE" >/dev/null; then
@@ -90,6 +103,16 @@ jobs:
             # The highest N, not the count: a deleted tag must not make a
             # number come twice.
             MAX="$(git tag -l "v$BASE-rc.*" | sed -n "s/^v${BASE//./\\.}-rc\.\([1-9][0-9]*\)$/\1/p" | sort -n | tail -n 1)"
+            # Compared with the last RC and not with the push before: a run
+            # that waits is replaced by the next push.
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$MAX" ]; then
+              SCOPE="$(.github/ci-scope.sh "v$BASE-rc.$MAX" "$GITHUB_SHA")"
+              if grep -qx 'code=false' <<< "$SCOPE"; then
+                echo "::notice::only documents changed since v$BASE-rc.$MAX: no release candidate"
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
             VERSION="$BASE-rc.$(( ${MAX:-0} + 1 ))"
             PRERELEASE=true
           fi
@@ -116,9 +139,17 @@ jobs:
             fi
           done
 
-  # The product for one target. No secret is in reach of this job: the
-  # manifest it makes and signs here is a rehearsal with a key made on the
-  # spot (it proves the pipeline for this target and is thrown away).
+  # Everything ci.yml has, on Windows, Linux and macOS. It hands nothing to
+  # the jobs below but its result.
+  verify:
+    name: verify
+    needs: plan
+    if: github.event_name == 'push' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.verified != 'true'
+    uses: ./.github/workflows/ci.yml
+
+  # The product for one target. No secret is in reach of this job. On a pull
+  # request, where nothing is signed, the Linux row rehearses the manifest and
+  # its signature with a key made on the spot and thrown away.
   build:
     name: build (${{ matrix.target }})
     needs: plan
@@ -128,12 +159,12 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, test: true }
-          - { target: aarch64-apple-darwin, os: macos-latest, test: true }
-          # Built on the arm64 runner; the tests are the arm64 row's.
-          - { target: x86_64-apple-darwin, os: macos-latest, test: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          # Built on the arm64 runner.
+          - { target: x86_64-apple-darwin, os: macos-latest }
           # The oldest Ubuntu runner there is: the lowest glibc.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, test: true }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -149,9 +180,6 @@ jobs:
         run: |
           rustup show active-toolchain
           rustup target add "$TARGET"
-      - name: cargo test
-        if: matrix.test
-        run: cargo test --locked
       - name: build the product
         env:
           BT_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
@@ -192,6 +220,7 @@ jobs:
           $imports | ForEach-Object { Write-Output "  $_" }
           if ($bad.Count) { Write-Output "::error::the product imports $($bad -join ', '), not in .github/windows-system-dlls.txt"; exit 1 }
       - name: rehearse the manifest and its signature with a key made here
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
         run: |
           cargo build --locked --bin bt-release
           TOOL="target/debug/bt-release"
@@ -217,8 +246,12 @@ jobs:
   # is cached and no action other than GitHub's own runs here.
   sign:
     name: sign
-    needs: [plan, build]
-    if: github.event_name == 'push'
+    needs: [plan, verify, build]
+    # (Without a status function in it, a skipped `verify` would skip this.)
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.build.result == 'success' &&
+      (needs.verify.result == 'success' ||
+      (needs.verify.result == 'skipped' && needs.plan.outputs.verified == 'true')) }}
     runs-on: ubuntu-latest
     environment: release
     outputs:
@@ -240,7 +273,7 @@ jobs:
             echo "::error::the release environment has no BT_RELEASE_SIGNING_KEY: v$VERSION cannot be published"
             exit 1
           else
-            echo "::warning::the release environment has no BT_RELEASE_SIGNING_KEY: v$VERSION was built and rehearsed, and is not published"
+            echo "::warning::the release environment has no BT_RELEASE_SIGNING_KEY: v$VERSION was built, and is not published"
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -287,7 +320,7 @@ jobs:
   publish:
     name: publish
     needs: [plan, sign]
-    if: needs.sign.outputs.signed == 'true'
+    if: ${{ !cancelled() && needs.sign.result == 'success' && needs.sign.outputs.signed == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
