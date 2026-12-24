@@ -120,6 +120,7 @@ pub(super) fn launch(
         seat: seat.to_string(),
         birth: birth.clone(),
         host: ProcessId::current(),
+        boot: super::super::identity::boot()?,
         slot: slot.name().into(),
         launcher: install::LaunchInfo::from_env().map(|i| i.launcher_version),
         digest,
@@ -208,19 +209,17 @@ const RECEIPT: &str = ".pty-supervisor-release-";
 fn receipt(area: &Path, seat: &str) -> PathBuf {
     area.join(format!("{RECEIPT}{seat}"))
 }
-
-/// The seats whose release has begun and is not finished.
+/// The seats whose removal was interrupted.
 pub(super) fn receipts(area: &Path) -> io::Result<Vec<String>> {
-    let mut seats = Vec::new();
+    let mut seats = vec![];
     for entry in fs::read_dir(area)? {
         let name = entry?.file_name();
-        if let Some(seat) = name.to_str().and_then(|name| name.strip_prefix(RECEIPT)) {
+        if let Some(seat) = name.to_str().and_then(|n| n.strip_prefix(RECEIPT)) {
             if seat_dir(area, seat).is_ok() {
                 seats.push(seat.to_owned());
             }
         }
     }
-    seats.sort();
     Ok(seats)
 }
 
@@ -228,7 +227,7 @@ pub(super) fn resume(
     root: &Path,
     area: &Path,
     seat: &str,
-    birth: &str,
+    birth: Option<&str>,
 ) -> io::Result<Option<Status>> {
     let path = receipt(area, seat);
     if !path.try_exists()? {
@@ -239,7 +238,10 @@ pub(super) fn resume(
     let dir = seat_dir(area, seat)?;
     intent.check(&dir)?;
     require(
-        install == root && intent.birth == birth && done.birth == birth && done.exited,
+        install == root
+            && done.birth == intent.birth
+            && birth.is_none_or(|birth| birth == intent.birth)
+            && done.exited,
         "wrong release receipt",
     )?;
     finish_release(root, &dir, &intent, &path)?;
@@ -302,12 +304,13 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
 
 /// What a seat's folder holds beside the unsaved output, in the order in which
 /// it goes.
-const FILES: [&str; 8] = [
+const FILES: [&str; 9] = [
     "secret",
     "generation",
     "startup",
     NOT_STARTED,
     left::SHELL,
+    left::LOCK,
     "finished",
     "result",
     "intent",
@@ -438,6 +441,7 @@ mod tests {
                 seat: seat.into(),
                 birth: Uuid::new_v4().to_string(),
                 host: ProcessId::current(),
+                boot: [0; 16],
                 slot: "a".into(),
                 launcher: None,
                 digest: digest.clone(),
@@ -482,12 +486,12 @@ mod tests {
         let (third, three) = reserve("00000003");
         finish(&third);
         FAIL_REMOVE.with(|p| p.replace(Some(parent.join(&two.birth))));
-        assert!(resume(&root, &root, &two.seat, &two.birth).is_err());
+        assert!(resume(&root, &root, &two.seat, Some(&two.birth)).is_err());
         FAIL_REMOVE.with(|p| p.replace(None));
         assert!(exe.is_file());
         release(&root, &third, &three, &done(&three)).unwrap();
         assert!(exe.is_file());
-        assert!(resume(&root, &root, &two.seat, &two.birth)
+        assert!(resume(&root, &root, &two.seat, Some(&two.birth))
             .unwrap()
             .is_some());
         assert!(!parent.exists());
@@ -503,6 +507,7 @@ mod tests {
             "generation",
             "startup",
             left::SHELL,
+            left::LOCK,
             "finished",
             "result",
             "intent",
@@ -538,6 +543,7 @@ mod tests {
                     seat: seat.into(),
                     birth: birth.clone(),
                     host: dead,
+                    boot: [0; 16],
                     slot: "a".into(),
                     launcher: None,
                     digest,
@@ -567,7 +573,7 @@ mod tests {
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup", left::SHELL] {
+            for name in ["secret", "generation", "startup", left::SHELL, left::LOCK] {
                 fs::write(dir.join(name), []).unwrap();
             }
             for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {

@@ -298,7 +298,7 @@ fn a_silent_peer_blocks_the_trial_until_its_deadline() {
         exited: false,
     };
     let intent = json!({
-        "area":area.0,"seat":id,"birth":status.birth,"host":me,"slot":"a",
+        "area":area.0,"seat":id,"birth":status.birth,"host":me,"boot":([0u8; 16]),"slot":"a",
         "launcher":null,"digest":"0".repeat(64),"version":"0.5.1","protocol":3,"args":[]
     });
     fs::write(dir.join("intent"), intent.to_string()).unwrap();

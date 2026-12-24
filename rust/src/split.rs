@@ -1089,6 +1089,9 @@ pub struct Snapshot {
     /// The tabs of `open` whose PTY a holder keeps, with the end of what is
     /// brought of each (BT-003 FR-87).
     pub kept: Vec<KeptSave>,
+    /// The tabs of `open` that wait, because it is not certain what an earlier
+    /// host left of their PTYs: their histories stay as they are, whole.
+    pub held: Vec<String>,
     /// PTYs that nothing is wanted of once this is on disk.
     pub over: Vec<Link>,
 }
