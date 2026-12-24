@@ -93,6 +93,11 @@ impl Family {
                 break;
             }
         }
+        // The next look may be long after this one. A number that neither a
+        // process nor a session has any more can be anybody's by then.
+        let taken: HashSet<_> = all.iter().flat_map(|e| [e.pid, e.session]).collect();
+        self.known.retain(|pid, _| taken.contains(pid));
+        self.sessions.retain(|id| taken.contains(id));
         // SAFETY: asks for a number only.
         let me = unsafe { libc::geteuid() };
         let mut left = Left::default();
@@ -145,9 +150,9 @@ fn processes() -> io::Result<Vec<Entry>> {
     Ok(pids.into_iter().filter_map(entry).collect())
 }
 
-/// `sys/proc_info.h`.
+/// `sys/proc_info.h` (1 is a process of the system).
 #[cfg(target_os = "macos")]
-const PROC_FLAG_TRACED: u32 = 1;
+const PROC_FLAG_TRACED: u32 = 2;
 
 #[cfg(target_os = "macos")]
 fn entry(pid: libc::pid_t) -> Option<Entry> {
@@ -188,4 +193,80 @@ fn entry(pid: libc::pid_t) -> Option<Entry> {
     let parent = fields.next()?.parse().ok()?;
     let session = fields.nth(1)?.parse().ok()?;
     Some(Entry { pid, parent, session, user: std::fs::metadata(path).ok()?.uid(), traced: false })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The second audit of #405, R2: a number is free once what had it has
+    /// ended, and stands for nothing of ours from then on.
+    #[test]
+    fn what_has_ended_is_forgotten() {
+        let start = || std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let (mut stays, mut goes) = (start(), start());
+        let mut family = Family::of(stays.id() as libc::pid_t);
+        let pid = goes.id() as libc::pid_t;
+        family.known.insert(pid, created_at(goes.id()).unwrap());
+        family.sessions.insert(pid);
+        assert_eq!(family.look().unwrap().ours.len(), 2);
+        goes.kill().unwrap();
+        goes.wait().unwrap();
+        let left = family.look().unwrap().ours;
+        let (known, sessions) = (family.known.len(), family.sessions.contains(&pid));
+        stays.kill().unwrap();
+        stays.wait().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!((known, sessions), (1, false));
+    }
+
+    /// The second audit of #405, R1: the flag is the one of the system's
+    /// header, and is there for a process that is traced.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_traced_process_is_told() {
+        let sdk = std::process::Command::new("xcrun").arg("--show-sdk-path").output().unwrap();
+        let sdk = String::from_utf8(sdk.stdout).unwrap();
+        let header = std::fs::read_to_string(format!("{}/usr/include/sys/proc_info.h", sdk.trim())).unwrap();
+        let value = header.lines().find_map(|line| {
+            let mut words = line.strip_prefix("#define")?.split_whitespace();
+            (words.next()? == "PROC_FLAG_TRACED").then(|| words.next())?
+        });
+        assert_eq!(value, Some(PROC_FLAG_TRACED.to_string().as_str()));
+
+        let mut said = [0; 2];
+        // SAFETY: the child calls nothing but the system before it is killed.
+        let pid = unsafe {
+            assert_eq!(libc::pipe(said.as_mut_ptr()), 0);
+            let pid = libc::fork();
+            if pid == 0 {
+                let done = libc::ptrace(libc::PT_TRACE_ME, 0, std::ptr::null_mut(), 0) == 0;
+                libc::write(said[1], (&done as *const bool).cast(), 1);
+                loop {
+                    libc::pause();
+                }
+            }
+            pid
+        };
+        assert!(pid > 0);
+        let mut done = 0u8;
+        let mut status = 0;
+        // SAFETY: a buffer of the size given; the child of this test.
+        let traced = unsafe {
+            assert_eq!(libc::read(said[0], (&mut done as *mut u8).cast(), 1), 1);
+            let traced = entry(pid).map(|e| e.traced);
+            libc::kill(pid, libc::SIGKILL);
+            // (A traced one is heard of also when it only stops.)
+            while libc::waitpid(pid, &mut status, 0) == pid && libc::WIFSTOPPED(status) {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            libc::close(said[0]);
+            libc::close(said[1]);
+            traced
+        };
+        assert_eq!(done, 1, "this system lets nobody be traced");
+        assert_eq!(traced, Some(true));
+        // (This one is not.)
+        assert_eq!(entry(std::process::id() as libc::pid_t).map(|e| e.traced), Some(false));
+    }
 }
