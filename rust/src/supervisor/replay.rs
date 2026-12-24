@@ -237,7 +237,7 @@ impl Memory {
 
 /// The image part of a v1 recovery record. Only the tail of converted
 /// history crosses IPC here. No raw file, decoder or cache is serialized.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     version: u8,
@@ -271,6 +271,12 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "unverifiable PTY output position",
     )
+}
+impl std::fmt::Debug for Point {
+    /// Not what the terminal showed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Point(raw {}, out {})", self.raw, self.out)
+    }
 }
 impl Point {
     /// Kept with this checkpoint by the holder. Obtain it over the

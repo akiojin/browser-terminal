@@ -137,7 +137,8 @@ pub fn pty_probe(backend: &dyn PtyBackend, timeout: Duration) -> bool {
                     break;
                 }
             }
-            PtyEvent::Exited => break,
+            // (A probe is never kept: `PtyBackend::spawn` keeps nothing.)
+            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) | PtyEvent::Exited => break,
         }
     }
     pty.kill();

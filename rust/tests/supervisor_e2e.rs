@@ -8,6 +8,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 const PRODUCT: &str = env!("CARGO_BIN_EXE_browser-terminal");
@@ -33,11 +34,7 @@ impl Area {
 
     fn config(&self, name: &str, persist: bool) -> (PathBuf, u16) {
         let path = self.0.join(name);
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_port();
         fs::write(&path, format!(
             "port = {port}\nbind = '127.0.0.1'\ntoken = '{TOKEN}'\ntray_enabled = false\napi_enabled = true\npersist_sessions = {persist}\n"
         )).unwrap();
@@ -48,6 +45,19 @@ impl Area {
 impl Drop for Area {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Not one the system hands out by itself: between this and the product's
+/// bind, a connection of a test beside this one could be given it.
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 1_000) as u16 * 10;
+    loop {
+        let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
     }
 }
 
