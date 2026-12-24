@@ -501,7 +501,7 @@ const RESUME_CHECKS = [
     },
   },
   {
-    id: 'R10', title: 'E2E: a tab is closed while the page\'s connection is broken; the page says that the session has ended, shows no other tab in its place, and sends what is typed nowhere; the tab the user then picks is opened',
+    id: 'R10', title: 'E2E: what is typed while the page\'s connection is broken is not sent when it is back; a tab is closed while it is broken: the page says that the session has ended, shows no other tab in its place, and sends what is typed nowhere; the tab the user then picks is opened',
     async run({ browser }) {
       const s = await startServer({ api: true });
       // The page reaches the server through a relay that can be shut.
@@ -527,15 +527,27 @@ const RESUME_CHECKS = [
         assert(await ui.waitRows(page, (r) => r.some((l) => PROMPT_RE.test(l))), 'no prompt');
         await ui.type(page, "echo ('last'+'-screen')");
         assert(await ui.waitRows(page, (r) => r.includes('last-screen')), 'the echo');
-        shut = true;
-        for (const x of sockets) x.destroy();
-        await page.waitForFunction(() => ws === null, null, { timeout: 10000 });
+        const cut = async () => {
+          shut = true;
+          for (const x of sockets) x.destroy();
+          await page.waitForFunction(() => ws === null, null, { timeout: 10000 });
+        };
+        // A break the session lives through: what is typed meanwhile is
+        // not sent with the first key after it.
+        await cut();
+        await page.keyboard.type('typed-in-the-gap', { delay: 5 });
+        shut = false;
+        await page.waitForFunction((id) => sessionId === id && ws && ws.readyState === 1 && inputSocket === ws, mine, { timeout: 30000 });
+        await ui.type(page, "echo ('back'+'-again')");
+        assert(await ui.waitRows(page, (r) => r.includes('back-again')), 'typing after the return');
+        assert(!(await ui.allLines(page)).some((l) => l.includes('typed-in-the-gap')), 'what was typed in the gap was sent after it');
+        await cut();
         assertEq((await request(s, 'POST', `/sessions/${mine}/close`)).status, 200, 'close');
         shut = false;
         await page.waitForFunction(() => document.getElementById('loadtitle').textContent === 'This session has ended.', null, { timeout: 30000 });
         const said = await page.evaluate(() => ({ id: sessionId, ws: ws === null, retry: document.getElementById('loadretry').hidden, shown: !document.getElementById('loading').hidden }));
         assertEq(said, { id: mine, ws: true, retry: true, shown: true }, 'the page');
-        assert((await ui.rows(page)).includes('last-screen'), 'its last screen is gone');
+        assert((await ui.rows(page)).includes('back-again'), 'its last screen is gone');
         await page.keyboard.type('typed-after-the-end', { delay: 5 });
         await page.keyboard.press('Enter');
         await sleep(6000); // past a poll of the list

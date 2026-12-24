@@ -3505,7 +3505,8 @@ function pickRecoverySession(sessions, excludeId) {
 // --- The way back to the tab that was on show (BT-009 FR-50; BT-006 FR-31) ------
 // `seat`: the tab this page is on: { id, shown (its hello came), alive,
 // run, assignment, kept (its shell outlives the server's own process),
-// any (the user asked for it whatever runs in it now) }.
+// any (the user asked for it whatever runs in it now, or has its shell
+// started anew) }.
 // Is `now` — its entry in the list, or a hello — the start of the shell
 // this page was showing? A tab whose shell ends with the server is another
 // matter: a restart gives it a new shell under the id it had, and the page
@@ -3521,28 +3522,30 @@ function seatSame(seat, now) {
 function seatVerdict(seat, list) {
   const now = Array.isArray(list) ? list.find((s) => s && s.id === seat.id) : null;
   if (!now) return "absent";
-  if (!seatSame(seat, now)) return "other";
   if (now.restarting) return "restarting";
+  if (!seatSame(seat, now)) return "other";
   // (One that was on show without a shell is shown so again.)
-  if (!now.alive && (!seat.shown || seat.alive)) return "stopped";
+  if (!now.alive && !seat.any && (!seat.shown || seat.alive)) return "stopped";
   return "attach";
 }
-// What is said of it over its last screen: { title, note }.
+// What is said of it, over its last screen if it was on show: { title, note }.
 var SEAT_KEPT = "Nothing typed here is sent. ";
-function seatNotice(why, past) {
+function seatNotice(why, past, shown) {
   switch (why) {
     case "ended": return { title: "This session has ended.",
-      note: "Its last screen stays here. Choose another tab" + (past ? ", or reopen it from Past sessions." : ".") };
+      note: (shown ? "Its last screen stays here. " : "") + "Choose another tab" + (past ? ", or reopen it from Past sessions." : ".") };
     case "other": return { title: "Another shell runs in this tab now.",
       note: SEAT_KEPT + "The one on this screen is gone. Try again opens the tab as it is now." };
     case "restarting": return { title: "The shell of this tab is being restarted.",
       note: SEAT_KEPT + "The tab comes back by itself." };
     case "stopped": return { title: "No shell runs in this tab now.",
-      note: SEAT_KEPT + "The tab comes back by itself when its shell is started (its menu in the list of tabs)." };
+      note: SEAT_KEPT + "The tab comes back by itself when a shell runs in it again. Try again opens it as it is now." };
     case "absent": return { title: "The server does not list this tab now.",
-      note: SEAT_KEPT + "The tab comes back by itself when it is listed again. Another tab can be chosen." };
+      note: SEAT_KEPT + "The tab comes back by itself if it is listed again. It may also be gone for good: another tab can be chosen." };
     case "starting": return { title: "The server is not ready yet.",
       note: SEAT_KEPT + "The tab comes back by itself." };
+    case "signin": return { title: "The sign-in has run out.",
+      note: SEAT_KEPT + "Reload the page and enter the token again." };
     default: return { title: "The server did not answer.",
       note: SEAT_KEPT + "The tab comes back by itself when it does." };
   }
@@ -7337,6 +7340,7 @@ let seatWhy = "";      // what the last look at the list said (seatVerdict)
 let seatBack = false;  // it came back, and the user has not gone on in it yet
 let seatSlow = false;  // the quick tries are used up: looked at with each poll of the list
 let seatTurn = 0;      // counts the looks: one that was overtaken is void
+let seatAsking = false; // the past sessions are being asked for
 const SEAT_QUICK = 5;  // tries with growing delays (15.5 s in all)
 function seatSet(next) {
   seat = next;
@@ -7352,7 +7356,8 @@ function seatSay(state, why) {
 }
 function seatNote(why) {
   // Over the last screen, which stays.
-  const notice = seatNotice(why, !!pastSupported);
+  seatWhy = why;
+  const notice = seatNotice(why, !!pastSupported, !!seat.shown);
   loadFail(notice.title, notice.note);
   load.error = notice.title; // (what holds now, not what went wrong first)
   load.final = why === "ended";
@@ -7363,6 +7368,9 @@ function seatLost() {
   if (!seat || seat.id !== sessionId) return;
   if (seatState !== "lost") seatSay("lost", "");
   seatBack = false;
+  // What was typed and did not get out is not sent later (a composition in
+  // hand is seen to when it ends).
+  if (!composing) ime.value = "";
 }
 function seatHello(msg) {
   // The tab is on show (again).
@@ -7418,7 +7426,7 @@ async function seatLook() {
       if (over()) return;
       if (res.headers.get("x-bt-restore-pending") === "1") { showRestoreHold(answered); return; }
       if (Array.isArray(answered)) list = answered;
-    } else if (res.status === 401) { if (!over()) notLetIn(); }
+    } else if (res.status === 401) { why = "signin"; if (!over()) notLetIn(); }
     else if (res.status === 503) {
       why = "starting";
       updating = !!((await res.json().catch(() => null)) || {}).updating;
@@ -7427,30 +7435,31 @@ async function seatLook() {
   if (over()) return;
   if (list) { seatJudge(list); return; }
   if (updating) { noteUpdating(); planReconnect(); return; }
-  seatWhy = why;
   seatNote(why);
   seatPlan();
 }
 async function seatJudge(list) {
   const turn = ++seatTurn, gen = attachGen;
-  let why = seatVerdict(seat, list);
+  const why = seatVerdict(seat, list);
   if (why === "attach") { connect(); return; }
+  if (why === "restarting") seat.any = true; // (the shell it gets then is the one asked for: BT-011 FR-14)
   if (why === "absent" && pastSupported !== false) {
     // Among the past sessions: it ended. Not there either: not known.
-    const answered = await refreshPast();
+    seatAsking = true;
+    const answered = await refreshPast().finally(() => { seatAsking = false; });
     if (turn !== seatTurn || gen !== attachGen || restoreHeld) return;
     if (answered && pastSupported && pastList.some((s) => s && s.id === seat.id)) { seatEnded(); return; }
   }
-  seatWhy = why;
   setStatus("disconnected", false);
   seatNote(why);
   seatPlan();
 }
-function seatPolled(list, gen) {
-  // The poll of the list, once the quick tries are used up. A page nobody
-  // sees waits until it is seen.
-  if (seatState !== "lost" || !seatSlow || ws || reconnectTimer || restoreHeld || gen !== attachGen || document.hidden) return;
-  seatJudge(list);
+function seatPolled(list, gen, why) {
+  // The poll of the list (null: no list came, and why), once the quick
+  // tries are used up. A page nobody sees waits until it is seen.
+  if (seatState !== "lost" || !seatSlow || seatAsking || ws || reconnectTimer || restoreHeld || gen !== attachGen || document.hidden) return;
+  if (list) seatJudge(list);
+  else if (seatWhy !== why) seatNote(why);
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden || seatState !== "lost" || ws) return;
@@ -7743,7 +7752,7 @@ function connect() {
     if (!streamSession) resetOutputQueue();
     seatLost();
     if (serverUpdating()) { setStatus(UPDATING_STATUS, null); loadUpdating(); }
-    else { setStatus("disconnected", false); loadFail("The connection was lost.", seatSlow ? seatNotice("silent").note : undefined); }
+    else { setStatus("disconnected", false); loadFail("The connection was lost."); }
     planReconnect();
   };
   sock.onerror = () => { if (ws === sock && !serverUpdating()) setStatus("error", false); };
@@ -7792,7 +7801,6 @@ function connect() {
             // is shown under the other one's screen, and nothing is typed
             // into it, unless the user says so.
             dropSocket();
-            seatWhy = "other";
             seatSlow = true;
             setStatus("disconnected", false);
             seatNote("other");
@@ -8203,10 +8211,11 @@ ime.addEventListener("input", () => {
   if (composing) return;
   if (inputGuarded() || inputReadOnly()) { ime.value = ""; return; } // stray switch or read-only text
   if (ime.value) {
-    // Clear only on a successful send: while disconnected, the text stays
-    // in the field and goes out with the next input event after recovery
-    // instead of vanishing without a trace.
-    if (sendInput(ime.value, true)) { ime.value = ""; if (viewOffset) { viewOffset = 0; requestRender(); } }
+    // Sent now or not at all: text that stayed in the field would go out
+    // with the first key after the connection is back, long after it was
+    // meant (BT-009 FR-50). That it was not sent is said on the screen.
+    if (sendInput(ime.value, true) && viewOffset) { viewOffset = 0; requestRender(); }
+    ime.value = "";
   }
 });
 let compositionOwner;
@@ -8218,11 +8227,8 @@ ime.addEventListener("compositionend", (e) => {
   requestRender();
   if (inputGuarded() || inputReadOnly()) { ime.value = ""; return; } // stray switch or read-only text
   if (compositionOwner !== inputOwner()) { ime.value = ""; return; }
-  if (e.data && !sendInput(e.data, true)) {
-    ime.value = e.data; // undelivered: the next input event retries it
-  } else {
-    ime.value = "";
-  }
+  if (e.data) sendInput(e.data, true);
+  ime.value = ""; // (sent or not: as above)
 });
 // --- the clipboard -----------------------------------------------------------
 // Text as it is copied out of the terminal: no spaces after a line's last
@@ -9670,6 +9676,7 @@ async function closeTabNow(id, sure) {
       if (next) switchToSession(next);
       else showNoSession();
     }
+    if (id === sideId) closeSide(document.activeElement === sideFrame); // (closed from here: nothing for the pane to say — FR-50)
     // Gone from the strip now, not with the next answer of the list.
     sessionList = sessionList.filter((s) => s.id !== id);
     await refreshSessions();
@@ -10266,6 +10273,7 @@ async function deleteGroup(id) {
   } else {
     result = await rowRequest("DELETE", path, undefined, "delete the empty group");
   }
+  if (result && result.ok && data.sessions.includes(sideId)) closeSide(document.activeElement === sideFrame); // (as in closeTabNow)
   await refreshSessions();
   refreshPast();
   if (result.status === 409) {
@@ -10509,7 +10517,7 @@ async function refreshSessions() {
     ]);
     if (res.status === 401) notLetIn();
     if (res.ok || res.status === 503) serverHasTray = res.headers.get("x-bt-tray") === "1";
-    if (!res.ok) return false;
+    if (!res.ok) { seatPolled(null, gen, res.status === 503 ? "starting" : res.status === 401 ? "signin" : "silent"); return false; }
     const list = await res.json();
     let groups = null;
     if (groupsRes && groupsRes.status === 404) { groupsOff = true; groups = []; }
@@ -10553,9 +10561,11 @@ async function refreshSessions() {
       updateTitle();
       updateControlStates();
     }
+    // (As in seatJudge. A restart that did not happen changes nothing.)
+    if (cur && ws && seat && seat.id === cur.id) seat.any = !!cur.restarting || (seat.any && cur.run !== seat.run);
     seatPolled(sessionList, gen);
     return true;
-  } catch (e) {}
+  } catch (e) { seatPolled(null, gen, "silent"); }
   return false;
 }
 // Poll the session list so the tabs follow sessions created, exited or
@@ -12102,7 +12112,7 @@ function retryNow() {
   if (seatState) {
     if (seatState === "ended") { refreshSessions(); return; }
     // What the page would not do by itself: open the tab whatever runs in it.
-    if (seatWhy === "other") seat.any = true;
+    if (seatWhy === "other" || seatWhy === "stopped") seat.any = true;
     dropSocket();
     seatSlow = false;
     if (load && load.state === "failed") { load.note = "Trying again…"; paintLoading(); }

@@ -2,8 +2,9 @@
 // FR-50, Issue #365), run against a server made up here.
 //
 // The code is the page's own, cut out of src/ui.html as it stands: the
-// recovery, connect(), sendInput(), leaveClosedTab() and retryNow(). What
-// they use of the rest of the page is given below by name — a name that
+// recovery, connect(), sendInput(), what is typed into the hidden field,
+// the poll of the list, choosing a tab, leaveClosedTab(), retryNow() and the
+// page around a side pane. What they use of the rest of the page is given below by name — a name that
 // is not in the list is an error, not a silent stub. Time is the test's.
 const fs = require("fs");
 const path = require("path");
@@ -26,6 +27,10 @@ const HELPERS = cut("/* === UI-HELPERS-BEGIN === */", "/* === UI-HELPERS-END ===
 const PAGE = cut("let reconnectTimer = null;", "// Typing into several tabs at once (BT-009 FR-39)") +
   cut("function sendInput(data, typed, auto) {", "function sendResize(cols, rows) {") +
   cut("function leaveClosedTab(sock) {", "function landAfterClose() {") +
+  cut('ime.addEventListener("input", () => {', "// --- the clipboard ----") +
+  cut("function inputOwner() {", "function operationHeaders(id) {") +
+  cut("function switchToSession(id, chosen = true) {", "function openNewSession(profile, cwdOf, group) {") +
+  cut("async function refreshSessions() {", "// Poll the session list so the tabs follow") +
   cut("function retryNow() {", 'document.getElementById("errreconnect").onclick');
 
 // A server with tabs, and a page that is open on one of them.
@@ -112,7 +117,9 @@ async function open(options = {}) {
     sessionId: "aaaa0001", token: "", newSessionWanted: false, newProfile: null, newCwdOf: null, newGroup: null,
     ws: null, inputSocket: null, lastHello: null, sessionList: [], pastList: [], pastSupported: true, pastPreviewOff: false,
     load: null, term: { cols: 80, rows: 24, feed: noop, setHistoryStart: noop }, viewOffset: 0, screenSession: "aaaa0001",
-    currentLabel: "", currentUserName: null, currentCwd: "", activeToSay: null, ime: { value: "", focus: noop },
+    currentLabel: "", currentUserName: null, currentCwd: "", activeToSay: null,
+    ime: { value: "", focus: noop, on: {}, addEventListener(type, f) { this.on[type] = f; } }, composing: false, preeditText: "",
+    sideId: null, groupsOff: true, groupList: [], groupRecent: [], groupsKnown: false, activePending: null, serverHasTray: false, currentAlive: false,
     castIds: new Set(), castSupported: false, sayTyped: false, boxSel: null, olderAsked: false, errorAlertArmed: false,
     closeFailureText: null, lastErrorText: "", awaitingReplay: false, replayRestored: false, olderAfterAttach: null, helloHistory: { from: 0, oldest: 0 },
     closedTabPending: null, sessionListShown: 0, sessionListSeq: 0, LAST_SESSION_KEY: "last",
@@ -129,18 +136,14 @@ async function open(options = {}) {
       return answer(200, server.tabs, server.held ? { "x-bt-restore-pending": "1" } : {});
     },
     async refreshPast() { try { const r = await page.fetchWithin("/past-sessions"); if (!r.ok) return false; page.pastList = (await r.json()).sessions; return true; } catch { return false; } },
-    // (The poll of the list, as refreshSessions does it.)
-    async refreshSessions() {
-      const gen = api.attachGen;
-      try { const r = await page.fetchWithin("/sessions"); if (!r.ok) return false; page.sessionList = await r.json(); api.seatPolled(page.sessionList, gen); return true; } catch { return false; }
-    },
+    showScreen() { page.load = null; },
     historyPositions: () => ({ from: 0, oldest: 0 }), pickRecoverySession: null, measure: () => ({ cols: 80, rows: 24 }),
     headerControlFocused: () => false, updateRecovery: () => "", inView: () => true, viewLanding: (list) => (list[0] || {}).id || null,
     errorBarAfterEvent: () => "", newScreen: () => page.term, castTargets: () => [], castEligible: () => true,
-    readOnlySession: () => false, ownsLock: () => false, tabAfterClose: () => null, liveGroups: () => [], showedNone: 0,
+    readOnlySession: () => false, inputReadOnly: () => false, ownsLock: () => false, tabAfterClose: () => null, liveGroups: () => [], showedNone: 0,
   };
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
-    "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "sendResize", "showScreen", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
+    "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
     "tabNote", "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
   const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatNotice };")();
   Object.assign(page, helpers);
@@ -155,15 +158,18 @@ async function open(options = {}) {
     set(target, name, value) { target[name] = value; return true; },
   });
   const api = new Function("scope", "with (scope) { " + PAGE +
-    "\nreturn { connect, retryNow, sendInput, seatSet, seatTake, seatKeep, seatUsed, seatPolled, seatSay, fallbackAttach, dropSocket, get attachGen() { return attachGen; }," +
+    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }," +
     " get seat() { return seat; }, get state() { return seatState; }, get why() { return seatWhy; }, get back() { return seatBack; }, get slow() { return seatSlow; }, get updating() { return serverUpdating(); } }; }")(scope);
   // The page polls the list every five seconds, seen or not.
-  timers.set(nextTimer++, { at: now + 5000, every: 5000, run: () => { page.refreshSessions(); } });
-  const choose = (id) => { api.seatSet({ id, shown: false }); page.sessionId = id; page.errorAlertArmed = true; api.connect(); };
+  timers.set(nextTimer++, { at: now + 5000, every: 5000, run: () => { api.refreshSessions(); } });
+  const choose = (id) => api.switchToSession(id);
+  // As the browser does it: the text lands in the field, then the event.
+  const type = (text) => { page.ime.value += text; page.ime.on.input(); };
+  const compose = (text) => { page.ime.on.compositionstart({}); page.composing = true; page.ime.on.compositionend({ data: text }); };
   const connected = () => (page.ws && page.ws.readyState === 1 && page.inputSocket === page.ws ? page.ws.tab : null);
   const show = async (hidden) => { page.document.hidden = hidden; for (const f of page.document.listeners) f(); await settle(); };
   if (options.start !== false) { api.connect(); await wait(10); }
-  return { server, page, api, wait, choose, connected, show, sockets };
+  return { server, page, api, wait, choose, type, compose, connected, show, sockets };
 }
 
 (async () => {
@@ -184,8 +190,10 @@ async function open(options = {}) {
     eq(h.seatVerdict({ ...plain, alive: false }, [{ ...now, alive: false }]), "attach", "verdict: it was on show without a shell already");
     eq(h.seatVerdict(plain, [{ ...now, alive: false, restarting: true }]), "restarting", "verdict: its shell is being restarted");
     eq([h.seatVerdict(plain, [{ id: "b", alive: true }]), h.seatVerdict(plain, []), h.seatVerdict(plain, null)], ["absent", "absent", "absent"], "verdict: not in the list");
-    for (const why of ["ended", "other", "restarting", "stopped", "absent", "starting", "silent", ""]) {
-      const n = h.seatNotice(why, true);
+    eq(h.seatVerdict({ ...plain, any: true }, [{ ...now, alive: false }]), "attach", "verdict: …which the user may ask to see as it is");
+    ok(/last screen/.test(h.seatNotice("ended", true, true).note) && !/last screen/.test(h.seatNotice("ended", true, false).note), "notice: a last screen only where there was one");
+    for (const why of ["ended", "other", "restarting", "stopped", "absent", "starting", "signin", "silent", ""]) {
+      const n = h.seatNotice(why, true, true);
       ok(n.title && n.note, "notice: " + (why || "(none)") + " says what and what now");
     }
     ok(/Past sessions/.test(h.seatNotice("ended", true).note) && !/Past sessions/.test(h.seatNotice("ended", false).note), "notice: Past sessions only where the server keeps them");
@@ -216,6 +224,38 @@ async function open(options = {}) {
     await t.wait(6000);
     eq([t.connected(), t.server.inputs], ["aaaa0001", []], "stop of " + name + ": back by itself, nothing sent again");
     ok(t.server.attaches.every((id) => id === "aaaa0001"), "stop of " + name + ": no other tab was asked for");
+  }
+
+  // What is typed while the connection is gone is not sent later: not with
+  // the next key, not when a composition is confirmed.
+  for (const [name, away, resumed] of [["the stream goes on", 1000, true], ["a new attach", 1000, false], ["a tab kept over 30 s", 30000, false]]) {
+    const t = await open({ server: { tabs: [{ id: "aaaa0001", name: "one", alive: true, run: "run-a", assignment: 0, kept: away > 20000 }] } });
+    t.type("a");
+    t.page.ime.value = "left"; // (a field with something in it when the connection breaks)
+    t.server.up = false; t.server.cut();
+    if (!resumed) t.server.resumable = null;
+    eq(t.page.ime.value, "", "typed while away, " + name + ": nothing stays in the field at the break");
+    await t.wait(100);
+    t.type("rm -rf work");
+    eq(t.page.ime.value, "", "typed while away, " + name + ": …nor of a word typed after it");
+    t.compose("\u524a\u9664");
+    eq(t.page.ime.value, "", "typed while away, " + name + ": …nor of a composition");
+    await t.wait(away);
+    t.server.up = true;
+    await t.wait(9000);
+    eq(t.connected(), "aaaa0001", "typed while away, " + name + ": back");
+    t.type("l");
+    t.compose("\u3042");
+    eq(t.server.inputs, [["aaaa0001", "a"], ["aaaa0001", "l"], ["aaaa0001", "\u3042"]], "typed while away, " + name + ": only what is typed afterwards is sent");
+  }
+  {
+    // (Nor what is typed before the session is there for the first time, as ever.)
+    const t = await open({ start: false });
+    t.api.connect();
+    t.type("l");
+    await t.wait(10);
+    t.type("s");
+    eq(t.server.inputs, [["aaaa0001", "s"]], "typed before the first hello: not sent with the next key either");
   }
 
   // Hidden: no look until it is seen again, then at once.
@@ -254,6 +294,21 @@ async function open(options = {}) {
     eq([t.connected(), t.api.state], ["bbbb0002", ""], "ended while away: the user's choice is opened");
   }
 
+  {
+    // The tab picked then cannot be reached at first.
+    const t = await open();
+    t.server.cut();
+    t.server.close("aaaa0001", "exit");
+    await t.wait(2000);
+    t.server.refuse = true;
+    t.choose("bbbb0002");
+    await t.wait(40000);
+    eq([t.api.state, t.api.seat.id], ["lost", "bbbb0002"], "ended, and the tab picked then is out of reach: that one is waited for");
+    t.server.refuse = false;
+    await t.wait(6000);
+    eq(t.connected(), "bbbb0002", "…and opened when it can be");
+  }
+
   // …or right after it is back, before the user goes on in it.
   {
     const t = await open();
@@ -282,6 +337,19 @@ async function open(options = {}) {
     eq(t.api.back, true, "back: what the page sends by itself is not the user going on");
   }
 
+  {
+    // After a restart of the server too: the new shell ends at once.
+    const t = await open();
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(20000);
+    t.server.up = true; t.server.tab("aaaa0001").run = "run-a2";
+    await t.wait(6000);
+    eq([t.connected(), t.api.back], ["aaaa0001", true], "back with a new shell: not gone on in yet");
+    t.server.close("aaaa0001", "exit");
+    await t.wait(6000);
+    eq([t.api.state, t.server.attaches.includes("bbbb0002")], ["ended", false], "…and ended: said, and no other tab");
+  }
+
   // Not in the list for a while, and not among the past sessions.
   {
     const t = await open();
@@ -303,10 +371,25 @@ async function open(options = {}) {
     t.server.status = 503;
     await t.wait(60000);
     eq([t.api.state, t.page.load.error], ["lost", "The server is not ready yet."], "503: waited for, and said");
+    t.server.up = false;
+    await t.wait(6000);
+    eq(t.page.load.error, "The server did not answer.", "…then silent: said as it is now");
+    t.server.up = true;
+    await t.wait(6000);
+    eq(t.page.load.error, "The server is not ready yet.", "…and 503 again");
     t.server.status = 200;
     t.server.tab("aaaa0001").alive = false;
     await t.wait(10000);
     eq([t.connected(), t.api.why], [null, "stopped"], "start pending: the page waits with the last screen");
+    {
+      const u = await open();
+      u.server.cut(); u.server.resumable = null;
+      u.server.tab("aaaa0001").alive = false;
+      await u.wait(1000);
+      u.api.retryNow();
+      await u.wait(100);
+      eq(u.connected(), "aaaa0001", "start pending: Try again opens it as it is");
+    }
     ok(!t.server.attaches.includes("bbbb0002"), "start pending: no other tab");
     t.server.tab("aaaa0001").alive = true;
     await t.wait(6000);
@@ -348,6 +431,26 @@ async function open(options = {}) {
     eq(t.connected(), "aaaa0001", "kept, the same start after 200 s: back by itself");
   }
 
+  {
+    // The user has its shell started anew (BT-011 FR-14): the page follows.
+    for (const seen of [true, false]) {
+      const t = await open({ server: { tabs: [{ id: "aaaa0001", name: "one", alive: true, run: "run-a", assignment: 0, kept: true }] } });
+      t.server.tab("aaaa0001").restarting = true;
+      if (seen) await t.api.refreshSessions(); // (as "tabs_moved" has it done)
+      t.server.cut(); t.server.resumable = null;
+      if (!seen) await t.wait(600);
+      Object.assign(t.server.tab("aaaa0001"), { restarting: false, run: "run-b", assignment: "x" });
+      await t.wait(9000);
+      eq(t.connected(), "aaaa0001", "kept, restarted by the user (" + (seen ? "seen before" : "seen after") + " the break): the new shell is shown");
+    }
+    const t = await open({ server: { tabs: [{ id: "aaaa0001", name: "one", alive: true, run: "run-a", assignment: 0, kept: true }] } });
+    t.server.tab("aaaa0001").restarting = true;
+    await t.api.refreshSessions();
+    t.server.tab("aaaa0001").restarting = false;
+    await t.api.refreshSessions();
+    eq(t.api.seat.any, false, "kept, a restart that did not happen: the same start only, as before");
+  }
+
   // The user picks another tab while the page is looking.
   {
     const t = await open();
@@ -377,6 +480,28 @@ async function open(options = {}) {
     await t.wait(1000);
     eq([t.connected(), t.api.state, t.page.load, t.page.status], ["bbbb0002", "", null, "connected — two"], "another tab chosen while the past sessions are asked for: it is not taken away again");
   }
+  {
+    // Past sessions that take longer than the poll's five seconds.
+    const t = await open();
+    t.server.up = false; t.server.cut();
+    await t.wait(20000);
+    t.server.close("aaaa0001", "exit");
+    t.server.up = true;
+    const ask = t.page.refreshPast;
+    t.page.refreshPast = () => new Promise((r) => t.page.setTimeout(() => r(ask()), 7000));
+    await t.wait(15000);
+    eq(t.api.state, "ended", "a slow answer about the past sessions is waited for");
+  }
+  {
+    // A list that asks for the restore to be looked at first.
+    const t = await open();
+    t.server.held = true; t.server.cut(); t.server.resumable = null;
+    let shown = 0;
+    t.page.document.getElementById = (id) => ({ appendChild() {}, showModal() { shown++; } });
+    t.page.document.createElement = () => ({});
+    await t.wait(60000);
+    eq([shown, t.connected(), t.server.attaches.length], [1, null, 1], "restore on hold: shown once, nothing attached");
+  }
   // One connection at a time, whatever overlaps.
   {
     const t = await open();
@@ -384,7 +509,7 @@ async function open(options = {}) {
     await t.wait(40000);
     t.server.up = true;
     await t.show(true); await t.show(false); await t.show(true); await t.show(false);
-    t.page.refreshSessions(); t.page.refreshSessions();
+    t.api.refreshSessions(); t.api.refreshSessions();
     await t.wait(10000);
     eq([t.connected(), t.sockets.filter((s) => s.readyState < 2).length], ["aaaa0001", 1], "looks that overlap end in one connection");
   }
@@ -475,6 +600,33 @@ async function open(options = {}) {
     await t.wait(1000);
     t.api.sendInput("x", true);
     eq([t.connected(), t.page.outer.at(-1).away], ["aaaa0001", false], "pane: back and gone on in — closed again as any pane is");
+  }
+
+  // The page around a side pane: the pane stays while it has something to
+  // say, or what is typed would go to the tab on the left.
+  {
+    const code = cut("function closeSide(refocus) {", "function focusSide() {") + cut("function sideKeep() {", "function paintSplitControl() {") +
+      "const heard = " + cut('(e) => {\n  const msg = e.data;\n  if (e.origin', "\nif (PANE) ime.addEventListener").replace(/\);\s*$/, ";");
+    const frame = {};
+    const outer = {
+      sideId: "bbbb0002", sideAway: false, sideWanted: null, sessionId: "aaaa0001", PANE: false, SIDE_KEY: "k", location: { origin: "o" }, window: { focus() {} },
+      sessionList: [{ id: "aaaa0001" }, { id: "bbbb0002" }], sideFrame: { contentWindow: frame }, document: { activeElement: null }, ime: { focus() {} },
+      sessionStorage: { removeItem() {} }, sidePane: { classList: { remove() {} } }, panesEl: { classList: { remove() {} } }, paneSplit: {}, splitBtn: { setAttribute() {} },
+      sidePaneCan: (list, shown, id) => id !== shown && list.some((s) => s.id === id),
+    };
+    for (const name of ["applySplit", "paintTabMarks", "paintSide", "runTabKey", "refreshSessions", "paintSideFocus", "openSide"]) outer[name] = () => {};
+    const o = new Function("o", "with (o) { " + code + "\nreturn { sideKeep, heard }; }")(outer);
+    const say = (msg, source = frame) => o.heard({ origin: "o", source, data: { bt: "pane", ...msg } });
+    say({ type: "away", id: "bbbb0002", away: true });
+    outer.sessionList = [{ id: "aaaa0001" }];
+    o.sideKeep();
+    eq(outer.sideId, "bbbb0002", "around a pane: it stays while its tab is away");
+    say({ type: "away", id: "bbbb0002", away: false }, {});
+    o.sideKeep();
+    eq(outer.sideId, "bbbb0002", "around a pane: only the pane itself says so");
+    say({ type: "away", id: "bbbb0002", away: false });
+    o.sideKeep();
+    eq([outer.sideId, outer.sideAway], [null, false], "around a pane: it goes with its tab otherwise");
   }
 
   if (failures) { console.error("\n" + failures + " FAILED"); process.exit(1); }
