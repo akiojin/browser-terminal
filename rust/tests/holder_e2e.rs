@@ -822,8 +822,18 @@ mod operator {
         let (all, code) = supervisor(&area, &["list"]);
         assert!(code == 3 && all.contains("c3000003\n  NOT CONFIRMED") && all.contains("notes\n  not a session"), "{all}");
         assert!(first.holder.kill());
-        let (all, code) = supervisor(&area, &["list"]);
-        assert!(code == 3 && all.contains("NOT CONFIRMED: its holder is gone"), "{all}");
+        // (Its channel can still be there for a moment when it counts as
+        // gone: the last of its threads closes it.)
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (all, code) = supervisor(&area, &["list"]);
+            assert!(code == 3 && all.contains("NOT CONFIRMED"), "{all}");
+            if all.contains("NOT CONFIRMED: its holder is gone") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{all}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let (all, code) = supervisor(&area, &["stop", SEAT]);
         assert!(code == 1 && all.contains("was NOT ended"), "{all}");
         assert!(state.join(SEAT).join("intent").is_file());
