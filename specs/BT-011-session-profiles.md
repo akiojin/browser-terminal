@@ -1,7 +1,8 @@
 # BT-011 セッションプロファイル
 
-- 版: 2
+- 版: 3
 - 状態: 確定
+- 版 3 の出典: Issue #407（2026-12-24）。固定入口が製品に渡す変数を、席に渡さない（FR-5）
 - 版 2 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
   [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 出典: [Issue #277](https://github.com/akiojin/browser-terminal/issues/277)（2026-12-16）の
@@ -83,7 +84,7 @@
 ### 起動時の環境
 
 - FR-5（注入）: サーバーは起動する子プロセスにだけ、その席の確定した環境を渡す。
-  親環境 → 既存の除外規則（`NO_COLOR`）→ `unset` → 明示した値 → bt 固有の値
+  親環境 → 除外規則（`NO_COLOR` と、固定入口が製品に渡す `BT_LAUNCH*`）→ `unset` → 明示した値 → bt 固有の値
   の順に組み立てる。サーバー自身や他の席の環境を変更せず、値をシェルのコマンド文字列や
   引数に展開しない。WSL へ渡すプロファイル変数は
   本人が明示的に選んだものに限る。WSL 用に一つも選んでいない場合はその旨を示す。

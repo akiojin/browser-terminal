@@ -7,6 +7,7 @@
 //! live PTY only through a [`PtyWorker`], which runs the blocking calls on a
 //! thread of its own.
 
+use bt_install::layout::env as names;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -33,7 +34,18 @@ pub mod unix;
 /// It says nothing about the terminal in the page, which shows colour, and
 /// handed down it turns colour off in every program of every session.
 /// A session that names one of these itself (`SpawnSpec::env`) still gets it.
-pub const NOT_INHERITED: &[&str] = &["NO_COLOR"];
+///
+/// What the launcher tells the product that it starts is not for the shells
+/// of its tabs: a product started from one, past the launcher, would take
+/// itself for the one that the launcher had started (BT-001 FR-16).
+pub const NOT_INHERITED: &[&str] = &[
+    "NO_COLOR",
+    names::LAUNCHER_VERSION,
+    names::LAUNCHER_ENTRY,
+    names::LAUNCH_ID,
+    names::LAUNCH_SLOT,
+    names::LAUNCH_REASON,
+];
 
 /// What to start, and how.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
