@@ -448,3 +448,42 @@ fn a_program_prints_on_while_an_update_is_applied() {
         kept.close();
     }
 }
+
+/// BT-002 FR-49: what is kept is not left without a bt.
+#[test]
+fn a_quit_during_an_update_ends_what_is_kept() {
+    for when in [Quit::Trying, Quit::HandedOver, Quit::Alone, Quit::Committed] {
+        quits_during_an_update(when, &[KEEP]);
+    }
+}
+
+/// Only the next version is asked, and nothing is its own yet: the old one
+/// goes on.
+#[test]
+fn a_next_version_that_is_asked_to_end_leaves_everything_to_the_old_one() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let picks = world.picks();
+    let env = [KEEP, ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())];
+    let (host, before) = world.host_with_two_tabs(&env);
+    let (old, shells) = (world.who().unwrap().1, kept.shells());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    let mut next = 0;
+    wait_for("the next version", Duration::from_secs(60), || {
+        let (version, pid) = world.who().unwrap_or_default();
+        next = pid;
+        version == "0.5.1"
+    });
+    world.pick(&format!("quit@{next}"));
+    wait_for("the old version again", Duration::from_secs(60), || {
+        host.output().contains("service resumed")
+    });
+    assert_eq!(world.wait_serving(OLD), old);
+    assert_eq!(world.selection(), (Slot::A, None));
+    let why = world.get("/update/status").json().unwrap().to_string();
+    assert!(why.contains("it was asked to end"), "{why}");
+    kept.goes_on(&before, &shells, "still here");
+    kept.close();
+}

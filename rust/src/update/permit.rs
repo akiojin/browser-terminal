@@ -14,7 +14,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bt_install::selection::{self, Selection, Slot};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,11 @@ pub const FORMAT: u64 = 1;
 /// Whoever replaces the selection record holds this lock while comparing
 /// and writing.
 pub const SELECTION_LOCK: &str = "selection.lock";
+/// The candidate was asked to end before it had a permit, and takes none any
+/// more: the run it was tried in.
+const DECLINED: &str = "declined";
+/// The predecessor was asked to end when it had handed over already: the run.
+const QUIT: &str = "quit";
 /// How long a permit is good for. The candidate uses it within seconds;
 /// this bounds how long a forgotten one could be picked up.
 pub const PERMIT_TTL: Duration = Duration::from_secs(120);
@@ -85,12 +90,66 @@ fn permit_path(install: &Path) -> PathBuf {
 /// The predecessor's last act before it leaves: the permit, on disk.
 /// `Err`: there is no permit, and the predecessor does not leave.
 pub fn issue(install: &Path, permit: &Permit) -> io::Result<()> {
+    let _settled = lock(install)?;
+    if noted(install, DECLINED, &permit.run_id) {
+        return Err(io::Error::other("the next version was asked to end"));
+    }
     write_atomically(&permit_path(install), &serde_json::to_vec_pretty(permit).expect("a permit is plain data"))
 }
 
 /// Withdraw a permit that was issued (the predecessor stays after all).
 pub fn withdraw(install: &Path) {
     let _ = fs::remove_file(permit_path(install));
+    for note in [DECLINED, QUIT] {
+        let _ = fs::remove_file(install.join(UPDATE_DIR).join(note));
+    }
+}
+
+fn lock(install: &Path) -> io::Result<fs::File> {
+    let dir = install.join(UPDATE_DIR);
+    fs::create_dir_all(&dir)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(SELECTION_LOCK))?;
+    // (Whoever else has it needs it for a moment only.)
+    let until = Instant::now() + LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+fn noted(install: &Path, note: &str, run_id: &str) -> bool {
+    fs::read(install.join(UPDATE_DIR).join(note)).is_ok_and(|run| run == run_id.as_bytes())
+}
+
+/// The candidate was asked to end (FR-49). `Ok(None)`: it can, and its
+/// predecessor stays, because there is no permit and none comes any more.
+/// `Ok(Some)`: the predecessor has left or is about to, and what it has
+/// handed over is this process's to end.
+pub fn decline(install: &Path, claim: &Claim) -> Result<Option<Permit>, PermitError> {
+    let io = |e: io::Error| PermitError::Io(e.to_string());
+    let _settled = lock(install).map_err(io)?;
+    match take(install, claim) {
+        Ok(permit) => Ok(Some(permit)),
+        Err(PermitError::None) => {
+            write_atomically(&install.join(UPDATE_DIR).join(DECLINED), claim.run_id.as_bytes()).map_err(io)?;
+            Ok(None)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// The predecessor was asked to end after it had issued the permit: for the
+/// candidate, which sees it once this process is gone.
+pub fn leave_quit(install: &Path, run_id: &str) -> io::Result<()> {
+    write_atomically(&install.join(UPDATE_DIR).join(QUIT), run_id.as_bytes())
+}
+
+pub fn take_quit(install: &Path, run_id: &str) -> bool {
+    noted(install, QUIT, run_id) && fs::remove_file(install.join(UPDATE_DIR).join(QUIT)).is_ok()
 }
 
 /// Who asks for the permit.
@@ -294,7 +353,7 @@ mod tests {
     }
 
     fn update_files(install: &Install) -> Vec<String> {
-        install.names().into_iter().filter(|n| n.starts_with("update/")).collect()
+        install.names().into_iter().filter(|n| n.starts_with("update/") && !n.ends_with(SELECTION_LOCK)).collect()
     }
 
     /// FR-27: the permit is used once.
@@ -307,6 +366,39 @@ mod tests {
         assert_eq!(take(&install.0, &claim()), Ok(permit()));
         assert!(update_files(&install).is_empty());
         assert_eq!(take(&install.0, &claim()), Err(PermitError::None));
+    }
+
+    /// FR-49: either the candidate goes and its predecessor stays, or the
+    /// other way round.
+    #[test]
+    fn a_candidate_that_declines_gets_no_permit_any_more() {
+        let install = Install::new();
+        assert_eq!(decline(&install.0, &claim()), Ok(None));
+        assert!(issue(&install.0, &permit()).is_err());
+        assert_eq!(take(&install.0, &claim()), Err(PermitError::None));
+        // That was for this run.
+        let next = Permit { run_id: "run-2".into(), ..permit() };
+        issue(&install.0, &next).unwrap();
+        assert_eq!(decline(&install.0, &claim()), Err(PermitError::OtherRun { permit: "run-2".into() }));
+        assert_eq!(decline(&install.0, &Claim { run_id: "run-2", ..claim() }), Ok(Some(next)));
+        withdraw(&install.0);
+        issue(&install.0, &permit()).unwrap();
+        withdraw(&install.0);
+        assert!(update_files(&install).is_empty());
+    }
+
+    /// FR-49: what the predecessor leaves is for its own candidate, once.
+    #[test]
+    fn a_quit_is_left_for_one_run_and_taken_once() {
+        let install = Install::new();
+        assert!(!take_quit(&install.0, "run-1"));
+        leave_quit(&install.0, "run-1").unwrap();
+        assert!(!take_quit(&install.0, "run-2"));
+        assert!(take_quit(&install.0, "run-1"));
+        assert!(!take_quit(&install.0, "run-1"));
+        leave_quit(&install.0, "run-1").unwrap();
+        withdraw(&install.0);
+        assert!(!take_quit(&install.0, "run-1"));
     }
 
     /// FR-27: another run, another process (another pid, or the same pid

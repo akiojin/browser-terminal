@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bt_install::selection::{self, Slot};
@@ -54,6 +55,23 @@ pub fn log(install: &Path, line: &str) {
         let _ = writeln!(file, "{} pid={} {line}", now_ms(), std::process::id());
     }
 }
+
+/// Fault injection (debug builds): stay at the point named by
+/// `BT_DEBUG_UPDATE_WAIT_AT` for as long as the file named by
+/// `BT_DEBUG_UPDATE_GATE` is there.
+pub fn wait_at(install: &Path, point: &str) {
+    if !cfg!(debug_assertions) || !std::env::var("BT_DEBUG_UPDATE_WAIT_AT").is_ok_and(|at| at == point) {
+        return;
+    }
+    let Some(gate) = std::env::var_os("BT_DEBUG_UPDATE_GATE") else { return };
+    log(install, &format!("waiting at {point}"));
+    let until = Instant::now() + Duration::from_secs(60);
+    while Path::new(&gate).exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub const ASKED_TO_END: &str = "it was asked to end";
 
 const LAST_WORDS: &str = "cannot go on: ";
 
@@ -251,6 +269,8 @@ pub struct Candidate {
     pub timing: Timing,
     pub permit_wait: Duration,
     pub predecessor_exit_wait: Duration,
+    /// bt is to end (FR-49): said to this process, or left by its predecessor.
+    pub asked: Arc<AtomicBool>,
 }
 
 impl Candidate {
@@ -263,6 +283,7 @@ impl Candidate {
             timing: super::verdict::TIMING,
             permit_wait: PERMIT_WAIT,
             predecessor_exit_wait: PREDECESSOR_EXIT_WAIT,
+            asked: Arc::default(),
         }
     }
 
@@ -275,12 +296,22 @@ impl Candidate {
         // The permit (FR-26, FR-27). Only the predecessor issues it, as
         // its last act; it names exactly this process.
         let started = Instant::now();
+        let mut declined = false;
         let permit = loop {
             // Looked at BEFORE the permit is: a predecessor that issued
             // the permit and left right after is not taken for one that
             // left without.
             let gone = !self.order.predecessor.is_running();
             let claim = Claim { run_id: &self.order.run_id, slot: self.slot, sha256: &self.order.candidate_sha256, process: self.process, now_ms: now_ms() };
+            if self.asked.load(Ordering::Acquire) && !std::mem::replace(&mut declined, true) {
+                match permit::decline(&self.install, &claim) {
+                    Ok(None) => return gave_up(ASKED_TO_END.to_string(), gone),
+                    Ok(Some(permit)) => break permit,
+                    // Not settled with the predecessor: it may leave at any
+                    // moment, so this goes on, and bt ends after that.
+                    Err(e) => log(&self.install, &format!("asked to end, and goes on: {e}")),
+                }
+            }
             match permit::take(&self.install, &claim) {
                 Ok(permit) => break permit,
                 Err(PermitError::None) => {}
@@ -295,6 +326,7 @@ impl Candidate {
             std::thread::sleep(pause);
         };
         build::die_at("candidate:permit-taken");
+        wait_at(&self.install, "candidate:permit-taken");
 
         // Confirmed (FR-23.3): the predecessor's end is seen, and this
         // process has lived on for a while since.
@@ -312,6 +344,10 @@ impl Candidate {
                 Err(why) => return gave_up(format!("not confirmed: {why}"), !self.order.predecessor.is_running()),
             }
             std::thread::sleep(pause);
+        }
+        wait_at(&self.install, "candidate:before-commit");
+        if permit::take_quit(&self.install, &self.order.run_id) {
+            self.asked.store(true, Ordering::Release);
         }
         build::die_at("candidate:before-commit");
 
@@ -470,6 +506,42 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(selection_of(&install), before);
+    }
+
+    /// FR-49: asked to end, it goes only where its predecessor stays.
+    #[test]
+    fn a_candidate_that_is_asked_to_end_settles_with_its_predecessor_who_goes() {
+        let install = Install::new();
+        let before = selection_of(&install);
+        let asked = || {
+            let candidate = candidate(&install, gone());
+            candidate.asked.store(true, Ordering::Release);
+            candidate
+        };
+        let started = Instant::now();
+        match asked().run(&install.0) {
+            Ending::GaveUp { why, .. } => assert_eq!(why, ASKED_TO_END),
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_millis(300));
+        let candidate = asked();
+        assert!(permit::issue(&install.0, &permit_for(&candidate, &before)).is_err());
+        assert_eq!(selection_of(&install), before);
+        // It has the permit: whoever is asked, there is nobody else.
+        permit::withdraw(&install.0);
+        permit::issue(&install.0, &permit_for(&candidate, &before)).unwrap();
+        assert!(matches!(candidate.run(&install.0), Ending::Committed(_)));
+    }
+
+    /// FR-49: the predecessor was asked after it had handed over.
+    #[test]
+    fn a_candidate_sees_that_its_predecessor_was_asked_to_end() {
+        let install = Install::new();
+        let candidate = candidate(&install, gone());
+        permit::issue(&install.0, &permit_for(&candidate, &selection_of(&install))).unwrap();
+        permit::leave_quit(&install.0, &candidate.order.run_id).unwrap();
+        assert!(matches!(candidate.run(&install.0), Ending::Committed(_)));
+        assert!(candidate.asked.load(Ordering::Acquire));
     }
 
     /// AC-6: the selection record is not what the permit expects.

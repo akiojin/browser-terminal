@@ -2541,6 +2541,94 @@ fn the_page_keeps_its_tabs_when_the_update_fails() {
     assert_eq!(world.selection(), (Slot::A, None));
 }
 
+/// When Quit comes (BT-002 FR-49), and who is asked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Quit {
+    /// The old version, while the next one is being tried.
+    Trying,
+    /// The old version, which has handed over already.
+    HandedOver,
+    /// The next version, which is alone and not committed.
+    Alone,
+    /// The next version, committed, and before it has the tabs.
+    Committed,
+}
+
+/// Wherever it comes: bt ends, everything it had ends with it, and the tabs
+/// are there at the next start.
+fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
+    let world = World::new();
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let gate_name = gate.to_str().unwrap();
+    let mut env = vec![("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_UPDATE_GATE", gate_name)];
+    let (point, waits) = match when {
+        Quit::Trying => (None, "on trial"),
+        Quit::HandedOver => (Some(("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:after-permit")), "waiting at predecessor:after-permit"),
+        Quit::Alone => (Some(("BT_DEBUG_UPDATE_WAIT_AT", "candidate:before-commit")), "waiting at candidate:before-commit"),
+        Quit::Committed => (Some(("BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT", gate_name)), "waiting after commit"),
+    };
+    env.extend(point);
+    env.extend(extra);
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let old = world.who().unwrap().1;
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for(waits, Duration::from_secs(60), || world.trial_log().contains(waits));
+    let asked = match when {
+        Quit::Trying | Quit::HandedOver => old,
+        Quit::Alone | Quit::Committed => world.who().unwrap().1,
+    };
+    assert_eq!(asked == old, matches!(when, Quit::Trying | Quit::HandedOver));
+    world.pick(&format!("quit@{asked}"));
+    // (Until it has been read.)
+    std::thread::sleep(Duration::from_millis(500));
+    fs::remove_file(&gate).unwrap();
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    let shells = || -> Vec<u32> { fs::read_to_string(&world.count).unwrap().lines().map(|l| l.split(' ').next().unwrap().parse().unwrap()).collect() };
+    let said = || format!("{when:?}\n{}\n{}", host.output(), world.trial_log());
+    wait_for("every shell to end", Duration::from_secs(60), || world.who().is_none() && !shells().iter().any(|pid| stub_runs(*pid)));
+    // (Also not a moment later.)
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(world.who().is_none(), "{}", said());
+    // None was started only to end.
+    assert_eq!(shells().len(), 2, "{}", said());
+    assert!(!world.config_dir.join("pty-supervisor").exists(), "{}", said());
+    let (slots, version, headline) = match when {
+        Quit::Trying => ((Slot::A, None), OLD, "no update applied; service stopped as before"),
+        _ => ((Slot::B, Some(Slot::A)), "0.5.1", "updated to 0.5.1"),
+    };
+    assert_eq!(world.selection(), slots, "{}", said());
+    assert!(world.headline().starts_with(headline), "{}\n{}", world.headline(), said());
+    let _next = world.start_host(extra);
+    world.wait_serving(version);
+    assert_eq!(world.sessions(), before, "{}", said());
+    for ((id, _, _), line) in before.iter().map(|tab| (tab, ["cargo build", "tail -f log"])) {
+        let text = world.transcript(id);
+        assert_eq!(line.iter().filter(|line| text.contains(&format!("got: {line}"))).count(), 1, "{text}");
+    }
+    wait_for("a new shell for each tab", Duration::from_secs(20), || shells().len() == 4);
+    for (id, _, _) in &before {
+        let _ = world.request("DELETE", &format!("/sessions/{id}"), None);
+    }
+    wait_for("the shells to go", Duration::from_secs(20), || !shells().iter().any(|pid| stub_runs(*pid)));
+}
+
+#[test]
+fn a_quit_while_an_update_is_being_tried_comes_first() {
+    quits_during_an_update(Quit::Trying, &[]);
+}
+#[test]
+fn a_quit_after_the_handover_is_for_the_next_version() {
+    quits_during_an_update(Quit::HandedOver, &[]);
+}
+#[test]
+fn a_quit_before_the_commit_ends_nothing_half() {
+    quits_during_an_update(Quit::Alone, &[]);
+    quits_during_an_update(Quit::Committed, &[]);
+}
+
 /// A holder record appears after the selection changed, before restore.
 /// The candidate must keep the commit and show a read-only hold.
 #[test]

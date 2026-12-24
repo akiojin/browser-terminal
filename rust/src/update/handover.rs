@@ -43,6 +43,8 @@ pub struct Plan {
     pub tabs: Vec<(String, String)>,
 }
 
+pub const ASKED_TO_END: &str = "bt was asked to end while the update was being tried";
+
 /// The predecessor may leave: the permit is on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandedOver {
@@ -61,9 +63,13 @@ fn record(journal: &mut Journal, run_id: &str, phase: Phase) -> Result<(), Strin
 /// Start the candidate and see it through to Stable; then the permit.
 /// `Err`: no permit exists, the candidate is not running, and the reason
 /// is in the record. The caller takes up service again.
-pub fn hand_over(plan: &Plan, journal: &mut Journal) -> Result<HandedOver, String> {
+///
+/// `asked`: bt is to end (BT-002 FR-49). Until the permit is there that comes
+/// first, and nothing is handed over; the reason is then [`ASKED_TO_END`].
+pub fn hand_over(plan: &Plan, journal: &mut Journal, asked: &dyn Fn() -> bool) -> Result<HandedOver, String> {
     let mut candidate = None;
-    let result = attempt(plan, journal, &mut candidate);
+    permit::withdraw(&plan.install); // (What an earlier one has left.)
+    let result = attempt(plan, journal, &mut candidate, asked);
     if let Err(why) = &result {
         // The candidate goes, with everything that was made for it.
         if let Some(process) = candidate {
@@ -103,7 +109,9 @@ fn with_names(why: &str, tabs: &[(String, String)]) -> String {
     told
 }
 
-fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>) -> Result<HandedOver, String> {
+fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>, asked: &dyn Fn() -> bool) -> Result<HandedOver, String> {
+    let goes_on = || if asked() { Err(ASKED_TO_END.to_string()) } else { Ok(()) };
+    goes_on()?;
     // What is started is what was verified, and the record is still the
     // one the slot was chosen against.
     if !still_matches(&plan.staged.path, plan.staged.size, &plan.staged.sha256).map_err(|e| e.to_string())? {
@@ -150,6 +158,7 @@ fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>
     let mut trial = Trial::start(plan.run_id.clone(), plan.timing, now_ms());
     while trial.stage() != Stage::Stable {
         std::thread::sleep(Duration::from_millis(100));
+        goes_on()?;
         if !process.is_running() {
             let why = trial::last_words(&plan.install, process.pid).map(|why| format!(": {why}")).unwrap_or_default();
             return Err(format!("the candidate ended while it was on trial (at {:?}){why}", trial.stage()));
@@ -182,6 +191,7 @@ fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>
 
     // The permit: this process's last act. It goes into the record first —
     // a permit that cannot be recorded is not issued.
+    goes_on()?;
     record(journal, &plan.run_id, Phase::Permitted)?;
     let now = now_ms();
     let permit = Permit {
@@ -198,6 +208,7 @@ fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>
     };
     permit::issue(&plan.install, &permit).map_err(|e| format!("the handover permit could not be written: {e}"))?;
     build::die_at("predecessor:after-permit");
+    trial::wait_at(&plan.install, "predecessor:after-permit");
     Ok(HandedOver { candidate: process })
 }
 

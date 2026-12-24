@@ -83,6 +83,12 @@ pub fn left_behind(area: &Path) -> Result<(), String> {
     check(area)
 }
 
+/// Whether there are terminals (or what is left of some) that no server ends
+/// by going.
+pub fn anything_kept(area: &Path) -> bool {
+    area.join(STATE).exists()
+}
+
 /// Ready and Commit must both reject unknown state in the real store. Who
 /// keeps terminals asks every holder there is (BT-002 FR-46).
 pub fn check_trial(area: &Path) -> Result<(), String> {

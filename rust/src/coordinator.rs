@@ -1387,6 +1387,7 @@ pub struct Core {
     /// The guard is not Running. For the handlers, which answer 503
     /// without asking the actor.
     updating: Arc<AtomicBool>,
+    ends: Arc<AtomicBool>,
 }
 
 /// 8 hex characters, the Node server's id format.
@@ -1436,10 +1437,16 @@ impl Core {
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
             handover_reply: None,
             updating: Arc::new(AtomicBool::new(false)),
+            ends: Arc::default(),
         }
     }
 
     /// Whether an update handover is under way, readable from any thread.
+    /// Whether tabs get shells.
+    fn starts(&self) -> bool {
+        self.backend.starts() && !self.ends.load(Ordering::Acquire)
+    }
+
     pub fn updating_flag(&self) -> Arc<AtomicBool> {
         self.updating.clone()
     }
@@ -1903,6 +1910,9 @@ impl Core {
     /// Start a session's shell: the one of its profile, or — with none, or
     /// with one the config does not have — the shell of `+`.
     fn spawn_shell(&self, id: &str, generation: uuid::Uuid, cwd: &Path, launch: Option<&Launch>) -> std::io::Result<PtyWorker> {
+        if self.ends.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("bt is to end"));
+        }
         let shell = launch.map_or(&self.cfg.shell, |l| &l.profile.shell);
         let spec = SpawnSpec {
             program: shell.program.clone(),
@@ -1958,7 +1968,7 @@ impl Core {
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
         let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
-        let starts = self.backend.starts();
+        let starts = self.starts();
         let due = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
         let should_start = due && starts;
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
@@ -3172,7 +3182,9 @@ impl Core {
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
         let left = self.backend.has_left();
-        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(Session::goes_on) {
+        // (Where nothing is kept, all is saved and has ended.)
+        let ends = self.backend.keeps_on() && self.ends.load(Ordering::Acquire) || self.sessions.iter().any(Session::goes_on);
+        if !left && self.guard.state() == GuardState::Saved && ends {
             // Not handed over after all, and nothing goes on without a host:
             // an ordinary stop.
             self.guard.resume();
@@ -3674,7 +3686,7 @@ impl Core {
                 // exited until the next start (BT-003 FR-92). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
-                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() && self.backend.starts() {
+                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() && self.starts() {
                     let line = format!(
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
@@ -3908,6 +3920,7 @@ impl Core {
 pub struct Coordinator {
     tx: mpsc::UnboundedSender<Command>,
     updating: Arc<AtomicBool>,
+    ends: Arc<AtomicBool>,
     running: watch::Receiver<Option<Running>>,
 }
 
@@ -3916,7 +3929,7 @@ impl Coordinator {
     pub fn start(cfg: CoreConfig, backend: Arc<dyn PtyBackend>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
-        let updating = core.updating_flag();
+        let (updating, ends) = (core.updating_flag(), core.ends.clone());
         let (tell, running) = watch::channel(core.running());
         tokio::spawn(async move {
             loop {
@@ -3942,7 +3955,7 @@ impl Coordinator {
                 tell.send_if_modified(|was| std::mem::replace(was, now) != now);
             }
         });
-        Coordinator { tx, updating, running }
+        Coordinator { tx, updating, ends, running }
     }
 
     /// The terminals that go on without the server, as their number changes.
@@ -3963,6 +3976,13 @@ impl Coordinator {
     /// Only one that never executed the restore: it has no terminals.
     pub async fn abandon(&self) {
         self.ask(|reply| Command::Abandon { reply }).await;
+    }
+
+    /// bt is to end, and [`Coordinator::shutdown`] follows: no tab gets a
+    /// shell any more, also in a restore that is under way. What is kept is
+    /// still taken up, so that the last save has it (BT-002 FR-49).
+    pub fn ends(&self) {
+        self.ends.store(true, Ordering::Release);
     }
 
     /// An update handover is under way: creations and input are refused.
