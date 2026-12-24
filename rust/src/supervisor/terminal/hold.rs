@@ -45,12 +45,6 @@ pub struct Ticket(u64);
 /// One hold. Witnesses taken for it prove nothing about a later one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Case(u64);
-impl Case {
-    /// What the page is told, and answers.
-    pub fn number(self) -> u64 {
-        self.0
-    }
-}
 /// No two holds of this process have the same number, whatever the seat.
 fn number() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);

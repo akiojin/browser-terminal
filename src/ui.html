@@ -7979,6 +7979,9 @@ function connect() {
         } else if (msg.type === "terminal_step") {
           takeTerminalStep(msg);
         } else if (msg.type === "terminal_state") {
+          // What follows begins with a whole character.
+          decoder = new TextDecoder("utf-8");
+          if (numbered) streamDecoder = decoder;
           takeTerminalState(msg);
         } else if (msg.type === "terminal_hold") {
           noteTerminalHold(msg.why);

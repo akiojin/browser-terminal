@@ -787,7 +787,7 @@ pub enum Command {
     /// The program made it known again.
     TerminalKnown { session: String },
     /// What the page has made of the state it was sent (BT-009 FR-52).
-    TerminalAnswer { session: String, client: u64, case: u64, state: String },
+    TerminalAnswer { session: String, client: u64, case: u64, state: follow::Theirs },
     TerminalReset { session: String, client: u64, key: Option<String> },
     Opened { id: String, saved: bool },
     PtyNotStarted { id: String, generation: uuid::Uuid, why: String },
@@ -984,12 +984,12 @@ impl Session {
 
     /// The end of its output in the save that is being made, if a holder
     /// keeps it.
-    fn kept_save(&self, events: &mpsc::UnboundedSender<Command>) -> Option<split::KeptSave> {
+    fn kept_save(&mut self, events: &mpsc::UnboundedSender<Command>) -> Option<split::KeptSave> {
         let kept = self.kept.as_ref()?;
         let (_, point) = kept.place.as_ref()?;
         let start = kept.starts_at((self.scrollback.base() + self.scrollback.len()) as u64);
         let who = kept.link.0.identity();
-        Some(split::KeptSave {
+        let mut save = split::KeptSave {
             link: kept.link.clone(),
             place: split::recovery::Retained {
                 seat: split::recovery::Seat {
@@ -1007,8 +1007,10 @@ impl Session {
                 started: kept.started,
                 lost_to: None,
             },
-            terminal: self.recorded(events),
-        })
+            terminal: None,
+        };
+        save.terminal = self.recorded(&save.place, events);
+        Some(save)
     }
 
     fn input_activity(&mut self) {
@@ -1685,7 +1687,8 @@ impl Core {
             }
         }
         let open: Vec<OpenSave> = self.sessions.iter_mut().map(Session::save).collect();
-        let kept = self.sessions.iter().filter_map(|s| s.kept_save(&self.events)).collect();
+        let events = &self.events;
+        let kept = self.sessions.iter_mut().filter_map(|s| s.kept_save(events)).collect();
         let over = std::mem::take(&mut self.over);
         // (Output that waited for a save longer than memory can hold.)
         let mut lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
@@ -2386,6 +2389,8 @@ impl Core {
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
         if let Some((_, steps)) = steps {
+            // (The steps say where a program began below another.)
+            session.restored_pending_seal = false;
             follow::replay(client, replay_from as u64, &replay, &steps);
         } else if !replay.is_empty() {
             if let Some(cut_ms) = cut_ms {
@@ -2424,6 +2429,7 @@ impl Core {
         if std::mem::take(&mut session.unseen) | std::mem::take(&mut session.bell) {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
         }
+        self.terminal_page_back(id, client);
     }
 
     fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>, kept: Option<(Point, Option<Loss>, Waiting)>) {
@@ -3647,7 +3653,7 @@ impl Core {
                 }
             }
             Command::TerminalKnown { session } => self.terminal_known(&session),
-            Command::TerminalAnswer { session, client, case, state } => self.terminal_answer(&session, client, case, &state),
+            Command::TerminalAnswer { session, client, case, state } => self.terminal_answer(&session, client, case, state),
             Command::TerminalReset { session, client, key } => self.terminal_reset(&session, client, key),
             Command::PtyExited { id, generation } => {
                 if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
@@ -3794,7 +3800,7 @@ impl Coordinator {
 
     /// See [`Command::TerminalAnswer`].
     pub fn terminal_answer(&self, attached: &Attached, case: u64, state: String) {
-        self.send(Command::TerminalAnswer { session: attached.session.clone(), client: attached.client, case, state });
+        self.send(Command::TerminalAnswer { session: attached.session.clone(), client: attached.client, case, state: follow::theirs(&state) });
     }
     pub fn terminal_reset(&self, attached: &Attached, key: Option<String>) {
         self.send(Command::TerminalReset { session: attached.session.clone(), client: attached.client, key });

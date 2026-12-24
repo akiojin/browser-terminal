@@ -1,6 +1,6 @@
 // The terminal's state beside a kept PTY, and the pages it is shown to
 // (BT-003 FR-86/87, BT-009 FR-51/52).
-use super::kept_tests::{after, here, holder, opens, save, served, started, writes};
+use super::kept_tests::{after, here, holder, save, served, started, writes};
 use super::*;
 use crate::pty::Retained as _;
 use crate::supervisor::output::{Keep, Output, LIMITS};
@@ -23,12 +23,25 @@ struct Page {
 }
 impl Page {
     fn opens(rig: &mut Rig, id: &str) -> Self {
-        let mut page = Self {
-            client: Some(opens(rig, id)),
-            ..Self::default()
-        };
+        let mut page = Self::attaches(rig, id);
         page.reads(rig, id);
         page
+    }
+    /// It is not served yet.
+    fn attaches(rig: &mut Rig, id: &str) -> Self {
+        Self {
+            client: Some(rig.attach_to(id)),
+            ..Self::default()
+        }
+    }
+    /// What the thread that follows the output says to it comes.
+    fn is_asked(&mut self, rig: &mut Rig, id: &str) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.asked.is_none() {
+            assert!(Instant::now() < until, "it was not asked");
+            rig.pump();
+            self.reads(rig, id);
+        }
     }
     fn reads(&mut self, rig: &mut Rig, id: &str) {
         served(rig, id);
@@ -104,7 +117,7 @@ impl Page {
     fn answers_with(&mut self, rig: &mut Rig, id: &str, state: Json) {
         let (case, _) = self.asked.take().unwrap();
         let (client, session) = (self.number(), id.to_owned());
-        let state = state.to_string();
+        let state = follow::theirs(&state.to_string());
         rig.core.handle(Command::TerminalAnswer {
             session,
             client,
@@ -284,11 +297,7 @@ fn what_is_not_known_is_held_until_the_program_resets() {
     assert!(!page.types(&mut rig, &id));
     // The program's own reset. The page shows that it has it, too.
     writes(&mut rig, 0, b"\x1bcnew");
-    let until = Instant::now() + Duration::from_secs(20);
-    while page.asked.is_none() && Instant::now() < until {
-        rig.pump();
-        page.reads(&mut rig, &id);
-    }
+    page.is_asked(&mut rig, &id);
     assert!(!page.types(&mut rig, &id));
     page.answers(&mut rig, &id);
     assert_eq!(page.holds(), [Json::Null]);
@@ -504,4 +513,175 @@ fn another_program_has_a_terminal_of_its_own() {
     let ours = State::decode(state.to_string().as_bytes()).unwrap();
     assert_eq!(page.before.clone().unwrap().unwrap().on_page(), ours.on_page());
     assert_eq!(page.screen(), "\n\n\n\n\n$");
+}
+
+/// The audit of #403, 1: what was asked for before a gap says nothing of what
+/// comes after it.
+#[test]
+fn a_state_from_before_a_gap_ends_no_hold() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    drop(Page::opens(&mut rig, &id)); // (All there was to tell is told.)
+    let mut page = Page::attaches(&mut rig, &id);
+    rig.core.terminal_lost(&id);
+    page.reads(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert_eq!(held(&mut rig, &id), Some("output-gap"));
+    assert!(!page.types(&mut rig, &id));
+    // The same while it is asked in place.
+    writes(&mut rig, 0, b"\x1bc");
+    page.is_asked(&mut rig, &id);
+    rig.core.terminal_lost(&id);
+    page.answers(&mut rig, &id);
+    assert_eq!(held(&mut rig, &id), Some("output-gap"));
+    let mut second = Page::opens(&mut rig, &id);
+    assert!(!second.types(&mut rig, &id));
+}
+
+/// 2a: the state is lost to the server, not to the page that has followed it.
+#[test]
+fn a_page_that_cannot_be_told_the_state_does_not_type() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    let image = b"\x1b]7373;bt;image;1;90;90;auto;auto;1;0\x07";
+    writes(&mut rig, 0, image);
+    let mut second = Page::opens(&mut rig, &id);
+    assert_eq!(second.holds(), ["image-size"]);
+    assert!(second.asked.is_none() && !second.types(&mut rig, &id));
+    assert!(page.types(&mut rig, &id));
+    assert_eq!(held(&mut rig, &id), None);
+    // The program resets its terminal, and is at it again before the page
+    // was asked; then once more.
+    writes(&mut rig, 0, &[b"\x1bc", &image[..]].concat());
+    second.reads(&mut rig, &id);
+    writes(&mut rig, 0, b"\x1bcdone");
+    second.is_asked(&mut rig, &id);
+    assert!(page.asked.is_none(), "it needs no asking");
+    second.answers(&mut rig, &id);
+    assert_eq!(second.holds().last(), Some(&Json::Null));
+    assert!(second.types(&mut rig, &id));
+    // The person can do it as well.
+    writes(&mut rig, 0, image);
+    let mut third = Page::opens(&mut rig, &id);
+    assert_eq!(third.holds(), ["image-size"]);
+    third.resets(&mut rig, &id, None);
+    third.answers(&mut rig, &id);
+    assert!(third.types(&mut rig, &id));
+}
+
+/// 2b: after a gap the history alone does not make the terminal, whoever had
+/// the tab.
+#[test]
+fn a_page_after_a_reset_is_given_the_terminal_there_is() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    let mut page = Page::opens(&mut rig, &id);
+    assert!(page.hello.get("terminal").is_none());
+    rig.core.terminal_lost(&id);
+    page.resets(&mut rig, &id, None);
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    let mut second = Page::opens(&mut rig, &id);
+    assert!(!second.types(&mut rig, &id));
+    let (_, state) = second.asked.clone().unwrap();
+    assert_eq!((&state["alt"], &state["mouse"]), (&Json::Null, &json!([])));
+    second.answers(&mut rig, &id);
+    assert!(second.types(&mut rig, &id));
+}
+
+/// 3: the connection broke before the answer came.
+#[test]
+fn a_page_that_is_back_is_asked_again() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    let first = page.asked.take().unwrap();
+    let back = |rig: &mut Rig, page: &Page| {
+        for viewing in [false, true] {
+            let (session, client) = (id.clone(), page.number());
+            rig.core.handle(Command::Viewing {
+                session,
+                client,
+                viewing,
+            });
+        }
+    };
+    back(&mut rig, &page);
+    page.is_asked(&mut rig, &id);
+    let second = page.asked.clone().unwrap();
+    assert_ne!(first.0, second.0);
+    page.asked = Some(first);
+    page.answers(&mut rig, &id);
+    assert!(!page.types(&mut rig, &id), "that question is over");
+    page.asked = Some(second);
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    // Nothing is open any more.
+    back(&mut rig, &page);
+    page.reads(&mut rig, &id);
+    assert!(page.asked.is_none() && page.types(&mut rig, &id));
+}
+
+/// 4: the place goes on, and there is no output.
+#[test]
+fn a_record_at_another_place_has_its_state() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let first = states(&rig, 0);
+    writes(&mut rig, 0, b"\x1b]1337;File=name=YQ==;size=3:AAAA\x07");
+    save(&mut rig, &p);
+    let second = states(&rig, 0);
+    assert!(second.len() == 1 && first != second, "{second:?}");
+    let mut rig = after(&p, rig, here);
+    assert_eq!(held(&mut rig, &id), None);
+}
+
+#[test]
+fn a_tab_that_nobody_follows_still_opens() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let dies = |rig: &mut Rig| {
+        let session = rig.core.session_mut(&id).unwrap();
+        session.terminal.as_mut().unwrap().dies();
+    };
+    dies(&mut rig);
+    let mut page = Page::opens(&mut rig, &id);
+    assert!(page.printed.ends_with(b"file"));
+    assert_eq!(page.holds(), ["no-record"]);
+    assert!(!page.types(&mut rig, &id));
+    page.resets(&mut rig, &id, None);
+    assert_eq!(held(&mut rig, &id), Some("restart-needed"));
+    save(&mut rig, &p);
+}
+
+#[test]
+fn a_state_that_comes_late_is_saved_after_all() {
+    let p = Persisted::new();
+    let (mut rig, _) = at_work(&p);
+    save(&mut rig, &p);
+    let terminal = rig.core.sessions[0].terminal.as_ref().unwrap();
+    let stuck = terminal.stuck();
+    writes(&mut rig, 0, b"more");
+    save(&mut rig, &p);
+    assert_eq!(states(&rig, 0), Vec::<PathBuf>::new());
+    drop(stuck);
+    let until = Instant::now() + Duration::from_secs(20);
+    while states(&rig, 0).is_empty() {
+        assert!(Instant::now() < until, "it was not saved");
+        rig.pump();
+        if rig.core.persist_due().is_some() {
+            save(&mut rig, &p);
+        }
+    }
 }

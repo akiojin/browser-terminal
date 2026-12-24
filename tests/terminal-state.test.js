@@ -409,6 +409,27 @@ function checkAttach(slice) {
   assert.deepStrictEqual([after.cols, after.rows, after.screenText()], [33, 6, "back\n\n   on\n\n\n"]);
 }
 
+// The same by the page's own reading of its socket: the server sends the state
+// where the output breaks off inside a character, and goes on before it.
+function checkCharacters() {
+  const from = html.indexOf("  sock.onmessage = (ev) => {"), to = html.indexOf("\n  };\n", from);
+  assert(from > 0 && to > from);
+  const page = new Function("TermCore", `
+    const term = new TermCore(20, 4), sock = {}, scheduleStreamAck = () => {}, numbered = true;
+    let decoder = new TextDecoder("utf-8"), streamDecoder = decoder, streamSeq = 0;
+    const takeOutput = (text) => term.feed(text), takeTerminalState = (sent) => term.takeState(sent.state);
+    ${html.slice(from, to)}
+    };
+    return { term, gets: (data) => sock.onmessage({ data }), kept: () => streamDecoder === decoder };`)(TermCore);
+  page.gets(Uint8Array.from([0x6e, 0x65, 0xe3, 0x81]).buffer);
+  const { t } = run({ size: [20, 4], steps: ["ne"] });
+  page.gets(JSON.stringify({ type: "terminal_state", case: 1, state: t.stateNow() }));
+  page.gets(Uint8Array.from([0xe3, 0x81]).buffer);
+  page.gets(Uint8Array.from([0x82]).buffer);
+  assert.strictEqual(page.term.screenText().trimEnd(), "neあ");
+  assert(page.kept(), "a connection after this one goes on with it");
+}
+
 // --- main -------------------------------------------------------------------
 function check(file) {
   let failures = 0, n = 0;
@@ -433,6 +454,7 @@ function check(file) {
   file.cases.concat(file.random).forEach((c, i) => {
     test((c.name || "random " + (i + 1 - file.cases.length)) + ", taken by a page", () => checkTaken(run(c).t));
   });
+  test("a state inside a character", checkCharacters);
   for (const slice of [32768, 1, 7]) test("an attach as the server sends it, " + slice + " at once", () => checkAttach(slice));
   console.log(`${n - failures} of ${n} passed`);
   return failures;

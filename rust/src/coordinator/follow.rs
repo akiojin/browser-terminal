@@ -8,9 +8,9 @@ use crate::supervisor::replay::Birth;
 use crate::supervisor::terminal::{
     file::{self, Key, Step, What, STEPS_MAX},
     hold::{Case, Held, Hold, Ticket, Witness},
-    Follower, Reason, State,
+    Follower, Reason, State, Unknown,
 };
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar};
 
 pub(super) use crate::supervisor::terminal::file::About;
 type Events = tokio::sync::mpsc::UnboundedSender<Command>;
@@ -26,7 +26,26 @@ pub struct Now {
     /// earlier: no sequence is open there.)
     read: u64,
 }
-type Reply = Box<dyn FnOnce(Now) + Send>;
+/// Who waits for the terminal hears of it in any case: with nothing, when a
+/// reset was not possible at that place, or nobody follows the output.
+struct Reply(Option<Box<dyn FnOnce(Option<Now>) + Send>>);
+impl Reply {
+    fn new(to: impl FnOnce(Option<Now>) + Send + 'static) -> Self {
+        Self(Some(Box::new(to)))
+    }
+    fn give(mut self, now: Option<Now>) {
+        if let Some(to) = self.0.take() {
+            to(now);
+        }
+    }
+}
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(to) = self.0.take() {
+            to(None);
+        }
+    }
+}
 
 enum Ask {
     /// Output from this place on. (Whoever waits for room waits for its end.)
@@ -36,16 +55,17 @@ enum Ask {
     /// A new program begins below what there is.
     Below(u64),
     State(Reply),
-    /// The person's reset. `None`: not here, a sequence is open.
-    Reset(Box<dyn FnOnce(Option<Now>) + Send>),
-    /// Once, as soon as the state is known again.
-    WhenKnown(Box<dyn FnOnce() + Send>),
+    /// The person's reset. (Not where a sequence is open.)
+    Reset(Reply),
+    /// Whenever the state is known, and was not before.
+    WhenKnown(Box<dyn Fn() + Send>),
 }
 
 struct Following {
     of: Follower,
     about: About,
-    when_known: Option<Box<dyn FnOnce() + Send>>,
+    when_known: Option<Box<dyn Fn() + Send>>,
+    told: bool,
 }
 impl Following {
     fn step(&mut self, what: What) {
@@ -95,21 +115,26 @@ impl Following {
                 self.of = Follower::below(cols, rows, at);
                 self.step(What::Below);
             }
-            Ask::State(reply) => reply(self.now()),
+            Ask::State(reply) => reply.give(Some(self.now())),
             Ask::Reset(reply) => {
                 let done = self.of.restart();
                 if done {
                     self.step(What::Reset);
                 }
-                reply(done.then(|| self.now()));
+                reply.give(done.then(|| self.now()));
             }
-            Ask::WhenKnown(tell) => self.when_known = Some(tell),
+            Ask::WhenKnown(tell) => {
+                self.when_known = Some(tell);
+                self.told = false;
+            }
         }
-        if self.of.known() {
-            if let Some(tell) = self.when_known.take() {
+        let known = self.of.known();
+        if known && !self.told {
+            if let Some(tell) = &self.when_known {
                 tell();
             }
         }
+        self.told = known;
     }
 }
 
@@ -122,6 +147,7 @@ impl Follow {
             of,
             about,
             when_known: None,
+            told: true,
         };
         let started = std::thread::Builder::new()
             .name("terminal-state".into())
@@ -142,6 +168,9 @@ struct Page {
     client: u64,
     /// Which state it waits for: not one that was asked for before.
     turn: u64,
+    /// The hold there was when it was asked for. What comes proves nothing
+    /// about a later one.
+    case: Case,
     /// It is sent nothing of the tab until then, not even the history.
     attaches: bool,
     /// What it is sent after the state.
@@ -150,6 +179,8 @@ struct Page {
 /// A page that has been sent the state, and was not heard of yet.
 struct Expected {
     client: u64,
+    /// What it was asked: its answer names it.
+    number: u64,
     case: Case,
     at: u64,
     state: State,
@@ -160,31 +191,43 @@ pub(super) struct Terminal {
     follow: Follow,
     /// The size it had when it was found.
     size: (u16, u16),
-    /// An earlier host had this tab: what a page makes of the history is not
-    /// the terminal the program has.
-    resumed: bool,
+    /// An earlier host had this tab, or output of it was lost: what a page
+    /// makes of the history is not the terminal the program has.
+    by_state: bool,
     hold: Hold,
     /// The person's reset that is under way, with the key it was asked with.
     reset: Option<(Ticket, Option<String>)>,
     pages: Vec<Page>,
     turn: u64,
     expected: Vec<Expected>,
+    /// Pages that show something else, or could not be told the state. They
+    /// know why.
+    barred: Vec<u64>,
     /// The state in the store is not this one.
     changed: Arc<AtomicBool>,
+    /// The place it was last recorded for.
+    recorded: Option<Key>,
+}
+/// No two questions of this process have the same number.
+fn number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Terminal {
-    fn new(of: Follower, about: About, why: Option<Reason>, resumed: bool) -> Self {
+    fn new(of: Follower, about: About, why: Option<Reason>, by_state: bool) -> Self {
         Self {
             size: about.size,
             follow: Follow::start(of, about),
-            resumed,
+            by_state,
             hold: why.map_or_else(Hold::none, Hold::new),
             reset: None,
             pages: Vec::new(),
             turn: 0,
             expected: Vec::new(),
+            barred: Vec::new(),
             changed: Arc::new(AtomicBool::new(true)),
+            recorded: None,
         }
     }
 
@@ -238,6 +281,20 @@ impl Terminal {
         self.pages.is_empty()
     }
 
+    /// Nobody follows the output (any more).
+    #[cfg(test)]
+    pub(super) fn dies(&mut self) {
+        self.follow = Follow(mpsc::channel().0);
+    }
+    /// Nothing goes on until what this gives is dropped.
+    #[cfg(test)]
+    pub(super) fn stuck(&self) -> mpsc::Sender<()> {
+        let (tx, rx) = mpsc::channel();
+        let waits = Reply::new(move |_| rx.recv().unwrap_or_default());
+        self.follow.ask(Ask::State(waits));
+        tx
+    }
+
     fn ask(&self, ask: Ask) {
         self.changed.store(true, Ordering::Release);
         self.follow.ask(ask);
@@ -250,10 +307,11 @@ impl Terminal {
         self.ask(Ask::Output(at, bytes, waiting));
     }
 
-    /// Once it is known again, [`Core::terminal_known`] is told.
+    /// Whenever it is known again, [`Core::terminal_known`] is told.
     pub(super) fn watch(&self, session: &str, events: &Events) {
         let (session, events) = (session.to_owned(), events.clone());
         self.follow.ask(Ask::WhenKnown(Box::new(move || {
+            let session = session.clone();
             let _ = events.send(Command::TerminalKnown { session });
         })));
     }
@@ -266,10 +324,12 @@ impl Terminal {
     pub(super) fn shown_by(&self, client: u64) -> bool {
         !self.pages.iter().any(|p| p.client == client)
             && !self.expected.iter().any(|e| e.client == client)
+            && !self.barred.contains(&client)
     }
     pub(super) fn left(&mut self, client: u64) {
         self.pages.retain(|p| p.client != client);
         self.expected.retain(|e| e.client != client);
+        self.barred.retain(|c| *c != client);
     }
     /// Whether `message` waits until the page has the state.
     pub(super) fn keeps(&mut self, client: u64, message: &Outbound) -> bool {
@@ -284,12 +344,37 @@ impl Terminal {
     }
 }
 
+/// Between a save and the thread that follows the output.
+enum Slot {
+    Waiting,
+    Here(Option<Now>),
+    /// The save did not wait for it any longer.
+    Late,
+}
+/// What a page says that it shows. (Read before it comes to the coordinator.)
+pub type Theirs = Result<Box<State>, Unknown>;
+pub fn theirs(answer: &str) -> Theirs {
+    State::decode(answer.as_bytes()).map(Box::new)
+}
+
 /// The state that a save writes beside a seat's record.
 pub struct Recorded {
-    now: mpsc::Receiver<Now>,
+    now: Arc<(Mutex<Slot>, Condvar)>,
     title: String,
     changed: Arc<AtomicBool>,
     written: bool,
+}
+impl Recorded {
+    fn wait(&self, limit: Duration) -> Option<Now> {
+        let (slot, come) = &*self.now;
+        let waits = |slot: &mut Slot| matches!(slot, Slot::Waiting);
+        let slot = slot.lock().unwrap();
+        let (mut slot, _) = come.wait_timeout_while(slot, limit, waits).unwrap();
+        match std::mem::replace(&mut *slot, Slot::Late) {
+            Slot::Here(now) => now,
+            Slot::Waiting | Slot::Late => None,
+        }
+    }
 }
 impl std::fmt::Debug for Recorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -339,7 +424,7 @@ pub(super) fn write(
             continue;
         };
         let left = until.saturating_duration_since(Instant::now());
-        let Ok(Now { mut terminal, .. }) = recorded.now.recv_timeout(left) else {
+        let Some(Now { mut terminal, .. }) = recorded.wait(left) else {
             continue; // (it says so when it has it)
         };
         terminal.about.title = std::mem::take(&mut recorded.title);
@@ -405,17 +490,27 @@ impl Session {
     }
 
     /// What a save records of the terminal, if that has changed.
-    pub(super) fn recorded(&self, events: &Events) -> Option<Recorded> {
-        let terminal = self.terminal.as_ref()?;
-        if !terminal.changed.swap(false, Ordering::AcqRel) {
+    /// (The place can go on without any output: what was no output, like a
+    /// file that is not shown, was taken out of it.)
+    pub(super) fn recorded(
+        &mut self,
+        place: &split::recovery::Retained,
+        events: &Events,
+    ) -> Option<Recorded> {
+        let terminal = self.terminal.as_mut()?;
+        let elsewhere = terminal.recorded.replace(key(place)) != Some(key(place));
+        if !terminal.changed.swap(false, Ordering::AcqRel) && !elsewhere {
             return None;
         }
-        let (tx, now) = mpsc::channel();
-        let (events, session) = (events.clone(), self.id.clone());
-        terminal.follow.ask(Ask::State(Box::new(move |now| {
-            if tx.send(now).is_err() {
-                // The save did not wait for it.
+        let now = Arc::new((Mutex::new(Slot::Waiting), Condvar::new()));
+        let (events, session, to) = (events.clone(), self.id.clone(), now.clone());
+        terminal.follow.ask(Ask::State(Reply::new(move |now| {
+            let mut slot = to.0.lock().unwrap();
+            if matches!(*slot, Slot::Late) {
                 let _ = events.send(Command::TerminalLate { session });
+            } else {
+                *slot = Slot::Here(now);
+                to.1.notify_one();
             }
         })));
         Some(Recorded {
@@ -491,6 +586,7 @@ impl Core {
         };
         terminal.ask(Ask::Lost);
         terminal.reset = None;
+        terminal.by_state = true;
         terminal.hold.hold(Held::Unknown(Reason::OutputGap));
         terminal.watch(&session.id, &events);
         let held = terminal.held();
@@ -505,13 +601,14 @@ impl Core {
         let Some(terminal) = &mut session.terminal else {
             return false;
         };
-        if !terminal.resumed && terminal.held().is_none() {
+        if !terminal.by_state && terminal.held().is_none() {
             return false; // (as it always was)
         }
         terminal.turn += 1;
         terminal.pages.push(Page {
             client,
             turn: terminal.turn,
+            case: terminal.hold.case(),
             attaches: true,
             after: Vec::new(),
         });
@@ -525,38 +622,55 @@ impl Core {
             return;
         };
         let (session, turn) = (id.to_owned(), terminal.turn);
-        terminal.follow.ask(Ask::State(Box::new(move |now| {
+        terminal.follow.ask(Ask::State(Reply::new(move |now| {
             let _ = events.send(Command::TerminalNow {
                 session,
                 clients,
                 turn,
-                now: Some(Box::new(now)),
+                now: now.map(Box::new),
             });
         })));
     }
 
-    /// Every page of the tab is sent the state at this place of the output.
-    fn show_state(&mut self, id: &str) -> Vec<u64> {
+    /// These pages of the tab are to be sent the state at this place of the
+    /// output, which is asked for next.
+    fn show_state(&mut self, id: &str, whom: impl Fn(&Terminal, u64) -> bool) -> Vec<u64> {
         let Some(session) = self.session_mut(id) else {
             return Vec::new();
         };
         let Some(terminal) = &mut session.terminal else {
             return Vec::new();
         };
+        let clients = session.clients.iter().map(|(client, _)| *client);
+        let clients: Vec<u64> = clients.filter(|c| whom(terminal, *c)).collect();
         terminal.turn += 1;
-        terminal.expected.clear();
-        for (client, _) in &session.clients {
+        let (turn, case) = (terminal.turn, terminal.hold.case());
+        terminal.expected.retain(|e| !clients.contains(&e.client));
+        for client in &clients {
             match terminal.pages.iter_mut().find(|p| p.client == *client) {
-                Some(page) => page.turn = terminal.turn,
+                Some(page) => (page.turn, page.case) = (turn, case),
                 None => terminal.pages.push(Page {
                     client: *client,
-                    turn: terminal.turn,
+                    turn,
+                    case,
                     attaches: false,
                     after: Vec::new(),
                 }),
             }
         }
-        session.clients.iter().map(|(client, _)| *client).collect()
+        clients
+    }
+
+    /// A page is back that had lost its connection. What it was asked, or its
+    /// answer, may have been lost with it.
+    pub(super) fn terminal_page_back(&mut self, id: &str, client: u64) {
+        let asked = |t: &Terminal, c: u64| {
+            c == client && (t.barred.contains(&c) || t.expected.iter().any(|e| e.client == c))
+        };
+        let clients = self.show_state(id, asked);
+        if !clients.is_empty() {
+            self.ask_state(id, clients);
+        }
     }
 
     /// The state that was asked for. `None`: the reset was not possible at
@@ -600,16 +714,17 @@ impl Core {
             });
             match state {
                 Some((at, state, now)) => {
+                    let number = number();
                     terminal.expected.push(Expected {
                         client,
-                        case: terminal.hold.case(),
+                        number,
+                        case: page.case,
                         at,
                         state: state.clone(),
                     });
-                    let case = terminal.hold.case().number();
                     let state = state.encode().unwrap_or_default();
                     let message = format!(
-                        r#"{{"type":"terminal_state","case":{case},"state":{}}}"#,
+                        r#"{{"type":"terminal_state","case":{number},"state":{}}}"#,
                         String::from_utf8_lossy(&state)
                     );
                     let to = if page.attaches {
@@ -624,8 +739,22 @@ impl Core {
                         let _ = tx.send_on_attach(Outbound::Binary(tail));
                     }
                 }
-                None if page.attaches => self.greet(index, &tx, None),
-                None => {}
+                None => {
+                    // It cannot be told what the program has. (The others go
+                    // on: they have followed it.)
+                    let why = now.as_ref().and_then(|n| n.terminal.state.as_ref().err());
+                    let why = why.copied().unwrap_or(Reason::NoRecord);
+                    let alone = terminal.held().is_none();
+                    if alone && !terminal.barred.contains(&client) {
+                        terminal.barred.push(client);
+                    }
+                    if page.attaches {
+                        self.greet(index, &tx, None);
+                    }
+                    if alone {
+                        let _ = tx.send_on_attach(hold_message(Some(why.id())));
+                    }
+                }
             }
             for message in page.after {
                 let _ = tx.send(message);
@@ -636,15 +765,18 @@ impl Core {
     /// The program reset its terminal itself: the pages are asked whether
     /// theirs is the same.
     pub(super) fn terminal_known(&mut self, id: &str) {
-        let held = self.session_mut(id).and_then(|s| s.terminal.as_ref());
-        if held.is_some_and(|t| t.reset.is_none() && t.held().is_some()) {
-            let clients = self.show_state(id);
-            self.ask_state(id, clients);
+        let terminal = self.session_mut(id).and_then(|s| s.terminal.as_ref());
+        if terminal.is_some_and(|t| t.reset.is_none()) {
+            let whom = |t: &Terminal, c: u64| t.held().is_some() || t.barred.contains(&c);
+            let clients = self.show_state(id, whom);
+            if !clients.is_empty() {
+                self.ask_state(id, clients);
+            }
         }
     }
 
     /// What a page has made of the state it was sent.
-    pub(super) fn terminal_answer(&mut self, id: &str, client: u64, case: u64, theirs: &str) {
+    pub(super) fn terminal_answer(&mut self, id: &str, client: u64, number: u64, theirs: Theirs) {
         let Some(session) = self.session_mut(id) else {
             return;
         };
@@ -652,12 +784,11 @@ impl Core {
         let Some(terminal) = &mut session.terminal else {
             return;
         };
-        let theirs = State::decode(theirs.as_bytes());
-        let sent = |e: &Expected| e.client == client && e.case.number() == case;
+        let sent = |e: &Expected| e.client == client && e.number == number;
         let Some(at) = terminal.expected.iter().position(sent) else {
             return;
         };
-        let expected = &terminal.expected[at];
+        let expected = terminal.expected.remove(at);
         let differs = match &theirs {
             Ok(theirs) => expected.state.on_page().compare(&theirs.on_page()).err().map(|d| d.what),
             Err(e) => Some(e.reason.id()),
@@ -677,20 +808,23 @@ impl Core {
             }
         }
         let held = terminal.held();
-        if differs.is_none() {
-            terminal.expected.remove(at);
+        let was_barred = terminal.barred.contains(&client);
+        terminal.barred.retain(|c| *c != client);
+        if differs.is_some() {
+            terminal.barred.push(client);
         }
         let name = session.name.clone();
         if held != was_held {
             session.broadcast(&hold_message(held));
         }
-        if let Some(what) = differs {
-            if held.is_none() {
-                let page = session.clients.iter().find(|(c, _)| *c == client);
-                if let Some((_, tx)) = page {
-                    let _ = tx.send(hold_message(Some(Held::Mismatch.id())));
-                }
+        if held.is_none() && (differs.is_some() || was_barred) {
+            let why = differs.map(|_| Held::Mismatch.id());
+            let page = session.clients.iter().find(|(c, _)| *c == client);
+            if let Some((_, tx)) = page {
+                let _ = tx.send(hold_message(why));
             }
+        }
+        if let Some(what) = differs {
             let line = format!("terminal: a page does not show what was recorded ({what}); its input is held");
             self.audit(&name, "server", &line);
         } else if reset {
@@ -731,7 +865,6 @@ impl Core {
             ));
             return;
         }
-        let clients = self.show_state(id);
         let events = self.events.clone();
         let Some(terminal) = self.session_mut(id).and_then(|s| s.terminal.as_mut()) else {
             return;
@@ -740,8 +873,12 @@ impl Core {
             return;
         };
         terminal.reset = Some((ticket, key));
+        let clients = self.show_state(id, |_, _| true);
+        let Some(terminal) = self.session_mut(id).and_then(|s| s.terminal.as_mut()) else {
+            return;
+        };
         let (session, turn) = (id.to_owned(), terminal.turn);
-        terminal.ask(Ask::Reset(Box::new(move |now| {
+        terminal.ask(Ask::Reset(Reply::new(move |now| {
             let _ = events.send(Command::TerminalNow {
                 session,
                 clients,
