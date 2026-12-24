@@ -289,22 +289,26 @@ fn after_a_loss_the_output_goes_on_at_a_whole_character_or_sequence() {
 fn an_unfinished_sequence_holds_back_the_chunk_but_not_the_reader() {
     let mut o = output(100);
     o.push(b"text\x1b]52;c;");
-    assert!(next(&mut o, CHUNK).is_none());
-    o.push(&[b'A'; 300]);
-    let n = o.notice().unwrap();
-    assert_eq!((n.from, n.resume), (0, None));
-    assert!(next(&mut o, CHUNK).is_none());
-    o.push(b"\x07ok");
+    // What came before it does not wait for its end.
     let mut host = Host::new();
     host.drain(&mut o, CHUNK);
-    assert_eq!(host.history, b"ok");
+    assert_eq!(host.history, b"text");
+    o.push(&[b'A'; 300]);
+    let n = o.notice().unwrap();
+    assert_eq!((n.from, n.resume), (4, None));
+    assert!(next(&mut o, CHUNK).is_none());
+    o.push(b"\x07ok");
+    host.drain(&mut o, CHUNK);
+    assert_eq!(host.history, b"textok");
     // The seat ended inside an image: its last words are given, and what
     // was no image is not.
     o.push(b"bye\x1b]1337;File=inline=1:AAAA");
-    assert!(next(&mut o, CHUNK).is_none());
+    host.drain(&mut o, CHUNK);
+    assert_eq!(host.history, b"textokbye");
+    assert_ne!(host.record.raw, o.raw);
     o.finish();
     host.drain(&mut o, CHUNK);
-    assert_eq!(host.history, b"okbye");
+    assert_eq!(host.history, b"textokbye");
     assert_eq!(host.record.raw, o.raw);
 }
 
@@ -834,4 +838,45 @@ fn a_change_of_persistence_catches_what_is_under_way() {
     o.keep(Keep::Disk);
     disk.serve(&mut o);
     assert!(!disk.files.contains_key(&500));
+}
+
+/// Strings and images one directly after the other, so that no read ends
+/// between two of them, and a host that takes everything: nothing waits for
+/// a pause, and nothing is lost.
+#[test]
+fn strings_without_a_pause_reach_a_host_that_keeps_up() {
+    let sixel = [b"\x1b[H\x1bPq".as_slice(), &[b'~'; 20_000], b"\x1b\\"].concat();
+    let image = osc();
+    // One string that memory alone could not hold.
+    let long = [b"\x1bPq".as_slice(), &vec![b'~'; 12 << 20], b"\x1b\\"].concat();
+    for (one, times, most_allowed) in [
+        (sixel, 200, 30_000),
+        (image, 3000, 64),
+        (long, 1, (1 << 20) + 9000),
+    ] {
+        let mut o = Output::new(BIRTH, AFTER, LIMITS, Keep::Memory);
+        let mut lift = Images::numbered_after(AFTER);
+        let (mut host, mut expected) = (Host::new(), vec![]);
+        let mut most = 0;
+        // (Reads of a length that no end of a string fits.)
+        for piece in one
+            .iter()
+            .copied()
+            .cycle()
+            .take(one.len() * times)
+            .collect::<Vec<_>>()
+            .chunks(8191)
+        {
+            o.push(piece);
+            expected.extend(lift.lift(piece));
+            while let Next::Chunk(chunk) = o.next(CHUNK) {
+                host.save(&chunk);
+                assert!(o.saved(chunk.after.raw, chunk.after.out));
+            }
+            most = most.max(expected.len() - host.history.len());
+        }
+        assert_eq!((o.lost(), host.lost), (0, 0));
+        assert!(host.history == expected);
+        assert!(most < most_allowed, "{most} bytes waited");
+    }
 }

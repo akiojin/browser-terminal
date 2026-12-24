@@ -204,8 +204,11 @@ impl Output {
 
     /// Never refuses: the reader of the PTY must not stop (FR-88).
     pub fn push(&mut self, read: &[u8]) {
+        let (raw, end) = (self.raw, self.end);
         self.raw += read.len() as u64;
-        let lifted = self.images.lift(read);
+        // A read can end inside an image although others ended in it: where
+        // they come one after the other, every one may.
+        let (lifted, cut) = self.images.lift_to(read);
         let mut rest = &lifted[..];
         while !rest.is_empty() {
             if self.parts.back().is_none_or(|p| p.len >= self.limits.part) {
@@ -232,8 +235,14 @@ impl Output {
             self.end += now.len() as u64;
             rest = later;
         }
+        if let Some(cut) = cut {
+            self.mark(Mark {
+                at: end + cut.out as u64,
+                raw: raw + cut.read as u64,
+                last_id: cut.last_id,
+            });
+        }
         self.fit();
-        self.mark();
     }
 
     /// Unsaved bytes of the parts that `which` names.
@@ -363,7 +372,11 @@ impl Output {
     /// shell of a tab is started again, so its last bytes can be given.
     pub fn finish(&mut self) {
         self.images.restart();
-        self.mark();
+        self.mark(Mark {
+            at: self.end,
+            raw: self.raw,
+            last_id: self.images.last_id(),
+        });
         self.finished = true;
     }
 
@@ -372,22 +385,14 @@ impl Output {
         self.finished && self.marks.back().is_none_or(|m| m.raw <= self.cursor.raw)
     }
 
-    fn mark(&mut self) {
-        let Some(last_id) = self.images.boundary() else {
-            return;
-        };
-        let at = self.end;
+    fn mark(&mut self, mark: Mark) {
         let n = self.marks.len();
-        if self.marks.back().is_some_and(|m| m.at == at)
-            || (n >= 2 && at - self.marks[n - 2].at < self.limits.spacing)
+        if self.marks.back().is_some_and(|m| m.at == mark.at)
+            || (n >= 2 && mark.at - self.marks[n - 2].at < self.limits.spacing)
         {
             self.marks.pop_back();
         }
-        self.marks.push_back(Mark {
-            at,
-            raw: self.raw,
-            last_id,
-        });
+        self.marks.push_back(mark);
     }
 
     /// `broken`: what follows `at` directly cannot be used.
