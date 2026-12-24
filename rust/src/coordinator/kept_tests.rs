@@ -2051,6 +2051,27 @@ fn a_stop_before_the_handover_ends_the_kept_shells() {
     }
 }
 
+/// The same where the only one is not known to run, and has been typed into.
+#[test]
+fn a_stop_before_the_handover_ends_what_waits_for_its_shell() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+    rig.core.input(&id, b"one".to_vec(), true);
+    let (reply, mut answer) = oneshot::channel();
+    rig.core
+        .handle(Command::UpdateProceed { token: None, reply });
+    p.disk.flush();
+    rig.pump();
+    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+    rig.core.shutdown();
+    let ending = rig.backend.ending.lock().unwrap().clone();
+    assert!(ending[0].starts_with("quit after"), "{ending:?}");
+    p.disk.flush();
+    assert_eq!(rig.ops(0, 2)[1], PtyOp::Kill);
+}
+
 /// A shell that is still being started cannot be handed over.
 #[test]
 fn an_update_ends_a_kept_shell_that_is_only_starting() {

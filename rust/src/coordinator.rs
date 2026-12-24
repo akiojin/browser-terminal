@@ -3199,7 +3199,7 @@ impl Core {
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
         let left = self.backend.has_left();
-        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(Session::goes_on) {
+        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(|s| s.goes_on() || s.waits_with_input()) {
             // Not handed over after all, and nothing goes on without a host:
             // an ordinary stop.
             self.guard.resume();
