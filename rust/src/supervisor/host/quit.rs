@@ -6,7 +6,7 @@
 //! process. That they are told directly as well only makes it quicker.
 use super::super::{
     holder::{forget_visitors, Controller, Over},
-    shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Word},
+    shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Target, Word, LOST},
     Writer, RECORDS, STATE,
 };
 use crate::update::build;
@@ -20,7 +20,7 @@ use std::{
 use uuid::Uuid;
 
 /// How long a start waits for seats that are just ending.
-const JUST_ENDING: Duration = Duration::from_secs(3);
+pub(super) const JUST_ENDING: Duration = Duration::from_secs(3);
 const LOOK: Duration = Duration::from_millis(50);
 /// How long the end of a program can come after its holder's.
 const DYING: Duration = Duration::from_secs(1);
@@ -112,7 +112,7 @@ const NOT_ACCEPTED: &str = "quit: the request to end the terminals is not on rec
 
 /// For as long as time can still change something: while a holder is there,
 /// and a moment longer for what it had started.
-fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Instant) {
+pub(super) fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Instant) {
     let mut last = Instant::now();
     loop {
         let open: Vec<_> = requests
@@ -152,27 +152,23 @@ fn see(controller: &Controller, area: &Path, request: &Request) {
         if seat.confirmed() || target.holder.is_running() {
             continue;
         }
-        let evidence = match controller.over(&target, false) {
+        // (On record before it is cleared away: nobody could see it later.)
+        let evidence = match controller.is_over(&target) {
             Ok(Over::Said) => "its holder had ended it, and is gone",
             Ok(Over::Seen) => LOST,
             Err(_) => continue,
         };
-        let _ = shutdown::gone(area, target.birth, evidence);
+        if shutdown::gone(area, target.birth, evidence).is_ok() {
+            let _ = controller.over(&target, false);
+        }
     }
 }
-/// The holder had no time to say how much output it still had.
-pub(super) const LOST: &str = "its holder was lost, and nothing of it runs any more";
 
 /// Only of one of which everything is confirmed. Returned: what went wrong.
 fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<String> {
     let cleared = (|| {
         for target in &standing.request.targets {
-            controller.over(target, true)?;
-            let record = format!("{}.json", target.birth);
-            match fs::remove_file(area.join(STATE).join(RECORDS).join(record)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
+            clear_away(controller, area, target)?;
         }
         shutdown::clear(area, &standing.request).map(drop)
     })();
@@ -181,10 +177,25 @@ fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<S
         .map(|e| format!("quit: what is left of the terminals stays: {e}"))
 }
 
-fn tidy(controller: &Controller, area: &Path) -> Option<String> {
+/// What is left of a start that is confirmed to be over.
+pub(super) fn clear_away(controller: &Controller, area: &Path, target: &Target) -> io::Result<()> {
+    controller.over(target, true)?;
+    let record = format!("{}.json", target.birth);
+    match fs::remove_file(area.join(STATE).join(RECORDS).join(record)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The place of the records, if none is left.
+pub(super) fn tidy_records(area: &Path) {
     let records = area.join(STATE).join(RECORDS);
     forget_visitors(&records);
     let _ = fs::remove_dir(records); // (only if it is empty)
+}
+
+fn tidy(controller: &Controller, area: &Path) -> Option<String> {
+    tidy_records(area);
     let swept = shutdown::sweep(area);
     controller.tidy();
     swept.err().map(|e| format!("quit: clearing up: {e}"))
@@ -250,6 +261,7 @@ fn look(writer: &Writer, persist: bool) -> (Vec<String>, bool) {
     for request in &readable {
         let standing = shutdown::standing(area, request);
         for line in said(&standing, persist) {
+            let line = format!("the last quit: {line}");
             // (Two of them can name the same seat.)
             if !lines.contains(&line) {
                 lines.push(line);
@@ -267,12 +279,12 @@ fn look(writer: &Writer, persist: bool) -> (Vec<String>, bool) {
 }
 
 /// The save and the seats apart: neither says anything about the other.
-fn said(standing: &Standing, persist: bool) -> Vec<String> {
+pub(super) fn said(standing: &Standing, persist: bool) -> Vec<String> {
     let mut lines = vec![];
     match standing.saved {
         Word::Is(Save::Done | Save::NotKept) => {}
-        Word::Is(Save::Failed) => lines.push("the last quit: the tabs were not saved".into()),
-        _ => lines.push("the last quit: it was cut off before the tabs were saved".into()),
+        Word::Is(Save::Failed) => lines.push("the tabs were not saved".into()),
+        _ => lines.push("it was cut off before the tabs were saved".into()),
     }
     // What came after a save that has the tab is lost with every shell that is
     // ended, held or not.
@@ -286,20 +298,20 @@ fn said(standing: &Standing, persist: bool) -> Vec<String> {
                 unsaved_bytes: lost @ 1..,
                 ..
             }) if persist && !covered(&target.birth) => lines.push(format!(
-                "the last quit: {lost} bytes of the output of terminal {id} were not saved"
+                "{lost} bytes of the output of terminal {id} were not saved"
             )),
             Seat::Gone(gone) if persist && gone.evidence == LOST => lines.push(format!(
-                "the last quit: the holder of terminal {id} was lost; its last output may be missing"
+                "the holder of terminal {id} was lost; its last output may be missing"
             )),
             Seat::Reclaimed(_) | Seat::Gone(_) => {}
             Seat::Failed(Reclaim {
                 outcome: Outcome::Unconfirmed(why),
                 ..
             }) => lines.push(format!(
-                "the last quit: terminal {id} is not confirmed to be over: {why}"
+                "terminal {id} is not confirmed to be over: {why}"
             )),
             _ => lines.push(format!(
-                "the last quit: terminal {id} is not confirmed to be over"
+                "terminal {id} is not confirmed to be over"
             )),
         }
     }

@@ -141,6 +141,15 @@ fn started(p: &Persisted) -> Rig {
 /// The host is killed, and another one starts: it finds the holders, or
 /// whatever `left` says of them.
 fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+    taken_up(p, killed, left, true)
+}
+/// `starts`: its tabs get shells.
+fn taken_up(
+    p: &Persisted,
+    killed: Rig,
+    left: impl Fn(Arc<Holder>) -> LeftNow,
+    starts: bool,
+) -> Rig {
     p.disk.flush();
     let holders = std::mem::take(&mut *killed.backend.holders.lock().unwrap());
     drop(killed);
@@ -168,6 +177,7 @@ fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> R
     *rig.backend.left.lock().unwrap() = Some(left.collect());
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
     *rig.backend.holders.lock().unwrap() = holders;
+    *rig.backend.starts_none.lock().unwrap() = !starts;
     let reading = store::read_store(&p.store());
     rig.core.execute_startup_restore(Some(reading));
     let found = rig.backend.holders.lock().unwrap().len();
@@ -1637,4 +1647,37 @@ fn a_new_tab_without_a_holder_is_answered_at_once() {
     });
     assert_eq!(answer.try_recv().unwrap().unwrap().saved, None);
     assert_eq!(rig.core.save_count, 1);
+}
+
+/// BT-002 FR-48: before a rollback the kept tabs are taken up and saved. The
+/// others stay in the store as they are, for the version that comes next.
+#[test]
+fn where_no_shell_is_started_the_other_tabs_stay_as_they_were() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let kept = rig.attach_new().session();
+    let other = rig.attach_new().session();
+    writes(&mut rig, 0, b"one\r\n");
+    writes(&mut rig, 1, b"two\r\n");
+    save(&mut rig, &p);
+    let before = p.saved();
+    holder(&rig, 0).output.lock().unwrap().push(b"late");
+    let left = |h: Arc<Holder>| if h.is(&kept) { here(h) } else { LeftNow::Gone };
+    for _ in 0..2 {
+        rig = taken_up(&p, rig, left, false);
+        assert_eq!(new_shells(&rig), 0);
+        let (reply, mut told) = oneshot::channel();
+        rig.core.handle(Command::Save { reply });
+        assert_eq!(told.try_recv(), Ok(Save::Done));
+    }
+    let saved = p.saved();
+    let of = |all: &[StoredSession], id: &str| all.iter().find(|s| s.id == id).unwrap().clone();
+    assert_eq!(of(&saved, &kept).scrollback, b"one\r\nlate");
+    // (Not even a mark of a restore.)
+    assert_eq!(of(&saved, &other), of(&before, &other));
+    assert!(of(&saved, &other).alive);
+    assert!(!p.audit_lines().iter().any(|l| l.contains("could not start a shell")));
+    // The next start gives it a shell.
+    rig = after(&p, rig, left);
+    assert_eq!(new_shells(&rig), 1);
 }

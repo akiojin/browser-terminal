@@ -47,7 +47,7 @@ mod files;
 mod fixture;
 mod handoff;
 mod held;
-pub use held::Over;
+pub use held::{Life, Over};
 pub(super) use handoff::Ownership;
 pub mod left;
 mod placement;
@@ -193,6 +193,10 @@ pub struct Status {
     pub shell: ProcessId,
     pub birth: String,
     pub bytes: u64,
+    /// So far a host can have it now: what is still inside a control string
+    /// comes with its end. `None`: a holder that does not say it.
+    #[serde(default)]
+    pub ready: Option<u64>,
     pub exited: bool,
 }
 
@@ -556,6 +560,7 @@ impl Seat {
             shell: self.shell,
             birth: birth.to_owned(),
             bytes: self.bytes.load(Ordering::Relaxed),
+            ready: Some(self.kept.output.lock().unwrap().ready()),
             exited: self.exited,
         }
     }
@@ -592,9 +597,10 @@ impl Seat {
             },
             Action::End | Action::Stop => self.end()?,
         }
+        let status = self.status(birth); // (It looks at the output too.)
         let output = kept.output.lock().unwrap();
         let reply = Reply {
-            status: self.status(birth),
+            status,
             done,
             witness,
             lost: output.lost(),

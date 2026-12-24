@@ -749,7 +749,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // A quit that was not seen to its end holds the restore only for as long
     // as a terminal of it is not confirmed to be over (BT-005 FR-21).
     let (last_quit, over) = if on_trial || kept.is_some() { (vec![], Ok(())) } else { last_quit(&writer, cfg.persist_sessions) };
-    let deferred = if on_trial { None } else { over.and_then(|()| left_behind(&area)).err() };
+    let deferred = if on_trial { None } else { over.and_then(|()| supervisor::left_behind(&area)).err() };
     // An ordinary start comes here after a failed takeover too: a restart
     // after the commit, or the confirmed version brought back once its
     // predecessor was gone. We own the lock but not the seats: hold
@@ -1210,7 +1210,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // We kept the writer lock throughout the failed handover.
                 // Recheck before update_resume can restart any shell.
                 writer.acquire(&area).unwrap_or_else(|why| fail(why));
-                let deferred = left_behind(&area).err();
+                let deferred = supervisor::left_behind(&area).err();
                 if let Some(reason) = &deferred {
                     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
                     pending.record(reason, reading.as_ref());
@@ -1368,29 +1368,11 @@ fn last_quit(writer: &supervisor::Writer, persist: bool) -> (Vec<String>, Result
     }
 }
 
-/// Whether this process has its tabs' terminals kept by a process of their
-/// own (BT-001 FR-14). Only a build for the comparison can be told to: no
-/// other has that choice before its conditions are met (BT-001 FR-16).
-fn keeps_terminals() -> bool {
-    let lab = cfg!(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")));
-    lab && std::env::var_os("BT_DEBUG_KEEP_TERMINALS").is_some_and(|v| v == "1")
-}
-
-/// Terminals that an earlier server left behind: whoever keeps its own can
-/// look at them seat by seat (BT-003 FR-86), and nobody else may start
-/// anything beside them.
-fn left_behind(area: &std::path::Path) -> Result<(), String> {
-    if keeps_terminals() {
-        return Ok(());
-    }
-    supervisor::check(area)
-}
-
 /// Where the tabs' shells run: on terminals of this process, or on kept
 /// ones.
 fn terminals(writer: &Arc<supervisor::Writer>, persist: bool) -> Arc<dyn pty::PtyBackend> {
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-    if keeps_terminals() {
+    if supervisor::keeps() {
         use supervisor::output::Keep;
         let keep = if persist { Keep::Disk } else { Keep::Memory };
         return Arc::new(supervisor::host::Backend::new(writer.clone(), keep));

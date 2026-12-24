@@ -290,6 +290,7 @@ pub(super) fn abandon(
         shell,
         birth: intent.birth.clone(),
         bytes: 0,
+        ready: None,
         exited: true,
     };
     save(&path, &(root, intent, done))?;
@@ -411,6 +412,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
             remove_released(&entry, fs::remove_file)?;
         }
     }
+    crate::update::build::die_at("clear:half");
     // The holder is gone, and with it whatever these were kept for.
     let output = dir.join(super::files::DIR);
     if output.try_exists()? {
@@ -539,6 +541,7 @@ mod tests {
             shell: intent.host,
             birth: intent.birth.clone(),
             bytes: 0,
+            ready: None,
             exited: true,
         };
         finish(&first);
@@ -637,6 +640,7 @@ mod tests {
                     shell: dead,
                     birth: birth.clone(),
                     bytes: 123,
+                    ready: None,
                     exited: true,
                 },
             )

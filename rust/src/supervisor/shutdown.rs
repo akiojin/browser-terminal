@@ -493,11 +493,16 @@ pub fn reclaimed(area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> 
     reclaimed_by(ProcessId::current(), area, birth, reclaim)
 }
 
-fn reclaimed_by(me: ProcessId, area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
+/// (By name only where a holder is made up.)
+pub(super) fn reclaimed_by(me: ProcessId, area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
     tell_all(area, birth, &birth.to_string(), reclaim, |target| {
         if target.holder == me { Ok(()) } else { Err(invalid("another process holds it")) }
     })
 }
+
+/// The evidence where the holder had no time to say how much output it still
+/// had.
+pub const LOST: &str = "its holder was lost, and nothing of it runs any more";
 
 /// The data writer has seen for itself that the shell and all descendants
 /// of this start are gone (BT-003 FR-86), where the holder could not say so

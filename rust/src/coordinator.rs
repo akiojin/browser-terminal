@@ -783,6 +783,8 @@ pub enum Command {
     ServeAgain { cfg: Box<CoreConfig>, reply: oneshot::Sender<()> },
     /// The actor ends, and touches no terminal.
     Abandon { reply: oneshot::Sender<()> },
+    /// Whatever arrived before it is in this save.
+    Save { reply: oneshot::Sender<Save> },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -1829,7 +1831,9 @@ impl Core {
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
         let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
-        let should_start = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let starts = self.backend.starts();
+        let due = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let should_start = due && starts;
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
         if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
@@ -1976,6 +1980,8 @@ impl Core {
             images: Images::numbered_apart(),
             profile: profile.map(|p| p.name.clone()).or_else(|| match &new.profile {
                 Some(Choice::Managed(id)) => self.catalog.as_ref()?.deleted_name(id).map(str::to_owned),
+                // (Whoever starts its shell looks for it, and says so.)
+                Some(Choice::Config(name) | Choice::Named(name)) if !starts => Some(name.clone()),
                 _ => None,
             }),
             pinned: false,
@@ -1995,7 +2001,7 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
-            stopped_by_product: no_shell.is_some(),
+            stopped_by_product: no_shell.is_some() || due && !starts,
             cwd_tracked: false,
             saved_to: None,
             disk_from: 0,
@@ -2020,7 +2026,7 @@ impl Core {
             let mut sb = restored.scrollback;
             let stored = sb.len();
             let suffix = match &no_shell {
-                _ if session.binding.profile_pending => Vec::new(),
+                _ if session.binding.profile_pending || !starts => Vec::new(),
                 Some(why) => no_shell_suffix(&sb, restored.marker, why, self.cfg.store.is_some()),
                 None => (restored.marker)(&sb),
             };
@@ -3009,7 +3015,9 @@ impl Core {
             } else {
                 // Attached clients see why the session ended, then the close.
                 session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
-                self.audit(&session.name, "server", "session closed: server stopped");
+                if self.backend.starts() {
+                    self.audit(&session.name, "server", "session closed: server stopped");
+                }
             }
             session.broadcast(&Outbound::Close);
             if let Some(pty) = session.pty.take() {
@@ -3479,7 +3487,7 @@ impl Core {
                 // exited until the next start (BT-003 FR-92). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
-                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() {
+                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() && self.backend.starts() {
                     let line = format!(
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
@@ -3685,6 +3693,10 @@ impl Core {
             Command::Abandon { reply } => {
                 let _ = reply.send(());
                 return false;
+            }
+            Command::Save { reply } => {
+                self.persist_now();
+                let _ = reply.send(self.final_save_outcome());
             }
             Command::Shutdown { reply } => {
                 self.shutdown();
@@ -3951,6 +3963,11 @@ impl Coordinator {
         self.ask(|reply| Command::Whole { session, reply }).await.flatten()
     }
 
+    /// Save now, and wait for what becomes of it.
+    pub async fn save(&self) -> Option<Save> {
+        self.ask(|reply| Command::Save { reply }).await
+    }
+
     /// Destroy every session and stop the actor.
     pub async fn shutdown(&self) {
         self.ask(|reply| Command::Shutdown { reply }).await;
@@ -3986,6 +4003,8 @@ mod tests {
         os_cwd_reads: Arc<Mutex<usize>>,
         /// The data directory, when holders keep the PTYs.
         kept_in: Mutex<Option<PathBuf>>,
+        /// No tab gets a shell.
+        starts_none: Mutex<bool>,
         holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
         /// What an earlier host left; `None`: that cannot be said.
         left: Mutex<Option<Vec<crate::pty::Left>>>,
@@ -4058,6 +4077,9 @@ mod tests {
             self.holders.lock().unwrap().push(holder.clone());
             let ops = self.spawns.lock().unwrap().last().unwrap().ops.clone();
             Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), Some(holder))))
+        }
+        fn starts(&self) -> bool {
+            !*self.starts_none.lock().unwrap()
         }
         fn pause_saving(&self) {
             assert!(self.spawns.lock().unwrap().is_empty());

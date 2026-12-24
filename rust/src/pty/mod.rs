@@ -215,6 +215,11 @@ pub trait PtyBackend: Send + Sync {
     fn quit_saved(&self, how: Save) {
         let _ = how;
     }
+    /// Whether tabs get shells here. `false`: what is kept is taken up, and
+    /// every other tab stays as the store has it.
+    fn starts(&self) -> bool {
+        true
+    }
     /// The store is not to be written in this run (BT-003 FR-35), and neither
     /// is any output. Said before the first shell starts.
     fn pause_saving(&self) {}

@@ -380,6 +380,11 @@ fn not_saved(tab: &Tab) -> String {
     format!("of the output of terminal {} were not saved", tab.id)
 }
 
+fn may_be_missing(tab: &Tab) -> String {
+    let id = &tab.id;
+    format!("the holder of terminal {id} was lost; its last output may be missing")
+}
+
 #[cfg(unix)]
 fn signal(process: ProcessId, which: &str) {
     if process.is_running() {
@@ -632,6 +637,22 @@ fn a_holder_alone_that_cannot_write_its_end_down_goes_once_it_can() {
     jammed("quit:recorded");
 }
 
+/// Killed while it clears a terminal away that is over: the next start does
+/// the rest, and gives the tab a shell at once.
+#[test]
+fn a_host_that_is_killed_while_it_clears_away_holds_up_no_tab() {
+    let mut product = Product::new("clear:half");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    product.pick("quit");
+    product.ended();
+    assert!(tab.over() && product.area().join(&tab.id).exists(), "{:?}", product.files());
+    let heard = product.next_start();
+    assert!(!heard.contains("deferred"), "{heard}");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
 /// The holder does not answer, and is killed after the host has gone: nobody
 /// can say any more what it still had. What is seen is that nothing of it runs.
 #[cfg(unix)]
@@ -646,7 +667,7 @@ fn a_seat_whose_holder_was_lost_is_over_when_nothing_of_it_runs() {
     assert!(tab.holder.kill());
     product.wait("the terminal stayed", RECLAIM, || tab.over());
     let heard = product.next_start();
-    assert!(heard.contains(&format!("the holder of terminal {} was lost", tab.id)), "{heard}");
+    assert!(heard.contains(&may_be_missing(&tab)), "{heard}");
     assert!(!heard.contains("deferred"), "{heard}");
     product.is_back(&[tab], "last words");
     product.finish();
@@ -1008,5 +1029,310 @@ fn a_hold_and_a_stop_leave_the_terminals_alone() {
     fs::remove_dir_all(&odd).unwrap();
     product.start("");
     product.is_back(&[tab], "last words");
+    product.finish();
+}
+
+/// BT-002 FR-48: back to the version before, with no server running.
+fn rollback(product: &Product, answer: &str) -> (bool, String) {
+    let install = product.dir.join("install");
+    let before = layout::product_path(&install, Slot::B);
+    if !before.exists() {
+        fs::create_dir_all(before.parent().unwrap()).unwrap();
+        fs::write(&before, "the version before").unwrap();
+        selection::write(&install, &Selection::new(Slot::A, Some(Slot::B)).unwrap()).unwrap();
+    }
+    let mut child = Command::new(layout::product_path(&install, Slot::A))
+        .args(["update", "rollback", "--config"])
+        .arg(product.dir.join("config.toml"))
+        .env("HOME", &product.dir)
+        .env("USERPROFILE", &product.dir)
+        .env("BT_DEBUG_KEEP_TERMINALS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{answer}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    let selected = selection::read(&install).unwrap();
+    assert_eq!(selected.confirmed() == Slot::B, out.status.success(), "{said}");
+    // (The tests go on with the version that they have.)
+    selection::write(&install, &Selection::new(Slot::A, Some(Slot::B)).unwrap()).unwrap();
+    (out.status.success(), said)
+}
+
+/// Words that come `seconds` from now, whoever is there to hear them.
+fn later(product: &Product, tab: &Tab, seconds: u32, word: &str) {
+    let (one, two) = word.split_at(3);
+    let line = if cfg!(windows) {
+        format!("Start-Sleep {seconds}; echo ('{one}' + '{two}')")
+    } else {
+        format!("sleep {seconds}; echo {one}''{two}")
+    };
+    product.type_line(&tab.id, &line);
+    // (By then the shell has it.)
+    product.wait(&line, RECLAIM, || product.text(&tab.id).contains(two));
+}
+
+#[test]
+fn a_rollback_ends_what_is_kept_and_saves_it_first() {
+    let mut product = Product::new("");
+    let mut tabs = vec![product.open(), product.open()];
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    // One whose terminal is lost: no other is started for it here.
+    let lost = product.open();
+    product.print(&lost, "last words");
+    thread::sleep(Duration::from_secs(2)); // (that is saved)
+    later(&product, &tabs[0], 3, "after the server");
+    product.kill();
+    lost.holder.kill();
+    product.wait("the lost shell stays", RECLAIM, || {
+        lost.shell.kill();
+        lost.over()
+    });
+    thread::sleep(Duration::from_secs(4));
+
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(done, "{said}");
+    for tab in &tabs {
+        assert!(said.contains(&tab.id), "{said}");
+    }
+    assert!(said.contains("3 terminals are kept"), "{said}");
+    assert!(said.contains(&may_be_missing(&lost)) && !said.contains("not saved"), "{said}");
+    product.nothing_is_left(&tabs);
+
+    product.start("");
+    product.wait("what came last is lost", RECLAIM, || {
+        product.text(&tabs[0].id).contains("after the server")
+    });
+    tabs.push(lost);
+    product.is_back(&tabs, "last words");
+    for tab in &tabs {
+        let marks = product.text(&tab.id).matches("restored").count();
+        assert_eq!(marks, 1, "{}", product.text(&tab.id));
+    }
+    product.finish();
+}
+
+#[test]
+fn a_rollback_that_is_declined_ends_nothing() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    let locked = product.open();
+    let lock = format!("/sessions/{}/lock", locked.id);
+    product.json("POST", &lock, r#"{"owner":"somebody"}"#);
+    let beside = product.area().join(&locked.id).join("lock");
+    product.wait("the lock is not kept", RECLAIM, || {
+        fs::read_to_string(&beside).is_ok_and(|lock| lock.contains("somebody"))
+    });
+    product.kill();
+    for answer in ["", "rollback"] {
+        let (done, said) = rollback(&product, answer);
+        assert!(!done && said.contains("cancelled"), "{said}");
+        let marked = |tab: &Tab| said.lines().any(|l| l.contains(&tab.id) && l.contains("locked"));
+        assert!(marked(&locked) && !marked(&tabs[0]), "{said}");
+    }
+    assert!(locked.shell.is_running());
+    assert!(tabs.iter().all(|t| t.shell.is_running() && t.holder.is_running()));
+    product.start("");
+    for tab in &tabs {
+        product.print(tab, "still here");
+        assert!(tab.shell.is_running());
+    }
+    product.finish();
+}
+
+#[test]
+fn a_rollback_ends_nothing_that_it_cannot_save() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    product.print(&tabs[0], "last words");
+    product.kill();
+    let new = product.dir.join("sessions.index.json.tmp");
+    let _ = fs::remove_file(&new);
+    fs::create_dir_all(new.join("taken")).unwrap();
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(!done && said.contains("no terminal was asked to end") && said.contains("saved"), "{said}");
+    assert!(tabs.iter().all(|t| t.shell.is_running() && t.holder.is_running()));
+    fs::remove_dir_all(&new).unwrap();
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(done, "{said}");
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.is_back(&tabs[..1], "last words");
+    product.finish();
+}
+
+/// Where a tab cannot be gone on with, what only its holder has is lost with
+/// it, as when the product is quit: that is said.
+#[test]
+fn a_rollback_says_which_output_nobody_could_save() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    later(&product, &tabs[0], 2, "after the server");
+    product.kill();
+    let record = product.area().join("records").join(format!("{}.json", birth(&product, &tabs[0])));
+    fs::write(record, "{}").unwrap();
+    thread::sleep(Duration::from_secs(4));
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(!done && said.contains("cannot be saved"), "{said}");
+    assert!(tabs.iter().all(|t| t.shell.is_running() && t.holder.is_running()));
+    let (done, said) = rollback(&product, "ROLLBACK\nLOSE");
+    assert!(done && said.contains(&not_saved(&tabs[0])), "{said}");
+    assert!(!said.contains(&not_saved(&tabs[1])), "{said}");
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.finish();
+}
+
+fn birth(product: &Product, tab: &Tab) -> String {
+    let intent = fs::read(product.area().join(&tab.id).join("intent")).unwrap();
+    let intent: serde_json::Value = serde_json::from_slice(&intent).unwrap();
+    intent["birth"].as_str().unwrap().to_owned()
+}
+
+/// Which terminals there are has to be known of each.
+#[cfg(unix)]
+#[test]
+fn a_rollback_waits_for_a_holder_that_does_not_answer() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    product.print(&tabs[0], "last words");
+    product.kill();
+    signal(tabs[1].holder, "-STOP");
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(!done && said.contains(&tabs[1].id) && said.contains("no terminal was asked to end"), "{said}");
+    signal(tabs[1].holder, "-CONT");
+    assert!(tabs.iter().all(|t| t.shell.is_running() && t.holder.is_running()));
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(done, "{said}");
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.is_back(&tabs[..1], "last words");
+    product.finish();
+}
+
+/// A terminal that is not over in time is in the way. Asked again, the
+/// rollback goes on from there.
+#[test]
+fn a_rollback_goes_on_where_an_attempt_had_to_stop() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    product.kill();
+    let jam = product.jam(&tabs[0]);
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(!done && said.contains("not switched") && said.contains(&tabs[0].id), "{said}");
+    assert!(tabs[0].holder.is_running() && tabs[1].over(), "{said}");
+    fs::remove_dir_all(&jam).unwrap();
+    product.wait("the holder stayed", RECLAIM, || tabs[0].over());
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(done && !said.contains("not saved"), "{said}");
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.is_back(&tabs, "last words");
+    product.finish();
+}
+
+/// A quit asked for its end, and it was lost before it could answer: that is
+/// not in the way for good, and it is said.
+#[cfg(unix)]
+#[test]
+fn a_rollback_goes_past_a_holder_that_a_quit_has_lost() {
+    for answer in ["no", "ROLLBACK"] {
+        let mut product = Product::new("");
+        let tabs = [product.open(), product.open()];
+        for tab in &tabs {
+            product.print(tab, "last words");
+        }
+        signal(tabs[0].holder, "-STOP");
+        product.quit();
+        tabs[0].holder.kill();
+        product.wait("the lost shell stays", RECLAIM, || tabs[0].over());
+        let (done, said) = rollback(&product, answer);
+        let go_on = answer == "ROLLBACK";
+        assert_eq!(done, go_on, "{said}");
+        let heard = product.next_start();
+        // Once, by whoever goes past it.
+        let missing = may_be_missing(&tabs[0]);
+        assert_eq!((said.contains(&missing), heard.contains(&missing)), (go_on, !go_on), "{said}\n{heard}");
+        product.is_back(&tabs, "last words");
+        product.finish();
+    }
+}
+
+/// A program has begun a control string and not ended it: nobody can have
+/// that yet, and nobody waits for it. Another tab goes on all the time.
+#[test]
+fn a_rollback_does_not_wait_for_what_no_program_has_ended() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    product.print(&tabs[0], "last words");
+    let (open, busy) = match cfg!(windows) {
+        true => (
+            "[Console]::Out.Write([string][char]27 + ']0;half'); sleep 600",
+            "while (1) { echo tick; sleep 1 }",
+        ),
+        false => ("printf '\\033]0;half'; sleep 600", "while :; do echo tick; sleep 1; done"),
+    };
+    product.type_line(&tabs[0].id, open);
+    product.type_line(&tabs[1].id, busy);
+    product.wait("it is not busy", RECLAIM, || product.text(&tabs[1].id).matches("tick").count() > 3);
+    product.kill();
+    let from = Instant::now();
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(done && from.elapsed() < Duration::from_secs(14), "{:?} {said}", from.elapsed());
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.is_back(&tabs[..1], "last words");
+    product.finish();
+}
+
+/// Among the folders of the terminals is something that bt does not know:
+/// which terminals there are is not certain then.
+#[test]
+fn a_rollback_ends_nothing_beside_what_it_does_not_know() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.kill();
+    let unknown = product.area().join("notes.txt");
+    fs::write(&unknown, "x").unwrap();
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(!done && said.contains("something unknown"), "{said}");
+    assert!(tab.shell.is_running() && tab.holder.is_running());
+    fs::remove_file(unknown).unwrap();
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(done, "{said}");
+    product.nothing_is_left(&[tab]);
+    product.start("");
+    product.finish();
+}
+
+/// Nothing is ever saved: then nothing is promised either.
+#[test]
+fn a_rollback_without_persistence_says_that_the_tabs_go() {
+    let mut product = Product::new("");
+    product.quit();
+    let config = product.dir.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("persist_sessions = true", "persist_sessions = false")).unwrap();
+    for file in fs::read_dir(&product.dir).unwrap().flatten() {
+        if file.file_name().to_string_lossy().starts_with("sessions") && file.path().is_file() {
+            fs::remove_file(file.path()).unwrap();
+        }
+    }
+    product.start("");
+    let tab = product.open();
+    product.kill();
+    let (done, said) = rollback(&product, "ROLLBACK");
+    assert!(done && said.contains("persist_sessions is off") && !said.contains("are kept:"), "{said}");
+    product.nothing_is_left(&[tab]);
+    product.start("");
     product.finish();
 }
