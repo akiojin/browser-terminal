@@ -53,6 +53,11 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
             status
         }
         Some("inspect") => host.reconnect(seat)?,
+        Some("ticks") => {
+            let mut stream = host.follow(seat, None)?.unwrap();
+            while stream.next()?.chunk.is_none() {}
+            host.reconnect(seat)?
+        }
         Some("overlap") => {
             let dir = seat_dir(&area, seat)?;
             let intent = load(&dir.join("intent"))?;
@@ -65,6 +70,22 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
             })?;
             host.reconnect(seat)?
         }
+        Some("listen") => start_program(&host, seat, true)?,
+        // Somebody else has the place of the output already.
+        Some("taken") => {
+            let birth = Uuid::new_v4();
+            let taken = transport::Listener::bind(Endpoint::Output(birth))?;
+            let started = start_as(&host, seat, birth, false);
+            drop(taken);
+            #[cfg(unix)]
+            transport::cleanup(Endpoint::Output(birth));
+            require(started.is_err(), "started without a place for its output")?;
+            return Ok(());
+        }
+        // Each step is a host of its own, and ends without a farewell.
+        Some("first" | "gone" | "second" | "stuck" | "last") => {
+            exercise_output(&host, seat, args[0].to_str().unwrap())?
+        }
         Some("stop") if args.len() == 3 => host.stop(seat, &args[2].to_string_lossy())?,
         _ => return Err(io::Error::other("bad fixture action")),
     };
@@ -72,13 +93,125 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
     Ok(())
 }
 
+/// What a host keeps between two processes: its history, and the record.
+#[derive(Serialize, Deserialize)]
+struct Notes {
+    history: Vec<u8>,
+    point: Option<Point>,
+}
+
+/// Read into `kept` until its text contains `end`.
+fn read_until(stream: &mut Stream<'_, '_>, kept: &mut Notes, end: &str) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if String::from_utf8_lossy(&kept.history).contains(end) {
+            return Ok(());
+        }
+        require(Instant::now() < deadline, "the output did not arrive")?;
+        let message = stream.next()?;
+        if let Some(chunk) = message.chunk {
+            require(chunk.loss.is_none(), "lost output")?;
+            if let Some(before) = &kept.point {
+                chunk
+                    .after
+                    .verify_append(before, &chunk.bytes, &chunk.proof)?;
+            }
+            kept.history.extend(chunk.bytes);
+            kept.point = Some(chunk.after);
+        }
+    }
+}
+
+fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<Status> {
+    let path = host.area.join("kept.json");
+    let mut kept: Notes = if path.try_exists()? {
+        load(&path)?
+    } else {
+        Notes {
+            history: vec![],
+            point: None,
+        }
+    };
+    let lost = || io::Error::other("the place is not known");
+    if let Some(point) = &kept.point {
+        let proof = host.witness(seat, point.raw, point.out)?;
+        require(proof == Some(point.witness()), "another witness")?;
+    }
+    let mut stream = host.follow(seat, kept.point.clone())?.ok_or_else(lost)?;
+    match step {
+        "first" => {
+            read_until(&mut stream, &mut kept, "ready")?;
+            host.resize(seat, 100, 30)?;
+            // The console of Windows takes the new size on a thread of its
+            // own, and then paints the whole screen again (BT-009 FR-9).
+            // What the program writes from here on comes only once.
+            read_until(&mut stream, &mut kept, "<sized>")?;
+            host.input(seat, b"one\r")?;
+            read_until(&mut stream, &mut kept, "<one>")?;
+            save(&path, &kept)?;
+            let point = kept.point.clone().unwrap();
+            require(
+                !host.saved(seat, point.raw + 1, point.out + 1)?,
+                "released an unknown place",
+            )?;
+            require(host.saved(seat, point.raw, point.out)?, "not released")?;
+            require(
+                host.saved(seat, point.raw, point.out)?,
+                "notice not repeatable",
+            )?;
+            require(
+                host.follow(seat, None)?.is_none(),
+                "went back to what is released",
+            )?;
+            host.input(seat, b"two\r")?;
+        }
+        "gone" => {
+            // Gives nothing back of what it has read, and is gone.
+            read_until(&mut stream, &mut kept, "<two>")?;
+            host.input(seat, b"three\r")?;
+            read_until(&mut stream, &mut kept, "<three>")?;
+            std::process::exit(0);
+        }
+        "second" => {
+            read_until(&mut stream, &mut kept, "<three>")?;
+            save(&path, &kept)?;
+            let point = kept.point.clone().unwrap();
+            require(host.saved(seat, point.raw, point.out)?, "not released")?;
+        }
+        "stuck" => {
+            // Nobody reads this input. The seat has to end all the same.
+            // The program has ended the line mode of the terminal, which
+            // would throw away what no line can hold instead of waiting.
+            // (The console of Windows takes in any amount.)
+            read_until(&mut stream, &mut kept, "<raw>")?;
+            host.input(seat, &vec![b'x'; 2 * INPUT])?;
+            let done = host.end(seat)?;
+            require(done.exited, "not ended")?;
+        }
+        _ => while !stream.next()?.over {},
+    }
+    host.reconnect(seat)
+}
+
 fn start(host: &Controller<'_>, seat: &str) -> io::Result<Status> {
+    start_program(host, seat, false)
+}
+
+fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<Status> {
+    start_as(host, seat, Uuid::new_v4(), listen)
+}
+
+fn start_as(host: &Controller<'_>, seat: &str, birth: Uuid, listen: bool) -> io::Result<Status> {
     #[cfg(unix)]
     let (program, args) = (
         "/bin/sh",
         vec![
             "-c",
-            "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done",
+            if listen {
+                "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; stty raw; echo '<raw>'; sleep 600"
+            } else {
+                "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done"
+            },
         ],
     );
     #[cfg(windows)]
@@ -92,12 +225,16 @@ fn start(host: &Controller<'_>, seat: &str) -> io::Result<Status> {
             // Exercise ConPTY with distinct visible changes on each tick.
             // Avoid pipeline formatting and cmdlet discovery in the relay's
             // intentionally minimal environment.
-            "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }",
+            if listen {
+                "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Console]::WriteLine('<raw>'); [Threading.Thread]::Sleep(600000)"
+            } else {
+                "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }"
+            },
         ],
     );
     host.start(
         seat,
-        Uuid::new_v4(),
+        birth,
         SpawnSpec {
             program: program.into(),
             args: args.into_iter().map(str::to_owned).collect(),
@@ -310,7 +447,17 @@ fn exercise_handoff(writer: &Writer, targets: Vec<query::Target>) -> io::Result<
         secret: load(&dir.join("secret"))?,
         action: Action::Stop,
     };
+    let mut stale = old
+        .follow(id, None)?
+        .ok_or_else(|| io::Error::other("no output"))?;
     old.surrender(&targets)?;
+    // The holder itself must stop: ask it without the check of this side.
+    // One message can have been under way.
+    let mut late = 0;
+    while stale.next_unchecked().is_ok() {
+        late += 1;
+        require(late < 2, "output for a former writer")?;
+    }
     require(
         Controller::new(writer).is_err(),
         "reopened a suspended writer",

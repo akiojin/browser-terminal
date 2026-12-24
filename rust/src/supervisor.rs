@@ -173,10 +173,13 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
     Ok(Some(id))
 }
 
-// BT-003 FR-87..89. Exercise the retention primitives without authorizing
-// the product to adopt a seat before the rollout gates have been met.
-#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+// BT-003 FR-87..89. The output that a holder keeps for the next host, and
+// the positions both sides prove to each other. Nothing here gives the
+// product a seat before the rollout gates have been met.
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod replay;
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+pub mod output;
 
 // BT-009 FR-51/52. Followed and recorded by the writer once it retains
 // seats; until then only the tests and the comparison build it.
