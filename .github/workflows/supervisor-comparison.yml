@@ -16,6 +16,10 @@ on:
       - 'rust/src/image.rs'
       - 'rust/tests/update_e2e.rs'
       - 'rust/tests/holder_e2e.rs'
+      - 'rust/tests/kept_e2e.rs'
+      - 'rust/tests/support/kept_updates.rs'
+      - 'rust/src/guard.rs'
+      - 'rust/src/update/resident.rs'
       - '.github/workflows/supervisor-comparison.yml'
 permissions:
   contents: read
@@ -51,6 +55,11 @@ jobs:
         run: >-
           cargo test --locked --features supervisor-lab --test update_e2e
           comparison::product_holder_ -- --test-threads=1 --nocapture
+      - name: Check that updates end nothing that is kept
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e
+          kept_updates:: -- --test-threads=1 --nocapture
       - name: Check counter framing
         working-directory: rust
         run: >-

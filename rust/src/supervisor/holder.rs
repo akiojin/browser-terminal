@@ -45,7 +45,7 @@ use transport::Endpoint;
 mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
-mod handoff;
+pub mod handoff;
 pub(super) use handoff::Ownership;
 pub mod left;
 mod placement;

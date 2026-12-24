@@ -55,6 +55,32 @@ pub fn log(install: &Path, line: &str) {
     }
 }
 
+const LAST_WORDS: &str = "cannot go on: ";
+
+/// The candidate cannot go on: said to its predecessor too.
+pub fn log_the_end(install: &Path, why: &str) {
+    log(install, &format!("{LAST_WORDS}{}", why.replace(['\r', '\n'], " ")));
+}
+
+/// Why the candidate that ran as `pid` ended, if it said so.
+pub fn last_words(install: &Path, pid: u32) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(install.join(UPDATE_DIR).join(LOG_FILE)).ok()?;
+    // (The end is enough of a file that nobody shortens.)
+    let from = file.metadata().ok()?.len().saturating_sub(16 * 1024);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut text = Vec::new();
+    file.take(16 * 1024).read_to_end(&mut text).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let of = format!("pid={pid} ");
+    let (line, now) = (text.lines().rev().find(|line| line.contains(&of))?, now_ms());
+    let (at, said) = line.split_once(&of)?;
+    // (Not those of an earlier process with its number.)
+    at.trim().parse::<u64>().ok().filter(|at| now.saturating_sub(*at) < 10 * 60 * 1000)?;
+    let said = said.strip_prefix(LAST_WORDS)?;
+    Some(said.chars().filter(|c| !c.is_control()).take(600).collect())
+}
+
 /// What the predecessor tells the candidate it starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -334,6 +360,25 @@ mod tests {
     /// another time.
     fn gone() -> ProcessId {
         ProcessId { pid: std::process::id(), created: 1 }
+    }
+
+    /// BT-002 FR-47: the predecessor can say why its candidate went.
+    #[test]
+    fn the_last_words_of_a_candidate_are_its_own() {
+        let install = Install::new();
+        std::fs::create_dir_all(install.0.join(UPDATE_DIR)).unwrap();
+        let me = std::process::id();
+        assert_eq!(last_words(&install.0, me), None);
+        log_the_end(&install.0, "terminal a1000001:\r\nit is silent");
+        assert_eq!(last_words(&install.0, me).unwrap(), "terminal a1000001:  it is silent");
+        assert_eq!(last_words(&install.0, me + 1), None);
+        // One that said something else last did not say why.
+        log(&install.0, "on trial");
+        assert_eq!(last_words(&install.0, me), None);
+        // An earlier process with the same number.
+        let path = install.0.join(UPDATE_DIR).join(LOG_FILE);
+        std::fs::write(&path, format!("1000 pid={me} cannot go on: old\n")).unwrap();
+        assert_eq!(last_words(&install.0, me), None);
     }
 
     fn order(predecessor: ProcessId) -> Order {
