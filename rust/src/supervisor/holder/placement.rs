@@ -59,7 +59,17 @@ fn publish(source: &Path, parent: &Path, digest: &str) -> io::Result<PathBuf> {
         published?;
     }
     require(hash(&target)? == digest, "holder digest mismatch")?;
-    let probe = std::process::Command::new(&target).arg(PROBE).output()?;
+    // (Another terminal that is being started has the copy open for a moment,
+    // as its child inherits what was open. Some systems do not run it then.)
+    let until = Instant::now() + Duration::from_secs(2);
+    let probe = loop {
+        let probe = std::process::Command::new(&target).arg(PROBE).output();
+        let busy = matches!(&probe, Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy);
+        if !busy || Instant::now() > until {
+            break probe?;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     require(
         probe.status.success()
             && String::from_utf8_lossy(&probe.stdout).trim()
@@ -295,7 +305,35 @@ pub(super) fn tidy(root: &Path, state: &Path) {
     }
 }
 
+/// Whoever looks into a folder with the Finder or the Explorer leaves files
+/// there. They are not what keeps it.
+pub(in super::super) fn forget_visitors(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if [".DS_Store", "Thumbs.db", "desktop.ini"].contains(&&*name) || name.starts_with("._") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Files that bt does not know hold up nothing, and are not bt's to remove.
+fn put_aside(dir: &Path, intent: &Intent) -> io::Result<()> {
+    if fs::read_dir(dir)?.next().is_some() {
+        let name = format!("{}-other-files-{}", super::super::STATE, intent.birth);
+        let to = intent.area.join(name);
+        fs::rename(dir, &to)?;
+        crate::log_warn!(
+            "terminal {}: files that are not of it were put into {}",
+            intent.seat,
+            to.display()
+        );
+    }
+    Ok(())
+}
+
 fn remove_if_empty(dir: &Path) -> io::Result<()> {
+    forget_visitors(dir);
     if dir.try_exists()? && fs::read_dir(dir)?.next().transpose()?.is_none() {
         remove_released(dir, fs::remove_dir)?;
     }
@@ -340,6 +378,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
         // While interrupted another seat may have acquired or released
         // the same copy. Re-evaluate only while we still own a lease.
+        forget_visitors(&parent);
         let exe = parent.join(layout::PRODUCT_FILE);
         let mut last = true;
         for entry in fs::read_dir(&parent)? {
@@ -371,6 +410,10 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         for entry in cut_off(dir)? {
             remove_released(&entry, fs::remove_file)?;
         }
+        forget_visitors(dir);
+        put_aside(dir, intent)?;
+    }
+    if dir.try_exists()? {
         remove_released(dir, fs::remove_dir)?;
     }
     remove_if_empty(dir.parent().unwrap())?;
@@ -579,6 +622,14 @@ mod tests {
             for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {
                 fs::write(dir.join(name), b"half").unwrap();
             }
+            let state = dir.parent().unwrap();
+            for place in [&dir, state, &parent] {
+                fs::write(place.join(".DS_Store"), b"the Finder's").unwrap();
+            }
+            let other = step == "secret";
+            if other {
+                fs::write(dir.join("notes.txt"), b"somebody's").unwrap();
+            }
             fs::create_dir(dir.join(super::super::files::DIR)).unwrap();
             fs::write(dir.join(super::super::files::DIR).join("0"), b"unsaved").unwrap();
             let target = match step {
@@ -616,6 +667,9 @@ mod tests {
                     assert_eq!(done.bytes, 123);
                     assert_eq!(done.birth, birth);
                     assert!(!parent.exists() && !dir.parent().unwrap().exists());
+                    let aside = root.join(format!("pty-supervisor-other-files-{birth}"));
+                    let kept = fs::read(aside.join("notes.txt"));
+                    assert_eq!(kept.is_ok_and(|text| text == b"somebody's"), other);
                 }
                 Err(e) => failures.push(format!("{step}: {e}")),
             }

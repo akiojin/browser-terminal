@@ -620,7 +620,17 @@ fn a_lock_that_the_record_does_not_know_opens_to_no_key() {
         ExecOutcome::Sent { .. }
     ));
     p.disk.flush();
+    // The store and the holder agree: a record from before does not count…
+    std::fs::write(&record, &before).unwrap();
+    let mut rig = after(&p, rig, here);
+    assert!(matches!(
+        rig.core.exec(&id, &id, "shell-1", "ls", Some(&key)),
+        ExecOutcome::Sent { .. }
+    ));
+    p.disk.flush();
+    // …but where the holder has none it does.
     std::fs::write(&record, before).unwrap();
+    *holder(&rig, 0).lock.lock().unwrap() = None;
     let mut rig = after(&p, rig, here);
     for key in [Some(&*key), None] {
         assert!(matches!(
@@ -1142,6 +1152,44 @@ fn a_held_tab_opens_to_no_key_that_may_be_an_old_one() {
         p.disk.flush();
         assert_eq!(seat.released(), case == "the same", "{case}");
     }
+}
+
+/// The second audit of #396: whoever takes over a tab on hold has its key,
+/// also when it goes on later.
+#[test]
+fn a_key_given_while_a_tab_is_held_stays_good() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"text");
+    rig.core.sessions[0].lock = Some(Lock::issue("line".into()).0);
+    rig.core.sessions[0].keep_lock();
+    save(&mut rig, &p);
+    let seat = holder(&rig, 0);
+    let record = seat.records().join(format!("{}.json", seat.birth));
+    let good = std::fs::read(&record).unwrap();
+    std::fs::write(&record, b"{}").unwrap();
+    seat.locked(None);
+    let mut rig = after(&p, rig, here);
+    let tab = rig.list().remove(0);
+    assert!(tab.held.is_some());
+    let takeover = Action::Takeover {
+        owner: "me".into(),
+        reason: "mine".into(),
+        revision: tab.lock.unwrap().revision,
+    };
+    let Ok(Outcome::Key(key, _)) = rig.core.act(&id, None, takeover) else {
+        panic!("takeover")
+    };
+    p.disk.flush();
+    std::fs::write(&record, good).unwrap();
+    let mut rig = after(&p, rig, here);
+    assert!(rig.list()[0].alive);
+    let mut locked = |key| {
+        let sent = rig.core.exec(&id, &id, "shell-1", "ls", key);
+        matches!(sent, ExecOutcome::Locked)
+    };
+    assert!(locked(None) && !locked(Some(&key)));
 }
 
 /// Output that was lost while there was no host is said to the first page.

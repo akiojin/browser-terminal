@@ -3390,7 +3390,7 @@ function sessionTabTitle(s) {
 // not on hold. What it had may still run (BT-003 FR-86): it is not over.
 function sessionHeld(s) { return s && !s.alive && typeof s.held === "string" ? s.held : ""; }
 function heldNote(why) {
-  return "On hold: " + why + ". What it ran may still be running. Restart the server to check it again, or close the tab to end it.";
+  return "On hold: " + why + ". What it ran may still be running. Restart the server to check it again, or close the tab to end it. If it cannot be closed, restart the computer first.";
 }
 function sessionTabParts(s) {
   // Parts of the tab label (Issue #108):
