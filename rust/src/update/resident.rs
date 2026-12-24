@@ -351,7 +351,7 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
     }
     let (code, mut answer) = go(host, coordinator, &version, staged, token).await.unwrap_or_else(|fresh| confirm(&fresh, true));
     if implied && code == 202 {
-        eprintln!("{}", implied_consent_line(&version));
+        crate::log_warn!("{}", implied_consent_line(&version));
         if let Some(fields) = answer.as_object_mut() {
             fields.insert("fallback_stops".into(), Value::Bool(true));
             fields.insert("store_format_consent".into(), Value::String("implied".into()));
@@ -405,7 +405,7 @@ async fn apply_when_due(host: Arc<UpdateHost>, coordinator: Coordinator, serial:
     };
     if !applied.is_some_and(|(code, _)| code == 202) {
         // Not applied after all (it is on record why): the notice is over.
-        eprintln!("update: v{} was announced and is not applied", announced.version);
+        crate::log_warn!("update: v{} was announced and is not applied", announced.version);
         coordinator.tell_pages(NOTICE_OVER_MSG.to_string());
     }
 }
@@ -476,7 +476,7 @@ async fn go(host: &UpdateHost, coordinator: &Coordinator, version: &str, staged:
         }
         HandoverStep::Saved => {
             if cfg!(debug_assertions) && std::env::var_os("BT_DEBUG_UPDATE_PAUSE_SAVED").is_some() {
-                println!("update: paused after final save and shell shutdown");
+                crate::log_info!("update: paused after final save and shell shutdown");
                 tokio::time::sleep(Duration::from_secs(6)).await;
             }
             *host.staged.lock().unwrap() = None;

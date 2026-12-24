@@ -190,15 +190,18 @@ impl Log {
     }
 
     fn line(&self, level: Level, text: &str) {
-        let time = crate::coordinator::now_rfc3339();
+        self.line_at(&crate::coordinator::now_rfc3339(), level, text);
+    }
+
+    fn line_at(&self, time: &str, level: Level, text: &str) {
         let dropped = self.dropped.swap(0, Ordering::AcqRel);
         if dropped > 0 {
-            let said = format_line(&time, Level::Warn, &format!("log: {dropped} lines were dropped, the disk did not keep up"));
+            let said = format_line(time, Level::Warn, &format!("log: {dropped} lines were dropped, the disk did not keep up"));
             if self.tx.try_send(Job::Line(said)).is_err() {
                 self.dropped.fetch_add(dropped, Ordering::AcqRel);
             }
         }
-        if self.tx.try_send(Job::Line(format_line(&time, level, text))).is_err() {
+        if self.tx.try_send(Job::Line(format_line(time, level, text))).is_err() {
             self.dropped.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -214,6 +217,11 @@ impl Log {
 static LOG: OnceLock<Log> = OnceLock::new();
 static DEBUG: AtomicBool = AtomicBool::new(false);
 static SECRET: Mutex<String> = Mutex::new(String::new());
+/// What was said before [`start`]: written then, with the time it was
+/// said. (An unfinished update that is settled before the server binds,
+/// what a candidate said while it was on trial.)
+static EARLY: Mutex<Vec<(String, Level, String)>> = Mutex::new(Vec::new());
+const EARLY_LINES: usize = 200;
 
 /// Write the log in `config_dir` from now on (the first call decides the
 /// directory: a process has one). `token` is what no line may hold; a
@@ -225,6 +233,10 @@ pub fn start(config_dir: &Path, token: &str) {
     *SECRET.lock().unwrap_or_else(|e| e.into_inner()) = token.to_string();
     if LOG.get().is_none() {
         if let Ok(log) = Log::start(config_dir.to_path_buf(), MAX_BYTES) {
+            let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+            for (time, level, text) in early.drain(..) {
+                log.line_at(&time, level, &without_secret(&text, token));
+            }
             let _ = LOG.set(log);
         }
     }
@@ -247,7 +259,19 @@ pub fn write(level: Level, text: impl Display) {
     if level == Level::Debug && !debug_on() {
         return;
     }
-    let Some(log) = LOG.get() else { return };
+    let Some(log) = LOG.get() else {
+        // (Held for the whole look: `start` empties the list and sets the
+        // log under the same lock, so no line falls between the two.)
+        let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+        if LOG.get().is_none() {
+            if early.len() < EARLY_LINES {
+                early.push((crate::coordinator::now_rfc3339(), level, text.to_string()));
+            }
+            return;
+        }
+        drop(early);
+        return write(level, text);
+    };
     let text = without_secret(&text.to_string(), &SECRET.lock().unwrap_or_else(|e| e.into_inner()));
     log.line(level, &text);
 }
@@ -367,6 +391,29 @@ mod tests {
         log.line(Level::Info, "kept");
         log.flush();
         assert!(dir.text().ends_with("\tINFO\tkept\n") && !dir.text().contains("lost"));
+    }
+
+    /// The one test of the switch and the log of the process itself (other
+    /// tests may say lines too: only this one's are looked at).
+    #[test]
+    fn what_is_said_early_is_kept_and_debug_lines_come_only_in_developer_mode() {
+        let dir = Dir::new();
+        let token = "0123456789abcdef";
+        let mark = uuid::Uuid::new_v4().simple().to_string();
+        write(Level::Info, format_args!("{mark} early, with {token}"));
+        start(&dir.0, token);
+        set_debug(false);
+        crate::log_debug!("{mark} not said");
+        set_debug(true);
+        crate::log_debug!("{mark} step");
+        set_debug(false);
+        crate::log_debug!("{mark} not said either");
+        crate::log_warn!("{mark} wrong");
+        flush();
+        let text = dir.text();
+        let said: Vec<&str> = text.lines().filter(|line| line.contains(&mark)).map(|line| line.split_once('\t').unwrap().1).collect();
+        assert_eq!(said, [format!("INFO\t{mark} early, with <redacted>"), format!("DEBUG\t{mark} step"), format!("WARN\t{mark} wrong")]);
+        assert!(text.contains("log level: debug (Developer mode is on)") && text.contains("log level: info (Developer mode is off)"));
     }
 
     #[test]
