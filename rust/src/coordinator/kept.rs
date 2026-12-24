@@ -3,6 +3,7 @@
 use super::*;
 use crate::pty::{Identity, Left, LeftNow, Retained};
 use crate::split::recovery::{self, Refused};
+use crate::supervisor::terminal::{file::Terminal as Recorded, Reason};
 
 /// One of them, as far as it was looked at.
 pub(super) enum KeptNow {
@@ -26,6 +27,8 @@ pub(super) struct GoOn {
     start: u64,
     /// (`None`: at its end.)
     end: Option<u64>,
+    /// What was recorded of its terminal at that place (BT-009 FR-51).
+    terminal: Result<Recorded, Reason>,
     /// The store, its record and the holder do not name the same lock
     /// (BT-010 FR-18).
     lock_unsure: bool,
@@ -145,6 +148,7 @@ impl KeptNow {
             from: found.point(proof).map_err(|e| e.to_string())?,
             start: found.seat.history_start,
             end: Some(found.history_end),
+            terminal: follow::read(&link.records(), owner.birth, found.raw, found.out),
             lock_unsure: !asked && !found.lock_agrees,
         })
     }
@@ -159,6 +163,8 @@ impl KeptNow {
             from: link.origin().map_err(no)?,
             start: 0,
             end: None,
+            // (Nobody can say at which sizes it was printed.)
+            terminal: Err(Reason::NoRecord),
             lock_unsure: false,
         })
     }
@@ -287,7 +293,7 @@ impl Core {
             }
             None => (Vec::new(), 0, 0, false),
         };
-        let mut held = None;
+        let (mut held, mut recorded) = (None, None);
         match now {
             KeptNow::Hold {
                 why,
@@ -312,6 +318,7 @@ impl Core {
                         // What follows was saved without its record, and
                         // comes from the holder again.
                         bytes.truncate(n);
+                        recorded = Some((on.terminal, on.start));
                         session.generation = generation;
                         session.pty = Some(PtyWorker::start(pty));
                         session.alive = true;
@@ -346,6 +353,26 @@ impl Core {
             session.cwd_tracked = true;
         }
         session.title = session.titles.feed(&bytes).unwrap_or_default();
+        if let Some((terminal, start)) = recorded {
+            let end = (base + bytes.len()) as u64;
+            // What was printed before this program began says nothing of its
+            // title; what it set may be further back than what is kept here.
+            session.title = match &terminal {
+                Ok(terminal) => terminal.about.title.clone(),
+                Err(_) => {
+                    let own = (start as usize).saturating_sub(base).min(bytes.len());
+                    let title = TitleTracker::default().feed(&bytes[own..]);
+                    title.unwrap_or_default()
+                }
+            };
+            let tail = |at: u64| Some(bytes.get((at as usize).checked_sub(base)?..)?.to_vec());
+            let terminal = follow::Terminal::resumed(terminal, session.size, end, tail);
+            let (cols, rows) = terminal.size();
+            session.size = (cols, rows);
+            session.sizes = vec![(end, (cols, rows))];
+            terminal.watch(&session.id, &self.events);
+            session.terminal = Some(terminal);
+        }
         session.commands.feed(&bytes);
         session.bells.feed(&bytes);
         session.scrollback = History::continued(&bytes, base, cap);
@@ -356,6 +383,12 @@ impl Core {
             session.scrollback.mark_saved(end);
         }
         session.scrollback.keep_unsaved(self.cfg.store.is_some());
+        if let Some(why) = session.input_held() {
+            self.say(&format!(
+                "nothing can be typed into {} ({}) yet: the state of its terminal is not certain ({why})",
+                session.name, session.id
+            ));
+        }
         session
             .transcript
             .seed(&session.scrollback, cap.saturating_mul(4));

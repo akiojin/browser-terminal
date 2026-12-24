@@ -1109,6 +1109,8 @@ impl std::fmt::Debug for Link {
 pub struct KeptSave {
     pub link: Link,
     pub place: recovery::Retained,
+    /// The state of its terminal there, if that is not on disk yet.
+    pub terminal: Option<crate::coordinator::follow::Recorded>,
 }
 
 impl Snapshot {

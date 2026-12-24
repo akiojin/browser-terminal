@@ -191,6 +191,7 @@ impl Core {
             .feed(&suffix, self.cfg.scrollback_cap.saturating_mul(4));
         session.restored_replay = true;
         session.restored_pending_seal = true;
+        session.follow_program();
         self.guard.creation_accepted();
         self.audit(&id, "server", "profile: started shell");
         self.persist_now();

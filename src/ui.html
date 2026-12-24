@@ -699,6 +699,11 @@
   #histbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
              border-bottom: 1px solid var(--border); border-left: 3px solid #d9a441; font-size: 13px; }
   #histbar.show { display: flex; }
+  /* Nothing can be typed: the state of the terminal is not certain (BT-009 FR-52). */
+  #termbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
+             border-bottom: 1px solid var(--border); border-left: 3px solid #d9a441; font-size: 13px; }
+  #termbar.show { display: flex; }
+  #termtext { flex: 1; }
   /* Typing into several tabs at once (BT-009 FR-39): always said while tabs are marked. */
   #castbar { display: none; align-items: center; gap: 0.8em; padding: 6px 12px; background: var(--panel); color: var(--text);
              border-bottom: 1px solid var(--border); border-left: 3px solid var(--border); font-size: 13px; }
@@ -876,6 +881,7 @@
 </dialog>
 <div id="errbar" role="alert"><span id="errtext"></span><button id="errreconnect">Reconnect</button><button id="errdismiss" title="Dismiss">×</button></div>
 <div id="updbar" role="status"><span id="updtext"></span><button id="updcancel">Cancel update</button></div>
+<div id="termbar" role="alert"><span id="termtext"></span><button id="termreset" title="Reset terminal state and redraw">Reset and redraw</button></div>
 <div id="histbar" role="status"><span id="histtext"></span><button id="histclose" title="Close" aria-label="Close">×</button></div>
 <div id="castbar" role="status"><span id="casttext"></span><button id="caststop" type="button">Stop</button></div>
 <div id="termwrap" role="tabpanel" aria-label="Terminal">
@@ -2003,6 +2009,141 @@ class TermCore {
     let last = -1;
     for (let y = 0; y < this.rows; y++) if (this.rowText(this.grid[y]) !== "") last = y;
     for (let y = 0; y <= last; y++) this.pushScrollback(this.grid[y].slice());
+  }
+
+  // --- the terminal as the server records it (BT-009 FR-51) -------------------
+  // A tab that went on without its server: the server followed the output,
+  // and knows the terminal the program has. The history alone does not make
+  // it again. rust/src/supervisor/terminal/state.rs reads and writes the same
+  // (tests/terminal-state.test.js holds the two to each other).
+  stateNow() {
+    const most = (n) => Math.min(n, 0xffffffff);
+    const sgr = (s) => {
+      const out = [];
+      ["bold", "dim", "italic", "underline", "blink", "reverse", "conceal", "strike"].forEach((k, i) => { if (s[k]) out.push([1, 2, 3, 4, 5, 7, 8, 9][i]); });
+      for (const [code, c] of [[38, s.fg], [48, s.bg]]) {
+        if (typeof c === "number") out.push(code, 5, most(c));
+        else if (c !== null) out.push(code, 2, ...c.slice(4, -1).split(",").map((n) => most(Number(n))));
+      }
+      return out.join(";");
+    };
+    const lines = (rows, joined) => rows.map((row, y) => {
+      let used = row.length;
+      while (used > 0) {
+        const c = row[used - 1];
+        if (c.t !== " " || c.w !== 1 || c.l || sgr(c.s) !== "") break;
+        used--;
+      }
+      const text = [];
+      let style = null, link = null;
+      for (let x = 0; x < used; x++) {
+        const c = row[x];
+        if (c.w === 0) continue;
+        const s = sgr(c.s), l = c.l || "";
+        if (s !== style || l !== link) text.push(l ? ["", s, l] : s ? ["", s] : [""]);
+        text[text.length - 1][0] += c.t;
+        style = s; link = l;
+      }
+      const out = {};
+      if (text.length) out.text = text;
+      if (row.wrapped) out.wrapped = row.wrapped;
+      if (row.wrapped && row.wrapPad) out.pad = row.wrapPad;
+      if (row.prompt) out.prompt = row.prompt;
+      if ((y > 0 ? rows[y - 1].wrapped : joined) && row.same) out.same = row.same;
+      if (row.images && row.images.length) out.images = row.images.map((im) => [im.id, im.x, im.c, im.r]);
+      return out;
+    });
+    const main = this.altActive ? this.altGrid : this.grid, tail = main.resizeTail || [];
+    const cursor = (s, pending) => ({ x: s.x, y: s.y, pending: !!pending, style: sgr(s.style),
+      charsets: [s.g0 === "0", s.g1 === "0", s.gl === 1], origin: !!s.origin });
+    const above = this.scrollback[this.scrollback.length - 1], joined = !!(above && above.wrapped);
+    let last = null;
+    if (this.lastChar !== null) {
+      last = { ch: this.lastChar, at: null };
+      [main, this.altActive ? this.grid : [], tail].forEach((rows, which) => rows.forEach((row, y) => {
+        const x = row.indexOf(this.lastCell);
+        if (x >= 0) last.at = [which, y, x];
+      }));
+    }
+    const stops = this.tabStops && this.tabStops.some((on, x) => on !== (x % 8 === 0));
+    return {
+      version: 1, cols: this.cols, rows: this.rows,
+      main: lines(main, joined), tail: lines(tail, main[main.length - 1].wrapped),
+      alt: this.altActive ? lines(this.grid, false) : null, joined,
+      cursor: cursor(this.saveCursor(), this.wrapPending), link: this.link,
+      saved: this.saved && cursor(this.saved, false), alt_saved: this.altSaved && cursor(this.altSaved, this.altSaved.wrapPending),
+      region: [this.scrollTop, this.scrollBottom], insert: this.insertMode, wrap: this.wrapMode,
+      tabs: stops ? this.tabStops.map((on, x) => (on ? x : -1)).filter((x) => x >= 0) : null,
+      app_cursor: this.appCursor, keypad: this.appKeypad, visible: this.cursorVisible,
+      shape: { block: 1, underline: 3, bar: 5 }[this.cursorShape] + (this.cursorBlink ? 0 : 1),
+      focus: this.focusReport, mouse: [...this.mouseModes].sort((a, b) => a - b), paste: this.bracketedPaste, sync: this.syncUpdate,
+      keep: this.keepScreen, last, keys: { kitty: false, flags: 0, depth: 0, modify_other_keys: 0 },
+    };
+  }
+  // Be that terminal. The history stays; what is on the screen goes (all
+  // of it is in the state). Read between two pieces of output.
+  takeState(state) {
+    if (!state || state.version !== 1) return;
+    // (Nothing says whether an image is stretched but what drew it.)
+    const kept = [];
+    for (const grid of [this.grid, this.altGrid, this.grid.resizeTail]) for (const row of grid || []) kept.push(...(row.images || []));
+    const fill = (id) => kept.some((im) => im.id === id && im.fill);
+    this.grid = this.blankGrid(); this.altGrid = null; this.altActive = false; this.altSaved = null;
+    this.cx = 0; this.cy = 0; this.wrapPending = false;
+    this.resize(state.cols, state.rows);
+    const styles = new Map([["", TC_DEF_STYLE]]);
+    const styleOf = (text) => {
+      if (!styles.has(text)) { this.style = TC_DEF_STYLE; this.applySgr(text.split(";").map(Number)); styles.set(text, this.style); }
+      return styles.get(text);
+    };
+    const rowOf = (line) => {
+      const row = this.blankRow();
+      let x = 0, head = null;
+      for (const [text, sgr, link] of line.text || []) {
+        const s = styleOf(sgr || "");
+        for (const ch of text) {
+          const w = tcCharWidth(ch.codePointAt(0));
+          if (w === 0) { if (head) head.t += ch; continue; }
+          head = { t: ch, w, s };
+          if (link) head.l = link;
+          row[x] = head;
+          if (w === 2) { row[x + 1] = { t: "", w: 0, s }; if (link) row[x + 1].l = link; }
+          x += w;
+        }
+      }
+      if (line.wrapped) { row.wrapped = line.wrapped; row.wrapPad = line.pad || 0; }
+      if (line.prompt) row.prompt = line.prompt;
+      if (line.same) row.same = line.same;
+      if (line.images) row.images = line.images.map(([id, x, c, r]) => ({ id, x, c, r, fill: fill(id) }));
+      return row;
+    };
+    const cursorOf = (c) => c && { x: c.x, y: c.y, style: styleOf(c.style), g0: c.charsets[0] ? "0" : "B", g1: c.charsets[1] ? "0" : "B",
+      gl: c.charsets[2] ? 1 : 0, wrapPending: c.pending, origin: c.origin };
+    const main = state.main.map(rowOf), alt = state.alt && state.alt.map(rowOf);
+    if (state.tail.length) main.resizeTail = state.tail.map(rowOf);
+    this.altActive = !!alt; this.grid = alt || main; this.altGrid = alt ? main : null;
+    this.keepScreen = state.keep;
+    // (The history's last row, whether the first one goes on with it.)
+    const above = this.scrollback[this.scrollback.length - 1];
+    if (above && !!above.wrapped !== state.joined) { above.wrapped = state.joined ? Math.max(1, above.length) : 0; above.wrapPad = 0; }
+    this.saved = cursorOf(state.saved); this.altSaved = cursorOf(state.alt_saved);
+    this.insertMode = state.insert; this.wrapMode = state.wrap;
+    this.scrollTop = state.region[0]; this.scrollBottom = state.region[1];
+    this.tabStops = state.tabs && Array.from({ length: this.cols }, (_, x) => state.tabs.includes(x));
+    this.appCursor = state.app_cursor; this.appKeypad = state.keypad; this.cursorVisible = state.visible;
+    this.cursorShape = ["block", "underline", "bar"][(state.shape - 1) >> 1]; this.cursorBlink = state.shape % 2 === 1;
+    this.focusReport = state.focus; this.mouseModes = new Set(state.mouse); this.bracketedPaste = state.paste;
+    this.syncUpdate = state.sync; this.link = state.link;
+    this.lastChar = state.last ? state.last.ch : null; this.lastCell = null; this.lastCellRow = null;
+    if (state.last && state.last.at) {
+      const [which, y, x] = state.last.at;
+      this.lastCellRow = (which === 1 ? alt : which === 2 ? main.resizeTail : main)[y];
+      this.lastCell = this.lastCellRow[x];
+    } else if (state.last) this.lastCell = { t: this.lastChar, w: 1, s: TC_DEF_STYLE };
+    this.state = "ground"; this.escBuf = ""; this.csiPrefix = ""; this.csiInter = ""; this.oscBuf = ""; this.oscKind = ""; this.oscOver = false;
+    const now = cursorOf(state.cursor);
+    this.restoreCursor({ ...now, origin: false });
+    this.originMode = now.origin; this.wrapPending = now.wrapPending;
   }
 
   // A row that is wrapped says that it goes on in the next one. When what
@@ -6644,6 +6785,10 @@ const SCREENS_KEPT = 8;     // most recently shown first to stay; a screen holds
 const screens = new Map();  // session id -> { term, viewOffset }, least recently shown first
 let screenSession = null;   // the session whose screen `term` is; null: nobody's (empty, or a notice)
 let awaitingReplay = false; // the next output is the replay of the attach just made
+// The replay of a tab that went on without its server comes in pieces, with
+// what happened to the terminal in between, and ends with the state of the
+// terminal: { text, size, steps: [{ pos, what }] }.
+let replayPieces = null;
 let replayRestored = false; // ... of a session restored after a restart (Issue #53)
 function keepScreen() {
   // Put the screen on show away under its session. One that is still
@@ -6669,7 +6814,7 @@ function showScreen(id) {
   if (kept) screens.delete(id);
   keepScreen();
   resetOutputQueue();
-  awaitingReplay = false;
+  awaitingReplay = false; replayPieces = null;
   cancelOlder(); olderAsked = false; olderAfterAttach = null;
   loadReset(); // what was being loaded was for the screen that is leaving
   if (id && id === screenSession) {
@@ -6713,18 +6858,24 @@ function historyPositions(msg) {
   const said = msg && msg.replay_from != null && msg.history_from != null && Number.isFinite(from) && Number.isFinite(oldest) && oldest >= 0 && oldest <= from;
   return said ? { from, oldest } : { from: null, oldest: null };
 }
-function adoptReplay(text, restored) {
+function expectReplay(hello) {
+  awaitingReplay = true;
+  replayPieces = Array.isArray(hello.terminal) ? { text: "", size: hello.terminal, steps: [] } : null;
+  replayRestored = !!hello.restored;
+}
+// `pieces`: see replayPieces; `state`: the message that ended them.
+function adoptReplay(text, restored, pieces, state) {
   // The replay of an attach: the session's screen, rebuilt from what the
   // server kept. Read whole into a new screen and shown in one paint; a
   // view scrolled up stays on the lines it showed.
   cancelReplay();
-  const fresh = newScreen(term.cols, term.rows);
+  const fresh = pieces ? newScreen(pieces.size[0], pieces.size[1]) : newScreen(term.cols, term.rows);
   // A restored session's replay carries a restore marker mid-stream,
   // with the previous shell's startup clear (ESC[2J) right behind it:
   // read unguarded, the clear erases the history tail and the marker
   // from the grid before they reach scrollback (Issue #53).
   fresh.replayGuard = restored;
-  replayJob = { fresh, text, pos: 0, raf: null, timer: null, history: helloHistory };
+  replayJob = { fresh, text, pos: 0, raf: null, timer: null, history: helloHistory, steps: pieces ? pieces.steps : [], state };
   loadStep("draw", { done: 0 });
   stepReplay();
 }
@@ -6742,15 +6893,16 @@ function stepReplay() {
   if (job.timer !== null) { clearTimeout(job.timer); job.timer = null; }
   const { fresh, text } = job;
   const t0 = performance.now();
-  while (job.pos < text.length) {
-    let end = Math.min(text.length, job.pos + REPLAY_SLICE);
+  while (job.pos < text.length || job.steps.length) {
+    if (job.steps.length && job.steps[0].pos <= job.pos) { terminalStep(fresh, job.steps.shift().what); continue; }
+    let end = Math.min(text.length, job.pos + REPLAY_SLICE, job.steps.length ? job.steps[0].pos : Infinity);
     // Not between the two halves of one character.
     if (end < text.length && (text.charCodeAt(end - 1) & 0xfc00) === 0xd800) end++;
     fresh.feed(text.slice(job.pos, end));
     job.pos = end;
     if (performance.now() - t0 >= REPLAY_BUDGET_MS) break;
   }
-  if (job.pos < text.length) {
+  if (job.pos < text.length || job.steps.length) {
     // More to read: say how far it is, and go on in the next frame (the
     // timer is for a hidden document, where no frame comes).
     loadStep("draw", { done: job.pos / text.length });
@@ -6759,6 +6911,7 @@ function stepReplay() {
     return;
   }
   replayJob = null;
+  if (job.state) showTerminalState(fresh, job.state);
   fresh.replayGuard = false;
   fresh.sbAdded = 0;
   fresh.loaded = true;
@@ -6814,9 +6967,48 @@ function sameView(old, fresh, offset) {
   }
   return best < 0 ? guess : fresh.scrollback.length - best;
 }
+// What happened to the terminal between two pieces of the history.
+function terminalStep(screen, what) {
+  if (what.size) {
+    const at = screen.whole ? [{ line: screen.whole.line, x: 0 }] : [];
+    screen.resize(what.size[0], what.size[1], at);
+    if (at.length) screen.whole.line = at[0].line;
+  }
+  // Another program begins below what there was.
+  else if (what.below) screen.sealScrollback();
+  // The person had the terminal reset.
+  else if (what.reset) screen.takeState(new TermCore(screen.cols, screen.rows).stateNow());
+}
+// The terminal the program has (BT-009 FR-51). The server is told what this
+// page's is now, and takes what is typed here if it is the same (FR-52).
+function showTerminalState(screen, sent) {
+  screen.takeState(sent.state);
+  if (ws && ws === inputSocket && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "terminal_state", case: sent.case, state: screen.stateNow() }));
+  }
+}
+function takeTerminalStep(msg) {
+  if (replayPieces) replayPieces.steps.push({ pos: replayPieces.text.length, what: msg.what || {} });
+}
+function takeTerminalState(sent) {
+  if (replayPieces) {
+    const pieces = replayPieces;
+    replayPieces = null; awaitingReplay = false;
+    adoptReplay(pieces.text, false, pieces, sent);
+    return;
+  }
+  // In place, between the output that came before it and what follows.
+  enqueueAction(() => {
+    const cols = term.cols, rows = term.rows;
+    showTerminalState(term, sent);
+    if (term.cols !== cols || term.rows !== rows) resizeTerm(cols, rows);
+    requestRender();
+  });
+}
 function takeOutput(text) {
   // Output of the attached session, in the order it came.
   if (!text) return;
+  if (replayPieces) { replayPieces.text += text; return; }
   if (awaitingReplay) { awaitingReplay = false; adoptReplay(text, replayRestored); return; }
   enqueueOutput(text);
 }
@@ -7127,6 +7319,38 @@ document.getElementById("histclose").onclick = () => {
   histNote.resumed = false;
   histNote.lost.delete(sessionId);
   paintHistoryBar();
+  ime.focus({ preventScroll: true });
+};
+// Why nothing can be typed into the tab on show: the state of its terminal is
+// not certain (BT-009 FR-52). null: it can.
+let terminalHold = null;
+const TERMINAL_HOLDS = {
+  "output-gap": "part of its output was lost",
+  "image-size": "an image was shown whose size the server cannot tell",
+  "state-too-large": "its screen is too large to be recorded",
+  "too-much-work": "its output was too much to follow",
+  "no-record": "it was not recorded before the server stopped",
+  "resetting": "it is being reset",
+  "state-mismatch": "this page shows something else than the server recorded",
+};
+function terminalHoldText(why) {
+  if (why === "restart-needed") return "Typing is on hold: the reset did not settle the state of this terminal. Try again, or restart the tab's shell.";
+  return "Typing is on hold: the state of this terminal is not certain (" + (TERMINAL_HOLDS[why] || why) + "). "
+    + "Reset it to go on: the screen and its modes are cleared, and the program keeps running.";
+}
+function noteTerminalHold(why) {
+  terminalHold = why || null;
+  const bar = document.getElementById("termbar"), was = bar.offsetHeight;
+  bar.classList.toggle("show", terminalHold !== null);
+  document.getElementById("termtext").textContent = terminalHold ? terminalHoldText(terminalHold) : "";
+  // (As the bar above it: the rows are counted again.)
+  if (bar.offsetHeight !== was) { const m = measure(); sendResize(m.cols, m.rows); requestRender(); }
+}
+document.getElementById("termreset").onclick = () => {
+  if (!ws || ws !== inputSocket || ws.readyState !== WebSocket.OPEN) return;
+  const frame = { type: "terminal_reset" };
+  if (ownsLock(sessionList.find((s) => s.id === sessionId))) frame.key = operationCredential(sessionId).key;
+  ws.send(JSON.stringify(frame));
   ime.focus({ preventScroll: true });
 };
 let ws = null;
@@ -7521,6 +7745,7 @@ function showNoSession() {
   currentUserName = null;
   showScreen(null);
   paintHistoryBar();
+  noteTerminalHold(null);
   // Said on the screen too (the next attach resets it): a blank page
   // would look broken.
   term.feed("\x1b[2mNo open session. Use + to start one" +
@@ -7665,8 +7890,8 @@ function connect() {
           }
           cancelOlder(); // what was being loaded was for the screen this attach replaces
           if (olderAfterAttach && olderAfterAttach !== msg.id) olderAfterAttach = null;
-          awaitingReplay = true;
-          replayRestored = !!msg.restored;
+          expectReplay(msg);
+          noteTerminalHold(msg.input_held);
           // Where the replay begins in the session's output, and the
           // oldest place the server can still send (Issue #140 §2). A
           // server that does not say has nothing older to give.
@@ -7679,7 +7904,7 @@ function connect() {
           // loading display stays until that has been read and drawn. None
           // (a session that has printed nothing yet), or a server that
           // does not say: the screen is as ready as it gets.
-          if (Number(msg.replay_bytes) > 0) {
+          if (Number(msg.replay_bytes) > 0 || replayPieces) {
             loadStep("receive", { bytes: Number(msg.replay_bytes), open: true });
           } else {
             term.loaded = true;
@@ -7726,6 +7951,8 @@ function connect() {
           // A shell ended and its tab was closed for it (BT-003 FR-69).
           tabNote("\u201c" + String(msg.name || "A tab") + "\u201d ended: its tab was closed." + (pastSupported ? " It is kept in Past sessions." : ""));
           refreshSessions();
+        } else if (msg.type === "input-rejected" && msg.code === "terminal_state") {
+          tabNote("Not typed: the state of this terminal is not certain yet.");
         } else if (msg.type === "input-rejected" && msg.code === "locked") {
           tabNote("Input refused. Check the session owner.");
           refreshSessions();
@@ -7749,6 +7976,12 @@ function connect() {
           tabNote("This new tab could not be saved yet. It works, and the server goes on trying. Until then it may not come back after a crash.");
         } else if (msg.type === "history_lost") {
           noteHistoryLost(msg);
+        } else if (msg.type === "terminal_step") {
+          takeTerminalStep(msg);
+        } else if (msg.type === "terminal_state") {
+          takeTerminalState(msg);
+        } else if (msg.type === "terminal_hold") {
+          noteTerminalHold(msg.why);
         } else if (msg.type === "update-notice") {
           noteUpdateNotice(msg);
         } else if (msg.type === "update-cancelled") {

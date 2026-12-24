@@ -261,15 +261,44 @@ impl Page {
     }
     fn say(&mut self, message: serde_json::Value) {
         let text = message.to_string();
-        assert!(text.len() < 126);
+        let mut head = vec![0x81];
+        match u16::try_from(text.len()).unwrap() {
+            short @ ..126 => head.push(0x80 | short as u8),
+            long => {
+                head.push(0x80 | 126);
+                head.extend(long.to_be_bytes());
+            }
+        }
         // A mask of zeros is one too.
-        let head = [0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
+        head.extend([0; 4]);
         self.stream
             .write_all(&[&head, text.as_bytes()].concat())
             .unwrap();
     }
     fn shown(&self) -> String {
-        String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned()
+        let all = String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned();
+        // (The state of the terminal has the screen once more.)
+        match Self::state_in(&all) {
+            Some((at, _)) => all[..at.start].to_owned() + &all[at.end..],
+            None => all,
+        }
+    }
+    fn state_in(all: &str) -> Option<(std::ops::Range<usize>, serde_json::Value)> {
+        let start = all.find(r#"{"type":"terminal_state""#)?;
+        let mut read = serde_json::Deserializer::from_str(&all[start..]).into_iter();
+        let state = read.next()?.ok()?;
+        Some((start..start + read.byte_offset(), state))
+    }
+    /// The state of the terminal it was sent. (A page that shows it says the
+    /// same back.)
+    fn terminal(&self, product: &Product) -> serde_json::Value {
+        let mut state = None;
+        product.wait("no state of the terminal", || {
+            let all = String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned();
+            state = Self::state_in(&all).map(|s| s.1);
+            state.is_some()
+        });
+        state.unwrap()
     }
 }
 
@@ -438,8 +467,9 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
     };
     product.wait("it is another shell", || product.text(&id).contains(said));
     // All there is of the tab, in one piece.
-    let page = Page::open(&product, &id);
+    let mut page = Page::open(&product, &id);
     let end = format!("<{last}>");
+    let state = page.terminal(&product);
     product.wait("the page shows nothing", || page.shown().contains(&end));
     let shown = page.shown();
     let wrong: Vec<_> = (1..=last)
@@ -447,6 +477,21 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
         .collect();
     assert!(wrong.is_empty(), "missing or repeated: {wrong:?}");
     assert!(!shown.contains("session restored"), "{shown}");
+    // It is asked for the terminal it shows, and types after that.
+    let line = if cfg!(windows) {
+        "echo ('ty' + 'ped')\r"
+    } else {
+        "echo ty$((1 + 1))ped\r"
+    };
+    let typed = serde_json::json!({"type": "input", "data": line});
+    page.say(typed.clone());
+    product.wait("typed before it was known", || {
+        page.shown().contains(r#""code":"terminal_state""#)
+    });
+    page.say(state);
+    page.say(typed);
+    let said = if cfg!(windows) { "typed" } else { "ty2ped" };
+    product.wait("nothing was typed", || page.shown().contains(said));
 }
 
 /// A tab whose opening was answered is there after a crash at that very
@@ -656,9 +701,7 @@ fn a_restarted_shell_leaves_no_record_of_the_one_before() {
     product.wait("no shell", || {
         product.text(&id).matches("again").count() >= 2
     });
-    product.wait("no recovery record", || {
-        fs::read_dir(product.dir.join("pty-supervisor/records")).is_ok_and(|d| d.count() == 1)
-    });
+    product.wait("no recovery record", || product.recorded().len() == 1);
     product.call("DELETE", &format!("/sessions/{id}"), "");
     product.nothing_is_left();
 }
@@ -742,10 +785,7 @@ fn a_holder_that_was_killed_leaves_nothing_behind() {
     }
     product.wait("the tab is still open", || product.session(&id).is_none());
     product.wait("its seat is still there", || !product.seat(&id).exists());
-    let records = product.dir.join("pty-supervisor/records");
-    product.wait("its record is still there", || {
-        fs::read_dir(&records).map_or(0, |d| d.count()) <= 1
-    });
+    product.wait("its record is still there", || product.recorded().len() <= 1);
     product.type_line(&other, "echo there");
     product.wait("the other tab", || shown(&other, "there"));
     #[cfg(unix)]

@@ -1,0 +1,507 @@
+// The terminal's state beside a kept PTY, and the pages it is shown to
+// (BT-003 FR-86/87, BT-009 FR-51/52).
+use super::kept_tests::{after, here, holder, opens, save, served, started, writes};
+use super::*;
+use crate::pty::Retained as _;
+use crate::supervisor::output::{Keep, Output, LIMITS};
+use crate::supervisor::terminal::{Follower, State};
+use serde_json::{json, Value as Json};
+
+/// A page: what it was sent, and the terminal it has made of that.
+#[derive(Default)]
+struct Page {
+    client: Option<Client>,
+    hello: Json,
+    terminal: Option<Follower>,
+    said: Vec<Json>,
+    /// What it had when it was told the state, and what it was told.
+    before: Option<Result<State, &'static str>>,
+    asked: Option<(u64, Json)>,
+    printed: Vec<u8>,
+    /// All of it, as the page's own test reads it.
+    all: Vec<Json>,
+}
+impl Page {
+    fn opens(rig: &mut Rig, id: &str) -> Self {
+        let mut page = Self {
+            client: Some(opens(rig, id)),
+            ..Self::default()
+        };
+        page.reads(rig, id);
+        page
+    }
+    fn reads(&mut self, rig: &mut Rig, id: &str) {
+        served(rig, id);
+        for sent in self.client.as_mut().unwrap().drain() {
+            match sent {
+                Outbound::Binary(bytes) => {
+                    if let Some(terminal) = &mut self.terminal {
+                        terminal.feed(&bytes);
+                    }
+                    self.all.push(String::from_utf8_lossy(&bytes).into());
+                    self.printed.extend(bytes);
+                }
+                Outbound::Text(text) => self.told(serde_json::from_str(&text).unwrap()),
+                _ => {}
+            }
+        }
+    }
+    fn told(&mut self, message: Json) {
+        let mut kept = message.clone();
+        if let Some(case) = kept.get_mut("case") {
+            *case = 1.into();
+        }
+        if let Some(hello) = kept.as_object_mut().filter(|m| m["type"] == "session") {
+            let named = ["type", "terminal", "input_held", "replay_bytes", "replay_from", "history_from"];
+            hello.retain(|name, _| named.contains(&name.as_str()));
+        }
+        self.all.push(kept);
+        let size = |of: &Json| {
+            let n = |i: usize| of[i].as_u64().unwrap() as u16;
+            (n(0), n(1))
+        };
+        match message["type"].as_str().unwrap() {
+            "session" => {
+                if message.get("terminal").is_some() {
+                    let (cols, rows) = size(&message["terminal"]);
+                    self.terminal = Some(Follower::new(cols, rows));
+                }
+                self.hello = message;
+            }
+            "terminal_step" => {
+                let what = &message["what"];
+                let terminal = self.terminal.as_mut().unwrap();
+                if what["size"].is_array() {
+                    let (cols, rows) = size(&what["size"]);
+                    terminal.resize(cols, rows);
+                } else {
+                    assert!(what["below"] == true || what["reset"] == true);
+                    let (cols, rows) = terminal.state().unwrap().1.size();
+                    let at = terminal.read();
+                    *terminal = match what["below"] == true {
+                        true => Follower::below(cols, rows, at),
+                        false => Follower::new(cols, rows),
+                    };
+                }
+            }
+            "terminal_state" => {
+                let before = self.terminal.as_ref().map(Follower::state);
+                self.before = before.map(|s| s.map(|s| s.1).map_err(|e| e.reason.id()));
+                let state = State::decode(message["state"].to_string().as_bytes()).unwrap();
+                self.terminal = Some(Follower::resume(&state, 0).unwrap());
+                self.asked = Some((message["case"].as_u64().unwrap(), message["state"].clone()));
+            }
+            _ => self.said.push(message),
+        }
+    }
+    fn number(&self) -> u64 {
+        self.client.as_ref().unwrap().attached.as_ref().unwrap().client
+    }
+    fn answers(&mut self, rig: &mut Rig, id: &str) {
+        let state = self.asked.as_ref().unwrap().1.clone();
+        self.answers_with(rig, id, state);
+    }
+    fn answers_with(&mut self, rig: &mut Rig, id: &str, state: Json) {
+        let (case, _) = self.asked.take().unwrap();
+        let (client, session) = (self.number(), id.to_owned());
+        let state = state.to_string();
+        rig.core.handle(Command::TerminalAnswer {
+            session,
+            client,
+            case,
+            state,
+        });
+        self.reads(rig, id);
+    }
+    /// Types, and whether it was taken.
+    fn types(&mut self, rig: &mut Rig, id: &str) -> bool {
+        let input = |auto| WsInput {
+            data: b"x".to_vec(),
+            also: vec![],
+            keys: Default::default(),
+            assignments: None,
+            cast_revisions: None,
+            auto,
+            lines: None,
+        };
+        rig.core.ws_input(id, self.number(), input(false));
+        self.reads(rig, id);
+        !self.heard("input-rejected").iter().any(|m| {
+            assert_eq!(m["code"], "terminal_state");
+            true
+        })
+    }
+    fn resets(&mut self, rig: &mut Rig, id: &str, key: Option<&str>) {
+        let (session, client) = (id.to_owned(), self.number());
+        let key = key.map(str::to_owned);
+        rig.core.handle(Command::TerminalReset {
+            session,
+            client,
+            key,
+        });
+        self.reads(rig, id);
+    }
+    /// The messages of this kind since it was asked.
+    fn heard(&mut self, kind: &str) -> Vec<Json> {
+        let (heard, rest) = std::mem::take(&mut self.said)
+            .into_iter()
+            .partition(|m| m["type"] == kind);
+        self.said = rest;
+        heard
+    }
+    fn holds(&mut self) -> Vec<Json> {
+        let holds = self.heard("terminal_hold");
+        holds.into_iter().map(|m| m["why"].clone()).collect()
+    }
+    fn screen(&self) -> String {
+        let state = self.terminal.as_ref().unwrap().state().unwrap().1;
+        let state = serde_json::to_value(state).unwrap();
+        let text = |row: &Json| {
+            let runs = row["text"].as_array().into_iter().flatten();
+            runs.map(|r| r[0].as_str().unwrap()).collect::<String>()
+        };
+        let rows = state["alt"].as_array().or(state["main"].as_array()).unwrap();
+        rows.iter().map(text).collect::<Vec<_>>().join("\n").trim_end().to_owned()
+    }
+}
+fn resize(rig: &mut Rig, id: &str, cols: u16, rows: u16) {
+    let session = id.to_owned();
+    rig.core.handle(Command::Resize { session, cols, rows });
+}
+fn states(rig: &Rig, n: usize) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(holder(rig, n).records()).unwrap();
+    let files = files.map(|f| f.unwrap().path());
+    files.filter(|f| f.to_string_lossy().contains(".state")).collect()
+}
+fn held(rig: &mut Rig, id: &str) -> Option<&'static str> {
+    rig.list().iter().find(|t| t.id == id).unwrap().input_held
+}
+/// A tab whose program has set much, with a page.
+fn at_work(p: &Persisted) -> (Rig, String) {
+    let mut rig = started(p);
+    let id = rig.attach_new().session();
+    resize(&mut rig, &id, 30, 6);
+    writes(&mut rig, 0, b"$ vi\r\n\x1b[?1049h\x1b[?1;1000;1006;2004h\x1b[2;4r\x1b[31mfile");
+    (rig, id)
+}
+
+#[test]
+fn a_restored_tab_has_the_terminal_its_program_has() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    assert_eq!(states(&rig, 0).len(), 1);
+    // (Printed while there was no host.)
+    holder(&rig, 0).output.lock().unwrap().push(b"\x1b[3;3Hmore");
+    let mut rig = after(&p, rig, here);
+    assert_eq!(held(&mut rig, &id), None);
+    let mut page = Page::opens(&mut rig, &id);
+    assert_eq!(page.hello["terminal"], json!([30, 6]));
+    assert!(page.hello.get("input_held").is_none());
+    assert_eq!(page.screen(), "file\n\n  more");
+    let (_, state) = page.asked.clone().unwrap();
+    assert_eq!(state["mouse"], json!([1000, 1006]));
+    assert_eq!((&state["region"], &state["paste"]), (&json!([1, 3]), &json!(true)));
+    let ours = State::decode(state.to_string().as_bytes()).unwrap();
+    assert_eq!(page.before.clone().unwrap().unwrap(), ours);
+    // Nothing goes to the program before the page is known to show it.
+    assert!(!page.types(&mut rig, &id));
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    assert!(page.holds().is_empty());
+    // Another page is asked as well, and is no matter to this one.
+    let mut second = Page::opens(&mut rig, &id);
+    assert!(!second.types(&mut rig, &id));
+    assert!(page.types(&mut rig, &id));
+    second.answers(&mut rig, &id);
+    assert!(second.types(&mut rig, &id));
+    writes(&mut rig, 0, b"\x1b[?1049l");
+    for page in [&mut page, &mut second] {
+        page.reads(&mut rig, &id);
+        assert_eq!(page.screen(), "$ vi");
+    }
+}
+
+/// What the state does not stand in for: the sizes that the history was
+/// printed at, and a program that began below another one.
+#[test]
+fn the_history_is_gone_through_at_the_sizes_it_was_printed_at() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    resize(&mut rig, &id, 20, 4);
+    writes(&mut rig, 0, "これは折り返す行です。 and more\r\n".repeat(3).as_bytes());
+    resize(&mut rig, &id, 11, 5);
+    resize(&mut rig, &id, 12, 5);
+    writes(&mut rig, 0, b"\x1b[2;3Hnarrow \x1b[31mand long");
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    let (_, state) = page.asked.clone().unwrap();
+    let ours = State::decode(state.to_string().as_bytes()).unwrap();
+    assert_eq!(page.before.clone().unwrap().unwrap(), ours);
+    page.answers(&mut rig, &id);
+    // A size since then is recorded as well, with the next save.
+    resize(&mut rig, &id, 25, 7);
+    writes(&mut rig, 0, b"wider");
+    rig.core.terminal_lost(&id); // (as after a gap: the person resets it)
+    page.resets(&mut rig, &id, None);
+    writes(&mut rig, 0, "\x1b[2;2H\x1b[?1hあと\x1b[3".as_bytes());
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let page = Page::opens(&mut rig, &id);
+    // tests/terminal-state.test.js has the page's own code read this.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/coordinator/attach.json");
+    if std::env::var_os("BT_WRITE_CASES").is_some() {
+        let lines: Vec<String> = page.all.iter().map(Json::to_string).collect();
+        std::fs::write(&path, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
+    }
+    let written = std::fs::read(&path).unwrap();
+    let written: Json = serde_json::from_slice(&written).unwrap();
+    assert!(written == json!(page.all), "make attach.json anew");
+    let (_, state) = page.asked.unwrap();
+    assert_eq!((&state["cols"], &state["rows"]), (&json!(25), &json!(7)));
+    let ours = State::decode(state.to_string().as_bytes()).unwrap();
+    assert_eq!(page.before.unwrap().unwrap(), ours);
+}
+
+#[test]
+fn what_is_not_known_is_held_until_the_program_resets() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    for file in states(&rig, 0) {
+        std::fs::remove_file(file).unwrap();
+    }
+    let mut rig = after(&p, rig, here);
+    assert_eq!(held(&mut rig, &id), Some("no-record"));
+    let exec = |rig: &mut Rig| rig.core.exec(&id, &id, "shell-1", "ls", None);
+    assert!(matches!(exec(&mut rig), ExecOutcome::Held("no-record")));
+    let mut page = Page::opens(&mut rig, &id);
+    assert_eq!(page.hello["input_held"], "no-record");
+    assert!(page.hello.get("terminal").is_none() && page.asked.is_none());
+    assert!(page.printed.ends_with(b"file"), "it is shown all the same");
+    assert!(!page.types(&mut rig, &id));
+    // The program's own reset. The page shows that it has it, too.
+    writes(&mut rig, 0, b"\x1bcnew");
+    let until = Instant::now() + Duration::from_secs(20);
+    while page.asked.is_none() && Instant::now() < until {
+        rig.pump();
+        page.reads(&mut rig, &id);
+    }
+    assert!(!page.types(&mut rig, &id));
+    page.answers(&mut rig, &id);
+    assert_eq!(page.holds(), [Json::Null]);
+    assert_eq!(page.screen(), "new");
+    assert!(page.types(&mut rig, &id));
+    assert!(matches!(exec(&mut rig), ExecOutcome::Sent { .. }));
+    assert_eq!(held(&mut rig, &id), None);
+    // It is recorded from now on.
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    assert_eq!(held(&mut rig, &id), None);
+}
+
+#[test]
+fn a_person_resets_the_terminal_and_the_program_draws_again() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    for file in states(&rig, 0) {
+        std::fs::write(file, b"damaged").unwrap();
+    }
+    let mut rig = after(&p, rig, here);
+    let mut pages = [Page::opens(&mut rig, &id), Page::opens(&mut rig, &id)];
+    assert_eq!(pages[0].hello["input_held"], "damaged-record");
+    let drawn = |rig: &Rig| {
+        let ops = rig.backend.spawns.lock().unwrap()[0].ops.clone();
+        let ops = ops.lock().unwrap();
+        ops.iter().filter(|op| matches!(op, PtyOp::Resize(..))).count()
+    };
+    let was = drawn(&rig);
+    pages[0].resets(&mut rig, &id, None);
+    pages[1].reads(&mut rig, &id);
+    let (_, state) = pages[1].asked.clone().unwrap();
+    assert_eq!((&state["alt"], &state["mouse"]), (&Json::Null, &json!([])));
+    // (Either page can show it.)
+    pages[1].answers(&mut rig, &id);
+    assert_eq!(held(&mut rig, &id), None);
+    assert!(pages[1].types(&mut rig, &id));
+    assert!(!pages[0].types(&mut rig, &id), "it has not answered");
+    pages[0].answers(&mut rig, &id);
+    assert!(pages[0].types(&mut rig, &id));
+    let until = Instant::now() + Duration::from_secs(5);
+    while drawn(&rig) < was + 2 {
+        assert!(Instant::now() < until, "it was not told to draw again");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // A page that is free of any hold has nothing to reset.
+    pages[0].resets(&mut rig, &id, None);
+    assert!(pages[0].asked.is_none() && held(&mut rig, &id).is_none());
+    // The next host goes through the reset as well.
+    writes(&mut rig, 0, b"\x1b[Hdrawn");
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let page = Page::opens(&mut rig, &id);
+    assert_eq!(page.screen(), "drawn");
+}
+
+#[test]
+fn a_page_that_shows_something_else_does_not_type() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    let mut other = page.asked.clone().unwrap().1;
+    other["app_cursor"] = json!(false);
+    page.answers_with(&mut rig, &id, other);
+    assert_eq!(page.holds(), ["state-mismatch"]);
+    assert!(!page.types(&mut rig, &id));
+    // It is that page's trouble alone, and the reset ends it.
+    let mut second = Page::opens(&mut rig, &id);
+    second.answers(&mut rig, &id);
+    assert!(second.types(&mut rig, &id));
+    page.resets(&mut rig, &id, None);
+    assert!(!page.types(&mut rig, &id));
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    // Neither an answer to another question nor one that is none counts.
+    let mut third = Page::opens(&mut rig, &id);
+    let (case, state) = third.asked.clone().unwrap();
+    third.asked = Some((case + 1, state.clone()));
+    third.answers(&mut rig, &id);
+    assert!(!third.types(&mut rig, &id));
+    third.asked = Some((case, state));
+    third.answers_with(&mut rig, &id, json!("none"));
+    assert!(!third.types(&mut rig, &id));
+    // A page need not hold the line above its first row.
+    let mut fourth = Page::opens(&mut rig, &id);
+    let mut same = fourth.asked.clone().unwrap().1;
+    same["joined"] = json!(true);
+    fourth.answers_with(&mut rig, &id, same);
+    assert!(fourth.types(&mut rig, &id));
+}
+
+#[test]
+fn only_the_owner_of_a_lock_resets() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    for file in states(&rig, 0) {
+        std::fs::remove_file(file).unwrap();
+    }
+    let mut rig = after(&p, rig, here);
+    let (lock, key) = Lock::issue("line".into());
+    rig.core.session_mut(&id).unwrap().lock = Some(lock);
+    let mut page = Page::opens(&mut rig, &id);
+    for wrong in [None, Some("no")] {
+        page.resets(&mut rig, &id, wrong);
+        assert_eq!(page.heard("input-rejected")[0]["code"], "locked");
+        assert!(page.asked.is_none());
+        assert_eq!(held(&mut rig, &id), Some("no-record"));
+    }
+    page.resets(&mut rig, &id, Some(&key));
+    assert_eq!(held(&mut rig, &id), Some("resetting"));
+    // The lock went to somebody else before the page had answered.
+    let (lock, key) = Lock::issue("other".into());
+    rig.core.session_mut(&id).unwrap().lock = Some(lock);
+    page.answers(&mut rig, &id);
+    assert_eq!(held(&mut rig, &id), Some("refused"));
+    page.resets(&mut rig, &id, Some(&key));
+    page.answers(&mut rig, &id);
+    assert_eq!(held(&mut rig, &id), None);
+}
+
+#[test]
+fn output_that_is_lost_holds_the_input() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    let mut page = Page::opens(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    let seat = holder(&rig, 0);
+    let mut small = LIMITS;
+    (small.memory, small.disk, small.part) = (64, 128, 16);
+    *seat.output.lock().unwrap() = Output::new(seat.birth.into_bytes(), 0, small, Keep::Memory);
+    writes(&mut rig, 0, &[b'x'; 1000]);
+    page.reads(&mut rig, &id);
+    assert_eq!(page.holds(), ["output-gap"]);
+    assert!(!page.types(&mut rig, &id));
+    // It is on the record: the next host holds it, too.
+    page.resets(&mut rig, &id, None);
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+}
+
+#[test]
+fn one_state_is_kept_for_the_record_that_counts() {
+    let p = Persisted::new();
+    let (mut rig, _) = at_work(&p);
+    save(&mut rig, &p);
+    let first = states(&rig, 0);
+    // Nothing has changed: it is not written again.
+    let written = std::fs::metadata(&first[0]).unwrap().modified().unwrap();
+    save(&mut rig, &p);
+    assert_eq!(states(&rig, 0), first);
+    assert_eq!(std::fs::metadata(&first[0]).unwrap().modified().unwrap(), written);
+    writes(&mut rig, 0, b"more");
+    save(&mut rig, &p);
+    let second = states(&rig, 0);
+    assert!(second.len() == 1 && second != first, "{second:?}");
+}
+
+/// The title was printed long before the end of the history.
+#[test]
+fn the_title_is_the_one_the_program_set() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"\x1b]0;agent at work\x07");
+    save(&mut rig, &p);
+    let title = |rig: &mut Rig| rig.list()[0].title.clone();
+    let was = title(&mut rig);
+    assert!(was.contains("agent at work"), "{was:?}");
+    let mut rig = after(&p, rig, here);
+    assert_eq!(title(&mut rig), was);
+    // Set since the save, and while there was no host.
+    writes(&mut rig, 0, b"\x1b]2;between\x07");
+    holder(&rig, 0).output.lock().unwrap().push(b"\x1b]2;meanwhile\x07");
+    let mut rig = after(&p, rig, here);
+    assert!(title(&mut rig).contains("meanwhile"));
+    // Without its record: what this PTY has printed says it.
+    save(&mut rig, &p);
+    for file in states(&rig, 0) {
+        std::fs::remove_file(file).unwrap();
+    }
+    let mut rig = after(&p, rig, here);
+    assert!(title(&mut rig).contains("meanwhile"));
+    assert_eq!(rig.list()[0].id, id);
+}
+
+/// A shell that was started again in its tab begins below the one before.
+#[test]
+fn another_program_has_a_terminal_of_its_own() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    let (birth, before) = (uuid::Uuid::new_v4(), rig.core.sessions[0].kept.take());
+    rig.core.release(before);
+    holder(&rig, 0).goes(&mut rig);
+    let worker = rig
+        .core
+        .spawn_shell(&id, birth, Path::new("/home/test"), None)
+        .unwrap();
+    let session = rig.core.session_mut(&id).unwrap();
+    session.generation = birth;
+    session.started(worker);
+    session.follow_program();
+    writes(&mut rig, 1, b"$ ");
+    save(&mut rig, &p);
+    drop(rig.backend.holders.lock().unwrap().remove(0));
+    let mut rig = after(&p, rig, here);
+    let page = Page::opens(&mut rig, &id);
+    let (_, state) = page.asked.clone().unwrap();
+    assert_eq!((&state["alt"], &state["mouse"]), (&Json::Null, &json!([])));
+    let ours = State::decode(state.to_string().as_bytes()).unwrap();
+    assert_eq!(page.before.clone().unwrap().unwrap().on_page(), ours.on_page());
+    assert_eq!(page.screen(), "\n\n\n\n\n$");
+}
