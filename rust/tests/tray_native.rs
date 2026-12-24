@@ -14,6 +14,7 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use browser_terminal::diagnostics::{Diagnostics, Memory, Serving, Sessions, StoreSize};
     use browser_terminal::tray::model::{self, ItemId, State, Update};
     use browser_terminal::tray::{self, Icon};
     use std::sync::mpsc;
@@ -46,6 +47,7 @@ fn main() {
             rc: false,
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            diagnostics: None,
         };
         let (picks, picked) = mpsc::channel();
         let icon = Icon::start(&state, move |id| {
@@ -57,9 +59,18 @@ fn main() {
         assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
         // One icon at a time.
         assert!(Icon::start(&state, |_| {}).is_err());
-        let steps: [&dyn Fn(&mut State); 11] = [
+        let steps: [&dyn Fn(&mut State); 13] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
+            // What is measured (FR-25): a change to items that are there.
+            &|s| {
+                s.diagnostics = Some(Diagnostics {
+                    uptime: Some(std::time::Duration::from_secs(90)),
+                    memory: Some(Memory { resident: 50 << 20, private: Some(40 << 20) }),
+                    serving: Serving::Now { sessions: Some(Sessions { open: 5, running: 4 }), clients: 2, store: StoreSize::Bytes(3 << 20) },
+                })
+            },
+            &|s| s.diagnostics.as_mut().unwrap().serving = Serving::Stopped,
             &|s| s.update = Update::Checking,
             &|s| s.update = Update::Latest,
             &|s| s.update = Update::UpToDate,
@@ -76,6 +87,9 @@ fn main() {
             let native = icon.read().unwrap();
             assert_eq!(native, model::items(&state), "{state:?}");
             assert_eq!(native.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL);
+            // The submenu for developers: there in Developer mode only (FR-23).
+            assert_eq!(icon.read_developer().unwrap(), state.rc.then(|| model::developer_items(&state)), "{state:?}");
+            assert_eq!(icon.read_order().unwrap(), model::order(&state), "{state:?}");
         }
         // Nothing was picked: showing a state is not a pick.
         assert!(picked.try_recv().is_err());

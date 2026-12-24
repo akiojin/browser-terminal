@@ -148,8 +148,17 @@ impl StoreTarget {
     }
 
     fn write(writer: &Mutex<split::Writer>, snapshot: &Snapshot) -> std::io::Result<()> {
+        let from = Instant::now();
         let (saved, write_ms) = stages::timed(|| writer.lock().unwrap().save(snapshot));
         let saved = saved?;
+        crate::log_debug!(
+            "store: saved {} open and {} past sessions in {} ms ({} bytes added, {} rewritten)",
+            snapshot.open.len(),
+            snapshot.past.len(),
+            from.elapsed().as_millis(),
+            saved.appended_bytes,
+            saved.rewritten_bytes
+        );
         if let Some(write_ms) = write_ms {
             stages::line(
                 "bt-save",
@@ -187,7 +196,7 @@ impl StoreTarget {
         self.disk.run(move || {
             let Some(snapshot) = pending.lock().unwrap().take() else { return };
             if let Err(e) = Self::write(&writer, &snapshot) {
-                eprintln!("session persistence: save failed: {e}");
+                crate::log_warn!("session persistence: save failed: {e}");
             }
         });
     }
@@ -208,7 +217,7 @@ impl StoreTarget {
         self.disk.run(move || {
             let saved = Self::write(&writer, &snapshot);
             if let Err(e) = &saved {
-                eprintln!("session persistence: the final save failed: {e}");
+                crate::log_warn!("session persistence: the final save failed: {e}");
             }
             // (A history that did not fit what is on disk was not
             // written: that is not a save of what was confirmed.)
@@ -576,6 +585,10 @@ pub enum Command {
     Resize { session: String, cols: u16, rows: u16 },
     List { reply: oneshot::Sender<Vec<SessionInfo>> },
     PageList { reply: oneshot::Sender<Option<Vec<SessionInfo>>> },
+    /// How many sessions there are, and how many of them have a shell
+    /// that is alive. Unlike `List` this looks up no shell's directory
+    /// and causes no save: it may be asked every few seconds.
+    SessionCounts { reply: oneshot::Sender<(usize, usize)> },
     Act { id: String, key: Option<String>, action: Action, reply: oneshot::Sender<Result<Outcome, Denied>> },
     ListPast { reply: oneshot::Sender<PastList> },
     /// What the preview of a past session is made of.
@@ -1284,7 +1297,7 @@ impl Core {
                         session.binding.profile_pending_reason = Some("spawn_failed".into());
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
-                    eprintln!("{line}");
+                    crate::log_warn!("{line}");
                     self.audit("server", "server", &line);
                 }
             }
@@ -1317,7 +1330,7 @@ impl Core {
         } else {
             format!("history: there is room again ({free} bytes free): histories are kept whole from here on")
         };
-        eprintln!("session persistence: {line}");
+        crate::log_warn!("session persistence: {line}");
         self.audit("server", "server", &line);
         self.broadcast_all(&Outbound::Text(retention_notice(stopped, free)));
     }
@@ -1722,6 +1735,7 @@ impl Core {
             stages::startup_timed("restore_transcript", || session.transcript.seed(&session.scrollback, transcript_limit));
         }
         let made = session.id.clone();
+        crate::log_debug!("session {made}: {}, {}", if fresh { "new" } else { "restored" }, if session.alive { "its shell started" } else { "no shell" });
         self.sessions.push(session);
         // A new session is saved at once. Restored ones are what the store
         // already holds.
@@ -2007,6 +2021,7 @@ impl Core {
         if marked {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
         }
+        crate::log_debug!("session {}: client {client_id} attached", attached.session);
         self.sessions[index].clients.push((client_id, client));
         Some(attached)
     }
@@ -2301,6 +2316,7 @@ impl Core {
     /// nothing was typed into it and its tab is closed, nowhere.
     fn close_tab(&mut self, index: usize, by: ClosedBy) {
         let mut session = self.remove_tab(index);
+        crate::log_debug!("session {}: closed, {}", session.id, if by == ClosedBy::Exit { "its shell exited" } else { "its tab was closed" });
         self.record_closed(&mut session, by);
         self.persist_now();
         self.finish_closed(session, by);
@@ -2390,7 +2406,7 @@ impl Core {
                 "past session dropped ({}, closed {}): older than {PAST_RETENTION_DAYS} days",
                 dropped.id, dropped.closed_at
             );
-            println!("{}: {line}", dropped.name);
+            crate::log_info!("{}: {line}", dropped.name);
             self.audit(&dropped.name, "server", &line);
         }
         expired.len()
@@ -2453,7 +2469,7 @@ impl Core {
         past.history().unwrap_or_else(|e| {
             let file = past.on_disk.as_ref().and_then(|on_disk| on_disk.file.file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let line = format!("session persistence: the history of a past session could not be read and is empty ({file}: {e})");
-            eprintln!("{line}");
+            crate::log_warn!("{line}");
             self.audit(&past.name, "server", &line);
             std::borrow::Cow::Owned(Vec::new())
         })
@@ -2799,9 +2815,9 @@ impl Core {
         if let Some(reading) = reading {
             let report = |core: &Core, line: store::OutcomeLine| {
                 if line.problem {
-                    eprintln!("{}", line.text);
+                    crate::log_warn!("{}", line.text);
                 } else {
-                    println!("{}", line.text);
+                    crate::log_info!("{}", line.text);
                 }
                 core.audit("server", "server", &line.text);
             };
@@ -2971,7 +2987,7 @@ impl Core {
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
                     );
-                    eprintln!("{line}");
+                    crate::log_warn!("{line}");
                     self.audit("server", "server", &line);
                 }
             }
@@ -3018,6 +3034,9 @@ impl Core {
                 // Decide in the same actor turn as the snapshot. Resume may
                 // already have run when the HTTP task reads this reply.
                 let _ = reply.send(self.guard.accepts_work().then(|| self.list()));
+            }
+            Command::SessionCounts { reply } => {
+                let _ = reply.send((self.sessions.len(), self.sessions.iter().filter(|s| s.alive).count()));
             }
             Command::List { reply } => {
                 let _ = reply.send(self.list());
@@ -3230,7 +3249,17 @@ impl Coordinator {
     }
 
     pub async fn list(&self) -> Vec<SessionInfo> {
-        self.ask(|reply| Command::List { reply }).await.unwrap_or_default()
+        self.list_if_answered().await.unwrap_or_default()
+    }
+
+    /// `None`: nobody answers — which is not the same as no sessions.
+    pub async fn list_if_answered(&self) -> Option<Vec<SessionInfo>> {
+        self.ask(|reply| Command::List { reply }).await
+    }
+
+    /// See [`Command::SessionCounts`]. `None`: the server is stopping.
+    pub async fn session_counts(&self) -> Option<(usize, usize)> {
+        self.ask(|reply| Command::SessionCounts { reply }).await
     }
 
     /// None keeps the page's last tab list while shells are replaced.
