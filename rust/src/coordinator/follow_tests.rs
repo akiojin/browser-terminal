@@ -839,3 +839,79 @@ fn a_new_program_frees_the_pages_of_its_tab() {
     assert_eq!(page.holds(), [Json::Null]);
     assert!(page.types(&mut rig, &id));
 }
+
+/// The third audit of #403, 1: an answer about the program before says nothing
+/// of the one there is now.
+#[test]
+fn an_answer_about_the_program_before_frees_no_page() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    let mut late = Page::attaches(&mut rig, &id);
+    rig.core.session_mut(&id).unwrap().follow_program();
+    page.answers(&mut rig, &id);
+    assert!(!page.types(&mut rig, &id));
+    // The history of the one that was attaching says where it begins; the
+    // other one is told.
+    writes(&mut rig, 0, b"$ ");
+    late.reads(&mut rig, &id);
+    page.is_asked(&mut rig, &id);
+    for page in [&mut page, &mut late] {
+        let below = json!({"type": "terminal_step", "what": {"below": true}});
+        assert_eq!(page.all.iter().filter(|m| **m == below).count(), 1);
+        page.is_asked(&mut rig, &id);
+        page.answers(&mut rig, &id);
+        assert!(page.types(&mut rig, &id));
+        assert_eq!(page.screen().trim_start(), "$");
+    }
+}
+
+/// 3: the way out of a tab that nobody follows any more.
+#[test]
+fn a_new_program_is_followed_again() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    let session = rig.core.session_mut(&id).unwrap();
+    session.terminal.as_mut().unwrap().dies();
+    page.resets(&mut rig, &id, None);
+    assert_eq!(held(&mut rig, &id), Some("restart-needed"));
+    page.asked = None;
+    rig.core.session_mut(&id).unwrap().follow_program();
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    assert_eq!(page.holds().last(), Some(&Json::Null));
+}
+
+/// The first of two resets was not possible, inside a sequence: the second
+/// one counts.
+#[test]
+fn a_reset_that_fails_takes_no_later_one_with_it() {
+    let p = Persisted::new();
+    let (mut rig, id) = unrecorded(&p);
+    let mut page = Page::opens(&mut rig, &id);
+    let stuck = rig.core.sessions[0].terminal.as_ref().unwrap().stuck();
+    writes(&mut rig, 0, b"\x1b[3");
+    let press = |rig: &mut Rig, page: &Page| {
+        let (session, client) = (id.clone(), page.number());
+        let key = None;
+        rig.core.handle(Command::TerminalReset {
+            session,
+            client,
+            key,
+        });
+    };
+    press(&mut rig, &page);
+    writes(&mut rig, 0, b"1m");
+    press(&mut rig, &page);
+    drop(stuck);
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert_eq!(held(&mut rig, &id), None);
+    assert!(page.types(&mut rig, &id));
+}

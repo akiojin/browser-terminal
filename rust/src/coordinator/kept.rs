@@ -366,7 +366,7 @@ impl Core {
                 }
             };
             let tail = |at: u64| Some(bytes.get((at as usize).checked_sub(base)?..)?.to_vec());
-            let terminal = follow::Terminal::resumed(terminal, session.size, end, tail);
+            let mut terminal = follow::Terminal::resumed(terminal, session.size, end, tail);
             let (cols, rows) = terminal.size();
             session.size = (cols, rows);
             session.sizes = vec![(end, (cols, rows))];

@@ -111,7 +111,7 @@ impl Hold {
         theirs: Witness,
         allowed: impl FnOnce() -> bool,
     ) -> bool {
-        if case.0 != self.case || !matches!(self.why, Some(Held::Unknown(_) | Held::Mismatch)) {
+        if case.0 != self.case || !matches!(self.why, Some(Held::Unknown(_) | Held::Mismatch | Held::RestartNeeded)) {
             return false;
         }
         self.settle(ours, theirs, allowed, Held::Mismatch)

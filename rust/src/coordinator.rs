@@ -3508,10 +3508,8 @@ impl Core {
                 if let Some(s) = self.session_mut(&session) {
                     s.clients.retain(|(id, _)| *id != client);
                     s.away.retain(|id| *id != client);
-                    if let Some(terminal) = &mut s.terminal {
-                        terminal.left(client);
-                    }
                 }
+                self.terminal_left(&session, client);
             }
             Command::Viewing { session, client, viewing } => self.viewing(&session, client, viewing),
             Command::WsInput { session, client, input } => self.ws_input(&session, client, input),
@@ -4075,7 +4073,10 @@ mod tests {
 
     mod restart_tests { include!("coordinator/restart_tests.rs"); }
     mod kept_tests { include!("coordinator/kept_tests.rs"); }
-    mod follow_tests { include!("coordinator/follow_tests.rs"); }
+    mod follow_tests {
+        include!("coordinator/follow_tests.rs");
+        mod model { use super::*; include!("coordinator/follow_model.rs"); }
+    }
 
     fn rig_with_cap(cap: usize) -> Rig {
         rig_with(cap, None, None)
