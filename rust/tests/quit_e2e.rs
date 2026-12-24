@@ -636,6 +636,9 @@ fn launching() -> (Product, Tab, PathBuf) {
 #[test]
 fn a_holder_that_is_launched_during_the_quit_gets_no_program() {
     let (mut product, tab, slow) = launching();
+    // (A program that is asked for all the same would come after the quit.)
+    let program = product.dir.join("slow-start");
+    fs::write(&program, "").unwrap();
     product.pick("quit");
     product.wait("the quit has not begun", RECLAIM, || !tab.shell.is_running());
     thread::sleep(Duration::from_secs(1));
@@ -644,6 +647,7 @@ fn a_holder_that_is_launched_during_the_quit_gets_no_program() {
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
     product.nothing_is_left(std::slice::from_ref(&tab));
+    fs::remove_file(program).unwrap();
     let heard = product.next_start();
     assert!(!heard.contains("deferred"), "{heard}");
     product.is_back(&[tab], "last words");
