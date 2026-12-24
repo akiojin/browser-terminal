@@ -299,7 +299,7 @@ impl Registration {
                 if let Some(Entry::Parked { parked, .. }) = entries.remove(&id) {
                     drop(entries);
                     if why != "its session closed" {
-                        eprintln!(
+                        crate::log_warn!(
                             "a client whose connection broke is given up on: {why} (session {})",
                             parked.session
                         );

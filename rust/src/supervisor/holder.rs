@@ -266,7 +266,7 @@ impl<'a> Controller<'a> {
         let why: String = load(&dir.join(NOT_STARTED)).ok()?;
         let nobody = ProcessId { pid: 0, created: 0 };
         if let Err(e) = placement::abandon(&self.install, dir, intent, holder, nobody) {
-            eprintln!("terminal {}: clearing it away failed: {e}", intent.seat);
+            crate::log_warn!("terminal {}: clearing it away failed: {e}", intent.seat);
         }
         Some(io::Error::other(why))
     }

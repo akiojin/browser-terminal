@@ -3,7 +3,7 @@
 use super::*;
 
 /// In the seat's folder: which process the PTY was started with; null from
-/// just before that.
+/// just before that. Without it there never was a program.
 pub(super) const SHELL: &str = "shell";
 /// A holder that is not told what to start ends by itself before this.
 const UNDER_WAY: Duration = Duration::from_secs(90);
@@ -17,8 +17,10 @@ impl Controller<'_> {
         if !dir.try_exists()? {
             return Ok(());
         }
-        if fs::read_dir(&dir)?.next().is_none() {
+        let half = placement::cut_off(&dir)?;
+        if fs::read_dir(&dir)?.count() == half.len() {
             // It could not even be said what was about to start.
+            half.iter().try_for_each(fs::remove_file)?;
             return fs::remove_dir(&dir);
         }
         let intent: Intent = load(&dir.join("intent"))?;
@@ -29,13 +31,14 @@ impl Controller<'_> {
         let nobody = ProcessId { pid: 0, created: 0 };
         let gone = |holder, shell| placement::abandon(&self.install, &dir, &intent, holder, shell);
         let shell = match load::<Option<ProcessId>>(&dir.join(SHELL)) {
-            Ok(Some(shell)) => shell,
-            Ok(None) if dir.join(NOT_STARTED).try_exists()? => nobody,
+            Ok(Some(shell)) => Some(shell),
+            Ok(None) if dir.join(NOT_STARTED).try_exists()? => Some(nobody),
             Ok(None) => return Err(io::Error::other("its program may have been started")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => nobody,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
         let Ok(holder) = identity(&dir) else {
+            require(shell.is_none(), "it cannot be read whose it is")?;
             // It was being started. It may still come, and then goes.
             let since = fs::metadata(dir.join("intent"))?.modified()?.elapsed();
             require(
@@ -45,9 +48,9 @@ impl Controller<'_> {
             return gone(nobody, nobody);
         };
         require(!holder.is_running(), "its holder is still there")?;
-        if shell == nobody {
+        let Some(shell) = shell.filter(|shell| *shell != nobody) else {
             return gone(holder, nobody);
-        }
+        };
         if shell.is_running() {
             return Err(io::Error::other(format!(
                 "its program (PID {}) still runs, but its terminal is lost",

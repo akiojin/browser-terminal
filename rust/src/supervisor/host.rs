@@ -93,7 +93,7 @@ impl Said {
     fn say(&mut self, seat: &str, what: impl std::fmt::Display) {
         let line = format!("terminal {seat}: {what}");
         if self.0 != line {
-            eprintln!("{line}");
+            crate::log_warn!("{line}");
             self.0 = line;
         }
     }
@@ -213,7 +213,7 @@ impl PtyBackend for Backend {
         let until = Instant::now() + SETTLE;
         for seat in seats {
             if !seat.gone_within(until.saturating_duration_since(Instant::now())) {
-                eprintln!("terminal {}: its end could not be confirmed", seat.id);
+                crate::log_warn!("terminal {}: its end could not be confirmed", seat.id);
             }
         }
     }
@@ -439,7 +439,7 @@ impl Kept {
         if let Err(e) = act(&mut typing) {
             if self.seat.runs() && !self.seat.released() {
                 let id = &self.seat.id;
-                eprintln!("terminal {id}: what was typed may not have arrived: {e}");
+                crate::log_warn!("terminal {id}: what was typed may not have arrived: {e}");
             }
             return Err(e);
         }
