@@ -105,6 +105,32 @@ impl OwnJob {
         self.assign(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
     }
 
+    /// End everything that is in it, the Jobs inside it included. The system
+    /// may take a moment over it.
+    pub fn terminate(&self) -> std::io::Result<()> {
+        // SAFETY: the handle is owned by this value.
+        let ok = unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// How many processes in it still run.
+    pub fn running(&self) -> std::io::Result<u32> {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::System::JobObjects::{JobObjectBasicAccountingInformation, QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION};
+        // SAFETY: a local of the documented type and size.
+        unsafe {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+            let ok = QueryInformationJobObject(
+                self.0,
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(info.ActiveProcesses) }
+        }
+    }
+
     /// Whether the process behind `process_handle` is in this Job.
     pub fn contains(&self, process_handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
         let mut in_job = 0;

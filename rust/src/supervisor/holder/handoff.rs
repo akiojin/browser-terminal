@@ -179,12 +179,15 @@ impl<'a> Controller<'a> {
     }
 }
 
-/// The other host did not come after all ([`Controller::leave`]).
-pub fn retake(writer: &Writer) {
+/// The other host did not come after all ([`Controller::leave`]). `false`:
+/// this one had not let anything go.
+pub fn retake(writer: &Writer) -> bool {
     let mut gate = writer.ownership.write().unwrap();
-    if matches!(&*gate, Ownership::Paused(targets) if targets.is_empty()) {
+    let left = matches!(&*gate, Ownership::Paused(targets) if targets.is_empty());
+    if left {
         *gate = Ownership::Active(Uuid::new_v4());
     }
+    left
 }
 /// Whether this host has given its seats up.
 pub fn has_left(writer: &Writer) -> bool {

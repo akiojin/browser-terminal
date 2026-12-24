@@ -780,6 +780,45 @@ fn a_tab_that_ends_slowly_holds_no_other_up() {
     assert!(longest < Duration::from_secs(1), "{longest:?}");
 }
 
+/// BT-003 FR-90, AC-83: a tab that is closed, and one that is open when bt is
+/// quit. What was started in them is gone with them, wherever it had gone.
+#[cfg(unix)]
+#[test]
+fn nothing_that_was_started_in_a_tab_outlives_it() {
+    let mut product = Product::new(true);
+    let tabs = [product.open(), product.open()];
+    let mut all = vec![];
+    for id in &tabs {
+        product.type_line(id, "(trap '' HUP; exec sleep 300) & echo child-$!-");
+        product.type_line(
+            id,
+            "perl -MPOSIX -e 'POSIX::setsid(); $SIG{HUP}=\"IGNORE\"; $|=1; print \"child-$$-\"; sleep 300' &",
+        );
+        let mut pids: Vec<u32> = vec![];
+        product.wait("no children", || {
+            let text = product.text(id);
+            let found = text.split("child-").skip(1);
+            // (What was typed has no number there.)
+            pids = found
+                .filter_map(|t| t.split('-').next()?.parse().ok())
+                .collect();
+            pids.len() == 2
+        });
+        all.push(pids);
+    }
+    let runs = |pid: &u32| browser_terminal::update::process::created_at(*pid).is_some();
+    assert!(all.iter().flatten().all(runs));
+    product.call("DELETE", &format!("/sessions/{}", tabs[0]), "");
+    product.wait("its seat is still there", || {
+        !product.seat(&tabs[0]).exists()
+    });
+    assert!(!all[0].iter().any(runs), "{all:?}");
+    assert!(all[1].iter().all(runs), "the other tab lost something");
+    product.quit();
+    assert!(!all[1].iter().any(runs), "{all:?}");
+    assert!(!product.seat(&tabs[1]).exists());
+}
+
 #[cfg(unix)]
 fn signal(pid: u64, what: &str) {
     let done = Command::new("kill").args([what, &pid.to_string()]).status();

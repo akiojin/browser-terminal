@@ -2,6 +2,7 @@
 //! and independent expected identities, never a directory to enumerate.
 use super::*;
 use crate::split::recovery_record::{Record, Seat as Expected};
+use crate::supervisor::STATE;
 use std::collections::HashSet;
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -171,7 +172,7 @@ pub fn check_left(area: &Path) -> Result<(), String> {
 }
 
 fn seats(area: &Path) -> io::Result<Vec<String>> {
-    let state = area.join(super::super::STATE);
+    let state = area.join(STATE);
     match state.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e),
@@ -185,7 +186,10 @@ fn seats(area: &Path) -> io::Result<Vec<String>> {
             continue;
         }
         let known = seat_dir(area, &name).is_ok() && entry.file_type()?.is_dir();
-        require(known, "something unknown is among them")?;
+        if !known {
+            let why = format!("something unknown is among them: \"{name}\" in {STATE}");
+            return Err(io::Error::other(why));
+        }
         seats.push(name);
     }
     Ok(seats)
@@ -207,7 +211,7 @@ fn check_seat(area: &Path, seat: &str, deadline: Instant) -> io::Result<()> {
         return Ok(());
     }
     let records = area
-        .join(super::super::STATE)
+        .join(STATE)
         .join(super::super::RECORDS)
         .join(format!("{}.json", intent.birth));
     let raw = match fs::read(records) {
