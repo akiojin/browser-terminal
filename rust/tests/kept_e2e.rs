@@ -1092,8 +1092,13 @@ fn a_holder_that_starts_late_belongs_to_its_tab_or_to_nobody() {
         thread::sleep(Duration::from_secs(35));
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
-    assert!(product.seat(&id).exists());
-    signal(holder, "-CONT");
+    // (Stopped before it had its order, it was ended, and the tab got a shell
+    // of bt's own, which is gone with it.)
+    let waits = browser_terminal::update::process::created_at(holder as u32).is_some();
+    assert_eq!(product.seat(&id).exists(), waits);
+    if waits {
+        signal(holder, "-CONT");
+    }
     product.wait("it did not go", || !product.seat(&id).exists());
 }
 
