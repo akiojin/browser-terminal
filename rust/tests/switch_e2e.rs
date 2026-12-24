@@ -279,6 +279,14 @@ impl World {
         }
     }
 
+    /// What the entry's own `autostart on` wrote: its path as the system has
+    /// it, which on macOS is not the one it was called by (`/var` is a link).
+    fn assert_the_entry_registered_itself(&self) {
+        let value = self.run_value().expect("a registration");
+        let real = |path: &str| fs::canonicalize(path.trim_matches('"')).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(real(&value), real(&self.entry_command()));
+    }
+
     fn record(&self) -> Option<progress::Record> {
         progress::read(&self.install).unwrap()
     }
@@ -1627,7 +1635,7 @@ fn an_install_brought_up_with_nothing_registered_says_how_to_turn_that_on() {
     let entry = how.split('"').nth(1).unwrap();
     let ran = Command::new(entry).args(["autostart", "on"]).envs(world.env()).stdin(Stdio::null()).output().unwrap();
     assert!(ran.status.success(), "{ran:?}");
-    assert_eq!(world.run_value(), Some(world.entry_command()));
+    world.assert_the_entry_registered_itself();
     // Said only where it is so.
     let (code, said) = world.install(&["--yes"], &[]);
     assert_eq!(code, Some(0), "{said}");
@@ -1891,7 +1899,7 @@ fn a_node_registration_left_next_to_the_serving_rust_version_is_named_with_the_w
         assert_eq!(code, Some(1), "{version}: {said}");
         assert!(said.contains("already serves") && said.contains("autostart on") && !said.contains("autostart off"), "{version}: {said}");
         world.bt(&["autostart", "on"]);
-        assert_eq!(world.run_value(), Some(world.entry_command()), "{version}: only the entry is registered");
+        world.assert_the_entry_registered_itself();
         assert_eq!(world.serving(), Some((version.to_string(), pid)), "{version}: it serves on, the same process");
     }
 }
