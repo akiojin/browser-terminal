@@ -124,7 +124,10 @@ fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Insta
             last = Instant::now();
         }
         // (After that look: one that went meanwhile is seen here.)
+        let looking = Instant::now();
         requests.iter().for_each(|r| see(controller, area, r));
+        // (That can wait for the install's lock: no time to change in.)
+        last += looking.elapsed();
         if open.is_empty() || last.elapsed() > DYING || Instant::now() >= until {
             return;
         }

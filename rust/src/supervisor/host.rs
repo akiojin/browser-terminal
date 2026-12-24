@@ -471,7 +471,8 @@ impl Seat {
                         .host
                         .controller()
                         .and_then(|c| c.keep_lock(&self.id, self.birth, &lock));
-                    if let Err(e) = kept {
+                    // (One that did not come has no place for it.)
+                    if let Err(e) = kept.or_else(|e| if self.runs() { Err(e) } else { Ok(()) }) {
                         said.say(&self.id, format!("its lock was not kept: {e}"));
                     }
                     continue;

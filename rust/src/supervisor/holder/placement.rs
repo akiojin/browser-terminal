@@ -82,7 +82,9 @@ pub(super) fn verify_launch(intent: &Intent, exe: &Path) -> io::Result<()> {
         "invalid holder launch",
     )
 }
+/// `open`: asked when it is this one's turn, which can take long.
 pub(super) fn launch(
+    open: &impl Fn() -> bool,
     root: &Path,
     dir: &Path,
     area: &Path,
@@ -90,6 +92,7 @@ pub(super) fn launch(
     birth: Uuid,
 ) -> io::Result<()> {
     let _guard = guard(root)?;
+    require(open(), CLOSING)?;
     let (install, slot) = confirmed()?;
     require(install == root, "install changed")?;
     require(

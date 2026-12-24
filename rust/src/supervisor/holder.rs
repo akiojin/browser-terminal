@@ -210,8 +210,8 @@ struct Reply {
     payload: u32,
 }
 
-/// In the folder of a seat whose program could not be started: why.
 const CLOSING: &str = "the server is ending";
+/// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
 /// The end of the program is confirmed, and of all that it had started.
 const FINISHED: &str = "finished";
@@ -268,8 +268,7 @@ impl<'a> Controller<'a> {
     ) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
-        require(open(), CLOSING)?;
-        placement::launch(&self.install, &dir, self.area, seat, birth)?;
+        placement::launch(&open, &self.install, &dir, self.area, seat, birth)?;
         require(open(), CLOSING)?;
         let intent = load(&dir.join("intent"))?;
         self.request(&dir, &intent, Action::Start(spec, keep))

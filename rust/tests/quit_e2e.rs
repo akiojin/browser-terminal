@@ -654,6 +654,32 @@ fn a_holder_that_is_launched_during_the_quit_gets_no_program() {
     product.finish();
 }
 
+/// Several tabs wait for their turn to be launched: none of them has it once
+/// the quit has begun.
+#[test]
+fn launches_that_wait_for_their_turn_do_not_get_it_after_the_quit() {
+    let (mut product, tab, slow) = launching();
+    for _ in 0..4 {
+        let _ = product.call("POST", "/api/sessions", "{}");
+    }
+    product.pick("quit");
+    product.wait("the quit has not begun", RECLAIM, || !tab.shell.is_running());
+    thread::sleep(Duration::from_secs(1));
+    // (From here on each launch would take as long as this.)
+    fs::remove_file(&slow).unwrap();
+    thread::sleep(Duration::from_millis(150));
+    let _ = fs::write(&slow, "");
+    let (code, took) = product.ended();
+    assert_eq!(code, 0);
+    assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
+    product.nothing_is_left(std::slice::from_ref(&tab));
+    let _ = fs::remove_file(slow);
+    let heard = product.next_start();
+    assert!(!heard.contains("deferred"), "{heard}");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
 /// It does not end in time. The quit does, and the other tab is there again.
 #[test]
 fn a_launch_without_an_end_holds_up_neither_the_quit_nor_the_next_start() {
