@@ -79,7 +79,7 @@ function dump(t) {
   assert.strictEqual(t.state, "ground");
   const main = t.altActive ? t.altGrid : t.grid;
   const cursor = (s, pending) => ({
-    x: Math.min(s.x, t.cols - 1), y: Math.min(s.y, t.rows - 1), pending, style: sgr(s.style),
+    x: s.x, y: s.y, pending, style: sgr(s.style),
     charsets: [s.g0 === "0", s.g1 === "0", s.gl === 1], origin: !!s.origin,
   });
   const above = t.scrollback[t.scrollback.length - 1];
@@ -130,14 +130,20 @@ function run(c, cut) {
   // Where the output can go on: before the sequence, or the character, that is open.
   const all = Buffer.concat(fed);
   safe = all.length;
-  if (t.state !== "ground") {
+  const open = t.state !== "ground";
+  if (open) {
     const probe = new TermCore(2, 1, { scrollbackLimit: 1 }), d = new TextDecoder("utf-8");
     safe = 0;
-    for (let i = 0; i < all.length; i++) { probe.feed(d.decode(all.subarray(i, i + 1), { stream: true })); if (probe.state === "ground") safe = i + 1; }
+    for (let i = 0; i < all.length; i++) {
+      // (Two at once: a character that broke off before this byte, and this one.)
+      const chars = [...d.decode(all.subarray(i, i + 1), { stream: true })];
+      if (!chars.length && probe.state === "ground") safe = i + 1;
+      chars.forEach((ch, k) => { probe.feed(ch); if (probe.state === "ground") safe = i + 1 - (chars.length - 1 - k); });
+    }
     // (The sequence ends nowhere: what it did so far is nothing.)
     t.state = "ground";
   }
-  for (let k = Math.min(3, safe); k > 0; k--) {
+  for (let k = open ? 0 : Math.min(3, safe); k > 0; k--) {
     const tail = all.subarray(safe - k, safe);
     try {
       if (new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(tail, { stream: true }) === "") { safe -= k; break; }
@@ -249,6 +255,7 @@ const NAMED = {
   "insert and delete characters (ICH, DCH, ECH)": [[8, 3], ["abcdefgh\r\nあいうえ\r\nabcdefgh" + E + "[1;3H" + E + "[2@" + E + "[2;4H" + E + "[P" + E + "[3;2H" + E + "[43m" + E + "[3X"]],
   "insert and delete lines (IL, DL)": [[4, 5], ["1\r\n2\r\n3\r\n4\r\n5" + E + "[2;1H" + E + "[L" + E + "[4;1H" + E + "[M"]],
   "scroll (SU, SD, IND, RI, NEL)": [[4, 5], ["1\r\n2\r\n3\r\n4\r\n5" + E + "[2S" + E + "[T" + E + "[1;1H" + E + "M" + E + "[5;1H" + E + "Dx" + E + "Ey"]],
+  "a line that goes on, pushed down to the last row": [[4, 3], ["abcdefgh" + E + "[1;1H" + E + "[L"]],
   "more scrolls than rows": [[4, 3], ["1\r\n2\r\n3" + E + "[99S" + E + "[99T"]],
   "all E (DECALN)": [[4, 3], [E + "#8"]],
   "a link that is open": [[20, 2], [E + "]8;id=1;https://example.com/a\x07link"]],
@@ -274,6 +281,9 @@ const NAMED = {
   "a string that is open": [[10, 2], ["abc" + E + "]0;title" + E]],
   "a character that is open": [[10, 2], ["abc", { hex: "e381" }]],
   "bytes that are no characters": [[20, 2], [{ hex: "61ff62c363e3818182e381e38182f09f98c0afeda08062f4908080" }]],
+  "a character that breaks off before a sequence": [[10, 2], [{ hex: "61f01b5b33316d62e3811b5d303b780763" }]],
+  "a character that breaks off before one that is open": [[10, 2], [{ hex: "61f01b5b33" }]],
+  "a character that breaks off in a sequence": [[10, 2], [{ hex: "611b28f01b5b33" }]],
   "a byte order mark": [[10, 2], [{ hex: "efbbbf61efbbbf62" }]],
   "a sequence inside a sequence": [[10, 2], ["ab" + E + "[3" + E + "[1;1Hx" + E + "]0;a" + E + "[31mb\x07c" + E + "(" + E + "d"]],
   "controls inside a sequence": [[10, 3], ["ab" + E + "[2\x07;\r\n3Hx"]],
@@ -293,6 +303,8 @@ const NAMED = {
   "back from the alternate screen after another size": [[20, 5], ["a line that is longer\r\n$ vi" + E + "[?1049h", [11, 3], E + "[?1049l", "x"]],
   "own tab stops at another size": [[20, 2], [E + "[4G" + E + "H", [10, 2], [30, 2]]],
   "a saved cursor that is outside now": [[20, 5], [E + "[5;18H" + E + "7" + E + "[1;1Hx", [8, 3]]],
+  "a saved cursor that was outside for a while": [[20, 5], [E + "[5;18H" + E + "7" + E + "[4;19H" + E + "[?1048h" + E + "[1;1Hx", [8, 3], [20, 5], E + "8Y" + E + "[?1048lZ"]],
+  "the history goes on in a screen that is drawn again": [[10, 3], ["0123456789".repeat(4) + "ab" + E + "[1;1H01"]],
   "the cursor at the new right edge": [[12, 3], ["abcdef", [6, 3]]],
   // as the agents write
   "an agent that draws on the main screen": [[60, 12], [
@@ -317,9 +329,11 @@ const DOUBTED = {
   "…with something written in between": [[20, 6], ["a" + E + "]7373;bt;image;1;90;90;auto;auto;1;0\x07b" + E + "[2Jx" + E + "[Hc"]],
   "…on the alternate screen, which is left": [[20, 6], ["a" + E + "[?1049h" + E + "]7373;bt;image;1;90;90;auto;auto;1;0\x07b" + E + "[?1049lc"]],
   "…saved there, cleared, and back": [[20, 6], ["a" + E + "]7373;bt;image;1;90;90;auto;auto;1;0\x07" + E + "7" + E + "[H" + E + "[2J" + E + "8c"]],
+  "…and another size with rows that are not blank": [[20, 6], [E + "]7373;bt;image;1;90;20;auto;auto;1;0\x07" + E + "[44m" + E + "[2J" + E + "[m", [20, 3], E + "[H"]],
+  "…and another size under the alternate screen": [[20, 6], [E + "]7373;bt;image;1;90;20;auto;auto;1;0\x07" + E + "[44m" + E + "[2J" + E + "[m" + E + "[?1049h", [20, 3], E + "[?1049l" + E + "[H"]],
   "…and a reset": [[20, 6], [E + "7" + E + "]7373;bt;image;1;90;90;50px;auto;1;0\x07" + E + "7" + E + "cx"]],
 };
-const SPLIT = ["colours and attributes", "characters that combine", "bytes that are no characters", "device strings", "a link that is open", "a sequence inside a sequence",
+const SPLIT = ["a character that breaks off before a sequence", "colours and attributes", "characters that combine", "bytes that are no characters", "device strings", "a link that is open", "a sequence inside a sequence",
   "a restore's boundary", "an image in cells", "line drawing, G1 and SO"];
 
 // Every final byte with every prefix and some intermediates: one digest.
@@ -373,17 +387,22 @@ function probe(text) {
 // What redraw() in Rust gave for a case, on a new screen and on a used one.
 function checkRedraw(c, state, bytes) {
   const want = JSON.parse(JSON.stringify(state));
-  want.joined = false; delete want.main[0].same;
+  // Output can end that the history goes on in the screen, not begin it; and
+  // it can save the cursor no further out than at the edge.
+  const joined = want.joined, same = want.main[0].same;
+  for (const s of [want.saved, want.alt_saved]) if (s) { s.x = Math.min(s.x, state.cols - 1); s.y = Math.min(s.y, state.rows - 1); }
   const text = Buffer.from(bytes, "base64");
   const dirty = "old text ".repeat(40) + E + "[2;2H" + E + "[?1h" + E + "[?1048h" + E + "[?1049h" + E + "[?1003h" + E + "[4h" + E + "(0" + E + "[3g" + E + "]8;;https://old.example/\x07" + E + "[1;2r" + E + "[?6hzzz";
-  for (const before of state.last ? ["", dirty] : [""]) {
+  const long = "0123456789".repeat(Math.ceil(state.cols * (state.rows + 2) / 10)), keep = E + "[?1049h" + E + "[2;2Hkept" + E + "]7373;bt;keep-screen\x07";
+  for (const before of state.last ? ["", dirty, long, long + E + "[1;1H01", dirty + keep, long + keep] : [""]) {
     const t = new TermCore(state.cols, state.rows), said = [];
     t.feed(before);
-    const history = t.scrollback.slice(), bells = t.bells;
+    const history = t.scrollback.slice(), bells = t.bells, goesOn = !!(history.length && history[history.length - 1].wrapped);
     t.onResponse = t.onClipboard = t.onImageRefused = (s) => said.push(s);
     t.feed(new TextDecoder("utf-8").decode(text));
     const got = dump(t);
-    got.joined = false; delete got.main[0].same;
+    want.joined = joined && goesOn;
+    if (want.joined && same) want.main[0].same = same; else delete want.main[0].same;
     if (before && !state.saved) got.saved = null; // (only a reset forgets it; the replay saved none then)
     assert.deepStrictEqual(got, want, "redrawn" + (before ? " over another screen" : ""));
     assert.deepStrictEqual([said, t.bells], [[], bells], "a redraw asks for nothing");

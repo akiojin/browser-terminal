@@ -37,6 +37,11 @@ use screen::Screen;
 
 /// More cells than this are not followed (a page of 1000 × 250 has fewer).
 const CELLS_MAX: usize = 256 * 1024;
+/// What an output may cost: cells written for each byte of it, and how much
+/// can be saved up. A few bytes can ask for a whole screen again and again;
+/// one that keeps doing it is given up until it resets the terminal.
+const WORK_PER_BYTE: u64 = 1024;
+const WORK_SAVED: u64 = 256 * 1024 * 1024;
 /// The longest parameters of a control sequence. The page has no limit.
 const PARAMS_MAX: usize = 4096;
 /// What the page keeps of an escape string, in UTF-16 units.
@@ -52,6 +57,8 @@ pub enum Reason {
     ImageSize,
     /// More than is followed or recorded: the screen, a sequence, a cell.
     TooLarge,
+    /// Following it takes more time than its output is worth.
+    TooMuchWork,
     /// The record is of a version this build does not know.
     UnknownVersion,
     /// The record holds something this build does not know.
@@ -66,6 +73,7 @@ impl Reason {
             Self::OutputGap => "output-gap",
             Self::ImageSize => "image-size",
             Self::TooLarge => "state-too-large",
+            Self::TooMuchWork => "too-much-work",
             Self::UnknownVersion => "unknown-version",
             Self::Unlisted => "unlisted-state",
             Self::Damaged => "damaged-record",
@@ -128,6 +136,11 @@ enum Parsing {
 #[derive(Clone, Debug)]
 pub struct Follower {
     screen: Screen,
+    /// The size of a terminal that is not followed, and why. `screen` is a
+    /// small one then, which only stands in for it.
+    away: Option<(usize, usize, Reason)>,
+    /// Work that is still allowed.
+    credit: u64,
     at: u64,
     safe: u64,
     parsing: Parsing,
@@ -144,10 +157,13 @@ pub struct Follower {
 impl Follower {
     /// A terminal as a program finds it, before the first output.
     pub fn new(cols: u16, rows: u16) -> Self {
-        let (cols, rows, fits) = size(cols, rows);
-        let mut new = Self::over(Screen::new(cols, rows), 0);
-        new.oversize(fits);
-        new
+        let (cols, rows) = size(cols, rows);
+        if cols * rows > CELLS_MAX {
+            let mut new = Self::over(Screen::new(2, 1), 0);
+            new.away = Some((cols, rows, Reason::TooLarge));
+            return new;
+        }
+        Self::over(Screen::new(cols, rows), 0)
     }
 
     /// Go on from a recorded state: `at` is the place it was taken at.
@@ -158,6 +174,8 @@ impl Follower {
     fn over(screen: Screen, at: u64) -> Self {
         Self {
             screen,
+            away: None,
+            credit: WORK_SAVED,
             at,
             safe: at,
             parsing: Parsing::Ground,
@@ -170,9 +188,20 @@ impl Follower {
             utf8: Utf8::default(),
         }
     }
-    fn oversize(&mut self, fits: bool) {
-        if !fits {
-            self.doubt_all(Reason::TooLarge);
+    fn leave(&mut self, cols: usize, rows: usize, why: Reason) {
+        self.screen = Screen::new(2, 1);
+        self.away = Some((cols, rows, why));
+    }
+    /// ESC c: everything is known, if it can be followed from here on.
+    fn reset(&mut self) {
+        let Some((cols, rows, _)) = self.away else {
+            return self.screen.reset();
+        };
+        let cost = 8 * (cols * rows) as u64;
+        if cols * rows <= CELLS_MAX && self.credit >= 2 * cost {
+            self.screen = Screen::new(cols, rows);
+            self.screen.work = cost;
+            self.away = None;
         }
     }
     fn doubt_all(&mut self, why: Reason) {
@@ -191,19 +220,27 @@ impl Follower {
     /// The state at [`Self::safe`].
     pub fn state(&self) -> Result<(u64, State), Unknown> {
         let doubt = &self.screen.doubt;
+        if let Some((_, _, reason)) = self.away {
+            return Err(Unknown { reason });
+        }
         if doubt.any() {
             return Err(Unknown { reason: doubt.why });
         }
-        let state = State::of(&self.screen);
-        state.encode()?;
+        let state = State::of(&self.screen)?;
+        state.check_size()?;
         Ok((self.safe, state))
     }
 
     /// The terminal has another size from here on (`scrollback::Mark`).
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let (cols, rows, fits) = size(cols, rows);
-        self.screen.resize(cols, rows);
-        self.oversize(fits);
+        let (cols, rows) = size(cols, rows);
+        if let Some(away) = &mut self.away {
+            (away.0, away.1) = (cols, rows);
+        } else if cols * rows > CELLS_MAX {
+            self.leave(cols, rows, Reason::TooLarge);
+        } else {
+            self.screen.resize(cols, rows);
+        }
     }
 
     /// The output up to `to` is missing. It goes on there, outside of any
@@ -223,10 +260,28 @@ impl Follower {
             if b < 0x80 && !self.utf8.begun() {
                 self.char(char::from(b));
             } else {
-                let mut out = self.utf8.push(b);
-                while let Some(c) = out.0.take() {
+                let (first, second) = self.utf8.push(b);
+                if let Some(c) = first {
                     self.char(c);
-                    out.0 = out.1.take();
+                }
+                if let Some(c) = second {
+                    // The first one is a character that broke off before
+                    // this byte. It is on the screen: go on behind it.
+                    if self.parsing == Parsing::Ground {
+                        self.safe = self.at - 1;
+                    }
+                    self.char(c);
+                }
+            }
+            self.credit = (self.credit + WORK_PER_BYTE).min(WORK_SAVED);
+            let work = std::mem::take(&mut self.screen.work);
+            match self.credit.checked_sub(work) {
+                Some(left) => self.credit = left,
+                None => {
+                    self.credit = 0;
+                    if self.away.is_none() {
+                        self.leave(self.screen.cols, self.screen.rows, Reason::TooMuchWork);
+                    }
                 }
             }
             if self.parsing == Parsing::Ground {
@@ -262,6 +317,10 @@ impl Follower {
                     ')' => Parsing::Charset(1),
                     '#' => Parsing::Hash,
                     '\u{1b}' => Parsing::Esc,
+                    'c' => {
+                        self.reset();
+                        Parsing::Ground
+                    }
                     _ => {
                         self.screen.esc(c);
                         Parsing::Ground
@@ -319,13 +378,9 @@ impl Follower {
     }
 }
 
-/// As the page takes it, and whether it is followed at that size.
-fn size(cols: u16, rows: u16) -> (usize, usize, bool) {
-    let (cols, rows) = (usize::from(cols).max(2), usize::from(rows).max(1));
-    if cols * rows > CELLS_MAX {
-        return (2, 1, false);
-    }
-    (cols, rows, true)
+/// As the page takes it.
+fn size(cols: u16, rows: u16) -> (usize, usize) {
+    (usize::from(cols).max(2), usize::from(rows).max(1))
 }
 
 /// `tcCharWidth`

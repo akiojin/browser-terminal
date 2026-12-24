@@ -2,9 +2,10 @@
 //! the page's terminal of that size into this state.
 //!
 //! They ask nothing, ring nothing, set no clipboard, and move no line into
-//! the history. The history itself stays as it is, so one thing is not set:
-//! whether its last row goes on in the first one of the screen (that says
-//! only how copied text is joined), and with it `same` of the first row.
+//! the history. The history itself stays as it is. Whether its last row goes
+//! on in the first one of the screen can be ended by output, not begun: it
+//! is kept where the page has it. A cursor that was saved outside of the
+//! screen is saved at its edge.
 use super::screen::{Cell, Grid, Pen, Saved, Screen, Style, MOUSE};
 use super::state::sgr;
 use super::{width, Follower, State};
@@ -30,8 +31,14 @@ pub enum Inexpressible {
 }
 use Inexpressible as No;
 
+/// Blank the screen from row 1 on without writing over what the history's
+/// last row goes on with: that would end it.
+const BLANK: &str = "\x1b[H\x1b[99999P\x1b[K\x1b[1;2H\x1b[J";
+
 struct Out {
     s: String,
+    /// The history goes on in the first row, and stays so.
+    joined: bool,
     style: Style,
     link: Option<String>,
 }
@@ -161,7 +168,10 @@ impl Out {
             self.plain();
             // Written again as it was (if that ends with the character
             // printed last: see there).
-            if row.same > 0 && y > 0 && last.is_none_or(|l| l.0 != y || l.1 >= row.same) {
+            if row.same > 0
+                && (y > 0 || self.joined)
+                && last.is_none_or(|l| l.0 != y || l.1 >= row.same)
+            {
                 self.go(y, 0);
                 for c in row.cells[..row.same].iter().filter(|c| c.w != 0) {
                     self.cell(c);
@@ -245,18 +255,27 @@ impl State {
     /// a cursor was saved. Where the state has none, the program reset the
     /// terminal, and the replay holds that or nothing of either.)
     pub fn redraw(&self) -> Result<Vec<u8>, Inexpressible> {
-        let s = self.to_screen().map_err(|_| No::Unproven)?;
+        let s = self.within().to_screen().map_err(|_| No::Unproven)?;
         let mut out = Out {
             s: String::new(),
+            joined: s.joined && s.last.is_some(),
             style: Style::default(),
             link: None,
         };
-        // Known ground, the screen blank. Leaving the alternate screen by
-        // ?1049 also forgets the cursor saved with it.
-        out.s.push_str(
-            "\x1b[?2026h\x1b[?47l\x1b[?47h\x1b[?1049l\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\
-             \x1b(B\x1b)B\x0f\x1b[0m\x1b]8;;\x1b\\\x1b[H\x1b[J",
+        // Known ground, the screen blank. An alternate screen that is to be
+        // kept goes into the history when it is left, unless it is blank.
+        // Leaving it by ?1049 also forgets the cursor saved with it.
+        let _ = write!(
+            out.s,
+            "\x1b[?2026h\x1b[r\x1b[?6l\x1b[0m{BLANK}\x1b[?47l\x1b[?47h\x1b[?1049l\
+             \x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b(B\x1b)B\x0f\x1b[0m\x1b]8;;\x1b\\"
         );
+        if out.joined {
+            // (Printed on a blank row, the character takes `same` away.)
+            let _ = write!(out.s, "{BLANK}\x1b[Hx\x1b[H\x1b[P");
+        } else {
+            out.s.push_str("\x1b[H\x1b[J");
+        }
         out.draw(&s)?;
         out.s.push_str(if s.sync { "" } else { "\x1b[?2026l" });
         let bytes = out.s.into_bytes();
@@ -264,9 +283,10 @@ impl State {
         // Not trusted but tried, on the terminal the page's is held to.
         let (cols, rows) = self.size();
         let mut page = Follower::new(cols, rows);
+        page.screen.joined = self.joined();
         page.feed(&bytes);
         let (at, got) = page.state().map_err(|_| No::Unproven)?;
-        let same = at == bytes.len() as u64 && got.without_history() == self.without_history();
+        let same = at == bytes.len() as u64 && got == self.within();
         same.then_some(bytes).ok_or(No::Unproven)
     }
 }

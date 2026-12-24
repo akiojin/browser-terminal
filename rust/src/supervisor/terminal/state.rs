@@ -3,23 +3,35 @@
 //!
 //! Only what counts from here on is written, in one way only, so that equal
 //! terminals have equal records:
-//! * a saved cursor outside of the screen is moved to its edge, where
-//!   restoring it would put it;
+//! * a saved cursor stays where it was saved, also outside of a screen that
+//!   became smaller: a larger one finds it there again;
 //! * `pad` and `same` only where the row (above) goes on, own tab stops only
 //!   where they differ from every 8th column, blanks at a row's end not at
 //!   all.
 use super::screen::{
     graphics, is_link, Cell, Color, Grid, Image, Pen, Row, Saved, Screen, Style, ATTRS, MOUSE,
 };
-use super::{size, width, Reason, Unknown};
+use super::{size, width, Reason, Unknown, CELLS_MAX};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io;
 use std::sync::Arc;
 
 pub const VERSION: u32 = 1;
 /// The most an encoded record takes. A screen of 200 × 50 with another
 /// 24-bit colour in every cell takes about a tenth of it.
 pub const STATE_MAX: usize = 4 * 1024 * 1024;
+
+const TOO_LARGE: Unknown = Unknown {
+    reason: Reason::TooLarge,
+};
+/// The rows of the screen with the hidden ones below it.
+fn fits(cols: usize, rows: usize, tail: usize) -> bool {
+    tail <= STATE_MAX / 64
+        && (rows + tail)
+            .checked_mul(cols)
+            .is_some_and(|n| n <= 2 * CELLS_MAX)
+}
 
 fn unset<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
@@ -141,7 +153,9 @@ pub(super) fn sgr(style: Style) -> String {
     out.join(";")
 }
 
-fn line(row: &Row, goes_on_from: bool) -> Line {
+/// `room`: how much may still be written. Each run repeats its link, which
+/// can make a record far larger than the screen it is of.
+fn line(row: &Row, goes_on_from: bool, room: &mut usize) -> Option<Line> {
     let wide = |c: &Cell| c.w != 0;
     let used = row.cells.iter().rposition(|c| !c.is_default());
     let mut text: Vec<Run> = Vec::new();
@@ -155,24 +169,27 @@ fn line(row: &Row, goes_on_from: bool) -> Line {
             if c.style != Style::default() || c.link.is_some() {
                 run.push(sgr(c.style));
             }
-            run.extend(c.link.as_deref().map(String::from));
+            let link = c.link.as_deref();
+            *room = room.checked_sub(5 + link.map_or(0, str::len))?;
+            run.extend(link.map(String::from));
             text.push(run);
         }
+        *room = room.checked_sub(c.ch.len_utf8())?;
         let run = &mut text.last_mut().unwrap()[0];
         run.push(c.ch);
         run.push_str(c.marks.as_deref().unwrap_or(""));
         before = Some(c);
     }
-    Line {
+    Some(Line {
         text,
         wrapped: row.wrapped,
         pad: if row.wrapped != 0 { row.pad } else { 0 },
         prompt: row.prompt,
         same: if goes_on_from { row.same } else { 0 },
         images: row.images.iter().map(|i| (i.id, i.x, i.c, i.r)).collect(),
-    }
+    })
 }
-fn lines(rows: &[Row], joined: bool) -> Vec<Line> {
+fn lines(rows: &[Row], joined: bool, room: &mut usize) -> Option<Vec<Line>> {
     rows.iter()
         .enumerate()
         .map(|(y, row)| {
@@ -183,14 +200,15 @@ fn lines(rows: &[Row], joined: bool) -> Vec<Line> {
                 } else {
                     joined
                 },
+                room,
             )
         })
         .collect()
 }
-fn cursor(s: &Saved, cols: usize, rows: usize) -> Cursor {
+fn cursor(s: &Saved) -> Cursor {
     Cursor {
-        x: s.x.min(cols - 1),
-        y: s.y.min(rows - 1),
+        x: s.x,
+        y: s.y,
         pending: s.pending,
         style: sgr(s.pen.style),
         charsets: s.pen.charsets,
@@ -199,31 +217,41 @@ fn cursor(s: &Saved, cols: usize, rows: usize) -> Cursor {
 }
 
 impl State {
-    pub(super) fn of(s: &Screen) -> Self {
+    pub(super) fn of(s: &Screen) -> Result<Self, Unknown> {
+        Self::write(s).ok_or(TOO_LARGE)
+    }
+    fn write(s: &Screen) -> Option<Self> {
         let (cols, rows) = (s.cols, s.rows);
         let (main, alt) = match &s.under {
             Some(main) => (main, Some(&s.grid)),
             None => (&s.grid, None),
         };
-        let at = |saved: Option<Saved>| saved.map(|s| cursor(&s, cols, rows));
-        Self {
+        let at = |saved: Option<Saved>| saved.map(|s| cursor(&s));
+        if !fits(cols, rows, main.tail.len()) {
+            return None;
+        }
+        let room = &mut { STATE_MAX };
+        Some(Self {
             version: VERSION,
             cols,
             rows,
-            main: lines(&main.rows, s.joined),
-            tail: lines(&main.tail, main.rows.last().is_some_and(|r| r.wrapped != 0)),
-            alt: alt.map(|g| lines(&g.rows, false)),
+            main: lines(&main.rows, s.joined, room)?,
+            tail: lines(
+                &main.tail,
+                main.rows.last().is_some_and(|r| r.wrapped != 0),
+                room,
+            )?,
+            alt: match alt {
+                Some(g) => Some(lines(&g.rows, false, room)?),
+                None => None,
+            },
             joined: s.joined,
-            cursor: cursor(
-                &Saved {
-                    x: s.cx,
-                    y: s.cy,
-                    pending: s.pending,
-                    pen: s.pen,
-                },
-                cols,
-                rows,
-            ),
+            cursor: cursor(&Saved {
+                x: s.cx,
+                y: s.cy,
+                pending: s.pending,
+                pen: s.pen,
+            }),
             link: s.link.as_deref().map(String::from),
             saved: at(s.saved).map(|c| Cursor {
                 pending: false, // (ESC 8 does not bring it back)
@@ -252,15 +280,31 @@ impl State {
                 at: s.last_at(),
             }),
             keys: Keys::default(),
-        }
+        })
     }
 
-    /// Leave out what depends on the history before the screen.
-    pub(super) fn without_history(&self) -> Self {
+    /// As output can set it: a saved cursor is on the screen.
+    pub(super) fn within(&self) -> Self {
         let mut s = self.clone();
+        for c in [&mut s.saved, &mut s.alt_saved].into_iter().flatten() {
+            c.x = c.x.min(self.cols - 1);
+            c.y = c.y.min(self.rows - 1);
+        }
+        s
+    }
+    /// What a page that was drawn again has to have in common with this
+    /// ([`super::hold::Witness`]). Two things are left out, which decide
+    /// about no input: whether the history's last row goes on in the first
+    /// one (a page that folded the history at another width need not agree),
+    /// and how far outside of the screen a cursor was saved.
+    pub(super) fn on_page(&self) -> Self {
+        let mut s = self.within();
         s.joined = false;
         s.main[0].same = 0;
         s
+    }
+    pub(super) fn joined(&self) -> bool {
+        self.joined
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -268,13 +312,21 @@ impl State {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Unknown> {
-        let bytes = serde_json::to_vec(self).expect("a state is plain data");
-        if bytes.len() > STATE_MAX {
-            return Err(Unknown {
-                reason: Reason::TooLarge,
-            });
+        self.check_size()?;
+        Ok(serde_json::to_vec(self).expect("a state is plain data"))
+    }
+    pub(super) fn check_size(&self) -> Result<(), Unknown> {
+        struct Room(usize);
+        impl io::Write for Room {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.checked_sub(b.len()).ok_or(io::ErrorKind::Other)?;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
-        Ok(bytes)
+        serde_json::to_writer(Room(STATE_MAX), self).map_err(|_| TOO_LARGE)
     }
 
     /// Accept only what [`Self::encode`] can have written.
@@ -382,7 +434,7 @@ impl State {
                 reason: Reason::Unlisted,
             });
         }
-        if Self::of(&screen) != *self {
+        if Self::of(&screen).as_ref() != Ok(self) {
             return Err(Unknown {
                 reason: Reason::Damaged,
             });
@@ -393,9 +445,8 @@ impl State {
         let ok = |yes: bool| yes.then_some(());
         let (cols, rows) = (self.cols, self.rows);
         let (c, r) = (cols.try_into().ok()?, rows.try_into().ok()?);
-        ok(size(c, r) == (cols, rows, true))?;
-        ok(self.main.len() == rows && self.tail.len() <= STATE_MAX / 64)?;
-        ok((rows + self.tail.len()).checked_mul(cols)? <= 2 * super::CELLS_MAX)?;
+        ok(size(c, r) == (cols, rows) && cols * rows <= CELLS_MAX)?;
+        ok(self.main.len() == rows && fits(cols, rows, self.tail.len()))?;
         ok(self.alt.as_ref().is_none_or(|a| a.len() == rows))?;
         ok(self.alt.is_some() || !self.keep)?;
         let grid = |lines: &[Line]| {
@@ -405,7 +456,7 @@ impl State {
                 .collect::<Option<Vec<_>>>()
         };
         let at = |c: &Cursor| -> Option<Saved> {
-            ok(c.x < cols && c.y < rows)?;
+            ok(c.x < usize::from(u16::MAX) && c.y < usize::from(u16::MAX))?;
             Some(Saved {
                 x: c.x,
                 y: c.y,
@@ -435,6 +486,7 @@ impl State {
         }
         s.joined = self.joined;
         let cursor = at(&self.cursor)?;
+        ok(cursor.x < cols && cursor.y < rows)?;
         (s.cx, s.cy, s.pending, s.pen) = (cursor.x, cursor.y, cursor.pending, cursor.pen);
         ok(self.link.as_deref().is_none_or(is_link))?;
         s.link = self.link.as_deref().map(Arc::from);

@@ -244,15 +244,24 @@ pub(super) struct Screen {
     pub keep: bool,
     pub last: Option<char>,
     pub printed: u64,
+    /// The cell of the character printed last is on no screen any more. (A
+    /// cell can only go, and be moved: this holds until the next one.)
+    gone: bool,
     pub doubt: Doubt,
+    /// Cells written since the follower last asked.
+    pub work: u64,
 }
 
 impl Screen {
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::with(Grid::blank(cols, rows), cols, rows)
+    }
+    /// `grid` is blank.
+    fn with(grid: Grid, cols: usize, rows: usize) -> Self {
         Self {
             cols,
             rows,
-            grid: Grid::blank(cols, rows),
+            grid,
             under: None,
             joined: false,
             cx: 0,
@@ -278,8 +287,29 @@ impl Screen {
             keep: false,
             last: None,
             printed: 0,
+            gone: false,
             doubt: Doubt::default(),
+            work: 0,
         }
+    }
+    pub fn reset(&mut self) {
+        let work = self.work + self.cells();
+        // (In place: new rows take several times as long.)
+        let mut grid = std::mem::take(&mut self.grid);
+        grid.tail.clear();
+        for row in &mut grid.rows {
+            let mut cells = std::mem::take(&mut row.cells);
+            cells.fill(Cell::blank(Style::default()));
+            *row = Row {
+                cells,
+                ..Row::default()
+            };
+        }
+        *self = Self::with(grid, self.cols, self.rows);
+        self.work = work;
+    }
+    fn cells(&self) -> u64 {
+        (self.cols * self.rows) as u64
     }
     fn alt(&self) -> bool {
         self.under.is_some()
@@ -352,6 +382,7 @@ impl Screen {
         }
         // (Past the region's height it only pushes blank rows.)
         for _ in 0..n.min(bottom - top + 2) {
+            self.work += self.cols as u64;
             self.grid.rows[bottom].wrapped = 0;
             let mut row = std::mem::take(&mut self.grid.rows[top]);
             if top == 0 && !self.alt() {
@@ -372,6 +403,7 @@ impl Screen {
         }
         self.break_above(top);
         for _ in 0..n.min(bottom - top + 1) {
+            self.work += self.cols as u64;
             self.grid.rows[top..=bottom].rotate_right(1);
             self.grid.rows[top] = Row::blank(self.cols);
         }
@@ -485,6 +517,7 @@ impl Screen {
             return;
         }
         self.writes();
+        self.work += if self.insert { self.cols as u64 } else { 1 };
         let cols = self.cols;
         let mut goes_on = false;
         if self.pending {
@@ -533,6 +566,7 @@ impl Screen {
             cells[x + 2] = blank;
         }
         self.printed += 1;
+        self.gone = false;
         cells[x] = Cell {
             ch: text,
             w: w as u8,
@@ -610,8 +644,11 @@ impl Screen {
         });
         let cell = match near {
             Some((y, x)) => &mut self.grid.rows[y].cells[x],
+            None if self.gone => return,
             None => {
+                self.work += self.cells();
                 let Some((which, y, x)) = self.last_at() else {
+                    self.gone = true;
                     return;
                 };
                 let grid = match &mut self.under {
@@ -639,6 +676,7 @@ impl Screen {
     }
 
     fn erase(&mut self, y: usize, mut x0: usize, mut x1: usize) {
+        self.work += (x1 + 1).saturating_sub(x0) as u64;
         let cols = self.cols;
         let style = self.pen.style.erased();
         let row = &self.grid.rows[y];
@@ -670,7 +708,6 @@ impl Screen {
                 self.doubt.saved = self.doubt.cursor;
             }
             '8' => self.restore_saved(),
-            'c' => *self = Self::new(self.cols, self.rows),
             'D' => drop(self.index()),
             'E' => {
                 self.cx = 0;
@@ -695,6 +732,7 @@ impl Screen {
     }
     /// ESC # 8
     pub fn align(&mut self) {
+        self.work += self.cells();
         for y in 0..self.rows {
             self.grid.rows[y].cells.fill(Cell {
                 ch: 'E',
@@ -789,6 +827,7 @@ impl Screen {
             }
             'P' => {
                 self.writes();
+                self.work += cols as u64;
                 let blank = Cell::blank(self.pen.style.erased());
                 let cells = &mut self.grid.rows[self.cy].cells;
                 let start = character(cells, self.cx);
@@ -806,6 +845,7 @@ impl Screen {
             }
             '@' => {
                 self.writes();
+                self.work += cols as u64;
                 let blank = Cell::blank(self.pen.style.erased());
                 let row = &mut self.grid.rows[self.cy];
                 let start = character(&row.cells, self.cx);
@@ -971,6 +1011,7 @@ impl Screen {
     }
     fn set_alt(&mut self, on: bool, cursor: bool) {
         let (cols, rows) = (self.cols, self.rows);
+        self.work += self.cells();
         if on && !self.alt() {
             if cursor {
                 self.alt_saved = Some(self.save());
@@ -1098,7 +1139,7 @@ impl Screen {
             return;
         };
         self.grid.rows[y].images.push(Image {
-            id: p[0].parse().unwrap(),
+            id: p[0].parse::<f64>().unwrap() as u64, // (as JavaScript reads it)
             x,
             c,
             r,

@@ -1,6 +1,6 @@
 //! The cases `tests/terminal-state.test.js` made from the page's terminal
 //! (how to make them anew: there).
-use super::hold::{Held, Hold, Witness};
+use super::hold::{Held, Hold, Refusal, Witness, UNSENT_MAX};
 use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -74,15 +74,9 @@ impl Case {
         }
         f
     }
-    /// Go on from the record of some place in the middle. (A higher or wider
-    /// window later may tell a saved cursor that was outside: not tried.)
+    /// Go on from the record of some place in the middle.
     fn resumes_like(&self, end: &State) -> bool {
-        let from = self
-            .steps
-            .iter()
-            .rposition(|s| matches!(s, Step::Size(..)))
-            .map_or(0, |i| i + 1);
-        let half = from + (self.steps.len() - from) / 2;
+        let half = self.steps.len() / 2;
         let part = |steps: std::ops::Range<usize>, f: &mut Follower| {
             for step in &self.steps[steps] {
                 match step {
@@ -97,7 +91,8 @@ impl Case {
         let Ok((at, state)) = f.state() else {
             return false;
         };
-        // What is open there is read again.
+        // What is open there is read again. (Not with another size after it:
+        // the page takes that in the middle of the sequence.)
         let mut open = Vec::new();
         let mut n = 0;
         for step in &self.steps[..half] {
@@ -112,6 +107,10 @@ impl Case {
                     open.push(b);
                 }
             }
+        }
+        let sized = self.steps[half..].iter();
+        if !open.is_empty() && sized.take(2).any(|s| matches!(s, Step::Size(..))) {
+            return false;
         }
         let mut f = Follower::resume(&state, at).unwrap();
         f.feed(&open);
@@ -383,12 +382,71 @@ fn what_is_too_large_is_not_followed() {
     f.feed(format!("{E}[{}m", "1;".repeat(PARAMS_MAX)).as_bytes());
     assert_eq!(f.state(), too_large);
 
+    // A reset does not make a terminal known that is still too large.
+    let mut f = Follower::new(1000, 1000);
+    f.feed(b"\x1bcabc");
+    assert_eq!(f.state(), too_large);
+    f.resize(20, 6);
+    assert_eq!(f.state(), too_large);
+    f.feed(b"\x1bcabc");
+    assert_eq!(f.state().unwrap().1.size(), (20, 6));
+    f.resize(u16::MAX, u16::MAX);
+    f.resize(20, 6);
+    assert_eq!(f.state(), too_large);
+
+    // A few bytes that repeat a long link in the record of every cell.
+    let link = format!("{E}]8;;https://a.example/{}\x07", "a".repeat(2000));
+    let mut f = Follower::new(200, 50);
+    f.feed(link.as_bytes());
+    f.feed("\x1b[1mx\x1b[mx".repeat(5000).as_bytes());
+    assert_eq!(f.state(), too_large);
+
     // A sequence without an end: nothing is taken, the place stays.
     let mut f = Follower::new(80, 24);
     f.feed(b"abc\x1b]0;");
     f.feed(&vec![b'x'; 1 << 20]);
     assert_eq!(f.safe(), 3);
     assert!(f.text.len() <= STRING_MAX);
+}
+
+/// Output that asks for whole screens all the time is given up until a
+/// reset, and only for as long as it goes on.
+#[test]
+fn the_work_for_an_output_is_bounded() {
+    for costly in ["\x1b[999999999b", "\x1b[2J", "\x1bc", "\x1b[99S", "\x1b#8"] {
+        let mut f = Follower::new(1000, 250);
+        f.feed(b"x");
+        f.credit = WORK_SAVED / 64; // (all of it takes a minute without optimization)
+        let mut n = 0;
+        while f.away.is_none() {
+            f.feed(costly.as_bytes());
+            n += 1;
+            assert!(n < 1000, "{costly:?}");
+        }
+        let why = Reason::TooMuchWork;
+        assert_eq!(f.state(), Err(Unknown { reason: why }), "{costly:?}");
+        assert!(n > 2, "{costly:?}: {n}");
+        // It costs nothing any more, and counts the output as before.
+        f.feed(costly.repeat(1000).as_bytes());
+        assert_eq!(f.read(), 1 + (n + 1000) * costly.len() as u64);
+        f.feed(&vec![b' '; WORK_SAVED as usize / WORK_PER_BYTE as usize]);
+        f.feed(b"\x1bcnew");
+        let mut new = Follower::new(1000, 250);
+        new.feed(b"new");
+        assert_eq!(f.state().unwrap().1, new.state().unwrap().1);
+    }
+}
+
+/// A mark for a character that is gone is dropped, without a search for it
+/// each time.
+#[test]
+fn a_mark_without_its_character_is_cheap() {
+    let mut f = Follower::new(1000, 250);
+    f.feed(b"x\r\x1b[K");
+    let credit = f.credit;
+    f.feed("\u{301}".repeat(10_000).as_bytes());
+    assert!(f.credit >= credit);
+    assert!(f.state().is_ok());
 }
 
 #[test]
@@ -491,6 +549,21 @@ fn a_comparison_names_the_first_difference() {
             "{s:?}"
         );
     }
+    let kept = "\x1b[?47h\x1b]7373;bt;keep-screen\x07";
+    let what = |a: &State, b: &State| a.compare(b).unwrap_err().what;
+    assert_eq!(what(&state(kept), &state("\x1b[?47h")), "keep-screen");
+    // The same screen, after a row that goes on in it and after one that
+    // does not. A page may differ in that; it holds no input.
+    let end = "\x1b[?47h\x1b[?47l";
+    let long = state(&format!("{}{end}", "x".repeat(20 * 7)));
+    let mut short = serde_json::to_value(&long).unwrap();
+    assert_eq!(short["joined"], true);
+    short["joined"] = false.into();
+    let short = State::decode(short.to_string().as_bytes()).unwrap();
+    assert_eq!(what(&long, &short), "history-joined");
+    assert_ne!(long.digest(), short.digest());
+    assert_eq!(Witness::of(0, &long), Witness::of(0, &short));
+
     let mut keys = serde_json::to_value(&base).unwrap();
     keys["keys"]["flags"] = 1.into();
     let keys: State = serde_json::from_value(keys).unwrap();
@@ -513,14 +586,22 @@ fn input_is_held_until_the_state_is_proven() {
     f.feed(b"abc");
     let (at, state) = f.state().unwrap();
     let ours = Witness::of(at, &state);
+    let held = |why| Err(Refusal::Held(why));
     let other = Witness { at: at + 1, ..ours };
 
     // The restore: proven at once, or held.
     let mut h = Hold::new(Reason::OutputGap);
-    assert_eq!(h.input(b"x"), Err(Held::Unknown(Reason::OutputGap)));
-    assert!(!h.known(ours, other, || true));
+    assert_eq!(h.input(b"x"), held(Held::Unknown(Reason::OutputGap)));
+    let before = h.case();
+    assert!(!h.known(before, ours, other, || true));
     assert_eq!(h.why(), Some(Held::Mismatch));
-    assert!(h.known(ours, ours, || true));
+    assert!(
+        !h.known(before, ours, ours, || true),
+        "that was for another hold"
+    );
+    let now = h.case();
+    assert!(h.known(now, ours, ours, || true));
+    assert!(!h.known(now, ours, ours, || true));
     assert_eq!(h.input(b"x"), Ok(()));
     assert_eq!(h.input(b"y"), Ok(()));
     assert_eq!(h.take(|| true), [b"x", b"y"]);
@@ -530,12 +611,30 @@ fn input_is_held_until_the_state_is_proven() {
     h.hold(Held::Unknown(Reason::OutputGap));
     assert!(h.take(|| true).is_empty());
 
+    // Input that the seat does not read is not kept without end.
+    let mut full = Hold::new(Reason::OutputGap);
+    assert!(full.known(full.case(), ours, ours, || true));
+    assert_eq!(full.input(&vec![0; UNSENT_MAX]), Ok(()));
+    assert_eq!(full.input(b"x"), Err(Refusal::Full));
+    full.take(|| true);
+    assert_eq!(full.input(b"x"), Ok(()));
+
+    // Another reason to hold ends a reset, and so does another seat's.
+    let mut other_seat = Hold::new(Reason::OutputGap);
+    let theirs = other_seat.reset(|| true).unwrap();
+    let t = h.reset(|| true).unwrap();
+    assert!(!h.confirm(theirs, ours, ours, || true));
+    assert_eq!(h.why(), Some(Held::Resetting));
+    h.hold(Held::Unknown(Reason::OutputGap));
+    assert!(!h.confirm(t, ours, ours, || true));
+    assert_eq!(h.why(), Some(Held::Unknown(Reason::OutputGap)));
+
     // A reset: one ticket, one confirmation.
     let first = h.reset(|| true).unwrap();
     let second = h.reset(|| true).unwrap();
     assert_eq!(h.why(), Some(Held::Resetting));
     assert!(
-        !h.known(ours, ours, || true),
+        !h.known(h.case(), ours, ours, || true),
         "only its ticket ends a reset"
     );
     assert!(!h.confirm(first, ours, ours, || true));
@@ -549,7 +648,7 @@ fn input_is_held_until_the_state_is_proven() {
     assert_eq!(h.why(), Some(Held::RestartNeeded));
     let t = h.reset(|| true).unwrap();
     h.failed(t);
-    assert_eq!(h.input(b"x"), Err(Held::RestartNeeded));
+    assert_eq!(h.input(b"x"), held(Held::RestartNeeded));
 
     // The seat is another's, or another one, at any of the three moments.
     assert_eq!(h.reset(|| false), None);
@@ -558,14 +657,14 @@ fn input_is_held_until_the_state_is_proven() {
     assert!(!h.confirm(t, ours, ours, || false));
     assert_eq!(h.why(), Some(Held::Refused));
     assert!(
-        !h.known(ours, ours, || true),
+        !h.known(h.case(), ours, ours, || true),
         "a known state does not settle that"
     );
     let t = h.reset(|| true).unwrap();
     assert!(h.confirm(t, ours, ours, || true));
     h.input(b"x").unwrap();
     assert!(h.take(|| false).is_empty());
-    assert_eq!(h.input(b"x"), Err(Held::Refused));
+    assert_eq!(h.input(b"x"), held(Held::Refused));
     assert_eq!(Held::Unknown(Reason::ImageSize).id(), "image-size");
 }
 
@@ -663,6 +762,32 @@ fn speed_and_size() {
             }
             let rate = n as f64 / t.elapsed().as_secs_f64() / 1e6;
             println!("{name}, {cols}x{rows}: {rate:.0} MB/s");
+        }
+    }
+    // What the output can cost at the worst: from the start, and later on.
+    for costly in [
+        "\x1b[999999999b",
+        "\x1b[2J",
+        "\x1bc",
+        "\x1b[99S",
+        "\n",
+        "\x1b[@",
+    ] {
+        for (cols, rows) in [(200, 50), (1000, 250)] {
+            let s = costly.repeat((1 << 20) / costly.len());
+            let mut f = Follower::new(cols, rows);
+            f.feed(b"x");
+            let mut took = [0; 3].map(|_| {
+                let t = std::time::Instant::now();
+                f.feed(s.as_bytes());
+                t.elapsed().as_millis()
+            });
+            took[1] = took[1].max(took[2]);
+            let given_up = f.away.is_some();
+            println!(
+                "{costly:?} at {cols}x{rows}: first MiB {} ms, then {} ms, given up {given_up}",
+                took[0], took[1]
+            );
         }
     }
     for (cols, rows) in [(80, 24), (200, 50)] {
