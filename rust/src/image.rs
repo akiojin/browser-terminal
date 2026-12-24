@@ -120,11 +120,12 @@ pub(crate) struct Cut {
 impl Images {
     /// Restarting a decoder here cannot reinterpret a partial OSC as
     /// text. This says nothing about terminal or UTF-8 decoder state.
+    /// (`lift_to` names other places too: inside a string that it passes on
+    /// in parts. Whoever begins there has to know that it is one.)
     pub(crate) fn boundary(&self) -> Option<u64> {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
     }
 
-    #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
     pub(crate) fn last_id(&self) -> u64 {
         self.last_id
     }
