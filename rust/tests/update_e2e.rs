@@ -1778,6 +1778,10 @@ fn start_candidate(world: &World, run_id: &str, sha256: &str) -> Child {
 /// [`start_candidate`], saying where what the candidate prints goes (the
 /// updater starts it with nowhere).
 fn start_candidate_with(world: &World, run_id: &str, sha256: &str, stderr: Stdio, predecessor: ProcessId) -> Child {
+    candidate(world, run_id, sha256, predecessor).stderr(stderr).spawn().unwrap()
+}
+
+fn candidate(world: &World, run_id: &str, sha256: &str, predecessor: ProcessId) -> Command {
     let order = Order {
         format: 1,
         run_id: run_id.to_string(),
@@ -1789,7 +1793,8 @@ fn start_candidate_with(world: &World, run_id: &str, sha256: &str, stderr: Stdio
         to_version: "0.5.1".into(),
     };
     trial::write_order(&world.install, &order).unwrap();
-    Command::new(layout::product_path(&world.install, Slot::B))
+    let mut command = Command::new(layout::product_path(&world.install, Slot::B));
+    command
         .arg("--trial")
         .arg(trial::order_path(&world.install))
         .arg("--config")
@@ -1797,22 +1802,31 @@ fn start_candidate_with(world: &World, run_id: &str, sha256: &str, stderr: Stdio
         .envs(world.env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::null());
+    command
+}
+
+/// What the predecessor does last: the permit for the candidate that
+/// answered `ready` to `/trial`.
+fn permit_candidate(world: &World, run_id: &str, sha256: &str, ready: &Value, predecessor: ProcessId) {
+    use browser_terminal::update::{now_ms, permit};
+    let now = now_ms();
+    permit::issue(&world.install, &permit::Permit {
+        format: permit::FORMAT, run_id: run_id.into(), candidate_slot: "b".into(), candidate_sha256: sha256.into(),
+        candidate: serde_json::from_value(ready["process"].clone()).unwrap(), predecessor_slot: "a".into(), predecessor,
+        issued_at_ms: now, expires_at_ms: now + 60_000, expected_selection: selection::read(&world.install).unwrap().encode(),
+    }).unwrap();
 }
 
 /// BT-002 FR-46/47. The test owns the data lock like a different install.
 /// The trial must still answer. Hold its predecessor alive until the test
 /// decides what the candidate will find between Ready and Commit.
 fn supervisor_trial(state_appeared: bool) {
-    use browser_terminal::update::{now_ms, permit};
     let world = World::new();
     let lock = fs::File::create(world.config_dir.join("bt-writer.lock")).unwrap();
     lock.try_lock().unwrap();
     let store = world.config_dir.join("sessions.json");
     fs::write(&store, b"would be quarantined").unwrap();
-    let before = selection::read(&world.install).unwrap();
     let binary = versioned("0.5.1");
     let sha = sha256_hex(&binary);
     let product = layout::product_path(&world.install, Slot::B);
@@ -1828,12 +1842,7 @@ fn supervisor_trial(state_appeared: bool) {
     if state_appeared {
         fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
     }
-    let now = now_ms();
-    permit::issue(&world.install, &permit::Permit {
-        format: permit::FORMAT, run_id: "writer-trial".into(), candidate_slot: "b".into(), candidate_sha256: sha,
-        candidate: serde_json::from_value(ready["process"].clone()).unwrap(), predecessor_slot: "a".into(), predecessor,
-        issued_at_ms: now, expires_at_ms: now + 60_000, expected_selection: before.encode(),
-    }).unwrap();
+    permit_candidate(&world, "writer-trial", &sha, &ready, predecessor);
     drop(stub.stdin.take());
     stub.wait().unwrap();
     wait_for("candidate to refuse or serve", Duration::from_secs(30), || {

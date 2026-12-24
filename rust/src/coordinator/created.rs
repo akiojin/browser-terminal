@@ -79,6 +79,12 @@ impl Core {
         self.persist(Some((id.to_owned(), done)))
     }
 
+    /// What became of the save that [`Core::save_opened`] asked for.
+    pub(super) fn opened_answer(&mut self, id: &str, saved: bool) {
+        self.asked_again.take_if(|asked| asked == id);
+        self.opened_saved(id, saved);
+    }
+
     pub(super) fn opened_saved(&mut self, id: &str, saved: bool) {
         self.unsaved.retain(|tab| tab != id);
         if !saved && self.sessions.iter().any(|s| s.id == id) {
@@ -94,11 +100,17 @@ impl Core {
     }
 
     /// The delayed save. Whoever waits for a tab of [`Core::unsaved`] was told
-    /// that the server goes on trying: that one's is asked about again.
+    /// that the server goes on trying: that one's is asked about again. (Once
+    /// at a time: a save that is asked about replaces no other that waits, and
+    /// a disk that hangs would collect them.)
     pub(super) fn save_again(&mut self) {
         match self.unsaved.first().cloned() {
-            Some(id) => drop(self.save_opened(&id)),
-            None => self.persist_now(),
+            Some(id) if self.asked_again.is_none() => {
+                if self.save_opened(&id) {
+                    self.asked_again = Some(id);
+                }
+            }
+            _ => self.persist_now(),
         }
     }
 
@@ -117,7 +129,11 @@ impl Core {
     /// The tab at `index` is about to go: whoever waits for it sees it first.
     pub(super) fn opened_goes(&mut self, index: usize) {
         let id = self.sessions[index].id.clone();
-        self.opened_saved(&id, false);
+        self.unsaved.retain(|tab| *tab != id);
+        if let Some(at) = self.waiting.iter().position(|w| w.info.id == id) {
+            let waiting = self.waiting.remove(at);
+            self.answer(waiting, false);
+        }
     }
 
     /// This host stops. (Its last save has them, and is not waited for here.)
