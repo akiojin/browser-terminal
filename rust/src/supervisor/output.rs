@@ -154,6 +154,8 @@ pub struct Output {
     writing: Option<u64>,
     /// Files whose part is gone.
     removed: VecDeque<u64>,
+    /// The same, but not to be touched while saving is paused.
+    spared: Vec<u64>,
     /// Files cannot be written for now.
     stalled: bool,
 }
@@ -195,6 +197,7 @@ impl Output {
             finished: false,
             writing: None,
             removed: VecDeque::new(),
+            spared: vec![],
             stalled: false,
         }
     }
@@ -210,7 +213,7 @@ impl Output {
                     at: self.end,
                     len: 0,
                     safe: None,
-                    body: Body::Memory(Arc::default()),
+                    body: Body::Memory(Arc::new(Vec::with_capacity(self.limits.part))),
                 });
             }
             let part = self.parts.back_mut().unwrap();
@@ -277,6 +280,9 @@ impl Output {
 
     pub fn keep(&mut self, keep: Keep) {
         self.keep = keep;
+        if keep != Keep::Paused {
+            self.removed.extend(self.spared.drain(..));
+        }
         self.fit();
         self.drop_given();
     }
@@ -289,13 +295,17 @@ impl Output {
             && self.unsaved(Part::in_memory) + self.limits.part > self.limits.memory
     }
 
-    /// The files are not written, or not fast enough. Until `retry`, or
-    /// until the one under way is there after all, memory has to do.
+    /// The files are not written, or not fast enough. Memory has to do
+    /// until `retry`: when the disk has answered, whatever it was doing.
     pub fn stall(&mut self) {
         self.stalled = true;
     }
     pub fn retry(&mut self) {
         self.stalled = false;
+    }
+    #[cfg(all(test, any(windows, target_os = "macos")))]
+    pub fn stalled(&self) -> bool {
+        self.stalled
     }
 
     /// The next thing to do with the files. A `Write` is answered by `wrote`.
@@ -323,10 +333,11 @@ impl Output {
     pub fn wrote(&mut self, at: u64, done: bool) {
         self.writing = None;
         self.stalled = !done;
-        // It may have been saved or given up meanwhile. What a failed
-        // attempt left behind is not needed either.
+        // It may have been saved or given up meanwhile, or files are not
+        // wanted any more. What a failed attempt left behind is not needed
+        // either.
         match self.parts.iter_mut().find(|p| p.at == at) {
-            Some(part) if done => part.body = Body::File(None),
+            Some(part) if done && self.keep == Keep::Disk => part.body = Body::File(None),
             _ => self.removed.push_back(at),
         }
     }
@@ -342,7 +353,7 @@ impl Output {
             None => {
                 self.give_up(i);
                 if self.keep == Keep::Paused {
-                    self.removed.pop_back();
+                    self.spared.extend(self.removed.pop_back());
                 }
             }
         }

@@ -798,3 +798,40 @@ fn random_failures_of_the_disk_are_all_accounted_for() {
         assert!(disk.files.is_empty());
     }
 }
+
+/// The audit of #381: the write that is under way when files are no longer
+/// wanted, and a wrong file that is found while they are not to be touched.
+#[test]
+fn a_change_of_persistence_catches_what_is_under_way() {
+    for keep in [Keep::Memory, Keep::Paused] {
+        let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+        let mut disk = Disk::new();
+        o.push(&text(0, 500));
+        let Some(Work::Write(at, bytes)) = o.work() else {
+            panic!("no write");
+        };
+        o.keep(keep);
+        disk.files.insert(at, bytes);
+        o.wrote(at, true);
+        disk.serve(&mut o);
+        assert!(disk.files.is_empty());
+        let mut host = Host::new();
+        while let Some(chunk) = disk.next(&mut o, CHUNK) {
+            host.save(&chunk);
+        }
+        assert!(host.history == text(0, 500) && o.lost() == 0);
+    }
+    let mut o = Output::new(BIRTH, AFTER, SMALL, Keep::Disk);
+    let mut disk = Disk::new();
+    for i in 0..20 {
+        o.push(&text(i * 100, 100));
+        disk.serve(&mut o);
+    }
+    o.keep(Keep::Paused);
+    o.fetched(500, None);
+    disk.serve(&mut o);
+    assert!(disk.files.contains_key(&500));
+    o.keep(Keep::Disk);
+    disk.serve(&mut o);
+    assert!(!disk.files.contains_key(&500));
+}

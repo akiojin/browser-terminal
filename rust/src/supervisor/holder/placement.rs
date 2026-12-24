@@ -420,6 +420,7 @@ mod tests {
     fn stop_resumes_after_every_interrupted_removal() {
         let mut failures = Vec::new();
         for step in [
+            "output",
             "secret",
             "generation",
             "startup",
@@ -490,6 +491,8 @@ mod tests {
             for name in ["secret", "generation", "startup"] {
                 fs::write(dir.join(name), []).unwrap();
             }
+            fs::create_dir(dir.join(super::super::files::DIR)).unwrap();
+            fs::write(dir.join(super::super::files::DIR).join("0"), b"unsaved").unwrap();
             let target = match step {
                 "binary" => exe,
                 "lease" => lease,

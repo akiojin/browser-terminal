@@ -51,41 +51,11 @@ fn follow(link: &mut transport::Link, peer: u32, gate: &Gate, kept: &Kept) -> io
     send(link, &attached)?;
     link.read_exact(&mut [0])?;
     while attached {
-        // The reader of the PTY must not wait for a disk.
         gate.current(&request.generation)?;
-        let deadline = Instant::now() + IDLE;
-        let mut output = kept.output.lock().unwrap();
-        let mut chunk;
-        loop {
-            chunk = None;
-            // Under the lock that a handoff takes: after it, nothing.
-            require(gate.attached(&request.generation)? == time, "stale writer")?;
-            match output.next(CHUNK) {
-                Next::Chunk(next) => chunk = Some(next),
-                Next::Fetch(at) => {
-                    // Slow, perhaps: nobody else has to wait for it.
-                    drop(output);
-                    let bytes = kept.files.read(at);
-                    output = kept.output.lock().unwrap();
-                    output.fetched(at, bytes);
-                    continue;
-                }
-                Next::Nothing => {}
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if chunk.is_some() || left.is_zero() || output.over() {
-                break;
-            }
-            output = kept.grown.wait_timeout(output, left).unwrap().0;
-        }
-        let message = Message {
-            payload: chunk.as_ref().map_or(0, |c| c.bytes.len() as u32),
-            notice: output.notice(),
-            over: output.over(),
-            chunk,
-        };
-        // The reader of the PTY needs it, and the host may be slow.
-        drop(output);
+        // Under the lock that a handoff takes: after it, nothing.
+        let message = kept.message(IDLE, || {
+            require(gate.attached(&request.generation)? == time, "stale writer")
+        })?;
         send(link, &message)?;
         if let Some(chunk) = &message.chunk {
             link.write_all(&chunk.bytes)?;
@@ -96,6 +66,52 @@ fn follow(link: &mut transport::Link, peer: u32, gate: &Gate, kept: &Kept) -> io
         }
     }
     Ok(())
+}
+
+impl Kept {
+    /// The next thing to say to the host, `within` a time: a chunk if there
+    /// is one. `owned` is asked with the output locked.
+    pub(super) fn message(
+        &self,
+        within: Duration,
+        owned: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Message> {
+        let deadline = Instant::now() + within;
+        let mut output = self.output.lock().unwrap();
+        let mut chunk;
+        loop {
+            chunk = None;
+            owned()?;
+            match output.next(CHUNK) {
+                Next::Chunk(next) => chunk = Some(next),
+                Next::Fetch(at) => {
+                    // Slow, perhaps: nobody else has to wait for it, the
+                    // reader of the PTY least of all.
+                    drop(output);
+                    let bytes = self.files.read(at);
+                    output = self.output.lock().unwrap();
+                    output.fetched(at, bytes);
+                    // One chunk can need many: the host must not take a
+                    // slow disk for a holder that is gone.
+                    if Instant::now() < deadline {
+                        continue;
+                    }
+                }
+                Next::Nothing => {}
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if chunk.is_some() || left.is_zero() || output.over() {
+                break;
+            }
+            output = self.grown.wait_timeout(output, left).unwrap().0;
+        }
+        Ok(Message {
+            payload: chunk.as_ref().map_or(0, |c| c.bytes.len() as u32),
+            notice: output.notice(),
+            over: output.over(),
+            chunk,
+        })
+    }
 }
 
 /// One host's hold on the output. After an error, open another one from the
