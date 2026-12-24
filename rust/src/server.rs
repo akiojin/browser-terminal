@@ -1805,10 +1805,11 @@ async fn at(deadline: Option<tokio::time::Instant>) {
 #[derive(Debug, PartialEq)]
 enum ClientFrame {
     Input(Vec<u8>),
-    Keyed { data: Vec<u8>, auto: bool, also: Vec<String>, keys: std::collections::HashMap<String, String>, assignments: Option<std::collections::HashMap<String, Value>>, cast_revisions: Option<std::collections::HashMap<String, String>> },
+    Keyed { data: Vec<u8>, auto: bool, asked: Option<i64>, also: Vec<String>, keys: std::collections::HashMap<String, String>, assignments: Option<std::collections::HashMap<String, Value>>, cast_revisions: Option<std::collections::HashMap<String, String>> },
     /// Input the page sent on its own — an answer to a query of the
     /// program, a focus report (`"auto": true`; BT-006 FR-11, item 21).
-    Answer(Vec<u8>),
+    /// An answer says what it answers (`"asked"`).
+    Answer { data: Vec<u8>, asked: Option<i64> },
     /// Input that goes to the connection's session and, the same bytes,
     /// to the other sessions it names (BT-006 FR-11, item 17).
     InputAlso { data: Vec<u8>, also: Vec<String> },
@@ -1851,15 +1852,16 @@ fn parse_text_frame(text: &str) -> ClientFrame {
                             }
                             let data = data.as_bytes().to_vec();
                             let auto = ctrl.get("auto").and_then(Value::as_bool) == Some(true);
+                            let asked = if auto { ctrl.get("asked").and_then(Value::as_i64) } else { None };
                             if ctrl.get("keys").is_some() || ctrl.get("assignments").is_some() || ctrl.get("cast_revisions").is_some() {
                                 let cast_revisions = ctrl.get("cast_revisions").map(|a| serde_json::from_value(a.clone()).unwrap_or_default());
                                 let assignments = ctrl.get("assignments").map(|a| serde_json::from_value(a.clone()).unwrap_or_default());
                                 let keys = ctrl.get("keys").and_then(Value::as_object).into_iter().flatten().filter_map(|(id, value)| Some((id.clone(), value.as_str()?.to_owned()))).collect();
                                 if auto { also.clear(); }
-                                ClientFrame::Keyed { data, auto, also, keys, assignments, cast_revisions }
+                                ClientFrame::Keyed { data, auto, asked, also, keys, assignments, cast_revisions }
                             } else if auto {
                                 // (Never to other sessions: nobody typed it.)
-                                ClientFrame::Answer(data)
+                                ClientFrame::Answer { data, asked }
                             } else if also.is_empty() {
                                 ClientFrame::Input(data)
                             } else {
@@ -2065,9 +2067,9 @@ async fn serve_socket(
                     Message::Text(text) => {
                         let mut input = match parse_text_frame(text.as_str()) {
                             ClientFrame::Input(data) => WsInput { data, ..Default::default() },
-                            ClientFrame::Answer(data) => WsInput { data, auto: true, ..Default::default() },
+                            ClientFrame::Answer { data, asked } => WsInput { data, auto: true, asked, ..Default::default() },
                             ClientFrame::InputAlso { data, also } => WsInput { data, also, ..Default::default() },
-                            ClientFrame::Keyed { data, auto, also, keys, assignments, cast_revisions } => WsInput { data, auto, also, keys, assignments, cast_revisions, lines: None },
+                            ClientFrame::Keyed { data, auto, asked, also, keys, assignments, cast_revisions } => WsInput { data, auto, asked, also, keys, assignments, cast_revisions, lines: None },
                             ClientFrame::Resize { cols, rows } => { coordinator.resize(attached.session.clone(), cols, rows); continue; }
                             ClientFrame::Ack(seq) => { unacked.ack(seq); continue; }
                             ClientFrame::Ignored => continue,
@@ -3451,9 +3453,13 @@ mod tests {
     #[test]
     fn a_frame_the_page_sent_on_its_own_is_read_as_an_answer() {
         // BT-006 FR-11, item 21.
-        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"\u001b[?1;2c","auto":true}"#), ClientFrame::Answer(data) if data == b"\x1b[?1;2c"));
+        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"\u001b[?1;2c","auto":true}"#), ClientFrame::Answer { data, asked: None } if data == b"\x1b[?1;2c"));
+        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"x","auto":true,"asked":-7}"#), ClientFrame::Answer { asked: Some(-7), .. }));
+        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"x","auto":true,"asked":"7"}"#), ClientFrame::Answer { asked: None, .. }));
+        // (What is typed answers nothing, whatever the frame says.)
+        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"x","asked":7}"#), ClientFrame::Input(_)));
         // Never to other sessions, whatever the frame names.
-        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"x","auto":true,"also":["abc"]}"#), ClientFrame::Answer(_)));
+        assert!(matches!(parse_text_frame(r#"{"type":"input","data":"x","auto":true,"also":["abc"]}"#), ClientFrame::Answer { .. }));
         // Anything else is input, as it was.
         for frame in [r#"{"type":"input","data":"x"}"#, r#"{"type":"input","data":"x","auto":false}"#, r#"{"type":"input","data":"x","auto":"yes"}"#, "x"] {
             assert!(matches!(parse_text_frame(frame), ClientFrame::Input(data) if data == b"x"), "{frame}");

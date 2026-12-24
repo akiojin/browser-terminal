@@ -180,6 +180,7 @@ impl Core {
         session.title.clear();
         session.bells = BellTracker::default();
         session.commands.shell_restarted();
+        session.shell_starts();
         session.images.restart();
         session.sized(INITIAL_COLS, INITIAL_ROWS);
         let suffix = restore_suffix(&session.scrollback);

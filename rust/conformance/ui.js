@@ -1468,7 +1468,7 @@ const UI_CHECKS = [
             let m = null;
             try { m = JSON.parse(data); } catch (_) {}
             if (m && m.type === 'input' && m.auto && !/^\x1b\[[IO]$/.test(m.data)) {
-              window.answers.push(m.data);
+              window.answers.push([m.data, m.asked]);
               if (window.unsent) return; // (what the page is given to read by itself: not the shell's)
             }
             return send.call(this, data);
@@ -1496,43 +1496,49 @@ const UI_CHECKS = [
 
         // The page by itself: a replay with questions in it, one that comes
         // while it is read, and one that is whole only after it.
-        const read = (said) => p.evaluate(async ({ replay, old, starting, live }) => {
+        const read = (said) => p.evaluate(async ({ replay, escapes, starting, live }) => {
           while (replayJob || outChunks.length) await new Promise((r) => setTimeout(r, 10));
           window.answers.length = 0;
           window.unsent = true;
           const ask = 'x'.repeat(REPLAY_SLICE) + '\r\n'; // (more than one slice before the end)
-          replayRestored = false; replayStarting = starting; awaitingReplay = true;
-          takeOutput(ask + replay, old === null ? undefined : ask.length + old);
+          replayRestored = false; replayStarting = starting; replayEscapes = escapes === null ? NaN : escapes; awaitingReplay = true;
+          takeOutput(ask + replay);
           for (const text of live) takeOutput(text);
           while (replayJob || outChunks.length) await new Promise((r) => setTimeout(r, 10));
           window.unsent = false;
-          return window.answers.map((a) => a.replace(/\d+;\d+R$/, 'R'));
-        }, { old: null, starting: false, live: [], ...said });
+          return window.answers.map(([a, asked]) => [a.replace(/\d+;\d+R$/, 'R'), asked === undefined ? null : asked]);
+        }, { escapes: 100, starting: false, live: [], ...said });
         const Q = '\x1b[6n', DA = '\x1b[c';
         const POS = '\x1b[R', IS = await p.evaluate(() => { let is; const t = new TermCore(2, 2); t.onResponse = (r) => { is = r; }; t.feed('\x1b[c'); return is; });
-        assertEq(await read({ replay: `a${Q}b${DA}` }), [], 'a history nobody says more about');
-        assertEq(await read({ replay: `a${Q}b`, starting: true }), [], 'nor from a server that does not say, at a start');
-        assertEq(await read({ replay: `${Q}${DA}`, old: Q.length }), [IS], 'only what no page has had');
-        assertEq(await read({ replay: `${Q}after`, old: 0 }), [], 'something was printed since: nobody waits');
-        assertEq(await read({ replay: `${Q}after`, old: 0, starting: true }), [POS], 'a shell that is just starting waits still');
-        assertEq(await read({ replay: `${Q}b`, live: [DA] }), [IS], 'asked while the replay is read');
-        assertEq(await read({ replay: `${DA}b\x1b[`, live: ['6', 'n'] }), [POS], 'split across the end of the replay');
-        assertEq(await read({ replay: `b\x1b[`, old: 0, live: ['6nx'] }), [POS], 'the same, in what no page has had');
+        assertEq(await read({ replay: `a${Q}b${DA}c` }), [], 'something was printed since: nobody waits');
+        assertEq(await read({ replay: `a${Q}b\x1b[m${DA}${Q}` }), [[IS, 99], [POS, 100]], 'nothing was printed since: who asked may wait still');
+        assertEq(await read({ replay: `${Q}after`, starting: true }), [[POS, 100]], 'a shell that is just starting may wait, too');
+        assertEq(await read({ replay: `${Q}${DA}`, escapes: null, starting: true, live: [Q] }), [[POS, null]], 'a server that does not count: only what comes now');
+        assertEq(await read({ replay: `${Q}b\x1b[1m`, live: ['x', DA] }), [[IS, 101]], 'asked while the replay is read');
+        assertEq(await read({ replay: `${DA}b\x1b[`, live: ['6', 'n'] }), [[POS, 100]], 'split across the end of the replay');
+        assertEq(await read({ replay: 'b\x1b]11;?', live: ['\x1b', '\\'] }).then((l) => l.map((a) => a[1])), [101], 'the same, a string ended by two characters');
 
         if (POSIX) { // (A Windows console answers what is asked itself: none of it comes here.)
           p = await open(id);
           const ask = (tag, before = '') => `bash -c '${before}printf "\\033[6n"; read -rsd R x; echo ${tag}; read -t 1 -rsn 1 x && echo ${tag}-twice'`;
           await p.click('#termwrap');
           // Two pages show the tab: one answer.
+          for (const each of pages) await each.evaluate(() => { window.answers.length = 0; });
           await typeRaw(p, ask('two'));
           await line(p, 'two');
           await sleep(1500);
           assert(!(await allLines(p)).includes('two-twice'), 'the program got one answer');
+          assertEq((await Promise.all(pages.map(answers))).map((a) => a.length), [1, 1], 'both pages answered');
           for (const other of pages.splice(0)) await other.close();
-          // Opened again and again: nothing is typed into the shell.
-          for (let i = 0; i < 3; i++) {
+          // Opened again and again: nothing is typed into the shell (which
+          // would show it at its prompt).
+          let before = null;
+          for (let i = 0; i < 4; i++) {
             p = await open(id);
-            assertEq(await answers(p), [], 'answers to the history');
+            await sleep(400);
+            const now = (await allLines(p)).filter(Boolean);
+            if (before) assertEq(now, before, 'what the tab shows when it is opened again');
+            before = now;
             await p.close();
           }
           pages.length = 0;
@@ -1546,7 +1552,32 @@ const UI_CHECKS = [
           await sleep(3500);
           p = await open(id);
           await line(p, 'waited');
-          assertEq((await answers(p)).length, 1, 'one answer to what was waiting');
+          await sleep(1200);
+          assert(!(await allLines(p)).includes('waited-twice'), 'one answer to what was waiting');
+          // The page is left while it reads a long replay, and comes back:
+          // nobody has answered yet.
+          await p.click('#termwrap');
+          await typeRaw(p, ask('left', 'seq 1 60000; sleep 2; '));
+          await line(p, '60000');
+          const other = (await wsOpen(s, {}));
+          await other.waitFor((c) => c.hello());
+          const second = other.hello().id;
+          await p.evaluate((to) => switchToSession(to), second);
+          await attached(p, second);
+          await sleep(3500);
+          const halfway = await p.evaluate(async ([to, back]) => {
+            window.answers.length = 0;
+            switchToSession(to);
+            while (!(replayJob && sessionId === to)) await new Promise((r) => setTimeout(r, 0));
+            switchToSession(back);
+            return window.answers.length;
+          }, [id, second]);
+          assertEq(halfway, 0, 'the replay was not read to its end');
+          await attached(p, second);
+          await p.evaluate((to) => switchToSession(to), id);
+          await line(p, 'left');
+          other.close();
+          await sleep(1200);
           // A restored tab: its history asked, and nobody waits.
           await sleep(1200);
           await p.close();
@@ -1554,11 +1585,11 @@ const UI_CHECKS = [
           await stopServer(s, { keep: true });
           s = await startServer({ dir: s.dir, port: s.port });
           p = await open(id);
-          assert((await allLines(p)).includes('waited'), 'the history is back');
+          assert((await allLines(p)).includes('left'), 'the history is back');
           await p.click('#termwrap');
           await typeRaw(p, 'echo clean-again');
           await line(p, 'clean-again');
-          assertEq(await answers(p), [], 'answers after the restart');
+          assert(!(await allLines(p)).some((l) => /\d;\d+R/.test(l)), 'no answer to the restored history');
         }
       } finally {
         await context.close().catch(() => {});
