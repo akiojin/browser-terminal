@@ -131,6 +131,10 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
         "first" => {
             read_until(&mut stream, &mut kept, "ready")?;
             host.resize(seat, 100, 30)?;
+            // The console of Windows takes the new size on a thread of its
+            // own, and then paints the whole screen again (BT-009 FR-9).
+            // What the program writes from here on comes only once.
+            read_until(&mut stream, &mut kept, "<sized>")?;
             host.input(seat, b"one\r")?;
             read_until(&mut stream, &mut kept, "<one>")?;
             save(&path, &kept)?;
@@ -185,7 +189,7 @@ fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<
         vec![
             "-c",
             if listen {
-                "stty -echo; echo ready; for i in 1 2 3; do read l; echo \"<$l>\"; done; sleep 600"
+                "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; sleep 600"
             } else {
                 "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done"
             },
@@ -203,7 +207,7 @@ fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<
             // Avoid pipeline formatting and cmdlet discovery in the relay's
             // intentionally minimal environment.
             if listen {
-                "[Console]::WriteLine('ready'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Threading.Thread]::Sleep(600000)"
+                "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Threading.Thread]::Sleep(600000)"
             } else {
                 "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }"
             },

@@ -461,6 +461,8 @@ fn the_output_waits_for_the_next_host_and_the_input_arrives() {
         let kept: serde_json::Value =
             serde_json::from_slice(&fs::read(area.0.join("kept.json")).unwrap()).unwrap();
         let bytes: Vec<u8> = serde_json::from_value(kept["history"].clone()).unwrap();
+        // Every place of the output once, whatever the bytes say.
+        assert_eq!(kept["point"]["out"], bytes.len());
         String::from_utf8(bytes).unwrap()
     };
     step("first");
@@ -468,9 +470,16 @@ fn the_output_waits_for_the_next_host_and_the_input_arrives() {
     step("gone");
     step("second");
     let text = history();
-    for word in ["ready", "<one>", "<two>", "<three>"] {
+    for word in ["<sized>", "<one>", "<two>", "<three>"] {
         assert_eq!(text.matches(word).count(), 1, "{word} in {text:?}");
     }
+    // Written before the resize. The console of Windows answers that with
+    // its whole screen, and this is on it (BT-009 FR-9).
+    let ready = text.matches("ready").count();
+    assert!(
+        (1..=if cfg!(windows) { 2 } else { 1 }).contains(&ready),
+        "{text:?}"
+    );
     step("stuck");
     assert!(!first.shell.is_running() && first.holder.is_running());
     step("last");
