@@ -1,21 +1,40 @@
 use super::*;
 use crate::update::process::ProcessId;
-use std::{cell::Cell, fs, path::PathBuf};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+};
 
 const SHORT: Duration = Duration::from_millis(120);
+/// (For seats that do end.)
+const LONG: Duration = Duration::from_secs(15);
 
-/// An area with seats whose holders are made up: the processes they are
-/// said to be are gone (or, for a holder that hangs, this one).
+type Processes = Arc<Mutex<HashMap<Uuid, Child>>>;
+/// End the made-up holder of this start. (Its last word is a writer's here:
+/// only a holder itself can say `reclaimed`.)
+fn end(area: &Path, holders: &Processes, birth: Uuid) {
+    let mut child = holders.lock().unwrap().remove(&birth).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    shutdown::gone(area, birth, "made up").unwrap();
+}
+
+/// An area with seats. A holder is a process that does nothing.
 struct Lab {
     area: PathBuf,
+    holders: Processes,
     seats: Vec<Held>,
     /// What happens between the question and the second look.
     meanwhile: Option<Box<dyn FnOnce(&mut Vec<Held>)>>,
     looks: usize,
     fails_at: usize,
     save: Save,
-    /// The seats that say they are done.
-    obey: fn(&Held) -> bool,
+    /// The seats that end when they are told that the save is over.
+    obey: fn(&Target) -> bool,
     calls: Vec<String>,
     release_fails: bool,
 }
@@ -27,7 +46,7 @@ impl Lab {
         let area = std::env::temp_dir().join(format!("bt-rollback-{}", Uuid::new_v4()));
         fs::create_dir_all(&area).unwrap();
         let mut lab = Lab {
-            area, seats: vec![], meanwhile: None, looks: 0, fails_at: 0, save: Save::Done, obey: |_| true, calls: vec![], release_fails: false,
+            area, holders: Processes::default(), seats: vec![], meanwhile: None, looks: 0, fails_at: 0, save: Save::Done, obey: |_| true, calls: vec![], release_fails: false,
         };
         for i in 0..n {
             let seat = lab.seat(&format!("{i:08x}"));
@@ -37,22 +56,28 @@ impl Lab {
     }
     fn seat(&self, id: &str) -> Held {
         fs::create_dir_all(state(&self.area).join(id)).unwrap();
-        // (A number no process has, and a time: gone.)
-        let holder = ProcessId { pid: u32::MAX - 1, created: 1 };
-        Held { target: Target { seat: id.into(), birth: Uuid::new_v4(), holder }, lock: None, name: Some("one".into()) }
+        let (program, args) = if cfg!(windows) { ("ping", vec!["-n", "120", "127.0.0.1"]) } else { ("sleep", vec!["120"]) };
+        let child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        let holder = ProcessId { pid: child.id(), created: crate::update::process::created_at(child.id()).unwrap() };
+        let birth = Uuid::new_v4();
+        self.holders.lock().unwrap().insert(birth, child);
+        Held { target: Target { seat: id.into(), birth, holder }, lock: None, name: Some("one".into()) }
     }
-    fn go(&mut self, answer: bool) -> Result<Ended, Refused> {
+    fn go(&mut self, answer: bool) -> Result<Vec<Word<Save>>, Refused> {
+        self.within(LONG, answer)
+    }
+    fn within(&mut self, limit: Duration, answer: bool) -> Result<Vec<Word<Save>>, Refused> {
         let area = self.area.clone();
         let asked = Cell::new(0);
         let want = self.seats.clone();
-        let result = make_way(&area, Uuid::new_v4(), self, SHORT, |shown| {
+        let result = make_way(&area, Uuid::new_v4(), self, limit, |shown| {
             asked.set(asked.get() + 1);
             assert_eq!(shown, want, "all of them are shown");
             answer
         });
         assert!(asked.get() <= 1);
         self.calls.insert(0, format!("asked {}", asked.get()));
-        result
+        result.map(|shutdowns| shutdowns.into_iter().map(|s| s.saved).collect())
     }
     /// Nothing was asked of any holder, and every seat is there.
     fn untouched(&self) -> bool {
@@ -63,6 +88,10 @@ impl Lab {
 }
 impl Drop for Lab {
     fn drop(&mut self) {
+        for child in self.holders.lock().unwrap().values_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = fs::remove_dir_all(&self.area);
     }
 }
@@ -85,17 +114,32 @@ impl Holders for Lab {
         let named = |s: &Held| asked.iter().any(|r| r.targets.contains(&s.target));
         assert!(seats.iter().all(named));
         self.calls.push(format!("save {}", seats.len()));
-        for seat in seats.iter().filter(|s| (self.obey)(s)) {
-            shutdown::gone(&self.area, seat.target.birth, "made up").unwrap();
+        // The holders, each with its watch.
+        for target in seats.iter().map(|s| s.target.clone()).filter(self.obey) {
+            let (area, holders) = (self.area.clone(), self.holders.clone());
+            std::thread::spawn(move || {
+                let mut watch = shutdown::Watch::new(&area, target.birth);
+                for _ in 0..400 {
+                    if let Ok(Some(reason)) = watch.poll() {
+                        assert_eq!(reason, shutdown::Reason::Saved);
+                        return end(&area, &holders, target.birth);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
         }
         self.save
     }
-    fn release(&mut self, seat: &Held) -> io::Result<()> {
-        self.calls.push(format!("release {}", seat.target.seat));
+    fn release(&mut self, ended: &Target) -> io::Result<()> {
+        self.calls.push(format!("release {}", ended.seat));
         if self.release_fails {
             return Err(io::Error::other("in use"));
         }
-        fs::remove_dir(state(&self.area).join(&seat.target.seat))
+        self.seats.retain(|s| s.target != *ended);
+        match fs::remove_dir(state(&self.area).join(&ended.seat)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -104,13 +148,13 @@ fn every_seat_ends_before_the_record_may_be_swapped() {
     for save in [Save::Done, Save::Failed] {
         let mut lab = Lab::new(2);
         lab.save = save;
-        assert_eq!(lab.go(true), Ok(Some(save)), "a failed save is told, not hidden");
+        assert_eq!(lab.go(true), Ok(vec![Word::Is(save)]), "a failed save is told, not hidden");
         assert_eq!(lab.calls, ["asked 1", "save 2", "release 00000000", "release 00000001"]);
         assert!(!state(&lab.area).exists(), "the other version would hold its restore back");
     }
     // Nothing held: still asked, for the other consequences.
     let mut lab = Lab::new(0);
-    assert_eq!((lab.go(true), lab.go(false)), (Ok(None), Err(Refused::Declined)));
+    assert_eq!((lab.go(true), lab.go(false)), (Ok(vec![]), Err(Refused::Declined)));
     assert_eq!(lab.calls, ["asked 1", "asked 1"]);
 }
 
@@ -152,7 +196,7 @@ fn seats_other_than_the_agreed_ones_do_not_end() {
         s[0].name = Some("two".into());
         s.reverse();
     }));
-    assert_eq!(lab.go(true), Ok(Some(Save::Done)));
+    assert!(lab.go(true).is_ok());
 }
 
 /// AC-15: what cannot be told is no zero.
@@ -175,43 +219,71 @@ fn seats_that_cannot_be_told_are_not_ended_and_not_passed_over() {
     // …or that lost a seat that nobody lists any more.
     let mut lab = Lab::new(2);
     let lost = lab.seats.remove(1);
-    let earlier = shutdown::accept(&lab.area, Uuid::new_v4(), vec![lost.target.clone()]).unwrap();
+    shutdown::accept(&lab.area, Uuid::new_v4(), vec![lost.target.clone()]).unwrap();
     assert!(matches!(lab.go(true), Err(Refused::Unknown(why)) if why.contains("00000001")));
     assert_eq!(lab.calls, ["asked 0"]);
     // Once it is confirmed it is in nobody's way.
-    shutdown::gone(&lab.area, lost.target.birth, "looked").unwrap();
-    fs::remove_dir(state(&lab.area).join("00000001")).unwrap();
-    assert_eq!(lab.go(true), Ok(Some(Save::Done)));
-    assert_eq!(shutdown::requests(&lab.area).unwrap(), shutdown::Requests::default(), "{earlier:?}");
+    end(&lab.area, &lab.holders, lost.target.birth);
+    assert!(lab.go(true).is_ok());
+    assert_eq!(shutdown::requests(&lab.area).unwrap(), shutdown::Requests::default());
+}
+
+fn left(result: Result<Vec<Word<Save>>, Refused>) -> (Vec<(String, &'static str)>, Vec<Word<Save>>) {
+    match result {
+        Err(Refused::Left { seats, shutdowns }) => (seats, shutdowns.into_iter().map(|s| s.saved).collect()),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
 fn a_seat_that_is_left_keeps_the_record_as_it_is() {
     let mut lab = Lab::new(3);
-    lab.seats[2].target.holder = ProcessId::current();
-    lab.obey = |s| s.target.seat == "00000000";
+    let mut lost = lab.holders.lock().unwrap().remove(&lab.seats[1].target.birth).unwrap();
+    lost.kill().unwrap();
+    lost.wait().unwrap();
+    lab.obey = |t| t.seat == "00000000";
     lab.save = Save::Failed;
-    let left = vec![
+    let open = vec![
         ("00000001".to_owned(), "its holder is gone without a word: its shell may be running"),
         ("00000002".to_owned(), "its holder has not answered"),
     ];
-    assert_eq!(lab.go(true), Err(Refused::Left { seats: left, saved: Save::Failed }));
+    assert_eq!(left(lab.within(Duration::from_secs(1), true)), (open.clone(), vec![Word::Is(Save::Failed)]));
     assert_eq!(lab.calls, ["asked 1", "save 3", "release 00000000"]);
     assert_eq!(shutdown::requests(&lab.area).unwrap().readable.len(), 1, "the request stands: they go on ending");
     assert!(super::super::check(&lab.area).is_err());
-    // Asked again once their holders have done it: the rest of the way.
-    lab.seats.remove(0);
-    lab.seats.remove(1);
+}
+
+/// Whatever stopped it, the next attempt gets there: what ended in between
+/// is taken away then, and what became of the first is still told.
+#[test]
+fn an_attempt_that_was_cut_off_is_gone_on_with() {
+    // The seats took longer than they were waited for.
+    let mut lab = Lab::new(2);
+    lab.obey = |_| false;
+    lab.save = Save::Failed;
+    assert_eq!(left(lab.within(SHORT, true)).0.len(), 2);
+    let ended = lab.seats.remove(0);
+    end(&lab.area, &lab.holders, ended.target.birth);
     lab.obey = |_| true;
-    assert!(matches!(lab.go(true), Err(Refused::Unknown(why)) if why.contains("00000002")), "not while one is out of sight");
+    (lab.save, lab.calls) = (Save::Done, vec![]);
+    let now = lab.go(true).unwrap();
+    assert!(now.contains(&Word::Is(Save::Failed)), "{now:?}");
+    assert!(lab.calls.contains(&"release 00000000".to_owned()) && !state(&lab.area).exists());
+    // What they left could not be taken away.
+    let mut lab = Lab::new(1);
+    lab.release_fails = true;
+    assert!(matches!(lab.go(true), Err(Refused::Remains { why, shutdowns }) if why == "in use" && shutdowns.len() == 1));
+    assert_eq!(shutdown::requests(&lab.area).unwrap().readable.len(), 1, "the only word that it has ended");
+    lab.seats.clear();
+    assert!(matches!(lab.go(true), Err(Refused::Remains { .. })));
+    lab.release_fails = false;
+    assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Done)]));
+    assert!(!state(&lab.area).exists());
 }
 
 /// All have ended, but the other version would never restore: not yet.
 #[test]
 fn what_is_left_of_the_seats_keeps_the_record_as_it_is_too() {
-    let mut lab = Lab::new(1);
-    lab.release_fails = true;
-    assert_eq!(lab.go(true), Err(Refused::Remains { why: "in use".into(), saved: Save::Done }));
     let mut lab = Lab::new(1);
     fs::write(state(&lab.area).join("mine.txt"), "x").unwrap();
     assert!(matches!(lab.go(true), Err(Refused::Remains { .. })));
