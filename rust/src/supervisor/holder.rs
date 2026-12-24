@@ -35,12 +35,18 @@ pub mod transport;
 use transport::Endpoint;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
+mod handoff;
+pub(super) use handoff::Ownership;
 mod placement;
 pub mod query;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
-pub use fixture::{answer_fixture, check_fixture_trial, observe_update, quit_update};
+pub use fixture::{
+    answer_fixture, check_fixture_trial, committed_update, fixture_target, observe_update,
+    quit_update, resume_update, surrender_update,
+};
 
-const PROTOCOL: u32 = 1;
+// v2 requires acknowledged detach and stable writer generations.
+const PROTOCOL: u32 = 2;
 const PROBE: &str = "--holder-capabilities";
 const RUN: &str = "--seat-holder";
 
@@ -114,6 +120,7 @@ impl Intent {
 enum Action {
     Start(SpawnSpec),
     Inspect,
+    Detach,
     Query { seat: String },
     Stop,
 }
@@ -143,7 +150,8 @@ pub struct Status {
 
 /// The borrow prevents any request after surrendering the data writer.
 pub struct Controller<'a> {
-    _writer: &'a Writer,
+    writer: &'a Writer,
+    epoch: Uuid,
     area: &'a Path,
     install: PathBuf,
 }
@@ -154,22 +162,27 @@ impl<'a> Controller<'a> {
             .get()
             .ok_or_else(|| io::Error::other("writer required"))?;
         let (root, _) = placement::confirmed()?;
+        let epoch = writer.ownership.lock().unwrap().current()?;
         Ok(Self {
-            _writer: writer,
+            writer,
+            epoch,
             area,
             install: root,
         })
     }
     pub fn start(&self, seat: &str, birth: Uuid, spec: SpawnSpec) -> io::Result<Status> {
+        let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         placement::launch(&self.install, &dir, self.area, seat, birth)?;
         self.request(&dir, &load(&dir.join("intent"))?, Action::Start(spec))
     }
     pub fn reconnect(&self, seat: &str) -> io::Result<Status> {
+        let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         self.request(&dir, &load(&dir.join("intent"))?, Action::Inspect)
     }
     pub fn stop(&self, seat: &str, birth: &str) -> io::Result<Status> {
+        let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         if let Some(done) = placement::resume(&self.install, self.area, seat, birth)? {
             return Ok(done);
@@ -220,9 +233,16 @@ impl<'a> Controller<'a> {
         };
         let generation = Generation {
             host: ProcessId::current(),
-            nonce: Uuid::new_v4().to_string(),
+            nonce: self.epoch.to_string(),
         };
-        save(&dir.join("generation"), &generation)?;
+        if matches!(action, Action::Detach) {
+            require(
+                load::<Generation>(&dir.join("generation"))? == generation,
+                "not the current owner",
+            )?;
+        } else {
+            save(&dir.join("generation"), &generation)?;
+        }
         let req = Request {
             generation,
             holder,
@@ -380,6 +400,11 @@ pub fn run() -> io::Result<()> {
                 request.generation == load(&dir.join("generation"))?,
                 "stale writer",
             )?;
+            if matches!(request.action, Action::Detach) {
+                // Fence delayed messages before acknowledging the handoff.
+                // The read-only query path intentionally accepts no owner.
+                save(&dir.join("generation"), &Option::<Generation>::None)?;
+            }
             let stop = matches!(request.action, Action::Stop);
             if let Action::Start(spec) = request.action {
                 require(

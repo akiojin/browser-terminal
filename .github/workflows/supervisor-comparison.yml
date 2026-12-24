@@ -50,7 +50,7 @@ jobs:
         working-directory: rust
         run: >-
           cargo test --locked --features supervisor-lab --test update_e2e
-          comparison::product_holder_survives_host_loss_and_two_committed_updates -- --exact --nocapture
+          comparison::product_holder_ -- --test-threads=1 --nocapture
       - name: Check counter framing
         working-directory: rust
         run: >-
@@ -71,7 +71,7 @@ jobs:
           cargo test --locked --features supervisor-lab --test update_e2e
           comparison:: -- --test-threads=1 --nocapture --skip comparison_close_one_seat_during_output
           --skip comparison_renderer_cuts
-          --skip comparison::product_holder_survives_host_loss_and_two_committed_updates
+          --skip comparison::product_holder_
           --skip comparison_route_ --skip comparison_interrupted_publication_host
 
   # Keep the new controls off the existing 14–16 minute critical path.

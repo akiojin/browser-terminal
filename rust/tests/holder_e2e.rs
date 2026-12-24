@@ -299,7 +299,7 @@ fn a_silent_peer_blocks_the_trial_until_its_deadline() {
     };
     let intent = json!({
         "area":area.0,"seat":id,"birth":status.birth,"host":me,"slot":"a",
-        "launcher":null,"digest":"0".repeat(64),"version":"0.5.1","protocol":1,"args":[]
+        "launcher":null,"digest":"0".repeat(64),"version":"0.5.1","protocol":2,"args":[]
     });
     fs::write(dir.join("intent"), intent.to_string()).unwrap();
     fs::write(
@@ -395,4 +395,52 @@ fn a_trial_can_query_during_an_active_writer_exchange() {
     result.unwrap();
     assert!(elapsed >= Duration::from_millis(300));
     area.call(id, "stop", &first.birth);
+}
+
+#[test]
+fn handoff_fences_old_operations_and_revokes_partial_acquisition() {
+    use serde_json::json;
+    let area = Area::new();
+    let a = "a1000001";
+    let b = "b2000002";
+    let one = area.call(a, "start", "");
+    let two = area.call(b, "start", "");
+    let targets = json!([query::target(a, &one), query::target(b, &two)]);
+    let inventory = area.0.join("targets.json");
+    fs::write(&inventory, targets.to_string()).unwrap();
+    let handoff = || area.invoke(Slot::A, a, "handoff", "");
+    let result = handoff();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let seats: Vec<Status> = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(seats.len(), 2);
+    assert_eq!((&seats[0].birth, seats[0].shell), (&one.birth, one.shell));
+    assert_eq!((&seats[1].birth, seats[1].shell), (&two.birth, two.shell));
+    let generation =
+        |id: &str| fs::read(area.0.join("pty-supervisor").join(id).join("generation")).unwrap();
+    let old = generation(a);
+    let mut bad = targets.clone();
+    bad[1]["record"]["version"] = json!(99);
+    fs::write(&inventory, bad.to_string()).unwrap();
+    assert!(!handoff().status.success());
+    assert_eq!(generation(a), old);
+    fs::write(&inventory, targets.to_string()).unwrap();
+    // A query never consumes exit events. The second holder will answer
+    // compatibility, but acquisition must fail once its shell has died.
+    assert!(two.shell.kill());
+    let refused = handoff();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("seat no longer alive"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(generation(a), b"null");
+    assert_eq!(generation(b), b"null");
+    assert!(one.shell.is_running() && one.holder.is_running());
+    area.call(a, "stop", &one.birth);
+    area.call(b, "stop", &two.birth);
 }
