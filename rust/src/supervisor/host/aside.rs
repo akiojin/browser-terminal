@@ -64,7 +64,7 @@ impl PtyBackend for TakenUp {
             };
             // Its shell was ended by a quit, and its holder cannot end the
             // rest: the user has not closed that tab (BT-005 FR-20).
-            if matches!(event, PtyEvent::Exited) && asked_to_end(&writer, birth) {
+            if matches!(event, PtyEvent::Exited) && writer.area().is_some_and(|area| shutdown::asked(area, birth)) {
                 return;
             }
             sink(event);
@@ -84,15 +84,6 @@ impl PtyBackend for TakenUp {
     fn pause_saving(&self) {
         self.host.pause_saving();
     }
-}
-
-/// (Where that cannot be read the tab stays.)
-fn asked_to_end(writer: &Writer, birth: Uuid) -> bool {
-    let Some(area) = writer.area() else { return false };
-    let asked = |found: shutdown::Requests| {
-        !found.unreadable.is_empty() || found.readable.iter().any(|r| r.target(birth).is_some())
-    };
-    shutdown::requests(area).map_or(true, asked)
 }
 
 /// The tabs, taken up.

@@ -573,6 +573,8 @@ fn a_final_save_that_fails_is_said_at_the_next_start() {
     fs::remove_dir_all(&new).unwrap();
     let heard = product.next_start();
     assert!(heard.contains("the tabs were not saved"), "{heard}");
+    // (Whichever way the holder was told to end, it has said how much it had.)
+    assert!(tabs.iter().all(|tab| heard.contains(&not_saved(tab))), "{heard}");
     product.finish();
 }
 
@@ -1051,7 +1053,9 @@ fn a_hold_and_a_stop_leave_the_terminals_alone() {
 fn stays(product: &Product, tab: &Tab) -> ProcessId {
     product.type_line(
         &tab.id,
-        "perl -MPOSIX -e 'POSIX::setsid(); $SIG{HUP}=\"IGNORE\"; $|=1; print \"child-$$-\"; sleep 300' &",
+        // (Only one that leads no group can get a session of its own. What
+        // had started it goes, so that nothing in the tab's own holds it.)
+        "perl -MPOSIX -e '$p=getppid; if (fork) { select undef,undef,undef,.1 while getppid==$p; exit } POSIX::setsid()>0 or die; $SIG{HUP}=\"IGNORE\"; $|=1; print \"child-$$-\"; sleep 300' &",
     );
     let mut pid = 0;
     product.wait("the program did not start", RECLAIM, || {

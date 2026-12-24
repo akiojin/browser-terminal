@@ -30,6 +30,9 @@ pub(super) struct Quit {
     requests: Vec<Request>,
     /// Output is to be on disk at all.
     persist: bool,
+    /// The starts that tabs had when it began: also one that is closed before
+    /// the save has its output in that.
+    tabs: BTreeSet<Uuid>,
     /// What went wrong, for the record.
     notes: Vec<String>,
 }
@@ -38,7 +41,7 @@ impl Quit {
     /// No program is started from now on: one that is there has a holder that
     /// can be named. Without a request the seats are ended directly, by the
     /// one who asked.
-    pub(super) fn begin(controller: &Controller, area: &Path, persist: bool) -> Self {
+    pub(super) fn begin(controller: &Controller, area: &Path, persist: bool, tabs: BTreeSet<Uuid>) -> Self {
         let mut notes = vec![];
         let accepted = controller.held().and_then(|held| {
             for seat in held.unknown {
@@ -54,6 +57,7 @@ impl Quit {
         Self {
             requests,
             persist,
+            tabs,
             notes,
         }
     }
@@ -63,6 +67,7 @@ impl Quit {
         Self {
             requests: vec![],
             persist: true,
+            tabs: BTreeSet::new(),
             notes: vec![format!("{NOT_ACCEPTED}: {why}")],
         }
     }
@@ -76,8 +81,9 @@ impl Quit {
     }
 
     pub(super) fn saved(&mut self, area: &Path, save: Save, of: &BTreeSet<Uuid>) {
+        let of = &self.tabs | of;
         for request in &self.requests {
-            if let Err(e) = shutdown::saved(area, request, save, of) {
+            if let Err(e) = shutdown::saved(area, request, save, &of) {
                 self.notes.push(format!(
                     "quit: the outcome of the save is not on record: {e}"
                 ));

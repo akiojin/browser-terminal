@@ -91,7 +91,7 @@ pub struct Request {
     pub targets: Vec<Target>,
 }
 impl Request {
-    pub fn target(&self, birth: Uuid) -> Option<&Target> {
+    fn target(&self, birth: Uuid) -> Option<&Target> {
         self.targets.iter().find(|t| t.birth == birth)
     }
 }
@@ -489,6 +489,12 @@ impl Watch {
         }
         Ok(None)
     }
+}
+
+/// Whether a request names it. (Where that cannot be read: it may.)
+pub fn asked(area: &Path, birth: Uuid) -> bool {
+    let named = |found: Requests| !found.unreadable.is_empty() || found.readable.iter().any(|r| r.target(birth).is_some());
+    requests(area).map_or(true, named)
 }
 
 /// The last word of the holder of `birth`, which this process is, before it

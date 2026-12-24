@@ -346,6 +346,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // (Nothing was started yet.)
         check_left(&area).unwrap();
+        // What a quit has put beside the seats.
+        fs::create_dir(area.join(STATE).join(super::super::super::shutdown::DIR)).unwrap();
+        check_left(&area).unwrap();
         let intent = |protocol, boot| {
             let intent = Intent {
                 area: area.clone(),

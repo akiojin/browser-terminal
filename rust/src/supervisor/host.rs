@@ -345,7 +345,7 @@ impl PtyBackend for Backend {
         let begun = self.host().and_then(|host| {
             // (A start that is under way gets no program any more.)
             host.closing.store(true, Ordering::SeqCst);
-            Ok(quit::Quit::begin(&host.controller()?, area, persist))
+            Ok(quit::Quit::begin(&host.controller()?, area, persist, self.taken()))
         });
         *self.quit.lock().unwrap() = Some(begun.unwrap_or_else(quit::Quit::refused));
         true

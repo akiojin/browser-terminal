@@ -96,6 +96,7 @@ pub(super) fn say(gate: &Gate, birth: Uuid, status: Option<&Status>, word: Optio
     let until = Instant::now() + MORE;
     while word.is_some_and(|word| shutdown::reclaimed(&gate.intent.area, birth, word).is_err())
         && Instant::now() < until
+        && shutdown::asked(&gate.intent.area, birth)
     {
         thread::sleep(EVERY);
     }
