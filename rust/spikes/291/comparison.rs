@@ -1176,6 +1176,9 @@ mod picture_input;
 #[path = "confirm_test.rs"]
 mod confirm_test;
 
+#[path = "../../tests/support/query.rs"]
+mod query;
+
 // #330: the real entry and update pipeline drive the product controller.
 // The comparison plan itself must never supply a replacement PTY.
 #[test]
@@ -1208,6 +1211,8 @@ fn product_holder_survives_host_loss_and_two_committed_updates() {
         }
     }
     let _cleanup = Cleanup(&first);
+    let targets = json!([query::target("a1000001", &first)]);
+    fs::write(lab.dir.join("targets.json"), targets.to_string()).unwrap();
     let original = (&first.birth, first.holder, first.shell);
     let host = ProcessId {
         pid,
@@ -1221,6 +1226,21 @@ fn product_holder_survives_host_loss_and_two_committed_updates() {
     assert_eq!(original, (&previous.birth, previous.holder, previous.shell));
     assert!(previous.bytes > first.bytes);
 
+    // A candidate with an unreadable recovery version must never get
+    // Ready, even though the incumbent can still operate the same seat.
+    let mut incompatible = targets.clone();
+    incompatible[0]["record"]["version"] = json!(99);
+    fs::write(lab.dir.join("targets.json"), incompatible.to_string()).unwrap();
+    lab.world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = lab.world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("incompatible candidate refused", Duration::from_secs(60), || {
+        lab.world.trial_log().contains("unknown recovery version")
+            && lab.world.who() == Some((OLD.to_string(), last_pid))
+    });
+    assert_eq!(lab.world.selection(), (Slot::A, None));
+    assert!(first.holder.is_running() && first.shell.is_running());
+    fs::write(lab.dir.join("targets.json"), targets.to_string()).unwrap();
     for (version, slot) in [("0.5.1", Slot::B), ("0.5.2", Slot::C)] {
         lab.world.releases.publish(version, Wrong::Nothing);
         let (code, answer) = lab.world.apply();

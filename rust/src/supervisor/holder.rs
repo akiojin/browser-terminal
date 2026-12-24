@@ -36,8 +36,9 @@ use transport::Endpoint;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
 mod placement;
+pub mod query;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
-pub use fixture::{answer_fixture, observe_update, quit_update};
+pub use fixture::{answer_fixture, check_fixture_trial, observe_update, quit_update};
 
 const PROTOCOL: u32 = 1;
 const PROBE: &str = "--holder-capabilities";
@@ -113,6 +114,7 @@ impl Intent {
 enum Action {
     Start(SpawnSpec),
     Inspect,
+    Query { seat: String },
     Stop,
 }
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -196,6 +198,15 @@ impl<'a> Controller<'a> {
         Ok(done)
     }
     fn request(&self, dir: &Path, intent: &Intent, action: Action) -> io::Result<Status> {
+        self.request_with_ack(dir, intent, action, || Ok(()))
+    }
+    fn request_with_ack(
+        &self,
+        dir: &Path,
+        intent: &Intent,
+        action: Action,
+        before_ack: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Status> {
         intent.check(dir)?;
         let holder = identity(dir)?;
         let deadline = Instant::now() + spawn::RELAY_TIMEOUT;
@@ -223,6 +234,7 @@ impl<'a> Controller<'a> {
         };
         send(&mut link, &req)?;
         let status: Status = receive(&mut link)?;
+        before_ack()?;
         link.write_all(&[1])?;
         require(
             status.holder == holder && status.birth == req.birth,
@@ -337,7 +349,7 @@ pub fn run() -> io::Result<()> {
                 std::process::exit(1);
             }
         })?;
-    let mut seat = None;
+    let mut seat: Option<Seat> = None;
     let result = transport::serve(endpoint, |link, peer| {
         let mut finished = false;
         let mut exchange = || -> io::Result<()> {
@@ -350,9 +362,23 @@ pub fn run() -> io::Result<()> {
                     && request.holder == startup.process
                     && request.generation.host.pid == peer
                     && request.generation.host.is_running()
-                    && request.generation == load(&dir.join("generation"))?
                     && identity(&dir)? == startup.process,
                 "stale or unauthorized connection",
+            )?;
+            // A candidate proves its identity but never acquires a write
+            // generation. In particular do not poll Seat::report (it can
+            // consume the exit notification) or dispatch a writer action.
+            if let Action::Query { seat: id } = &request.action {
+                require(id == &intent.seat, "wrong seat")?;
+                let active = seat
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("no active PTY"))?;
+                query::reply(link, &request, active.bytes.load(Ordering::Relaxed))?;
+                return link.read_exact(&mut [0]);
+            }
+            require(
+                request.generation == load(&dir.join("generation"))?,
+                "stale writer",
             )?;
             let stop = matches!(request.action, Action::Stop);
             if let Action::Start(spec) = request.action {

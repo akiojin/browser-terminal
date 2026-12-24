@@ -291,7 +291,7 @@ impl Candidate {
         // Ready was a read-only snapshot. A different writer can have
         // activated retention since then. Do not commit an incompatible
         // candidate (FR-46/47), or acquire the data lock on trial.
-        if let Err(why) = crate::supervisor::check(data_dir) {
+        if let Err(why) = crate::supervisor::check_trial(data_dir) {
             return gave_up(why, true);
         }
 

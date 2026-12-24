@@ -54,6 +54,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+pub mod recovery_record;
+
 // Exercise recovery against the real format-3 index without enabling
 // retention or writing any recovery records in the shipping program.
 #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]

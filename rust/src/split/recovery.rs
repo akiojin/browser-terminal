@@ -4,17 +4,15 @@
 //! This does not attest process liveness, grant input or replace the
 //! terminal-state record. Only the lab and tests compile this module.
 
+pub use super::recovery_record::Seat;
+use super::recovery_record::{Record, MAX_RECORD};
 use super::{
     file_name, history_dir, index_path, load_index, open_history, sha256_hex, FORMAT, HEADER,
 };
 use crate::supervisor::replay::{Birth, Point, TAIL};
-use crate::update::process::ProcessId;
-use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-
-const MAX_RECORD: u64 = 16 * 1024;
 
 fn check(condition: bool) -> io::Result<()> {
     if condition {
@@ -29,34 +27,6 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "unverified PTY history; restore deferred",
     )
-}
-
-/// Independent evidence from the current owner. A seat may predate the
-/// current PTY: its converted byte zero need not be history byte zero.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Seat {
-    pub area: [u8; 16],
-    pub boot: [u8; 16],
-    pub holder: ProcessId,
-    pub id: String,
-    pub birth: Birth,
-    pub assignment: serde_json::Value,
-    pub launch_revision: Option<String>,
-    pub lock_revision: Option<String>,
-    pub history_start: u64,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    version: u8,
-    seat: Seat,
-    history_end: u64,
-    raw: u64,
-    out: u64,
-    last_id: u64,
-    tail_sha256: String,
 }
 
 impl Record {

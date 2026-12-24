@@ -56,8 +56,15 @@ pub fn serve(
     let listener = UnixListener::bind(path.join("socket"))?;
     for link in listener.incoming() {
         let mut link = link?;
-        link.set_read_timeout(Some(Duration::from_secs(3)))?;
-        link.set_write_timeout(Some(Duration::from_secs(3)))?;
+        // A candidate can exit immediately after connecting. A closed
+        // peer must not end the listener or its retained PTY.
+        if link.set_read_timeout(Some(Duration::from_secs(3))).is_err()
+            || link
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .is_err()
+        {
+            continue;
+        }
         if let Ok(pid) = peer(&link) {
             if session(&mut link, pid) {
                 return Ok(());

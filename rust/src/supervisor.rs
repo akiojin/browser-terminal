@@ -40,6 +40,15 @@ pub fn check(dir: &Path) -> Result<(), String> {
     ))
 }
 
+/// Ready and Commit must both reject unknown state in the real store.
+/// Only disposable trials supply a separate, explicit inventory for now.
+pub fn check_trial(area: &Path) -> Result<(), String> {
+    check(area)?;
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    holder::check_fixture_trial(area)?;
+    Ok(())
+}
+
 /// A final, read-only restore result for this serving (BT-003 FR-10/86).
 /// Even an empty list can mean a hold: the store may be unavailable or
 /// omit seats. Discard the plan, including all history and lock material.
