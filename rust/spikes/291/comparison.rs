@@ -1278,6 +1278,95 @@ fn product_holder_survives_host_loss_and_two_committed_updates() {
     assert_eq!(fs::read_dir(lab.world.install.join("holders")).unwrap().count(), 0);
 }
 
+// The writer lock without the seats is a hold (BT-001 FR-17): the page and
+// its list answer, but there is no session, no update and no shell. Quit
+// must leave the seat to a later host. Returns once that process is gone.
+// `started`: the entry this test started, which it has to reap itself.
+fn assert_held_then_quit(lab: &Lab, started: Option<&mut Host>, version: &str, seat: &Status) {
+    let pid = lab.world.wait_serving(version);
+    let host = ProcessId {
+        pid,
+        created: browser_terminal::update::process::created_at(pid).unwrap(),
+    };
+    let reply = lab.world.post("/api/sessions", json!({}));
+    assert_eq!(
+        reply.status, 503,
+        "service opened without the seat: {:?}", lab.read("error.json")
+    );
+    assert_eq!(lab.world.post("/update/apply", json!({})).status, 503);
+    assert!(lab.read(&format!("seat-{pid}.json")).is_none());
+    assert!(lab.read("error.json").is_some());
+    assert_eq!(lab.world.shell_starts(), 0);
+    lab.world.pick("quit");
+    if let Some(started) = started {
+        assert_eq!(started.exit_code(Duration::from_secs(30)), Some(0), "{}", started.output());
+    }
+    wait_for("the held host to end", Duration::from_secs(30), || !host.is_running());
+    // A new process reads the picks from the start of the file.
+    fs::remove_file(lab.world.picks()).unwrap();
+    assert_eq!(lab.read("pty-supervisor/a1000001/generation"), Some(Value::Null));
+    assert!(seat.holder.is_running() && seat.shell.is_running());
+}
+
+// The refusal comes after the predecessor has left. The confirmed version
+// is started again by the candidate, as an ordinary start (BT-002 FR-31),
+// and has to reacquire the seat before it may serve (FR-47).
+#[test]
+fn product_holder_rollback_after_predecessor_exit_holds_until_reacquired() {
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let mut initial = lab.launch();
+    let pid = lab.world.wait_serving(OLD);
+    let first: Status =
+        serde_json::from_value(lab.read(&format!("seat-{pid}.json")).unwrap()).unwrap();
+    let _cleanup = Cleanup(&first);
+    let targets = json!([query::target("a1000001", &first)]);
+    let path = lab.dir.join("targets.json");
+    fs::write(&path, targets.to_string()).unwrap();
+    lab.world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = lab.world.apply();
+    assert_eq!(code, 202, "{answer}");
+    // The candidate has passed its first check. It looks again only once
+    // the predecessor is gone, right before Commit.
+    wait_for("candidate on trial", Duration::from_secs(60), || {
+        lab.world.trial_log().contains("on trial as")
+    });
+    let mut incompatible = targets.clone();
+    incompatible[0]["record"]["version"] = json!(99);
+    fs::write(&path, incompatible.to_string()).unwrap();
+    assert_eq!(initial.exit_code(Duration::from_secs(60)), Some(0));
+    wait_for("the confirmed version to come back", Duration::from_secs(60), || {
+        lab.world.trial_log().contains("the confirmed version answers again")
+    });
+    assert!(lab.world.trial_log().contains("changed inventory"), "{}", lab.world.trial_log());
+    assert_eq!(lab.world.selection(), (Slot::A, None), "unsafe Commit");
+    assert_held_then_quit(&lab, None, OLD, &first);
+
+    fs::write(&path, targets.to_string()).unwrap();
+    let _recovered = lab.launch();
+    let next = lab.world.wait_serving(OLD);
+    let same_seat = || {
+        let seat: Status =
+            serde_json::from_value(lab.read(&format!("seat-{next}.json")).unwrap()).unwrap();
+        assert_eq!((&first.birth, first.shell, first.holder),
+                   (&seat.birth, seat.shell, seat.holder));
+        assert_eq!(lab.read("pty-supervisor/a1000001/generation").unwrap()["host"]["pid"], next);
+    };
+    same_seat();
+    // The tray's Stop and Start keep the owner; that is not a takeover.
+    lab.world.pick("stop");
+    lab.world.wait_nobody_answers();
+    fs::remove_file(lab.dir.join(format!("seat-{next}.json"))).unwrap();
+    lab.world.pick("start");
+    assert_eq!(lab.world.wait_serving(OLD), next);
+    same_seat();
+    assert_eq!(lab.world.post("/api/sessions", json!({})).status, 200);
+    lab.world.pick("quit");
+    wait_for("recovered seat to stop", Duration::from_secs(30), || {
+        !first.holder.is_running() && !first.shell.is_running()
+    });
+}
+
 // A successful read-only trial is not authority to adopt a different
 // inventory. Commit stands even when the new host cannot serve.
 #[test]
@@ -1318,6 +1407,14 @@ fn product_holder_changed_after_commit_keeps_service_closed() {
     assert_eq!(lab.world.selection(), (Slot::B, Some(Slot::A)));
     assert!(first.holder.is_running() && first.shell.is_running());
     assert_eq!(lab.world.shell_starts(), 0);
+    // Nor does an ordinary restart of the committed version open service
+    // while the seat cannot be verified.
+    let mut incompatible = targets.clone();
+    incompatible[0]["record"]["version"] = json!(99);
+    fs::write(&path, incompatible.to_string()).unwrap();
+    let mut held = lab.launch();
+    assert_held_then_quit(&lab, Some(&mut held), "0.5.1", &first);
+    assert_eq!(lab.world.selection(), (Slot::B, Some(Slot::A)));
     fs::write(path, targets.to_string()).unwrap();
     let _recovered = lab.launch();
     let next = lab.world.wait_serving("0.5.1");

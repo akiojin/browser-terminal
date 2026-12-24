@@ -628,8 +628,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // show the hold, without ever giving a restore plan to the coordinator.
     let pending = Arc::new(supervisor::RestoreHold::default());
     let deferred = if on_trial { None } else { supervisor::check(&area).err() };
+    // An ordinary start comes here after a failed takeover too: a restart
+    // after the commit, or the confirmed version brought back once its
+    // predecessor was gone. We own the lock but not the seats: hold
+    // (BT-001 FR-17, BT-002 FR-47).
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-    if !on_trial && deferred.is_none() { comparison::owned(&area); }
+    let deferred = deferred.or_else(|| if on_trial { None } else { comparison::owned(&area).err() });
     let store_file = store::store_path(&area);
     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
     if let Some(why) = deferred {
@@ -784,7 +788,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     if deferred.is_none() {
                         let adopted = supervisor::holder::committed_update()
                             .unwrap_or_else(|e| fail_on_trial(e, "holder takeover failed; restore deferred"));
-                        if !adopted { comparison::owned(&data_dir); }
+                        if !adopted {
+                            comparison::owned(&data_dir)
+                                .unwrap_or_else(|e| fail_on_trial(e, "holder takeover failed; restore deferred"));
+                        }
                     }
                     // The predecessor is gone: what it saved last is what
                     // is restored. Exactly once.

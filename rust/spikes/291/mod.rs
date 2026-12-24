@@ -564,17 +564,19 @@ fn observe(dir: &Path, i: usize, plan: &Plan, hello: Hello) -> io::Result<()> {
 }
 
 // The lab is a separate workload, never a proxy for a user's sessions.
-// Called exclusively with the writer lock, never by a trial.
-pub fn owned(area: &Path) {
+// Called exclusively with the writer lock, never by a trial. Err: the
+// product's seats were not acquired, and the caller must not open service.
+// A failure of the comparison workload itself stays with its own driver.
+pub fn owned(area: &Path) -> Result<(), String> {
     let Some(run) = LOGIN
         .get()
         .copied()
         .or_else(|| env::var(RUN).ok().and_then(|v| Uuid::parse_str(&v).ok()))
     else {
-        return;
+        return Ok(());
     };
     if ACTIVE.get().is_some() {
-        return;
+        return Ok(());
     }
     let dir = area.join(run.to_string());
     // No diagnostics on disk until the disposable fixture is known.
@@ -590,12 +592,15 @@ pub fn owned(area: &Path) {
             .is_some_and(|name| name.to_string_lossy().starts_with("bt 更新 e2e-"))
     {
         eprintln!("comparison: expected disposable test directory");
-        return;
+        return Ok(());
+    }
+    if dir.join("product-holder").is_file() {
+        return browser_terminal::supervisor::holder::observe_update(&dir).map_err(|e| {
+            let _ = record(&dir.join("error.json"), &e.to_string());
+            format!("restore deferred: holder takeover failed: {e}")
+        });
     }
     let result = (|| -> io::Result<()> {
-        if dir.join("product-holder").is_file() {
-            return browser_terminal::supervisor::holder::observe_update(&dir);
-        }
         let plan = Plan::load(&dir)?;
         supervise(&dir, &plan)?;
         browser_terminal::supervisor::save_probe::arm(&dir);
@@ -607,6 +612,7 @@ pub fn owned(area: &Path) {
         let _ = record(&dir.join("error.json"), &e.to_string());
         let _ = fs::write(dir.join("abort"), []);
     }
+    Ok(())
 }
 
 pub fn quit() {

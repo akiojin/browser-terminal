@@ -174,6 +174,12 @@ fn adopt(writer: &Writer, targets: &[query::Target]) -> io::Result<()> {
 pub fn observe_update(dir: &Path) -> io::Result<()> {
     let writer = UPDATE_WRITER.get_or_init(Writer::default);
     writer.acquire(dir).map_err(io::Error::other)?;
+    if OWNER_TARGETS.get().is_some() {
+        // The tray's Stop and Start: the same process still owns the seat.
+        let status = Controller::new(writer)?.reconnect(SEAT)?;
+        require(!status.exited, "seat no longer alive")?;
+        return record_owner(dir, &status);
+    }
     let targets = if dir.join(super::super::STATE).try_exists()? || TRIAL_TARGETS.get().is_some() {
         let targets = fixture_inventory(dir)?;
         if let Some((area, trial)) = TRIAL_TARGETS.get() {
