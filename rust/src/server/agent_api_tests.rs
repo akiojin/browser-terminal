@@ -256,3 +256,30 @@ async fn history_and_past_preview_keep_their_ui_wire_format() {
     assert!(ok((status, body))["lines"].as_array().unwrap().contains(&json!("last")));
     assert_eq!(s.get(&format!("/api{tab}/history.txt")).await.0, 404);
 }
+
+/// Issue #292: a body that names nothing the route edits — empty, or with a
+/// misspelt field — changes nothing. The page's own route keeps its rename.
+#[tokio::test]
+async fn an_api_edit_that_names_no_field_leaves_the_session_as_it_was() {
+    let s = test_server(true, true).await;
+    let made = ok(s.post("/api/sessions", r#"{"subtitle":"line A"}"#).await);
+    let tab = format!("/api/sessions/{}", made["id"].as_str().unwrap());
+    ok(s.request("PATCH", &tab, AUTH, r#"{"name":"build"}"#).await);
+    let before = ok(s.get("/api/sessions").await);
+    assert_eq!(before[0]["user_name"], "build");
+    for body in ["{}", r#"{"nmae":"x"}"#, r#"{"Name":"x","sub_title":null}"#, "[]", "null", "", "{"] {
+        assert_eq!(s.status("PATCH", &tab, AUTH, body).await, 400, "{body:?}");
+        assert_eq!(ok(s.get("/api/sessions").await), before, "{body:?}");
+    }
+    // One field it knows is enough, and what is left out stays.
+    let edited = ok(s.request("PATCH", &tab, AUTH, r#"{"pinned":true,"nmae":"x"}"#).await);
+    assert_eq!((&edited["pinned"], &edited["user_name"], &edited["subtitle"]), (&json!(true), &json!("build"), &json!("line A")));
+    let edited = ok(s.request("PATCH", &tab, AUTH, r#"{"subtitle":null}"#).await);
+    assert_eq!((&edited["user_name"], &edited["subtitle"]), (&json!("build"), &Value::Null));
+    // The name is cleared by saying so.
+    assert_eq!(ok(s.request("PATCH", &tab, AUTH, r#"{"name":null}"#).await)["user_name"], Value::Null);
+    // The page's route: an empty body is the rename to no name, as before.
+    ok(s.request("PATCH", &tab, AUTH, r#"{"name":"again"}"#).await);
+    let page = tab.strip_prefix("/api").unwrap();
+    assert_eq!(ok(s.request("PATCH", page, AUTH, "{}").await)["user_name"], Value::Null);
+}

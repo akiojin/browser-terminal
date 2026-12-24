@@ -1,9 +1,11 @@
 # BT-006 設定と互換
 
-- 版: 28
+- 版: 29
 - 状態: 確定
-- 版 28 の出典: Issue #365（FR-31 の起動の印 `run` と、保持した席の `kept` の形を定めた。
+- 版 29 の出典: Issue #365（FR-31 の起動の印 `run` と、保持した席の `kept` の形を定めた。
   2026-12-24 15:58 のオーナー委任による）。
+- 版 28 の出典: Issue #292（`PATCH /api/sessions/:id` は、編集できる項目を 1 つも含まない本文を断る。
+  FR-11 項目 23）。
 - 版 27 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
   [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 版 26 の出典: [Issue #229 の設計合意](https://github.com/akiojin/browser-terminal/issues/229#issuecomment-7801438938)
@@ -466,7 +468,7 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
 | `DELETE /api/groups/:id` | 追加 | 空のグループを削除し、`{"ok":true}` を返す |
 | `POST /api/groups/:id/move` | 追加 | `before_group`（グループ id）または従来の `before`（タブ id）で移動し、移動後のセッション一覧を返す |
 | `POST /api/groups/:id/ungroup` | 追加 | 本文なし。席を閉じずに既定へ移して解体し、`{"ok":true}` を返す |
-| `PATCH /api/sessions/:id` | 追加 | `name`、`subtitle`、`pinned`、`color` を編集し、更新後の `SessionInfo` を返す |
+| `PATCH /api/sessions/:id` | 追加 | `name`、`subtitle`、`pinned`、`color` を編集し、更新後の `SessionInfo` を返す。どれも無い本文は下記のとおり 400 |
 | `POST /api/sessions/:id/move` | 追加 | `before` と `group` でタブを移動し、移動後のセッション一覧を返す |
 | `POST /api/sessions/:id/close` | 追加 | 下記の条件で 1 席を閉じ、`{"ok":true}` を返す |
 | `GET /api/past-sessions` | 追加 | `{retention_days, sessions}`。閉じた時刻の新しい順（BT-003 FR-30） |
@@ -503,6 +505,11 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
 項目 7・8・22 と BT-003 FR-83〜FR-84 を適用する。移動先の指定が古く、
 直前に置く相手が消えていれば 409。対象のタブやグループが無ければ 404。
 タブ移動の `group` を省けば配置に従い、`null` なら既定のグループを指す。
+`PATCH /api/sessions/:id` は、`name`・`subtitle`・`pinned`・`color` のどれも無い本文
+（`{}`、項目名の書き間違いだけの本文）を 400 とし、何も変えない（版 28、#292）。
+項目 18 の「どちらも無い本文は名前の変更」は UI の `PATCH /sessions/:id` だけに残す。
+表示名を消すには `{"name": null}` を送る。知らない項目は、4 つのどれかと一緒に
+あるときは、これまでどおり読み飛ばす。
 API の操作を人によるタブの選択として記録しない。覚えているタブが閉じたときや
 別のグループへ移ったときは、そのグループの `last_active` を消す。
 
@@ -839,13 +846,13 @@ API の操作を人によるタブの選択として記録しない。覚えて�
   同じシェルの間は変わらない起動番号を混同しない。
   - FR-11 の互換条件に従い、古いページが無視できる追加とする。照合不能な旧版相手に
     同じ起動だと仮定して入力を自動再開しない。Node 版に保持側を要求しない。
-  - **起動の印**（版 28）：hello と `GET /sessions` の各要素（`GET /api/sessions` と作成の
+  - **起動の印**（版 29）：hello と `GET /sessions` の各要素（`GET /api/sessions` と作成の
     応答も同じ形）の最後に `run`（文字列）を持つ。シェルを起動するたびに変わり、同じ
     シェルの間は、本体が交代しても変わらない。PTY 起動番号から一方向に作った不透明な
     値とし、番号そのものは出さない（BT-011 FR-11）。起動番号はデータ領域をまたいでも
     重複しない乱数なので、印の一致はデータ領域の一致も示す。席 ID は `id`、割当番号は
     `assignment` で照合する。
-  - **保持した席**（版 28）：シェルが本体の終了後も続く席にだけ `kept: true` を付ける。
+  - **保持した席**（版 29）：シェルが本体の終了後も続く席にだけ `kept: true` を付ける。
     付いていない席は、本体とともにシェルが終わる席として扱う。ページの動作は
     BT-009 FR-50 に従う。保持を有効にしていない間は、どの席にも付かない。
 - FR-32（配送）: 本体が交代した場合、番号付きの接続は FR-26 の `stream.from=0`、
