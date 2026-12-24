@@ -14,6 +14,8 @@ const path = require("path");
 
 const TOKEN = "e2e-" + require("crypto").randomBytes(16).toString("hex");
 const AUTH = { Authorization: `Bearer ${TOKEN}` };
+// The name of that key on the keyboard of the machine the browser runs on (Issue #246).
+const ALT = process.platform === "darwin" ? "Option" : "Alt";
 let server, tmp, base, cfg, program;
 
 function freePort() {
@@ -109,7 +111,7 @@ test("the settings list the keys of the page; a key that is changed does it, and
   const info = await opened(page);
   await page.locator("#settings").click();
   expect(await page.locator("#keylist .keyrow").evaluateAll((rows) => rows.map((r) => r.querySelector(".keyname").textContent + " = " + r.querySelector(".keyset").textContent))).toEqual([
-    "New tab = Alt+Shift+T", "Previous tab = Alt+Shift+\u2190", "Next tab = Alt+Shift+\u2192", "Previous group = Alt+Shift+\u2191", "Next group = Alt+Shift+\u2193", "Show or hide the sidebar = Alt+Shift+B", "Find a tab = Alt+Shift+F", "The other pane (when split) = Alt+Shift+P",
+    `New tab = ${ALT}+Shift+T`, `Previous tab = ${ALT}+Shift+\u2190`, `Next tab = ${ALT}+Shift+\u2192`, `Previous group = ${ALT}+Shift+\u2191`, `Next group = ${ALT}+Shift+\u2193`, `Show or hide the sidebar = ${ALT}+Shift+B`, `Find a tab = ${ALT}+Shift+F`, `The other pane (when split) = ${ALT}+Shift+P`,
     "Search the output = Ctrl+Shift+F / Shift+Cmd+F", "Scroll up a page = Shift+PageUp", "Scroll down a page = Shift+PageDown", "Previous prompt = Ctrl+Shift+\u2191", "Next prompt = Ctrl+Shift+\u2193",
     "Copy the selection = Ctrl+Shift+C / Shift+Cmd+C", "Paste = Ctrl+Shift+V / Shift+Cmd+V",
   ]);
@@ -119,13 +121,16 @@ test("the settings list the keys of the page; a key that is changed does it, and
   await keyOf(page, "new").click();
   await expect(keyOf(page, "new")).toHaveText("Press keys\u2026");
   await page.keyboard.press("Control+Alt+N");
-  await expect(keyOf(page, "new")).toHaveText("Ctrl+Alt+N");
+  await expect(keyOf(page, "new")).toHaveText(`Ctrl+${ALT}+N`);
   await expect(keyOf(page, "new")).toBeFocused();
   await expect(resetOf(page, "new")).toBeEnabled();
   await expect(page.locator("#tabs .tab")).toHaveCount(1); // (the press was the answer, not the action)
-  await expect(page.locator("#new")).toHaveAttribute("title", "New session (Ctrl+Alt+N)");
+  await expect(page.locator("#new")).toHaveAttribute("title", `New session (Ctrl+${ALT}+N)`);
   await expect(page.locator("#new")).toHaveAttribute("aria-keyshortcuts", "Control+Alt+N");
   expect(await page.evaluate(() => localStorage.getItem("bt.keys"))).toBe('{"new":"Ctrl+Alt+N"}');
+  // Still said when the row of the tabs is painted again (#347).
+  await page.evaluate(() => paintView());
+  await expect(page.locator("#new")).toHaveAttribute("title", `New session (Ctrl+${ALT}+N)`);
   await toTerminal(page);
   // The old key is the program's: Alt+Shift+T is ESC T.
   await page.keyboard.press("Alt+Shift+T");
@@ -156,7 +161,7 @@ test("what may not be a key is refused and said; Esc leaves the key as it was", 
   await expect(page.locator("#tabsdlg")).toBeHidden(); // (the press did not open the list of the tabs)
   // Esc: no longer asked; the panel stays.
   await page.keyboard.press("Escape");
-  await expect(keyOf(page, "new")).toHaveText("Alt+Shift+T");
+  await expect(keyOf(page, "new")).toHaveText(`${ALT}+Shift+T`);
   await expect(err).toBeHidden();
   await expect(page.locator("#setpanel")).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem("bt.keys"))).toBeNull();
@@ -172,7 +177,7 @@ test("an action can be without a key; Reset and Reset all give the keys back; th
   // The search gets another key.
   await keyOf(page, "search").click();
   await page.keyboard.press("Control+Alt+S");
-  await expect(keyOf(page, "search")).toHaveText("Ctrl+Alt+S");
+  await expect(keyOf(page, "search")).toHaveText(`Ctrl+${ALT}+S`);
   await toTerminal(page);
   await page.keyboard.press("Alt+Shift+T");
   await expect.poll(() => got(info.id)).toContain("GOT<1b 54>");
@@ -189,10 +194,10 @@ test("an action can be without a key; Reset and Reset all give the keys back; th
   await page.waitForTimeout(1000);
   await page.locator("#settings").click();
   await expect(keyOf(page, "new")).toHaveText("None");
-  await expect(keyOf(page, "search")).toHaveText("Ctrl+Alt+S");
+  await expect(keyOf(page, "search")).toHaveText(`Ctrl+${ALT}+S`);
   // Reset one, then all.
   await resetOf(page, "new").click();
-  await expect(keyOf(page, "new")).toHaveText("Alt+Shift+T");
+  await expect(keyOf(page, "new")).toHaveText(`${ALT}+Shift+T`);
   await expect(resetOf(page, "new")).toBeDisabled();
   await page.locator("#keysreset").click();
   await expect(keyOf(page, "search")).toHaveText("Ctrl+Shift+F / Shift+Cmd+F");
@@ -211,7 +216,7 @@ test("keys that were exchanged are there after a reload; Find says its key; a ke
   expect(await page.evaluate(() => [keysOf(pageKeys, "new")[0], keysOf(pageKeys, "prev")[0]])).toEqual(["Alt+Shift+ArrowLeft", "Alt+Shift+T"]);
   // The button says the key that is set, to the eye and to who cannot see it — and none when there is none.
   await expect(page.locator("#find")).toHaveAttribute("aria-keyshortcuts", "Control+Alt+S");
-  await expect(page.locator("#find")).toHaveAttribute("title", /\(Ctrl\+Alt\+S\)$/);
+  await expect(page.locator("#find")).toHaveAttribute("title", new RegExp(`\\(Ctrl\\+${ALT}\\+S\\)$`));
   await page.evaluate(() => { const r = keySet(pageKeys, "search", ""); pageKeys = r.keys; paintKeyHints(); });
   expect(await page.locator("#find").getAttribute("aria-keyshortcuts")).toBeNull();
   // Ctrl+Alt+C scrolls up a page — with text selected as without, wherever the focus is.
