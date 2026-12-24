@@ -9,7 +9,7 @@ mod quit;
 pub use aside::{listed, Aside};
 pub use quit::look_back;
 
-use super::holder::{forget_visitors, handoff, left::Now, no_holder, Controller, Status, Typing};
+use super::holder::{forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
 use super::shutdown::{self, Save, RECLAIM_WAIT};
 use super::{enable::Rollout, identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
@@ -566,7 +566,7 @@ impl Seat {
             WITHOUT
         };
         *self.host.without.lock().unwrap() = bare.then(|| Instant::now() + wait);
-        let late = begun.as_ref().err().map(io::Error::to_string);
+        let late = begun.as_ref().err().map(silent);
         if let Some(why) = late.as_ref().filter(|_| bare) {
             let id = &self.id;
             crate::log_warn!("terminal {id}: nothing can keep it, so it ends with bt: {why}");

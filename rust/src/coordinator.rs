@@ -1140,6 +1140,21 @@ impl Session {
         self.alive && !self.stopped_by_product && self.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some())
     }
 
+    /// Its holder has not said yet that the shell runs, and something was typed
+    /// for it. An update does not end it (BT-001 FR-16): the shell may come at
+    /// any moment and take that, and nobody could tell how much of it was done.
+    fn waits_with_input(&self) -> bool {
+        self.alive
+            && !self.stopped_by_product
+            && self.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_none())
+            && self.owes_input()
+    }
+
+    /// Something was typed that no shell has got.
+    fn owes_input(&self) -> bool {
+        self.early.as_ref().is_none_or(|held| !held.is_empty())
+    }
+
     fn info(&self) -> SessionInfo {
         SessionInfo {
             id: self.id.clone(),
@@ -1576,7 +1591,7 @@ impl Core {
             // (A name that a person gave is not written down with saving off.)
             name: session.user_name.clone().filter(|_| self.cfg.store.is_some()).unwrap_or_else(|| session.name.clone()),
             unwritten: session.pty.as_ref().filter(|_| session.goes_on()).map(PtyWorker::unwritten),
-            early: session.stopped_by_product && session.early.as_ref().is_none_or(|held| !held.is_empty()),
+            early: session.waits_with_input() || session.stopped_by_product && session.owes_input(),
         };
         self.sessions.iter().map(tab).collect()
     }
@@ -1590,7 +1605,7 @@ impl Core {
 
     /// After Saved: once no shell is left, the waiting caller is answered.
     fn handover_shells_ended(&mut self) {
-        if self.guard.state() != GuardState::Saved || self.sessions.iter().any(|s| s.alive && !s.goes_on()) {
+        if self.guard.state() != GuardState::Saved || self.sessions.iter().any(|s| s.alive && !s.goes_on() && !s.waits_with_input()) {
             return;
         }
         if let Some(reply) = self.handover_reply.take() {
@@ -1680,7 +1695,8 @@ impl Core {
                         }
                     }
                     // (No later update waits for a shell that may never come.)
-                    if session.early.replace(Vec::new()).is_none_or(|held| !held.is_empty()) {
+                    if session.owes_input() {
+                        session.early = Some(Vec::new());
                         session.note(EARLY_LOST, cap);
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
@@ -2463,7 +2479,7 @@ impl Core {
             assignment: &session.binding.assignment,
             experiments: &self.experiments,
             keeps: self.backend.keeps(),
-            absence: self.absence.as_ref(),
+            absence: self.absence.as_ref().filter(|absence| absence.is_news()),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -2529,6 +2545,10 @@ impl Core {
             // tab is restored — here or by the next version — from exactly
             // that.
             return;
+        }
+        // Its shell is there: it has what was typed.
+        if session.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some()) {
+            session.early = Some(Vec::new());
         }
         // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.
@@ -2620,9 +2640,11 @@ impl Core {
         // The stream has ended: release the worker (and its thread) now
         // instead of holding it until the session is deleted.
         session.pty = None;
-        if kept.as_ref().is_none_or(|kept| kept.link.0.pid().is_some()) {
-            session.early = Some(Vec::new()); // (that one had it)
-        }
+        // It had what was typed; or it cannot be said whether it did.
+        session.early = match kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_none()) && session.owes_input() {
+            true => None,
+            false => Some(Vec::new()),
+        };
         // A shell that ends while a handover is under way was going to be
         // ended by it: its tab stays a tab, whoever was first.
         if session.stopped_by_product || !self.guard.accepts_work() {
@@ -2671,7 +2693,12 @@ impl Core {
     fn pty_not_kept(&mut self, id: &str) {
         let Some(index) = self.sessions.iter().position(|s| s.id == id && s.alive) else { return };
         if self.sessions[index].stopped_by_product || !self.guard.accepts_work() {
-            return self.pty_exited(id);
+            // (An update is under way. If it is not applied, the shell that
+            // comes then gets what was typed.)
+            let early = self.sessions[index].early.take();
+            self.pty_exited(id);
+            self.sessions[index].early = early;
+            return;
         }
         let cap = self.cfg.scrollback_cap;
         let session = &self.sessions[index];
@@ -3019,7 +3046,7 @@ impl Core {
     /// tabs first and then drops the sessions, so the ends of the shells
     /// it kills find no session.
     pub fn quiesce(&mut self) {
-        for session in self.sessions.iter_mut().filter(|s| !s.goes_on()) {
+        for session in self.sessions.iter_mut().filter(|s| !s.goes_on() && !s.waits_with_input()) {
             if let Some(pty) = session.pty.take().filter(|_| session.alive) {
                 session.stopped_by_product = true;
                 pty.kill();

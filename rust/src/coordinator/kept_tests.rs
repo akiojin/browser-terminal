@@ -1215,6 +1215,46 @@ fn the_time_without_a_bt_is_told_once() {
     }
 }
 
+/// The audit of #410: a tab whose holder was lost too has a new shell, so what
+/// ran in it has ended. The notice is no news for ever.
+#[test]
+fn a_tab_that_lost_its_holder_is_told_as_ended() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    writes(&mut rig, 0, b"a");
+    writes(&mut rig, 1, b"b");
+    save(&mut rig, &p);
+    *holder(&rig, 0).away.lock().unwrap() = Some(crate::pty::Away {
+        since: std::time::SystemTime::now(),
+        let_go: false,
+        over: false,
+    });
+    let lost = holder(&rig, 1);
+    let mut rig = after(&p, rig, |seat| match Arc::ptr_eq(&seat, &lost) {
+        true => LeftNow::Gone,
+        false => here(seat),
+    });
+    let told = |rig: &mut Rig| {
+        let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
+        let shown = client.drain();
+        let hello = shown.iter().find_map(|o| match o {
+            Outbound::Text(t) if t.contains(r#""type":"session""#) => serde_json::from_str::<Json>(t).ok(),
+            _ => None,
+        });
+        hello.unwrap()["absence"].clone()
+    };
+    let absence = told(&mut rig);
+    assert_eq!(absence["kept"].as_array().unwrap().len(), 1, "{absence}");
+    assert_eq!(absence["ended"].as_array().unwrap().len(), 1, "{absence}");
+    let lines = p.audit_lines();
+    let line = lines.iter().find(|l| l.contains("was not there")).unwrap();
+    assert!(line.contains(&format!("({}); ended meanwhile: ", ids[0])), "{line}");
+    assert!(line.contains(&format!("({})", ids[1])), "{line}");
+    rig.core.absence.as_mut().unwrap().to -= 24 * 60 * 60 * 1000;
+    assert!(told(&mut rig).is_null());
+}
+
 /// The audit of #408, A: the tab is open by the time it is known that nothing
 /// can keep its terminal. It gets its shell all the same.
 #[test]
@@ -1296,6 +1336,13 @@ fn what_a_started_shell_was_given_is_not_held() {
     let mut rig = started(&p);
     let id = rig.attach_new().session();
     rig.core.input(&id, b"secret\r".to_vec(), true);
+    assert_eq!(rig.core.sessions[0].early.as_deref(), Some(&b""[..]));
+    // Nor what came before, as soon as the shell says something.
+    holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+    rig.core.input(&id, b"secret\r".to_vec(), true);
+    assert_eq!(rig.core.sessions[0].early.as_deref(), Some(&b"secret\r"[..]));
+    holder(&rig, 0).starting.store(false, Ordering::Relaxed);
+    writes(&mut rig, 0, b"$ ");
     assert_eq!(rig.core.sessions[0].early.as_deref(), Some(&b""[..]));
 }
 
@@ -2026,18 +2073,25 @@ fn an_update_ends_a_kept_shell_that_is_only_starting() {
     assert!(rig.core.handed_tabs()[0].keeps_back(Instant::now()).is_none());
 }
 
-/// The audit of #410: what was typed into it is not left behind. The update
-/// is not applied, and the shell that comes then gets it.
+/// The audits of #410: what was typed into it is not left behind, and the shell
+/// is not ended that may still come and take it. Without an answer the update is
+/// not applied, and the shell that comes in its place gets it.
 #[test]
 fn an_update_does_not_leave_behind_what_was_typed_before_there_was_a_shell() {
     let much = vec![b'x'; EARLY_INPUT + 1];
-    for (typed, came, passed, shell) in [
-        (&b"one"[..], false, true, true),
-        (&much[..], false, false, true),
+    let one = &b"one"[..];
+    // What was typed, what is heard while the update is under way, whether a new
+    // shell can be started, and whether that gets it.
+    for (typed, heard, shell, passed) in [
+        (one, "not kept", true, true),
+        (one, "nothing", true, true),
+        (&much[..], "not kept", true, false),
+        // It is not certain that nothing was started.
+        (one, "not started", true, false),
+        // No later update waits for a shell that never comes.
+        (one, "not kept", false, false),
         // It has it.
-        (&b"one"[..], true, false, true),
-        // No shell comes, and no later update waits for one.
-        (&b"one"[..], false, false, false),
+        (one, "started", true, false),
     ] {
         let p = Persisted::new();
         let mut rig = started(&p);
@@ -2049,26 +2103,58 @@ fn an_update_does_not_leave_behind_what_was_typed_before_there_was_a_shell() {
             .handle(Command::UpdateProceed { token: None, reply });
         p.disk.flush();
         rig.pump();
-        holder(&rig, 0).starting.store(!came, Ordering::Relaxed);
-        rig.emit(0, PtyEvent::Exited);
         assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
-        let why = rig.core.handed_tabs()[0].keeps_back(Instant::now());
-        assert_eq!(why.is_none(), came, "{why:?}");
-        if shell {
-            holder(&rig, 0).clone().goes(&mut rig);
+        assert_eq!(rig.ops(0, 1), [PtyOp::Write(typed.to_vec())]);
+        let why = |rig: &Rig| rig.core.handed_tabs()[0].keeps_back(Instant::now());
+        assert!(why(&rig).unwrap().contains("before its shell had started"));
+        let gone = |rig: &mut Rig| {
+            if shell {
+                holder(rig, 0).clone().goes(rig);
+            }
+        };
+        match heard {
+            "started" => {
+                holder(&rig, 0).starting.store(false, Ordering::Relaxed);
+                assert!(why(&rig).is_none());
+                rig.core.update_resume();
+                assert_eq!(new_shells(&rig), 1);
+                assert_eq!(rig.ops(0, 1).len(), 1);
+                continue;
+            }
+            "nothing" => {
+                rig.core.update_resume();
+                gone(&mut rig);
+                *rig.backend.kept_in.lock().unwrap() = None;
+                rig.emit(0, PtyEvent::NotKept("it did not answer".into()));
+            }
+            heard => {
+                rig.emit(0, match heard {
+                    "not kept" => PtyEvent::NotKept("it did not answer".into()),
+                    _ => PtyEvent::NotStarted("it cannot be told".into()),
+                });
+                assert!(why(&rig).is_some());
+                gone(&mut rig);
+                rig.core.update_resume();
+            }
         }
-        rig.core.update_resume();
         if shell {
             let on = PtyOp::Write(b"on".to_vec());
             rig.core.input(&id, b"on".to_vec(), true);
-            let ops = match passed {
+            let mut ops = rig.ops(1, 1 + usize::from(passed));
+            ops.retain(|op| matches!(op, PtyOp::Write(_)));
+            let all = match passed {
                 true => vec![PtyOp::Write(typed.to_vec()), on],
                 false => vec![on],
             };
-            assert_eq!(rig.ops(1, ops.len()), ops);
+            let until = Instant::now() + Duration::from_secs(5);
+            while ops.len() < all.len() && Instant::now() < until {
+                ops = rig.ops(1, 1);
+                ops.retain(|op| matches!(op, PtyOp::Write(_)));
+            }
+            assert_eq!(ops, all, "{heard}");
         }
         let text = rig.core.sessions[0].transcript.text_since(0.0);
-        assert_eq!(text.contains("was not passed on"), !passed && !came);
-        assert!(rig.core.handed_tabs()[0].keeps_back(Instant::now()).is_none());
+        assert_eq!(text.contains("was not passed on"), !passed, "{heard}");
+        assert!(why(&rig).is_none());
     }
 }
