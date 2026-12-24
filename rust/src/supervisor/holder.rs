@@ -186,6 +186,10 @@ struct Request {
     protocol: u32,
     secret: String,
     action: Action,
+    /// Who asks is no bt that serves: it is not told of the time without one,
+    /// and that goes on.
+    #[serde(default)]
+    aside: bool,
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Status {
@@ -304,10 +308,10 @@ impl<'a> Controller<'a> {
             .and_then(|()| load::<Intent>(&dir.join("intent")))
             .and_then(|intent| {
                 require(open(), CLOSING)?;
-                Ok((
-                    self.reach(&dir, &intent, intent.endpoint()?, start)?,
-                    intent,
-                ))
+                let reached = self.reach(&dir, &intent, intent.endpoint()?, start)?;
+                // (That can have taken long.)
+                require(open(), CLOSING)?;
+                Ok((reached, intent))
             })
             .map_err(|e| self.not_launched(&dir, seat, &e))
             // (Then it gets no shell elsewhere either.)
@@ -536,6 +540,7 @@ impl<'a> Controller<'a> {
             protocol: PROTOCOL,
             secret: load(&dir.join("secret"))?,
             action,
+            aside: self.writer.aside.load(Ordering::Relaxed),
         };
         Ok((link, holder, req))
     }
@@ -764,13 +769,14 @@ impl Seat {
         action: Action,
         birth: &str,
         host: ProcessId,
+        aside: bool,
     ) -> io::Result<(Reply, Vec<u8>)> {
         let kept = self.kept.clone();
         let mut done = true;
         let mut witness = None;
         let mut payload = vec![];
         let mut why = None;
-        let asks = matches!(action, Action::Inspect);
+        let asks = matches!(action, Action::Inspect) && !aside;
         match action {
             Action::Start(..) | Action::Inspect | Action::Detach => {}
             Action::Query { .. } | Action::Follow(_) | Action::Type => {
@@ -1020,7 +1026,7 @@ pub fn run() -> io::Result<()> {
                 let done = seat
                     .as_mut()
                     .ok_or_else(|| io::Error::other("no active PTY"))?
-                    .act(request.action, &gate.intent.birth, request.generation.host)?;
+                    .act(request.action, &gate.intent.birth, request.generation.host, request.aside)?;
                 // (Where something of it still runs it is asked again.)
                 if stop && done.0.done {
                     // Nothing is left to be asked for after this: the process
@@ -1120,7 +1126,7 @@ mod tests {
     #[test]
     fn a_seat_whose_program_does_not_end_says_so() {
         let (dir, tx, mut seat) = stubborn();
-        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current(), false).unwrap();
         assert!(!reply.done && !reply.status.exited);
         let said = ended("a1000001", &reply).unwrap_err();
         assert!(said.to_string().ends_with(&format!("PID {}", std::process::id())), "{said}");
@@ -1129,9 +1135,9 @@ mod tests {
         assert_eq!(running, [ProcessId::current()]);
         tx.send(()).unwrap();
         // (Of a tab that is closed: End, and then Stop.)
-        let (reply, _) = seat.act(Action::End, "birth", ProcessId::current()).unwrap();
+        let (reply, _) = seat.act(Action::End, "birth", ProcessId::current(), false).unwrap();
         assert!(reply.done && reply.why.is_some());
-        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current(), false).unwrap();
         assert!(reply.done && reply.status.exited);
         let said = reply.why.as_deref().unwrap();
         assert!(said.starts_with("PID 8, 9 of another user"), "{said}");

@@ -117,6 +117,7 @@ pub struct Aside {
 impl Aside {
     /// `store`: where the tabs are, also if nothing is saved.
     pub fn new(writer: Arc<Writer>, store: PathBuf, cfg: CoreConfig) -> io::Result<Self> {
+        writer.aside.store(true, Ordering::Relaxed);
         let area = writer.area();
         let area = area.ok_or_else(|| io::Error::other("writer required"))?;
         let reading = store::read_store(&store);

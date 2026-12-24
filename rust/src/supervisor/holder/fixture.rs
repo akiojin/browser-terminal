@@ -557,6 +557,7 @@ fn exercise_handoff(writer: &Writer, targets: Vec<query::Target>) -> io::Result<
         protocol: PROTOCOL,
         secret: load(&dir.join("secret"))?,
         action: Action::Stop,
+        aside: false,
     };
     let mut stale = old
         .follow(id, None)?

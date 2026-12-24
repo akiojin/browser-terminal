@@ -138,6 +138,10 @@ pub struct Writer {
     held: OnceLock<(PathBuf, File)>,
     #[cfg(any(windows, target_os = "macos"))]
     ownership: std::sync::RwLock<holder::Ownership>,
+    /// This process looks after what is kept, and serves nobody: for the
+    /// terminals no bt is there (BT-005 FR-19).
+    #[cfg(any(windows, target_os = "macos"))]
+    aside: std::sync::atomic::AtomicBool,
 }
 
 impl Writer {

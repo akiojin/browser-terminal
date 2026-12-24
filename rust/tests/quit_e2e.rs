@@ -1241,6 +1241,85 @@ fn a_rollback_that_is_declined_ends_nothing() {
     product.finish();
 }
 
+/// The seconds that the next start says no bt was there, from the audit log.
+fn absences(product: &Product) -> Vec<i64> {
+    let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap_or_default();
+    let said = audit.split("bt was not there from ").skip(1);
+    let time = |at: &str| chrono::DateTime::parse_from_rfc3339(at).unwrap();
+    said.map(|said| {
+        let (from, rest) = said.split_once(" to ").unwrap();
+        (time(rest.split_once(';').unwrap().0) - time(from)).num_seconds()
+    })
+    .collect()
+}
+
+/// BT-005 FR-19: a rollback serves nobody, so for the terminals no bt was
+/// there, before it, meanwhile and after it.
+#[test]
+fn a_rollback_that_does_not_happen_is_no_bt_that_was_there() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    let new = product.dir.join("sessions.index.json.tmp");
+    for answer in ["no", "ROLLBACK"] {
+        let before = absences(&product).len();
+        thread::sleep(Duration::from_secs(1)); // (that is saved)
+        product.kill();
+        // (A holder can take two seconds to notice.)
+        thread::sleep(Duration::from_secs(8));
+        let _ = fs::remove_file(&new);
+        fs::create_dir_all(new.join("taken")).unwrap();
+        assert!(!rollback(&product, answer).0);
+        fs::remove_dir_all(&new).unwrap();
+        product.start("");
+        product.wait("the time is not told", RECLAIM, || absences(&product).len() > before);
+        let told = absences(&product);
+        assert!(told.len() == before + 1 && told[before] >= 6, "{answer}: {told:?}");
+    }
+    assert!(tab.runs());
+    product.finish();
+}
+
+/// BT-005 FR-19: where nothing could keep a new terminal the tab has a shell of
+/// bt's own. "Stop server" ends neither kind, and Quit both.
+#[cfg(unix)]
+#[test]
+fn shells_of_bts_own_go_on_while_the_server_is_stopped_and_end_with_the_quit() {
+    let mut product = Product::new("");
+    let kept = product.open();
+    let holders = product.dir.join("install").join("holders");
+    let copy = fs::read_dir(&holders).unwrap().next().unwrap().unwrap().path();
+    let away = product.dir.join("away");
+    fs::rename(&copy, &away).unwrap();
+    fs::write(&copy, "in the way").unwrap();
+    let id = product.json("POST", "/api/sessions", "{}")["id"].as_str().unwrap().to_owned();
+    product.type_line(&id, "echo shell:$$:");
+    let mut pid = 0;
+    product.wait("the shell did not answer", RECLAIM, || {
+        let text = product.text(&id);
+        let mut said = text.split("shell:").skip(1).filter_map(|t| t.split_once(':')?.0.parse().ok());
+        pid = said.next().unwrap_or(0);
+        pid != 0
+    });
+    let own = ProcessId { pid, created: created_at(pid).unwrap() };
+    product.seen.push(own);
+    assert!(!product.area().join(&id).exists());
+    fs::remove_file(&copy).unwrap();
+    fs::rename(&away, &copy).unwrap();
+    let ends = "Quit (ends 2 terminals and the work in them)";
+    product.says("Start server", ends);
+    product.stop();
+    product.says("Start server (2 terminals keep running)", ends);
+    product.serve_again();
+    assert!(own.is_running() && kept.runs());
+    product.quit();
+    assert!(!own.is_running() && kept.over(), "{}", product.log());
+    assert!(!product.area().exists(), "{:?}", product.files());
+    let heard = product.next_start();
+    assert!(!heard.contains("last quit") && !heard.contains("deferred"), "{heard}");
+    product.finish();
+}
+
 #[test]
 fn a_rollback_ends_nothing_that_it_cannot_save() {
     let mut product = Product::new("");

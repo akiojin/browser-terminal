@@ -168,6 +168,9 @@ impl Backend {
     /// Fails where a seat could not be told apart after a restart: then
     /// nothing may be kept.
     fn host(&self) -> io::Result<&Arc<Host>> {
+        self.host_for(false)
+    }
+    fn host_for(&self, ending: bool) -> io::Result<&Arc<Host>> {
         if let Some(host) = self.host.get() {
             return Ok(host);
         }
@@ -186,7 +189,8 @@ impl Backend {
             turn: AtomicU64::new(0),
             without: Mutex::default(),
         };
-        if !self.aside {
+        // (Not for a quit: nothing is started any more.)
+        if !self.aside && !ending {
             // Known by the time that somebody wants to know.
             let rollout = self.rollout.clone();
             let _ = thread::Builder::new()
@@ -396,7 +400,7 @@ impl PtyBackend for Backend {
         };
         // (Also what an earlier host has left there.)
         let persist = *self.keep.lock().unwrap() != Keep::Memory;
-        let begun = self.host().and_then(|host| {
+        let begun = self.host_for(true).and_then(|host| {
             // (A start that is under way gets no program any more.)
             host.closing.store(true, Ordering::SeqCst);
             Ok(quit::Quit::begin(&host.controller()?, area, persist, self.taken()))

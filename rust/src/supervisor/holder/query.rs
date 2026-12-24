@@ -106,6 +106,7 @@ fn ask(
         action: Action::Query {
             seat: intent.seat.clone(),
         },
+        aside: false,
     };
     let endpoint = intent.endpoint()?;
     let mut link = connect_until(deadline, || {
