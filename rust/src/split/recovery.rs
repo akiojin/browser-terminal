@@ -421,6 +421,7 @@ impl Writer {
             let all = Proof {
                 from: 0,
                 reached: 0,
+                recorded: true,
             };
             self.proofs.insert(file_name("open", id), all);
         }
@@ -477,6 +478,7 @@ impl Writer {
                 let all = Proof {
                     from: 0,
                     reached: start,
+                    recorded: true,
                 };
                 self.proofs.insert(name.clone(), all);
                 if !self.flushed.contains(&name) {
@@ -489,10 +491,12 @@ impl Writer {
             Proof {
                 from,
                 reached: start,
+                recorded: false,
             },
             |before| Proof {
                 from: from.min(begins(before.history_end, before.out)),
                 reached: before.history_end,
+                recorded: true,
             },
         );
         let proof = Proof {

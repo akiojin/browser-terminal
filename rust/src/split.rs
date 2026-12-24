@@ -53,6 +53,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub mod recovery_record;
 
@@ -83,8 +84,8 @@ pub fn index_backup_path(store: &Path) -> PathBuf {
 }
 
 const MAGIC: &[u8; 8] = b"BTHIST1\n";
-/// A history that cannot be read at this many saves in a row is given up.
-const REFUSED_AT_MOST: u32 = 5;
+/// A history that cannot be read for this long, whatever is tried, is given up.
+const REFUSED_AT_MOST: Duration = Duration::from_secs(60);
 const HEADER: usize = 16;
 /// The index's `version`. 3 (Issue #140): a history file holds the whole
 /// history, not what memory keeps of it — a version of format 2 would
@@ -889,6 +890,14 @@ fn load_index(path: &Path) -> Result<Option<Index>, IndexFailure> {
     Ok(Some(index))
 }
 
+/// Where the earlier pieces of the history `file` end that are in the
+/// directory `history`. (The last one may be newer than the index.)
+fn pieces_end(history: &Path, file: &str) -> u64 {
+    let entries = fs::read_dir(history).into_iter().flatten().flatten();
+    let pieces = entries.filter_map(|entry| piece_of(&entry.file_name().to_string_lossy()));
+    pieces.filter(|(of, _)| of == file).map(|(_, piece)| piece.end).max().unwrap_or(0)
+}
+
 /// Read the index at `index` and the histories it names. Reads only.
 /// `Ok(None)`: there is no index.
 pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, IndexFailure> {
@@ -934,6 +943,7 @@ pub fn read_split(index: &Path, history: &Path) -> Result<Option<SplitReading>, 
                 let from = s.history.from.filter(|_| size > 0);
                 let start = from.map_or(0, |from| from + size).max(s.history.end);
                 let from = s.history.earlier.iter().map(|piece| piece.from).chain(from).min().unwrap_or(start);
+                let start = pieces_end(history, &s.history.file).max(start);
                 (Vec::new(), OnDisk { start, saved: false, alt_entry: None, held_end: None, from })
             }
         };
@@ -1300,8 +1310,17 @@ pub struct Writer {
     /// The histories whose files this writer knows to hold what the session's
     /// memory does, as far as both go: it wrote to them, or compared them.
     known: HashSet<String>,
-    /// How many times in a row a history could not be read.
-    refused: HashMap<String, u32>,
+    /// Since when a history could not be read.
+    refused: HashMap<String, Instant>,
+    /// How long that may last.
+    patience: Duration,
+    /// By the past session's id: the file its history still has from when its
+    /// tab was open. It could not be given the past session's name yet.
+    elsewhere: HashMap<String, String>,
+    /// Those of the host before have been looked for.
+    recalled: bool,
+    /// The first byte of each history's file, at the last save.
+    origins: HashMap<String, u64>,
     /// The histories this writer flushed after the last byte it wrote to
     /// them. What a writer before it left may never have reached the disk.
     flushed: HashSet<String>,
@@ -1325,6 +1344,8 @@ struct Proof {
     /// The history is whole up to here, and has to go on from here. The
     /// holder still has what follows.
     reached: u64,
+    /// There is a record.
+    recorded: bool,
 }
 
 /// Every step of a save that changes the disk passes here, so that a test
@@ -1422,6 +1443,10 @@ impl Writer {
             waiting: HashMap::new(),
             known: HashSet::new(),
             refused: HashMap::new(),
+            patience: REFUSED_AT_MOST,
+            elsewhere: HashMap::new(),
+            recalled: false,
+            origins: HashMap::new(),
             flushed: HashSet::new(),
             suspect: HashMap::new(),
             failed: HashSet::new(),
@@ -1525,7 +1550,7 @@ impl Writer {
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashMap::new(), known: HashSet::new(), refused: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashMap::new(), known: HashSet::new(), refused: HashMap::new(), patience: self.patience, elsewhere: HashMap::new(), recalled: true, origins: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -1658,9 +1683,14 @@ impl Writer {
             }
             Err(e) => e,
         };
-        let times = self.refused.entry(name.to_string()).or_default();
-        *times += 1;
-        if *times < REFUSED_AT_MOST || self.proofs.contains_key(name) || self.waiting.contains_key(name) {
+        // (No more files can be opened just now: that says nothing of this one.)
+        let none_left: &[i32] = if cfg!(windows) { &[4, 8] } else { &[12, 23, 24] };
+        if e.raw_os_error().is_some_and(|code| none_left.contains(&code)) {
+            self.refused.remove(name);
+            return Err(e);
+        }
+        let since = *self.refused.entry(name.to_string()).or_insert_with(Instant::now);
+        if since.elapsed() < self.patience || self.proofs.contains_key(name) || self.waiting.contains_key(name) {
             return Err(e);
         }
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |now| now.as_millis());
@@ -1674,6 +1704,24 @@ impl Writer {
         self.suspect.remove(name);
         self.known.remove(name);
         Ok(None)
+    }
+
+    /// The first time this writer sees the file `name`: where it has other
+    /// bytes than what is brought, at the same places, it was longer than the
+    /// start that made this memory knew. What is brought counts. (Not in front
+    /// of what a record proves: then nothing here is what it seems, and
+    /// nothing is taken off.)
+    fn part(&mut self, name: &str, open: &OpenSave) -> io::Result<bool> {
+        let Some(state) = self.state(name).filter(|_| !self.known.contains(name)) else { return Ok(false) };
+        let end = open.end().min(state.origin + state.len);
+        if open.from < state.origin || end <= open.from || self.holds(name, state, open, end - open.from)? {
+            return Ok(false);
+        }
+        if self.proofs.get(name).is_some_and(|proof| proof.recorded && proof.reached > open.from) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the saved history is not this session's"));
+        }
+        self.append(name, state, open.from - state.origin, &[])?;
+        Ok(true)
     }
 
     /// Whether the file `name` has the first `both` bytes of what is brought
@@ -1750,6 +1798,7 @@ impl Writer {
                 self.adopt(&name, adopt, saved)?;
             }
         }
+        let parted = self.part(&name, open)?;
         if self.valve.stopped() {
             self.hold_back(&name, open)?;
         }
@@ -1763,7 +1812,7 @@ impl Writer {
             alt_entry,
             held_end,
         };
-        let mut cut_back = false;
+        let mut cut_back = parted;
         // (A file that is written anew holds what was brought, and its
         // marks are the ones brought with it.)
         let was_end = state.map(|state| state.origin + state.len);
@@ -1780,18 +1829,7 @@ impl Writer {
                     && self.proofs.get(&name).is_none_or(|proof| proof.reached <= open.end()) =>
             {
                 let (file_end, end) = (state.origin + state.len, open.end());
-                let both = file_end.min(end) - open.from;
-                if both > 0 && !self.known.contains(&name) && !self.holds(&name, state, open, both)? {
-                    // The places are the same and the bytes are not: the file
-                    // was longer than the start that made this memory knew.
-                    if self.proofs.get(&name).is_some_and(|proof| proof.reached > open.from) {
-                        self.marks_joined.remove(&name);
-                        self.resync.fetch_add(1, Ordering::AcqRel);
-                        return Ok(said(self, state, open.start, None, None));
-                    }
-                    self.append(&name, state, open.from - state.origin, &open.bytes)?;
-                    cut_back = true;
-                } else if end > file_end {
+                if end > file_end {
                     let new = &open.bytes[(file_end - open.from) as usize..];
                     self.append(&name, state, state.len, new)?;
                     saved.appended += 1;
@@ -1874,6 +1912,7 @@ impl Writer {
         }
         self.marks_joined.insert(name.clone());
         self.known.insert(name.clone());
+        self.origins.insert(name.clone(), state.origin);
         Ok(said(self, state, open.start, open.alt_entry, open.held_end))
     }
 
@@ -1962,10 +2001,13 @@ impl Writer {
         } else {
             None
         };
-        match source {
-            Some(source) => self.link_history(&source, name),
-            None => Ok(()),
+        // (Or it never got the past session's name.)
+        let source = source.or_else(|| self.elsewhere.get(&adopt.past_id).cloned());
+        if let Some(source) = source.filter(|source| source != name) {
+            self.link_history(&source, name)?;
         }
+        self.elsewhere.remove(&adopt.past_id);
+        Ok(())
     }
 
     /// Append `marks` to the marks of the history file `name` (`anew`:
@@ -2023,8 +2065,14 @@ impl Writer {
         let mut failed: Option<io::Error> = None;
         // A history that is to stay as it is, and nothing is known of it now.
         let mut unknown = false;
-        // Those of closed tabs that are not under their new names yet.
-        let mut unmade = HashSet::new();
+        if !std::mem::replace(&mut self.recalled, true) {
+            // (Its tab may be opened again before the first save.)
+            let before = load_index(&self.index).ok().flatten();
+            let past = before.into_iter().flat_map(|index| index.past_sessions);
+            self.elsewhere.extend(past.filter(|p| p.history.file.starts_with("open-")).map(|p| (p.id, p.history.file)));
+        }
+        let wanted = |id: &String| snapshot.past.iter().any(|p| p.id == *id) || snapshot.open.iter().any(|open| open.adopt.as_ref().is_some_and(|adopt| adopt.past_id == *id));
+        self.elsewhere.retain(|id, _| wanted(id));
         let mut sessions = Vec::with_capacity(snapshot.open.len());
         for open in &snapshot.open {
             let history = match self.save_open(open, &mut saved) {
@@ -2057,7 +2105,7 @@ impl Writer {
                             let proof = self.proofs.get(&name);
                             let reached = proof.map_or(open.start, |proof| proof.reached);
                             let start = open.start.min(reached);
-                            HistoryRef { file: name.clone(), from: proof.map(|proof| proof.from.min(start)), start, end: open.end().max(reached), earlier, alt_entry: None, held_end: None }
+                            HistoryRef { file: name.clone(), from: self.origins.get(&name).copied().or(proof.map(|proof| proof.from)).map(|from| from.min(start)), start, end: open.end().max(reached), earlier, alt_entry: None, held_end: None }
                         }
                         Ok(None) => HistoryRef { file: name, from: None, start: open.start, end: open.start, earlier, alt_entry: None, held_end: None },
                     }
@@ -2082,7 +2130,11 @@ impl Writer {
         }
         let mut past_sessions = Vec::with_capacity(snapshot.past.len());
         for p in &snapshot.past {
-            let name = file_name("past", &p.id);
+            let kept = p.on_disk.as_ref().and_then(|on_disk| on_disk.file.file_name()).map(|name| name.to_string_lossy().into_owned());
+            let name = kept.unwrap_or_else(|| file_name("past", &p.id));
+            if name.starts_with("open-") {
+                self.elsewhere.insert(p.id.clone(), name.clone());
+            }
             let mut history = PastRef { file: name.clone(), bytes: p.bytes() as u64, from: None, start: None, earlier: Vec::new(), alt_entry: None, held_end: None };
             if let Some(on_disk) = &p.on_disk {
                 // By what the index said: it is not looked at. (A history
@@ -2110,11 +2162,24 @@ impl Writer {
                     };
                     match done {
                         Ok(true) => {
+                            self.elsewhere.remove(&p.id);
                             self.past.insert(name.clone());
                         }
                         Ok(false) => {}
                         Err(e) => {
-                            unmade.insert(file_name("open", &closed.last.id));
+                            // (It stays under the name it has, and the index
+                            // says so, also for the next host.)
+                            let there = file_name("open", &closed.last.id);
+                            if fs::symlink_metadata(self.dir.join(&there)).is_ok() {
+                                history.from = Some(closed.disk_from);
+                                history.start = Some(closed.last.start);
+                                history.bytes = closed.last.end().saturating_sub(closed.disk_from);
+                                history.alt_entry = closed.last.alt_entry;
+                                history.held_end = closed.last.held_end;
+                                history.earlier = self.pieces(&there);
+                                history.file = there.clone();
+                                self.elsewhere.insert(p.id.clone(), there);
+                            }
                             failed.get_or_insert(e);
                         }
                     }
@@ -2214,7 +2279,8 @@ impl Writer {
                 if !ours || named.contains(of.as_str()) {
                     continue;
                 }
-                if unmade.contains(&of) || piece_of(&of).is_some_and(|(whole, _)| unmade.contains(&whole)) {
+                let whole = piece_of(&of).map_or(of, |(whole, _)| whole);
+                if self.elsewhere.values().any(|name| *name == whole) {
                     continue;
                 }
                 if self.doomed.contains(&name) {

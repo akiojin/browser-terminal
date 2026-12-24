@@ -561,10 +561,11 @@ fn a_history_that_stays_unreadable_is_kept_and_ends_nothing() {
     let mut snapshot = host.snapshot();
     snapshot.open.remove(0);
     let mut refused = 0;
+    host.writer.patience = std::time::Duration::from_millis(30);
     fault::unreadable(usize::MAX);
     while host.writer.save(&snapshot).is_err() {
         refused += 1;
-        assert!(refused < 50);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     fault::unreadable(0);
     assert!(refused > 1);
@@ -608,6 +609,68 @@ fn a_history_that_cannot_be_read_outlasts_its_tab() {
             let files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
             let whole = files.filter(|f| fs::read(f).unwrap().ends_with(&host.stream));
             assert_eq!(whole.count(), 1, "{many} {start}");
+        }
+    }
+}
+
+/// The save that closes a tab is refused, and what comes next is another host
+/// (`ends`), the tab opened again (`opens`, refused `many` times), or both.
+#[test]
+fn a_history_whose_tab_was_closed_unread_is_found_again() {
+    for (ends, opens) in [(true, false), (false, true), (true, true)] {
+        for many in 0..5 {
+            let mut host = saved_once();
+            let end = host.stream.len();
+            let start = 90_000;
+            let last = open(ID, start as u64, end as u64, b"");
+            let mut record = past(ID, &host.stream[start..]);
+            Arc::make_mut(&mut record).closed = Some(crate::split::Closed {
+                last,
+                disk_from: 0,
+            });
+            let mut snapshot = Snapshot {
+                past: vec![record.clone()],
+                ..Snapshot::default()
+            };
+            host.writer = writer_at(&host.dir, &host.room);
+            fault::unreadable(9);
+            host.writer.save(&snapshot).unwrap_err();
+            fault::unreadable(0);
+            let mut closed = record.closed.clone();
+            if ends {
+                host.writer = writer_at(&host.dir, &host.room);
+                closed = None;
+                let read = read_store(&host.dir.store()).plan.past.remove(0);
+                let disk = read.on_disk.clone().unwrap();
+                assert_eq!((disk.from, disk.start), (0, start as u64));
+                let past = Arc::make_mut(&mut snapshot.past[0]);
+                (past.closed, past.on_disk) = (None, read.on_disk);
+                past.scrollback.clear();
+                assert_eq!(past.history().unwrap(), &host.stream[start..]);
+            }
+            if opens {
+                let mut tab = open("again", start as u64, start as u64, &host.stream[start..]);
+                let past_id = ID.to_owned();
+                tab.adopt = Some(Arc::new(crate::split::Adopt { past_id, closed }));
+                (snapshot.past, snapshot.open) = (Vec::new(), vec![tab]);
+            }
+            for n in 0..6 {
+                fault::unreadable(if n < 3 { many } else { 0 });
+                let _ = host.writer.save(&snapshot);
+                fault::unreadable(0);
+                if let Some(tab) = snapshot.open.first_mut() {
+                    // (The first save takes the last one of the closed tab.)
+                    let past_id = ID.to_owned();
+                    tab.adopt = Some(Arc::new(crate::split::Adopt { past_id, closed: None }));
+                }
+            }
+            host.writer.save(&snapshot).unwrap();
+            let index = fs::read(index_path(&host.dir.store())).unwrap();
+            let index: Value = serde_json::from_slice(&index).unwrap();
+            let kind = if opens { "sessions" } else { "past_sessions" };
+            let file = index[kind][0]["history"]["file"].as_str().unwrap();
+            let bytes = fs::read(host.dir.history(file)).unwrap();
+            assert!(bytes[16..] == host.stream, "{ends} {opens} {many} {file}");
         }
     }
 }
