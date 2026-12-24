@@ -6,6 +6,11 @@
 //! trial and the operator all come this way. The other carries the output
 //! to the one host that owns the seat, for as long as that host lives.
 use super::{
+    login::{
+        self,
+        ending::{Ending, Note},
+        Login,
+    },
     output::{Keep, Output, LIMITS},
     replay::Point,
     Writer,
@@ -108,6 +113,9 @@ struct Intent {
     version: String,
     protocol: u32,
     args: Vec<String>,
+    /// It ends with the login it belongs to (BT-005 FR-22), or does not start.
+    #[serde(default)]
+    watch_login: bool,
 }
 // The coordinator and the Node store use eight hex digits for the seat.
 // A new PTY on the same seat has a separate UUID (the birth).
@@ -210,6 +218,8 @@ struct Reply {
 
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
+/// There too: its login has ended, or is not watched any more ([`Note`]).
+const LOGIN_END: &str = "login-end";
 
 /// The borrow prevents any request after surrendering the data writer.
 pub struct Controller<'a> {
@@ -479,6 +489,7 @@ impl Seat {
         keep: Keep,
         gate: &Arc<Gate>,
         typing: transport::Listener,
+        ending: &Arc<Ending>,
     ) -> io::Result<Self> {
         let bytes = Arc::new(AtomicU64::new(0));
         let count = bytes.clone();
@@ -493,7 +504,8 @@ impl Seat {
             files: files::Files::new(&gate.dir),
         });
         files::serve(kept.clone())?;
-        let sink_to = kept.clone();
+        let (sink_to, over) = (kept.clone(), ending.clone());
+        let watched = gate.intent.watch_login;
         let (tx, exit) = mpsc::channel();
         let sink: pty::EventSink = Box::new(move |event| match event {
             PtyEvent::Output(data) => {
@@ -504,8 +516,11 @@ impl Seat {
             // (Only a host is told of these.)
             PtyEvent::Kept(_) | PtyEvent::NotStarted(_) => {}
             PtyEvent::Exited => {
-                sink_to.output.lock().unwrap().finish();
-                sink_to.grown.notify_all();
+                let kept = sink_to.clone();
+                over.exited(watched && login::is_ending(), move || {
+                    kept.output.lock().unwrap().finish();
+                    kept.grown.notify_all();
+                });
                 let _ = tx.send(());
             }
         });
@@ -519,6 +534,7 @@ impl Seat {
             created: created_at(pid).ok_or_else(|| io::Error::other("unknown shell identity"))?,
         };
         let (kill, end) = (pty.kill_handle(), pty.end_handle());
+        require(ending.runs(kill.clone(), end.clone()), "its login has ended")?;
         typing::serve(gate.clone(), typing, kept.clone(), pty)?;
         Ok(Self {
             kill,
@@ -643,6 +659,72 @@ impl Gate {
     }
 }
 
+/// How long a holder whose login has ended stays for its host, which takes a
+/// holder that is gone for a tab that is over.
+const HOST_GOES: Duration = Duration::from_secs(30);
+
+/// Ends what is kept here with `login`, and then this process.
+fn watch_login(login: &Login, gate: &Arc<Gate>, ending: &Arc<Ending>) -> Result<login::Watch, String> {
+    let (its, ends) = (gate.clone(), ending.clone());
+    let hears = move |event| {
+        let note = ends.hears(event);
+        let _ = save(&its.dir.join(LOGIN_END), &note);
+        if matches!(note, Note::Lost(_)) {
+            return;
+        }
+        // (Not here: Windows waits for this to return, and ends the process
+        // itself.)
+        let leaves = move || leave_after_host(&its);
+        if thread::Builder::new().name("login-leaves".into()).spawn(leaves).is_err() {
+            std::process::exit(0);
+        }
+    };
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    let hears = said_by_a_test(gate, hears);
+    login::watch(login, hears).map_err(|e| e.to_string())
+}
+fn leave_after_host(gate: &Gate) {
+    let until = Instant::now() + HOST_GOES;
+    let here = || {
+        let of: io::Result<Option<Generation>> = load(&gate.dir.join("generation"));
+        of.ok().flatten().is_some_and(|of| of.host.is_running())
+    };
+    while here() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(unix)]
+    if let Ok(birth) = Uuid::parse_str(&gate.intent.birth) {
+        for endpoint in [Endpoint::Seat(birth), Endpoint::Output(birth), Endpoint::Typing(birth)] {
+            transport::cleanup(endpoint);
+        }
+    }
+    std::process::exit(0);
+}
+/// A test cannot end its login. It says so with a file in its data area.
+#[cfg(all(feature = "supervisor-lab", debug_assertions))]
+fn said_by_a_test(
+    gate: &Gate,
+    hears: impl FnOnce(login::Event) + Send + 'static,
+) -> impl FnOnce(login::Event) + Send + 'static {
+    let hears = Arc::new(Mutex::new(Some(hears)));
+    let (file, once) = (gate.intent.area.join("login-ends"), hears.clone());
+    thread::spawn(move || {
+        while !file.exists() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let hears = once.lock().unwrap().take();
+        if let Some(hears) = hears {
+            hears(login::Event::Ended(login::How::SignOut));
+        }
+    });
+    move |event| {
+        let hears = hears.lock().unwrap().take();
+        if let Some(hears) = hears {
+            hears(event);
+        }
+    }
+}
+
 /// Entry for the verified, out-of-slot copy. Never pass the PTY command
 /// or environment to the relay, persist it, or echo it into diagnostics.
 pub fn run() -> io::Result<()> {
@@ -651,12 +733,14 @@ pub fn run() -> io::Result<()> {
     let intent: Intent = load(&dir.join("intent"))?;
     intent.check(&dir)?;
     let exe = env::current_exe()?;
+    let login = intent.watch_login.then(Login::current);
     placement::verify_launch(&intent, &exe)?;
     save(
         &dir.join("startup"),
         &json!({"process":startup.process,"parent":startup.parent_pid,
         "exe":exe,"slot":intent.slot,"launcher":intent.launcher,"job":startup.job,"console":startup.has_console,
-        "group":startup.process_group,"session":startup.session,"birth":intent.birth}),
+        "group":startup.process_group,"session":startup.session,"birth":intent.birth,
+        "login":login.as_ref().and_then(|login| login.as_ref().ok())}),
     )?;
     require(
         !startup.has_console
@@ -677,6 +761,21 @@ pub fn run() -> io::Result<()> {
         intent,
         dir,
     });
+    // Before there is anything to end. Where it cannot be watched there is no
+    // seat: it would outlive its login.
+    let ending = Arc::new(Ending::default());
+    let _watch = match login {
+        None => None,
+        Some(login) => {
+            let watch = login
+                .map_err(|e| e.to_string())
+                .and_then(|login| watch_login(&login, &gate, &ending));
+            Some(watch.map_err(|why| {
+                let _ = save(&gate.dir.join(NOT_STARTED), &why);
+                io::Error::other(why)
+            })?)
+        }
+    };
     // All places are taken before there is a PTY, or there will be none: a
     // seat whose output nobody can fetch must not start.
     let mut channels = Some((
@@ -747,7 +846,7 @@ pub fn run() -> io::Result<()> {
                     .ok_or_else(|| io::Error::other("no channels"))?;
                 // For a host that has to do without its holder.
                 save(&gate.dir.join(left::SHELL), &Option::<ProcessId>::None)?;
-                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
+                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing, &ending)
                     .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
                 save(&gate.dir.join(left::SHELL), &Some(live.shell))?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
@@ -808,6 +907,7 @@ mod tests {
                 version: "0".into(),
                 protocol: PROTOCOL,
                 args: vec![],
+                watch_login: false,
             },
             secret: String::new(),
             me,

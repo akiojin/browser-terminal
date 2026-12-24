@@ -29,6 +29,8 @@ struct Product {
     port: u16,
     child: Option<Child>,
     kept: bool,
+    /// Its holders end with the login. (They are told by [`Self::log_out`].)
+    watch: bool,
 }
 impl Product {
     fn new(kept: bool) -> Self {
@@ -40,6 +42,11 @@ impl Product {
         Self::with_shell(kept, shell)
     }
     fn with_shell(kept: bool, shell: &str) -> Self {
+        let mut product = Self::set_up(kept, shell);
+        product.start();
+        product
+    }
+    fn set_up(kept: bool, shell: &str) -> Self {
         let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -63,14 +70,13 @@ impl Product {
             ),
         )
         .unwrap();
-        let mut product = Self {
+        Self {
             dir,
             port,
             child: None,
             kept,
-        };
-        product.start();
-        product
+            watch: false,
+        }
     }
     fn start(&mut self) {
         let log = fs::File::create(self.dir.join("log.txt")).unwrap();
@@ -84,6 +90,7 @@ impl Product {
                 .env("BT_NO_TRAY", "1")
                 .env("BT_KEPT_TEST", "from the server")
                 .env("BT_DEBUG_KEEP_TERMINALS", if self.kept { "1" } else { "0" })
+                .env("BT_DEBUG_WATCH_LOGIN", if self.watch { "1" } else { "0" })
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
                 .stderr(log)
@@ -530,6 +537,63 @@ fn a_tab_whose_holder_is_gone_gets_a_new_shell() {
     let said = if cfg!(windows) { "new-shell" } else { "new-s2" };
     product.wait("no shell", || product.text(&id).contains(said));
     assert_ne!(product.pids(&id)[1], pids[1]);
+}
+
+/// The login ends: its tabs' programs end with it although the host tells
+/// nobody, the host does not take that for closed tabs, and the next login has
+/// the tabs with new shells (BT-005 FR-22).
+#[test]
+fn a_login_that_ends_takes_the_programs_along_and_not_the_tabs() {
+    let shell = if cfg!(windows) { "powershell.exe" } else { "/bin/sh" };
+    let mut product = Product::set_up(true, shell);
+    product.watch = true;
+    product.start();
+    let ids = [product.open(), product.open()];
+    let pids = ids.each_ref().map(|id| product.pids(id));
+    product.wait("no recovery record", || product.recorded().len() == 2);
+    let login = |id: &str| {
+        let startup = fs::read(product.seat(id).join("startup")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&startup).unwrap()["login"].clone()
+    };
+    assert!(login(&ids[0])["session"].is_u64(), "{}", login(&ids[0]));
+    assert_eq!(login(&ids[0]), login(&ids[1]));
+    let ends = product.dir.join("login-ends");
+    fs::write(&ends, b"").unwrap();
+    for id in &ids {
+        let note = product.seat(id).join("login-end");
+        product.wait("its login did not end", || {
+            fs::read_to_string(&note).is_ok_and(|note| note.contains(r#""reaped":true"#))
+        });
+    }
+    // Both programs are gone, and the host was not told.
+    thread::sleep(Duration::from_secs(1));
+    for (id, [holder, program]) in ids.iter().zip(pids) {
+        assert!(runs(holder) && !runs(program), "{holder} {program}");
+        assert_eq!(product.session(id).unwrap()["alive"], true);
+    }
+    product.lose_the_host();
+    product.wait("a holder stays", || !pids.iter().any(|[holder, _]| runs(*holder)));
+    fs::remove_file(&ends).unwrap();
+    product.start();
+    for (id, before) in ids.iter().zip(pids) {
+        let tab = product.session(id).unwrap();
+        assert_eq!((&tab["alive"], tab.get("held")), (&true.into(), None));
+        product.wait("no shell", || product.begun(id));
+        assert_ne!(product.pids(id), before);
+    }
+    let past = product.json("GET", "/past-sessions", "").to_string();
+    assert!(!ids.iter().any(|id| past.contains(id)), "{past}");
+}
+fn runs(pid: u32) -> bool {
+    if cfg!(windows) {
+        let filter = format!("PID eq {pid}");
+        let found = Command::new("tasklist").args(["/NH", "/FO", "CSV", "/FI", &filter]).output();
+        String::from_utf8_lossy(&found.unwrap().stdout).contains(&format!("\"{pid}\""))
+    } else {
+        let found = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output();
+        let state = String::from_utf8_lossy(&found.unwrap().stdout).trim().to_owned();
+        !state.is_empty() && !state.starts_with('Z')
+    }
 }
 
 /// The holder is lost, but something that its program had started runs on:

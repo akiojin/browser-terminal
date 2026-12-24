@@ -137,6 +137,7 @@ pub(super) fn launch(
         version: build::version().into(),
         protocol: PROTOCOL,
         args: vec![RUN.into()],
+        watch_login: super::super::watches_login(),
     };
     save(&dir.join("intent"), &intent)?;
     save(&dir.join("secret"), &Uuid::new_v4().to_string())?;
@@ -347,11 +348,12 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
 
 /// What a seat's folder holds beside the unsaved output, in the order in which
 /// it goes.
-const FILES: [&str; 9] = [
+const FILES: [&str; 10] = [
     "secret",
     "generation",
     "startup",
     NOT_STARTED,
+    LOGIN_END,
     left::SHELL,
     left::LOCK,
     "finished",
@@ -511,6 +513,7 @@ mod tests {
                 version: build::version().into(),
                 protocol: PROTOCOL,
                 args: vec![RUN.into()],
+                watch_login: false,
             };
             save(&parent.join(&intent.birth), &dir).unwrap();
             (dir, intent)
@@ -569,6 +572,7 @@ mod tests {
             "secret",
             "generation",
             "startup",
+            LOGIN_END,
             left::SHELL,
             left::LOCK,
             "finished",
@@ -613,6 +617,7 @@ mod tests {
                     version: build::version().into(),
                     protocol: PROTOCOL,
                     args: vec![RUN.into()],
+                    watch_login: false,
                 },
             )
             .unwrap();
@@ -636,7 +641,7 @@ mod tests {
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup", left::SHELL, left::LOCK] {
+            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK] {
                 fs::write(dir.join(name), []).unwrap();
             }
             for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {
