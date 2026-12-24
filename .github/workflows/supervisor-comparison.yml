@@ -95,6 +95,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Watch the runner's own login for its end
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --lib
+          supervisor::login -- --test-threads=1 --nocapture
       - name: Exercise disposable update routes and check every expected result
         working-directory: rust
         shell: bash
