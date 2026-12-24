@@ -150,6 +150,12 @@ fn processes() -> io::Result<Vec<Entry>> {
     Ok(pids.into_iter().filter_map(entry).collect())
 }
 
+/// Whether a debugger has the process, as the tests see it.
+#[cfg(target_os = "macos")]
+pub fn traced(pid: libc::pid_t) -> Option<bool> {
+    entry(pid).map(|e| e.traced)
+}
+
 /// `sys/proc_info.h` (1 is a process of the system).
 #[cfg(target_os = "macos")]
 const PROC_FLAG_TRACED: u32 = 2;
@@ -221,10 +227,10 @@ mod tests {
     }
 
     /// The second audit of #405, R1: the flag is the one of the system's
-    /// header, and is there for a process that is traced.
+    /// header. (That it is there for a traced process: `tests/traced.rs`.)
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_traced_process_is_told() {
+    fn the_flag_of_a_traced_process_is_the_systems() {
         let sdk = std::process::Command::new("xcrun").arg("--show-sdk-path").output().unwrap();
         let sdk = String::from_utf8(sdk.stdout).unwrap();
         let header = std::fs::read_to_string(format!("{}/usr/include/sys/proc_info.h", sdk.trim())).unwrap();
@@ -233,40 +239,5 @@ mod tests {
             (words.next()? == "PROC_FLAG_TRACED").then(|| words.next())?
         });
         assert_eq!(value, Some(PROC_FLAG_TRACED.to_string().as_str()));
-
-        let mut said = [0; 2];
-        // SAFETY: the child calls nothing but the system before it is killed.
-        let pid = unsafe {
-            assert_eq!(libc::pipe(said.as_mut_ptr()), 0);
-            let pid = libc::fork();
-            if pid == 0 {
-                let done = libc::ptrace(libc::PT_TRACE_ME, 0, std::ptr::null_mut(), 0) == 0;
-                libc::write(said[1], (&done as *const bool).cast(), 1);
-                loop {
-                    libc::pause();
-                }
-            }
-            pid
-        };
-        assert!(pid > 0);
-        let mut done = 0u8;
-        let mut status = 0;
-        // SAFETY: a buffer of the size given; the child of this test.
-        let traced = unsafe {
-            assert_eq!(libc::read(said[0], (&mut done as *mut u8).cast(), 1), 1);
-            let traced = entry(pid).map(|e| e.traced);
-            libc::kill(pid, libc::SIGKILL);
-            // (A traced one is heard of also when it only stops.)
-            while libc::waitpid(pid, &mut status, 0) == pid && libc::WIFSTOPPED(status) {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            libc::close(said[0]);
-            libc::close(said[1]);
-            traced
-        };
-        assert_eq!(done, 1, "this system lets nobody be traced");
-        assert_eq!(traced, Some(true));
-        // (This one is not.)
-        assert_eq!(entry(std::process::id() as libc::pid_t).map(|e| e.traced), Some(false));
     }
 }

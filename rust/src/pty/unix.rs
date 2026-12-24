@@ -34,6 +34,9 @@
 //! branch used the `portable-pty` crate for this; nothing of it is reused —
 //! the terminal is opened directly here, as on Windows (spike S5).
 
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use super::family::traced;
 use super::{family::Family, CwdReader, EndAll, EndHandle, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec, NOT_INHERITED};
 use std::fs::File;
 use std::io::{self, Read, Write};
