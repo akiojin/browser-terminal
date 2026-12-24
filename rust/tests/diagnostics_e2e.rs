@@ -1,5 +1,5 @@
 //! What the tray shows for developers about the running product (BT-005
-//! FR-25, AC-17; Issue #223): the built product, its values compared with
+//! FR-25, AC-18; Issue #223): the built product, its values compared with
 //! what the system, the disk and this test's own connections say.
 //!
 //! There is no icon where tests run: the submenu is read from

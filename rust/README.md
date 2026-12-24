@@ -51,6 +51,7 @@ temp directory and a free port.
 | `store` | Reading the store, without changing anything: `read_store` is the plan of a restore, from the split layout or from `sessions.json` (format 1, the Node server's), including "this file would have to be moved aside". `quarantine_store` (`.corrupt-<time>`) writes; `save_store` writes format 1 and is what tests and fixtures use — the product no longer does. |
 | `split` | The store the product writes (BT-003 FR-43..FR-48): `sessions.index.json` and one history file per session under `history/`. A save appends what a session put out since the save before and replaces the index; an open tab's file holds all the session ever put out (format 3, Issue #140: nothing is taken off its front, and a start reads only the end that memory keeps); format 1 is read once and left as it is. |
 | `audit` | `audit.log`, in the Node server's line format. |
+| `applog` | `logs/bt.log`: what the product says about itself, and more of it in Developer mode (Issue #222). |
 | `transcript` | The plain-text transcript the agent API reads (`stripAnsi`, `seq`). |
 | `disk` | The one thread that writes to the config directory. The coordinator takes the snapshot; the write happens there, in order. |
 | `osc7` | Working-directory reports from the shell. |
@@ -1189,7 +1190,9 @@ the menu bar of whoever runs them):
 
 Debug builds only: `BT_DEBUG_TRAY_PICKS=<file>` — every line appended to
 the file is an item's name, picked as if in the menu (a menu cannot be
-clicked from a test); `BT_DEBUG_AUTOSTART_KEY=<key under HKCU>` (macOS:
+clicked from a test); `BT_DEBUG_TRAY_DEVELOPER=<file>` — the titles in
+the submenu for developers, one a line, empty while it is not in the
+menu; `BT_DEBUG_AUTOSTART_KEY=<key under HKCU>` (macOS:
 `<a directory>`) — where the registration goes instead of the `Run` key
 (the user's LaunchAgents). `.cargo/config.toml` sets
 `BT_NO_TRAY` for `cargo test` and `cargo run`; to see the tray, start the

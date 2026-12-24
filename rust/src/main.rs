@@ -67,7 +67,8 @@ use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, Service
 use browser_terminal::update::resident::{HandoverRequest, UpdateHost, LAUNCHER_COMPAT};
 use browser_terminal::update::trial::{Candidate, Ending, TrialState};
 use browser_terminal::update::{build, handover, lock, now_ms, trial};
-use browser_terminal::{autostart, config, diagnostics, install, launcher_swap, pty, scrollback, store, supervisor, tray};
+use browser_terminal::{log_debug, log_info, log_warn};
+use browser_terminal::{applog, autostart, config, diagnostics, install, launcher_swap, pty, scrollback, store, supervisor, tray};
 use bt_install::layout;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
@@ -133,6 +134,7 @@ static ON_TRIAL_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// is said separately — [`fail_on_trial`].
 fn fail(message: impl std::fmt::Display) -> ! {
     eprintln!("{message}");
+    applog::flush();
     std::process::exit(1);
 }
 
@@ -144,6 +146,7 @@ fn fail_on_trial(message: impl std::fmt::Display, kept: impl std::fmt::Display) 
     if let Some(install) = ON_TRIAL_IN.get() {
         trial::log(install, &format!("cannot go on: {kept}"));
     }
+    applog::write(applog::Level::Warn, format_args!("cannot go on: {kept}"));
     fail(message)
 }
 
@@ -352,6 +355,8 @@ fn reside(args: Args) {
             Served::Exit(code) => {
                 // The icon goes before the process does.
                 resident.tray.close();
+                log_debug!("the process ends (exit code {code})");
+                applog::flush();
                 std::process::exit(code);
             }
             Served::Paused => {
@@ -359,6 +364,8 @@ fn reside(args: Args) {
                     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
                     comparison::quit();
                     resident.tray.close();
+                    log_debug!("the process ends: Quit, or asked to stop, while the server was stopped");
+                    applog::flush();
                     std::process::exit(0);
                 }
                 resident.again = true;
@@ -411,7 +418,7 @@ fn enter(args: &Args) -> Resident {
     #[cfg(windows)]
     match browser_terminal::update::job::own_the_process() {
         Ok(own) => std::mem::forget(own),
-        Err(e) => eprintln!("the product could not be put into a job of its own ({e}); shells may outlive a killed server"),
+        Err(e) => log_warn!("the product could not be put into a job of its own ({e}); shells may outlive a killed server"),
     }
 
     // Who is alive in this install decides first (BT-002 FR-22). A
@@ -444,16 +451,16 @@ fn enter(args: &Args) -> Resident {
                 std::process::exit(0);
             }
             Ok(lock::Start::AlreadyServing) => {
-                println!("update: another instance of this install is its host; this one applies no updates")
+                log_info!("update: another instance of this install is its host; this one applies no updates")
             }
             Ok(lock::Start::Serve { host, .. }) => {
                 installed.lock = Some(host);
                 match handover::settle_at_start(&installed.dir, installed.slot, &stamp()) {
-                    Ok(settled) => settled.lines.iter().for_each(|line| println!("{line}")),
-                    Err(e) => eprintln!("update: the update record could not be read: {e}"),
+                    Ok(settled) => settled.lines.iter().for_each(|line| log_info!("{line}")),
+                    Err(e) => log_warn!("update: the update record could not be read: {e}"),
                 }
             }
-            Err(e) => eprintln!("update: the install's locks cannot be used: {e}"),
+            Err(e) => log_warn!("update: the install's locks cannot be used: {e}"),
         }
     }
 
@@ -498,7 +505,7 @@ async fn while_stopped(resident: &mut Resident) -> bool {
             Some(ItemId::Stop) => {}
             Some(pick) => {
                 if let Err(why) = resident.tray.handle(pick, None).await {
-                    eprintln!("tray: {why}");
+                    log_warn!("tray: {why}");
                 }
             }
         }
@@ -573,13 +580,15 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Ok(loaded) => loaded,
             Err(e) if again => {
                 eprintln!("not started: failed to load config {}: {e}", cfg_path.display());
+                // (The reason can quote the file: for the console only.)
+                applog::write(applog::Level::Warn, format_args!("not started: the config {} cannot be used", cfg_path.display()));
                 return Served::Paused;
             }
             Err(e) => fail(format!("failed to load config {}: {e}", cfg_path.display())),
         }
     };
     if loaded.created {
-        eprintln!("created config at {}", cfg_path.display());
+        log_warn!("created config at {}", cfg_path.display());
     }
     let cfg = loaded.cfg;
     // Keep the user's spelling for logs (including Windows short names).
@@ -588,7 +597,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let area = match supervisor::data_dir(&config_dir) {
         Ok(dir) => dir,
         Err(why) if again => {
-            eprintln!("not started: {why}");
+            log_warn!("not started: {why}");
             return Served::Paused;
         }
         Err(why) => fail_on_trial(&why, &why),
@@ -607,7 +616,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let (listener, port_hold) = match bound {
         Ok(bound) => bound,
         Err(e) if again => {
-            eprintln!("not started: failed to bind {addr}: {e}");
+            log_warn!("not started: failed to bind {addr}: {e}");
             return Served::Paused;
         }
         Err(e) => {
@@ -623,10 +632,16 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let checked = if on_trial { supervisor::check_trial(&area) } else { writer.acquire(&area) };
     if let Err(why) = checked {
         if again {
-            eprintln!("not started: {why}");
+            log_warn!("not started: {why}");
             return Served::Paused;
         }
         fail_on_trial(&why, &why);
+    }
+    // The product's own log (BT-006 FR-33): from here on this process owns
+    // the directory. A candidate on trial writes nothing until its commit.
+    if !on_trial {
+        applog::start(&config_dir, &cfg.token);
+        applog::set_debug(cfg.developer_mode());
     }
     // A trial must refuse an incompatible handover. An owner can instead
     // show the hold, without ever giving a restore plan to the coordinator.
@@ -685,16 +700,16 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     );
 
     stages::startup_at("bound");
-    println!("browser-terminal v{version} listening on http://{addr}/?token=<redacted>");
-    println!("config: {}", cfg_path.display());
+    log_info!("browser-terminal v{version} listening on http://{addr}/?token=<redacted>");
+    log_info!("config: {}", cfg_path.display());
     if cfg.api_enabled {
-        println!("agent API: enabled");
+        log_info!("agent API: enabled");
     }
     // How this process was launched (the launcher's version; a start from
     // the previous generation says so and why — BT-001 FR-8, FR-9).
     let launch = install::LaunchInfo::from_env();
     for line in launch.as_ref().map(|launch| launch.startup_lines()).unwrap_or_default() {
-        println!("{line}");
+        log_info!("{line}");
     }
     // What the launcher leaves to the product: only after the bind (a
     // start that is refused has changed nothing), and off the serving
@@ -705,7 +720,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         if let Some(install_dir) = install_dir {
             std::thread::spawn(move || {
                 for line in install::startup_housekeeping(&install_dir) {
-                    println!("{line}");
+                    log_info!("{line}");
                 }
             });
         }
@@ -754,6 +769,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let display_dir = config_dir.clone();
         let writer = writer.clone();
         let pending = pending.clone();
+        let (token, developer) = (cfg.token.clone(), cfg.developer_mode());
         tokio::spawn(async move {
             let trial_run = candidate.clone();
             let trial_dir = data_dir.clone();
@@ -786,6 +802,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                         fail_on_trial(why, why);
                     }
                     writer.acquire(&data_dir).unwrap_or_else(|why| fail_on_trial(&why, &why));
+                    applog::start(&display_dir, &token);
+                    applog::set_debug(developer);
                     build::die_at("candidate:before-restore");
                     let deferred = supervisor::check(&data_dir).err();
                     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
@@ -937,7 +955,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 return;
             }
             if let Err(why) = tray.show_icon() {
-                eprintln!("tray: {why}");
+                log_warn!("tray: {why}");
                 return;
             }
             if !can_update {
@@ -992,7 +1010,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 let (tray, serving_now) = (resident.tray.clone(), serving_now.clone());
                 tokio::spawn(async move {
                     if let Err(why) = tray.handle(pick, Some(&serving_now)).await {
-                        eprintln!("tray: {why}");
+                        log_warn!("tray: {why}");
                     }
                 });
                 continue;
@@ -1002,7 +1020,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         // their shells have ended. The pages are told, the port is given
         // up, and the candidate is started on trial.
         let installed = installed.as_ref().expect("update requests come from an installed copy");
-        println!("update: handing over to v{} (run {})", request.to_version, request.run_id);
+        log_info!("update: handing over to v{} (run {})", request.to_version, request.run_id);
         resident.tray.applying(&request.to_version);
         // The answer to the request that asked for this goes out first.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1038,7 +1056,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Err(why) => {
                 // Not handed over: this version stays. The port again, a
                 // shell for every tab again, and the outcome on record.
-                eprintln!("update: not applied: {why}");
+                log_warn!("update: not applied: {why}");
                 resident.tray.not_applied();
                 // We kept the writer lock throughout the failed handover.
                 // Recheck before update_resume can restart any shell.
@@ -1059,7 +1077,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
                 if deferred.is_none() {
                     coordinator.update_resume().await;
-                    println!("update: service resumed as v{version}");
+                    log_info!("update: service resumed as v{version}");
                 }
                 let (install_dir, run_id) = (installed.dir.clone(), request.run_id);
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1083,6 +1101,16 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     };
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
     if matches!(stop, Stop::Asked(Ok(()))) { comparison::quit(); }
+    log_debug!(
+        "the server stops: {}",
+        match &stop {
+            Stop::Asked(Ok(())) => "asked to (Quit, Ctrl+C, a signal)",
+            Stop::Asked(Err(_)) => "the listener failed",
+            Stop::HandedOver => "handed over to the next version",
+            Stop::GaveUp { .. } => "the candidate was not confirmed",
+            Stop::Paused => "Stop server",
+        }
+    );
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
     tray_task.abort();
     measure_task.abort();
@@ -1120,6 +1148,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     match stop {
         Stop::Asked(Err(e)) => {
             resident.tray.close();
+            applog::write(applog::Level::Warn, format_args!("server error: {e}"));
             fail(format!("server error: {e}"))
         }
         Stop::Asked(Ok(())) | Stop::HandedOver => Served::Exit(0),
@@ -1127,7 +1156,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             // The sessions are saved and their shells have ended, as at
             // any stop; "Start server" restores them.
             resident.tray.stopped();
-            println!("stopped; the tray stays (Start server starts it again)");
+            log_info!("stopped; the tray stays (Start server starts it again)");
             Served::Paused
         }
         Stop::GaveUp { why, predecessor_gone } => {

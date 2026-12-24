@@ -321,6 +321,11 @@ impl Service {
         let Some(host) = &serving.update else { return };
         let Some((look, before)) = self.begin_check() else { return };
         let (_, answer) = resident::check(host, &serving.cfg).await;
+        crate::log_debug!(
+            "update: looked for a newer version: {} {}",
+            answer["state"].as_str().unwrap_or("no answer"),
+            answer["error"].as_str().or(answer["version"].as_str()).unwrap_or_default()
+        );
         self.end_check(look, model::after_check(answer["state"].as_str(), answer["version"].as_str(), asked, &before));
     }
 
@@ -389,6 +394,7 @@ impl Service {
 
     /// Carry out a pick. `serving`: the server, if it serves.
     pub async fn handle(&self, pick: ItemId, serving: Option<&Serving>) -> Result<(), String> {
+        crate::log_debug!("tray: {} was picked", pick.name());
         // What is there for developers is there in Developer mode only,
         // however the pick came.
         if pick.for_developers() && !model::shows_developer(&self.state()) {
