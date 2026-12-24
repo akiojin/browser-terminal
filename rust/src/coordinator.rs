@@ -447,7 +447,8 @@ struct Hello<'a> {
     /// says that with the answer (BT-009 FR-53).
     escapes: u64,
     /// The tab's shell was started just now: what asked is taken to be
-    /// waiting still, whatever was printed since.
+    /// waiting still, whatever was printed since. Not where the replay leaves
+    /// frames out.
     starting: bool,
     /// Input on this connection can name other sessions that get it too
     /// (BT-006 FR-11, item 17): a page shows what needs it only to a server that
@@ -1917,7 +1918,8 @@ impl Core {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
             return;
         }
-        if input.asked.is_some_and(|asked| !self.session_mut(id).is_some_and(|s| s.first_to_answer(asked))) {
+        // (While input is refused, no question is used up.)
+        if self.guard.accepts_work() && input.asked.is_some_and(|asked| !self.session_mut(id).is_some_and(|s| s.first_to_answer(asked))) {
             return; // (Another page was first, or nobody waits for it.)
         }
         let Some(source) = self.sessions.iter().find(|s| s.id == id) else { return };
@@ -2094,7 +2096,9 @@ impl Core {
             history_from,
             history_stopped,
             escapes: session.escapes,
-            starting: session.shell_started.elapsed() < SHELL_STARTING,
+            // (With frames left out, a page would give what was asked in front
+            // of them, and answered, the name of something else.)
+            starting: session.shell_started.elapsed() < SHELL_STARTING && !session.scrollback.leaves_frames_out(self.cfg.scrollback_cap),
             cast: true,
             assignment: &session.binding.assignment,
         })));
@@ -3880,6 +3884,24 @@ mod tests {
         rig.core.ws_input(&id, b, answer(7, b"7b"));
         let written: Vec<PtyOp> = [&b"1a"[..], b"2b", b"typed", b"4a", b"6b", b"3b", b"\x1b[I", b"7b"].iter().map(|d| PtyOp::Write(d.to_vec())).collect();
         assert_eq!(rig.ops(0, written.len()), written);
+    }
+
+    /// Frames that were drawn over are not sent: what lies in front of them
+    /// cannot be counted back to from the end.
+    #[test]
+    fn with_frames_left_out_a_page_is_not_told_that_the_shell_is_starting() {
+        let mut rig = rig_with_cap(1024);
+        let id = rig.attach_new().session();
+        rig.output(0, b"\x1b[?1049h\x1b[6n");
+        assert!(counted(&mut rig.attach_to(&id)).1);
+        for n in 0..40 {
+            rig.output(0, format!("\x1b[0m\x1b[H\x1b[2Jframe {n} {}", "x".repeat(80)).as_bytes());
+        }
+        let (escapes, starting) = counted(&mut rig.attach_to(&id));
+        assert_eq!((escapes, starting), (2 + 40 * 3, false));
+        // The program is left: the history is sent as it is.
+        rig.output(0, b"\x1b[?1049l$ ");
+        assert!(counted(&mut rig.attach_to(&id)).1);
     }
 
     #[test]
@@ -6751,15 +6773,19 @@ mod tests {
         std::fs::create_dir_all(&blocked).unwrap();
 
         let ticket = rig.core.ticket();
-        let mut answer = proceed(&mut rig, &ticket);
+        rig.output(0, b"\x1b[6n");
+        let mut answered = proceed(&mut rig, &ticket);
+        // (An answer that comes now is refused; it can be given again.)
+        rig.core.ws_input(&a.session(), a.attached.as_ref().unwrap().client, answer(1, b"no"));
         a.drain();
         deliver_final_save(&mut rig, &p);
-        assert_eq!(answer.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
+        assert_eq!(answered.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
         assert!(!rig.core.updating_flag().load(Ordering::Acquire));
         assert_eq!(a.drain(), [Outbound::Text(RESUMED_MSG.into())]);
         // The shell was never touched and takes input again.
         rig.core.input(&a.session(), b"dir\r".to_vec(), true);
-        assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"dir\r".to_vec())]);
+        rig.core.ws_input(&a.session(), a.attached.as_ref().unwrap().client, answer(1, b"yes"));
+        assert_eq!(rig.ops(0, 2), [PtyOp::Write(b"dir\r".to_vec()), PtyOp::Write(b"yes".to_vec())]);
         assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true]);
         assert!(rig.core.create(None, None, None).is_ok());
         assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
@@ -6870,6 +6896,7 @@ mod tests {
         let mut a = rig.attach_new();
         let id = a.session();
         rig.output(0, b"PS> work\r\n");
+        rig.core.session_mut(&id).unwrap().shell_started = Instant::now() - SHELL_STARTING;
         let ticket = rig.core.ticket();
         let mut answer = proceed(&mut rig, &ticket);
         deliver_final_save(&mut rig, &p);
@@ -6899,7 +6926,7 @@ mod tests {
         rig.core.ws_input(&id, a.attached.as_ref().unwrap().client, WsInput { data: b"stale".to_vec(), ..Default::default() });
         let mut a = rig.attach_to(&id);
         let got = a.drain();
-        assert!(matches!(&got[0], Outbound::Text(h) if h.contains("\"assignment\":0")));
+        assert!(matches!(&got[0], Outbound::Text(h) if h.contains("\"assignment\":0") && h.contains("\"starting\":true")));
         assert!(matches!(&got[1], Outbound::Binary(b) if b.ends_with(&crate::restore::restore_suffix(b"PS> work\r\n"))));
         // The fresh shell serves the same tab.
         rig.core.input(&id, b"dir\r".to_vec(), true);

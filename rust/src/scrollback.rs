@@ -1117,25 +1117,32 @@ impl History {
         self.replay_from(cap).1
     }
 
+    /// Where in the history the open span begins that a replay is sent whole.
+    fn open_span(&self, cap: usize) -> Option<usize> {
+        let entry = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base)? - self.base;
+        (self.len() > cap && entry <= self.len() - cap).then_some(entry)
+    }
+
+    /// The replay leaves frames out: what lies in front of them cannot be
+    /// counted back to from its end.
+    pub fn leaves_frames_out(&self, cap: usize) -> bool {
+        self.open_span(cap).is_some() && self.redraw.skip.is_some()
+    }
+
     /// [`History::replay`], and the stream offset of what it begins with:
     /// what lies in front of that offset is what the page was not sent.
     pub fn replay_from(&mut self, cap: usize) -> (usize, Vec<u8>) {
-        if self.len() > cap {
-            if let Some(entry) = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base) {
-                let entry = entry - self.base;
-                if entry <= self.len() - cap {
-                    if let Some(skip) = &self.redraw.skip {
-                        let mut out = self[entry..skip.from - self.base].to_vec();
-                        if let Some(v) = skip.visibility {
-                            let at = v - self.base;
-                            out.extend_from_slice(&self[at..at + b"\x1b[?25h".len()]);
-                        }
-                        out.extend_from_slice(&self[skip.to - self.base..]);
-                        return (self.base + entry, out);
-                    }
-                    return (self.base + entry, self[entry..].to_vec());
+        if let Some(entry) = self.open_span(cap) {
+            if let Some(skip) = &self.redraw.skip {
+                let mut out = self[entry..skip.from - self.base].to_vec();
+                if let Some(v) = skip.visibility {
+                    let at = v - self.base;
+                    out.extend_from_slice(&self[at..at + b"\x1b[?25h".len()]);
                 }
+                out.extend_from_slice(&self[skip.to - self.base..]);
+                return (self.base + entry, out);
             }
+            return (self.base + entry, self[entry..].to_vec());
         }
         let cut = scrollback_cut_offset(self, cap);
         if cut == 0 {
