@@ -15,6 +15,7 @@
 //! * [`restore`] — the pure planning half of a restore
 //! * [`store`] — `sessions.json`: reading (pure), saving, quarantine
 //! * [`audit`] — the audit log
+//! * [`applog`] — `logs/bt.log`, what the product says about itself
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
 //! * [`perf`] — `perf.log`, the page's performance snapshots
@@ -32,6 +33,7 @@
 //! The fixed launcher itself is the crate `launcher`; what it shares with
 //! the product (the install layout, the selection record) is `install`.
 
+pub mod applog;
 pub mod audit;
 pub mod autostart;
 pub mod bell;

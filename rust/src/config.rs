@@ -82,6 +82,15 @@ fn parse_profiles(value: Option<&toml::Value>) -> Vec<ProfileConfig> {
     profiles
 }
 
+impl Config {
+    /// "Developer mode" of the tray: the release-candidate channel is on
+    /// (BT-005 FR-23). Everything that is there for developers only asks
+    /// this and nothing else.
+    pub fn developer_mode(&self) -> bool {
+        self.update_channel.as_deref() == Some("rc")
+    }
+}
+
 #[derive(Debug)]
 pub struct Loaded {
     pub cfg: Config,

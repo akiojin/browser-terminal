@@ -11,6 +11,12 @@
 //! Right under it is the item that applies an offered update at once,
 //! without the notice (Issue #129) — always there, to be picked only
 //! while an update is offered.
+//!
+//! One submenu stands apart (BT-005 FR-23; Issue #222): what is there for
+//! developers. It is made once, with a fixed set of items of its own
+//! ([`DEVELOPER`]), and is in the menu — right under "Developer mode" —
+//! while that is on. While it is off the submenu is not in the menu at
+//! all. The items above are the same, in the same order, either way.
 
 /// The items, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,7 +30,17 @@ pub enum ItemId {
     Autostart,
     Channel,
     Quit,
+    /// In the submenu for developers: the log, and the folder it is in.
+    OpenLog,
+    OpenLogFolder,
 }
+
+/// The items of the submenu for developers, top to bottom.
+pub const DEVELOPER: &[ItemId] = &[ItemId::OpenLog, ItemId::OpenLogFolder];
+
+/// The submenu's own id and title.
+pub const DEVELOPER_ID: &str = "developer";
+pub const DEVELOPER_TITLE: &str = "Developer";
 
 /// The five groups, top to bottom, with a separator between two groups
 /// (Issue #34): the update first — it is what the icon's badge points at
@@ -38,6 +54,7 @@ pub const GROUPS: [&[ItemId]; 5] = [
 ];
 
 impl ItemId {
+    /// The items of the menu itself. (Those of the submenu: [`DEVELOPER`].)
     pub const ALL: [ItemId; 9] = [
         ItemId::Update,
         ItemId::UpdateNow,
@@ -62,11 +79,19 @@ impl ItemId {
             ItemId::Autostart => "autostart",
             ItemId::Channel => "channel",
             ItemId::Quit => "quit",
+            ItemId::OpenLog => "open-log",
+            ItemId::OpenLogFolder => "open-log-folder",
         }
     }
 
     pub fn from_name(name: &str) -> Option<ItemId> {
-        ItemId::ALL.into_iter().find(|id| id.name() == name)
+        ItemId::ALL.into_iter().chain(DEVELOPER.iter().copied()).find(|id| id.name() == name)
+    }
+
+    /// Whether the item is in the submenu for developers: a pick of it
+    /// counts only while Developer mode is on.
+    pub fn for_developers(self) -> bool {
+        DEVELOPER.contains(&self)
     }
 
     /// Whether the item carries a check mark (the two settings).
@@ -253,10 +278,32 @@ pub fn items(state: &State) -> Vec<Item> {
                 ItemId::Autostart => ("Start at login".to_string(), state.autostart_available, Some(state.autostart)),
                 ItemId::Channel => ("Developer mode".to_string(), state.has_config, Some(state.rc)),
                 ItemId::Quit => ("Quit".to_string(), true, None),
+                ItemId::OpenLog | ItemId::OpenLogFolder => unreachable!("not in the menu itself"),
             };
             Item { id, title, enabled, checked }
         })
         .collect()
+}
+
+/// The submenu for developers: every item of it, always, in its order.
+/// Whether it is in the menu is [`shows_developer`]'s to say.
+pub fn developer_items(_state: &State) -> Vec<Item> {
+    DEVELOPER
+        .iter()
+        .map(|&id| {
+            let (title, enabled, checked) = match id {
+                ItemId::OpenLog => ("Open log".to_string(), true, None),
+                ItemId::OpenLogFolder => ("Open log folder".to_string(), true, None),
+                _ => unreachable!("not in the submenu"),
+            };
+            Item { id, title, enabled, checked }
+        })
+        .collect()
+}
+
+/// Whether the submenu for developers is in the menu.
+pub fn shows_developer(state: &State) -> bool {
+    state.rc
 }
 
 /// The icon carries the update badge (FR-7): a newer version is offered.
@@ -304,6 +351,27 @@ mod tests {
             assert_eq!(ItemId::from_name(id.name()), Some(id));
         }
         assert_eq!(ItemId::from_name("status"), None);
+    }
+
+    /// FR-23 (Issue #222): what is there for developers is a submenu of
+    /// its own, there while Developer mode is on, and none of its items is
+    /// one of the menu's.
+    #[test]
+    fn the_submenu_for_developers_is_there_only_in_developer_mode() {
+        let mut state = state();
+        assert!(!shows_developer(&state));
+        let without = items(&state);
+        state.rc = true;
+        assert!(shows_developer(&state));
+        // The menu itself: only the check mark differs.
+        let changed = changes(&without, &items(&state));
+        assert_eq!(changed.iter().map(|item| item.id).collect::<Vec<_>>(), [ItemId::Channel]);
+        assert_eq!(developer_items(&state).iter().map(|item| item.id).collect::<Vec<_>>(), DEVELOPER);
+        for &id in DEVELOPER {
+            assert!(id.for_developers() && !ItemId::ALL.contains(&id));
+            assert_eq!(ItemId::from_name(id.name()), Some(id));
+        }
+        assert!(ItemId::ALL.iter().all(|id| !id.for_developers()));
     }
 
     /// FR-6, AC-1: whatever the state, the same items in the same order.

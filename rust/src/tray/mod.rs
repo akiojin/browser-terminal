@@ -55,6 +55,8 @@ pub(crate) enum ToIcon {
     Show(State),
     /// What the native menu holds right now, item by item, in its order.
     Read(mpsc::Sender<Vec<Item>>),
+    /// The same of the submenu for developers; `None`: it is not in the menu.
+    ReadDeveloper(mpsc::Sender<Option<Vec<Item>>>),
     Close,
 }
 
@@ -148,6 +150,15 @@ impl Icon {
     pub fn read(&self) -> Option<Vec<Item>> {
         let (reply, answer) = mpsc::channel();
         self.to_icon.send(ToIcon::Read(reply)).ok()?;
+        answer.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    /// The native submenu for developers as it is now (for checks):
+    /// `Some(None)` when it is not in the menu, `None` when the icon does
+    /// not answer.
+    pub fn read_developer(&self) -> Option<Option<Vec<Item>>> {
+        let (reply, answer) = mpsc::channel();
+        self.to_icon.send(ToIcon::ReadDeveloper(reply)).ok()?;
         answer.recv_timeout(std::time::Duration::from_secs(5)).ok()
     }
 

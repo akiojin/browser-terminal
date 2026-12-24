@@ -1,5 +1,5 @@
-//! The two things the menu does on the desktop: open the page in the
-//! user's browser, and put the token on the clipboard. Both are plain
+//! What the menu does on the desktop: open the page in the user's browser,
+//! open a file or a folder, and put the token on the clipboard. All are plain
 //! system calls from this process — no command is started, so no window
 //! can appear (BT-005 NFR-1).
 
@@ -29,6 +29,40 @@ pub fn open(url: &str) -> Result<(), String> {
     } else {
         Err(format!("the browser could not be opened (code {})", result as usize))
     }
+}
+
+/// Open a file with the program the user has for its kind, or a folder in
+/// the file manager. `path` is one the product made; one that is not
+/// there is an error, and nothing is opened.
+pub fn open_path(path: &std::path::Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("{} is not there", path.display()));
+    }
+    show_path(path)
+}
+
+#[cfg(windows)]
+fn show_path(path: &std::path::Path) -> Result<(), String> {
+    open(&path.to_string_lossy()).map_err(|_| format!("{} could not be opened", path.display()))
+}
+
+#[cfg(target_os = "macos")]
+fn show_path(path: &std::path::Path) -> Result<(), String> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        if NSWorkspace::sharedWorkspace().openURL(&url) {
+            Ok(())
+        } else {
+            Err(format!("{} could not be opened", path.display()))
+        }
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn show_path(_path: &std::path::Path) -> Result<(), String> {
+    Err("opening a file from the tray is not implemented on this system yet".to_string())
 }
 
 /// Replace the clipboard's content with `text`.

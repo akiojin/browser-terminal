@@ -13,6 +13,7 @@
 
 use super::model::{self, Asked, ItemId, State, Update};
 use super::{desktop, Icon};
+use crate::applog;
 use crate::autostart::{self, Place};
 use crate::config::{self, Config};
 use crate::coordinator::Coordinator;
@@ -52,6 +53,10 @@ pub struct Service {
     /// it says now, the lines before are what it said — there is no icon
     /// where tests run.
     shown: Option<PathBuf>,
+    /// DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_DEVELOPER=<file>`): the titles of
+    /// the submenu for developers, a line each, whenever the menu is sent
+    /// a state; an empty file while the submenu is not in the menu.
+    developer_shown: Option<PathBuf>,
 }
 
 impl Service {
@@ -72,8 +77,19 @@ impl Service {
             picks_from_file(file.into(), picks.clone(), opened.clone());
         }
         let shown = std::env::var_os("BT_DEBUG_TRAY_SHOWN").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
-        let service =
-            Arc::new(Service { cfg_path, install, place, state: Mutex::new(state), icon: Mutex::new(None), picks, checks: Default::default(), opened, shown });
+        let developer_shown = std::env::var_os("BT_DEBUG_TRAY_DEVELOPER").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
+        let service = Arc::new(Service {
+            cfg_path,
+            install,
+            place,
+            state: Mutex::new(state),
+            icon: Mutex::new(None),
+            picks,
+            checks: Default::default(),
+            opened,
+            shown,
+            developer_shown,
+        });
         // The icon says "the menu opens" on its own thread, in the middle
         // of the click; what follows from it is done here, on a thread
         // that may wait for the icon. It ends with the service.
@@ -113,6 +129,15 @@ impl Service {
                 let _ = file.write_all(format!("{}\n", model::items(&state)[0].title).as_bytes());
             }
         }
+        if let Some(file) = &self.developer_shown {
+            let items = if model::shows_developer(&state) { model::developer_items(&state) } else { Vec::new() };
+            let _ = std::fs::write(file, items.iter().map(|item| format!("{}\n", item.title)).collect::<String>());
+        }
+    }
+
+    /// The directory of the config file.
+    fn config_dir(&self) -> &std::path::Path {
+        self.cfg_path.parent().unwrap_or(std::path::Path::new("."))
     }
 
     /// The menu is being opened (the icon said so). "Up to date" has been
@@ -150,10 +175,11 @@ impl Service {
             .is_some_and(|install| matches!(autostart::status(&self.place, install), Ok(autostart::Status::On)));
         self.change(|state| {
             state.has_config = cfg.is_some();
-            state.rc = cfg.as_ref().is_some_and(|cfg| cfg.update_channel.as_deref() == Some("rc"));
+            state.rc = cfg.as_ref().is_some_and(Config::developer_mode);
             state.autostart_available = available;
             state.autostart = registered;
         });
+        applog::set_debug(cfg.as_ref().is_some_and(Config::developer_mode));
     }
 
     /// Put the icon up, once. A tray that cannot be shown is said and is
@@ -298,7 +324,14 @@ impl Service {
 
     /// Carry out a pick. `serving`: the server, if it serves.
     pub async fn handle(&self, pick: ItemId, serving: Option<&Serving>) -> Result<(), String> {
+        // What is there for developers is there in Developer mode only,
+        // however the pick came.
+        if pick.for_developers() && !model::shows_developer(&self.state()) {
+            return Err(format!("{} needs Developer mode", pick.name()));
+        }
         let result = match pick {
+            ItemId::OpenLog => desktop::open_path(&applog::file(self.config_dir())),
+            ItemId::OpenLogFolder => desktop::open_path(&applog::dir(self.config_dir())),
             ItemId::Open => match serving {
                 Some(serving) => {
                     let address = crate::update::local::address(&serving.cfg.bind, serving.cfg.port);
@@ -465,6 +498,26 @@ mod tests {
         let why = service.handle(ItemId::Channel, None).await.unwrap_err();
         assert!(!why.contains("t0ken"), "{why}");
         assert!(!service.state().has_config);
+    }
+
+    /// FR-23 (Issue #222): a pick for developers counts in Developer mode
+    /// only, and the log is the one beside this config.
+    #[tokio::test]
+    async fn the_log_is_opened_in_developer_mode_only() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        for pick in [ItemId::OpenLog, ItemId::OpenLogFolder] {
+            assert_eq!(service.handle(pick, None).await.unwrap_err(), format!("{} needs Developer mode", pick.name()));
+        }
+        service.handle(ItemId::Channel, None).await.unwrap();
+        // (There is no log here: nothing is opened, and the reason names it.)
+        let why = service.handle(ItemId::OpenLog, None).await.unwrap_err();
+        assert_eq!(why, format!("{} is not there", f.dir.join("logs").join("bt.log").display()));
+        let why = service.handle(ItemId::OpenLogFolder, None).await.unwrap_err();
+        assert_eq!(why, format!("{} is not there", f.dir.join("logs").display()));
+        // Off again: as before.
+        service.handle(ItemId::Channel, None).await.unwrap();
+        assert!(service.handle(ItemId::OpenLog, None).await.is_err_and(|why| why.contains("needs Developer mode")));
     }
 
     /// AC-1 without the icon: the toggle goes to the registration, and
