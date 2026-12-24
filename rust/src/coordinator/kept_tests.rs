@@ -502,6 +502,11 @@ fn the_end_of_the_server_says_what_became_of_the_final_save() {
         rig.core.handle(Command::Shutdown { reply });
         let ending = rig.backend.ending.lock().unwrap().clone();
         assert_eq!(ending[0], format!("quit after {before}"));
+        if store {
+            // What went wrong is on record.
+            let noted = p.audit_lines().iter().any(|l| l.contains("a note"));
+            assert_eq!(noted, kept);
+        }
         ending[1..].to_vec()
     };
     assert_eq!(end(true, true, false), ["Done", "settle"]);

@@ -349,6 +349,7 @@ fn a_field_more_is_read_past() {
         wrote,
         serde_json::json!({
             "version": 1, "id": request.id.to_string(), "epoch": request.epoch.to_string(),
+            "boot": super::super::identity::boot().unwrap(),
             "writer": { "pid": writer.pid, "created": writer.created },
             "targets": [{ "seat": "00000000", "birth": me[0].birth.to_string(), "holder": { "pid": holder.pid, "created": holder.created } }],
         })
@@ -666,4 +667,19 @@ fn the_restore_is_held_as_long_as_the_request_is_there() {
     reclaim(&area, &targets[0]).unwrap();
     assert!(cleared(&area, &request));
     assert!(super::super::check(&area.0).is_ok());
+}
+
+#[test]
+fn a_request_from_before_a_start_of_the_computer_is_told_apart() {
+    let area = Area::new();
+    let request = accepted(&area, &seats(1));
+    // What is read back is what was asked, with the start it was asked in.
+    assert_eq!(requests(&area.0).unwrap().readable, std::slice::from_ref(&request));
+    assert!(request.boot.is_some() && !request.from_before());
+    assert!(Request { boot: Some([7; 16]), ..request.clone() }.from_before());
+    // One that does not say so is no evidence.
+    let mut old = serde_json::to_value(&request).unwrap();
+    old.as_object_mut().unwrap().remove("boot");
+    let old: Request = serde_json::from_value(old).unwrap();
+    assert!(old.boot.is_none() && !old.from_before());
 }
