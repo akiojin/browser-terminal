@@ -18,7 +18,10 @@
 //! `experiments::ALL`), and is in the menu — right under "Developer mode" —
 //! while that is on. While it is off the submenu is not in the menu at
 //! all. The items above are the same, in the same order, either way.
+//! Its first items are to be read, not picked: what the product measures
+//! about itself (FR-25; Issue #223).
 
+use crate::diagnostics::Diagnostics;
 use crate::experiments;
 
 /// The items, by what they do.
@@ -33,9 +36,17 @@ pub enum ItemId {
     Autostart,
     Channel,
     Quit,
+    /// In the submenu for developers: what is measured (FR-25).
+    Uptime,
+    Sessions,
+    Store,
+    Memory,
+    Clients,
     /// In the submenu for developers: the log, and the folder it is in.
     OpenLog,
     OpenLogFolder,
+    /// The same: write the diagnostics file (FR-26).
+    ExportDiagnostics,
     /// … and a switch for each experiment (FR-27): its place in
     /// `experiments::ALL`.
     Experiment(usize),
@@ -43,7 +54,16 @@ pub enum ItemId {
 
 /// The items of the submenu for developers, top to bottom. Under them are
 /// the experiments ([`developer_ids`]).
-pub const DEVELOPER: &[ItemId] = &[ItemId::OpenLog, ItemId::OpenLogFolder];
+pub const DEVELOPER: &[ItemId] = &[
+    ItemId::Uptime,
+    ItemId::Sessions,
+    ItemId::Store,
+    ItemId::Memory,
+    ItemId::Clients,
+    ItemId::OpenLog,
+    ItemId::OpenLogFolder,
+    ItemId::ExportDiagnostics,
+];
 
 /// Every item of the submenu for developers, top to bottom.
 pub fn developer_ids() -> impl Iterator<Item = ItemId> {
@@ -91,8 +111,14 @@ impl ItemId {
             ItemId::Autostart => "autostart",
             ItemId::Channel => "channel",
             ItemId::Quit => "quit",
+            ItemId::Uptime => "uptime",
+            ItemId::Sessions => "sessions",
+            ItemId::Store => "store",
+            ItemId::Memory => "memory",
+            ItemId::Clients => "clients",
             ItemId::OpenLog => "open-log",
             ItemId::OpenLogFolder => "open-log-folder",
+            ItemId::ExportDiagnostics => "export-diagnostics",
             ItemId::Experiment(at) => experiments::ALL[at].id,
         }
     }
@@ -163,6 +189,9 @@ pub struct State {
     /// channel when it is a release candidate (`0.5.1-rc.1`).
     pub version: String,
     pub update: Update,
+    /// What was measured last. `None`: nothing was, and in particular
+    /// while Developer mode is off.
+    pub diagnostics: Option<Diagnostics>,
 }
 
 /// Who asked the channel.
@@ -294,7 +323,7 @@ pub fn items(state: &State) -> Vec<Item> {
                 ItemId::Autostart => ("Start at login".to_string(), state.autostart_available, Some(state.autostart)),
                 ItemId::Channel => ("Developer mode".to_string(), state.has_config, Some(state.rc)),
                 ItemId::Quit => ("Quit".to_string(), true, None),
-                ItemId::OpenLog | ItemId::OpenLogFolder | ItemId::Experiment(_) => unreachable!("not in the menu itself"),
+                _ => unreachable!("not in the menu itself"),
             };
             Item { id, title, enabled, checked }
         })
@@ -304,11 +333,19 @@ pub fn items(state: &State) -> Vec<Item> {
 /// The submenu for developers: every item of it, always, in its order.
 /// Whether it is in the menu is [`shows_developer`]'s to say.
 pub fn developer_items(state: &State) -> Vec<Item> {
+    let unknown = Diagnostics::default();
+    let measured = state.diagnostics.as_ref().unwrap_or(&unknown);
     developer_ids()
         .map(|id| {
             let (title, enabled, checked) = match id {
+                ItemId::Uptime => (format!("Uptime: {}", measured.uptime_text()), false, None),
+                ItemId::Sessions => (format!("Sessions: {}", measured.sessions_text()), false, None),
+                ItemId::Store => (format!("Store: {}", measured.store_text()), false, None),
+                ItemId::Memory => (format!("Memory: {}", measured.memory_text()), false, None),
+                ItemId::Clients => (format!("Connected clients: {}", measured.clients_text()), false, None),
                 ItemId::OpenLog => ("Open log".to_string(), true, None),
                 ItemId::OpenLogFolder => ("Open log folder".to_string(), true, None),
+                ItemId::ExportDiagnostics => ("Export diagnostics".to_string(), true, None),
                 ItemId::Experiment(at) => (experiments::ALL[at].title.to_string(), true, Some(state.experiments.contains(&id.name()))),
                 _ => unreachable!("not in the submenu"),
             };
@@ -347,6 +384,7 @@ mod tests {
             experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            diagnostics: None,
         }
     }
 
@@ -391,6 +429,33 @@ mod tests {
         assert!(ItemId::ALL.iter().all(|id| !id.for_developers()));
     }
 
+    /// FR-25 (Issue #223): what is measured is on top of the submenu, to be
+    /// read and not picked, and a new value changes a title and no more.
+    #[test]
+    fn what_is_measured_is_on_top_of_the_submenu() {
+        use crate::diagnostics::{Memory, Serving, Sessions, StoreSize};
+        let mut state = state();
+        state.rc = true;
+        let said = |state: &State| developer_items(state).into_iter().take(5).map(|item| item.title).collect::<Vec<_>>();
+        assert_eq!(said(&state), ["Uptime: unknown", "Sessions: unknown", "Store: unknown", "Memory: unknown", "Connected clients: unknown"]);
+        let before = developer_items(&state);
+        assert!(before.iter().take(5).all(|item| !item.enabled && item.checked.is_none()));
+        assert!(before.iter().skip(5).all(|item| item.enabled));
+        let memory = Memory { resident: 50 << 20, private: None };
+        state.diagnostics = Some(Diagnostics {
+            uptime: Some(std::time::Duration::from_secs(11520)),
+            memory: Some(memory),
+            serving: Serving::Now { sessions: Some(Sessions { open: 5, running: 4 }), clients: 2, store: StoreSize::Bytes(3 << 20) },
+        });
+        let now = said(&state);
+        assert_eq!(now[..3], ["Uptime: 3 h 12 min", "Sessions: 5 open (4 running)", "Store: 3.0 MiB"]);
+        assert!(now[3].starts_with("Memory: 50.0 MiB "), "{}", now[3]);
+        assert_eq!(now[4], "Connected clients: 2");
+        assert_eq!(changes(&before, &developer_items(&state)).len(), 5);
+        // The menu itself has nothing of it.
+        assert!(items(&state).iter().all(|item| !item.title.contains("MiB")));
+    }
+
     /// FR-27 (Issue #225): every experiment there is has its switch, under
     /// the submenu's other items, and the switch says whether it is on.
     #[test]
@@ -432,6 +497,7 @@ mod tests {
                     experiments: Vec::new(),
                     version: "0.5.1".into(),
                     update: update.clone(),
+                    diagnostics: None,
                 };
                 let menu = items(&state);
                 // The version that runs is in the update item, always.

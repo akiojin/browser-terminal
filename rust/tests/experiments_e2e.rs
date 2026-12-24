@@ -1,5 +1,5 @@
-//! The experiments of Developer mode (Issue #225; BT-005 AC-19, BT-006
-//! AC-37) with the built product: picked in the tray's submenu — through
+//! The experiments of Developer mode (Issue #225; BT-005 AC-20, BT-006
+//! AC-38) with the built product: picked in the tray's submenu — through
 //! `BT_DEBUG_TRAY_PICKS`, a menu cannot be clicked from a test —, kept in
 //! the config, and told to the pages that are open.
 

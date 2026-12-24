@@ -14,6 +14,7 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use browser_terminal::diagnostics::{Diagnostics, Memory, Serving, Sessions, StoreSize};
     use browser_terminal::tray::model::{self, ItemId, State, Update};
     use browser_terminal::tray::{self, Icon};
     use std::sync::mpsc;
@@ -47,6 +48,7 @@ fn main() {
             experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            diagnostics: None,
         };
         let (picks, picked) = mpsc::channel();
         let icon = Icon::start(&state, move |id| {
@@ -58,9 +60,18 @@ fn main() {
         assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
         // One icon at a time.
         assert!(Icon::start(&state, |_| {}).is_err());
-        let steps: [&dyn Fn(&mut State); 13] = [
+        let steps: [&dyn Fn(&mut State); 15] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
+            // What is measured (FR-25): a change to items that are there.
+            &|s| {
+                s.diagnostics = Some(Diagnostics {
+                    uptime: Some(std::time::Duration::from_secs(90)),
+                    memory: Some(Memory { resident: 50 << 20, private: Some(40 << 20) }),
+                    serving: Serving::Now { sessions: Some(Sessions { open: 5, running: 4 }), clients: 2, store: StoreSize::Bytes(3 << 20) },
+                })
+            },
+            &|s| s.diagnostics.as_mut().unwrap().serving = Serving::Stopped,
             &|s| s.experiments = vec!["sample"],
             &|s| s.experiments = Vec::new(),
             &|s| s.update = Update::Checking,

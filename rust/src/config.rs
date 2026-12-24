@@ -183,6 +183,19 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
+/// The keys of a config. (`idle_timeout_minutes` is the Node server's: it
+/// is written into every new config and read by nobody.)
+const KEYS: &[&str] = &[
+    "port", "token", "bind", "machine_label", "shell", "scrollback_bytes", "api_enabled", "persist_sessions", "audit_log",
+    "update_channel", "tray_enabled", "profiles", "experiments", "idle_timeout_minutes",
+];
+
+/// How many keys in the text of a config are none of its keys. Only how
+/// many: nobody knows what they hold.
+pub fn unknown_keys(text: &str) -> usize {
+    text.parse::<toml::Table>().map_or(0, |raw| raw.keys().filter(|key| !KEYS.contains(&key.as_str())).count())
+}
+
 /// Two UUIDs without dashes, as the Node server generates it.
 fn generate_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
