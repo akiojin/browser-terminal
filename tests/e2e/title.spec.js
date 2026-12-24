@@ -159,6 +159,6 @@ test("a tab with a name keeps its name: the title is in the tooltip only", async
   await page.keyboard.press("Enter");
   await expect(tab(page, titled.id).locator(".tuser")).toHaveText("Editor", { timeout: 15000 });
   await expect(tab(page, titled.id).locator(".ttitle")).toHaveCount(0);
-  await expect(tab(page, titled.id)).toHaveAttribute("title", `${label} · Editor (titled) — vim README.md`);
+  await expect(tab(page, titled.id)).toHaveAttribute("title", `Editor · ${label} (titled) — vim README.md`);
   expect(await listed(titled.id)).toMatchObject({ name: label, user_name: "Editor", title: "vim README.md" });
 });

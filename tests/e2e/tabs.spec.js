@@ -304,10 +304,27 @@ test("a tab shows its shell number beside its name, also after a rename and afte
   await expect(active.locator(".tname")).toContainText("bt Mac tray work");
   expect(await active.locator(".tnum").innerText()).toBe(activeNumber);
   await whole(active);
-  // The number comes first, the name after it; the tab is no wider than before.
-  expect(await active.locator(".tname").evaluate((el) => el.textContent)).toBe(activeNumber + " · " + long);
-  expect(await active.getAttribute("title")).toBe(activeNumber + " · " + long);
+  // The name comes first, the number after it (Issue #256); the tab is no wider than before.
+  expect(await active.locator(".tname").evaluate((el) => el.textContent)).toBe(long + " · " + activeNumber);
+  expect(await active.getAttribute("title")).toBe(long + " · " + activeNumber);
   expect(await numbers()).toEqual(before);
+  // As it is seen: the name begins the row, and the number ends it, below or beside it.
+  const seen = await active.evaluate((el) => {
+    const [name, num] = [".tuser", ".tnum"].map((part) => el.querySelector(part).getClientRects());
+    return { name: { x: name[0].x, y: name[0].y }, end: name[name.length - 1].bottom, num: { x: num[0].x, y: num[0].y, bottom: num[0].bottom } };
+  });
+  expect(seen.num.y > seen.name.y || (seen.num.y === seen.name.y && seen.num.x > seen.name.x), JSON.stringify(seen)).toBe(true);
+  expect(seen.num.bottom).toBeGreaterThanOrEqual(seen.end - 1);
+  // The same order in what the page calls it elsewhere: the close button, the list of the tabs.
+  expect(await active.locator(".tclose").getAttribute("aria-label")).toBe("Close " + long + " · " + activeNumber);
+  await page.keyboard.press("Alt+Shift+F");
+  await expect(page.locator("#tabslist .tpick", { hasText: long })).toContainText(long + " · " + activeNumber);
+  await page.keyboard.press("Escape");
+  // Renamed again, the input stands where the name was: before the number.
+  await active.dblclick();
+  await expect(page.locator("#renameinput")).toBeFocused();
+  expect((await page.locator("#renameinput").boundingBox()).x).toBeLessThan((await active.locator(".tnum").boundingBox()).x);
+  await page.keyboard.press("Escape");
   await page.screenshot({ path: test.info().outputPath("tab-number-and-name.png") });
 
   // Opened again, the tabs carry the same numbers, the renamed one too.
@@ -320,6 +337,15 @@ test("a tab shows its shell number beside its name, also after a rename and afte
   const renamed = page.locator("#tabs .tab", { hasText: "bt Mac tray work" });
   expect(await renamed.locator(".tnum").innerText()).toBe(activeNumber);
   await whole(renamed);
+
+  // In a group and pinned it is the same; a tab without a name says its number alone.
+  const unnamed = page.locator("#tabs .tab:not(.active)");
+  expect(await unnamed.locator(".tname").evaluate((el) => el.textContent)).toMatch(/^shell-\d+$/);
+  const send = (method, path, body) => fetch(base + path, { method, headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  expect((await send("POST", "/groups", { sessions: [renamedId], name: "work" })).status).toBe(200);
+  expect((await send("PATCH", "/sessions/" + renamedId, { pinned: true })).status).toBe(200);
+  await expect(page.locator(`#tabs .tab.pinned[data-id="${renamedId}"]`)).toBeVisible();
+  expect(await renamed.locator(".tname").evaluate((el) => el.textContent)).toBe(long + " · " + activeNumber);
 });
 
 test("there is no Rename button: the name is changed in the tab", async ({ page }) => {
