@@ -128,6 +128,9 @@ directly. Humans can of course use it as a plain browser terminal too.
   their last tab moves out, closes or exits. An empty group you create
   stays available until you use it or delete it. **+** opens a session
   in the current group.
+- The menu of a tab or of a group's heading opens from the keyboard too:
+  with the focus on it, press Shift+F10 or the menu key — on a Mac,
+  Ctrl+Return.
 - Each group remembers the session that was looked at last in it: opening
   a folded group, or going to a group with **Alt+Shift+↑** / **↓**, lands
   there. A folded group's heading says how many sessions it has, and how

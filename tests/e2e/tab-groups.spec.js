@@ -34,6 +34,8 @@ const path = require("path");
 
 const TOKEN = "e2e-" + require("crypto").randomBytes(16).toString("hex");
 const AUTH = { Authorization: `Bearer ${TOKEN}` };
+// The key for the menu of a tab, on the keyboard of the machine the browser runs on (Issue #353).
+const MENU_KEY = process.platform === "darwin" ? "Control+Enter" : "Shift+F10";
 let server, tmp, base, cfg;
 
 function freePort() {
@@ -730,14 +732,70 @@ test("another page shows a group as soon as it is made, changed or deleted — a
   await expect(tab(other, c)).toHaveClass(/active/);
 });
 
+// (The keyboard is told by navigator.platform, which the tests set.)
+const on = (page, platform) => page.addInitScript((p) => Object.defineProperty(navigator, "platform", { get: () => p }), platform);
+
+test("on a Mac Ctrl+Return opens the menu of a tab and of a heading, and does nothing else", async ({ page }) => {
+  await on(page, "MacIntel");
+  const [a, b, c] = await make(3);
+  const g = await group([c], "keys");
+  await open(page, a, 3);
+  const before = await serverGroups();
+  const items = page.locator("#tabmenu");
+  await tab(page, b).focus();
+  // Held down: the first item, which has the focus, is not chosen by it.
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Enter");
+  await expect(menu(page, "new")).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Control");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(menu(page, "new")).toBeFocused();
+  await expect(tab(page, a)).toHaveClass(/active/);
+  await page.keyboard.press("Escape");
+  await expect(items).toBeHidden();
+  await expect(tab(page, b)).toBeFocused();
+  // On the × of a tab: the tab's menu, and the tab is not closed.
+  await tab(page, b).locator(".tclose").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect(menu(page, "new")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
+  await expect(page.locator("#tabs .tab")).toHaveCount(3);
+  // On a heading: the group's, and the group is not folded.
+  await chip(page, g).focus();
+  await page.keyboard.press("Control+Enter");
+  await expect(menu(page, "rename")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(chip(page, g)).toBeFocused();
+  expect(await serverGroups()).toEqual(before);
+  // Return alone is what it was.
+  await tab(page, b).focus();
+  await page.keyboard.press("Enter");
+  await expect(tab(page, b)).toHaveClass(/active/);
+  await expect(items).toBeHidden();
+});
+
+test("on any other keyboard Ctrl+Enter goes to the tab, as before", async ({ page }) => {
+  await on(page, "Win32");
+  const [a, b] = await make(2);
+  await open(page, a, 2);
+  await tab(page, b).focus();
+  await page.keyboard.press("Control+Enter");
+  await expect(tab(page, b)).toHaveClass(/active/);
+  await expect(page.locator("#tabmenu")).toBeHidden();
+});
+
 test("the keyboard makes a group, moves a tab between the groups, folds a group, moves it and deletes it", async ({ page }) => {
   const [a, b, c] = await make(3);
   await open(page, a, 3);
-  // The menu of the focused tab: Shift+F10.
+  // The menu of the focused tab.
   await tab(page, a).focus();
   await page.keyboard.press("ArrowDown");
   await expect(tab(page, b)).toBeFocused();
-  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press(MENU_KEY);
   await expect(menu(page, "new")).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(page.locator("#tabs .tginput")).toBeFocused();
@@ -778,12 +836,12 @@ test("the keyboard makes a group, moves a tab between the groups, folds a group,
   await expect.poll(serverGroups).toEqual([["keys", "blue", false, [b]], ["General", "grey", false, [c, a]]]);
   await expect(tab(page, b)).toHaveClass(/active/);
   await expect(chip(page, g)).toBeFocused();
-  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press(MENU_KEY);
   await expect(menu(page, "rename")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.locator("#tabmenu")).toBeHidden();
   await expect(chip(page, g)).toBeFocused();
-  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press(MENU_KEY);
   await page.keyboard.press("End");
   await expect(menu(page, "ungroup")).toBeFocused();
   await page.keyboard.press("Enter");

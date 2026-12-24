@@ -3881,7 +3881,7 @@ else {
   // (Without a navigator: Node has one of its own, whose platform is a
   // Mac's on a Mac — and the keys would be named as there. On a Mac's and
   // on another keyboard, each is asked for by name below.)
-  const helpersFor = (navigator) => new Function("navigator", html.slice(hBegin, hEnd) + "\nreturn { KEY_ACTIONS, keyCombos, keyComboWhyNot, keyActionOf, keysFrom, keysStored, keySet, keyShown, keyShownOn, keyAltName, keysOf, tabKeyAction };")(navigator);
+  const helpersFor = (navigator) => new Function("navigator", html.slice(hBegin, hEnd) + "\nreturn { KEY_ACTIONS, keyCombos, keyComboWhyNot, keyActionOf, keysFrom, keysStored, keySet, keyShown, keyShownOn, keyAltName, menuKeyOf, keysOf, tabKeyAction };")(navigator);
   try { k = helpersFor(undefined); } catch (e) { failures++; console.log("FAIL: the helpers for the keys are not there: " + e.message); }
   if (k) {
     const ev = (key, code, mods) => Object.assign({ key, code, altKey: false, shiftKey: false, ctrlKey: false, metaKey: false }, mods);
@@ -3947,6 +3947,10 @@ else {
     eq(k.KEY_ACTIONS.flatMap((a) => a.keys).filter((c) => /Alt/.test(k.keyShownOn(c, true))).join(","), "", "keys: no key of the page is shown with \"Alt\" on a Mac");
     eq(k.KEY_ACTIONS.flatMap((a) => a.keys).map((c) => k.keyShown(c)).join("|"), k.KEY_ACTIONS.flatMap((a) => a.keys).map((c) => k.keyShownOn(c, false)).join("|"), "keys: without a navigator, the keyboard is not a Mac's");
     eq([k.keyAltName(true), k.keyAltName(false), k.keyAltName()].join(","), "Option,Alt,Alt", "keys: the name of the Alt key");
+    // The key for the menu of a tab, on a Mac (Issue #353).
+    const press = (key, ...mods) => ({ key, ctrlKey: mods.includes("ctrl"), altKey: mods.includes("alt"), shiftKey: mods.includes("shift"), metaKey: mods.includes("meta") });
+    eq([press("Enter", "ctrl"), press("Enter"), press("Enter", "ctrl", "shift"), press("Enter", "ctrl", "alt"), press("Enter", "ctrl", "meta"), press("Enter", "meta"), press(" ", "ctrl"), press("F10", "shift")].map((e) => k.menuKeyOf(e, true)).join(","), "true,false,false,false,false,false,false,false", "keys: Ctrl+Return, and it alone, opens the menu of a tab on a Mac");
+    eq([k.menuKeyOf(press("Enter", "ctrl"), false), k.menuKeyOf(press("Enter", "ctrl")), helpersFor({ platform: "MacIntel" }).menuKeyOf(press("Enter", "ctrl"))].join(","), "false,false,true", "keys: …and nowhere else");
     // The keyboard is told by navigator.platform.
     const on = (platform) => { const h = helpersFor({ platform }); return [h.keyShown("Alt+Shift+T"), h.keyAltName(), /Ctrl, (\w+) or Cmd/.exec(h.keyComboWhyNot("A"))[1]].join(","); };
     eq(["MacIntel", "iPad", "iPhone", "Win32", "Linux x86_64", "", undefined].map(on).join("|"), "Option+Shift+T,Option,Option|Option+Shift+T,Option,Option|Option+Shift+T,Option,Option|Alt+Shift+T,Alt,Alt|Alt+Shift+T,Alt,Alt|Alt+Shift+T,Alt,Alt|Alt+Shift+T,Alt,Alt", "keys: a Mac's keyboard by navigator.platform, any other otherwise");
