@@ -834,7 +834,7 @@ const UI_CHECKS = [
         await page.click('#tabmenu [data-item="rename"]');
         await page.fill('#sessionsubtitle', '');
         await page.click('#sessionedit button.primary');
-        await waitTabs(page, (t) => t[0]?.text === 'gwt · Build');
+        await waitTabs(page, (t) => t[0]?.text === 'Build · gwt');
       } finally {
         await stopServer(s);
       }
