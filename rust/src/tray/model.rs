@@ -344,6 +344,17 @@ pub fn shows_developer(state: &State) -> bool {
     state.rc
 }
 
+/// The ids of what is in the menu, top to bottom: every item, and the
+/// submenu for developers under "Developer mode" while it is there.
+pub fn order(state: &State) -> Vec<String> {
+    let mut ids: Vec<String> = ItemId::ALL.iter().map(|id| id.name().to_string()).collect();
+    if shows_developer(state) {
+        let above = ItemId::ALL.iter().position(|id| *id == ItemId::Channel).expect("it is an item");
+        ids.insert(above + 1, DEVELOPER_ID.to_string());
+    }
+    ids
+}
+
 /// The icon carries the update badge (FR-7): a newer version is offered.
 pub fn badge(state: &State) -> bool {
     matches!(state.update, Update::Available(_) | Update::Held { .. } | Update::Announced { .. })

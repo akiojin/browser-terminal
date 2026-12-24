@@ -55,8 +55,17 @@ const LEFT_OUT: &[&str] = &[
     "Environment variables, and anything about signing keys.",
 ];
 
-/// The parts of the file whose texts are constants of this build.
-const OWN_WORDS: &[&str] = &["/contents/", "/product/", "/server/"];
+/// What a secret that was taken out leaves.
+const TAKEN_OUT: &str = "<redacted>";
+
+/// Whether the text at `place` of the file is a constant of this build,
+/// whatever it was made from.
+fn own_words(place: &str) -> bool {
+    ["/contents/", "/product/", "/server/", "/config/in_effect_after_a_restart/"].iter().any(|own| place.starts_with(own))
+        || ["/config/settings/update_channel", "/install/last_update/phase", "/install/last_update/update", "/install/last_update/service", "/install/last_update/recovery"]
+            .contains(&place)
+        || (place.starts_with("/sessions/") && place.ends_with("/state"))
+}
 
 /// Everything the file is made from.
 pub struct Collected {
@@ -126,6 +135,16 @@ impl Secrets {
         }
     }
 
+    /// What can be said of the token once [`Secrets::found_in`] has found
+    /// nothing.
+    fn about_the_token(&self) -> &'static str {
+        if self.tokens.iter().all(|token| token.len() >= applog::SHORTEST_SECRET) {
+            "The access token, before this file was written: it is not in it."
+        } else {
+            "The access token is shorter than 8 characters: it was taken out where it stands as a word of its own, and only there. Set a longer one before you give this file to anybody."
+        }
+    }
+
     /// `text` — from outside this program — without them.
     ///
     /// A token shorter than [`applog::SHORTEST_SECRET`] is part of many
@@ -133,13 +152,17 @@ impl Secrets {
     /// own. (The log itself leaves such a token alone; this file goes
     /// further.)
     pub fn take_out(&self, text: &str) -> String {
-        self.tokens.iter().chain(&self.private).fold(text.to_string(), |text, secret| {
-            if secret.len() < applog::SHORTEST_SECRET {
+        // (What is left in their place could itself be somebody's value:
+        // it is written when all of them are out.)
+        let gap = |text: String| text.replace(TAKEN_OUT, "\0");
+        let out = self.tokens.iter().chain(&self.private).fold(gap(text.to_string()), |text, secret| {
+            gap(if secret.len() < applog::SHORTEST_SECRET {
                 without_word(&without_word(&text, secret), &form_encoded(secret))
             } else {
                 applog::without_secret(&text, secret)
-            }
-        })
+            })
+        });
+        out.replace('\0', TAKEN_OUT)
     }
 
     /// The last look, at the finished file: which kind of secret is in it
@@ -151,7 +174,7 @@ impl Secrets {
     ///   be found by chance in any text: there a whole value that IS the
     ///   token counts.
     /// * A private value is often an ordinary word (`production`, a target
-    ///   triple). In what this build says of itself ([`OWN_WORDS`]) it
+    ///   triple). In what this build says of itself ([`own_words`]) it
     ///   says nothing, and must not make the export impossible for good:
     ///   it is not looked for there.
     pub fn found_in(&self, file: &[u8]) -> Option<String> {
@@ -161,7 +184,12 @@ impl Secrets {
             if self.tokens.iter().any(|token| short(token) || holds(text.as_bytes(), token)) {
                 return Some(format!("the token is in it, at {place}"));
             }
-            if !OWN_WORDS.iter().any(|own| place.starts_with(own)) && self.private.iter().any(|value| holds(text.as_bytes(), value)) {
+            if own_words(&place) {
+                continue;
+            }
+            // (`redacted` can be somebody's value too.)
+            let text = text.replace(TAKEN_OUT, "\0");
+            if self.private.iter().any(|value| holds(text.as_bytes(), value)) {
                 return Some(format!("a private value of a managed profile is in it, at {place}"));
             }
         }
@@ -194,7 +222,7 @@ fn holds(bytes: &[u8], secret: &str) -> bool {
     let quoted = json!(secret).to_string();
     let spellings = [secret, &quoted[1..quoted.len() - 1], &form_encoded(secret)].map(|spelling| spelling.as_bytes().to_vec());
     let found = |bytes: &[u8]| spellings.iter().any(|spelling| bytes.windows(spelling.len()).any(|part| part == spelling));
-    found(bytes) || found(&percent_decoded(bytes))
+    found(bytes) || (bytes.contains(&b'%') && found(&percent_decoded(bytes)))
 }
 
 fn form_encoded(text: &str) -> String {
@@ -230,7 +258,7 @@ fn without_word(text: &str, word: &str) -> String {
         let (before, after) = (text[..at].chars().next_back(), text[at + word.len()..].chars().next());
         if !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric) {
             out.push_str(&text[rest..at]);
-            out.push_str("<redacted>");
+            out.push_str(TAKEN_OUT);
             rest = at + word.len();
         }
     }
@@ -249,6 +277,8 @@ fn settings(cfg: &Config, secrets: &Secrets) -> Value {
         "persist_sessions": cfg.persist_sessions,
         "scrollback_bytes": cfg.scrollback_bytes,
         "update_channel": channel(cfg),
+        // (`"RC"` is the stable channel, and somebody wonders why.)
+        "update_channel_is_neither": cfg.update_channel.as_deref().is_some_and(|channel| !["rc", "stable"].contains(&channel)),
         "tray_enabled": cfg.tray_enabled,
         "audit_log_is_set": cfg.audit_log.is_some(),
         "machine_label_is_set": cfg.machine_label.is_some(),
@@ -350,7 +380,7 @@ pub fn assemble(from: &Collected, secrets: &Secrets) -> Value {
     let not_in_effect: Vec<&str> = match (&shown, &from.running) {
         (Some(Value::Object(shown)), Some(running)) => {
             let running = settings(running, secrets);
-            let differs = |(name, value): &(&String, &Value)| *name != "update_channel" && running[name.as_str()] != **value;
+            let differs = |(name, value): &(&String, &Value)| !name.starts_with("update_channel") && running[name.as_str()] != **value;
             shown.iter().filter(differs).map(|(name, _)| name.as_str()).collect()
         }
         _ => Vec::new(),
@@ -366,9 +396,9 @@ pub fn assemble(from: &Collected, secrets: &Secrets) -> Value {
             "included": INCLUDED,
             "left_out": LEFT_OUT,
             "searched_for": [
-                "The access token, before this file was written: it is not in it.",
+                secrets.about_the_token(),
                 if from.private_values_known {
-                    "The private values of the managed profiles that have 8 characters or more: they are not in it."
+                    "The private values of the managed profiles, line by line: no line of 8 characters or more is in it. Shorter ones were not looked for."
                 } else {
                     "NOT the private values of the managed profiles: profiles.json could not be read. (Nothing here is taken from it.)"
                 },
@@ -682,7 +712,7 @@ mod tests {
         let keys: Vec<&String> = config["settings"].as_object().unwrap().keys().collect();
         assert_eq!(
             keys,
-            ["port", "bind", "api_enabled", "persist_sessions", "scrollback_bytes", "update_channel", "tray_enabled", "audit_log_is_set", "machine_label_is_set", "shell", "profiles"]
+            ["port", "bind", "api_enabled", "persist_sessions", "scrollback_bytes", "update_channel", "update_channel_is_neither", "tray_enabled", "audit_log_is_set", "machine_label_is_set", "shell", "profiles"]
         );
         assert_eq!(
             file["log"],
@@ -763,6 +793,8 @@ mod tests {
         from.log = vec!["listening on 127.0.0.1:18000".into()];
         let secrets = secrets("18000", &[]);
         let file = assemble(&from, &secrets);
+        // (What is not promised is said.)
+        assert!(file["contents"]["searched_for"][0].as_str().unwrap().contains("shorter than 8 characters"));
         assert_eq!((&file["config"]["settings"]["port"], &file["log"][0]), (&json!(18000), &json!("listening on 127.0.0.1:<redacted>")));
         assert_eq!(secrets.found_in(&serde_json::to_vec(&file).unwrap()), None);
     }
@@ -770,9 +802,19 @@ mod tests {
     /// Private values that are ordinary words do not stop the export.
     #[test]
     fn a_private_value_that_is_a_word_of_this_program_does_not_stop_the_export() {
-        let secrets = secrets(TOKEN, &["terminals", build::TARGET, "/srv/project"]);
+        let secrets = secrets(TOKEN, &["terminals", build::TARGET, "/srv/project", "restarting", "redacted", "scrollback_bytes", "not_needed", "checking"]);
         let mut from = plain();
-        from.server = Server::Serving(vec![info("aaaa1111", "a", "/srv/project")]);
+        let mut restarting = info("aaaa1111", "a", "/srv/project");
+        restarting.restarting = true;
+        from.server = Server::Serving(vec![restarting]);
+        from.running = Some(config::parse_config("token = \"t\"\nscrollback_bytes = 1").unwrap());
+        from.install = Some(Install {
+            dir: "/i".into(),
+            slot: None,
+            selection: Err("none".into()),
+            launch: None,
+            last_update: Ok(Some(Run::new("r", "1.0.0", "1.0.1", 1))),
+        });
         let file = assemble(&from, &secrets);
         assert_eq!((&file["sessions"][0]["cwd"], &file["product"]["target"]), (&json!("<redacted>"), &json!(build::TARGET)));
         assert_eq!(secrets.found_in(&serde_json::to_vec(&file).unwrap()), None);

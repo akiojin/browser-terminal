@@ -299,7 +299,7 @@ fn a_silent_peer_blocks_the_trial_until_its_deadline() {
     };
     let intent = json!({
         "area":area.0,"seat":id,"birth":status.birth,"host":me,"slot":"a",
-        "launcher":null,"digest":"0".repeat(64),"version":"0.5.1","protocol":2,"args":[]
+        "launcher":null,"digest":"0".repeat(64),"version":"0.5.1","protocol":3,"args":[]
     });
     fs::write(dir.join("intent"), intent.to_string()).unwrap();
     fs::write(
@@ -443,4 +443,85 @@ fn handoff_fences_old_operations_and_revokes_partial_acquisition() {
     assert!(one.shell.is_running() && one.holder.is_running());
     area.call(a, "stop", &one.birth);
     area.call(b, "stop", &two.birth);
+}
+
+/// BT-003 FR-87/90 with a process for every host. The history is what the
+/// program wrote, once, though one host left without saving anything.
+#[test]
+fn the_output_waits_for_the_next_host_and_the_input_arrives() {
+    let area = Area::new();
+    let id = "a1000001";
+    let first = area.call(id, "listen", "");
+    let step = |name: &str| {
+        let out = area.invoke(Slot::A, id, name, "");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: {error}");
+    };
+    let history = || {
+        let kept: serde_json::Value =
+            serde_json::from_slice(&fs::read(area.0.join("kept.json")).unwrap()).unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(kept["history"].clone()).unwrap();
+        // Every place of the output once, whatever the bytes say.
+        assert_eq!(kept["point"]["out"], bytes.len());
+        String::from_utf8(bytes).unwrap()
+    };
+    step("first");
+    assert!(!history().contains("<two>"));
+    step("gone");
+    step("second");
+    let text = history();
+    for word in ["<sized>", "<one>", "<two>", "<three>"] {
+        assert_eq!(text.matches(word).count(), 1, "{word} in {text:?}");
+    }
+    // Written before the resize. The console of Windows answers that with
+    // its whole screen, and this is on it (BT-009 FR-9).
+    let ready = text.matches("ready").count();
+    assert!(
+        (1..=if cfg!(windows) { 2 } else { 1 }).contains(&ready),
+        "{text:?}"
+    );
+    step("stuck");
+    assert!(!first.shell.is_running() && first.holder.is_running());
+    step("last");
+    let done = area.call(id, "stop", &first.birth);
+    assert_eq!((done.holder, done.exited), (first.holder, true));
+    assert!(!first.holder.is_running());
+}
+
+/// A seat whose output nobody could fetch must not start.
+#[test]
+fn no_program_starts_when_the_place_of_its_output_is_taken() {
+    let area = Area::new();
+    let out = area.invoke(Slot::A, "a1000001", "taken", "");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+}
+
+/// #358. A peer that connects and says nothing.
+#[test]
+fn a_silent_peer_does_not_keep_the_writer_out() {
+    use browser_terminal::supervisor::holder::transport::{self, Endpoint};
+    use std::time::Instant;
+
+    let area = Area::new();
+    let id = "a1000001";
+    let first = area.call(id, "start", "");
+    let birth = Uuid::parse_str(&first.birth).unwrap();
+    for endpoint in [Endpoint::Seat(birth), Endpoint::Output(birth)] {
+        let mut silent = transport::connect(endpoint, first.holder.pid).unwrap();
+        // One of them has begun a message.
+        if matches!(endpoint, Endpoint::Output(_)) {
+            silent.write_all(&[7]).unwrap();
+        }
+        let start = Instant::now();
+        let step = match endpoint {
+            Endpoint::Seat(_) => "inspect",
+            _ => "ticks",
+        };
+        let again = area.call(id, step, "");
+        assert_eq!((again.holder, again.shell), (first.holder, first.shell));
+        assert!(!again.exited && start.elapsed() < Duration::from_secs(10));
+        drop(silent);
+    }
+    area.call(id, "stop", &first.birth);
 }
