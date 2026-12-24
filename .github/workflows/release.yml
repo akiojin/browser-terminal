@@ -47,10 +47,14 @@ on:
       - rust/src/update/publish.rs
       - rust/src/update/manifest.rs
 
-# One release at a time: an RC's number is taken from the tags that
-# exist, so the run before must have published before the next one looks.
+# One RC at a time: an RC's number is taken from the tags that exist, so
+# the run before must have published before the next one looks. A run that
+# waits is replaced by the next push to develop (that push contains it); a
+# tag's run has a group of its own, so that no push replaces it.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('release-rehearsal-{0}', github.ref) || 'release' }}
+  group: >-
+    ${{ github.event_name == 'pull_request' && format('release-rehearsal-{0}', github.ref) ||
+    github.ref_type == 'tag' && format('release-{0}', github.ref) || 'release' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -139,8 +143,8 @@ jobs:
             fi
           done
 
-  # Everything ci.yml has, on Windows, Linux and macOS. It hands nothing to
-  # the jobs below but its result.
+  # Everything ci.yml has, on Windows, Linux and macOS. The jobs below take
+  # its result and nothing else (`sign` checks where the products are from).
   verify:
     name: verify
     needs: plan
@@ -165,6 +169,12 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-latest }
           # The oldest Ubuntu runner there is: the lowest glibc.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+    # Each row sets the one of its target.
+    outputs:
+      x86_64-pc-windows-msvc: ${{ steps.name.outputs.x86_64-pc-windows-msvc }}
+      aarch64-apple-darwin: ${{ steps.name.outputs.aarch64-apple-darwin }}
+      x86_64-apple-darwin: ${{ steps.name.outputs.x86_64-apple-darwin }}
+      x86_64-unknown-linux-gnu: ${{ steps.name.outputs.x86_64-unknown-linux-gnu }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -189,11 +199,14 @@ jobs:
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release --locked --target "$TARGET" --bin browser-terminal
       - name: the product under its release name
+        id: name
         run: |
           EXE=""; if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
           mkdir -p ../dist
           cp "target/$TARGET/release/browser-terminal$EXE" "../dist/browser-terminal-$VERSION-$TARGET$EXE"
           echo "PRODUCT=../dist/browser-terminal-$VERSION-$TARGET$EXE" >> "$GITHUB_ENV"
+          SUM="$(shasum -a 256 < "../dist/browser-terminal-$VERSION-$TARGET$EXE" | cut -c 1-64)"
+          echo "$TARGET=$SUM" >> "$GITHUB_OUTPUT"
       - name: the product says the version and commit of this run
         run: |
           WANT="browser-terminal $VERSION ($GITHUB_SHA, $TARGET)"
@@ -282,6 +295,25 @@ jobs:
           pattern: product-*
           path: dist
           merge-multiple: true
+      # The checks run beside the build in the same workflow run and could
+      # leave an artifact of any name.
+      - name: these are the products that the build jobs made, and nothing else
+        if: steps.key.outputs.present == 'true'
+        env:
+          WINDOWS: ${{ needs.build.outputs.x86_64-pc-windows-msvc }}
+          MAC_ARM: ${{ needs.build.outputs.aarch64-apple-darwin }}
+          MAC_INTEL: ${{ needs.build.outputs.x86_64-apple-darwin }}
+          LINUX: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }}
+        run: |
+          {
+            echo "$WINDOWS  browser-terminal-$VERSION-x86_64-pc-windows-msvc.exe"
+            echo "$MAC_ARM  browser-terminal-$VERSION-aarch64-apple-darwin"
+            echo "$MAC_INTEL  browser-terminal-$VERSION-x86_64-apple-darwin"
+            echo "$LINUX  browser-terminal-$VERSION-x86_64-unknown-linux-gnu"
+          } > made
+          cat made
+          (cd dist && sha256sum --check --strict ../made)
+          test "$(find dist -mindepth 1 | wc -l)" -eq 4
       - name: the release tool
         if: steps.key.outputs.present == 'true'
         working-directory: rust

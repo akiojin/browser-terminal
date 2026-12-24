@@ -9,7 +9,7 @@
 # Usage: .github/ci-scope.sh <base commit> <commit>
 set -euo pipefail
 
-files="$(git diff --name-only --no-renames "$1" "$2")"
+files="$(git -c core.quotePath=false diff --name-only --no-renames "$1" "$2")"
 code=false
 holder=false
 while IFS= read -r file; do
@@ -21,8 +21,10 @@ while IFS= read -r file; do
     .github/workflows/ci.yml | .github/ci-scope.sh) code=true holder=true ;;
     rust/Cargo.* | rust/build.rs | rust/rust-toolchain.toml) code=true holder=true ;;
     rust/src/supervisor.rs | rust/src/supervisor/* | rust/src/pty/* | rust/src/update/*) code=true holder=true ;;
-    rust/src/main.rs | rust/src/coordinator.rs | rust/src/guard.rs | rust/src/image.rs) code=true holder=true ;;
-    rust/src/split.rs | rust/src/split/*) code=true holder=true ;;
+    rust/src/coordinator.rs | rust/src/coordinator/* | rust/src/split.rs | rust/src/split/*) code=true holder=true ;;
+    rust/src/main.rs | rust/src/server.rs | rust/src/guard.rs | rust/src/image.rs) code=true holder=true ;;
+    rust/src/store.rs | rust/src/restore.rs | rust/src/scrollback.rs | rust/src/session_lock.rs) code=true holder=true ;;
+    rust/install/* | rust/launcher/*) code=true holder=true ;;
     rust/tests/holder_e2e.rs | rust/tests/kept_e2e.rs | rust/tests/quit_e2e.rs) code=true holder=true ;;
     rust/tests/update_e2e.rs | rust/tests/support/* | rust/spikes/291/*.rs) code=true holder=true ;;
     *) code=true ;;

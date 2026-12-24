@@ -42,8 +42,18 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      # Only against develop is anything left out. A pull request on another
+      # branch keeps its checks when its base becomes develop, and what they
+      # left out because it was the other branch's would never have run.
       - id: scope
-        run: .github/ci-scope.sh HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ "$BASE" = develop ]; then
+            .github/ci-scope.sh HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+          else
+            printf 'code=true\nholder=true\n' | tee -a "$GITHUB_OUTPUT"
+          fi
 
   # The page the server serves (src/ui.html): the unit tests of its
   # terminal emulator. They are plain Node scripts with no dependencies.
@@ -156,7 +166,9 @@ jobs:
           export BT_LAUNCHERS_DIR="$RUNNER_TEMP/launchers"
           mkdir "$BT_LAUNCHERS_DIR"
           touch "$BT_LAUNCHERS_DIR"/{bt,bt.exe,btw.exe}
-          cargo check --locked --all-targets --features supervisor-lab --target x86_64-pc-windows-msvc --target aarch64-apple-darwin
+          for features in "" supervisor-lab; do
+            cargo check --locked --all-targets --features "$features" --target x86_64-pc-windows-msvc --target aarch64-apple-darwin
+          done
 
   rust-windows:
     name: rust (windows-latest)

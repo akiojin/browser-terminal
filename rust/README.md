@@ -1500,6 +1500,8 @@ A pull request runs the part that is needed to judge it:
 - `.github/ci-scope.sh` decides from the names of the changed files what a
   change can affect. A change of documents only (`docs/`, `specs/`, `*.md`)
   runs none of these, and makes no release candidate.
+- A pull request whose base is not `develop` leaves nothing out: its checks
+  stay when the base becomes `develop`.
 - The label `all-systems` is for a change whose behaviour on Windows or macOS
   has to be seen before the merge (the tray, the installer, the POSIX PTY on
   macOS). It counts from the next push.
@@ -1534,6 +1536,8 @@ The manual **Version Release** workflow bumps the current version on
 stable release is public it pushes one more commit to `develop`, increasing
 the patch component in both Cargo files to start the next RC cycle.
 For example, releasing 0.6.0 starts RCs for 0.6.1.
+Nothing is merged into `develop` until it is through: a merge would replace
+a waiting run of its RC.
 
 A release holds the product for each target as a bare binary
 (`browser-terminal-<version>-<target>[.exe]`; Windows x86_64, macOS arm64
@@ -1560,7 +1564,8 @@ The jobs:
    run's version and commit. In a pull request that changes the pipeline the
    Linux row also rehearses manifest, signature and check with a key made
    on the spot and thrown away.
-3. **sign**, in the `release` environment — writes the manifest, signs it
+3. **sign**, in the `release` environment — compares the products with the
+   SHA-256 that each build job gave, writes the manifest, signs it
    and `SHA256SUMS` with the secret `BT_RELEASE_SIGNING_KEY`, and checks
    the result with the keys built into the product (`EMBEDDED_KEYS` in
    `src/update/build.rs`): what passes is what an installed product
