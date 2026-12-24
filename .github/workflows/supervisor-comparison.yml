@@ -122,6 +122,26 @@ jobs:
           cargo test --locked --features supervisor-lab --test update_e2e \
             comparison_route_ -- --test-threads=1 --nocapture | tee route-results.log
           node spikes/291/route_results.cjs "$RUNNER_OS" < route-results.log
+      # What the acceptance on real machines runs with a real CLI (BT-008 FR-20),
+      # here with a stand-in for it. That counts for nothing but the test.
+      - name: Rehearse the acceptance with a stand-in for the CLI
+        shell: bash
+        env:
+          BT_ACCEPT_CLI: stand-in
+          BT_ACCEPT_RUNS: 1
+          BT_ACCEPT_OUT: ${{ runner.temp }}/accept
+        run: |
+          (cd rust/conformance && npm ci)
+          cd rust
+          cargo test --locked --features supervisor-lab --test update_e2e \
+            real_cli:: -- --ignored --nocapture
+      - name: Keep what the rehearsal saw
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accept-${{ matrix.os }}
+          path: ${{ runner.temp }}/accept
+          if-no-files-found: ignore
       - name: Interrupt publication at both boundaries in both layouts
         if: runner.os == 'macOS'
         working-directory: rust
