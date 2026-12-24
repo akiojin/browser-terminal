@@ -89,7 +89,7 @@ fn restart_waits_for_exit_and_rejects_stale_events_and_input() {
         .create_group("work", None, std::slice::from_ref(&id))
         .unwrap();
     let key = acquire(&mut r, &id);
-    r.output(0, b"kept");
+    r.output(0, b"kept\x1b]0;left open");
     r.core.session_mut(&id).unwrap().cwd_tracked = true;
     let mut answer = restart(&mut r, &id, Some(&key), "saved");
     p.disk.flush();
@@ -125,6 +125,9 @@ fn restart_waits_for_exit_and_rejects_stale_events_and_input() {
     assert!(seat.scrollback.starts_with(b"kept"));
     assert!(!seat.scrollback.windows(5).any(|w| w == b"stale"));
     assert!(r.ops(1, 0).is_empty());
+    // Were the title the old shell left open read on, this bell would end it.
+    r.output(1, b"new\x07");
+    assert_eq!(r.list()[0].title, "");
 }
 
 #[test]

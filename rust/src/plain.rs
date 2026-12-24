@@ -39,15 +39,15 @@ enum State {
     #[default]
     Ground,
     Esc,
-    /// After `ESC (` and its like: one more character belongs to it.
-    Charset,
+    /// After `ESC (` and its like: up to the final character.
+    Inter,
     Csi,
-    /// An OSC: ends with BEL or ST.
+    /// An OSC: BEL ends it, and what ends every string.
     Osc,
-    /// A DCS, SOS, PM or APC: ends with ST.
+    /// The `ESC` that ended an OSC: of an ST, or it was cut off.
+    OscEsc,
+    /// A DCS, SOS, PM or APC: ESC, CAN and SUB end it (BT-009 FR-53).
     Str,
-    /// `ESC` inside an OSC or a string: `\` ends it.
-    StrEsc(bool),
 }
 
 /// How many columns a character takes: none (it joins the one before),
@@ -483,8 +483,10 @@ impl PlainText {
                         State::Osc
                     }
                     'P' | 'X' | '^' | '_' => State::Str,
-                    '(' | ')' | '*' | '+' | '#' | '%' | ' ' => State::Charset,
-                    '\x1b' => State::Esc,
+                    ' '..='/' => State::Inter,
+                    '\x18' | '\x1a' => State::Ground,
+                    // (A control character, a character of the text: passed over.)
+                    c if !(' '..='~').contains(&c) => State::Esc,
                     'c' => {
                         // A reset of the terminal: the main screen, cleared.
                         self.alt = false;
@@ -510,7 +512,11 @@ impl PlainText {
                     }
                 }
             }
-            State::Charset => self.state = State::Ground,
+            State::Inter => match c {
+                '\x1b' => self.state = State::Esc,
+                '0'..='~' | '\x18' | '\x1a' => self.state = State::Ground,
+                _ => {}
+            },
             State::Csi => match c {
                 '\x1b' => self.state = State::Esc,
                 '\x18' | '\x1a' => self.state = State::Ground,
@@ -528,28 +534,29 @@ impl PlainText {
                     self.state = State::Ground;
                     self.osc(out);
                 }
-                '\x1b' => self.state = State::StrEsc(true),
+                '\x18' | '\x1a' => self.state = State::Ground,
+                '\x1b' => self.state = State::OscEsc,
                 // (Its start is kept: enough to know an image's reference.)
                 _ if self.params.len() < 64 => self.params.push(c),
                 _ => {}
             },
-            State::Str => {
-                if c == '\x1b' {
-                    self.state = State::StrEsc(false);
-                }
-            }
-            State::StrEsc(osc) => {
-                if osc && (c == '\\' || c == '\x07') {
+            State::OscEsc => match c {
+                '\\' => {
+                    self.state = State::Ground;
                     self.osc(out);
                 }
-                self.state = match c {
-                    '\\' => State::Ground,
-                    '\x1b' => State::StrEsc(osc),
-                    '\x07' if osc => State::Ground,
-                    _ if osc => State::Osc,
-                    _ => State::Str,
+                '\x1b' => {}
+                // It was cut off: the ESC begins something else.
+                c => {
+                    self.state = State::Esc;
+                    self.take(c, out);
                 }
-            }
+            },
+            State::Str => match c {
+                '\x1b' => self.state = State::Esc,
+                '\x18' | '\x1a' => self.state = State::Ground,
+                _ => {}
+            },
         }
     }
 
@@ -726,6 +733,8 @@ mod tests {
         // BT-003 FR-80: the reference the server leaves for an image.
         same_in_any_pieces(b"plot: \x1b]7373;bt;image;3;640;480;auto;auto;1;0\x07\r\nnext\r\n", "plot: [image 640x480]\nnext\n");
         same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b\\b\r\n", "a[image 2x3]b\n");
+        // One that is cut off is none (BT-009 FR-53).
+        same_in_any_pieces(b"a\x1b]7373;bt;image;12;2;3;40;50%;0;1\x18b\x1b]7373;bt;image;12;2;3;40;50%;0;1\x1b[1mc\r\n", "abc\n");
         // One that could not be shown, other OSCs, and what only looks like one: nothing.
         same_in_any_pieces(b"a\x1b]7373;bt;image;0;big\x07b\x1b]0;title\x07c\x1b]7373;bt;image;1;x;2\x07d\x1b]7373;bt;image;1;640\x07e\r\n", "abcde\n");
         // In the alternate screen nothing is text.

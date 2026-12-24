@@ -1,0 +1,66 @@
+name: Page E2E
+
+# The page in the runner's own Chrome, against the server built here
+# (Issue #245). Apart from ci.yml: it takes longer than the rest, and only
+# a change to the page, to what serves it or to these tests can break it.
+# macOS once a night: its runners are few, and ci.yml needs them.
+on:
+  pull_request:
+    paths:
+      - 'src/ui.html'
+      - 'tests/e2e/**'
+      - 'playwright.config.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'rust/src/server.rs'
+      - 'rust/src/coordinator.rs'
+      - 'rust/src/scrollback.rs'
+      - '.github/workflows/page-e2e.yml'
+  schedule:
+    - cron: '0 17 * * *' # 02:00 in Japan
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  page:
+    name: page (${{ matrix.os }}, ${{ matrix.shard }}/3)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        shard: [1, 2, 3]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: page-e2e
+          save-if: ${{ matrix.shard == 1 }}
+      - name: cargo build
+        working-directory: rust
+        run: cargo build --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: playwright
+        run: npx playwright test --shard=${{ matrix.shard }}/3
+      - name: upload the pictures of what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: page-e2e-${{ matrix.os }}-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: ignore

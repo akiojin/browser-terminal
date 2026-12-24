@@ -24,11 +24,9 @@
 use crate::audit::{AuditLog, LineAudit};
 use crate::disk::DiskQueue;
 use crate::guard::{FinalSave, Guard, Proceed, State as GuardState, Ticket, TicketSession, Token};
-use crate::bell::BellTracker;
-use crate::commands::{CommandView, Commands};
-use crate::osc7::Osc7Tracker;
+use crate::commands::CommandView;
 use crate::image::{Image, Images};
-use crate::title::TitleTracker;
+use crate::readers::Readers;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
@@ -662,11 +660,9 @@ struct Session {
     alive: bool,
     pty: Option<PtyWorker>,
     cwd: String,
-    osc7: Osc7Tracker,
     /// The title the program gave its terminal (BT-003 FR-72), read out
     /// of the output; empty: none. Not saved: a new shell has none.
     title: String,
-    titles: TitleTracker,
     /// The images its programs showed, lifted out of its output (BT-003 FR-80).
     images: Images,
     /// The profile it was opened with (BT-003 FR-70): the shell it gets
@@ -691,10 +687,9 @@ struct Session {
     /// session (BT-003 FR-82). Not so for a session that was opened again
     /// from a past one.
     untouched: bool,
-    /// Where the output is, as far as telling a bell takes.
-    bells: BellTracker,
-    /// The commands the shell's marks tell of (BT-003 FR-71).
-    commands: Commands,
+    /// Reads the bell, the title, the cwd and the shell's commands out of
+    /// the output (BT-003 FR-68, FR-71, FR-72, FR-92).
+    readers: Readers,
     /// A page has shown this tab in this run. One that was never shown
     /// is not marked: what a shell prints as it starts is not news.
     shown: bool,
@@ -1264,10 +1259,8 @@ impl Core {
                     session.transcript.feed(&suffix, cap.saturating_mul(4));
                     // (The marker ends whatever the old shell left open — an
                     // escape string, say: the new shell's output is read anew.)
-                    session.bells = BellTracker::default();
-                    session.commands.shell_restarted();
+                    session.readers.shell_restarted();
                     // (The title was the old shell's programs'.)
-                    session.titles = TitleTracker::default();
                     session.title.clear();
                     // (An image the old shell left unfinished is none. Those
                     // that were shown stay: the history still refers to them.)
@@ -1645,9 +1638,7 @@ impl Core {
             alive: pty.is_some(),
             pty,
             cwd: cwd.to_string_lossy().into_owned(),
-            osc7: Osc7Tracker::default(),
             title: String::new(),
-            titles: TitleTracker::default(),
             // (Numbered apart from every number an earlier run of the
             // server gave out: the history that is restored still names those.)
             images: Images::numbered_apart(),
@@ -1659,8 +1650,7 @@ impl Core {
             color: None,
             group: String::new(),
             untouched: new.restored.is_none(),
-            bells: BellTracker::default(),
-            commands: Commands::default(),
+            readers: Readers::default(),
             shown: false,
             unseen: false,
             bell: false,
@@ -1894,8 +1884,8 @@ impl Core {
             session: session.id.clone(),
             name: session.name.clone(),
             alive: session.alive,
-            integrated: session.commands.integrated(),
-            commands: session.commands.view(since),
+            integrated: session.readers.commands.integrated(),
+            commands: session.readers.commands.view(since),
         })
     }
 
@@ -2049,7 +2039,8 @@ impl Core {
         if data.is_empty() {
             return; // (all of it is an image that has not ended yet)
         }
-        if let Some(cwd) = session.osc7.feed(&data) {
+        let read = session.readers.feed(&data);
+        if let Some(cwd) = read.cwd {
             session.cwd_tracked = true;
             if cwd != session.cwd {
                 session.cwd = cwd;
@@ -2058,7 +2049,7 @@ impl Core {
             }
         }
         // (The title: pages read it in the list of the sessions.)
-        if let Some(title) = session.titles.feed(&data) {
+        if let Some(title) = read.title {
             session.title = title;
         }
         // What is kept of it (BT-003 FR-37), found from the new bytes:
@@ -2067,16 +2058,14 @@ impl Core {
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
         session.touch();
-        session.commands.feed(&data);
-        let rang = session.bells.feed(&data);
         session.broadcast(&Outbound::Binary(data));
         // Nobody is looking at a tab that was shown before: it is marked
         // (BT-003 FR-68). (The pages that are gone were dropped just now.)
         let mut news = false;
         if session.shown && !session.clients.iter().any(|(id, _)| !session.away.contains(id)) {
-            news = !session.unseen || (rang && !session.bell);
+            news = !session.unseen || (read.rang && !session.bell);
             session.unseen = true;
-            session.bell |= rang;
+            session.bell |= read.rang;
         }
         if news {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
@@ -6458,6 +6447,23 @@ mod tests {
 
     /// The candidate did not come up: the old host takes up service again
     /// and every tab gets a shell back, under its id, with the marker.
+    #[test]
+    fn what_the_old_shell_left_open_is_over_when_a_handover_is_resumed() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let _a = rig.attach_new();
+        rig.output(0, b"PS> \x1b]0;left open");
+        let ticket = rig.core.ticket();
+        let _answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        rig.emit(0, PtyEvent::Exited);
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        // Were it read on, the fresh shell's bell would end that title.
+        rig.output(1, b"new\x07");
+        assert_eq!(rig.list()[0].title, "");
+    }
+
     #[test]
     fn resuming_after_a_handover_gives_every_tab_a_fresh_shell() {
         let p = Persisted::new();

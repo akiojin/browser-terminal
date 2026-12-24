@@ -106,10 +106,11 @@ const api = (method, url, body) => fetch(`${base}${url}`, { method, headers: { .
 const allText = (page) => page.evaluate(() => term.scrollbackText() + "\n" + term.screenText());
 
 // A new tab whose program has said READY. (A page that attaches before that
-// gets it as new output, and rightly has it read out.)
+// gets it as new output, and rightly has it read out. The console of
+// Windows moves the cursor over the prompt's space instead of printing it.)
 async function started() {
   const info = await (await api("POST", "/api/sessions", { profile: "echo" })).json();
-  await expect.poll(async () => (await (await api("GET", `/api/transcript?session=${info.id}&since=0`)).json()).text, { timeout: 30000 }).toMatch(/READY\r*\n> /);
+  await expect.poll(async () => (await (await api("GET", `/api/transcript?session=${info.id}&since=0`)).json()).text, { timeout: 30000 }).toMatch(/READY\s*\n>/);
   return info;
 }
 const tab = (page, id) => page.locator(`#tabs .tab[data-id="${id}"]`);
