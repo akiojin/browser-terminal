@@ -1267,6 +1267,8 @@ pub struct Core {
     waiting: Vec<created::Waiting>,
     /// Those that are open and not in the store.
     unsaved: Vec<String>,
+    /// The one of them whose save was asked for again, until the answer.
+    asked_again: Option<String>,
     /// When the delayed save is due, while one is pending.
     persist_due: Option<Instant>,
     /// The store was unusable and could not be preserved: nothing is
@@ -1328,6 +1330,7 @@ impl Core {
             opening: None,
             waiting: Vec::new(),
             unsaved: Vec::new(),
+            asked_again: None,
             persist_due: None,
             saves_blocked: false,
             #[cfg(test)]
@@ -1695,9 +1698,10 @@ impl Core {
             && !self.saves_blocked
             && self.guard.accepts_work()
             && self.cfg.store.is_some()
-            && self.persist_due.is_none()
         {
-            self.persist_due = Some(Instant::now() + PERSIST_DELAY);
+            // (A later one can be due: `created::AGAIN`.)
+            let soon = Instant::now() + PERSIST_DELAY;
+            self.persist_due = Some(self.persist_due.map_or(soon, |due| due.min(soon)));
         }
     }
 
@@ -2511,11 +2515,13 @@ impl Core {
         }
         let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let note = format!("\r\n\x1b[33m[the shell could not be started: {why}]\x1b[0m\r\n");
+        let cap = self.cfg.scrollback_cap;
         let Some(session) = self.session_mut(id) else { return };
         session.alive = false;
         session.pty = None;
         session.binding = restart::interrupted(session.binding.clone(), "spawn_failed");
         session.scrollback.append(note.as_bytes());
+        session.transcript.feed(note.as_bytes(), cap.saturating_mul(4));
         session.broadcast(&Outbound::Binary(note.into_bytes()));
         let kept = session.kept.take();
         self.release(kept);
@@ -3521,7 +3527,7 @@ impl Core {
                 }
                 Err(()) => drop(reply.send(None)),
             },
-            Command::Opened { id, saved } => self.opened_saved(&id, saved),
+            Command::Opened { id, saved } => self.opened_answer(&id, saved),
             Command::Detach { session, client } => {
                 if let Some(s) = self.session_mut(&session) {
                     s.clients.retain(|(id, _)| *id != client);

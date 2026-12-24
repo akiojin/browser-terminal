@@ -1190,7 +1190,7 @@ mod confirm_test;
 #[path = "../../tests/support/query.rs"]
 mod query;
 
-use browser_terminal::supervisor::holder::Status;
+use browser_terminal::supervisor::holder::{transport, Status};
 
 // A failing assertion must not strand an independent holder.
 struct Cleanup<'a>(&'a Status);
@@ -1497,4 +1497,193 @@ fn product_holder_stop_after_an_update_that_was_not_applied() {
     let mut host = host;
     world.pick("quit");
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+}
+
+// Stands in for a holder built from another version: a process of its own
+// for the candidate, at the end of the real channel. As the product's holder
+// does, it hangs up on a request in a protocol that it does not speak.
+struct OtherHolder {
+    status: Status,
+    speaks: Arc<AtomicUsize>,
+    asked: Arc<Mutex<Vec<(u64, Value)>>>,
+    serving: Option<std::thread::JoinHandle<()>>,
+}
+impl OtherHolder {
+    fn endpoint(&self) -> transport::Endpoint {
+        transport::Endpoint::Seat(self.status.birth.parse().unwrap())
+    }
+    fn start(lab: &Lab, common: u64) -> Self {
+        use transport::{serve, Endpoint};
+        const VERSION: &str = "0.4.0";
+        let me = ProcessId::current();
+        let birth = uuid::Uuid::new_v4();
+        let area = lab.dir.canonicalize().unwrap();
+        let dir = area.join("pty-supervisor").join("a1000001");
+        fs::create_dir_all(&dir).unwrap();
+        let save = |name: &str, v: Value| fs::write(dir.join(name), v.to_string()).unwrap();
+        save("intent", json!({
+            "area":area,"seat":"a1000001","birth":birth,"host":me,"slot":"a",
+            "launcher":null,"digest":"0".repeat(64),"version":VERSION,"protocol":common,"args":[]
+        }));
+        save("result", json!({"mediator":me,"started":me,"error":null}));
+        save("secret", json!("secret"));
+        let status = Status { holder: me, shell: me, birth: birth.to_string(), bytes: 0, ready: None, exited: false };
+        fs::write(lab.dir.join("targets.json"), json!([query::target("a1000001", &status)]).to_string()).unwrap();
+        fs::write(lab.dir.join("product-holder"), []).unwrap();
+        let speaks = Arc::new(AtomicUsize::new(0));
+        let asked: Arc<Mutex<Vec<(u64, Value)>>> = Arc::default();
+        let (spoken, log) = (speaks.clone(), asked.clone());
+        let serving = std::thread::spawn(move || {
+            serve(Endpoint::Seat(birth), |link, _| {
+                let mut size = [0; 4];
+                if link.read_exact(&mut size).is_err() {
+                    return false;
+                }
+                let mut data = vec![0; u32::from_le_bytes(size) as usize];
+                if data.is_empty() {
+                    return true;
+                }
+                link.read_exact(&mut data).unwrap();
+                let request: Value = serde_json::from_slice(&data).unwrap();
+                let protocol = request["protocol"].as_u64().unwrap();
+                log.lock().unwrap().push((protocol, request["action"].clone()));
+                if protocol != spoken.load(Ordering::SeqCst) as u64 {
+                    return false;
+                }
+                let answer = json!({
+                    "nonce":request["generation"]["nonce"],"holder":me,"birth":birth,
+                    "protocol":protocol,"version":VERSION,"raw":0
+                })
+                .to_string();
+                link.write_all(&(answer.len() as u32).to_le_bytes()).unwrap();
+                link.write_all(answer.as_bytes()).unwrap();
+                let _ = link.read_exact(&mut [0]);
+                false
+            })
+            .unwrap();
+        });
+        let holder = Self { status, speaks, asked, serving: Some(serving) };
+        // An unfinished message: it is there, and has noted nothing.
+        wait_for("the other holder", Duration::from_secs(10), || {
+            transport::connect(holder.endpoint(), me.pid).is_ok()
+        });
+        holder
+    }
+    fn speak(&self, protocol: u64) {
+        self.speaks.store(protocol as usize, Ordering::SeqCst);
+        self.asked.lock().unwrap().clear();
+    }
+    /// Requests reached it, all of the candidate's version, and none of them
+    /// takes, ends or consumes anything (AC-13).
+    fn assert_only_queried(&self, common: u64) {
+        let asked = self.asked.lock().unwrap();
+        assert!(!asked.is_empty(), "never asked");
+        for (protocol, action) in asked.iter() {
+            assert_eq!((*protocol, action), (common, &json!({"Query":{"seat":"a1000001"}})));
+        }
+    }
+}
+impl Drop for OtherHolder {
+    fn drop(&mut self) {
+        // An empty message ends the server.
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.serving.as_ref().is_some_and(|s| !s.is_finished()) && Instant::now() < until {
+            if let Ok(mut link) = transport::connect(self.endpoint(), std::process::id()) {
+                // Closed at once, it could pass for a peer that has gone.
+                let _ = link.write_all(&[0; 4]);
+                let _ = link.read_exact(&mut [0]);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        #[cfg(target_os = "macos")]
+        transport::cleanup(self.endpoint());
+    }
+}
+
+// #355, #356 (BT-002 FR-46/47, AC-13). The records stay good all along.
+// Only asking the holder tells that there is no common version, and the
+// candidate has to ask again right before Commit.
+#[test]
+fn product_holder_of_another_version_is_refused_before_ready_and_before_commit() {
+    let lab = Lab::new(true, 1, "holder");
+    let world = &lab.world;
+    let binary = versioned("0.5.1");
+    let sha = sha256_hex(&binary);
+    let product = layout::product_path(&world.install, Slot::B);
+    fs::create_dir_all(product.parent().unwrap()).unwrap();
+    place_product(&product, &binary);
+    let said = Command::new(&product).arg("--holder-capabilities").output().unwrap();
+    let said = String::from_utf8(said.stdout).unwrap();
+    let common: u64 = said.trim().rsplit(' ').next().unwrap().parse().unwrap();
+    let holder = OtherHolder::start(&lab, common);
+    let generation = lab.dir.join("pty-supervisor/a1000001/generation");
+    let refused = || {
+        world.trial_log().matches("a1000001: incompatible or unavailable holder").count()
+    };
+    let mut stub = Command::new(stub_shell()).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let predecessor = ProcessId { pid: stub.id(), created: browser_terminal::update::process::created_at(stub.id()).unwrap() };
+    // Dropped before `stub`: a candidate that sees its predecessor gone
+    // starts the confirmed version, which nobody would end.
+    struct Killed(Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = || {
+        Killed(
+            candidate(world, "other-holder", &sha, predecessor)
+                .env("BT_DEBUG_SUPERVISOR_RUN", &lab.run)
+                .env("BT_DEBUG_TRAY_PICKS", world.picks())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let ended = |child: &mut Child| {
+        wait_for("the candidate to end", Duration::from_secs(60), || child.try_wait().unwrap().is_some());
+        assert!(!child.wait().unwrap().success(), "{}", world.trial_log());
+    };
+
+    // No common version from the start: no trial at all.
+    holder.speak(common + 1);
+    ended(&mut start().0);
+    holder.assert_only_queried(common);
+    assert_eq!(refused(), 1, "{}", world.trial_log());
+    assert_eq!(world.selection(), (Slot::A, None));
+
+    // The same records, and a holder that answers: on trial.
+    holder.speak(common);
+    let mut second = start();
+    wait_for("candidate on trial", Duration::from_secs(60), || world.who().is_some_and(|(_, pid)| pid == second.0.id()));
+    let ready = world.get("/trial").json().unwrap();
+    holder.assert_only_queried(common);
+
+    // After Ready, no common version any more.
+    holder.speak(common + 1);
+    permit_candidate(world, "other-holder", &sha, &ready, predecessor);
+    drop(stub.stdin.take());
+    stub.wait().unwrap();
+    wait_for("the candidate to decide", Duration::from_secs(60), || {
+        second.0.try_wait().unwrap().is_some() || world.selection().0 == Slot::B
+    });
+    assert_eq!(world.selection(), (Slot::A, None), "unsafe Commit");
+    ended(&mut second.0);
+    assert_eq!(refused(), 2, "{}", world.trial_log());
+    holder.assert_only_queried(common);
+    assert!(!generation.exists());
+    // The confirmed version is back, and holds: it has no seat either.
+    let (version, pid) = world.who().unwrap();
+    assert_eq!(version, OLD);
+    let back = ProcessId { pid, created: browser_terminal::update::process::created_at(pid).unwrap() };
+    assert_eq!(world.post("/api/sessions", json!({})).status, 503);
+    holder.assert_only_queried(common);
+    assert!(!generation.exists());
+    assert_eq!(world.shell_starts(), 0);
+    world.pick("quit");
+    wait_for("the held host to end", Duration::from_secs(30), || !back.is_running());
+    // Nor did it take or end the seat on its way out.
+    holder.assert_only_queried(common);
+    assert!(!generation.exists());
+    assert_eq!(world.selection(), (Slot::A, None));
 }

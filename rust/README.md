@@ -1436,7 +1436,10 @@ then `…\slots\a\browser-terminal.exe autostart on`.
   (`tests/node-stub`: the same commands and lines, a server holding the
   port, the `Run`-value registration; run by the real `node`). Each test
   has its own config directory (`APPDATA`; macOS: `HOME`), install
-  directory, registry key (macOS: directory of agents) and task name.
+  directory, registry key (macOS: directory of agents) and task name. At
+  its end a test ends every process that runs from its own directory and
+  fails if one is left; what a run that was cut off left behind is ended
+  at the start of the next one (Issue #244).
   macOS adds: a server the Node version's `stop` misses is ended and the
   older agent set aside; something else on the port is never ended.
 
