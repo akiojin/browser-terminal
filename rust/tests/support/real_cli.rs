@@ -101,7 +101,8 @@ fn ready_for(cli: &str) {
     if cli == "stand-in" {
         return;
     }
-    assert!(setting("BT_ACCEPT_DIR").is_some(), "BT_ACCEPT_DIR: a folder that the CLI trusts already");
+    let work = setting("BT_ACCEPT_DIR").expect("BT_ACCEPT_DIR: a folder that the CLI trusts already");
+    assert_eq!(repository_of(Path::new(&work)), None, "BT_ACCEPT_DIR is in a repository, whose own settings a CLI reads too");
     if cli == "codex" {
         let home = setting("CODEX_HOME").expect("CODEX_HOME: a folder for this test only, so that nothing of your own Codex runs");
         assert_eq!(not_for_a_test(Path::new(&home)), Vec::<String>::new(), "CODEX_HOME is not for this test only");
@@ -110,6 +111,14 @@ fn ready_for(cli: &str) {
     let here: Value = serde_json::from_slice(&said.stdout).expect("what tab.cjs says");
     let none: [&str; 0] = [];
     assert_eq!(strange(cli, &here), none, "set where this test runs: take it away, or start from a terminal window of its own");
+}
+
+fn repository_of(work: &Path) -> Option<PathBuf> {
+    let work = std::path::absolute(work).unwrap();
+    // (Also the one that a link leads to.)
+    let real = fs::canonicalize(&work).unwrap_or(work.clone());
+    let all = work.ancestors().chain(real.ancestors());
+    all.map(Path::to_owned).find(|dir| dir.join(".git").exists())
 }
 
 fn spike(name: &str) -> PathBuf {
@@ -137,6 +146,16 @@ fn same_in_the_tab(cli: &str, work: &Path, enter: impl FnOnce(&str)) {
         let none: [&str; 0] = [];
         assert_eq!(strange(cli, &read().unwrap()), none, "set in the tab, by the startup files of its shell: nothing was started");
     }
+}
+
+#[test]
+fn a_folder_in_a_repository_is_told() {
+    let made = std::env::temp_dir().join(format!("bt-repository-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(made.join("a/b")).unwrap();
+    assert_eq!(repository_of(&made.join("a/b/not-there")), repository_of(&std::env::temp_dir()));
+    fs::create_dir(made.join(".git")).unwrap();
+    assert_eq!(repository_of(&made.join("a/b/not-there")), Some(made.clone()));
+    fs::remove_dir_all(&made).unwrap();
 }
 
 #[test]
