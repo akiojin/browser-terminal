@@ -1300,3 +1300,19 @@ fn the_server_does_not_stop_in_the_middle_of_an_update() {
     assert_eq!(rig.core.stop_serving(), None);
     assert!(!page.drain().contains(&Outbound::Close));
 }
+
+/// A request that was let in before the stop and is answered after it.
+#[test]
+fn nobody_can_ask_a_stopped_server_for_anything() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    rig.core.stop_serving();
+    let told = rig.ops(0, 0).len();
+    assert!(rig.core.create_session(NewSession::default()).is_err());
+    assert!(matches!(rig.core.exec(&id, &id, "shell-1", "exit", None), ExecOutcome::Updating));
+    assert!(!rig.core.close(&id));
+    rig.core.input(&id, b"exit\r".to_vec(), true);
+    assert_eq!(rig.ops(0, 0).len(), told);
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+}

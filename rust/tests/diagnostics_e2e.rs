@@ -136,6 +136,24 @@ impl Product {
     }
 }
 
+/// Issue #400: a browser keeps its connection open. The server that was does
+/// not go on answering it: it has no sessions any more.
+#[test]
+fn a_connection_that_is_kept_open_ends_with_the_server() {
+    let product = Product::start();
+    let mut browser = TcpStream::connect(("127.0.0.1", product.port)).unwrap();
+    browser.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(browser, "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let mut some = [0; 4096];
+    assert!(browser.read(&mut some).unwrap() > 0);
+    product.pick("stop");
+    while browser.read(&mut some).expect("it is still open") > 0 {}
+    wait_for("the server to be stopped", || TcpStream::connect(("127.0.0.1", product.port)).is_err());
+    product.pick("start");
+    wait_for("the server again", || product.sessions().is_some());
+    product.pick("quit");
+}
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {

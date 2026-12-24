@@ -1744,7 +1744,7 @@ impl Core {
     /// Create a session (`createSession` in `src/server.js`). Returns its
     /// index, or the spawn error for a non-restored session.
     fn create_session(&mut self, mut new: NewSession) -> Result<usize, String> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(UPDATING_REFUSAL.to_string());
         }
         if new.restored.is_none() && new.profile.is_some() { self.reload_catalog(); }
@@ -2001,7 +2001,7 @@ impl Core {
     /// `POST /api/exec`: type `command` and Enter into the session.
     fn exec(&mut self, id: &str, expected_session: &str, expected_name: &str, command: &str, key: Option<&str>) -> ExecOutcome {
         let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return ExecOutcome::NoSuchSession };
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return ExecOutcome::Updating;
         }
         // Check and enqueue in one actor turn. A rename cannot interleave
@@ -2064,7 +2064,7 @@ impl Core {
     /// pasted it, or pressed a button for it); not so for what the page
     /// says on its own.
     fn input(&mut self, id: &str, data: Vec<u8>, typed: bool) {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return; // Quiescing: input is refused (BT-004 FR-9)
         }
         let Some(session) = self.session_mut(id) else { return };
@@ -2171,7 +2171,7 @@ impl Core {
             let _ = client.send(Outbound::Close);
             return None;
         }
-        if !self.guard.accepts_work() && matches!(target, AttachTarget::New { .. }) {
+        if !self.accepts_work() && matches!(target, AttachTarget::New { .. }) {
             // Not a failure of the session: the page tries again when the
             // update is through.
             error("updating", UPDATING_REFUSAL);
@@ -2460,7 +2460,7 @@ impl Core {
     fn act_with_children(
         &mut self, id: &str, key: Option<&str>, action: Action, has_child: &dyn Fn(u32) -> bool,
     ) -> Result<Outcome, Denied> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(Denied::Updating);
         }
         let live = self.sessions.iter().position(|s| s.id == id);
@@ -2570,7 +2570,7 @@ impl Core {
 
     /// Remove a session, close its clients and kill its shell.
     fn destroy(&mut self, id: &str) -> bool {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return false; // the set that was confirmed stays as it is
         }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
@@ -2610,7 +2610,7 @@ impl Core {
     /// attached clients, and keep the session — name, cwd, timestamps and
     /// the scrollback tail — as a past session. Saved at once.
     fn close(&mut self, id: &str) -> bool {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return false;
         }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
@@ -2787,7 +2787,7 @@ impl Core {
     /// events of the shell that was killed at close may still be on their
     /// way, addressed to the old id, and must find no session.
     fn reopen(&mut self, id: &str) -> Result<SessionInfo, ReopenError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(ReopenError::Updating);
         }
         let position = self.past.iter().position(|p| p.id == id).ok_or(ReopenError::NoSuchSession)?;
@@ -2943,6 +2943,12 @@ impl Core {
         Some(if self.restore_executed { Running::Tabs(runs.count()) } else { Running::Unknown })
     }
 
+    /// Whether anybody is served who could ask for something. (A request that
+    /// was let in before the end of the serving can come after it.)
+    fn accepts_work(&self) -> bool {
+        self.guard.accepts_work() && !self.stopped
+    }
+
     /// The tabs stay as they are, and what their programs say is taken and
     /// saved as before (BT-005 FR-19). Only the pages go.
     fn stop_serving(&mut self) -> Option<bool> {
@@ -3021,7 +3027,7 @@ impl Core {
     /// remembers it as the one looked at last. Saved at once; no page
     /// is told (what a page shows does not change by it).
     fn activate(&mut self, id: &str) -> Result<(), MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         let mut layout = self.layout();
@@ -3038,7 +3044,7 @@ impl Core {
     /// once, and every attached page is told (BT-003 FR-61), when it
     /// changed anything.
     fn change_row<T>(&mut self, change: impl FnOnce(&mut Layout) -> Result<T, tabs::Refused>) -> Result<T, MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             // (The final save of a handover is what the next version
             // reads — BT-004 FR-11: a row changed now would be lost.)
             return Err(MoveError::Updating);
@@ -3104,7 +3110,7 @@ impl Core {
     /// touched. Saved at once, and every attached page is told (once),
     /// when anything changed. The answer is the tab as it is then.
     fn mark_tab(&mut self, id: &str, pinned: Option<bool>, color: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         if !self.sessions.iter().any(|s| s.id == id) {
@@ -3147,7 +3153,7 @@ impl Core {
     // An omitted field stays as it was. A supplied null or blank clears it.
     fn edit_labels(&mut self, id: &str, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
         // The successor restores the final snapshot. A later edit would be lost.
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         let index = self.sessions.iter().position(|s| s.id == id).ok_or(MoveError::NoSuchTab)?;
@@ -3414,7 +3420,7 @@ impl Core {
             Command::PageList { reply } => {
                 // Decide in the same actor turn as the snapshot. Resume may
                 // already have run when the HTTP task reads this reply.
-                let _ = reply.send(self.guard.accepts_work().then(|| self.list()));
+                let _ = reply.send(self.accepts_work().then(|| self.list()));
             }
             Command::SessionCounts { reply } => {
                 let _ = reply.send((self.sessions.len(), self.sessions.iter().filter(|s| s.alive).count()));

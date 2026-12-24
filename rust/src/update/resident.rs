@@ -107,6 +107,8 @@ fn notice_msg(version: &str, seconds: u64) -> String {
 }
 pub const NOTICE_OVER_MSG: &str = r#"{"type":"update-cancelled"}"#;
 
+const STOPPING: &str = "the server is stopping";
+
 /// Every launcher shipped so far is compatibility level 1.
 pub const LAUNCHER_COMPAT: u64 = 1;
 
@@ -125,6 +127,10 @@ impl UpdateHost {
             notice: tokio::sync::watch::channel(None).0,
             stopping: Default::default(),
         }
+    }
+
+    fn stops(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The server is about to stop, and its sessions go on (BT-005 FR-19):
@@ -348,7 +354,12 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
                 let seconds = length.as_secs_f64().ceil() as u64;
                 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                *host.announced.lock().unwrap() = Some(Announced { serial, version: version.clone(), due: Instant::now() + length });
+                let mut announced = host.announced.lock().unwrap();
+                if host.stops() {
+                    return (503, json!({ "state": "error", "error": STOPPING }));
+                }
+                *announced = Some(Announced { serial, version: version.clone(), due: Instant::now() + length });
+                drop(announced);
                 host.notice.send_replace(Some(Notice { version: version.clone(), seconds }));
                 coordinator.tell_pages(notice_msg(&version, seconds));
                 tokio::spawn(apply_when_due(host.clone(), coordinator.clone(), serial));
@@ -476,9 +487,9 @@ async fn go(host: &UpdateHost, coordinator: &Coordinator, version: &str, staged:
 
     // (Nothing is waited for between this and the question: one that comes
     // after the stop is refused there.)
-    if host.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+    if host.stops() {
         let _ = close_run(UpdateOutcome::Skipped, "the server was stopped").await;
-        return Ok((503, json!({ "state": "error", "error": "the server is stopping" })));
+        return Ok((503, json!({ "state": "error", "error": STOPPING })));
     }
     match coordinator.update_proceed(token).await {
         HandoverStep::Reconfirm(fresh) => {
@@ -507,5 +518,57 @@ async fn go(host: &UpdateHost, coordinator: &Coordinator, version: &str, staged:
             }
             Ok((202, json!({ "state": "handing_over", "version": version, "run_id": run_id })))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::CoreConfig;
+    use bt_install::selection::Selection;
+
+    fn coordinator(home: &std::path::Path) -> Coordinator {
+        let cfg = CoreConfig {
+            shell: crate::pty::shell_command(None),
+            scrollback_cap: 1000,
+            machine: String::new(),
+            home: home.to_path_buf(),
+            store: None,
+            audit: None,
+            profiles: vec![],
+            profiles_path: None,
+        };
+        Coordinator::start(cfg, crate::pty::native_backend())
+    }
+
+    /// BT-005 FR-19 (Issue #400): the server stops and its sessions go on.
+    /// What was announced is taken back, and what was on its way ends nothing.
+    #[tokio::test]
+    async fn nothing_is_applied_once_the_server_stops() {
+        let dir = std::env::temp_dir().join(format!("bt-resident-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (handover, mut asked) = mpsc::channel(1);
+        let host = UpdateHost::new(dir.clone(), Slot::A, true, None, handover);
+        let coordinator = coordinator(&dir);
+        let mut notice = host.notice();
+        let announce = || {
+            *host.announced.lock().unwrap() = Some(Announced { serial: 1, version: "9.9.9".into(), due: Instant::now() });
+            host.notice.send_replace(Some(Notice { version: "9.9.9".into(), seconds: 30 }));
+        };
+        announce();
+        host.stopping(&coordinator, true);
+        assert!(host.announced.lock().unwrap().is_none());
+        assert_eq!(*notice.borrow_and_update(), None);
+        let staged = || Staged { slot: Slot::B, path: dir.join("new"), size: 1, sha256: String::new(), selection: Selection::new(Slot::A, None).unwrap() };
+        let (code, answer) = go(&host, &coordinator, "9.9.9", staged(), None).await.ok().unwrap();
+        assert_eq!((code, &answer["error"]), (503, &json!(STOPPING)));
+        assert!(!coordinator.updating() && asked.try_recv().is_err());
+
+        // It does not stop after all: an update is applied as before.
+        host.stopping(&coordinator, false);
+        let (code, _) = go(&host, &coordinator, "9.9.9", staged(), None).await.ok().unwrap();
+        assert_eq!(code, 202);
+        assert!(asked.try_recv().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

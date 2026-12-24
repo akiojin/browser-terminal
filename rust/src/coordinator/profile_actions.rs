@@ -93,7 +93,7 @@ impl Core {
     }
 
     pub(super) fn manage(&mut self, op: &str, body: Json, key: Option<&str>) -> Result {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(Error::Unavailable);
         }
         self.reload_catalog();

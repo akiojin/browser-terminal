@@ -801,10 +801,12 @@ fn a_stopped_server_leaves_its_terminals_running_and_loses_nothing() {
     let mut some = [0; 4096];
     assert!(browser.read(&mut some).unwrap() > 0);
 
+    let at_stop = Instant::now();
     product.stop();
+    // (Nobody waits for a connection on which nothing is asked.)
+    assert!(at_stop.elapsed() < Duration::from_secs(5), "{:?}", at_stop.elapsed());
     while browser.read(&mut some).unwrap() > 0 {}
     product.says("Start server (2 terminals keep running)", ends);
-    let at_stop = Instant::now();
     thread::sleep(Duration::from_secs(3));
     fs::write(product.dir.join("enough"), "").unwrap();
     product.wait("it stopped counting", RECLAIM, || product.dir.join("counted").exists());
@@ -899,6 +901,72 @@ fn what_happens_while_the_server_is_stopped_counts() {
         product.start("");
         product.is_back(&tabs[1..], "still here");
     }
+    product.finish();
+}
+
+/// A request that takes its time holds the stop up for some seconds. A signal
+/// in that time is the end of everything, and the request is refused after it.
+#[test]
+fn what_comes_while_the_server_is_stopping_counts() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    let asks = |product: &Product| {
+        let mut slow = TcpStream::connect(("127.0.0.1", product.port)).unwrap();
+        slow.set_read_timeout(Some(RECLAIM)).unwrap();
+        write!(
+            slow,
+            "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{"
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(300)); // (it is being answered)
+        slow
+    };
+    let mut slow = asks(&product);
+    product.stop();
+    slow.write_all(b"}").unwrap();
+    let mut answer = String::new();
+    let _ = slow.read_to_string(&mut answer);
+    assert!(!answer.starts_with("HTTP/1.1 2"), "{answer}");
+    product.serve_again();
+    let all = product.json("GET", "/sessions", "");
+    assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+    product.went_on(&tab);
+    #[cfg(unix)]
+    {
+        let slow = asks(&product);
+        product.pick("stop");
+        product.wait("the port is still served", RECLAIM, || {
+            TcpStream::connect(("127.0.0.1", product.port)).is_err()
+        });
+        let child = product.child.as_ref().unwrap().id();
+        signal(ProcessId { pid: child, created: created_at(child).unwrap() }, "-TERM");
+        assert_eq!(product.ended().0, 0, "{}", product.log());
+        drop(slow);
+        product.nothing_is_left(std::slice::from_ref(&tab));
+        product.start("");
+        product.is_back(&[tab], "last words");
+    }
+    product.finish();
+}
+
+/// Where no terminal went on, a start takes all of the config.
+#[test]
+fn a_start_without_terminals_is_a_start_like_any_other() {
+    let mut product = Product::new("");
+    product.stop();
+    product.says("Start server", "Quit");
+    let config = product.dir.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("persist_sessions = true", "persist_sessions = false")).unwrap();
+    product.serve_again();
+    let tab = product.open();
+    product.print(&tab, "a secret");
+    thread::sleep(Duration::from_secs(2));
+    let history = fs::read_dir(product.dir.join("history")).into_iter().flatten().count();
+    assert_eq!(history, 0, "{}", product.log());
+    product.went_on(&tab);
     product.finish();
 }
 

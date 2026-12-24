@@ -53,10 +53,11 @@
 //! is committed and serves. "Stop server" in its menu ends the serving
 //! exactly as Ctrl+C does and keeps the process and the icon; "Start
 //! server" then starts it again as a fresh start does (the tabs are
-//! restored); "Quit" is Ctrl+C.
+//! restored); "Quit" is Ctrl+C. (Where the terminals are kept by holders,
+//! only the serving ends, and the tabs go on: [`KeptOn`].)
 
 use browser_terminal::audit::{audit_log_path, AuditLog};
-use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTarget};
+use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, Running, StoreTarget};
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
@@ -290,6 +291,45 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
     }
 }
 
+/// Whether the process was asked to end, by whatever [`interrupt_listener`]
+/// hears. One listener for as long as the process lives: a signal that comes
+/// while the server is on its way from serving to stopped, or back, counts too.
+#[derive(Clone)]
+struct Interrupt(tokio::sync::watch::Receiver<bool>);
+impl Interrupt {
+    fn listen() -> std::io::Result<Interrupt> {
+        let asked = interrupt_listener()?;
+        let (tell, heard) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            asked.await;
+            tell.send_replace(true);
+            // (Kept: the end of the sender would be no answer.)
+            tell.closed().await;
+        });
+        Ok(Interrupt(heard))
+    }
+    async fn asked(mut self) {
+        if self.0.wait_for(|asked| *asked).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+type ServeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+
+/// Serve on `listener`. The second value ends that: said, or dropped, no
+/// connection is taken any more, and each one there is ends with the request
+/// it is answering. (One that a browser keeps open would otherwise go on
+/// asking the server that was, also when another one serves.) The future is
+/// done when all have ended.
+fn service(listener: tokio::net::TcpListener, state: &Arc<AppState>) -> (ServeFuture, tokio::sync::oneshot::Sender<()>) {
+    let (end, ends) = tokio::sync::oneshot::channel::<()>();
+    let ends = async move {
+        let _ = ends.await;
+    };
+    (Box::pin(axum::serve(listener, router(state.clone())).with_graceful_shutdown(ends).into_future()), end)
+}
+
 /// Bind the listener. The second value is another handle on the same
 /// socket: while it lives the port stays taken, also after the server
 /// stopped accepting (see the end of `main`).
@@ -402,6 +442,8 @@ struct Resident {
     picks: tokio::sync::mpsc::UnboundedReceiver<ItemId>,
     /// The server has served and stopped before in this process.
     again: bool,
+    /// Known before the first shell exists.
+    interrupt: Option<Interrupt>,
     /// What goes on while the server is stopped (BT-005 FR-19).
     kept: Option<KeptOn>,
 }
@@ -506,6 +548,7 @@ fn enter(args: &Args) -> Resident {
         tray,
         picks,
         again: false,
+        interrupt: None,
         kept: None,
     }
 }
@@ -514,8 +557,7 @@ fn enter(args: &Args) -> Resident {
 /// (`true`), or for Quit or a request to end the process (`false`). What
 /// the menu offers meanwhile — the token, the settings — is carried out.
 async fn while_stopped(resident: &mut Resident) -> bool {
-    let interrupt =
-        interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C and stop requests: {e}")));
+    let interrupt = resident.interrupt.clone().expect("it has served").asked();
     tokio::pin!(interrupt);
     let tray = resident.tray.clone();
     let measuring = tray.keep_measured(None);
@@ -690,6 +732,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     if let Some(never) = kept.take_if(|kept| !kept.restored) {
         never.coordinator.abandon().await;
     }
+    // Nothing went on: this is a start like any other, with all of the config.
+    if let Some(none) = kept.take_if(|kept| *kept.coordinator.running().borrow() == Some(Running::Tabs(0))) {
+        none.quit().await;
+    }
     if let Some(kept) = kept.as_ref().filter(|kept| kept.persist != cfg.persist_sessions) {
         cfg.persist_sessions = kept.persist;
         log_warn!("persist_sessions = {} counts from the next start of bt on: terminals are running", !kept.persist);
@@ -730,11 +776,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // the default handler ending the process with the shells left behind.
     // A listener that cannot be registered refuses the start (no shell
     // exists yet), with the reason.
-    let interrupt =
-        interrupt_listener().unwrap_or_else(|e| {
+    let heard = resident.interrupt.get_or_insert_with(|| {
+        Interrupt::listen().unwrap_or_else(|e| {
             let failed = format!("failed to listen for Ctrl+C and stop requests: {e}");
             fail_on_trial(&failed, &failed)
-        });
+        })
+    });
+    let heard = heard.clone();
+    let interrupt = heard.clone().asked();
     tokio::pin!(interrupt);
 
     let disk = kept.as_ref().map_or_else(DiskQueue::start, |kept| kept.disk.clone());
@@ -1053,17 +1102,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     }
     let address = browser_terminal::update::local::address(&cfg.bind, cfg.port);
 
-    type ServeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
-    // Said when the server stops and its process and tabs stay: a connection
-    // that a browser keeps open would go on asking the server that was.
-    let (end_service, service_ends) = tokio::sync::oneshot::channel::<()>();
-    let service_ends = async move {
-        if service_ends.await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    let mut serving: ServeFuture =
-        Box::pin(axum::serve(listener, router(state.clone())).with_graceful_shutdown(service_ends).into_future());
+    let (mut serving, mut end_service) = service(listener, &state);
     enum Event {
         Handover(HandoverRequest),
         Picked(ItemId),
@@ -1125,6 +1164,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         supervisor::holder::surrender_update().unwrap_or_else(|e| fail(e));
         serving = Box::pin(std::future::pending());
+        end_service = tokio::sync::oneshot::channel().0;
         port_hold = None;
         let plan = handover::Plan {
             install: installed.dir.clone(),
@@ -1167,7 +1207,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 let (listener, hold) =
                     bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
                 port_hold = Some(hold);
-                serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
+                (serving, end_service) = service(listener, &state);
                 if deferred.is_none() {
                     coordinator.update_resume().await;
                     log_info!("update: service resumed as v{version}");
@@ -1213,7 +1253,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         // Nothing of the tabs ends here (BT-005 FR-19): the pages go, and
         // the port.
         let _ = end_service.send(());
-        let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, async { tokio::join!(serving, sockets.drained()) }).await;
+        tokio::select! {
+            _ = async { tokio::join!(serving, sockets.drained()) } => {}
+            _ = tokio::time::sleep(SOCKET_DRAIN_TIMEOUT) => {}
+            // (The process ends: the terminals are what matters.)
+            _ = heard.asked() => {}
+        }
         let flushing = disk.clone();
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
         backlog.remove_own();
@@ -1253,6 +1298,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // the snapshot is on disk would restore the store as it was before it,
     // and its first save would then replace the snapshot.
     drop(serving);
+    drop(end_service);
     drop(port_hold);
     match stop {
         Stop::Asked(Err(e)) => {

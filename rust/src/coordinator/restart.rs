@@ -159,7 +159,7 @@ impl Core {
         key: Option<&str>,
         live: bool,
     ) -> Result<Plan, Error> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(Error::Unavailable);
         }
         let id = body["session"].as_str().ok_or(Error::Invalid)?;
@@ -235,7 +235,7 @@ impl Core {
     }
 
     pub(super) fn begin_restart(&mut self, request: Json, key: Option<&str>, reply: Reply) {
-        if self.restart.is_some() || !self.guard.accepts_work() || !self.restore_executed {
+        if self.restart.is_some() || !self.accepts_work() || !self.restore_executed {
             let _ = reply.send(Err(Error::Conflict));
             return;
         }
