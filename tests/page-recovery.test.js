@@ -145,7 +145,7 @@ async function open(options = {}) {
     readOnlySession: () => false, inputReadOnly: () => false, ownsLock: () => false, tabAfterClose: () => null, liveGroups: () => [], showedNone: 0,
   };
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
-    "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
+    "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
     "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
   const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatNotice, SEAT_KEPT };")();
   Object.assign(page, helpers);

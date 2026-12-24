@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub enum Endpoint {
     Seat(Uuid),
     Output(Uuid),
+    Typing(Uuid),
     #[cfg(all(feature = "supervisor-lab", debug_assertions))]
     Comparison(Uuid, usize),
 }
@@ -15,6 +16,7 @@ impl std::fmt::Display for Endpoint {
         match self {
             Self::Seat(id) => write!(f, "bt-seat-{id}"),
             Self::Output(id) => write!(f, "bt-output-{id}"),
+            Self::Typing(id) => write!(f, "bt-typing-{id}"),
             #[cfg(all(feature = "supervisor-lab", debug_assertions))]
             Self::Comparison(run, i) => write!(f, "bt291-{run}-{i}"),
         }
@@ -28,7 +30,7 @@ const HOST_WAITS: Duration = Duration::from_secs(10);
 impl Endpoint {
     /// The comparison has limits of its own.
     fn limited(self) -> bool {
-        matches!(self, Self::Seat(_) | Self::Output(_))
+        matches!(self, Self::Seat(_) | Self::Output(_) | Self::Typing(_))
     }
 }
 

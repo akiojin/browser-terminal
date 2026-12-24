@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-fn setup(p: &Persisted, store: bool) -> Rig {
+pub(super) fn setup(p: &Persisted, store: bool) -> Rig {
     let mut r = if store { p.rig() } else { rig() };
     r.core.cfg.profiles_path = Some(p.dir.join("profiles.json"));
     r.core.cfg.home = p.dir.clone();
@@ -18,7 +18,7 @@ fn setup(p: &Persisted, store: bool) -> Rig {
 
 type Answer = oneshot::Receiver<profile_actions::Result>;
 
-fn restart(r: &mut Rig, id: &str, key: Option<&str>, mode: &str) -> Answer {
+pub(super) fn restart(r: &mut Rig, id: &str, key: Option<&str>, mode: &str) -> Answer {
     let mut body = json!({"session":id, "profile":"alt", "preview":true});
     let preview = r
         .core

@@ -254,7 +254,8 @@ enum Serving {
     Nobody,
     /// The product of this install, running from `slot`.
     Ours { process: ProcessId, version: String, slot: Slot },
-    /// A Rust product by its own word, but not of this install.
+    /// It names its version and process, but is not of this install: another
+    /// Rust product, or a Node version from v0.4.0-rc.23 on.
     Elsewhere { pid: u32, version: String, image: Option<PathBuf> },
     Stranger,
 }
@@ -463,7 +464,7 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
     let serving = if options.start { machine.serving(&options.dir) } else { Serving::Nobody };
     match &serving {
         Serving::Stranger => return Err(upgrade::stranger(&machine.address().map(|(address, _)| address).unwrap_or_default())),
-        Serving::Elsewhere { pid, version, image } => return Err(upgrade::elsewhere(version, *pid, image.as_deref(), &options.dir)),
+        Serving::Elsewhere { pid, version, image } => return Err(upgrade::not_ours(version, *pid, image.as_deref(), &options.dir)),
         Serving::Nobody | Serving::Ours { .. } => {}
     }
     // An install of another version of this product is brought up to this
