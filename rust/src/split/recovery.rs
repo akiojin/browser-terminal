@@ -12,12 +12,18 @@
 //! history is appended to, and where it has to be cut short the bytes of
 //! the proof stay. The next host reads the pair back with [`restore`], and
 //! gets the place or the reason why there is none. It never guesses.
+//!
+//! The history goes on from that place. What a save that was not finished
+//! left behind it is taken off, and comes from the holder again: nobody can
+//! say of those bytes whether they are right, or on the disk at all. In the
+//! same way a seat without a receipt has to bring everything from its last
+//! one, which the holder still has. A hole gets no receipt.
 
 pub use super::recovery_record::Seat;
 use super::recovery_record::{Record, MAX_RECORD};
 use super::{
     fault, file_name, history_dir, index_path, load_index, open_history, sha256_hex, Index,
-    IndexSession, Saved, Snapshot, Writer, FORMAT, HEADER,
+    IndexSession, Proof, Saved, Snapshot, Writer, FORMAT, HEADER,
 };
 use crate::store::{Layout, StoreReading};
 use crate::supervisor::replay::{Birth, Point, TAIL};
@@ -142,18 +148,18 @@ impl Evidence {
         )?;
         let (file, origin, len) = open_history(&path)?;
         let end = origin.checked_add(len).ok_or_else(invalid)?;
-        // (The file can begin behind what the index says: it was cut short
-        // for want of space, and the index was not written after that.)
+        // (The file can begin behind what the index says, or end before it:
+        // it was cut short for want of space, or back to the last record,
+        // and the index was not written after that.)
         check(
             h.from.is_some_and(|from| from <= origin && from <= h.start)
                 && h.start <= h.end
-                && origin <= h.end
-                && h.end <= end,
+                && origin <= h.end,
         )?;
         let evidence = Evidence {
             file,
             origin,
-            indexed: h.end,
+            indexed: h.end.min(end),
             end,
         };
         Ok((evidence, session))
@@ -235,8 +241,7 @@ impl History {
         let bytes = serde_json::to_vec(record)?;
         check(bytes.len() as u64 <= MAX_RECORD)?;
         // One name per PTY, so that a host that died here leaves no more than
-        // one. It can be a second name of the record itself: never write to
-        // what is there.
+        // one.
         let tmp = path.with_extension("tmp");
         match fs::remove_file(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -258,13 +263,11 @@ impl History {
             drop(file);
             fault::step()?;
             if first {
-                // An unknown prior record is never an empty history.
-                fs::hard_link(&tmp, &path)?;
-                fault::step()?;
-                fs::remove_file(&tmp)?;
-            } else {
-                fs::rename(&tmp, &path)?;
+                // An unknown prior record is never an empty history. (There
+                // is one writer: nobody puts one here meanwhile.)
+                check(!path.exists() && fs::symlink_metadata(&path).is_err())?;
             }
+            fs::rename(&tmp, &path)?;
             fault::step()?;
             self.sync_records()
         })();
@@ -378,8 +381,9 @@ pub struct Kept {
     /// session's history was not written.
     pub saved: io::Result<Saved>,
     /// Per seat, in the order given: only a receipt may be passed on to the
-    /// holder. Without one the output stays where it is, and is offered
-    /// again.
+    /// holder. Without one the output stays there. Where the writer asked
+    /// for everything as well, take it again from the last receipt: memory
+    /// may not have all of it any more.
     pub seats: Vec<io::Result<Receipt>>,
 }
 
@@ -397,16 +401,7 @@ impl Writer {
     ) -> Kept {
         self.proofs.clear();
         for kept in seats {
-            let begins = |end: u64, out: u64| end.saturating_sub(out.min(TAIL as u64));
-            let mut proof = begins(
-                kept.seat.history_start.saturating_add(kept.point.out),
-                kept.point.out,
-            );
-            // Until there is a new record, the one before has to hold.
-            if let Ok(before) = read_record(&record_path(records, kept.seat.birth)) {
-                proof = proof.min(begins(before.history_end, before.out));
-            }
-            self.proofs.insert(file_name("open", &kept.seat.id), proof);
+            self.prepare(kept, records);
         }
         let saved = self.save(snapshot);
         self.proofs.clear();
@@ -442,8 +437,60 @@ impl Writer {
         Kept { saved, seats }
     }
 
+    /// What has to stay of a seat's history until there is a new record, and
+    /// what must not: see the head of this module.
+    fn prepare(&mut self, kept: &Retained, records: &Path) {
+        let name = file_name("open", &kept.seat.id);
+        let start = kept.seat.history_start;
+        let begins = |end: u64, out: u64| end.saturating_sub(out.min(TAIL as u64));
+        let from = begins(start.saturating_add(kept.point.out), kept.point.out);
+        let before = read_record(&record_path(records, kept.seat.birth)).ok();
+        let proof = before.as_ref().map_or(
+            Proof {
+                from,
+                reached: start,
+            },
+            |before| Proof {
+                from: from.min(begins(before.history_end, before.out)),
+                reached: before.history_end,
+            },
+        );
+        self.proofs.insert(name.clone(), proof);
+        let good = match (self.suspect.get(&name), before) {
+            (Some(&good), _) => good,
+            // What the host before this one left.
+            (None, Some(before)) if !self.flushed.contains(&name) => before.history_end,
+            _ => return,
+        };
+        // (If this fails the history stays suspect, and gets no receipt.)
+        let _ = self.cut_back(&name, good);
+    }
+
+    /// Takes off what the history file `name` holds behind `good`.
+    fn cut_back(&mut self, name: &str, good: u64) -> io::Result<()> {
+        let Some(state) = self.state(name) else {
+            return Ok(());
+        };
+        if state.origin <= good && good < state.origin + state.len {
+            // (Without its marks a history is read all the same. Those of
+            // what is taken off would speak of other bytes.)
+            let marks = self.dir.join(super::marks_name(name));
+            let mut kept = super::read_marks(&marks);
+            let all = kept.len();
+            kept.retain(|mark| mark.offset() < good);
+            if kept.len() < all {
+                self.write_marks(name, &kept, true);
+                self.marks_joined.remove(name);
+            }
+            self.append(name, state, good - state.origin, &[])?;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self, store: &Path, id: &str) -> io::Result<()> {
         let name = file_name("open", id);
+        // (What this save itself could not write.)
+        check(!self.suspect.contains_key(&name))?;
         if !self.flushed.contains(&name) {
             fault::step()?;
             OpenOptions::new()
@@ -471,6 +518,11 @@ impl History {
         if let Some(before) = &before {
             check(before.leads_to(&to))?;
         }
+        // The end alone does not show a hole further up.
+        let reached = before
+            .as_ref()
+            .map_or(self.live.history_start, |before| before.history_end);
+        check(disk.origin <= reached)?;
         if before.as_ref() == Some(&to) {
             self.sync_records()?;
         } else {
@@ -552,9 +604,10 @@ pub struct Restored {
     pub out: u64,
     /// Where that is in the session's history.
     pub history_end: u64,
-    /// So many bytes follow it in the file. They were written by a save that
-    /// did not get to its record, and the holder offers them again: see
-    /// [`History::remaining`].
+    /// So many bytes follow it in the file, and in what the store reads of
+    /// the session. They were written by a save that did not get to its
+    /// record. Leave them out: the holder gives them again, and the next
+    /// save takes them off the file.
     pub behind: u64,
     /// The index has the lock that the record names. Otherwise treat the
     /// seat as locked (BT-010 FR-18).
@@ -581,8 +634,9 @@ impl Restored {
 /// Reads back what [`Writer::save_retained`] wrote of the PTY that `owner`
 /// has, from the store as `reading` found it. Reads only.
 pub fn restore(reading: &StoreReading, records: &Path, owner: &Owner) -> Result<Restored, Refused> {
-    // (A store in format 1 is one that a version without records wrote.)
-    if reading.layout != Layout::Split || reading.split_set_aside {
+    // (A store in format 1 is one that a version without records wrote, or
+    // what there is when no index can be used.)
+    if reading.layout != Layout::Split {
         return Err(Refused::Store);
     }
     // The index that the tabs are restored from: also the generation before,
