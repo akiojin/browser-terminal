@@ -2051,6 +2051,20 @@ fn a_stop_before_the_handover_ends_the_kept_shells() {
     }
 }
 
+/// One that ended on its own meanwhile is no tab at the next start.
+#[test]
+fn a_stop_before_the_handover_knows_what_ended_meanwhile() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    let _answer = updating(&p, &mut rig);
+    rig.emit(0, PtyEvent::Exited);
+    rig.core.shutdown();
+    p.disk.flush();
+    let open: Vec<_> = p.saved().iter().map(|s| s.id.clone()).collect();
+    assert_eq!(open, ids[1..]);
+}
+
 /// The same where the only one is not known to run, whether it was typed into
 /// or not, and where nothing more is heard of it.
 #[test]
@@ -2079,7 +2093,7 @@ fn a_stop_before_the_handover_ends_what_waits_for_its_shell() {
         let ending = rig.backend.ending.lock().unwrap().clone();
         assert!(ending[0].starts_with("quit after"), "{ending:?}");
         let said = format!("{:?}", page.drain());
-        assert!(!said.contains("updating"), "{said}");
+        assert!(!said.contains("updating") && said.contains("resumed"), "{said}");
         p.disk.flush();
         assert_eq!(p.saved().len(), 1);
         assert_eq!(p.saved()[0].id, id);

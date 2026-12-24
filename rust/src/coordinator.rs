@@ -3208,8 +3208,12 @@ impl Core {
         // depend on it (BT-005 FR-21). Neither does it depend on what the tabs
         // look like in the middle of an update that was not handed over.
         let quitting = !left && self.backend.quit();
-        if quitting {
+        if quitting && self.guard.state() != GuardState::Running {
+            // The pages wait for no next version, and what ended on its own
+            // meanwhile is over.
             self.guard.resume();
+            self.ended_meanwhile();
+            self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
         }
         let handing_over = self.guard.state() == GuardState::Saved;
         self.persist_now();
