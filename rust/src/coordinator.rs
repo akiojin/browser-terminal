@@ -441,6 +441,13 @@ struct Hello<'a> {
     /// meanwhile (Issue #140, decision 1): what leaves memory now cannot
     /// be asked for later.
     history_stopped: bool,
+    /// How many of the replay's last bytes no page has had before: a program
+    /// that asked its terminal something there has no answer yet. To what
+    /// comes before them the page says nothing (BT-009 FR-53).
+    unanswered_bytes: usize,
+    /// The tab's shell was started just now: what asked is taken to be
+    /// waiting still, whatever was printed since.
+    starting: bool,
     /// Input on this connection can name other sessions that get it too
     /// (BT-006 FR-11, item 17): a page shows what needs it only to a server that
     /// says so.
@@ -731,6 +738,16 @@ struct Session {
     /// kept (what they are sent waits for them): they are not looking
     /// (BT-003 FR-68).
     away: Vec<u64>,
+    /// The stream offset up to which a page was there for the output: what
+    /// asked something up to here was answered, or its shell is gone.
+    heard: usize,
+    /// When its shell was started.
+    shell_started: Instant,
+    /// The answers its programs were given to what they asked their terminal,
+    /// and how many of them each client has given: every page that shows the
+    /// tab answers everything, and a program gets the first answer only.
+    answers: u64,
+    answered: HashMap<u64, u64>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
     /// Created from a stored record: every replay carries a marker.
@@ -768,6 +785,22 @@ struct Session {
     sizes: Vec<(u64, (u16, u16))>,
 }
 
+/// How long after its start a shell — or the program a tab runs in place of
+/// one — is taken to be waiting for the answers it asked for, while no page
+/// was there yet to give them.
+const SHELL_STARTING: Duration = Duration::from_secs(10);
+
+/// Whether what a page says on its own answers a program's question to its
+/// terminal: where the cursor is, what the terminal is and can do, its
+/// colours. (A focus report answers nobody: each page says its own.)
+fn is_answer(data: &[u8]) -> bool {
+    match data {
+        [0x1b, b'[', .., last] => matches!(last, b'R' | b'n' | b'c' | b'u'),
+        [0x1b, b']', b'1', b'0' | b'1', b';', ..] => true,
+        _ => false,
+    }
+}
+
 /// How many changes of a session's size are remembered in memory.
 const SIZES_KEPT: usize = 1024;
 
@@ -779,6 +812,37 @@ const SIZES_KEPT: usize = 1024;
 const UNTOUCHED_KEPT_FROM: usize = 16 * 1024;
 
 impl Session {
+    /// The stream offset just past the output there is.
+    fn end(&self) -> usize {
+        self.scrollback.base() + self.scrollback.len()
+    }
+
+    /// A page shows the tab now: one whose connection holds.
+    fn is_shown(&self) -> bool {
+        self.clients.iter().any(|(id, _)| !self.away.contains(id))
+    }
+
+    /// `client` gives the program an answer: whether it is the first page to
+    /// answer that question. The pages read the same output, so the n-th
+    /// answer of each is to the same question.
+    fn first_to_answer(&mut self, client: u64) -> bool {
+        let alone = !self.clients.iter().any(|(id, _)| *id != client);
+        let given = self.answered.entry(client).or_insert(self.answers);
+        *given = if alone { self.answers + 1 } else { *given + 1 };
+        let first = *given > self.answers;
+        self.answers = self.answers.max(*given);
+        first
+    }
+
+    /// `client` has answered what there was to answer: somebody types there,
+    /// or was left alone with it. (One that came while another page had an
+    /// answer under way would stay one behind it.)
+    fn answers_level(&mut self, client: u64) {
+        if let Some(given) = self.answered.get_mut(&client) {
+            *given = self.answers;
+        }
+    }
+
     /// The shell's console is `cols` × `rows` from the history's end on.
     fn sized(&mut self, cols: u16, rows: u16) {
         if self.sizes.last().is_some_and(|&(_, size)| size == (cols, rows)) {
@@ -1285,6 +1349,8 @@ impl Core {
                     // history and to the pages that are attached.
                     let suffix = restore_suffix(&session.scrollback);
                     session.scrollback.append_marker(&suffix);
+                    session.heard = session.end();
+                    session.shell_started = Instant::now();
                     session.transcript.feed(&suffix, cap.saturating_mul(4));
                     // (The marker ends whatever the old shell left open — an
                     // escape string, say: the new shell's output is read anew.)
@@ -1713,6 +1779,10 @@ impl Core {
             scrollback: History::default(),
             clients: Vec::new(),
             away: Vec::new(),
+            heard: 0,
+            shell_started: Instant::now(),
+            answers: 0,
+            answered: HashMap::new(),
             restored_pending_seal: false,
             restored_replay: false,
             transcript: Transcript::default(),
@@ -1761,6 +1831,8 @@ impl Core {
                 session.scrollback.mark_saved(to);
             }
             session.scrollback.keep_unsaved(self.cfg.store.is_some());
+            // (Whoever asked something in it is gone.)
+            session.heard = session.end();
             // A live restored session's marker sits at the end of the
             // replay, where the fresh shell's ConPTY resize repaint would
             // overwrite it; the first attach is told to seal the replay
@@ -1859,6 +1931,15 @@ impl Core {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
             return;
         }
+        if input.auto && is_answer(&input.data) && !self.session_mut(id).is_some_and(|s| s.first_to_answer(client)) {
+            return; // (Another page that shows the tab was first.)
+        }
+        if !input.auto {
+            if let Some(session) = self.session_mut(id) {
+                session.answers_level(client);
+            }
+        }
+        let Some(source) = self.sessions.iter().find(|s| s.id == id) else { return };
         if let Some(lines) = input.lines {
             let mut lines = lines.lock().unwrap();
             for (line, cast) in lines.feed_cast(&String::from_utf8_lossy(&input.data), !input.also.is_empty()) {
@@ -2017,6 +2098,11 @@ impl Core {
         // What the store holds in front of it. (With no store: nothing.)
         let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
         let history_stopped = self.history_stopped;
+        // (Where the replay leaves something out — frames that were drawn
+        // over — its bytes are not counted off.)
+        let end = session.end();
+        let whole = replay_from + replay.len() == end;
+        let unanswered_bytes = if whole && session.alive && !session.is_shown() { (end - session.heard).min(replay.len()) } else { 0 };
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -2031,6 +2117,8 @@ impl Core {
             replay_from,
             history_from,
             history_stopped,
+            unanswered_bytes,
+            starting: session.shell_started.elapsed() < SHELL_STARTING,
             cast: true,
             assignment: &session.binding.assignment,
         })));
@@ -2059,7 +2147,10 @@ impl Core {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
         }
         crate::log_debug!("session {}: client {client_id} attached", attached.session);
-        self.sessions[index].clients.push((client_id, client));
+        let session = &mut self.sessions[index];
+        session.heard = end;
+        session.answered.insert(client_id, session.answers);
+        session.clients.push((client_id, client));
         Some(attached)
     }
 
@@ -2077,6 +2168,8 @@ impl Core {
             session.away.push(client);
             return;
         }
+        // What came while it was away waits for it: it answers that now.
+        session.heard = session.end();
         if std::mem::take(&mut session.unseen) | std::mem::take(&mut session.bell) {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
         }
@@ -2116,6 +2209,9 @@ impl Core {
         // What is kept of it (BT-003 FR-37), found from the new bytes:
         // the history is not read again (Issue #124).
         session.scrollback.push(&data, cap);
+        if session.is_shown() {
+            session.heard = session.end();
+        }
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
         session.touch();
@@ -2125,7 +2221,7 @@ impl Core {
         // Nobody is looking at a tab that was shown before: it is marked
         // (BT-003 FR-68). (The pages that are gone were dropped just now.)
         let mut news = false;
-        if session.shown && !session.clients.iter().any(|(id, _)| !session.away.contains(id)) {
+        if session.shown && !session.is_shown() {
             news = !session.unseen || (rang && !session.bell);
             session.unseen = true;
             session.bell |= rang;
@@ -3054,6 +3150,7 @@ impl Core {
                 if let Some(s) = self.session_mut(&session) {
                     s.clients.retain(|(id, _)| *id != client);
                     s.away.retain(|id| *id != client);
+                    s.answered.remove(&client);
                 }
             }
             Command::Viewing { session, client, viewing } => self.viewing(&session, client, viewing),
@@ -3619,6 +3716,15 @@ mod tests {
         rig_with_cap(1024)
     }
 
+    /// Every page has closed its tab.
+    fn rig_after_the_pages_left(mut rig: Rig) -> Rig {
+        let gone: Vec<(String, u64)> = rig.core.sessions.iter().flat_map(|s| s.clients.iter().map(|(c, _)| (s.id.clone(), *c))).collect();
+        for (session, client) in gone {
+            rig.core.handle(Command::Detach { session, client });
+        }
+        rig
+    }
+
     impl Rig {
         fn attach(&mut self, target: AttachTarget) -> Client {
             let (tx, rx) = client_channel();
@@ -3712,7 +3818,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true,"assignment":0}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"unanswered_bytes":0,"starting":true,"cast":true,"assignment":0}}"#
             )
         );
         assert_eq!(id.len(), 8);
@@ -3770,6 +3876,112 @@ mod tests {
         // Not a restored session: no replay_end, ever.
         rig.output(0, b"later");
         assert_eq!(second.drain(), [Outbound::Binary(b"later".to_vec())]);
+    }
+
+    /// What the hello says about the end of the replay: the bytes no page
+    /// has had, and whether the shell was started just now.
+    fn unanswered(client: &mut Client) -> (usize, bool) {
+        let hello = text_json(&client.drain()[0]);
+        (hello["unanswered_bytes"].as_u64().unwrap() as usize, hello["starting"].as_bool().unwrap())
+    }
+
+    #[test]
+    fn the_hello_counts_the_bytes_that_came_while_no_page_was_there() {
+        let mut rig = rig();
+        let mut first = rig.attach_new();
+        let id = first.session();
+        assert_eq!(unanswered(&mut first), (0, true));
+        rig.output(0, b"asked \x1b[6n");
+        // The page that is there answers that; so has one that is gone.
+        assert_eq!(unanswered(&mut rig.attach_to(&id)).0, 0, "a page is there");
+        rig = rig_after_the_pages_left(rig);
+        rig.output(0, b"\x1b[c");
+        rig.output(0, "日本".as_bytes());
+        rig.core.session_mut(&id).unwrap().shell_started = Instant::now() - SHELL_STARTING;
+        let mut third = rig.attach_to(&id);
+        assert_eq!(unanswered(&mut third), (3 + 6, false), "what came since the last page left");
+        // Once a page has had it, it is behind.
+        rig = rig_after_the_pages_left(rig);
+        let mut fourth = rig.attach_to(&id);
+        assert_eq!(unanswered(&mut fourth).0, 0);
+        // A page whose connection broke and is kept answers when it is back;
+        // until then the one that comes does.
+        rig = rig_after_the_pages_left(rig);
+        let kept = rig.attach_to(&id).attached.unwrap().client;
+        rig.core.viewing(&id, kept, false);
+        rig.output(0, b"12345");
+        assert_eq!(unanswered(&mut rig.attach_to(&id)).0, 5);
+        rig = rig_after_the_pages_left(rig);
+        let kept = rig.attach_to(&id);
+        let kept_id = kept.attached.as_ref().unwrap().client;
+        rig.core.viewing(&id, kept_id, false);
+        rig.output(0, b"678");
+        rig.core.viewing(&id, kept_id, true);
+        rig = rig_after_the_pages_left(rig);
+        assert_eq!(unanswered(&mut rig.attach_to(&id)).0, 0);
+    }
+
+    #[test]
+    fn the_unanswered_bytes_are_never_more_than_the_replay_and_none_of_a_dead_shell() {
+        let mut rig = rig_with_cap(1024);
+        let id = rig.attach_new().session();
+        rig = rig_after_the_pages_left(rig);
+        for _ in 0..40 {
+            rig.output(0, &[b'x'; 100]);
+        }
+        let mut page = rig.attach_to(&id);
+        let msgs = page.drain();
+        let hello = text_json(&msgs[0]);
+        assert_eq!(hello["unanswered_bytes"], hello["replay_bytes"]);
+        rig = rig_after_the_pages_left(rig);
+        rig.output(0, b"\x1b[6n");
+        rig.core.session_mut(&id).unwrap().alive = false;
+        assert_eq!(unanswered(&mut rig.attach_to(&id)).0, 0, "nobody waits in a tab whose shell ended");
+    }
+
+    #[test]
+    fn what_a_restored_history_asked_is_not_unanswered() {
+        let mut rig = rig();
+        let id = "abc12345";
+        rig.core.execute_restore(RestorePlan { sessions: vec![stored(id, "shell-7", b"old \x1b[6n", true)], past: vec![] });
+        rig.output(0, b"PS> \x1b[c");
+        assert_eq!(unanswered(&mut rig.attach_to(id)), (7, true), "the new shell's output only");
+    }
+
+    #[test]
+    fn a_program_gets_one_answer_however_many_pages_show_the_tab() {
+        let mut rig = rig();
+        let a = rig.attach_new();
+        let id = a.session();
+        let b = rig.attach_to(&id);
+        let (a, b) = (a.attached.unwrap().client, b.attached.unwrap().client);
+        let auto = |data: &[u8]| WsInput { data: data.to_vec(), auto: true, ..Default::default() };
+        rig.core.ws_input(&id, a, auto(b"\x1b[1;1R"));
+        rig.core.ws_input(&id, b, auto(b"\x1b[1;1R"));
+        // The second question reaches b first.
+        rig.core.ws_input(&id, b, auto(b"\x1b[?62;22c"));
+        rig.core.ws_input(&id, a, auto(b"\x1b[?62;22c"));
+        // Two in a row, answered by a before b gets to them.
+        for data in [&b"\x1b[0n"[..], b"\x1b]11;rgb:0000/0000/0000\x1b\\"] {
+            rig.core.ws_input(&id, a, auto(data));
+        }
+        for data in [&b"\x1b[0n"[..], b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\"] {
+            rig.core.ws_input(&id, b, auto(data));
+        }
+        // Each page reports its own focus, and what is typed always counts.
+        rig.core.ws_input(&id, b, auto(b"\x1b[O"));
+        rig.core.ws_input(&id, a, auto(b"\x1b[I"));
+        rig.core.ws_input(&id, b, WsInput { data: b"\x1b[1;1R".to_vec(), ..Default::default() });
+        // One page goes; the other answers on. One that comes is level.
+        rig.core.handle(Command::Detach { session: id.clone(), client: a });
+        rig.core.ws_input(&id, b, auto(b"\x1b[5;1R"));
+        let c = rig.attach_to(&id).attached.unwrap().client;
+        rig.core.ws_input(&id, c, auto(b"\x1b[6;1R"));
+        rig.core.ws_input(&id, b, auto(b"\x1b[6;1R"));
+        assert_eq!(rig.ops(0, 9), [
+            &b"\x1b[1;1R"[..], b"\x1b[?62;22c", b"\x1b[0n", b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+            b"\x1b[O", b"\x1b[I", b"\x1b[1;1R", b"\x1b[5;1R", b"\x1b[6;1R",
+        ].map(|data| PtyOp::Write(data.to_vec())));
     }
 
     #[test]
