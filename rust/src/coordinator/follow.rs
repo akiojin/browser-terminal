@@ -430,8 +430,12 @@ impl Terminal {
                 ..About::default()
             };
             let reader = Reader::new(Follower::below(size.0, size.1, end));
+            let known = reader.known();
             self.follow = Follow::start(reader, about);
             self.asks_when_known();
+            if let Some(tell) = self.known.as_ref().filter(|_| !known) {
+                tell(); // (as `Ask::Below` does)
+            }
         }
         self.hold = Hold::none();
         self.reset = None;
@@ -750,6 +754,10 @@ fn hold_message(why: Option<&str>) -> Outbound {
     Outbound::Text(serde_json::json!({ "type": "terminal_hold", "why": why }).to_string())
 }
 
+fn is_output(message: &Outbound) -> bool {
+    matches!(message, Outbound::Binary(_))
+}
+
 impl Core {
     /// Output of the tab is lost: whatever it set is not known.
     pub(super) fn terminal_lost(&mut self, id: &str) {
@@ -826,10 +834,13 @@ impl Core {
                 continue;
             }
             asked.push(*client);
-            if let Showing::Waits { turn, case, before, after, .. } = &mut page.step {
+            if let Showing::Waits { turn, case, attaches, before, after } = &mut page.step {
                 // (What it was to have after the other state it has before
-                // this one.)
+                // this one. An attach brings the history up to the state.)
                 (*turn, *case) = (now, its);
+                if *attaches {
+                    after.retain(|m| !is_output(m));
+                }
                 before.append(after);
             } else {
                 page.step = Showing::Waits {
@@ -908,7 +919,7 @@ impl Core {
                 continue; // (it has gone, or waits for another one)
             }
             let page = terminal.page(client);
-            let Showing::Waits { case, attaches, mut before, mut after, .. } = std::mem::replace(&mut page.step, Showing::It)
+            let Showing::Waits { case, attaches, before, mut after, .. } = std::mem::replace(&mut page.step, Showing::It)
             else {
                 continue;
             };
@@ -916,13 +927,8 @@ impl Core {
                 let (at, state) = now.terminal.state.as_ref().ok()?;
                 Some((*at, state, now.open.as_ref()?, &now.terminal.about))
             });
-            // An attach brings the history: up to the state, or all of it.
-            let output = |m: &Outbound| matches!(m, Outbound::Binary(_));
-            if attaches {
-                before.retain(|m| !output(m));
-            }
             if attaches && state.is_none() {
-                after.retain(|m| !output(m));
+                after.retain(|m| !is_output(m)); // (the whole history has it)
             }
             let number = number();
             if let Some((at, state, ..)) = state {
@@ -932,7 +938,7 @@ impl Core {
                 // It cannot be told what the program has. (The others go on:
                 // they have followed it.)
                 let why = now.as_ref().map(|n| n.terminal.state.as_ref().err());
-                let why = why.map(|w| w.copied().unwrap_or(Reason::OutputGap));
+                let why = why.map(|w| w.copied().unwrap_or(Reason::TooLarge));
                 page.barred = Some(why.unwrap_or(Reason::NoRecord).id());
             }
             let Some((_, tx)) = session.clients.iter().find(|(c, _)| *c == client).cloned() else {

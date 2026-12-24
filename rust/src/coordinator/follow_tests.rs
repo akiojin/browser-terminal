@@ -949,10 +949,38 @@ fn a_page_misses_nothing_of_much_output() {
     assert_eq!(state(&page).on_page(), state(&served).on_page());
 }
 
+/// Of a sequence longer than what is kept there is no state before its end.
+#[test]
+fn a_page_inside_a_very_long_sequence_waits_for_its_end() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    writes(&mut rig, 0, b"\x1b]52;c;");
+    for _ in 0..5 {
+        writes(&mut rig, 0, &[b'A'; 1024 * 1024]);
+    }
+    let mut page = Page::opens(&mut rig, &id);
+    assert!(page.asked.is_none());
+    assert_eq!(page.holds(), ["state-too-large"]);
+    assert!(!page.types(&mut rig, &id));
+    writes(&mut rig, 0, b"\x07\x1b[?1049lend");
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert_eq!(page.holds().last(), Some(&Json::Null));
+    assert!(page.types(&mut rig, &id));
+}
+
 /// Its recommendations: a page of a new program is not left with nothing when
 /// that one cannot be followed.
 #[test]
 fn a_new_program_that_cannot_be_followed_is_shown() {
+    for dies in [false, true] {
+        a_new_program_is_too_large(dies);
+    }
+}
+/// `dies`: nobody followed the one before any more, either.
+fn a_new_program_is_too_large(dies: bool) {
     let p = Persisted::new();
     let (mut rig, id) = at_work(&p);
     save(&mut rig, &p);
@@ -961,6 +989,9 @@ fn a_new_program_that_cannot_be_followed_is_shown() {
     page.answers(&mut rig, &id);
     resize(&mut rig, &id, 1066, 308);
     let mut late = Page::attaches(&mut rig, &id);
+    if dies {
+        rig.core.sessions[0].terminal.as_mut().unwrap().dies();
+    }
     rig.core.session_mut(&id).unwrap().follow_program();
     writes(&mut rig, 0, b"$ ");
     for page in [&mut page, &mut late] {
