@@ -1408,6 +1408,7 @@ impl Writer {
         if keep - state.origin <= span.max(64 << 10) {
             return Ok(());
         }
+        let suspect = self.suspect.get(name).copied();
         let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
         if !self.ends.contains(name) {
             if proof.is_some() {
@@ -1417,6 +1418,10 @@ impl Writer {
             }
         }
         self.rewrite(name, keep, &tail)?;
+        // (A copy of the file's own bytes is no better than they were.)
+        if let Some(good) = suspect {
+            self.suspect.insert(name.to_string(), good);
+        }
         self.ends.insert(name.to_string());
         Ok(())
     }
@@ -1540,10 +1545,10 @@ impl Writer {
         let piece = Piece { file: piece_name(name, state.origin, state.origin + state.len), from: state.origin, end: state.origin + state.len };
         self.pieces(name);
         self.files.remove(name);
-        self.flushed.remove(name);
-        self.suspect.remove(name);
         fault::step()?;
         fs::rename(self.dir.join(name), self.dir.join(&piece.file))?;
+        self.flushed.remove(name);
+        self.suspect.remove(name);
         // (Its marks go with it: a piece is read as the file is.)
         if fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece.file))).is_err() {
             let _ = fs::remove_file(self.dir.join(marks_name(name)));
@@ -1586,8 +1591,13 @@ impl Writer {
             // What is brought begins inside what the file holds, or at
             // its end: the file gets what it does not have yet. (Bytes
             // the file holds behind what is brought are not the
-            // history's any more: memory is what says how it ends.)
-            Some(state) if state.origin <= open.from && open.from <= state.origin + state.len => {
+            // history's any more: memory is what says how it ends. But it
+            // does not take back what a holder was told is saved.)
+            Some(state)
+                if state.origin <= open.from
+                    && open.from <= state.origin + state.len
+                    && self.proofs.get(&name).is_none_or(|proof| proof.reached <= open.end()) =>
+            {
                 let (file_end, end) = (state.origin + state.len, open.end());
                 if end > file_end {
                     let new = &open.bytes[(file_end - open.from) as usize..];

@@ -703,6 +703,9 @@ fn the_marks_of_what_is_taken_off_go_with_it() {
         at: at + 160,
         kind: MarkKind::AltIn,
     }];
+    // The size it had at the end of what is confirmed belongs to that.
+    let size = Mark::size(at, 100, 30).unwrap();
+    snapshot.open[1].marks.insert(0, size);
     host.writer.save(&snapshot).unwrap();
     let path = host.dir.history("open-seat-7.marks");
     let there = || {
@@ -713,6 +716,115 @@ fn the_marks_of_what_is_taken_off_go_with_it() {
     host.taken_over();
     host.saved();
     assert!(!there());
+    let history = crate::split::history_dir(&host.dir.store());
+    let sizes = crate::split::read_sizes(&history, ID);
+    assert_eq!(sizes, [(at, (100, 30))]);
+}
+
+/// The bytes that did not get to the disk are damaged, and the save that has
+/// to take them off fails at each of its steps, with the disk short as well.
+#[test]
+fn a_copy_of_damaged_bytes_gets_no_receipt() {
+    let failed = |step| {
+        let mut host = saved_once();
+        host.put_out(300_000);
+        host.saved();
+        host.put_out(200_000);
+        let kept = fault::at(step, Stop::Full(1), || host.save()).0.unwrap();
+        let file = host.dir.history("open-seat-7.log");
+        let whole = fs::metadata(file).unwrap().len() == 16 + host.stream.len() as u64;
+        (whole && kept.seats[0].is_err() && !host.writer.suspect.is_empty()).then_some(host)
+    };
+    let stage = || {
+        let mut host = (0..30).find_map(failed).expect("a flush that failed");
+        let file = host.dir.history("open-seat-7.log");
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[16 + host.brought + 4_096..][..4_096].fill(0);
+        fs::write(&file, &bytes).unwrap();
+        host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+        host.memory = 1_000;
+        host
+    };
+    let right = |host: &Host| {
+        let bytes = fs::read(host.dir.history("open-seat-7.log")).unwrap();
+        let from = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        host.stream[from..] == bytes[16..]
+    };
+    let steps = fault::at(usize::MAX, Stop::Crash, || stage().saved()).1;
+    for step in 0..steps {
+        let mut host = stage();
+        let kept = fault::at(step, Stop::Full(1), || host.save()).0.unwrap();
+        assert!(kept.seats[0].is_err() || right(&host), "{step}");
+        host.saved();
+        assert!(right(&host), "{step}");
+    }
+}
+
+#[test]
+fn a_seat_that_puts_nothing_out_gets_its_receipt_after_any_failure() {
+    for step in 0..40 {
+        let crash = |step| {
+            let mut host = saved_once();
+            let before = host.point();
+            host.put_out(5_000);
+            let done = fault::at(step, Stop::Crash, || host.save()).0;
+            (done.is_none() && host.restored().unwrap().behind == 5_008).then_some((host, before))
+        };
+        let (mut host, before) = (0..40).find_map(crash).unwrap();
+        host.taken_over();
+        host.stream.truncate(host.brought);
+        host.decoder = Decoder::resume(host.seat.birth, &before).unwrap();
+        fault::at(step, Stop::Full(1), || host.save());
+        let lock = crate::session_lock::Lock::issue("me".into()).0;
+        host.seat.lock_revision = Some(lock.info.revision.clone());
+        host.lock = Some(lock);
+        host.saved();
+        let read = host.verified(&[&before]);
+        assert!(read.lock_agrees && read.behind == 0);
+    }
+}
+
+/// The record is there and cannot be opened just when it is needed.
+#[test]
+fn a_record_that_cannot_be_read_for_a_moment_is_not_none() {
+    for step in 0..40 {
+        let crash = |step| {
+            let mut host = saved_once();
+            host.put_out(200_000);
+            let done = fault::at(step, Stop::Crash, || host.save()).0;
+            (done.is_none() && host.restored().unwrap().behind == 200_000).then_some(host)
+        };
+        let mut host = (0..40).find_map(crash).unwrap();
+        let file = host.dir.history("open-seat-7.log");
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[16 + host.brought + 4_096..][..4_096].fill(0);
+        fs::write(&file, &bytes).unwrap();
+        host.taken_over();
+        let kept = fault::at(step, Stop::Full(1), || host.save()).0.unwrap();
+        let right = |host: &Host| host.whole() == (host.stream.clone(), 0);
+        assert!(kept.seats[0].is_err() || right(&host), "{step}");
+        host.saved();
+        assert!(right(&host), "{step}");
+    }
+}
+
+#[test]
+fn a_snapshot_that_ends_too_early_does_not_take_confirmed_history_back() {
+    let mut host = saved_once();
+    let point = host.point();
+    let mut snapshot = host.snapshot();
+    (snapshot.open[1].from, snapshot.open[1].start) = (0, 0);
+    snapshot.open[1].bytes = host.stream[..50_000].to_vec();
+    let seats = [Retained {
+        seat: host.seat.clone(),
+        point: point.clone(),
+        started: true,
+    }];
+    let (store, records) = (host.dir.store(), records(&host.dir));
+    // (The place it names is saved: that may be said again.)
+    host.writer
+        .save_retained(&snapshot, &store, &records, &seats);
+    assert_eq!(host.verified(&[&point]).behind, 0);
 }
 
 #[test]
@@ -792,5 +904,102 @@ fn a_record_that_no_host_could_have_written_is_none() {
         let mut value = good.clone();
         change(&mut value);
         assert!(Record::read(value.to_string().as_bytes()).is_err());
+    }
+}
+
+/// Any of this in any order: output, a new lock, a short disk, little memory,
+/// refused steps, a host that dies, one that asks memory for what only the
+/// holder has. What did not get to the disk is damaged. A receipt is only
+/// given for what is right, and there always is a way on.
+#[test]
+fn whatever_fails_a_receipt_is_right_and_the_seat_goes_on() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut any = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n) as usize
+    };
+    let damage = |host: &Host, from: usize| {
+        let file = host.dir.history("open-seat-7.log");
+        let Ok(mut bytes) = fs::read(&file) else {
+            return;
+        };
+        let origin = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let at = 16 + from.saturating_sub(origin);
+        if at < bytes.len() {
+            let end = bytes.len().min(at + 9_000);
+            bytes[at..end].fill(0);
+            fs::write(&file, bytes).unwrap();
+        }
+    };
+    for round in 0..100 {
+        let mut host = saved_once();
+        let mut points = vec![host.point()];
+        let mut log = Vec::new();
+        for _ in 0..12 {
+            match any(7) {
+                0 => host.room.store(SHORT_BELOW - 1, Ordering::Relaxed),
+                1 => host.room.store(EASED_FROM, Ordering::Relaxed),
+                2 => {
+                    let lock = crate::session_lock::Lock::issue("me".into()).0;
+                    host.seat.lock_revision = Some(lock.info.revision.clone());
+                    host.lock = Some(lock);
+                }
+                3 => host.memory = [1_000, 70_000, 300_000][any(3)],
+                _ => {}
+            }
+            let more = [0, 16, 3_200, 70_400, 249_600][any(5)];
+            if more > 0 {
+                host.put_out(more);
+            }
+            points.push(host.point());
+            let (step, stop) = (
+                any(35),
+                [
+                    Stop::Crash,
+                    Stop::Full(1),
+                    Stop::Full(3),
+                    Stop::Full(usize::MAX),
+                ][any(4)],
+            );
+            let last = host.brought;
+            if any(5) == 0 {
+                host.brought = last.max(host.stream.len().saturating_sub(host.memory));
+            }
+            log.push((more, host.memory, last, host.brought, step, stop));
+            let kept = fault::at(step, stop, || host.save()).0;
+            host.brought = last;
+            if kept.as_ref().is_some_and(|kept| kept.seats[0].is_ok()) {
+                points.drain(..points.len() - 1);
+                host.brought = host.stream.len();
+            } else if kept.is_some() && !host.writer.suspect.is_empty() && any(2) == 0 {
+                let good = host.writer.suspect["open-seat-7.log"] as usize;
+                damage(&host, good.max(host.brought));
+            }
+            let read = host.restored();
+            let read = read.unwrap_or_else(|why| panic!("{round} {why} {log:?}"));
+            let known = points
+                .iter()
+                .any(|p| (p.raw, p.out) == (read.raw, read.out));
+            assert!(known, "{round} {log:?}");
+            if stop == Stop::Crash {
+                if any(2) == 0 {
+                    damage(&host, read.history_end as usize);
+                }
+                host.taken_over();
+                points.retain(|p| p.raw >= read.raw);
+            }
+            // Up to the last receipt it is as it was put out.
+            let file = host.dir.history("open-seat-7.log");
+            let bytes = fs::read(file).unwrap();
+            let origin = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+            let there = &host.stream[origin..host.brought];
+            assert!(bytes[16..].starts_with(there), "{round} {log:?}");
+        }
+        let kept = host.save();
+        assert!(kept.seats[0].is_ok(), "{round} {log:?}");
+        let point = host.point();
+        host.verified(&[&point]);
     }
 }

@@ -25,6 +25,7 @@ use super::{
     fault, file_name, history_dir, index_path, load_index, open_history, sha256_hex, Index,
     IndexSession, Proof, Saved, Snapshot, Writer, FORMAT, HEADER,
 };
+use crate::scrollback::MarkKind;
 use crate::store::{Layout, StoreReading};
 use crate::supervisor::replay::{Birth, Point, TAIL};
 use crate::update::process::ProcessId;
@@ -148,11 +149,12 @@ impl Evidence {
         )?;
         let (file, origin, len) = open_history(&path)?;
         let end = origin.checked_add(len).ok_or_else(invalid)?;
-        // (The file can begin behind what the index says, or end before it:
-        // it was cut short for want of space, or back to the last record,
-        // and the index was not written after that.)
+        // (The file need not begin and end where the index says: it was cut
+        // short for want of space, or back to the last record, or begun
+        // again with more of what is in front, and the index was not written
+        // after that. Its own header says where its bytes belong.)
         check(
-            h.from.is_some_and(|from| from <= origin && from <= h.start)
+            h.from.is_some_and(|from| from <= h.start)
                 && h.start <= h.end
                 && origin <= h.end,
         )?;
@@ -203,6 +205,7 @@ fn record_path(records: &Path, birth: Birth) -> PathBuf {
 }
 
 fn read_record(path: &Path) -> io::Result<Record> {
+    fault::step()?;
     check(fs::symlink_metadata(path)?.is_file())?;
     let mut bytes = Vec::new();
     File::open(path)?
@@ -392,6 +395,11 @@ impl Writer {
     /// (FR-87). `store` is what the writer was made for, `records` an
     /// existing private directory. Not to be called while saving is off or
     /// stopped (FR-35), like any save.
+    ///
+    /// Every seat that has a record belongs in `seats`. Of one that is only
+    /// in the snapshot nothing is protected: a save while the disk is short
+    /// can let go of what its record needs. A seat that is held back, or
+    /// that no holder has answered for yet, must not be saved at all.
     pub fn save_retained(
         &mut self,
         snapshot: &Snapshot,
@@ -444,7 +452,23 @@ impl Writer {
         let start = kept.seat.history_start;
         let begins = |end: u64, out: u64| end.saturating_sub(out.min(TAIL as u64));
         let from = begins(start.saturating_add(kept.point.out), kept.point.out);
-        let before = read_record(&record_path(records, kept.seat.birth)).ok();
+        let before = match read_record(&record_path(records, kept.seat.birth)) {
+            Ok(before) => Some(before),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => {
+                // There is one, and what it proves is not known now: let go
+                // of nothing, and trust nothing that this host did not write.
+                let all = Proof {
+                    from: 0,
+                    reached: start,
+                };
+                self.proofs.insert(name.clone(), all);
+                if !self.flushed.contains(&name) {
+                    self.suspect.entry(name).or_insert(start);
+                }
+                return;
+            }
+        };
         let proof = before.as_ref().map_or(
             Proof {
                 from,
@@ -457,7 +481,8 @@ impl Writer {
         );
         self.proofs.insert(name.clone(), proof);
         let good = match (self.suspect.get(&name), before) {
-            (Some(&good), _) => good,
+            (Some(&good), Some(before)) => good.max(before.history_end),
+            (Some(&good), None) => good,
             // What the host before this one left.
             (None, Some(before)) if !self.flushed.contains(&name) => before.history_end,
             _ => return,
@@ -471,17 +496,22 @@ impl Writer {
         let Some(state) = self.state(name) else {
             return Ok(());
         };
-        if state.origin <= good && good < state.origin + state.len {
+        let end = state.origin + state.len;
+        if state.origin <= good && (good < end || good == end && self.suspect.contains_key(name)) {
             // (Without its marks a history is read all the same. Those of
-            // what is taken off would speak of other bytes.)
+            // what is taken off would speak of other bytes. At the place
+            // itself only an entry does.)
             let marks = self.dir.join(super::marks_name(name));
             let mut kept = super::read_marks(&marks);
             let all = kept.len();
-            kept.retain(|mark| mark.offset() < good);
+            kept.retain(|mark| {
+                mark.offset() < good || mark.offset() == good && mark.kind != MarkKind::AltIn
+            });
             if kept.len() < all {
                 self.write_marks(name, &kept, true);
                 self.marks_joined.remove(name);
             }
+            self.suspect.insert(name.to_string(), good);
             self.append(name, state, good - state.origin, &[])?;
         }
         Ok(())
