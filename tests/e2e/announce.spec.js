@@ -105,11 +105,18 @@ const sessions = async () => (await fetch(`${base}/sessions`, { headers: AUTH })
 const api = (method, url, body) => fetch(`${base}${url}`, { method, headers: { ...AUTH, "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
 const allText = (page) => page.evaluate(() => term.scrollbackText() + "\n" + term.screenText());
 
+// A new tab whose program has said READY. (A page that attaches before that
+// gets it as new output, and rightly has it read out.)
+async function started() {
+  const info = await (await api("POST", "/api/sessions", { profile: "echo" })).json();
+  await expect.poll(async () => (await (await api("GET", `/api/transcript?session=${info.id}&since=0`)).json()).text, { timeout: 30000 }).toMatch(/READY\r*\n> /);
+  return info;
+}
 const tab = (page, id) => page.locator(`#tabs .tab[data-id="${id}"]`);
 // What was given to the screen reader, line by line.
 const said = (page) => page.locator("#said > div").allInnerTexts().catch(() => []).then(() => page.evaluate(() => [...document.querySelectorAll("#said > div")].map((d) => d.textContent)));
 async function opened(page) {
-  const info = await (await api("POST", "/api/sessions", { profile: "echo" })).json();
+  const info = await started();
   await page.goto(`${base}/?token=${TOKEN}&session=${info.id}`);
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("READY");
   await page.waitForTimeout(1000); // (keys are held for a moment after a tab comes on show)
@@ -171,7 +178,7 @@ test("a full-screen program is said once and not read out; what comes after it i
 
 test("another tab's output is not read out, and a tab that comes on show is not read from its start", async ({ page }) => {
   const one = await opened(page);
-  const two = await (await api("POST", "/api/sessions", { profile: "echo" })).json();
+  const two = await started();
   await type(page, "go");
   await expect.poll(() => said(page)).toEqual(["alpha", "beta", ">"]);
   // The other tab gets output meanwhile.

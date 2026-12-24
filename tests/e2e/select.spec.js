@@ -161,14 +161,14 @@ test("Alt + drag selects a box; it is copied as the text of its columns, and goe
   expect(size).toEqual([3, 3]);
   await page.screenshot({ path: test.info().outputPath("box.png") });
   // Ctrl+C copies it (and is not sent to the program); the box goes, as a selection does.
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press("ControlOrMeta+c");
   await expect.poll(() => clipText(page)).toBe("one\ntwo\ntri");
   await expect(box).toBeHidden();
   expect(await clipHtml(page)).toBe(""); // ("Copy with colours" is off)
   // From the other corner, over a wide character: it is in where it begins.
   // (Columns 1…3: of "red", "ed" and a space; of the three wide characters, the one that begins at column 2.)
   await drag(page, [3, 4], [1, 3], ["Alt"]);
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press("ControlOrMeta+c");
   await expect.poll(() => clipText(page)).toBe("ed\n\u672c");
   await expect(box).toBeHidden();
   // Esc takes a box away and is not sent; so does a click; a key that is typed takes it away and is sent.
@@ -202,7 +202,7 @@ test("while the program has the mouse, Alt + drag is the program's and Shift + A
   await drag(page, [7, 0], [9, 2], ["Shift", "Alt"]);
   await expect(page.locator("#boxsel")).toBeVisible();
   const before = await got(info.id);
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press("ControlOrMeta+c");
   await expect.poll(() => clipText(page)).toBe("one\ntwo\ntri");
   await page.waitForTimeout(300);
   expect(await got(info.id)).toBe(before);
@@ -236,7 +236,7 @@ test("Copy with colours puts HTML beside the text: the colours, the text as text
   await setting(page, "selhtml", true);
   // The fourth row, whole: "red bold <i>&" — red is the theme's red, bold has its own colour.
   await drag(page, [0, 3], [12, 3], []);
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press("ControlOrMeta+c");
   await expect.poll(() => clipText(page)).toBe("red bold <i>&");
   const html = await clipHtml(page);
   expect(html).toContain("<pre");
@@ -247,13 +247,13 @@ test("Copy with colours puts HTML beside the text: the colours, the text as text
   expect(html).not.toContain("<i>");
   // A box carries its colours too.
   await drag(page, [0, 3], [2, 3], ["Alt"]);
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press("ControlOrMeta+c");
   await expect.poll(() => clipText(page)).toBe("red");
   expect(await clipHtml(page)).toMatch(/<span style="color:#[0-9a-f]{6};">red<\/span><\/pre>/i);
   // Off again: text alone.
   await setting(page, "selhtml", false);
   await drag(page, [0, 0], [4, 0], []);
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press("ControlOrMeta+c");
   await expect.poll(() => clipText(page)).toBe("alpha");
   expect(await clipHtml(page)).toBe("");
 });

@@ -198,7 +198,7 @@ test("Ctrl+Shift+F opens the search; it finds, counts, marks and moves the view;
   await page.keyboard.press("Shift+Enter");
 
   // More letters: fewer matches. No match: it says so, and nothing is marked.
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.type("row-12");
   await expect.poll(() => count(page)).toMatch(/^\d+ \/ 111$/); // row-12, row-120…129, row-1200…1299
   await page.keyboard.type("zzz");
@@ -207,7 +207,7 @@ test("Ctrl+Shift+F opens the search; it finds, counts, marks and moves the view;
   expect((await marked(page)).length).toBe(0);
 
   // Esc: the field goes, the marks go, the view stays, the terminal has the focus.
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.type("row-1500");
   await expect.poll(async () => (await shown(page)).join("\n")).toContain("row-1500");
   const before = await shown(page);
@@ -308,13 +308,13 @@ test("wide characters, colored text and a wrapped line are found and marked wher
   await expect.poll(() => underMarks(page), { message: "what lies under the marks" }).toBe("target|target|target|tar|get");
 
   // Wide characters: the mark is as wide as they are.
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.type("本語 target テス");
   await expect.poll(() => count(page)).toBe("1 / 1");
   await expect.poll(() => underMarks(page)).toBe("本語 target テス");
 
   // Over the wrap, with the text before it.
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.type("xxxtarget wrapped");
   await expect.poll(() => count(page)).toBe("1 / 1");
   await expect.poll(() => underMarks(page)).toBe("xxxtar|get wrapped");
@@ -339,7 +339,7 @@ test("while output keeps coming, the count grows and the view stays", async ({ p
   const before = await shown(page);
   // Another text, found in what keeps coming — and in the line the current
   // match is on: that one is the current match. The number of matches grows…
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.type("needle");
   const total = async () => Number((await count(page)).split(" / ")[1]);
   const first = await total();
@@ -400,7 +400,7 @@ test("the keys are the search's only while its field has the focus", async ({ pa
   await page.keyboard.press("Enter");
   await page.keyboard.press("Shift+Enter");
   await page.keyboard.press("ArrowLeft");
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.press("Control+f");
   await page.keyboard.press("Control+Shift+F");
   await expect(page.locator("#findq")).toBeFocused();

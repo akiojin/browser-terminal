@@ -128,23 +128,23 @@ test("a URL on the screen: where it goes is shown under the pointer, and Ctrl+cl
   await page.mouse.move(beside.x, beside.y);
   await expect(tip(page)).toBeHidden();
   await expect(page.locator("#linkmarks .lmark")).toHaveCount(0);
-  await page.keyboard.down("Control");
+  await page.keyboard.down("ControlOrMeta");
   await page.mouse.click(beside.x, beside.y);
   expect(await opened(page)).toEqual([]);
   // With the key the pointer says so, and the click opens it: a new tab that knows nothing of this page.
   await page.mouse.move(on.x, on.y);
   await expect(page.locator("#termwrap")).toHaveClass(/linkgo/);
   await page.mouse.click(on.x, on.y);
-  await page.keyboard.up("Control");
+  await page.keyboard.up("ControlOrMeta");
   expect(await opened(page)).toEqual([["https://example.com/docs/page", "_blank", "noopener,noreferrer"]]);
   await expect(page.locator("#termwrap")).not.toHaveClass(/linkgo/);
   // A drag that only ends on the link opens nothing.
-  await page.keyboard.down("Control");
+  await page.keyboard.down("ControlOrMeta");
   await page.mouse.move(beside.x, beside.y);
   await page.mouse.down();
   await page.mouse.move(on.x, on.y, { steps: 4 });
   await page.mouse.up();
-  await page.keyboard.up("Control");
+  await page.keyboard.up("ControlOrMeta");
   expect((await opened(page)).length).toBe(1);
   // The pointer leaves the terminal: nothing is shown.
   await page.mouse.move(on.x, on.y);
@@ -161,9 +161,9 @@ test("Ctrl+click really opens the URL in another tab, which has no way back to t
   const coming = context.waitForEvent("page");
   // (Without the token the server answers 401: it is the request that is looked at.)
   const asked = context.waitForEvent("request", (r) => r.isNavigationRequest() && r.url().endsWith("/version"));
-  await page.keyboard.down("Control");
+  await page.keyboard.down("ControlOrMeta");
   await page.mouse.click(on.x, on.y);
-  await page.keyboard.up("Control");
+  await page.keyboard.up("ControlOrMeta");
   const other = await coming;
   expect((await asked).url()).toBe(`${base}/version`);
   await other.waitForLoadState("domcontentloaded").catch(() => {});
@@ -183,7 +183,7 @@ test("text a program says is a link (OSC 8): the real destination is shown and o
   await page.mouse.move(shown.x, shown.y);
   await expect(tip(page).locator(".lurl")).toHaveText("https://real.example/other");
   await page.screenshot({ path: test.info().outputPath("link-osc8.png") });
-  await page.keyboard.down("Control");
+  await page.keyboard.down("ControlOrMeta");
   await page.mouse.click(shown.x, shown.y);
   expect(await opened(page)).toEqual([["https://real.example/other", "_blank", "noopener,noreferrer"]]);
   // A link to a file is none.
@@ -191,7 +191,7 @@ test("text a program says is a link (OSC 8): the real destination is shown and o
   await page.mouse.move(file.x, file.y);
   await expect(tip(page)).toBeHidden();
   await page.mouse.click(file.x, file.y);
-  await page.keyboard.up("Control");
+  await page.keyboard.up("ControlOrMeta");
   expect((await opened(page)).length).toBe(1);
 });
 
@@ -203,7 +203,7 @@ test("while the program has the mouse, a link is opened with Shift as well; with
   const on = await cellOf(page, "see ", "https://example.com", 10);
   await page.mouse.move(on.x, on.y);
   await expect(tip(page).locator(".lhow")).toHaveText(/^(Ctrl|\u2318)\+Shift\+click to open$/);
-  await page.keyboard.down("Control");
+  await page.keyboard.down("ControlOrMeta");
   await page.mouse.click(on.x, on.y);
   await page.waitForTimeout(200);
   expect(await opened(page), "Ctrl+click is the program's").toEqual([]);
@@ -212,7 +212,7 @@ test("while the program has the mouse, a link is opened with Shift as well; with
   await expect(page.locator("#termwrap")).toHaveClass(/linkgo/);
   await page.mouse.click(on.x, on.y);
   await page.keyboard.up("Shift");
-  await page.keyboard.up("Control");
+  await page.keyboard.up("ControlOrMeta");
   expect(await opened(page)).toEqual([["https://example.com/docs/page", "_blank", "noopener,noreferrer"]]);
 });
 
@@ -251,8 +251,8 @@ test("a URL that was wrapped is one link over its rows, and is one in the histor
   expect(at, "the URL is in view in the history").not.toBeNull();
   await page.mouse.move(at.x, at.y);
   await expect(tip(page).locator(".lurl")).toHaveText(url);
-  await page.keyboard.down("Control");
+  await page.keyboard.down("ControlOrMeta");
   await page.mouse.click(at.x, at.y);
-  await page.keyboard.up("Control");
+  await page.keyboard.up("ControlOrMeta");
   expect(await opened(page)).toEqual([[url, "_blank", "noopener,noreferrer"]]);
 });
