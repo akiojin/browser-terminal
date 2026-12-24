@@ -1460,6 +1460,21 @@ fn product_holder_stop_after_an_update_that_was_not_applied() {
         browser
     };
     let ends = |mut browser: TcpStream| while browser.read(&mut [0; 4096]).expect("it is still open") > 0 {};
+    // (A test that fails leaves nothing running either.)
+    struct Ends(Vec<PathBuf>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            for startup in &self.0 {
+                let startup = fs::read(startup).unwrap_or_default();
+                let startup = serde_json::from_slice::<Value>(&startup).unwrap_or_default();
+                if let Ok(holder) = serde_json::from_value::<ProcessId>(startup["process"].clone()) {
+                    holder.kill();
+                }
+            }
+        }
+    }
+    let seats = world.config_dir.join("pty-supervisor");
+    let _ends = Ends(before.iter().map(|tab| seats.join(&tab.0).join("startup")).collect());
     let first = open();
     world.releases.publish("0.5.1", Wrong::Nothing);
     let (code, answer) = world.apply();

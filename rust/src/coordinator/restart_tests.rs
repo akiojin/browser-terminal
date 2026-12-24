@@ -654,4 +654,8 @@ fn a_restart_that_was_accepted_goes_on_while_the_server_is_stopped() {
     r.emit(0, PtyEvent::Exited);
     assert!(answer.try_recv().unwrap().is_ok());
     assert!(r.core.sessions[0].alive && !r.core.sessions[0].restarting);
+    // (Refused above for the one under way, and now because nobody is served.)
+    let (reply, mut late) = oneshot::channel();
+    r.core.begin_restart(json!({"session": id}), None, reply);
+    assert!(matches!(late.try_recv().unwrap(), Err(crate::profiles::Error::Conflict)));
 }
