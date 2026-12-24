@@ -51,6 +51,7 @@ pub use held::Over;
 pub(super) use handoff::Ownership;
 pub mod left;
 mod placement;
+pub(super) use placement::forget_visitors;
 pub mod query;
 mod reclaim;
 mod stream;

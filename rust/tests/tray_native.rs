@@ -45,6 +45,7 @@ fn main() {
             autostart: false,
             autostart_available: true,
             rc: false,
+            experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
             running: None,
@@ -60,7 +61,7 @@ fn main() {
         assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
         // One icon at a time.
         assert!(Icon::start(&state, |_| {}).is_err());
-        let steps: [&dyn Fn(&mut State); 13] = [
+        let steps: [&dyn Fn(&mut State); 15] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
             // What is measured (FR-25): a change to items that are there.
@@ -72,6 +73,8 @@ fn main() {
                 })
             },
             &|s| s.diagnostics.as_mut().unwrap().serving = Serving::Stopped,
+            &|s| s.experiments = vec!["sample"],
+            &|s| s.experiments = Vec::new(),
             &|s| s.update = Update::Checking,
             &|s| s.update = Update::Latest,
             &|s| s.update = Update::UpToDate,

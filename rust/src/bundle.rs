@@ -280,6 +280,8 @@ fn settings(cfg: &Config, secrets: &Secrets) -> Value {
         // (`"RC"` is the stable channel, and somebody wonders why.)
         "update_channel_is_neither": cfg.update_channel.as_deref().is_some_and(|channel| !["rc", "stable"].contains(&channel)),
         "tray_enabled": cfg.tray_enabled,
+        // (Those that are on, by this version's own names.)
+        "experiments": crate::experiments::on(cfg),
         "audit_log_is_set": cfg.audit_log.is_some(),
         "machine_label_is_set": cfg.machine_label.is_some(),
         "shell": cfg.shell.as_deref().map(text),
@@ -304,6 +306,8 @@ fn session(info: &SessionInfo, secrets: &Secrets) -> Value {
         "pending"
     } else if info.alive {
         "alive"
+    } else if info.held.is_some() {
+        "held"
     } else {
         "exited"
     };
@@ -376,11 +380,11 @@ pub fn assemble(from: &Collected, secrets: &Secrets) -> Value {
     let in_file = from.config.as_ref().ok().map(|(cfg, _)| cfg);
     let shown = in_file.or(from.running.as_ref()).map(|cfg| settings(cfg, secrets));
     // What the file says is in effect after a restart — but for the
-    // channel, which is switched while the server runs.
+    // channel and the experiments, which are switched while the server runs.
     let not_in_effect: Vec<&str> = match (&shown, &from.running) {
         (Some(Value::Object(shown)), Some(running)) => {
             let running = settings(running, secrets);
-            let differs = |(name, value): &(&String, &Value)| !name.starts_with("update_channel") && running[name.as_str()] != **value;
+            let differs = |(name, value): &(&String, &Value)| !(name.starts_with("update_channel") || *name == "experiments") && running[name.as_str()] != **value;
             shown.iter().filter(differs).map(|(name, _)| name.as_str()).collect()
         }
         _ => Vec::new(),
@@ -620,6 +624,7 @@ mod tests {
             created_at: "T".into(),
             alive: true,
             held: None,
+            saved: None,
             cwd: cwd.into(),
             unseen: false,
             bell: false,
@@ -682,6 +687,7 @@ mod tests {
         let mut locked = info("bbbb2222", "席 2", "/srv/private-value-marker/x");
         locked.lock = Some(crate::session_lock::Lock::issue("owner-marker".into()).0.info);
         locked.alive = false;
+        locked.held = Some("why".into());
         let mut pending = info("cccc3333", "三", "C:\\作業");
         pending.binding.profile_pending = true;
         pending.binding.profile_pending_reason = Some("spawn_failed".into());
@@ -701,7 +707,7 @@ mod tests {
             file["sessions"],
             json!([
                 { "id": "aaaa1111", "name": "作業 1", "state": "alive", "pending_reason": null, "cwd": "/home/利用者/仕事", "locked": false },
-                { "id": "bbbb2222", "name": "席 2", "state": "exited", "pending_reason": null, "cwd": "/srv/<redacted>/x", "locked": true },
+                { "id": "bbbb2222", "name": "席 2", "state": "held", "pending_reason": null, "cwd": "/srv/<redacted>/x", "locked": true },
                 { "id": "cccc3333", "name": "三", "state": "pending", "pending_reason": "spawn_failed", "cwd": "C:\\作業", "locked": false },
             ])
         );
@@ -713,7 +719,7 @@ mod tests {
         let keys: Vec<&String> = config["settings"].as_object().unwrap().keys().collect();
         assert_eq!(
             keys,
-            ["port", "bind", "api_enabled", "persist_sessions", "scrollback_bytes", "update_channel", "update_channel_is_neither", "tray_enabled", "audit_log_is_set", "machine_label_is_set", "shell", "profiles"]
+            ["port", "bind", "api_enabled", "persist_sessions", "scrollback_bytes", "update_channel", "update_channel_is_neither", "tray_enabled", "experiments", "audit_log_is_set", "machine_label_is_set", "shell", "profiles"]
         );
         assert_eq!(
             file["log"],

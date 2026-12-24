@@ -14,7 +14,8 @@
 //!
 //! One submenu stands apart (BT-005 FR-23; Issue #222): what is there for
 //! developers. It is made once, with a fixed set of items of its own
-//! ([`DEVELOPER`]), and is in the menu — right under "Developer mode" —
+//! ([`DEVELOPER`], then the experiments — one item for each entry of
+//! `experiments::ALL`), and is in the menu — right under "Developer mode" —
 //! while that is on. While it is off the submenu is not in the menu at
 //! all. The items above are the same, in the same order, either way.
 //! Its first items are to be read, not picked: what the product measures
@@ -22,6 +23,7 @@
 
 use crate::coordinator::Running;
 use crate::diagnostics::Diagnostics;
+use crate::experiments;
 
 /// The items, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,9 +48,13 @@ pub enum ItemId {
     OpenLogFolder,
     /// The same: write the diagnostics file (FR-26).
     ExportDiagnostics,
+    /// … and a switch for each experiment (FR-27): its place in
+    /// `experiments::ALL`.
+    Experiment(usize),
 }
 
-/// The items of the submenu for developers, top to bottom.
+/// The items of the submenu for developers, top to bottom. Under them are
+/// the experiments ([`developer_ids`]).
 pub const DEVELOPER: &[ItemId] = &[
     ItemId::Uptime,
     ItemId::Sessions,
@@ -59,6 +65,11 @@ pub const DEVELOPER: &[ItemId] = &[
     ItemId::OpenLogFolder,
     ItemId::ExportDiagnostics,
 ];
+
+/// Every item of the submenu for developers, top to bottom.
+pub fn developer_ids() -> impl Iterator<Item = ItemId> {
+    DEVELOPER.iter().copied().chain((0..experiments::ALL.len()).map(ItemId::Experiment))
+}
 
 /// The submenu's own id and title.
 pub const DEVELOPER_ID: &str = "developer";
@@ -76,7 +87,7 @@ pub const GROUPS: [&[ItemId]; 5] = [
 ];
 
 impl ItemId {
-    /// The items of the menu itself. (Those of the submenu: [`DEVELOPER`].)
+    /// The items of the menu itself. (Those of the submenu: [`developer_ids`].)
     pub const ALL: [ItemId; 9] = [
         ItemId::Update,
         ItemId::UpdateNow,
@@ -109,22 +120,24 @@ impl ItemId {
             ItemId::OpenLog => "open-log",
             ItemId::OpenLogFolder => "open-log-folder",
             ItemId::ExportDiagnostics => "export-diagnostics",
+            ItemId::Experiment(at) => experiments::ALL[at].id,
         }
     }
 
     pub fn from_name(name: &str) -> Option<ItemId> {
-        ItemId::ALL.into_iter().chain(DEVELOPER.iter().copied()).find(|id| id.name() == name)
+        ItemId::ALL.into_iter().chain(developer_ids()).find(|id| id.name() == name)
     }
 
     /// Whether the item is in the submenu for developers: a pick of it
     /// counts only while Developer mode is on.
     pub fn for_developers(self) -> bool {
-        DEVELOPER.contains(&self)
+        developer_ids().any(|id| id == self)
     }
 
-    /// Whether the item carries a check mark (the two settings).
+    /// Whether the item carries a check mark (the two settings, and the
+    /// experiments).
     pub fn checkable(self) -> bool {
-        matches!(self, ItemId::Autostart | ItemId::Channel)
+        matches!(self, ItemId::Autostart | ItemId::Channel | ItemId::Experiment(_))
     }
 }
 
@@ -171,6 +184,8 @@ pub struct State {
     pub autostart_available: bool,
     /// The release-candidate channel ("Developer mode").
     pub rc: bool,
+    /// The experiments that are on (`experiments::on`).
+    pub experiments: Vec<&'static str>,
     /// The version that runs, as it calls itself: `0.5.1`, and with its
     /// channel when it is a release candidate (`0.5.1-rc.1`).
     pub version: String,
@@ -340,9 +355,8 @@ pub fn items(state: &State) -> Vec<Item> {
 pub fn developer_items(state: &State) -> Vec<Item> {
     let unknown = Diagnostics::default();
     let measured = state.diagnostics.as_ref().unwrap_or(&unknown);
-    DEVELOPER
-        .iter()
-        .map(|&id| {
+    developer_ids()
+        .map(|id| {
             let (title, enabled, checked) = match id {
                 ItemId::Uptime => (format!("Uptime: {}", measured.uptime_text()), false, None),
                 ItemId::Sessions => (format!("Sessions: {}", measured.sessions_text()), false, None),
@@ -352,6 +366,7 @@ pub fn developer_items(state: &State) -> Vec<Item> {
                 ItemId::OpenLog => ("Open log".to_string(), true, None),
                 ItemId::OpenLogFolder => ("Open log folder".to_string(), true, None),
                 ItemId::ExportDiagnostics => ("Export diagnostics".to_string(), true, None),
+                ItemId::Experiment(at) => (experiments::ALL[at].title.to_string(), true, Some(state.experiments.contains(&id.name()))),
                 _ => unreachable!("not in the submenu"),
             };
             Item { id, title, enabled, checked }
@@ -397,6 +412,7 @@ mod tests {
             autostart: false,
             autostart_available: true,
             rc: false,
+            experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
             running: None,
@@ -461,8 +477,8 @@ mod tests {
         // The menu itself: only the check mark differs.
         let changed = changes(&without, &items(&state));
         assert_eq!(changed.iter().map(|item| item.id).collect::<Vec<_>>(), [ItemId::Channel]);
-        assert_eq!(developer_items(&state).iter().map(|item| item.id).collect::<Vec<_>>(), DEVELOPER);
-        for &id in DEVELOPER {
+        assert_eq!(developer_items(&state).iter().map(|item| item.id).collect::<Vec<_>>(), developer_ids().collect::<Vec<_>>());
+        for id in developer_ids() {
             assert!(id.for_developers() && !ItemId::ALL.contains(&id));
             assert_eq!(ItemId::from_name(id.name()), Some(id));
         }
@@ -496,6 +512,25 @@ mod tests {
         assert!(items(&state).iter().all(|item| !item.title.contains("MiB")));
     }
 
+    /// FR-27 (Issue #225): every experiment there is has its switch, under
+    /// the submenu's other items, and the switch says whether it is on.
+    #[test]
+    fn every_experiment_has_a_switch_in_the_submenu() {
+        let mut state = state();
+        state.rc = true;
+        let switches = |state: &State| {
+            let items = developer_items(state);
+            assert!(items.iter().all(|item| item.checked.is_some() == item.id.checkable()));
+            items[DEVELOPER.len()..].iter().map(|item| (item.id.name(), item.title.clone(), item.enabled, item.checked)).collect::<Vec<_>>()
+        };
+        // (From the one list there is: a new experiment changes no test.)
+        let expected = |on: &str| experiments::ALL.iter().map(|e| (e.id, e.title.to_string(), true, Some(e.id == on))).collect::<Vec<_>>();
+        assert_eq!(switches(&state), expected(""));
+        state.experiments = vec!["only-in-tests"];
+        assert_eq!(switches(&state), expected("only-in-tests"));
+        assert!(expected("").len() >= 2);
+    }
+
     /// FR-6, AC-1: whatever the state, the same items in the same order.
     #[test]
     fn every_state_shows_the_same_items_in_the_same_order() {
@@ -517,6 +552,7 @@ mod tests {
                     autostart: bits & 4 != 0,
                     autostart_available: bits & 8 != 0,
                     rc: bits & 16 != 0,
+                    experiments: Vec::new(),
                     version: "0.5.1".into(),
                     update: update.clone(),
                     running: None,
