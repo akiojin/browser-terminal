@@ -1,0 +1,63 @@
+name: Performance round
+
+# Processor and memory of the server under three loads, beside those of the
+# last formal release on the same machine (Issue #214). By hand, before a
+# release or after a heavy change: Actions → Performance round → Run.
+# A runner is not the machine that the limits were set for (CCS-WIN-125):
+# this shows what got worse; the limits are judged there, with `--live`.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'tests/bench/rounds.js'
+      - '.github/workflows/perf-round.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  round:
+    name: round (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: the last formal release
+        run: |
+          tag=$(git tag --list 'v*' --sort=-v:refname | grep -v -- - | head -1)
+          echo "comparing with $tag"
+          git worktree add --detach ../released "$tag"
+      - name: build both
+        run: |
+          (cd rust && cargo build --release --locked --bin browser-terminal)
+          (cd ../released/rust && cargo build --release --locked --bin browser-terminal)
+      - name: measure, one after the other, twice
+        run: |
+          exe=browser-terminal; [ "$RUNNER_OS" = Windows ] && exe=browser-terminal.exe
+          mkdir out
+          for n in 1 2; do
+            node tests/bench/rounds.js --server "../released/rust/target/release/$exe" --out "out/released-$n.json" | tee -a out/rounds.md
+            echo | tee -a out/rounds.md
+            node tests/bench/rounds.js --server "rust/target/release/$exe" --out "out/this-$n.json" | tee -a out/rounds.md
+            echo | tee -a out/rounds.md
+          done
+          cat out/rounds.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-round-${{ matrix.os }}
+          path: out/
+          if-no-files-found: ignore
