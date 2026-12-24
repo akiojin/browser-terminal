@@ -4,6 +4,9 @@ use super::*;
 use crate::profiles::Error;
 use serde_json::json;
 use std::path::Path;
+/// How long the new shell waits for the one before and its holder to go, from
+/// when it was told to. Its last output is saved first.
+const FREE_WITHIN: Duration = Duration::from_secs(15);
 type Reply = oneshot::Sender<profile_actions::Result>;
 
 pub(super) struct Restart {
@@ -12,6 +15,8 @@ pub(super) struct Restart {
     request: Json,
     key: Option<String>,
     stopping: bool,
+    /// When a kept terminal has to be gone.
+    until: Option<Instant>,
     owner_changed: bool,
     reply: Reply,
 }
@@ -252,6 +257,7 @@ impl Core {
             request,
             key: key.map(str::to_owned),
             stopping: false,
+            until: None,
             owner_changed: false,
             reply,
         });
@@ -269,7 +275,7 @@ impl Core {
                 .store
                 .as_ref()
                 .unwrap()
-                .save_and_report(snapshot, move |saved| {
+                .save_and_report(snapshot, Some(id), move |saved| {
                     let _ = events.send(Command::RestartSaved { generation, saved });
                 });
         }
@@ -314,9 +320,27 @@ impl Core {
             Ok(plan) => {
                 r.stopping = true;
                 self.audit(&r.id, "server", "profile restart: stopping shell");
-                self.sessions[plan.index].pty.as_ref().unwrap().kill();
+                let pty = self.sessions[plan.index].pty.as_ref().unwrap();
+                pty.kill();
+                if pty.retained().is_some() {
+                    r.until = Some(Instant::now() + FREE_WITHIN);
+                    let events = self.events.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(FREE_WITHIN);
+                        let _ = events.send(Command::RestartOverdue { generation });
+                    });
+                }
                 self.restart = Some(r);
             }
+        }
+    }
+
+    /// Its holder does not even say that the shell has ended. The tab does not
+    /// wait for it any longer; it goes when it answers.
+    pub(super) fn restart_overdue(&mut self, generation: uuid::Uuid) {
+        let ours = |r: &&Restart| r.generation == generation && r.stopping;
+        if let Some(id) = self.restart.as_ref().filter(ours).map(|r| r.id.clone()) {
+            self.restart_exited(&id);
         }
     }
 
@@ -324,7 +348,7 @@ impl Core {
         if !self.restart.as_ref().is_some_and(|r| r.id == id) {
             return false;
         }
-        let r = self.restart.take().unwrap();
+        let mut r = self.restart.take().unwrap();
         let s = self.session_mut(id).unwrap();
         s.restarting = false;
         if !r.stopping {
@@ -335,16 +359,61 @@ impl Core {
         s.generation = uuid::Uuid::new_v4();
         s.pty = None;
         s.alive = false;
+        let kept = s.kept.take();
         s.binding = interrupted(s.binding.clone(), "restart_interrupted");
+        let Some(kept) = kept else {
+            self.start_again(r, true);
+            return true;
+        };
+        // Its seat is the tab's: there is a new one only when it is gone, and
+        // it goes only when its output is on disk.
+        let generation = s.generation;
+        s.restarting = true;
+        r.generation = generation;
+        r.stopping = false;
+        let until = r.until;
+        self.restart = Some(r);
+        let left = until.map_or(FREE_WITHIN, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        let (link, events) = (kept.link.0.clone(), self.events.clone());
+        self.release(Some(kept));
+        self.persist_now();
+        link.await_gone(
+            left,
+            Box::new(move |gone| {
+                let _ = events.send(Command::RestartFree { generation, gone });
+            }),
+        );
+        true
+    }
+
+    pub(super) fn restart_free(&mut self, generation: uuid::Uuid, gone: bool) {
+        let ours = |r: &mut Restart| r.generation == generation;
+        let Some(r) = self.restart.take_if(ours) else {
+            return;
+        };
+        let Some(s) = self.session_mut(&r.id) else {
+            let _ = r.reply.send(Err(Error::Missing));
+            return;
+        };
+        s.restarting = false;
+        self.start_again(r, gone);
+    }
+
+    fn start_again(&mut self, r: Restart, gone: bool) {
         self.reload_catalog();
         let result = if r.owner_changed {
             Err(Error::Conflict)
+        } else if !gone {
+            self.audit(&r.id, "server", "the terminal before it is still there");
+            Err(Error::Unavailable)
         } else {
             self.start_held(&r.request, r.key.as_deref())
         };
         if result.is_err() {
             self.audit(
-                id,
+                &r.id,
                 "server",
                 "restart interrupted; explicit resume required",
             );
@@ -352,6 +421,5 @@ impl Core {
             self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.into()));
         }
         let _ = r.reply.send(result);
-        true
     }
 }

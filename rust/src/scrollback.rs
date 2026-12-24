@@ -21,10 +21,7 @@ enum State {
 }
 
 /// Byte-level scanner mirroring TermCore's parser states (`src/ui.html`).
-#[cfg_attr(
-    any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")),
-    derive(Clone)
-)]
+#[derive(Clone)]
 struct Scanner {
     state: State,
     /// Inside the alternate screen.
@@ -267,7 +264,6 @@ impl Scanner {
 // A bounded queue can evict the start of a character or escape.
 // Follow its head with the same parser as scrollback. Reaching Ground
 // establishes framing only, never the terminal's modes or input safety.
-#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub(crate) mod cut {
     use super::{Scanner, State};
     use crate::image::STRING_MAX;
@@ -276,7 +272,7 @@ pub(crate) mod cut {
     pub struct Head {
         scanner: Scanner,
         continuations: u8,
-        /// Bytes of the control string that is open.
+        /// Length of the control string that is open.
         string: usize,
     }
     impl Default for Head {
@@ -303,10 +299,11 @@ pub(crate) mod cut {
             // One that goes on longer than an image can be is taken to be
             // over, as where the images are lifted out (FR-80).
             self.string = match self.scanner.state {
-                State::Osc | State::OscEsc => self.string + 1,
+                // (With the two bytes that opened it, as there.)
+                State::Osc | State::OscEsc => self.string.max(1) + 1,
                 _ => 0,
             };
-            if self.string > STRING_MAX {
+            if self.string >= STRING_MAX {
                 self.scanner.state = State::Ground;
                 self.string = 0;
             }
@@ -944,6 +941,16 @@ impl History {
     /// known without reading `bytes`.
     pub fn ending_on_the_main_screen(bytes: Vec<u8>) -> Self {
         History { buf: bytes, ..History::default() }
+    }
+
+    /// A stored history that goes on, whose first byte is at `base` of the
+    /// session's stream: what comes next is of the same program, and may be
+    /// drawn on the screen that it had open. Reads `bytes`.
+    pub fn continued(bytes: &[u8], base: usize, cap: usize) -> Self {
+        let mut history = History { base, saved: base, marked: base, ..History::default() };
+        history.push(bytes, cap);
+        history.marked = base + bytes.len();
+        history
     }
 
     /// A stored history with its marker after it, whose first byte is at
