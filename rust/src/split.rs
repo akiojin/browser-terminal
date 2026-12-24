@@ -1310,8 +1310,8 @@ pub struct Writer {
     /// The histories whose files this writer knows to hold what the session's
     /// memory does, as far as both go: it wrote to them, or compared them.
     known: HashSet<String>,
-    /// Since when a history could not be read.
-    refused: HashMap<String, Instant>,
+    /// Since when a history could not be read, and how often it was tried.
+    refused: HashMap<String, (Instant, u32)>,
     /// How long that may last.
     patience: Duration,
     /// By the past session's id: the file its history still has from when its
@@ -1512,10 +1512,10 @@ impl Writer {
             return Ok(());
         }
         let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
-        if first && !proven {
-            self.set_piece_aside(name, state)?;
+        match first && !proven {
+            true => self.begin_again(name, state, keep, &tail)?,
+            false => self.rewrite(name, keep, &tail)?,
         }
-        self.rewrite(name, keep, &tail)?;
         // (A copy of the file's own bytes is no better than they were.)
         if let Some(good) = suspect {
             self.suspect.insert(name.to_string(), good.max(keep));
@@ -1684,13 +1684,14 @@ impl Writer {
             Err(e) => e,
         };
         // (No more files can be opened just now: that says nothing of this one.)
-        let none_left: &[i32] = if cfg!(windows) { &[4, 8] } else { &[12, 23, 24] };
+        let none_left: &[i32] = if cfg!(windows) { &[4, 8, 1450, 1455] } else { &[12, 23, 24] };
         if e.raw_os_error().is_some_and(|code| none_left.contains(&code)) {
             self.refused.remove(name);
             return Err(e);
         }
-        let since = *self.refused.entry(name.to_string()).or_insert_with(Instant::now);
-        if since.elapsed() < self.patience || self.proofs.contains_key(name) || self.waiting.contains_key(name) {
+        let (since, times) = self.refused.entry(name.to_string()).or_insert_with(|| (Instant::now(), 0));
+        *times += 1;
+        if since.elapsed() < self.patience || *times < 10 || self.proofs.contains_key(name) || self.waiting.contains_key(name) {
             return Err(e);
         }
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |now| now.as_millis());
@@ -1781,6 +1782,26 @@ impl Writer {
         Ok(Some(history))
     }
 
+    /// The file `name` becomes an earlier piece, and one with `bytes` takes its
+    /// place. If that cannot be written it is what it was: a history has its
+    /// name, or nothing finds it.
+    fn begin_again(&mut self, name: &str, state: FileState, origin: u64, bytes: &[u8]) -> io::Result<()> {
+        let suspect = self.suspect.get(name).copied();
+        self.set_piece_aside(name, state)?;
+        let Err(e) = self.rewrite(name, origin, bytes) else { return Ok(()) };
+        let piece = piece_name(name, state.origin, state.origin + state.len);
+        if state.len > 0 && fs::rename(self.dir.join(&piece), self.dir.join(name)).is_ok() {
+            let _ = fs::rename(self.dir.join(marks_name(&piece)), self.dir.join(marks_name(name)));
+            if let Some(pieces) = self.pieces.as_mut().and_then(|pieces| pieces.get_mut(name)) {
+                pieces.retain(|p| p.file != piece);
+            }
+            if let Some(good) = suspect {
+                self.suspect.insert(name.to_string(), good);
+            }
+        }
+        Err(e)
+    }
+
     /// One open tab's history; what the index is to say about it.
     ///
     /// The file is the whole history (Issue #140): it is appended to,
@@ -1860,8 +1881,7 @@ impl Writer {
                     && self.proofs.get(&name).is_none_or(|proof| open.from <= proof.reached && !self.suspect.contains_key(&name)) =>
             {
                 begun = true;
-                self.set_piece_aside(&name, state)?;
-                self.rewrite(&name, open.from, &open.bytes)?;
+                self.begin_again(&name, state, open.from, &open.bytes)?;
                 saved.rewritten += 1;
                 saved.rewritten_bytes += open.bytes.len() as u64;
                 self.files[&name]
@@ -1966,7 +1986,9 @@ impl Writer {
         self.files.remove(name);
         self.flushed.remove(name);
         self.suspect.remove(name);
-        link(&self.dir, source, name)?;
+        if pieces.is_empty() || state.is_some() || self.read_state(source)?.is_some() {
+            link(&self.dir, source, name)?;
+        }
         let _ = fs::remove_file(self.dir.join(marks_name(name)));
         if self.dir.join(marks_name(source)).exists() {
             // (Best effort, as the marks are.)
@@ -1993,7 +2015,7 @@ impl Writer {
     /// again: that session's file, under the tab's name.
     fn adopt(&mut self, name: &str, adopt: &Adopt, saved: &mut Saved) -> io::Result<()> {
         let past = file_name("past", &adopt.past_id);
-        let source = if self.state(&past).is_some() {
+        let source = if self.read_state(&past)?.is_some() {
             Some(past)
         } else if let Some(closed) = &adopt.closed {
             // Closed and opened again before its last save was written.
@@ -2071,8 +2093,19 @@ impl Writer {
             let past = before.into_iter().flat_map(|index| index.past_sessions);
             self.elsewhere.extend(past.filter(|p| p.history.file.starts_with("open-")).map(|p| (p.id, p.history.file)));
         }
-        let wanted = |id: &String| snapshot.past.iter().any(|p| p.id == *id) || snapshot.open.iter().any(|open| open.adopt.as_ref().is_some_and(|adopt| adopt.past_id == *id));
-        self.elsewhere.retain(|id, _| wanted(id));
+        // (Of the past sessions, and of those that a tab was opened again
+        // from, also one that is closed by now.)
+        let closed = |p: &Arc<PastRecord>| p.closed.as_ref().and_then(|closed| closed.last.adopt.clone());
+        let adopts = snapshot.open.iter().filter_map(|open| open.adopt.clone()).chain(snapshot.past.iter().filter_map(closed));
+        let mut wanted: HashSet<String> = snapshot.past.iter().map(|p| p.id.clone()).collect();
+        for first in adopts {
+            let mut next = Some(first);
+            while let Some(adopt) = next {
+                wanted.insert(adopt.past_id.clone());
+                next = adopt.closed.as_ref().and_then(|closed| closed.last.adopt.clone());
+            }
+        }
+        self.elsewhere.retain(|id, _| wanted.contains(id));
         let mut sessions = Vec::with_capacity(snapshot.open.len());
         for open in &snapshot.open {
             let history = match self.save_open(open, &mut saved) {
@@ -2170,13 +2203,16 @@ impl Writer {
                             // (It stays under the name it has, and the index
                             // says so, also for the next host.)
                             let there = file_name("open", &closed.last.id);
-                            if fs::symlink_metadata(self.dir.join(&there)).is_ok() {
+                            let earlier = self.pieces(&there);
+                            // (Of a file that was to begin again, only the
+                            // pieces may be there.)
+                            if !earlier.is_empty() || fs::symlink_metadata(self.dir.join(&there)).is_ok() {
                                 history.from = Some(closed.disk_from);
                                 history.start = Some(closed.last.start);
                                 history.bytes = closed.last.end().saturating_sub(closed.disk_from);
                                 history.alt_entry = closed.last.alt_entry;
                                 history.held_end = closed.last.held_end;
-                                history.earlier = self.pieces(&there);
+                                history.earlier = earlier;
                                 history.file = there.clone();
                                 self.elsewhere.insert(p.id.clone(), there);
                             }
@@ -2259,7 +2295,12 @@ impl Writer {
 
         let _ = fault::step();
         // Files nobody names: those that were nameless at the save before
-        // as well go now.
+        // as well go now. (Not while something is not written: it may still
+        // be needed for that.)
+        if let Some(e) = failed {
+            self.doomed.clear();
+            return Err(e);
+        }
         let named: HashSet<&str> = index
             .sessions
             .iter()
@@ -2301,10 +2342,7 @@ impl Writer {
             }
         }
         self.doomed = nameless;
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(saved),
-        }
+        Ok(saved)
     }
 }
 

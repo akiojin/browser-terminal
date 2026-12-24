@@ -675,6 +675,100 @@ fn a_history_whose_tab_was_closed_unread_is_found_again() {
     }
 }
 
+/// All of `stream` is in the files that the index names for its first entry
+/// of `kind`.
+fn all_there(host: &Host, kind: &str) -> bool {
+    let index = fs::read(index_path(&host.dir.store())).unwrap();
+    let index: Value = serde_json::from_slice(&index).unwrap();
+    let history = &index[kind][0]["history"];
+    let earlier = history["earlier"].as_array().into_iter().flatten();
+    let mut have = vec![false; host.stream.len()];
+    for file in earlier.chain([history]) {
+        let bytes = fs::read(host.dir.history(file["file"].as_str().unwrap())).unwrap();
+        let from = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let bytes = &bytes[16..];
+        if !host.stream[from..].starts_with(bytes) {
+            return false;
+        }
+        have[from..from + bytes.len()].fill(true);
+    }
+    have.iter().all(|&there| there)
+}
+
+/// The disk is short when a tab is closed, so that its file is to begin again,
+/// and that fails: at each step, at one save or two. The tab stays closed, is
+/// opened again, or that and closed again.
+#[test]
+fn a_history_that_was_to_begin_again_when_its_tab_was_closed_is_whole() {
+    let closed = |id: &str, last: OpenSave, memory: &[u8]| {
+        let mut record = past(id, memory);
+        let disk_from = 0;
+        Arc::make_mut(&mut record).closed = Some(crate::split::Closed { last, disk_from });
+        record
+    };
+    for then in ["stays", "opens", "opens and closes"] {
+        for ends in [false, true] {
+            for step in 0..14 {
+                for stop in [Stop::Full(1), Stop::Full(2)] {
+                    let mut host = saved_once();
+                    host.put_out(300_000);
+                    host.saved();
+                    host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+                    let end = host.stream.len();
+                    let start = end - 1_000;
+                    let memory = host.stream[start..].to_vec();
+                    let last = open(ID, start as u64, end as u64, b"");
+                    let first = closed(ID, last, &memory);
+                    let mut snapshot = Snapshot {
+                        past: vec![first.clone()],
+                        ..Snapshot::default()
+                    };
+                    let mut refused = 0;
+                    for _ in 0..2 {
+                        let done = fault::at(step, stop, || host.writer.save(&snapshot));
+                        refused += usize::from(done.0.unwrap().is_err());
+                    }
+                    let what = format!("{then} {ends} {step} {stop:?} {refused}");
+                    if ends {
+                        host.writer = writer_at(&host.dir, &host.room);
+                        let read = read_store(&host.dir.store()).plan.past;
+                        let Some(read) = read.into_iter().find(|p| p.id == ID) else {
+                            continue; // (no index was written)
+                        };
+                        let past = Arc::make_mut(&mut snapshot.past[0]);
+                        (past.closed, past.on_disk) = (None, read.on_disk);
+                        past.scrollback.clear();
+                    }
+                    if then != "stays" {
+                        let adopt = Arc::new(crate::split::Adopt {
+                            past_id: ID.to_owned(),
+                            closed: snapshot.past[0].closed.clone(),
+                        });
+                        let mut tab = open("again", start as u64, start as u64, &memory);
+                        tab.adopt = Some(adopt);
+                        snapshot = Snapshot::default();
+                        match then {
+                            "opens" => snapshot.open.push(tab),
+                            _ => snapshot.past.push(closed("again", tab, &memory)),
+                        }
+                        let _ = fault::at(step, stop, || host.writer.save(&snapshot));
+                        if let Some(tab) = snapshot.open.first_mut() {
+                            let past_id = ID.to_owned();
+                            let closed = None;
+                            tab.adopt = Some(Arc::new(crate::split::Adopt { past_id, closed }));
+                        }
+                    }
+                    for _ in 0..4 {
+                        host.writer.save(&snapshot).unwrap();
+                    }
+                    let kind = ["past_sessions", "sessions"][usize::from(then == "opens")];
+                    assert!(all_there(&host, kind), "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// The file is longer than the memory that goes on from it knows, and holds
 /// something else there: what is brought is what counts.
 #[test]
