@@ -145,6 +145,28 @@ impl Scanner {
         }
     }
 
+    /// The SGR that just ended. No attribute is set after a reset (no
+    /// parameter, or zero). A parameter that only takes one away leaves
+    /// what is known as it is: zsh writes `CSI 0m CSI 27m CSI 24m`
+    /// before its prompt. After any other — or when not all of the
+    /// sequence was kept — one may be set.
+    fn sgr(&mut self) {
+        let mut plain = self.drawn.sgr;
+        for field in self.csi_params.split(|&b| b == b';') {
+            let zeros = field.iter().take_while(|&&b| b == b'0').count();
+            match &field[zeros..] {
+                b"" => plain = true,
+                b"22" | b"23" | b"24" | b"25" | b"27" | b"28" | b"29" | b"39" | b"49" => {}
+                // (What follows may belong to it: the 0 of `38;5;0`.)
+                _ => {
+                    plain = false;
+                    break;
+                }
+            }
+        }
+        self.drawn.sgr = plain && !self.csi_cut;
+    }
+
     fn feed(&mut self, b: u8, i: usize) {
         match self.state {
             State::Ground => match b {
@@ -214,9 +236,7 @@ impl Scanner {
                     // final byte
                     match (b, self.csi_prefix) {
                         (b'h' | b'l', Some(b'?')) => self.private_modes(b == b'h'),
-                        // SGR: no attribute after "reset" alone (no
-                        // parameter, or zeros) — when all of it is known.
-                        (b'm', None) => self.drawn.sgr = !self.csi_cut && self.csi_params.iter().all(|&p| p == b'0' || p == b';'),
+                        (b'm', None) => self.sgr(),
                         (b's', _) => self.saved = Some(self.drawn),
                         (b'u', None) => self.restore(self.saved),
                         _ => {}
@@ -1248,6 +1268,14 @@ mod tests {
         assert!(after(b"") >= 3);
         assert!(after(b"\x1b[1;32mgreen\x1b[0m\r\n") >= 3);
         assert_eq!(after(b"\x1b[31m"), 0);
+        // Taking attributes away leaves plain what is plain (zsh, before
+        // its prompt) — and does not make plain what is not known to be.
+        assert!(after(b"\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m\r \r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J% ") >= 3);
+        assert!(after(b"\x1b[22;23;24;25;27;28;29;39;49m") >= 3);
+        assert!(after(b"\x1b[31m\x1b[0;27m") >= 3);
+        for set in ["\x1b[31m\x1b[27m", "\x1b[7m\x1b[24m", "\x1b[27;31m", "\x1b[0;1m", "\x1b[38;5;0m", "\x1b[48;5;27m", "\x1b[38;2;0;0;0m", "\x1b[4:0m", "\x1b8\x1b(B\x1b[27m"] {
+            assert_eq!(after(set.as_bytes()), 0, "{set:?}");
+        }
         // Saved while red, reset, put back: red again.
         assert_eq!(after(b"\x1b[31m\x1b7\x1b[0m\x1b8"), 0);
         assert_eq!(after(b"\x1b[31m\x1b[s\x1b[0m\x1b[u"), 0);
@@ -1452,6 +1480,21 @@ mod tests {
             h.push(bytes.as_bytes(), 8);
             assert_eq!(h.replay(8), bytes.as_bytes(), "{tail:?}");
         }
+    }
+
+    /// Issue #348: the frames before a full redraw are left out after
+    /// zsh's prompt too, as after one that only resets.
+    #[test]
+    fn open_redraw_is_found_after_attributes_were_only_taken_away() {
+        let replay = |prompt: &str| {
+            let mut h = History::default();
+            h.push(format!("{prompt}app\r\n\x1b[?1049h\x1b[2J{}\x1b[0m\x1b[H\x1b[2JLAST", "old frame".repeat(100)).as_bytes(), 8);
+            String::from_utf8(h.replay(8).to_vec()).unwrap()
+        };
+        let zsh = replay("\x1b[0m\x1b[27m\x1b[24m\x1b[J% ");
+        assert!(!zsh.contains("old frame") && zsh.ends_with("LAST"), "{zsh:?}");
+        assert_eq!(zsh, replay("\x1b[0m$ "));
+        assert!(replay("\x1b[7m\x1b[24m% ").contains("old frame"));
     }
 
     /// Issue #124: the product read a full-screen program's whole history
