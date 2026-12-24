@@ -2423,7 +2423,7 @@ impl Core {
             assignment: &session.binding.assignment,
             experiments: &self.experiments,
             keeps: self.backend.keeps(),
-            absence: self.absence.as_ref(),
+            absence: self.absence.as_ref().filter(|absence| absence.is_news()),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -2489,6 +2489,10 @@ impl Core {
             // tab is restored — here or by the next version — from exactly
             // that.
             return;
+        }
+        // Its shell is there: it has what was typed.
+        if session.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some()) {
+            session.early = Some(Vec::new());
         }
         // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.

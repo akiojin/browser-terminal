@@ -1150,6 +1150,46 @@ fn the_time_without_a_bt_is_told_once() {
     }
 }
 
+/// The audit of #410: a tab whose holder was lost too has a new shell, so what
+/// ran in it has ended. The notice is no news for ever.
+#[test]
+fn a_tab_that_lost_its_holder_is_told_as_ended() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    writes(&mut rig, 0, b"a");
+    writes(&mut rig, 1, b"b");
+    save(&mut rig, &p);
+    *holder(&rig, 0).away.lock().unwrap() = Some(crate::pty::Away {
+        since: std::time::SystemTime::now(),
+        let_go: false,
+        over: false,
+    });
+    let lost = holder(&rig, 1);
+    let mut rig = after(&p, rig, |seat| match Arc::ptr_eq(&seat, &lost) {
+        true => LeftNow::Gone,
+        false => here(seat),
+    });
+    let told = |rig: &mut Rig| {
+        let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
+        let shown = client.drain();
+        let hello = shown.iter().find_map(|o| match o {
+            Outbound::Text(t) if t.contains(r#""type":"session""#) => serde_json::from_str::<Json>(t).ok(),
+            _ => None,
+        });
+        hello.unwrap()["absence"].clone()
+    };
+    let absence = told(&mut rig);
+    assert_eq!(absence["kept"].as_array().unwrap().len(), 1, "{absence}");
+    assert_eq!(absence["ended"].as_array().unwrap().len(), 1, "{absence}");
+    let lines = p.audit_lines();
+    let line = lines.iter().find(|l| l.contains("was not there")).unwrap();
+    assert!(line.contains(&format!("({}); ended meanwhile: ", ids[0])), "{line}");
+    assert!(line.contains(&format!("({})", ids[1])), "{line}");
+    rig.core.absence.as_mut().unwrap().to -= 24 * 60 * 60 * 1000;
+    assert!(told(&mut rig).is_null());
+}
+
 /// The audit of #408, A: the tab is open by the time it is known that nothing
 /// can keep its terminal. It gets its shell all the same.
 #[test]
@@ -1231,6 +1271,13 @@ fn what_a_started_shell_was_given_is_not_held() {
     let mut rig = started(&p);
     let id = rig.attach_new().session();
     rig.core.input(&id, b"secret\r".to_vec(), true);
+    assert_eq!(rig.core.sessions[0].early.as_deref(), Some(&b""[..]));
+    // Nor what came before, as soon as the shell says something.
+    holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+    rig.core.input(&id, b"secret\r".to_vec(), true);
+    assert_eq!(rig.core.sessions[0].early.as_deref(), Some(&b"secret\r"[..]));
+    holder(&rig, 0).starting.store(false, Ordering::Relaxed);
+    writes(&mut rig, 0, b"$ ");
     assert_eq!(rig.core.sessions[0].early.as_deref(), Some(&b""[..]));
 }
 

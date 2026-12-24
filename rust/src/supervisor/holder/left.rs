@@ -214,12 +214,17 @@ impl Controller<'_> {
     }
 }
 
-/// For a person: what the system calls an error says little.
+/// For a person: what the system calls an answer that did not come says little.
+pub(in crate::supervisor) fn silent(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => SILENT.into(),
+        _ => e.to_string(),
+    }
+}
+
+/// The same for what is found of an earlier host.
 pub(super) fn said(e: &io::Error) -> String {
-    if matches!(
-        e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ) {
+    if silent(e) == SILENT {
         return SILENT.into();
     }
     let kind = matches!(

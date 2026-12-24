@@ -6,6 +6,8 @@ use crate::split::recovery::{self, Refused};
 
 /// How long a handover may take before the time without a bt is worth a word.
 const HANDED_OVER: Duration = Duration::from_secs(60);
+/// A page that comes later than this is not told of it any more.
+const NEWS: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The time before this host, for the pages. (Milliseconds since 1970, and the
 /// names of the tabs.)
@@ -15,6 +17,13 @@ pub(super) struct Absence {
     pub to: i64,
     pub kept: Vec<String>,
     pub ended: Vec<String>,
+}
+
+impl Absence {
+    pub(super) fn is_news(&self) -> bool {
+        let since = chrono::Utc::now().timestamp_millis() - self.to;
+        since < NEWS.as_millis() as i64
+    }
 }
 
 /// One of them, as far as it was looked at.
@@ -256,15 +265,25 @@ impl Core {
         let Some(since) = tabs.iter().map(|(_, away)| away.since).min() else {
             return;
         };
+        // (A tab that has a new shell now had one that ended with bt, or with
+        // its holder.)
+        let was = |s: &Session| {
+            let away = tabs.iter().find(|(of, _)| of.id == s.id);
+            let anew = s.alive && s.restored_replay;
+            away.map(|(_, away)| away.over).or(anew.then_some(true))
+        };
+        let of = |over| {
+            let tabs = self.sessions.iter();
+            tabs.filter(move |s| was(s) == Some(over))
+        };
         let shown = |over| {
-            let tabs = tabs.iter().filter(move |(_, away)| away.over == over);
-            tabs.map(|(s, _)| s.user_name.clone().unwrap_or_else(|| s.name.clone()))
+            of(over)
+                .map(|s| s.user_name.clone().unwrap_or_else(|| s.name.clone()))
                 .collect::<Vec<_>>()
         };
         let logged = |over| {
-            let tabs = tabs.iter().filter(|(_, away)| away.over == over);
-            let tabs: Vec<_> = tabs
-                .map(|(s, _)| format!("{} ({})", s.name, s.id))
+            let tabs: Vec<_> = of(over)
+                .map(|s| format!("{} ({})", s.name, s.id))
                 .collect();
             match tabs.is_empty() {
                 true => "none".to_owned(),
