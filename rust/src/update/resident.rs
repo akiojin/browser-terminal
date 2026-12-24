@@ -81,6 +81,8 @@ struct Announced {
     serial: u64,
     version: String,
     due: Instant,
+    /// Some program ends with it (BT-004 FR-28).
+    ends: bool,
 }
 
 /// What is announced, for whoever shows it (the tray).
@@ -101,9 +103,9 @@ fn notice_length() -> Duration {
 }
 
 /// The message every page gets while an update is announced, and the one
-/// that takes it back.
-fn notice_msg(version: &str, seconds: u64) -> String {
-    json!({ "type": "update-notice", "version": version, "seconds": seconds }).to_string()
+/// that takes it back. `ends`: whether running programs end with it.
+fn notice_msg(version: &str, seconds: u64, ends: bool) -> String {
+    json!({ "type": "update-notice", "version": version, "seconds": seconds, "ends": ends }).to_string()
 }
 pub const NOTICE_OVER_MSG: &str = r#"{"type":"update-cancelled"}"#;
 
@@ -150,7 +152,7 @@ impl UpdateHost {
 
     /// Say that `version` is applied after `length`. Which announcement it is;
     /// `None`: the server stops, and nothing is announced.
-    fn announce(&self, coordinator: &Coordinator, version: &str, length: Duration) -> Option<u64> {
+    fn announce(&self, coordinator: &Coordinator, version: &str, length: Duration, ends: bool) -> Option<u64> {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let seconds = length.as_secs_f64().ceil() as u64;
@@ -159,9 +161,9 @@ impl UpdateHost {
         if self.stops() {
             return None;
         }
-        *announced = Some(Announced { serial, version: version.to_string(), due: Instant::now() + length });
+        *announced = Some(Announced { serial, version: version.to_string(), due: Instant::now() + length, ends });
         self.notice.send_replace(Some(Notice { version: version.to_string(), seconds }));
-        coordinator.tell_pages(notice_msg(version, seconds));
+        coordinator.tell_pages(notice_msg(version, seconds, ends));
         Some(serial)
     }
 
@@ -364,16 +366,17 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
             if let Some(announced) = announced {
                 // Announced already: asked again, it is still that notice.
                 let left = announced.due.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
-                return (200, json!({ "state": "announced", "version": version, "seconds": left, "busy": busy, "already": true }));
+                return (200, json!({ "state": "announced", "version": version, "seconds": left, "busy": busy, "ends": announced.ends, "already": true }));
             }
             if !busy.is_empty() {
+                let ends = current.alive().any(|s| !s.kept);
                 let length = notice_length();
                 let seconds = length.as_secs_f64().ceil() as u64;
-                let Some(serial) = host.announce(coordinator, &version, length) else {
+                let Some(serial) = host.announce(coordinator, &version, length, ends) else {
                     return (503, json!({ "state": "error", "error": STOPPING }));
                 };
                 tokio::spawn(apply_when_due(host.clone(), coordinator.clone(), serial));
-                return (200, json!({ "state": "announced", "version": version, "seconds": seconds, "busy": busy }));
+                return (200, json!({ "state": "announced", "version": version, "seconds": seconds, "busy": busy, "ends": ends }));
             }
             None
         }
@@ -415,7 +418,7 @@ async fn apply_when_due(host: Arc<UpdateHost>, coordinator: Coordinator, serial:
         if let Some(announced) = still(&host) {
             let left = announced.due.saturating_duration_since(Instant::now());
             if !left.is_zero() {
-                coordinator.tell_pages(notice_msg(&announced.version, left.as_secs_f64().ceil() as u64));
+                coordinator.tell_pages(notice_msg(&announced.version, left.as_secs_f64().ceil() as u64, announced.ends));
             }
         }
     }
@@ -561,11 +564,11 @@ mod tests {
         let host = UpdateHost::new(dir.clone(), Slot::A, true, None, handover);
         let coordinator = coordinator(&dir);
         let mut notice = host.notice();
-        assert!(host.announce(&coordinator, "9.9.9", NOTICE).is_some());
+        assert!(host.announce(&coordinator, "9.9.9", NOTICE, true).is_some());
         assert_eq!(notice.borrow_and_update().as_ref().unwrap().seconds, 30);
         host.stopping(&coordinator, true);
         // (One that was being prepared at the stop.)
-        assert_eq!(host.announce(&coordinator, "9.9.9", NOTICE), None);
+        assert_eq!(host.announce(&coordinator, "9.9.9", NOTICE, true), None);
         assert!(host.announced.lock().unwrap().is_none());
         assert_eq!(*notice.borrow_and_update(), None);
         let staged = || Staged { slot: Slot::B, path: dir.join("new"), size: 1, sha256: String::new(), selection: Selection::new(Slot::A, None).unwrap() };

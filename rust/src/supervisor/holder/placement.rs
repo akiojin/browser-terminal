@@ -320,12 +320,14 @@ pub(in super::super) fn forget_visitors(dir: &Path) {
         return;
     }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if [".DS_Store", "Thumbs.db", "desktop.ini"].contains(&&*name) || name.starts_with("._") {
+        if visitor(&entry.file_name().to_string_lossy()) {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+pub(super) fn visitor(name: &str) -> bool {
+    [".DS_Store", "Thumbs.db", "desktop.ini"].contains(&name) || name.starts_with("._")
 }
 
 /// Files that bt does not know hold up nothing, and are not bt's to remove.

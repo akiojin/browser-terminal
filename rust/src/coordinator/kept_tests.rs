@@ -17,6 +17,8 @@ pub(super) struct Holder {
     awaited: Mutex<Vec<Tell>>,
     gone: Mutex<bool>,
     lock: Mutex<Option<Option<Lock>>>,
+    /// Its program is not there yet.
+    starting: std::sync::atomic::AtomicBool,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -32,6 +34,7 @@ impl Holder {
             awaited: Mutex::default(),
             gone: Mutex::default(),
             lock: Mutex::default(),
+            starting: Default::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
@@ -81,7 +84,7 @@ impl Retained for Holder {
         &self.id
     }
     fn pid(&self) -> Option<u32> {
-        Some(4242)
+        (!self.starting.load(Ordering::Relaxed)).then_some(4242)
     }
     fn identity(&self) -> Identity {
         Identity {
@@ -687,9 +690,10 @@ fn a_tab_whose_directory_is_gone_gets_its_shell_at_home() {
     assert_eq!(rig.core.sessions[0].generation, who);
 }
 
-/// R3: the final save of an update is under way.
+/// R3: the final save of an update is under way. What ends then is the next
+/// version's to find (BT-003 FR-86), or this one's, if it goes on.
 #[test]
-fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
+fn a_shell_that_ends_during_the_final_save_is_not_released_with_it() {
     for fails in [false, true] {
         let p = Persisted::new();
         let mut rig = started(&p);
@@ -712,17 +716,19 @@ fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
         p.disk.flush();
         let saved: &[&str] = if fails { &[] } else { &["saved 13 13"] };
         assert_eq!(seat.heard(), saved);
+        assert_eq!(rig.list().len(), 2);
         while let Ok(command) = rig.rx.try_recv() {
             rig.core.handle(command);
         }
         p.disk.flush();
+        assert_eq!(seat.heard(), saved);
+        assert_eq!(rig.list().len(), if fails { 1 } else { 2 });
         if fails {
             // Service goes on, and so does the holder until the next save.
-            assert!(seat.heard().is_empty());
             std::fs::remove_dir_all(&new).unwrap();
             save(&mut rig, &p);
+            assert_eq!(seat.heard().last().unwrap(), "release");
         }
-        assert_eq!(seat.heard().last().unwrap(), "release");
     }
 }
 
@@ -1055,6 +1061,7 @@ fn a_handover_asks_for_the_end_of_nothing() {
     let _answer = proceed(&mut rig, &ticket);
     deliver_final_save(&mut rig, &p);
     assert!(rig.core.guard.state() == GuardState::Saved);
+    rig.backend.leave().unwrap();
     let (reply, _done) = oneshot::channel();
     rig.core.handle(Command::Shutdown { reply });
     assert!(!rig.backend.ending.lock().unwrap().iter().any(|t| t.starts_with("quit")));
@@ -1762,4 +1769,116 @@ fn where_no_shell_is_started_the_other_tabs_stay_as_they_were() {
     // The next start gives it a shell.
     rig = after(&p, rig, left);
     assert_eq!(new_shells(&rig), 1);
+}
+
+/// Goes on with an update as far as the final save. Tabs 0 and 1.
+fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
+    let ticket = rig.core.ticket();
+    assert!(ticket.needs_confirmation() && ticket.sessions.iter().all(|s| s.kept));
+    let said = ticket.confirmation().concat();
+    assert!(!said.contains("ended") && said.contains("2 sessions keep running"));
+    let (reply, mut answer) = oneshot::channel();
+    rig.core
+        .handle(Command::UpdateProceed { token: None, reply });
+    assert!(answer.try_recv().is_err());
+    p.disk.flush();
+    rig.pump();
+    answer
+}
+
+/// BT-004 FR-28, BT-002 FR-47: an update ends nothing that a holder has, and
+/// the next version goes on with it.
+#[test]
+fn an_update_leaves_the_kept_shells_to_the_next_version() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    writes(&mut rig, 0, b"before");
+    let mut answer = updating(&p, &mut rig);
+    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+    assert!(rig.ops(0, 0).is_empty() && rig.ops(1, 0).is_empty());
+    // This host has it, but it is not saved any more: the holder keeps it.
+    writes(&mut rig, 0, b" between");
+    // One ends just now. It is no tab without a shell yet, and no past one.
+    writes(&mut rig, 1, b"last words");
+    rig.emit(1, PtyEvent::Exited);
+    assert!(rig.list().iter().all(|s| s.alive));
+    rig.backend.leave().unwrap();
+    rig.core.shutdown();
+    let seats = [holder(&rig, 0), holder(&rig, 1)];
+    for seat in &seats {
+        assert!(!seat.released() && !seat.heard().iter().any(|t| t == "end"));
+    }
+    seats[0].output.lock().unwrap().push(b" after");
+    let mut rig = after(&p, rig, here);
+    assert_eq!(new_shells(&rig), 0);
+    assert_eq!(shown(&mut rig, &ids[0]), b"before between after");
+    assert_eq!(shown(&mut rig, &ids[1]), b"last words");
+    rig.emit(1, PtyEvent::Exited);
+    assert_eq!(rig.list().len(), 1);
+    assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
+}
+
+/// The next version does not come: this one goes on as if nothing had been.
+#[test]
+fn an_update_that_did_not_happen_leaves_the_kept_shells_as_they_were() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    let _answer = updating(&p, &mut rig);
+    rig.backend.leave().unwrap();
+    writes(&mut rig, 0, b"meanwhile");
+    rig.emit(1, PtyEvent::Exited);
+    rig.backend.retake();
+    rig.core.update_resume();
+    // (Those that were there.)
+    assert_eq!(new_shells(&rig), 2);
+    let tabs = rig.list();
+    assert_eq!((tabs.len(), tabs[0].alive), (1, true));
+    assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
+    assert_eq!(shown(&mut rig, &ids[0]), b"meanwhile");
+    rig.core.input(&ids[0], b"x".to_vec(), true);
+    assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"x".to_vec())]);
+    assert!(!holder(&rig, 0).released());
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, b"meanwhile");
+    p.disk.flush();
+    assert!(holder(&rig, 1).released());
+}
+
+/// bt is asked to stop before the next version is started: an ordinary stop.
+#[test]
+fn a_stop_before_the_handover_ends_the_kept_shells() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let (_a, _b) = (rig.attach_new(), rig.attach_new());
+    let _answer = updating(&p, &mut rig);
+    writes(&mut rig, 0, b"unsaved");
+    rig.core.shutdown();
+    p.disk.flush();
+    assert_eq!(p.saved()[0].scrollback, b"unsaved");
+    for n in 0..2 {
+        assert_eq!(rig.ops(n, 1), [PtyOp::Kill]);
+        assert!(holder(&rig, n).heard().iter().any(|t| t == "end"));
+    }
+}
+
+/// A shell that is still being started cannot be handed over.
+#[test]
+fn an_update_ends_a_kept_shell_that_is_only_starting() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.attach_new();
+    holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+    let ticket = rig.core.ticket();
+    assert!(ticket.confirmation()[0].contains("will be ended"));
+    let (reply, mut answer) = oneshot::channel();
+    rig.core
+        .handle(Command::UpdateProceed { token: None, reply });
+    p.disk.flush();
+    rig.pump();
+    assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
+    assert!(answer.try_recv().is_err());
+    rig.emit(0, PtyEvent::Exited);
+    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
 }

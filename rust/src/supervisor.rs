@@ -64,11 +64,23 @@ pub fn left_behind(area: &Path) -> Result<(), String> {
     check(area)
 }
 
-/// Ready and Commit must both reject unknown state in the real store.
-/// Only disposable trials supply a separate, explicit inventory for now.
+/// Ready and Commit must both reject unknown state in the real store. Who
+/// keeps terminals asks every holder there is (BT-002 FR-46).
 pub fn check_trial(area: &Path) -> Result<(), String> {
+    #[cfg(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ))]
+    if keeps() {
+        return holder::query::check_left(area);
+    }
     check(area)?;
-    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    #[cfg(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ))]
     holder::check_fixture_trial(area)?;
     Ok(())
 }
@@ -205,8 +217,8 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // BT-003 FR-87..89. The output that a holder keeps for the next host, and
 // the positions both sides prove to each other. Nothing here gives the
 // product a seat before the rollout gates have been met.
-pub mod replay;
 pub mod output;
+pub mod replay;
 // Files and decisions only (BT-005 FR-21).
 pub mod shutdown;
 // What a manual rollback asks and ends first (BT-002 FR-48).
@@ -220,10 +232,19 @@ pub mod holder;
 pub mod host;
 pub mod identity;
 
-#[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+#[cfg(all(
+    feature = "supervisor-lab",
+    debug_assertions,
+    any(windows, target_os = "macos")
+))]
 #[path = "../spikes/291/save_probe.rs"]
 pub mod save_probe;
 
-#[cfg(all(test, debug_assertions, feature = "supervisor-lab", target_os = "macos"))]
+#[cfg(all(
+    test,
+    debug_assertions,
+    feature = "supervisor-lab",
+    target_os = "macos"
+))]
 #[path = "../spikes/291/spool.rs"]
 mod spool;

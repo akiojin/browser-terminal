@@ -263,11 +263,13 @@ impl Product {
     }
     /// What Start and Quit say in the tray.
     fn says(&self, start: &str, quit: &str) {
-        let mut said = String::new();
-        self.wait(&format!("{start:?}, {quit:?}"), RECLAIM, || {
-            said = fs::read_to_string(self.dir.join("tray")).unwrap_or_default();
-            said == format!("{start}\n{quit}\n")
-        });
+        let want = format!("{start}\n{quit}\n");
+        let said = || fs::read_to_string(self.dir.join("tray")).unwrap_or_default();
+        let until = Instant::now() + RECLAIM;
+        while said() != want {
+            assert!(Instant::now() < until, "{want}but the tray says:\n{}\n{}", said(), self.log());
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     fn ended(&mut self) -> (i32, Duration) {
         let from = Instant::now();
