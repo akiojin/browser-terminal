@@ -364,12 +364,12 @@ impl Drop for World {
         }
         // And whatever else runs from this machine's directory: a product
         // that does not answer on the port was never seen (Issue #244).
-        let left = clean_up(&self.root);
+        let cleaned = clean_up(&self.root, 20);
         #[cfg(windows)]
         registry::remove_key(&self.key_root);
         // (A second panic while one is under way would end the whole run.)
         if !std::thread::panicking() {
-            assert!(left.is_empty(), "the test leaves processes running: {left:?}");
+            assert_eq!(cleaned, Ok(()), "the test leaves processes running");
         }
     }
 }
@@ -382,29 +382,34 @@ fn key_root(id: &str) -> String {
     format!(r"Software\browser-terminal-test\switch-{id}")
 }
 
-/// Every process of this system that may be asked, by its number.
-fn all_pids() -> Vec<u32> {
+/// Every process of this system that may be asked, by its number. `Err`:
+/// the system gave no list — which is not "nothing runs".
+fn all_pids() -> Result<Vec<u32>, String> {
     let listed = if cfg!(windows) { Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() } else { Command::new("ps").args(["-axo", "pid="]).output() };
-    let listed = listed.expect("the list of processes");
+    let listed = listed.map_err(|e| format!("the processes cannot be listed: {e}"))?;
     // (`"image","pid",…` — the numbers are ASCII whatever the code page
     // of the names is.)
-    String::from_utf8_lossy(&listed.stdout)
+    let pids: Vec<u32> = String::from_utf8_lossy(&listed.stdout)
         .lines()
         .filter_map(|line| if cfg!(windows) { line.split("\",\"").nth(1)?.parse().ok() } else { line.trim().parse().ok() })
-        .collect()
+        .collect();
+    if !listed.status.success() || !pids.contains(&std::process::id()) {
+        return Err(format!("the list of processes is not one: {}", listed.status));
+    }
+    Ok(pids)
 }
 
 /// The processes whose program lies in `root`, as the system says.
-fn running_from(root: &Path) -> Vec<(ProcessId, PathBuf)> {
+fn running_from(root: &Path) -> Result<Vec<(ProcessId, PathBuf)>, String> {
     // (The system names files with every link resolved.)
-    let Ok(root) = fs::canonicalize(root) else { return Vec::new() };
+    let Ok(root) = fs::canonicalize(root) else { return Ok(Vec::new()) };
     let of = |pid| {
         let created = process::created_at(pid)?;
         let image = process::image_path(pid)?;
         let inside = fs::canonicalize(&image).is_ok_and(|image| image.starts_with(&root));
         (inside && process::created_at(pid) == Some(created)).then_some((ProcessId { pid, created }, image))
     };
-    all_pids().into_iter().filter_map(of).collect()
+    Ok(all_pids()?.into_iter().filter_map(of).collect())
 }
 
 /// The stand-in's server of the machine in `root`, if the process its
@@ -421,18 +426,19 @@ fn node_server_of(root: &Path) -> Option<ProcessId> {
     World::process(pid, NODE_IMAGE).filter(|server| server.created <= written)
 }
 
-/// End what runs from `root`, then remove it. The processes that could
-/// not be ended are returned — and the directory is left then: it is what
-/// they are found by.
-fn clean_up(root: &Path) -> Vec<(ProcessId, PathBuf)> {
+/// End what runs from `root`, then remove it, looking up to `times`
+/// times. `Err`: what could not be ended — and the directory is left
+/// then: it is what they are found by. (No panic: a test that fails
+/// cleans up here as well.)
+fn clean_up(root: &Path, times: u32) -> Result<(), String> {
     let mut left = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..times {
         if let Some(server) = node_server_of(root) {
             server.kill();
         }
         // (A launcher may have started its product between the look and
         // its end: looked at again until nothing is there.)
-        left = running_from(root);
+        left = running_from(root)?;
         if left.is_empty() && (fs::remove_dir_all(root).is_ok() || !root.exists()) {
             break;
         }
@@ -441,7 +447,7 @@ fn clean_up(root: &Path) -> Vec<(ProcessId, PathBuf)> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    left
+    if left.is_empty() { Ok(()) } else { Err(format!("still running: {left:?}")) }
 }
 
 /// The number in the name of a machine's directory (`<prefix><pid>-<n>`):
@@ -453,21 +459,27 @@ fn made_by(root: &Path) -> Option<u32> {
 }
 
 /// Whether the run that made `root` is over. A number that another run of
-/// these tests has by now counts as still running: that machine is left
-/// for a later run.
+/// these tests has by now counts as still running, and so does a process
+/// whose program cannot be seen (the test binary was built anew while it
+/// ran): that machine is left for a later run.
 fn is_cut_off(root: &Path) -> bool {
-    let runs = |pid| process::image_path(pid).and_then(|image| Some(image.file_name()?.to_string_lossy().starts_with("switch_e2e"))).unwrap_or(false);
+    let runs = |pid| match process::image_path(pid) {
+        Some(image) => image.file_name().is_some_and(|name| name.to_string_lossy().starts_with("switch_e2e")),
+        None => process::created_at(pid).is_some(),
+    };
     made_by(root).is_some_and(|pid| pid != std::process::id() && !runs(pid))
 }
 
 fn clean_up_after_runs_that_were_cut_off() {
-    for root in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|root| is_cut_off(root)) {
-        let left = clean_up(&root);
+    // (Directories only: a link of that name could lead anywhere.)
+    let dirs = fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+    for root in dirs.map(|entry| entry.path()).filter(|root| is_cut_off(root)) {
+        let cleaned = clean_up(&root, 4);
         #[cfg(windows)]
         if let Some(id) = root.file_name().and_then(|name| name.to_str()?.strip_prefix(ROOT_PREFIX)) {
             registry::remove_key(&key_root(id));
         }
-        eprintln!("cleaned up after a run that was cut off: {} (still running: {left:?})", root.display());
+        eprintln!("cleaned up after a run that was cut off: {}: {cleaned:?}", root.display());
     }
 }
 
@@ -1320,8 +1332,8 @@ fn what_a_run_that_was_cut_off_left_is_ended_by_the_next_one() {
     let server = node.node_server().expect("the stand-in's server");
     let node_root = node.root.clone();
     std::mem::forget((world, node));
-    assert!(running_from(&root).iter().any(|(process, _)| *process == unseen), "found by its directory");
-    assert!(clean_up(&root).is_empty() && clean_up(&node_root).is_empty());
+    assert!(running_from(&root).unwrap().iter().any(|(process, _)| *process == unseen), "found by its directory");
+    assert_eq!((clean_up(&root, 20), clean_up(&node_root, 20)), (Ok(()), Ok(())));
     assert!(!unseen.is_running() && !server.is_running());
     assert!(!root.exists() && !node_root.exists());
 }
