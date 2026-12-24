@@ -11,7 +11,7 @@
 use super::model::{self, badge, Item, ItemId, State, DEVELOPER_ID, DEVELOPER_TITLE, GROUPS};
 use super::ToIcon;
 use std::sync::mpsc;
-use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// The icons, as the Node version ships them: plain, and with the badge
@@ -172,7 +172,7 @@ impl Developer {
         }
         self.shown = new;
         if let Err(why) = self.place(state) {
-            eprintln!("tray: the submenu for developers: {why}");
+            crate::log_warn!("tray: the submenu for developers: {why}");
         }
     }
 
@@ -231,6 +231,10 @@ impl Up {
                 }
                 Ok(ToIcon::Read(reply)) => {
                     let _ = reply.send(self.entries.iter().zip(&self.shown).map(|(entry, item)| entry.read(item.id)).collect());
+                }
+                Ok(ToIcon::ReadOrder(reply)) => {
+                    let named = |item: &MenuItemKind| (!matches!(item, MenuItemKind::Predefined(_))).then(|| item.id().0.clone());
+                    let _ = reply.send(self.developer.menu.items().iter().filter_map(named).collect());
                 }
                 Ok(ToIcon::ReadDeveloper(reply)) => {
                     let _ = reply.send(self.developer.read());
@@ -418,6 +422,7 @@ mod tests {
             assert_eq!(native.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL);
             // The submenu for developers: there in Developer mode only (FR-23).
             assert_eq!(icon.read_developer().unwrap(), state.rc.then(|| model::developer_items(&state)), "{state:?}");
+            assert_eq!(icon.read_order().unwrap(), model::order(&state), "{state:?}");
         }
         icon.close();
     }

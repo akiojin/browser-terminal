@@ -178,8 +178,9 @@ impl Service {
             state.rc = cfg.as_ref().is_some_and(Config::developer_mode);
             state.autostart_available = available;
             state.autostart = registered;
+            // (Together with what is shown: the two never say different things.)
+            applog::set_debug(state.rc);
         });
-        applog::set_debug(cfg.as_ref().is_some_and(Config::developer_mode));
     }
 
     /// Put the icon up, once. A tray that cannot be shown is said and is
@@ -448,6 +449,8 @@ mod tests {
         #[cfg(windows)]
         root: String,
         place: Place,
+        /// (These tests turn Developer mode on and off, and the log with it.)
+        _switch: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Fixture {
@@ -469,6 +472,7 @@ mod tests {
                 #[cfg(windows)]
                 root,
                 place,
+                _switch: applog::switch_for_tests(),
             }
         }
 

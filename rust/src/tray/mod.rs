@@ -55,6 +55,8 @@ pub(crate) enum ToIcon {
     Show(State),
     /// What the native menu holds right now, item by item, in its order.
     Read(mpsc::Sender<Vec<Item>>),
+    /// The ids in the native menu, top to bottom, without the separators.
+    ReadOrder(mpsc::Sender<Vec<String>>),
     /// The same of the submenu for developers; `None`: it is not in the menu.
     ReadDeveloper(mpsc::Sender<Option<Vec<Item>>>),
     Close,
@@ -150,6 +152,14 @@ impl Icon {
     pub fn read(&self) -> Option<Vec<Item>> {
         let (reply, answer) = mpsc::channel();
         self.to_icon.send(ToIcon::Read(reply)).ok()?;
+        answer.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    /// The ids of what is in the native menu now, top to bottom — the
+    /// submenu's among them —, as the menu itself has them (for checks).
+    pub fn read_order(&self) -> Option<Vec<String>> {
+        let (reply, answer) = mpsc::channel();
+        self.to_icon.send(ToIcon::ReadOrder(reply)).ok()?;
         answer.recv_timeout(std::time::Duration::from_secs(5)).ok()
     }
 
