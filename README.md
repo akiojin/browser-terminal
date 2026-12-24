@@ -111,7 +111,7 @@ directly. Humans can of course use it as a plain browser terminal too.
 - Double-click the active tab or press F2 to edit its name. To add a second
   line for the task, right-click the tab and choose **Edit name and subtitle…**.
   With a subtitle, the sidebar shows the name, subtitle and shell number in
-  that order. Clearing the subtitle restores the usual `shell-17 · build box`
+  that order. Clearing the subtitle restores the usual `build box · shell-17`
   label. Past sessions keep both fields.
 - Tabs can be put in any order: drag a tab up or down the list (or press
   Ctrl+Shift+↑ / ↓ on the focused tab). The order is kept by the server:

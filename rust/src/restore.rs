@@ -186,6 +186,34 @@ pub fn reopen_suffix(scrollback: &[u8]) -> Vec<u8> {
     marker_suffix(scrollback, REOPEN_BOUNDARY, REOPEN_MARKER_TEXT)
 }
 
+/// What is appended to the history of a tab no shell could be started for
+/// (BT-003 FR-92, Issue #254): `marker`, then why, and what its user can
+/// do. Nothing when the history ends with just that: a start that fails as
+/// the one before did has nothing to add. `kept`: a store brings the tab
+/// back at the next start.
+pub fn no_shell_suffix(scrollback: &[u8], marker: fn(&[u8]) -> Vec<u8>, why: &str, kept: bool) -> Vec<u8> {
+    // Plain text of a bounded length, whatever the reason holds.
+    let why: String = why
+        .chars()
+        .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(NO_SHELL_REASON_CHARS)
+        .collect();
+    let restart = if kept { ", or restart the server" } else { "" };
+    let note = format!(
+        "\x1b[33m--- could not start a shell for this tab: {why} ---\r\n\
+         --- it takes no input; to try again, close it and reopen it from Past sessions{restart} ---\x1b[0m\r\n"
+    );
+    if scrollback.ends_with(note.as_bytes()) {
+        return Vec::new();
+    }
+    let mut out = marker(scrollback);
+    out.extend_from_slice(note.as_bytes());
+    out
+}
+
+const NO_SHELL_REASON_CHARS: usize = 300;
+
 fn marker_suffix(scrollback: &[u8], boundary: &str, marker: &str) -> Vec<u8> {
     let mid_line = scrollback.last().is_some_and(|&b| b != b'\n');
     let mut out = Vec::new();
@@ -302,6 +330,20 @@ mod tests {
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// BT-003 FR-92: one line of plain text of a bounded length, once.
+    #[test]
+    fn the_note_of_a_tab_without_a_shell_is_plain_short_and_not_repeated() {
+        let suffix = |history: &[u8], why: &str| String::from_utf8(no_shell_suffix(history, restore_suffix, why, true)).unwrap();
+        let hostile = suffix(b"", "no\x1b]0;x\x07\r\n\u{9b}31m \u{202e}cba\u{2028}");
+        assert!(hostile.contains("for this tab: no ]0;x    31m cba ---\r\n"), "{hostile:?}");
+        assert!(suffix(b"", &"x".repeat(1 << 20)).len() < 1024);
+        let first = suffix(b"PS> ", "File not found");
+        let history = format!("PS> {first}");
+        assert_eq!(suffix(history.as_bytes(), "File not found"), "");
+        assert!(suffix(history.as_bytes(), "Access denied").contains("Access denied"));
+        assert!(suffix(format!("{history}more").as_bytes(), "File not found").contains("File not found"));
     }
 
     #[test]
