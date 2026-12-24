@@ -17,6 +17,7 @@
 //! * [`audit`] — the audit log
 //! * [`applog`] — `logs/bt.log`, what the product says about itself
 //! * [`bundle`] — the diagnostics file a developer writes from the tray
+//! * [`diagnostics`] — what the product measures about itself, for the tray
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
 //! * [`perf`] — `perf.log`, the page's performance snapshots
@@ -42,6 +43,7 @@ pub mod bundle;
 pub mod commands;
 pub mod config;
 pub mod coordinator;
+pub mod diagnostics;
 pub mod disk;
 pub mod gate;
 pub mod guard;

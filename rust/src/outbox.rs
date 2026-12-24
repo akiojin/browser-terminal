@@ -486,7 +486,7 @@ impl ClientTx {
                 // Behind what is on disk already, whatever room memory
                 // has: the order is the order of sending.
                 if let Err(e) = self.to_disk(&mut state, &msg) {
-                    eprintln!(
+                    crate::log_warn!(
                         "a client's waiting output could not be kept on disk in {} ({e}): closing its connection",
                         self.shared.dir.path().display()
                     );
@@ -541,7 +541,7 @@ impl ClientRx {
             return match spill.take() {
                 Ok(msg) => Taken::Message(msg),
                 Err(e) => {
-                    eprintln!(
+                    crate::log_warn!(
                         "a client's waiting output could not be read back from {} ({e}): closing its connection",
                         self.shared.dir.path().display()
                     );

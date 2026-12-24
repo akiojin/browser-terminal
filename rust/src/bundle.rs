@@ -24,6 +24,7 @@ use crate::config::{self, Config};
 use crate::coordinator::{now_rfc3339, SessionInfo};
 use crate::update::build;
 use crate::update::journal::{Journal, Run};
+use crate::diagnostics::{self, Diagnostics};
 use crate::{applog, install, profiles, pty};
 use bt_install::selection::{self, Selection, Slot};
 use serde_json::{json, Value};
@@ -35,7 +36,7 @@ pub const LOG_BYTES: usize = 256 * 1024;
 
 const INCLUDED: &[&str] = &[
     "product: the version, the update channel, the commit and the target it was built for.",
-    "server: whether it serves.",
+    "server: whether it serves, how long the process has run, its memory, the size of the store, and how many pages are connected.",
     "sessions: id, name, state, working directory, and whether each open tab is locked.",
     "config: the settings named there, one by one. Of a shell profile: its name, its program and how many arguments it has.",
     "system: the operating system and its version.",
@@ -69,6 +70,7 @@ pub struct Collected {
     /// The program a new tab starts.
     pub shell: String,
     pub server: Server,
+    pub measured: Diagnostics,
     pub system: Option<String>,
     pub install: Option<Install>,
     pub log: Vec<String>,
@@ -318,6 +320,26 @@ fn install_json(install: &Install, secrets: &Secrets) -> Value {
     })
 }
 
+/// How the server and its process are doing: numbers, and `null` for one
+/// that is not known (BT-005 FR-25).
+fn server_json(state: &str, measured: &Diagnostics) -> Value {
+    let (clients, store) = match measured.serving {
+        diagnostics::Serving::Now { clients, store, .. } => (Some(clients), Some(store)),
+        _ => (None, None),
+    };
+    json!({
+        "state": state,
+        "uptime_seconds": measured.uptime.map(|passed| passed.as_secs()),
+        "memory_resident_bytes": measured.memory.map(|memory| memory.resident),
+        "memory_private_bytes": measured.memory.and_then(|memory| memory.private),
+        "store_bytes": match store {
+            Some(diagnostics::StoreSize::Bytes(bytes)) => Some(bytes),
+            _ => None,
+        },
+        "connected_clients": clients,
+    })
+}
+
 /// The file's content. Pure: everything it says is in `from`.
 pub fn assemble(from: &Collected, secrets: &Secrets) -> Value {
     let text = |text: &str| secrets.take_out(text);
@@ -360,9 +382,7 @@ pub fn assemble(from: &Collected, secrets: &Secrets) -> Value {
             "target": build::TARGET,
             "debug_build": cfg!(debug_assertions),
         },
-        // How the process is doing — uptime, memory, the size of the
-        // store, how many clients (Issue #223) — belongs here.
-        "server": { "state": server },
+        "server": server_json(server, &from.measured),
         "sessions": sessions,
         "config": {
             "file": text(&from.config_file.to_string_lossy()),
@@ -389,6 +409,8 @@ pub struct Asked {
     /// The config the server runs with, while it serves.
     pub running: Option<Config>,
     pub server: Server,
+    /// What the product measures about itself (BT-005 FR-25).
+    pub measured: Diagnostics,
     pub install: Option<PathBuf>,
 }
 
@@ -423,6 +445,7 @@ pub fn export(asked: Asked) -> Result<PathBuf, String> {
         running: asked.running,
         private_values_known: private.is_ok(),
         server: asked.server,
+        measured: asked.measured,
         system: system_version(),
         install: asked.install.map(|dir| Install {
             slot: install::current_install().map(|(_, slot)| slot),
@@ -540,7 +563,7 @@ mod tests {
             std::fs::write(self.0.join(name), text).unwrap();
         }
         fn asked(&self, server: Server) -> Asked {
-            Asked { config_file: self.0.join("config.toml"), running: None, server, install: None }
+            Asked { config_file: self.0.join("config.toml"), running: None, server, measured: Diagnostics::default(), install: None }
         }
         /// The files in the diagnostics directory.
         fn files(&self) -> Vec<String> {
@@ -593,6 +616,7 @@ mod tests {
             running: None,
             shell: "sh".into(),
             server: Server::Stopped,
+            measured: Diagnostics::default(),
             system: None,
             install: None,
             log: Vec::new(),
@@ -672,6 +696,27 @@ mod tests {
         for part in file.as_object().unwrap().keys().filter(|part| !["contents", "written_at"].contains(&part.as_str())) {
             assert!(INCLUDED.iter().any(|line| line.starts_with(&format!("{part}: "))), "{part} is not named in the contents");
         }
+    }
+
+    #[test]
+    fn what_is_measured_is_there_as_numbers_and_what_is_not_known_is_null() {
+        use diagnostics::{Memory, Serving, StoreSize};
+        let mut from = plain();
+        let unknown = assemble(&from, &secrets("t", &[]));
+        assert_eq!(
+            unknown["server"],
+            json!({ "state": "stopped", "uptime_seconds": null, "memory_resident_bytes": null, "memory_private_bytes": null, "store_bytes": null, "connected_clients": null })
+        );
+        from.server = Server::Serving(Vec::new());
+        from.measured = Diagnostics {
+            uptime: Some(std::time::Duration::from_millis(61_500)),
+            memory: Some(Memory { resident: 10, private: Some(20) }),
+            serving: Serving::Now { sessions: None, clients: 2, store: StoreSize::Bytes(30) },
+        };
+        assert_eq!(
+            assemble(&from, &secrets("t", &[]))["server"],
+            json!({ "state": "serving", "uptime_seconds": 61, "memory_resident_bytes": 10, "memory_private_bytes": 20, "store_bytes": 30, "connected_clients": 2 })
+        );
     }
 
     #[test]

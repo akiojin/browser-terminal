@@ -505,8 +505,13 @@ async fn agent_close(req: Request, query: Option<&str>) -> Option<Close> {
 /// connection with no byte of the answer).
 async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
+    // (The path alone: a query can carry the token, or words searched for.)
+    let asked = crate::applog::debug_on().then(|| (std::time::Instant::now(), format!("{} {:.200}", parts.method, parts.uri.path())));
     let body = Arc::new(std::sync::Mutex::new(body));
     let response = answer(state, Request::from_parts(parts, Body::new(SharedBody(body.clone())))).await;
+    if let Some((from, asked)) = asked {
+        crate::log_debug!("http: {asked} -> {} in {} ms", response.status().as_u16(), from.elapsed().as_millis());
+    }
     // (The handler is done with the request: nobody else holds the body.
     // If somebody did, it is theirs to read.)
     if let Ok(body) = Arc::try_unwrap(body) {
@@ -602,7 +607,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 tokio::spawn(async move { resident::apply(&host, &cfg, &coordinator, &body).await })
                     .await
                     .unwrap_or_else(|err| {
-                        eprintln!("update: apply task failed: {err}");
+                        crate::log_warn!("update: apply task failed: {err}");
                         (500, json!({ "state": "error", "error": "update task failed" }))
                     })
             };
@@ -632,7 +637,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 page
             }
             Err(e) => {
-                eprintln!("cannot read the UI page: {e}");
+                crate::log_warn!("cannot read the UI page: {e}");
                 empty(StatusCode::INTERNAL_SERVER_ERROR)
             }
         };
@@ -1486,7 +1491,7 @@ async fn history_text(state: &AppState, id: String, tail: Option<usize>) -> Resp
                 Err(e) => {
                     let again = matches!(e, OlderError::NotYet);
                     if !again {
-                        eprintln!("history of {session}: {e:?}");
+                        crate::log_warn!("history of {session}: {e:?}");
                     }
                     // (Nothing was sent: the answer says so. After the
                     // first piece the body just ends.)
@@ -1644,7 +1649,7 @@ async fn older(state: &AppState, id: String, before: u64, max: u64) -> Response 
             Ok(Err(OlderError::Gone)) => empty(StatusCode::GONE),
             Ok(Err(OlderError::NotAPlace)) => empty(StatusCode::CONFLICT),
             Ok(Err(OlderError::Io(e))) => {
-                eprintln!("history of {id}: {e}");
+                crate::log_warn!("history of {id}: {e}");
                 empty(StatusCode::INTERNAL_SERVER_ERROR)
             }
             Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1668,7 +1673,7 @@ async fn past_preview(state: &AppState, id: String) -> Response {
             response
         }
         Ok(Err(e)) => {
-            eprintln!("preview of {id}: {e}");
+            crate::log_warn!("preview of {id}: {e}");
             empty(StatusCode::INTERNAL_SERVER_ERROR)
         }
         Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1738,9 +1743,11 @@ async fn ws_upgrade(
     let resume = ResumeRequest::from_query(uri.query());
     // Counted from here: the connection exists before its task first runs.
     let open = state.sockets.enter();
+    crate::log_debug!("ws: a page connected ({} connections)", state.sockets.open());
     upgrade.on_upgrade(move |socket| async move {
         serve_socket(socket, coordinator, target, audit, backlog, resumable, resume).await;
         drop(open);
+        crate::log_debug!("ws: a connection ended ({} connections)", state.sockets.open());
     })
 }
 

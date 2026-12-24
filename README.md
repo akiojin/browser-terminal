@@ -253,6 +253,12 @@ The config file is `config.toml` in the config directory:
 
 `sessions.json` (the saved sessions) and `audit.log` are kept beside it.
 
+What the server says about itself is in `logs/bt.log` there (at most about
+4 MB, with the file before it). "Developer mode" in the tray menu makes it
+say more, and adds a "Developer" submenu that opens it; neither needs a
+restart. It never holds what is typed or shown in a terminal, nor the
+token.
+
 The launcher (`bt`, `btw.exe`), the install layout with its two slots, and
 the self-update are described in [rust/README.md](rust/README.md).
 
