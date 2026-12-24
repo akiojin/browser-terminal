@@ -912,6 +912,11 @@ fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
     product.start();
     product.wait("it is still open", || product.session(&one).is_none());
     assert!(product.json("GET", "/past-sessions", "").to_string().contains(&one));
+    // (The server goes on clearing away after that.)
+    product.wait("it was not cleared away", || {
+        let mut there = fs::read_dir(&product.dir).unwrap().flatten();
+        !product.seat(&one).exists() && !there.any(|e| e.file_name().to_string_lossy().contains("release"))
+    });
     assert_eq!([&locked, &other].map(|id| product.pids(id)), before);
 
     // All of them: their tabs are open tabs with a new program, and the
@@ -929,6 +934,42 @@ fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
     }
     assert!(product.session(&locked).unwrap()["lock"].is_object());
     product.close_locked(&locked, &lock);
+}
+
+/// BT-003 FR-86, BT-005 FR-21: a quit without a server leaves an end that
+/// nobody has seen to the next one, and finds out by itself what is gone.
+#[test]
+fn a_quit_without_a_server_hides_no_end_and_holds_nothing_up() {
+    let mut product = Product::new(true);
+    let config = product.dir.join("config.toml");
+    let [ended, lost, other] = [product.open(), product.open(), product.open()];
+    product.type_line(&ended, "echo last-words");
+    product.wait("no output", || product.text(&ended).matches("last-words").count() >= 2);
+    product.wait("no recovery records", || product.recorded().len() == 3);
+    thread::sleep(Duration::from_secs(2));
+    product.lose_the_host();
+    let (all, code) = product.run(&config, &["supervisor", "stop", &ended]);
+    assert_eq!(code, 0, "{all}");
+    // (Its shell ends with its terminal.)
+    end(product.pids(&lost)[0]);
+    thread::sleep(Duration::from_secs(1));
+    product.wait("it still runs", || {
+        product.run(&config, &["supervisor", "list"]).0.contains("its holder is gone")
+    });
+    let program = layout::product_path(&product.dir.join("install"), Slot::A);
+    let args = ["supervisor", "quit", "--config", config.to_str().unwrap()].map(String::from);
+    let shown = terminal::on_a_terminal(&product.dir, program.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"));
+    assert!(shown.contains("2 will be ended") && shown.contains("ended: 2") && !shown.contains("NOT confirmed"), "{shown}");
+    assert!(!product.dir.join("pty-supervisor/quit").exists());
+    // Once more: there is nothing to do, and the end is still there.
+    let (all, code) = product.run(&config, &["supervisor", "quit"]);
+    assert!(code == 0 && all.contains("nothing had to be ended"), "{all}");
+    product.start();
+    product.wait("it is open", || product.session(&ended).is_none());
+    assert!(product.json("GET", "/past-sessions", "").to_string().contains(&ended));
+    for id in [&lost, &other] {
+        assert_eq!(product.session(id).unwrap()["alive"], true);
+    }
 }
 
 /// The holder is lost while the host is there: the tab is over, and nothing

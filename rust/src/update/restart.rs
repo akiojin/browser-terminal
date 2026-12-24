@@ -308,7 +308,7 @@ fn ask(cfg: &Config, patience: Duration) -> Result<Answer, String> {
                 return Err(format!("{why}. The server goes on as before (PID {before})"));
             }
         } else if ready {
-            return Ok((vec![format!("restarted: PID {before} has handed over to PID {now}; the kept sessions go on")], 0));
+            return Ok((vec![format!("restarted: PID {before} has handed over to PID {now}. It ended none of the kept sessions")], 0));
         }
         if ready || !serves("/sessions") {
             held = None;

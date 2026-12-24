@@ -72,7 +72,8 @@ fn find(area: &Path, only: Option<&str>) -> io::Result<Option<Vec<Found>>> {
                 let name = entry?.file_name();
                 // Beside the seats: the recovery records, and the requests
                 // to end all of them.
-                if name != super::super::RECORDS && name != shutdown::DIR {
+                // (The last one is the Finder's.)
+                if name != super::super::RECORDS && name != shutdown::DIR && name != ".DS_Store" {
                     names.push(name);
                 }
             }
@@ -219,8 +220,22 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     let area = host.area;
     let mut targets = Vec::new();
     let mut unreachable = Vec::new();
+    let forget = |birth: Uuid| {
+        let records = area.join(super::super::STATE).join(super::super::RECORDS);
+        let _ = fs::remove_file(records.join(format!("{birth}.json")));
+        let _ = fs::remove_dir(records);
+    };
     for one in found {
         match target(one) {
+            // Nobody is there to act on a request. If nothing of it runs any
+            // more that can be seen from here, as the next host would.
+            Some(target) if one.state == State::Lost => match host.clear(&target.seat, target.birth) {
+                Ok(()) => {
+                    let _ = shutdown::gone(area, target.birth, "nothing of it runs any more");
+                    forget(target.birth);
+                }
+                Err(_) => unreachable.push(target.seat),
+            },
             Some(target) => targets.push(target),
             None => unreachable.push(one.name.clone()),
         }
@@ -236,7 +251,7 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     // One that hangs must not keep the others.
     thread::scope(|scope| {
         for target in &targets {
-            let (host, open) = (&host, &open);
+            let (host, open, forget) = (&host, &open, &forget);
             scope.spawn(move || {
                 let birth = target.birth.to_string();
                 if host.stop(&target.seat, &birth).is_err() {
@@ -244,9 +259,7 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
                     return;
                 }
                 let _ = shutdown::gone(area, target.birth, "ended by the operator's quit");
-                let records = area.join(super::super::STATE).join(super::super::RECORDS);
-                let _ = fs::remove_file(records.join(format!("{birth}.json")));
-                let _ = fs::remove_dir(records);
+                forget(target.birth);
             });
         }
     });
@@ -257,18 +270,32 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
         let left: Vec<_> = standing.iter().flat_map(|s| s.open()).collect();
         open.retain(|target| left.contains(target));
     }
-    // Also those that an earlier host did not get to clear.
-    for request in shutdown::requests(area).unwrap_or_default().readable {
-        let _ = shutdown::clear(area, &request);
-    }
-    let _ = shutdown::sweep(area);
+    let held = !settle(area);
     let mut open: Vec<_> = open.into_iter().map(|target| target.seat).collect();
     open.append(&mut unreachable);
     open.sort();
     Ok(Quit {
         open,
         recorded: accepted.map(drop),
+        held,
     })
+}
+
+/// Clear the requests of which every seat is confirmed, also those that an
+/// earlier writer did not get to clear. `false`: one is left, or it cannot
+/// be told; until it is settled no host restores anything.
+fn settle(area: &Path) -> bool {
+    for request in shutdown::requests(area).unwrap_or_default().readable {
+        let _ = shutdown::clear(area, &request);
+    }
+    let _ = shutdown::sweep(area);
+    shutdown::requests(area).is_ok_and(|left| left.readable.is_empty() && left.unreadable.is_empty())
+}
+
+/// The same where there is no seat any more. The caller owns the area.
+pub fn settle_requests(writer: &Writer) -> io::Result<bool> {
+    let (area, _) = writer.held.get().ok_or_else(|| io::Error::other("no data writer"))?;
+    Ok(settle(area))
 }
 
 fn target(one: &Found) -> Option<shutdown::Target> {
@@ -291,6 +318,9 @@ pub struct Quit {
     pub open: Vec<String>,
     /// Whether the request was on disk. If not, nobody goes on with it.
     pub recorded: io::Result<()>,
+    /// A request is left: the next host restores nothing before its seats
+    /// are accounted for.
+    pub held: bool,
 }
 
 /// The lock of its tab as the host noted it beside the seat (BT-010 FR-18).

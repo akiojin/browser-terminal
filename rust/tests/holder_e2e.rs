@@ -868,6 +868,8 @@ mod operator {
         assert!(!second.holder.is_running() && first.holder.is_running() && first.shell.is_running());
         assert_eq!(supervisor(&area, &["list"]).1, 3);
         fs::write(&intent, written).unwrap();
+        // It was not asked: the next server has nothing to wait for.
+        assert!(!area.0.join("pty-supervisor/quit").exists());
 
         // A process that is not the one on record. Its channel answers.
         let result = area.0.join("pty-supervisor").join(SEAT).join("result");
@@ -881,6 +883,33 @@ mod operator {
         assert!(code == 1 && all.contains("was NOT ended") && first.shell.is_running(), "{all}");
         fs::write(&result, written).unwrap();
         assert_eq!(supervisor(&area, &["stop", SEAT]).1, 0);
+    }
+
+    /// A quit that was cut off when all had ended, and one of which that is
+    /// not known.
+    #[test]
+    fn a_quit_that_was_cut_off_is_settled_by_the_next() {
+        use browser_terminal::supervisor::shutdown;
+        let area = saved(&[]);
+        fs::create_dir(area.0.join("pty-supervisor")).unwrap();
+        let mut gone = std::process::Command::new(layout::product_path(&area.install(), Slot::A)).arg("--version").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        let target = |seat: &str| shutdown::Target {
+            seat: seat.into(),
+            birth: uuid::Uuid::new_v4(),
+            holder: browser_terminal::update::process::ProcessId { pid, created: 1 },
+        };
+        let one = target(SEAT);
+        shutdown::accept(&area.0, uuid::Uuid::new_v4(), vec![one.clone()]).unwrap();
+        for command in ["list", "quit"] {
+            let (all, code) = supervisor(&area, &[command]);
+            assert!(code != 0 && all.contains("A quit is not settled"), "{all}");
+        }
+        shutdown::gone(&area.0, one.birth, "seen by the test").unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
+        assert!(!area.0.join("pty-supervisor").exists());
     }
 
     /// Whoever is ended while it asks leaves a terminal that can be used.
