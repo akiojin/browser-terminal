@@ -118,7 +118,7 @@ struct Given {
 
 /// `bytes` follow the previous chunk in the history. If something was lost
 /// between the two, `loss` says what, and `bytes` begin with `CLOSED`.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chunk {
     pub after: Point,
     pub loss: Option<Loss>,

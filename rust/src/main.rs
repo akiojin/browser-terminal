@@ -677,7 +677,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             audit: Some(audit.clone()),
             profiles: cfg.profiles.iter().map(|profile| pty::profile_of(profile, cfg!(windows))).collect(),
         },
-        pty::native_backend(),
+        terminals(&writer, cfg.persist_sessions),
     );
 
     stages::startup_at("bound");
@@ -1135,4 +1135,19 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Served::Exit(1)
         }
     }
+}
+
+/// Where the tabs' shells run: on terminals of this process. A build for
+/// the comparison can have them kept by a process of their own (BT-001
+/// FR-14); no other build has that choice before its conditions are met
+/// (BT-001 FR-16).
+fn terminals(writer: &Arc<supervisor::Writer>, persist: bool) -> Arc<dyn pty::PtyBackend> {
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    if std::env::var_os("BT_DEBUG_KEEP_TERMINALS").is_some_and(|v| v == "1") {
+        use supervisor::output::Keep;
+        let keep = if persist { Keep::Disk } else { Keep::Memory };
+        return Arc::new(supervisor::host::Backend::new(writer.clone(), keep));
+    }
+    let _ = (writer, persist);
+    pty::native_backend()
 }

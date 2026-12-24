@@ -73,6 +73,7 @@ fn read_to_exit(rx: &mpsc::Receiver<PtyEvent>, timeout: Duration) -> (Vec<u8>, u
         }
         match rx.recv_timeout(left) {
             Ok(PtyEvent::Output(data)) => bytes.extend(data),
+            Ok(PtyEvent::Kept(_)) => unreachable!("its PTY is here"),
             Ok(PtyEvent::Exited) => {
                 let after = rx.recv_timeout(Duration::from_millis(300)).is_ok() as usize;
                 return (bytes, after);

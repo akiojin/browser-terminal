@@ -36,8 +36,18 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
         return query::check(&area, load(&area.join("targets.json"))).map_err(io::Error::other);
     }
     placement::confirmed()?;
-    let writer = Writer::default();
+    let writer = Arc::new(Writer::default());
     writer.acquire(&area).map_err(io::Error::other)?;
+    if args[0] == "speed" {
+        let kept = super::super::host::Backend::new(writer, Keep::Disk);
+        let own = pty::native_backend();
+        println!(
+            "own {}\nkept {}",
+            speed(&*own, &area)?,
+            speed(&kept, &area)?
+        );
+        return Ok(());
+    }
     if args[0] == "handoff" {
         return exercise_handoff(&writer, load(&area.join("targets.json"))?);
     }
@@ -124,6 +134,80 @@ fn read_until(stream: &mut Stream<'_, '_>, kept: &mut Notes, end: &str) -> io::R
     }
 }
 
+/// The time to a terminal, and from a key to its echo (Issue #382).
+fn speed(backend: &dyn pty::PtyBackend, area: &Path) -> io::Result<serde_json::Value> {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let sink: pty::EventSink = Box::new(move |event| {
+        let bytes = match event {
+            PtyEvent::Output(bytes) => bytes,
+            PtyEvent::Kept(chunk) => chunk.bytes,
+            PtyEvent::Exited => return,
+        };
+        let _ = tx.lock().unwrap().send((Instant::now(), bytes));
+    });
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", vec!["/d", "/k", "prompt $g"])
+    } else {
+        ("/bin/sh", vec!["-c", "echo '>'; exec cat"])
+    };
+    let spec = SpawnSpec {
+        program: program.into(),
+        args: args.into_iter().map(str::to_owned).collect(),
+        cwd: area.to_owned(),
+        env: vec![],
+        unset: vec![],
+        cols: 80,
+        rows: 24,
+    };
+    let start = Instant::now();
+    let mut terminal = backend.spawn_seat("a1000001", Uuid::new_v4(), &spec, sink)?;
+    let spawned = start.elapsed();
+    let wait = Duration::from_secs(20);
+    let gone = |_| io::Error::other("no output");
+    loop {
+        let (at, bytes) = rx.recv_timeout(wait).map_err(gone)?;
+        if bytes.contains(&b'>') {
+            let ready = at - start;
+            thread::sleep(Duration::from_millis(500));
+            while rx.try_recv().is_ok() {}
+            let mut echoes = vec![];
+            for i in 0..300u32 {
+                // (No line gets long, and no two keys in a row are the same.)
+                let key = b'a' + (i % 26) as u8;
+                let sent = Instant::now();
+                terminal.write(&[key])?;
+                let taken = sent.elapsed();
+                loop {
+                    let (at, bytes) = rx.recv_timeout(wait).map_err(gone)?;
+                    if bytes.contains(&key) {
+                        echoes.push((at.saturating_duration_since(sent), taken));
+                        break;
+                    }
+                }
+                if i % 26 == 25 {
+                    terminal.write(b"\r")?;
+                    thread::sleep(Duration::from_millis(50));
+                    while rx.try_recv().is_ok() {}
+                }
+            }
+            (terminal.kill_handle())();
+            (terminal.end_handle())();
+            let at = |mut all: Vec<Duration>, share: usize| {
+                all.sort();
+                all[all.len() * share / 100].as_micros() as u64
+            };
+            let echo: Vec<_> = echoes.iter().map(|e| e.0).collect();
+            let taken: Vec<_> = echoes.iter().map(|e| e.1).collect();
+            return Ok(json!({
+                "spawn_ms": spawned.as_millis() as u64, "first_output_ms": ready.as_millis() as u64,
+                "echo_us": {"p50": at(echo.clone(), 50), "p95": at(echo.clone(), 95), "p99": at(echo, 99)},
+                "write_us": {"p50": at(taken.clone(), 50), "p95": at(taken, 95)},
+            }));
+        }
+    }
+}
+
 fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<Status> {
     let path = host.area.join("kept.json");
     let mut kept: Notes = if path.try_exists()? {
@@ -140,15 +224,16 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
         require(proof == Some(point.witness()), "another witness")?;
     }
     let mut stream = host.follow(seat, kept.point.clone())?.ok_or_else(lost)?;
+    let mut typing = host.typing(seat)?;
     match step {
         "first" => {
             read_until(&mut stream, &mut kept, "ready")?;
-            host.resize(seat, 100, 30)?;
+            typing.resize(100, 30)?;
             // The console of Windows takes the new size on a thread of its
             // own, and then paints the whole screen again (BT-009 FR-9).
             // What the program writes from here on comes only once.
             read_until(&mut stream, &mut kept, "<sized>")?;
-            host.input(seat, b"one\r")?;
+            typing.write(b"one\r")?;
             read_until(&mut stream, &mut kept, "<one>")?;
             save(&path, &kept)?;
             let point = kept.point.clone().unwrap();
@@ -165,12 +250,12 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
                 host.follow(seat, None)?.is_none(),
                 "went back to what is released",
             )?;
-            host.input(seat, b"two\r")?;
+            typing.write(b"two\r")?;
         }
         "gone" => {
             // Gives nothing back of what it has read, and is gone.
             read_until(&mut stream, &mut kept, "<two>")?;
-            host.input(seat, b"three\r")?;
+            typing.write(b"three\r")?;
             read_until(&mut stream, &mut kept, "<three>")?;
             std::process::exit(0);
         }
@@ -192,9 +277,13 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
             // would throw away what no line can hold instead of waiting.
             // (The console of Windows takes in any amount.)
             read_until(&mut stream, &mut kept, "<raw>")?;
-            host.input(seat, &vec![b'x'; 2 * INPUT])?;
+            let typed = thread::spawn(move || typing.write(&vec![b'x'; 2 * INPUT]));
+            thread::sleep(Duration::from_secs(1));
+            #[cfg(unix)]
+            require(!typed.is_finished(), "the input was not stuck")?;
             let done = host.end(seat)?;
             require(done.exited, "not ended")?;
+            let _ = typed.join();
         }
         _ => while !stream.next()?.over {},
     }

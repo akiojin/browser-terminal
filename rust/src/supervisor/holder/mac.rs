@@ -7,7 +7,11 @@ use std::os::{
     },
 };
 use std::path::PathBuf;
-use std::{fs, io};
+use std::time::Duration;
+use std::{
+    fs,
+    io::{self, Read},
+};
 
 pub type Link = UnixStream;
 
@@ -45,6 +49,29 @@ pub fn connect(endpoint: Endpoint, pid: u32) -> io::Result<Link> {
         link.set_write_timeout(Some(HOST_WAITS))?;
     }
     Ok(link)
+}
+
+/// The next byte, when it comes. `None`: not within `waits`. Without `waits`
+/// it is waited for as long as the peer is there.
+pub fn first_byte(link: &mut Link, waits: Option<Duration>) -> io::Result<Option<u8>> {
+    let limit = link.read_timeout()?;
+    link.set_read_timeout(waits)?;
+    let mut byte = [0];
+    let read = link.read_exact(&mut byte);
+    link.set_read_timeout(limit)?;
+    match read {
+        Ok(()) => Ok(Some(byte[0])),
+        // (Which of the two depends on the system.)
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub struct Listener(UnixListener);

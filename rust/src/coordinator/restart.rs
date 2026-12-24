@@ -335,7 +335,9 @@ impl Core {
         s.generation = uuid::Uuid::new_v4();
         s.pty = None;
         s.alive = false;
+        let kept = s.kept.take();
         s.binding = interrupted(s.binding.clone(), "restart_interrupted");
+        self.release(kept);
         self.reload_catalog();
         let result = if r.owner_changed {
             Err(Error::Conflict)

@@ -1,0 +1,328 @@
+//! Issue #382: the product with its tabs' terminals kept by holders, beside
+//! the product without. What a tab shows and answers must not differ.
+//! Only the comparison build can be told to keep them.
+#![cfg(all(
+    feature = "supervisor-lab",
+    debug_assertions,
+    any(windows, target_os = "macos")
+))]
+use bt_install::{
+    layout,
+    selection::{self, Selection, Slot},
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const TOKEN: &str = "kept-e2e-0123456789abcdef0123456789abcdef";
+
+struct Product {
+    dir: PathBuf,
+    port: u16,
+    child: Option<Child>,
+    kept: bool,
+}
+impl Product {
+    fn new(kept: bool) -> Self {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("bt kept {}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let install = dir.join("install");
+        let exe = layout::product_path(&install, Slot::A);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_browser-terminal"), &exe).unwrap();
+        selection::write(&install, &Selection::new(Slot::A, None).unwrap()).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let shell = if cfg!(windows) {
+            "powershell.exe"
+        } else {
+            "/bin/sh"
+        };
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                "port = {port}\ntoken = \"{TOKEN}\"\nbind = \"127.0.0.1\"\ntray_enabled = false\n\
+                 persist_sessions = true\napi_enabled = true\nshell = \"{shell}\"\n"
+            ),
+        )
+        .unwrap();
+        let mut product = Self {
+            dir,
+            port,
+            child: None,
+            kept,
+        };
+        product.start();
+        product
+    }
+    fn start(&mut self) {
+        let log = fs::File::create(self.dir.join("log.txt")).unwrap();
+        self.child = Some(
+            Command::new(layout::product_path(&self.dir.join("install"), Slot::A))
+                .arg("--config")
+                .arg(self.dir.join("config.toml"))
+                .current_dir(&self.dir)
+                .env("HOME", &self.dir)
+                .env("USERPROFILE", &self.dir)
+                .env("BT_NO_TRAY", "1")
+                .env("BT_KEPT_TEST", "from the server")
+                .env("BT_DEBUG_KEEP_TERMINALS", if self.kept { "1" } else { "0" })
+                .stdin(Stdio::null())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        );
+        self.wait("the product did not start", || {
+            self.call("GET", "/sessions", "")
+                .is_some_and(|(s, _)| s == 200)
+        });
+    }
+    fn wait(&self, what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(
+                Instant::now() < until,
+                "{what}\n{}",
+                fs::read_to_string(self.dir.join("log.txt")).unwrap_or_default()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn call(&self, method: &str, path: &str, body: &str) -> Option<(u16, Vec<u8>)> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .ok()?;
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .ok()?;
+        let mut answer = vec![];
+        stream.read_to_end(&mut answer).ok()?;
+        let split = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&answer[..split]).into_owned();
+        assert!(!head.to_lowercase().contains("chunked"), "{path}");
+        let status = head.split_whitespace().nth(1)?.parse().ok()?;
+        Some((status, answer[split + 4..].to_vec()))
+    }
+    fn json(&self, method: &str, path: &str, body: &str) -> serde_json::Value {
+        let (status, body) = self.call(method, path, body).unwrap();
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+        serde_json::from_slice(&body).unwrap()
+    }
+    fn open(&self) -> String {
+        let made = self.json("POST", "/api/sessions", "{}");
+        made["id"].as_str().unwrap().to_owned()
+    }
+    fn text(&self, id: &str) -> String {
+        let path = format!("/api/transcript?session={id}&since=0");
+        self.json("GET", &path, "").to_string()
+    }
+    fn type_line(&self, id: &str, line: &str) {
+        let name = self.session(id).unwrap()["name"].clone();
+        let body = serde_json::json!({
+            "session": id, "expected_session": id, "expected_name": name, "command": line,
+        });
+        self.json("POST", "/api/exec", &body.to_string());
+    }
+    fn session(&self, id: &str) -> Option<serde_json::Value> {
+        let all = self.json("GET", "/sessions", "");
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .cloned()
+    }
+    fn seat(&self, id: &str) -> PathBuf {
+        self.dir.join("pty-supervisor").join(id)
+    }
+}
+impl Drop for Product {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // The tabs first: a holder outlives a killed host.
+            let all = self.call("GET", "/sessions", "");
+            let all = all.and_then(|(_, b)| serde_json::from_slice::<serde_json::Value>(&b).ok());
+            for tab in all.iter().filter_map(|v| v.as_array()).flatten() {
+                let path = format!("/sessions/{}", tab["id"].as_str().unwrap_or_default());
+                let _ = self.call("DELETE", &path, "");
+            }
+            let until = Instant::now() + Duration::from_secs(20);
+            while self.dir.join("pty-supervisor").exists() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A page that shows a tab: what it was sent, and what it sends.
+struct Page {
+    stream: TcpStream,
+    shown: Arc<Mutex<Vec<u8>>>,
+}
+impl Page {
+    fn open(product: &Product, id: &str) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", product.port)).unwrap();
+        write!(
+            stream,
+            "GET /ws?token={TOKEN}&session={id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            product.port
+        )
+        .unwrap();
+        let shown = Arc::new(Mutex::new(vec![]));
+        let (mut from, to) = (stream.try_clone().unwrap(), shown.clone());
+        // (The frames are not taken apart: what is looked for is short.)
+        thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(n @ 1..) = from.read(&mut bytes) {
+                to.lock().unwrap().extend(&bytes[..n]);
+            }
+        });
+        Self { stream, shown }
+    }
+    fn say(&mut self, message: serde_json::Value) {
+        let text = message.to_string();
+        assert!(text.len() < 126);
+        // A mask of zeros is one too.
+        let head = [0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
+        self.stream
+            .write_all(&[&head, text.as_bytes()].concat())
+            .unwrap();
+    }
+    fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned()
+    }
+}
+
+/// What the same lines give in a tab, as far as it can be compared.
+fn lines(product: &Product) {
+    let id = product.open();
+    let expect = |line: &str, word: &str| {
+        product.type_line(&id, line);
+        product.wait(word, || product.text(&id).contains(word));
+    };
+    if cfg!(windows) {
+        expect("echo ('one' + '-two')", "one-two");
+        expect("echo $env:BT_KEPT_TEST", "from the server");
+        expect(
+            "echo ('id-' + $env:BROWSER_TERMINAL_SESSION)",
+            &format!("id-{id}"),
+        );
+    } else {
+        expect("echo one-$((1 + 1))", "one-2");
+        expect("echo $BT_KEPT_TEST", "from the server");
+        // The title and the directory, as the list of the tabs has them.
+        expect("printf '\\033]0;a title\\007'; echo t$((2 + 2))", "t4");
+        assert_eq!(product.session(&id).unwrap()["title"], "a title");
+        expect("mkdir -p 'da ta'; cd 'da ta'; echo d$((3 + 3))", "d6");
+        let there = product.dir.join("da ta");
+        product.wait("the directory was not followed", || {
+            product.session(&id).unwrap()["cwd"] == there.to_str().unwrap()
+        });
+    }
+    // A page types, and changes the size.
+    let mut page = Page::open(product, &id);
+    let size = if cfg!(windows) {
+        "echo ('w' + [Console]::WindowWidth)\r"
+    } else {
+        "echo w$(stty size | cut -d' ' -f2)\r"
+    };
+    product.wait("the page's size did not arrive", || {
+        page.say(serde_json::json!({"type": "resize", "cols": 101, "rows": 31}));
+        page.say(serde_json::json!({"type": "input", "data": size}));
+        thread::sleep(Duration::from_millis(500));
+        page.shown().contains("w101")
+    });
+    #[cfg(unix)]
+    image_and_command(product, &id, &page);
+    if product.kept {
+        assert!(product.seat(&id).join("intent").is_file());
+        product.wait("no recovery record", || {
+            fs::read_dir(product.dir.join("pty-supervisor/records")).is_ok_and(|d| {
+                d.flatten()
+                    .any(|e| e.path().extension().is_some_and(|x| x == "json"))
+            })
+        });
+    } else {
+        assert!(!product.dir.join("pty-supervisor").exists());
+    }
+    // A tab that is closed, and one whose shell ends.
+    let other = product.open();
+    let (status, _) = product
+        .call("DELETE", &format!("/sessions/{other}"), "")
+        .unwrap();
+    assert_eq!(status / 100, 2);
+    product.type_line(&id, "exit");
+    product.wait("the tab is still open", || product.session(&id).is_none());
+    product.wait("something was left of the terminals", || {
+        !product.dir.join("pty-supervisor").exists()
+    });
+    let past = product.json("GET", "/past-sessions", "").to_string();
+    assert!(past.contains(&id));
+}
+
+/// A picture, and a command by the marks of a shell: what is lifted out or
+/// read from the output on its way.
+#[cfg(unix)]
+fn image_and_command(product: &Product, id: &str, page: &Page) {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    product.type_line(id, &format!("printf '\\033]1337;File=inline=1:{PNG}\\007'"));
+    let mark = "\x1b]7373;bt;image;";
+    let mut number = String::new();
+    product.wait("no picture", || {
+        let shown = page.shown();
+        let Some((_, after)) = shown.split_once(mark) else {
+            return false;
+        };
+        number = after.chars().take_while(char::is_ascii_digit).collect();
+        !number.is_empty()
+    });
+    let path = format!("/sessions/{id}/images/{number}");
+    let (status, png) = product.call("GET", &path, "").unwrap();
+    assert_eq!((status, &png[..8]), (200, b"\x89PNG\r\n\x1a\n".as_slice()));
+    let marks = "printf '\\033]133;A\\007$ \\033]133;B\\007'; \
+                 printf 'false\\n\\033]133;C\\007out\\n\\033]133;D;1\\007'";
+    product.type_line(id, marks);
+    let commands = format!("/api/commands?session={id}");
+    product.wait("no command", || {
+        let all = product.json("GET", &commands, "").to_string();
+        all.contains("false") && all.contains("1")
+    });
+}
+
+#[test]
+fn a_tab_is_the_same_with_its_terminal_kept() {
+    lines(&Product::new(true));
+}
+
+#[test]
+fn a_tab_without_a_holder_leaves_no_trace_of_one() {
+    lines(&Product::new(false));
+}

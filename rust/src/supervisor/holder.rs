@@ -13,7 +13,7 @@ use super::{
 use crate::{
     image::Images,
     install,
-    pty::{self, PtyEvent, PtyOp, PtyWorker, SpawnSpec},
+    pty::{self, PtyEvent, SpawnSpec},
     update::{
         build,
         journal::write_atomically,
@@ -50,12 +50,14 @@ pub(super) use handoff::Ownership;
 mod placement;
 pub mod query;
 mod stream;
+mod typing;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 pub use fixture::{
     answer_fixture, check_fixture_trial, committed_update, fixture_target, observe_update,
     quit_update, resume_update, surrender_update,
 };
 pub use stream::Stream;
+pub use typing::Typing;
 
 // v2 requires acknowledged detach and stable writer generations. v3 keeps
 // the output for the next host and takes input.
@@ -155,31 +157,14 @@ enum Action {
     Image {
         id: u64,
     },
-    Input(#[serde(with = "text")] Vec<u8>),
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
+    /// Only on the channel for typing (`typing`).
+    Type,
     /// End the program and read its last output, but keep that for the
     /// host (FR-90). Stop also gives up the seat.
     End,
     Stop,
 }
 
-/// JSON would spend up to four bytes on each byte of a number array.
-mod text {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(data))
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        STANDARD
-            .decode(String::deserialize(d)?)
-            .map_err(D::Error::custom)
-    }
-}
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Generation {
     host: ProcessId,
@@ -231,7 +216,7 @@ impl<'a> Controller<'a> {
             .get()
             .ok_or_else(|| io::Error::other("writer required"))?;
         let (root, _) = placement::confirmed()?;
-        let epoch = writer.ownership.lock().unwrap().current()?;
+        let epoch = writer.ownership.write().unwrap().current()?;
         Ok(Self {
             writer,
             epoch,
@@ -287,16 +272,9 @@ impl<'a> Controller<'a> {
         })?;
         Ok(reply.done.then_some(image))
     }
-    /// At most once: after an error it is not known whether the program got
-    /// it, so it must not be sent again.
-    pub fn input(&self, seat: &str, data: &[u8]) -> io::Result<()> {
-        for part in data.chunks(INPUT) {
-            self.ask(seat, Action::Input(part.to_vec()))?;
-        }
-        Ok(())
-    }
-    pub fn resize(&self, seat: &str, cols: u16, rows: u16) -> io::Result<()> {
-        self.ask(seat, Action::Resize { cols, rows }).map(drop)
+    /// To type into the seat, and to change its size.
+    pub fn typing(&self, seat: &str) -> io::Result<Typing> {
+        Typing::open(self, seat)
     }
     pub fn end(&self, seat: &str) -> io::Result<Status> {
         Ok(self.ask(seat, Action::End)?.status)
@@ -434,7 +412,8 @@ struct Kept {
 }
 
 struct Seat {
-    pty: PtyWorker,
+    kill: pty::KillHandle,
+    end: pty::EndHandle,
     shell: ProcessId,
     bytes: Arc<AtomicU64>,
     kept: Arc<Kept>,
@@ -442,7 +421,13 @@ struct Seat {
     exited: bool,
 }
 impl Seat {
-    fn start(spec: SpawnSpec, birth: Uuid, keep: Keep, dir: &Path) -> io::Result<Self> {
+    fn start(
+        spec: SpawnSpec,
+        birth: Uuid,
+        keep: Keep,
+        gate: &Arc<Gate>,
+        typing: transport::Listener,
+    ) -> io::Result<Self> {
         let bytes = Arc::new(AtomicU64::new(0));
         let count = bytes.clone();
         let kept = Arc::new(Kept {
@@ -453,7 +438,7 @@ impl Seat {
                 keep,
             )),
             grown: Condvar::new(),
-            files: files::Files::new(dir),
+            files: files::Files::new(&gate.dir),
         });
         files::serve(kept.clone())?;
         let sink_to = kept.clone();
@@ -464,6 +449,8 @@ impl Seat {
                 count.fetch_add(data.len() as u64, Ordering::Relaxed);
                 sink_to.push(&data);
             }
+            // (Only a host is told of these.)
+            PtyEvent::Kept(_) => {}
             PtyEvent::Exited => {
                 sink_to.output.lock().unwrap().finish();
                 sink_to.grown.notify_all();
@@ -479,10 +466,11 @@ impl Seat {
             pid,
             created: created_at(pid).ok_or_else(|| io::Error::other("unknown shell identity"))?,
         };
+        let (kill, end) = (pty.kill_handle(), pty.end_handle());
+        typing::serve(gate.clone(), typing, kept.clone(), pty)?;
         Ok(Self {
-            // On a thread of its own: a program that does not read its
-            // input must not keep the request to end it from arriving.
-            pty: PtyWorker::start(pty),
+            kill,
+            end,
             shell,
             bytes,
             kept,
@@ -503,8 +491,8 @@ impl Seat {
     /// The end of the program, and of its output.
     fn end(&mut self) -> io::Result<()> {
         self.exited |= self.exit.try_recv().is_ok();
-        self.pty.kill();
-        self.pty.end();
+        (self.kill)();
+        (self.end)();
         if !self.exited {
             self.exit.recv().map_err(io::Error::other)?;
             self.exited = true;
@@ -518,7 +506,7 @@ impl Seat {
         let mut payload = vec![];
         match action {
             Action::Start(..) | Action::Inspect | Action::Detach => {}
-            Action::Query { .. } | Action::Follow(_) => {
+            Action::Query { .. } | Action::Follow(_) | Action::Type => {
                 return Err(io::Error::other("wrong channel"));
             }
             Action::Witness { raw, out } => {
@@ -531,11 +519,6 @@ impl Seat {
                 Some(image) => payload = image.bytes.to_vec(),
                 None => done = false,
             },
-            Action::Input(data) => self.pty.send(PtyOp::Write(data)),
-            Action::Resize { cols, rows } => {
-                require(cols > 0 && rows > 0, "no size")?;
-                self.pty.send(PtyOp::Resize(cols, rows));
-            }
             Action::End | Action::Stop => self.end()?,
         }
         let reply = Reply {
@@ -640,12 +623,21 @@ pub fn run() -> io::Result<()> {
         intent,
         dir,
     });
-    // Both places are taken before there is a PTY, or there will be none: a
+    // All places are taken before there is a PTY, or there will be none: a
     // seat whose output nobody can fetch must not start.
-    let mut output = Some(transport::Listener::bind(Endpoint::Output(birth))?);
+    let mut channels = Some((
+        transport::Listener::bind(Endpoint::Output(birth))?,
+        transport::Listener::bind(Endpoint::Typing(birth)).inspect_err(|_| {
+            #[cfg(unix)]
+            transport::cleanup(Endpoint::Output(birth));
+        })?,
+    ));
     let requests = transport::Listener::bind(endpoint).inspect_err(|_| {
         #[cfg(unix)]
-        transport::cleanup(Endpoint::Output(birth));
+        {
+            transport::cleanup(Endpoint::Output(birth));
+            transport::cleanup(Endpoint::Typing(birth));
+        }
     })?;
     // If the initiating host disappears before sending Start, there is
     // no PTY to retain. Once Start is accepted, host absence has no limit.
@@ -661,6 +653,7 @@ pub fn run() -> io::Result<()> {
                 {
                     transport::cleanup(endpoint);
                     transport::cleanup(Endpoint::Output(birth));
+                    transport::cleanup(Endpoint::Typing(birth));
                 }
                 std::process::exit(1);
             }
@@ -695,8 +688,10 @@ pub fn run() -> io::Result<()> {
                 // leaving the reservation for inspection instead of retrying.
                 finished = true;
                 started.send(()).map_err(io::Error::other)?;
-                let live = Seat::start(spec.clone(), birth, *keep, &gate.dir)?;
-                let output = output.take().ok_or_else(|| io::Error::other("no output"))?;
+                let (output, typing) = channels
+                    .take()
+                    .ok_or_else(|| io::Error::other("no channels"))?;
+                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
                 seat = Some(live);
                 finished = false;
@@ -723,6 +718,7 @@ pub fn run() -> io::Result<()> {
     {
         transport::cleanup(endpoint);
         transport::cleanup(Endpoint::Output(birth));
+        transport::cleanup(Endpoint::Typing(birth));
     }
     Ok(())
 }

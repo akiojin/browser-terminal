@@ -21,10 +21,7 @@ enum State {
 }
 
 /// Byte-level scanner mirroring TermCore's parser states (`src/ui.html`).
-#[cfg_attr(
-    any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")),
-    derive(Clone)
-)]
+#[derive(Clone)]
 struct Scanner {
     state: State,
     /// Inside the alternate screen.
@@ -267,7 +264,6 @@ impl Scanner {
 // A bounded queue can evict the start of a character or escape.
 // Follow its head with the same parser as scrollback. Reaching Ground
 // establishes framing only, never the terminal's modes or input safety.
-#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub(crate) mod cut {
     use super::{Scanner, State};
     use crate::image::STRING_MAX;

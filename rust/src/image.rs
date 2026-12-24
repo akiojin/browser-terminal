@@ -62,6 +62,14 @@ pub struct Image {
     pub bytes: Arc<Vec<u8>>,
 }
 
+impl Image {
+    /// One that was lifted out elsewhere, from its bytes.
+    pub fn read(id: u64, bytes: Vec<u8>) -> Option<Image> {
+        let (kind, width, height) = measure(&bytes)?;
+        Some(Image { id, kind, width, height, bytes: Arc::new(bytes) })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum State {
     /// Outside: this many bytes of the opening have been seen.
@@ -101,7 +109,6 @@ pub struct Images {
 impl Images {
     /// Restarting a decoder here cannot reinterpret a partial OSC as
     /// text. This says nothing about terminal or UTF-8 decoder state.
-    #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
     pub(crate) fn boundary(&self) -> Option<u64> {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
     }

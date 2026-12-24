@@ -30,6 +30,7 @@ use crate::osc7::Osc7Tracker;
 use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
+use crate::supervisor::replay::{Loss, Point};
 use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
@@ -115,6 +116,9 @@ pub struct StoreTarget {
     /// Whether histories are kept whole, as the last save found the
     /// disk ([`split::Valve`]).
     valve: Arc<split::Valve>,
+    /// PTYs to let go with the next save that is written: the disk
+    /// thread's.
+    over: Arc<Mutex<Vec<split::Link>>>,
 }
 
 impl StoreTarget {
@@ -128,7 +132,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve, over: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -147,8 +151,22 @@ impl StoreTarget {
         });
     }
 
-    fn write(writer: &Mutex<split::Writer>, snapshot: &Snapshot) -> std::io::Result<()> {
-        let (saved, write_ms) = stages::timed(|| writer.lock().unwrap().save(snapshot));
+    fn write(&self, snapshot: &mut Snapshot) -> std::io::Result<()> {
+        self.over.lock().unwrap().append(&mut snapshot.over);
+        let (saved, write_ms) = stages::timed(|| {
+            let mut writer = self.writer.lock().unwrap();
+            if snapshot.kept.is_empty() {
+                writer.save(snapshot)
+            } else {
+                Self::write_kept(&self.path, &mut writer, snapshot)
+            }
+        });
+        // (After a save that failed they stay, for the next one.)
+        if saved.is_ok() {
+            for over in self.over.lock().unwrap().drain(..) {
+                over.0.release();
+            }
+        }
         let saved = saved?;
         if let Some(write_ms) = write_ms {
             stages::line(
@@ -169,6 +187,29 @@ impl StoreTarget {
         Ok(())
     }
 
+    /// The save of tabs whose PTYs a holder keeps: their places go with it,
+    /// and only what is on disk with its place is given up by the holder
+    /// (BT-003 FR-87).
+    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &mut Snapshot) -> std::io::Result<split::Saved> {
+        let (links, places): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.kept).into_iter().map(|k| (k.link.0, k.place)).unzip();
+        // (One data directory has one place for them.)
+        let records = links[0].records();
+        if let Err(e) = split::recovery::create_records(&records) {
+            // The histories do not wait for it. Without a record the holders
+            // are told nothing, and go on keeping what they have.
+            eprintln!("session persistence: no place for the recovery records: {e}");
+            return writer.save(snapshot);
+        }
+        let kept = writer.save_retained(snapshot, path, &records, &places);
+        for ((link, place), done) in links.iter().zip(&places).zip(kept.seats) {
+            match done {
+                Ok(receipt) => link.saved(receipt.raw, receipt.out),
+                Err(e) => eprintln!("session persistence: the place of {} was not saved: {e}", place.seat.id),
+            }
+        }
+        kept.saved
+    }
+
     /// Hand a snapshot to the disk thread. One that is still waiting is
     /// older: what it brought goes into this one.
     fn save(&self, mut snapshot: Snapshot) {
@@ -183,10 +224,10 @@ impl StoreTarget {
             }
             *pending = Some(snapshot);
         }
-        let (pending, writer) = (self.pending.clone(), self.writer.clone());
+        let target = self.clone();
         self.disk.run(move || {
-            let Some(snapshot) = pending.lock().unwrap().take() else { return };
-            if let Err(e) = Self::write(&writer, &snapshot) {
+            let Some(mut snapshot) = target.pending.lock().unwrap().take() else { return };
+            if let Err(e) = target.write(&mut snapshot) {
                 eprintln!("session persistence: save failed: {e}");
             }
         });
@@ -203,16 +244,16 @@ impl StoreTarget {
                 self.resync.fetch_add(1, Ordering::AcqRel);
             }
         }
-        let (writer, resync) = (self.writer.clone(), self.resync.clone());
-        let before = resync.load(Ordering::Acquire);
+        let target = self.clone();
+        let before = self.resync.load(Ordering::Acquire);
         self.disk.run(move || {
-            let saved = Self::write(&writer, &snapshot);
+            let saved = target.write(&mut snapshot);
             if let Err(e) = &saved {
                 eprintln!("session persistence: the final save failed: {e}");
             }
             // (A history that did not fit what is on disk was not
             // written: that is not a save of what was confirmed.)
-            done(saved.is_ok() && resync.load(Ordering::Acquire) == before);
+            done(saved.is_ok() && target.resync.load(Ordering::Acquire) == before);
         });
     }
 }
@@ -613,6 +654,9 @@ pub enum Command {
     Whole { session: String, reply: oneshot::Sender<Option<WholeView>> },
     RestartSaved { generation: uuid::Uuid, saved: bool },
     PtyOutput { id: String, generation: uuid::Uuid, data: Waiting },
+    /// Output that a holder keeps until it was saved, where it ends, and
+    /// what was lost in front of it.
+    KeptOutput { id: String, generation: uuid::Uuid, data: Waiting, end: Box<Point>, loss: Option<Loss> },
     PtyExited { id: String, generation: uuid::Uuid },
     /// A client's connection broke and its place is kept, or it is back.
     Viewing { session: String, client: u64, viewing: bool },
@@ -661,6 +705,8 @@ struct Session {
     created_at: String,
     alive: bool,
     pty: Option<PtyWorker>,
+    /// Its PTY is kept by a holder.
+    kept: Option<KeptSeat>,
     cwd: String,
     osc7: Osc7Tracker,
     /// The title the program gave its terminal (BT-003 FR-72), read out
@@ -745,6 +791,14 @@ struct Session {
     sizes: Vec<(u64, (u16, u16))>,
 }
 
+/// What a tab knows of the holder that keeps its PTY.
+struct KeptSeat {
+    link: split::Link,
+    /// Where the output of this PTY begins in the tab's stream, and the end
+    /// of what the tab has of it. `None`: nothing came yet.
+    place: Option<(u64, Point)>,
+}
+
 /// How many changes of a session's size are remembered in memory.
 const SIZES_KEPT: usize = 1024;
 
@@ -768,6 +822,39 @@ impl Session {
         }
         self.sizes.push((at, (cols, rows)));
         self.scrollback.mark_size(cols, rows);
+    }
+
+    /// Its shell was started. (What the tab holds up to now is not this
+    /// one's: it begins with the first output.)
+    fn started(&mut self, worker: PtyWorker) {
+        self.kept = worker.retained().map(|link| KeptSeat { link: split::Link(link.clone()), place: None });
+        self.pty = Some(worker);
+    }
+
+    /// The end of its output in the save that is being made, if a holder
+    /// keeps it.
+    fn kept_save(&self) -> Option<split::KeptSave> {
+        let kept = self.kept.as_ref()?;
+        let (start, point) = kept.place.as_ref()?;
+        let who = kept.link.0.identity();
+        Some(split::KeptSave {
+            link: kept.link.clone(),
+            place: split::recovery::Retained {
+                seat: split::recovery::Seat {
+                    area: who.area,
+                    boot: who.boot,
+                    holder: who.holder,
+                    id: self.id.clone(),
+                    birth: who.birth.into_bytes(),
+                    assignment: self.binding.assignment.clone(),
+                    launch_revision: self.binding.launch_revision.clone(),
+                    lock_revision: self.lock.as_ref().map(|lock| lock.info.revision.clone()),
+                    history_start: *start,
+                },
+                point: point.clone(),
+                started: true,
+            },
+        })
     }
 
     fn input_activity(&mut self) {
@@ -1034,6 +1121,9 @@ pub struct Core {
     /// saved: a save before the restore would replace the stored sessions
     /// with whatever exists so far (BT-003 FR-20).
     restore_executed: bool,
+    /// PTYs that a holder keeps, of tabs that are gone: the next save takes
+    /// them along.
+    over: Vec<split::Link>,
     /// When the delayed save is due, while one is pending.
     persist_due: Option<Instant>,
     /// The store was unusable and could not be preserved: nothing is
@@ -1088,6 +1178,7 @@ impl Core {
             next_client: 0,
             id_source: Box::new(random_session_id),
             restore_executed: false,
+            over: Vec::new(),
             persist_due: None,
             saves_blocked: false,
             #[cfg(test)]
@@ -1255,7 +1346,7 @@ impl Core {
                 Ok(worker) => {
                     session.generation = generation;
                     session.apply_launch(launch.as_ref());
-                    session.pty = Some(worker);
+                    session.started(worker);
                     session.alive = true;
                     // What follows is a new shell's output: say so, in the
                     // history and to the pages that are attached.
@@ -1378,6 +1469,8 @@ impl Core {
             }
         }
         let open: Vec<OpenSave> = self.sessions.iter_mut().map(Session::save).collect();
+        let kept = self.sessions.iter().filter_map(Session::kept_save).collect();
+        let over = std::mem::take(&mut self.over);
         // (Output that waited for a save longer than memory can hold.)
         let lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
         for (name, lost) in lost {
@@ -1388,7 +1481,7 @@ impl Core {
             }
         }
         self.tidy_groups();
-        Snapshot { groups: self.groups.clone(), open, past: self.past.clone() }
+        Snapshot { groups: self.groups.clone(), open, past: self.past.clone(), kept, over }
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -1496,7 +1589,8 @@ impl Core {
             rows: INITIAL_ROWS,
         };
         let events = self.events.clone();
-        let id = id.to_string();
+        let seat = id.to_string();
+        let id = seat.clone();
         let waiting = OutputWaiting::default();
         let sink = Box::new(move |event: PtyEvent| {
             let cmd = match event {
@@ -1505,11 +1599,17 @@ impl Core {
                     waiting.pause_for_room(OUTPUT_WAITING_BYTES, OUTPUT_WAITING_PAUSE);
                     Command::PtyOutput { id: id.clone(), generation, data: waiting.hold(data) }
                 }
+                PtyEvent::Kept(chunk) => {
+                    // (On a thread of this process: the holder waits with it.)
+                    waiting.pause_for_room(OUTPUT_WAITING_BYTES, OUTPUT_WAITING_PAUSE);
+                    let chunk = *chunk;
+                    Command::KeptOutput { id: id.clone(), generation, data: waiting.hold(chunk.bytes), end: Box::new(chunk.after), loss: chunk.loss }
+                }
                 PtyEvent::Exited => Command::PtyExited { id: id.clone(), generation },
             };
             let _ = events.send(cmd);
         });
-        Ok(PtyWorker::start(self.backend.spawn(&spec, sink)?))
+        Ok(PtyWorker::start(self.backend.spawn_seat(&seat, generation, &spec, sink)?))
     }
 
     /// Create a session (`createSession` in `src/server.js`). Returns its
@@ -1643,7 +1743,8 @@ impl Core {
             lock: new.lock,
             created_at: new.created_at.unwrap_or_else(now_rfc3339),
             alive: pty.is_some(),
-            pty,
+            pty: None,
+            kept: None,
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
             title: String::new(),
@@ -1680,7 +1781,8 @@ impl Core {
             sizes: Vec::new(),
         };
         session.scrollback.keep_unsaved(self.cfg.store.is_some());
-        if session.pty.is_some() {
+        if let Some(worker) = pty {
+            session.started(worker);
             // (The shell that was just started draws for this size.)
             session.sized(INITIAL_COLS, INITIAL_ROWS);
         }
@@ -2030,7 +2132,7 @@ impl Core {
         }
     }
 
-    fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>) {
+    fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>, kept: Option<(Point, Option<Loss>)>) {
         // Ignore console teardown (including OSC 7) once we have committed to stopping.
         if self.restart.as_ref().is_some_and(|r| r.stopping(generation)) { return; }
         let cap = self.cfg.scrollback_cap;
@@ -2045,7 +2147,26 @@ impl Core {
         }
         // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.
-        let data = session.images.lift(&data);
+        // (A holder has done so already.)
+        let mut lost = 0;
+        let data = match kept {
+            None => session.images.lift(&data),
+            Some((end, loss)) => {
+                let from = (session.scrollback.base() + session.scrollback.len()) as u64;
+                if let Some(kept) = &mut session.kept {
+                    let start = kept.place.take().map_or(from, |(start, _)| start);
+                    kept.place = Some((start, end));
+                }
+                lost = loss.map_or(0, |loss| loss.resume - loss.from);
+                data
+            }
+        };
+        if lost > 0 {
+            session.broadcast(&Outbound::Text(format!(r#"{{"type":"history_lost","bytes":{lost}}}"#)));
+            let name = session.name.clone();
+            self.audit(&name, "server", &format!("history: {lost} bytes of output are lost (more than could be kept while nobody took them)"));
+        }
+        let Some(session) = self.session_mut(id) else { return };
         if data.is_empty() {
             return; // (all of it is an image that has not ended yet)
         }
@@ -2102,6 +2223,7 @@ impl Core {
             return;
         }
         session.alive = false;
+        let kept = session.kept.take();
         // The stream has ended: release the worker (and its thread) now
         // instead of holding it until the session is deleted.
         session.pty = None;
@@ -2109,23 +2231,38 @@ impl Core {
         // ended by it: its tab stays a tab, whoever was first.
         if session.stopped_by_product || !self.guard.accepts_work() {
             session.stopped_by_product = true;
+            self.release(kept);
             // Still an open tab; saved as one that gets a shell again.
             self.persist_now();
             self.handover_shells_ended();
             return;
         }
         self.guard.process_exited();
+        self.release(kept);
         let session = &mut self.sessions[index];
         session.scrollback.append(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
         self.close_tab(index, ClosedBy::Exit);
     }
 
+    /// Nothing more is wanted of a PTY that a holder keeps, once what the tab
+    /// has of it is on disk: the holder and what it left go then.
+    fn release(&mut self, kept: Option<KeptSeat>) {
+        let Some(kept) = kept else { return };
+        // (Without a save to come there is nothing to wait for.)
+        if self.cfg.store.is_some() && self.restore_executed && !self.saves_blocked && self.guard.accepts_work() {
+            self.over.push(kept.link);
+        } else {
+            kept.link.0.release();
+        }
+    }
+
     // Update membership before a save or an early return (including a
     // discarded untouched tab). Other pages refresh through tabs_moved.
     fn remove_tab(&mut self, index: usize) -> Session {
         let mut layout = self.layout();
-        let session = self.sessions.remove(index);
+        let mut session = self.sessions.remove(index);
+        self.release(session.kept.take());
         self.guard.session_destroyed();
         let count = layout.groups.len();
         layout.without(&session.id);
@@ -2582,6 +2719,11 @@ impl Core {
                 shells.push(pty);
             }
         }
+        // (A holder may go only when the save that names its place is over:
+        // that would otherwise write a place that nobody has any more.)
+        if let Some(target) = self.cfg.store.as_ref().filter(|_| shells.iter().any(|pty| pty.retained().is_some())) {
+            target.disk.flush();
+        }
         // Every shell has been told to go; now wait until each IS gone.
         // The process exits right after this, and where a kill is a
         // request with a forced end after a grace period (POSIX) nothing
@@ -2590,6 +2732,7 @@ impl Core {
         for pty in &shells {
             pty.end();
         }
+        self.backend.settle();
     }
 
     fn list(&mut self) -> Vec<SessionInfo> {
@@ -3062,8 +3205,18 @@ impl Core {
                 let _ = reply.send(self.create_in(name, subtitle, profile, cwd_of, group));
             }
             Command::Image { session, image, reply } => {
-                let found = self.sessions.iter().find(|s| s.id == session).and_then(|s| s.images.get(image)).cloned();
-                let _ = reply.send(found);
+                let Some(session) = self.sessions.iter().find(|s| s.id == session) else {
+                    let _ = reply.send(None);
+                    return true;
+                };
+                match (session.images.get(image).cloned(), &session.kept) {
+                    // (The holder has it: a request that may take its time.)
+                    (None, Some(kept)) => {
+                        let link = kept.link.clone();
+                        std::thread::spawn(move || reply.send(link.0.image(image)));
+                    }
+                    (found, _) => drop(reply.send(found)),
+                }
             }
             Command::Profiles { reply } => {
                 let _ = reply.send(self.profile_names());
@@ -3096,7 +3249,10 @@ impl Core {
             }
             Command::RestartSaved { generation, saved } => self.restart_saved(generation, saved),
             Command::PtyOutput { id, generation, data } => {
-                self.pty_output(&id, generation, data.take());
+                self.pty_output(&id, generation, data.take(), None);
+            }
+            Command::KeptOutput { id, generation, data, end, loss } => {
+                self.pty_output(&id, generation, data.take(), Some((*end, loss)));
             }
             Command::PtyExited { id, generation } => {
                 if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
@@ -3375,9 +3531,12 @@ mod tests {
         os_cwd: Arc<Mutex<Option<PathBuf>>>,
         /// How often the operating system was asked.
         os_cwd_reads: Arc<Mutex<usize>>,
+        /// The data directory, when holders keep the PTYs.
+        kept_in: Mutex<Option<PathBuf>>,
+        holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
     }
 
-    struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>);
+    struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>, Option<Arc<kept_tests::Holder>>);
 
     impl Pty for FakePty {
         fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -3405,16 +3564,31 @@ mod tests {
         fn pid(&self) -> u32 {
             4242
         }
+        fn end_handle(&self) -> crate::pty::EndHandle {
+            let holder = self.3.clone();
+            Arc::new(move || if let Some(holder) = &holder { holder.told("end") })
+        }
+        fn retained(&self) -> Option<Arc<dyn crate::pty::Retained>> {
+            Some(self.3.clone()?)
+        }
     }
 
     impl PtyBackend for FakeBackend {
+        fn spawn_seat(&self, id: &str, birth: uuid::Uuid, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
+            let Some(area) = self.kept_in.lock().unwrap().clone() else { return self.spawn(spec, sink) };
+            self.spawn(spec, sink)?;
+            let holder = Arc::new(kept_tests::Holder::new(&area, id, birth));
+            self.holders.lock().unwrap().push(holder.clone());
+            let ops = self.spawns.lock().unwrap().last().unwrap().ops.clone();
+            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), Some(holder))))
+        }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {
                 return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "File not found"));
             }
             let ops = Arc::new(Mutex::new(Vec::new()));
             self.spawns.lock().unwrap().push(FakeSpawn { spec: spec.clone(), sink, ops: ops.clone() });
-            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone())))
+            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), None)))
         }
     }
 
@@ -3439,6 +3613,7 @@ mod tests {
     }
 
     mod restart_tests { include!("coordinator/restart_tests.rs"); }
+    mod kept_tests { include!("coordinator/kept_tests.rs"); }
 
     fn rig_with_cap(cap: usize) -> Rig {
         rig_with(cap, None, None)

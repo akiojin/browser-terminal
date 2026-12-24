@@ -172,7 +172,7 @@ impl Core {
         session.generation = generation;
         session.apply_launch(launch.as_ref());
         session.cwd = cwd.to_string_lossy().into_owned();
-        session.pty = Some(worker);
+        session.started(worker);
         session.alive = true;
         session.away.clear();
         session.osc7 = Osc7Tracker::default();

@@ -192,6 +192,13 @@ impl Evidence {
     }
 }
 
+/// The directory of the records, for the writer that is about to save the
+/// first. Its owner's alone, like what is in it.
+pub fn create_records(records: &Path) -> io::Result<()> {
+    super::create_private_dir(records)?;
+    check(fs::symlink_metadata(records)?.is_dir())
+}
+
 fn record_path(records: &Path, birth: Birth) -> PathBuf {
     records.join(format!("{}.json", uuid::Uuid::from_bytes(birth)))
 }
@@ -362,6 +369,7 @@ impl History {
 }
 
 /// A seat of a save whose PTY a holder keeps.
+#[derive(Debug)]
 pub struct Retained {
     /// As it is now: also the lock and the launch that the snapshot has.
     pub seat: Seat,

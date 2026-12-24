@@ -548,6 +548,16 @@ fn no_program_starts_when_the_place_of_its_output_is_taken() {
     assert!(out.status.success(), "{error}");
 }
 
+/// Issue #382. Only a figure: a busy machine is no failure.
+#[test]
+fn what_a_kept_terminal_costs_is_measured() {
+    let area = Area::new();
+    let out = area.invoke(Slot::A, "a1000001", "speed", "");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    println!("{}", String::from_utf8_lossy(&out.stdout));
+}
+
 /// #358. A peer that connects and says nothing.
 #[test]
 fn a_silent_peer_does_not_keep_the_writer_out() {

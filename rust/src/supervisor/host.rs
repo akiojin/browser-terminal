@@ -1,0 +1,364 @@
+//! The terminals of a host whose PTYs a holder keeps (BT-001 FR-14): the
+//! holder's controller as the [`PtyBackend`] that the coordinator knows.
+//! Per seat one thread follows the output, and one makes the requests that
+//! may take long, so that a seat that does not answer keeps nobody else
+//! waiting. What is typed goes over the seat's own connection (`Typing`), on
+//! the thread that every PTY has for it.
+use super::holder::{Controller, Typing};
+use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
+use crate::image::Image;
+use crate::pty::{
+    CwdReader, EndHandle, EventSink, Identity, KillHandle, Pty, PtyBackend, PtyEvent, Retained,
+    SpawnSpec, NOT_INHERITED,
+};
+use crate::update::process::ProcessId;
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Between two attempts at a request that failed.
+const AGAIN: Duration = Duration::from_millis(500);
+/// How long a host that ends waits for its seats to be gone.
+const SETTLE: Duration = Duration::from_secs(15);
+
+struct Host {
+    writer: Arc<Writer>,
+    records: PathBuf,
+    area: [u8; 16],
+    boot: [u8; 16],
+}
+impl Host {
+    fn controller(&self) -> io::Result<Controller<'_>> {
+        Controller::new(&self.writer)
+    }
+}
+
+pub struct Backend {
+    writer: Arc<Writer>,
+    /// A trial has the data directory only once it is confirmed.
+    host: OnceLock<Arc<Host>>,
+    keep: Keep,
+    seats: Mutex<HashMap<String, Arc<Seat>>>,
+}
+
+enum Op {
+    Saved(u64, u64),
+    End,
+    /// Answers when the seat is gone, or cannot be confirmed to be.
+    Release(Option<mpsc::Sender<bool>>),
+}
+
+struct Seat {
+    host: Arc<Host>,
+    id: String,
+    birth: Uuid,
+    holder: ProcessId,
+    shell: ProcessId,
+    ops: mpsc::Sender<Op>,
+}
+
+impl Backend {
+    pub fn new(writer: Arc<Writer>, keep: Keep) -> Self {
+        Self {
+            writer,
+            host: OnceLock::new(),
+            keep,
+            seats: Mutex::default(),
+        }
+    }
+
+    /// Fails where a seat could not be told apart after a restart: then
+    /// nothing may be kept.
+    fn host(&self) -> io::Result<&Arc<Host>> {
+        if let Some(host) = self.host.get() {
+            return Ok(host);
+        }
+        let area = self
+            .writer
+            .area()
+            .ok_or_else(|| io::Error::other("writer required"))?;
+        let host = Host {
+            records: area.join(STATE).join(RECORDS),
+            area: identity::area(area),
+            boot: identity::boot()?,
+            writer: self.writer.clone(),
+        };
+        Ok(self.host.get_or_init(|| Arc::new(host)))
+    }
+}
+
+/// As a shell of this process would have it: a holder has only the few
+/// variables that it needs itself.
+fn with_environment(spec: &SpawnSpec) -> SpawnSpec {
+    let mut spec = spec.clone();
+    let own = std::env::vars_os().filter_map(|(name, value)| {
+        let (name, value) = (name.into_string().ok()?, value.into_string().ok()?);
+        (!NOT_INHERITED.contains(&name.as_str())).then_some((name, value))
+    });
+    spec.env = own.chain(std::mem::take(&mut spec.env)).collect();
+    spec
+}
+
+impl PtyBackend for Backend {
+    fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+        let _ = (spec, sink);
+        Err(io::Error::other("a kept terminal needs a seat"))
+    }
+
+    fn spawn_seat(
+        &self,
+        id: &str,
+        birth: Uuid,
+        spec: &SpawnSpec,
+        sink: EventSink,
+    ) -> io::Result<Box<dyn Pty>> {
+        // A shell that is started again in its tab: the one before is over.
+        let before = self.seats.lock().unwrap().remove(id);
+        if before.is_some_and(|seat| !seat.gone()) {
+            return Err(io::Error::other("the terminal before it is not gone yet"));
+        }
+        let host = self.host()?;
+        let controller = host.controller()?;
+        let status = controller.start(id, birth, with_environment(spec), self.keep)?;
+        let (ops, rx) = mpsc::channel();
+        let seat = Arc::new(Seat {
+            host: host.clone(),
+            id: id.to_owned(),
+            birth,
+            holder: status.holder,
+            shell: status.shell,
+            ops,
+        });
+        let served = (|| {
+            let controlled = seat.clone();
+            thread::Builder::new()
+                .name(format!("seat-{id}"))
+                .spawn(move || controlled.serve(&rx))?;
+            let typing = controller.typing(id)?;
+            let followed = seat.clone();
+            thread::Builder::new()
+                .name(format!("seat-output-{id}"))
+                .spawn(move || followed.follow(&sink))?;
+            Ok(typing)
+        })();
+        match served {
+            Ok(typing) => {
+                self.seats
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), seat.clone());
+                Ok(Box::new(Kept {
+                    seat,
+                    typing: Some(typing),
+                }))
+            }
+            Err(e) => {
+                // Nobody has seen anything of it.
+                seat.gone();
+                Err(e)
+            }
+        }
+    }
+
+    fn settle(&self) {
+        let seats = std::mem::take(&mut *self.seats.lock().unwrap());
+        let waiting: Vec<_> = seats
+            .values()
+            .filter_map(|seat| {
+                let (tx, rx) = mpsc::channel();
+                seat.ops.send(Op::Release(Some(tx))).ok()?;
+                Some((&seat.id, rx))
+            })
+            .collect();
+        let until = std::time::Instant::now() + SETTLE;
+        for (id, gone) in waiting {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if gone.recv_timeout(left) != Ok(true) {
+                eprintln!("terminal {id}: its end could not be confirmed");
+            }
+        }
+    }
+}
+
+impl Seat {
+    fn gone(&self) -> bool {
+        let (tx, rx) = mpsc::channel();
+        // (The thread that answers has ended: it was released before.)
+        self.ops.send(Op::Release(Some(tx))).is_err() || rx.recv() == Ok(true)
+    }
+
+    fn serve(&self, ops: &mpsc::Receiver<Op>) {
+        // The last place that was saved, until the holder has been told.
+        let mut saved = None;
+        loop {
+            let op = match saved {
+                None => ops.recv().ok(),
+                Some(_) => match ops.recv_timeout(AGAIN) {
+                    Ok(op) => Some(op),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+            };
+            match op {
+                None if saved.is_none() => return,
+                None => {}
+                Some(Op::Saved(raw, out)) => saved = Some((raw, out)),
+                Some(Op::End) => {
+                    let _ = self.host.controller().and_then(|c| c.end(&self.id));
+                    continue;
+                }
+                Some(Op::Release(answer)) => {
+                    let gone = self.release();
+                    if let Some(answer) = answer {
+                        let _ = answer.send(gone);
+                    }
+                    if gone {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if let Some((raw, out)) = saved {
+                // (An answer of `false` is one too: it is behind already.)
+                let told = self
+                    .host
+                    .controller()
+                    .and_then(|c| c.saved(&self.id, raw, out));
+                if told.is_ok() || !self.holder.is_running() {
+                    saved = None;
+                }
+            }
+        }
+    }
+
+    fn release(&self) -> bool {
+        let stopped = self
+            .host
+            .controller()
+            .and_then(|c| c.stop(&self.id, &self.birth.to_string()));
+        if let Err(e) = &stopped {
+            eprintln!("terminal {}: {e}", self.id);
+            return false;
+        }
+        let records = &self.host.records;
+        let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
+        // (Both only if they are empty.)
+        let _ = std::fs::remove_dir(records);
+        let _ = std::fs::remove_dir(records.parent().unwrap());
+        true
+    }
+
+    fn follow(&self, sink: &EventSink) {
+        let mut place: Option<Point> = None;
+        loop {
+            let ended = (|| -> io::Result<bool> {
+                let controller = self.host.controller()?;
+                let mut stream = controller
+                    .follow(&self.id, place.clone())?
+                    .ok_or_else(|| io::Error::other("the place is not known"))?;
+                loop {
+                    let message = stream.next()?;
+                    if let Some(chunk) = message.chunk {
+                        place = Some(chunk.after.clone());
+                        sink(PtyEvent::Kept(Box::new(chunk)));
+                    }
+                    if message.over {
+                        return Ok(true);
+                    }
+                }
+            })();
+            // An error: the holder was not answered in time, or it is on its
+            // way to another host. Its end is the end of the terminal.
+            if matches!(ended, Ok(true)) || !self.holder.is_running() {
+                sink(PtyEvent::Exited);
+                return;
+            }
+            thread::sleep(AGAIN);
+        }
+    }
+}
+
+impl Retained for Seat {
+    fn identity(&self) -> Identity {
+        Identity {
+            area: self.host.area,
+            boot: self.host.boot,
+            holder: self.holder,
+            birth: self.birth,
+        }
+    }
+    fn records(&self) -> PathBuf {
+        self.host.records.clone()
+    }
+    fn saved(&self, raw: u64, out: u64) {
+        let _ = self.ops.send(Op::Saved(raw, out));
+    }
+    fn image(&self, id: u64) -> Option<Image> {
+        let bytes = self.host.controller().ok()?.image(&self.id, id).ok()??;
+        Image::read(id, bytes)
+    }
+    fn release(&self) {
+        let _ = self.ops.send(Op::Release(None));
+    }
+}
+
+struct Kept {
+    seat: Arc<Seat>,
+    typing: Option<Typing>,
+}
+impl Kept {
+    /// A connection that failed is not used again: what was sent on it may
+    /// have arrived. The next key gets a new one.
+    fn typing(&mut self, act: impl FnOnce(&mut Typing) -> io::Result<()>) -> io::Result<()> {
+        let mut typing = match self.typing.take() {
+            Some(typing) => typing,
+            None => self.seat.host.controller()?.typing(&self.seat.id)?,
+        };
+        act(&mut typing)?;
+        self.typing = Some(typing);
+        Ok(())
+    }
+}
+impl Pty for Kept {
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.typing(|typing| typing.write(data))
+    }
+    fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        self.typing(|typing| typing.resize(cols, rows))
+    }
+    fn kill(&mut self) {
+        (self.kill_handle())();
+    }
+    fn kill_handle(&self) -> KillHandle {
+        let ops = self.seat.ops.clone();
+        Arc::new(move || drop(ops.send(Op::End)))
+    }
+    fn end_handle(&self) -> EndHandle {
+        let seat = self.seat.clone();
+        Arc::new(move || {
+            seat.gone();
+        })
+    }
+    fn cwd_reader(&self) -> Option<CwdReader> {
+        #[cfg(unix)]
+        {
+            let shell = self.seat.shell;
+            Some(Arc::new(move || {
+                let cwd = crate::pty::unix::process_cwd(shell.pid as libc::pid_t);
+                cwd.filter(|_| shell.is_running())
+            }))
+        }
+        #[cfg(not(unix))]
+        None
+    }
+    fn pid(&self) -> u32 {
+        self.seat.shell.pid
+    }
+    fn retained(&self) -> Option<Arc<dyn Retained>> {
+        Some(self.seat.clone())
+    }
+}

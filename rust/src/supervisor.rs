@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const STATE: &str = "pty-supervisor";
+/// In it, beside the seats: the recovery records (BT-003 FR-87).
+pub const RECORDS: &str = "records";
 const LOCK: &str = "bt-writer.lock";
 const OWNER: &str = "bt-writer.json";
 
@@ -86,10 +88,15 @@ impl RestoreHold {
 pub struct Writer {
     held: OnceLock<(PathBuf, File)>,
     #[cfg(any(windows, target_os = "macos"))]
-    ownership: std::sync::Mutex<holder::Ownership>,
+    ownership: std::sync::RwLock<holder::Ownership>,
 }
 
 impl Writer {
+    /// The data directory, once this process has it.
+    pub fn area(&self) -> Option<&Path> {
+        self.held.get().map(|(dir, _)| dir.as_path())
+    }
+
     /// `dir` is the resolved store directory, independent of the configured
     /// port, config file name, executable and install's host/trial locks.
     /// Lock failure refuses startup. After success the caller must check
@@ -176,14 +183,15 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // BT-003 FR-87..89. The output that a holder keeps for the next host, and
 // the positions both sides prove to each other. Nothing here gives the
 // product a seat before the rollout gates have been met.
-#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod replay;
-#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod output;
 
 // No ordinary startup or restore path calls the holder controller.
 #[cfg(any(windows, target_os = "macos"))]
 pub mod holder;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod host;
+pub mod identity;
 
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/save_probe.rs"]

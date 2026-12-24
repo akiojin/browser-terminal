@@ -12,6 +12,10 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
+use crate::image::Image;
+use crate::supervisor::output::Chunk;
+use crate::update::process::ProcessId;
+
 #[cfg(windows)]
 pub mod conpty;
 #[cfg(unix)]
@@ -50,6 +54,9 @@ impl std::fmt::Debug for SpawnSpec {
 pub enum PtyEvent {
     /// Bytes read from the terminal, in stream order.
     Output(Vec<u8>),
+    /// The same from a PTY that another process keeps ([`Retained`]): its
+    /// images are lifted out already, and it says where it ends.
+    Kept(Box<Chunk>),
     /// The program ended and the stream reached EOF. Sent exactly once,
     /// after every `Output` — including the tail that only arrives once the
     /// pseudo console is closed (spike S5).
@@ -87,6 +94,36 @@ pub trait Pty: Send {
         None
     }
     fn pid(&self) -> u32;
+    /// The PTY is in another process, and outlives this one.
+    fn retained(&self) -> Option<Arc<dyn Retained>> {
+        None
+    }
+}
+
+/// Which PTY it is, for a host that comes later (BT-003 FR-87).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// The data directory, and the start of the computer.
+    pub area: [u8; 16],
+    pub boot: [u8; 16],
+    pub holder: ProcessId,
+    pub birth: uuid::Uuid,
+}
+
+/// A PTY that a process of its own keeps (BT-001 FR-14). It keeps the output
+/// too, until it is told that it was saved.
+pub trait Retained: Send + Sync {
+    fn identity(&self) -> Identity;
+    /// The directory of the recovery records.
+    fn records(&self) -> PathBuf;
+    /// The history, the index and the record are on disk up to there. Does
+    /// not block.
+    fn saved(&self, raw: u64, out: u64);
+    /// An image its output refers to. Blocks.
+    fn image(&self, id: u64) -> Option<Image>;
+    /// The program has ended or is to end, and what it wrote is saved or
+    /// nobody wants it: the PTY and whatever it left go. Does not block.
+    fn release(&self);
 }
 
 pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
@@ -100,6 +137,15 @@ pub type CwdReader = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
 pub trait PtyBackend: Send + Sync {
     fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>>;
+    /// [`PtyBackend::spawn`] for the tab `id`. `birth` names this start of its
+    /// shell and no other.
+    fn spawn_seat(&self, id: &str, birth: uuid::Uuid, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+        let _ = (id, birth);
+        self.spawn(spec, sink)
+    }
+    /// For a server about to exit that leaves no program behind: returns when
+    /// what was released is gone, or cannot be confirmed to be.
+    fn settle(&self) {}
 }
 
 /// The backend for this platform.
@@ -149,6 +195,7 @@ pub struct PtyWorker {
     end: EndHandle,
     cwd: Option<CwdReader>,
     pid: u32,
+    retained: Option<Arc<dyn Retained>>,
 }
 
 impl PtyWorker {
@@ -157,6 +204,7 @@ impl PtyWorker {
         let kill = pty.kill_handle();
         let end = pty.end_handle();
         let cwd = pty.cwd_reader();
+        let retained = pty.retained();
         let (tx, rx) = mpsc::channel::<PtyOp>();
         std::thread::Builder::new()
             .name(format!("pty-worker-{pid}"))
@@ -173,7 +221,7 @@ impl PtyWorker {
                 }
             })
             .expect("spawn pty worker thread");
-        PtyWorker { tx, kill, end, cwd, pid }
+        PtyWorker { tx, kill, end, cwd, pid, retained }
     }
 
     /// The shell's working directory as the operating system has it now;
@@ -202,6 +250,10 @@ impl PtyWorker {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn retained(&self) -> Option<&Arc<dyn Retained>> {
+        self.retained.as_ref()
     }
 }
 

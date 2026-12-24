@@ -505,7 +505,7 @@ mod tests {
             let stop = |id: &str| {
                 let writer = Writer::default();
                 writer.acquire(&root).unwrap();
-                let epoch = writer.ownership.lock().unwrap().current().unwrap();
+                let epoch = writer.ownership.write().unwrap().current().unwrap();
                 Controller {
                     epoch,
                     writer: &writer,
