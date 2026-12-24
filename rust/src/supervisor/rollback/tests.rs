@@ -17,7 +17,7 @@ const LONG: Duration = Duration::from_secs(15);
 type Processes = Arc<Mutex<HashMap<Uuid, Child>>>;
 /// The end of a made-up holder: it says its word, and exits.
 fn end(area: &Path, holders: &Processes, target: &Target) {
-    let said = Reclaim { reason: Reason::Saved, outcome: Outcome::Reclaimed, unsaved_bytes: 0 };
+    let said = Reclaim { reason: Reason::Saved, outcome: Outcome::Reclaimed, unsaved_bytes: 0, others: None };
     shutdown::reclaimed_by(target.holder, area, target.birth, &said).unwrap();
     kill(holders, target);
 }
@@ -420,7 +420,7 @@ fn a_seat_that_one_request_takes_for_open_is_not_taken_away() {
     // The first one cannot take it up.
     let word = state(&lab.area).join("quit").join(first.id.to_string()).join(target.birth.to_string());
     fs::create_dir_all(word.join("x")).unwrap();
-    let said = Reclaim { reason: Reason::Saved, outcome: Outcome::Reclaimed, unsaved_bytes: 0 };
+    let said = Reclaim { reason: Reason::Saved, outcome: Outcome::Reclaimed, unsaved_bytes: 0, others: None };
     assert!(shutdown::reclaimed_by(target.holder, &lab.area, target.birth, &said).is_err());
     kill(&lab.holders, &target);
     assert_eq!(left(lab.go(true)).0.len(), 1);

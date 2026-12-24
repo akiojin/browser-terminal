@@ -70,7 +70,7 @@ fn asked_by(area: &Area, request: Request, writer: ProcessId) -> Request {
     request
 }
 fn done(reason: Reason) -> Reclaim {
-    Reclaim { reason, outcome: Outcome::Reclaimed, unsaved_bytes: 0 }
+    Reclaim { reason, outcome: Outcome::Reclaimed, unsaved_bytes: 0, others: None }
 }
 fn word_of(area: &Area, target: &Target, said: &Reclaim) -> io::Result<()> {
     reclaimed_by(target.holder, &area.0, target.birth, said)

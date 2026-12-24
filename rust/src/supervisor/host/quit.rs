@@ -293,6 +293,13 @@ pub(super) fn said(standing: &Standing, persist: bool) -> Vec<String> {
     };
     for (target, seat) in &standing.seats {
         let id = &target.seat;
+        if let Seat::Reclaimed(Reclaim {
+            others: Some(others),
+            ..
+        }) = seat
+        {
+            lines.push(format!("terminal {id}: {others}"));
+        }
         match seat {
             Seat::Reclaimed(Reclaim {
                 unsaved_bytes: lost @ 1..,

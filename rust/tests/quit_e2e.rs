@@ -103,24 +103,31 @@ impl Product {
             .append(true)
             .open(self.dir.join("log.txt"))
             .unwrap();
-        self.child = Some(
-            Command::new(layout::product_path(&self.dir.join("install"), Slot::A))
-                .arg("--config")
-                .arg(self.dir.join("config.toml"))
-                .current_dir(&self.dir)
-                .env("HOME", &self.dir)
-                .env("USERPROFILE", &self.dir)
-                .env("BT_NO_TRAY", "1")
-                .env("BT_DEBUG_KEEP_TERMINALS", "1")
-                .env("BT_DEBUG_TRAY_PICKS", self.dir.join("picks"))
-                .env("BT_DEBUG_TRAY_SERVER", self.dir.join("tray"))
-                .env("BT_DEBUG_UPDATE_DIE_AT", die_at)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().unwrap())
-                .stderr(log)
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(layout::product_path(&self.dir.join("install"), Slot::A));
+        command
+            .arg("--config")
+            .arg(self.dir.join("config.toml"))
+            .current_dir(&self.dir)
+            .env("HOME", &self.dir)
+            .env("USERPROFILE", &self.dir)
+            .env("BT_NO_TRAY", "1")
+            .env("BT_DEBUG_KEEP_TERMINALS", "1")
+            .env("BT_DEBUG_TRAY_PICKS", self.dir.join("picks"))
+            .env("BT_DEBUG_TRAY_SERVER", self.dir.join("tray"))
+            .env("BT_DEBUG_UPDATE_DIE_AT", die_at)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        self.child = Some(loop {
+            match command.spawn() {
+                // The product was just copied, and a test beside this one was
+                // starting a program meanwhile: that has the file for a moment.
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                child => break child.unwrap(),
+            }
+        });
         self.wait("the product did not start", START, || {
             self.call("GET", "/sessions", "")
                 .is_some_and(|(s, _)| s == 200)
@@ -444,6 +451,12 @@ fn quitting_in_the_middle_of_things_leaves_nothing() {
         "i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); echo number $i; done"
     };
     product.type_line(&tabs[0].id, many);
+    // (The line that is typed has no digit after the word.)
+    let counts = |product: &Product| {
+        let text = product.text(&tabs[0].id);
+        text.split("number ").any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    product.wait("the busy tab does nothing", START, || counts(&product));
     product.type_line(&tabs[1].id, "exit");
     let closed = format!("/sessions/{}", tabs[2].id);
     assert_eq!(product.call("DELETE", &closed, "").unwrap().0 / 100, 2);
@@ -451,9 +464,7 @@ fn quitting_in_the_middle_of_things_leaves_nothing() {
     product.nothing_is_left(&tabs);
     product.start("");
     product.is_back(&tabs[3..], "last words");
-    product.wait("the busy tab is lost", RECLAIM, || {
-        product.text(&tabs[0].id).contains("number ")
-    });
+    product.wait("the busy tab is lost", RECLAIM, || counts(&product));
     product.finish();
 }
 

@@ -21,14 +21,12 @@ pub(super) fn watch(gate: Arc<Gate>, birth: Uuid, seat: Arc<Mutex<Option<Seat>>>
         .name("holder-reclaim".into())
         .spawn(move || {
             let mut watch = Watch::new(&gate.intent.area, birth);
+            let mut said = None;
             loop {
                 // (What cannot be read now is asked again: nothing ends for it.)
                 if let Ok(Some(reason)) = watch.poll() {
-                    // Nobody is answered after this: a host that asks for the
-                    // same finds it done.
                     let mut seat = seat.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(live) = seat.take() {
-                        reclaim(&gate, birth, live, reason);
+                    if try_out(&gate, birth, &mut seat, reason, &mut said) {
                         break;
                     }
                     // (Its program is still being started; or a direct request
@@ -42,23 +40,47 @@ pub(super) fn watch(gate: Arc<Gate>, birth: Uuid, seat: Arc<Mutex<Option<Seat>>>
         .map(drop)
 }
 
-fn reclaim(gate: &Gate, birth: Uuid, mut live: Seat, reason: Reason) {
-    let ended = live.end();
-    let status = live.status(&gate.intent.birth);
-    let unsaved_bytes = {
-        let output = live.kept.output.lock().unwrap();
-        output.kept() as u64 + output.lost()
-    };
-    drop(live);
-    let word = Reclaim {
+/// One try to end the seat. `true`: it is over, and that is said.
+pub(super) fn try_out(
+    gate: &Gate,
+    birth: Uuid,
+    seat: &mut Option<Seat>,
+    reason: Reason,
+    said: &mut Option<Reclaim>,
+) -> bool {
+    let Some(live) = seat else { return false };
+    match live.end() {
+        Ok(others) => {
+            let status = live.status(&gate.intent.birth);
+            let word = word(live, reason, Outcome::Reclaimed, others);
+            // Nobody is answered after this: a host that asks for the same
+            // finds it done.
+            drop(seat.take());
+            say(gate, birth, Some(&status), Some(&word));
+            true
+        }
+        // Something of it still runs: the seat is not given up for that, and
+        // it is tried again (BT-003 FR-90).
+        Err(why) => {
+            let word = word(live, reason, Outcome::Unconfirmed(why.to_string()), None);
+            if said.as_ref() != Some(&word)
+                && shutdown::reclaimed(&gate.intent.area, birth, &word).is_ok()
+            {
+                *said = Some(word);
+            }
+            false
+        }
+    }
+}
+
+fn word(live: &Seat, reason: Reason, outcome: Outcome, others: Option<String>) -> Reclaim {
+    let output = live.kept.output.lock().unwrap();
+    Reclaim {
         reason,
-        outcome: match &ended {
-            Ok(()) => Outcome::Reclaimed,
-            Err(e) => Outcome::Unconfirmed(e.to_string()),
-        },
-        unsaved_bytes,
-    };
-    say(gate, birth, ended.is_ok().then_some(&status), Some(&word));
+        outcome,
+        unsaved_bytes: output.kept() as u64 + output.lost(),
+        others,
+    }
 }
 
 /// The last of a holder: in its folder that the end is confirmed, and its

@@ -202,7 +202,7 @@ pub struct Status {
 
 /// What every request of a writer is answered with. `done` is false where
 /// the holder understood the request and refused it: a position it cannot
-/// prove, an image it no longer has. `payload` bytes follow.
+/// prove, an image it no longer has, a program that does not end. `payload` bytes follow.
 #[derive(Serialize, Deserialize)]
 struct Reply {
     status: Status,
@@ -213,6 +213,8 @@ struct Reply {
     /// The images of this PTY are numbered after it.
     images: u64,
     payload: u32,
+    /// What could not be ended.
+    why: Option<String>,
 }
 
 const CLOSING: &str = "the server is ending";
@@ -349,7 +351,9 @@ impl<'a> Controller<'a> {
         Typing::open(self, seat)
     }
     pub fn end(&self, seat: &str) -> io::Result<Status> {
-        Ok(self.ask(seat, Action::End)?.status)
+        let reply = self.ask(seat, Action::End)?;
+        ended(seat, &reply)?;
+        Ok(reply.status)
     }
     fn ask(&self, seat: &str, action: Action) -> io::Result<Reply> {
         let _owner = self.active()?;
@@ -367,7 +371,8 @@ impl<'a> Controller<'a> {
         require(intent.birth == birth, "seat was replaced")?;
         let holder = identity(&dir)?;
         if !dir.join(FINISHED).try_exists()? {
-            self.request(&dir, &intent, Action::Stop)?;
+            let reply = self.exchange(&dir, &intent, Action::Stop, |_, _| Ok(()))?;
+            ended(seat, &reply)?;
         }
         let done: Status = load(&dir.join(FINISHED))?;
         require(
@@ -458,6 +463,15 @@ impl<'a> Controller<'a> {
         Ok((link, holder))
     }
 }
+/// Whether the program and all that it started are gone.
+fn ended(seat: &str, reply: &Reply) -> io::Result<()> {
+    match (&reply.why, reply.done) {
+        (Some(why), true) => crate::log_warn!("terminal {seat}: {why}"),
+        (None, true) => {}
+        (why, false) => return Err(io::Error::other(why.clone().unwrap_or_default())),
+    }
+    Ok(())
+}
 fn payload(link: &mut impl Read, len: u32, most: usize) -> io::Result<Vec<u8>> {
     let len = len as usize;
     require(len <= most, "oversized holder message")?;
@@ -484,8 +498,7 @@ struct Kept {
 }
 
 struct Seat {
-    kill: pty::KillHandle,
-    end: pty::EndHandle,
+    end_all: pty::EndAll,
     shell: ProcessId,
     bytes: Arc<AtomicU64>,
     kept: Arc<Kept>,
@@ -530,19 +543,17 @@ impl Seat {
             }
         });
         #[cfg(windows)]
-        let pty = pty::conpty::retained(&spec, sink)?;
+        let (pty, end_all) = pty::conpty::retained(&spec, sink)?;
         #[cfg(unix)]
-        let pty = pty::native_backend().spawn(&spec, sink)?;
+        let (pty, end_all) = pty::unix::retained(&spec, sink)?;
         let pid = pty.pid();
         let shell = ProcessId {
             pid,
             created: created_at(pid).ok_or_else(|| io::Error::other("unknown shell identity"))?,
         };
-        let (kill, end) = (pty.kill_handle(), pty.end_handle());
         typing::serve(gate.clone(), typing, kept.clone(), pty)?;
         Ok(Self {
-            kill,
-            end,
+            end_all,
             shell,
             bytes,
             kept,
@@ -561,22 +572,23 @@ impl Seat {
             exited: self.exited,
         }
     }
-    /// The end of the program, and of its output.
-    fn end(&mut self) -> io::Result<()> {
-        self.exited |= self.exit.try_recv().is_ok();
-        (self.kill)();
-        (self.end)();
+    /// The end of the program with all that it started, and of its output.
+    fn end(&mut self) -> io::Result<Option<String>> {
+        let others = (self.end_all)()?;
         if !self.exited {
             self.exit.recv().map_err(io::Error::other)?;
             self.exited = true;
         }
-        Ok(())
+        let pids: Vec<_> = others.iter().map(u32::to_string).collect();
+        Ok((!pids.is_empty())
+            .then(|| format!("PID {} of another user was not ended", pids.join(", "))))
     }
     fn act(&mut self, action: Action, birth: &str) -> io::Result<(Reply, Vec<u8>)> {
         let kept = self.kept.clone();
         let mut done = true;
         let mut witness = None;
         let mut payload = vec![];
+        let mut why = None;
         match action {
             Action::Start(..) | Action::Inspect | Action::Detach => {}
             Action::Query { .. } | Action::Follow(_) | Action::Type => {
@@ -592,7 +604,10 @@ impl Seat {
                 Some(image) => payload = image.bytes.to_vec(),
                 None => done = false,
             },
-            Action::End | Action::Stop => self.end()?,
+            Action::End | Action::Stop => match self.end() {
+                Ok(others) => why = others,
+                Err(e) => (done, why) = (false, Some(e.to_string())),
+            },
         }
         let status = self.status(birth); // (It looks at the output too.)
         let output = kept.output.lock().unwrap();
@@ -603,6 +618,7 @@ impl Seat {
             lost: output.lost(),
             images: output.origin().last_id,
             payload: payload.len() as u32,
+            why,
         };
         Ok((reply, payload))
     }
@@ -801,7 +817,8 @@ pub fn run() -> io::Result<()> {
                     .as_mut()
                     .ok_or_else(|| io::Error::other("no active PTY"))?
                     .act(request.action, &gate.intent.birth)?;
-                if stop {
+                // (Where something of it still runs it is asked again.)
+                if stop && done.0.done {
                     // Nothing is left to be asked for after this: the process
                     // ends, and leaves its word behind as soon as it can.
                     drop(seat.take());
@@ -831,6 +848,96 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It ends when it is asked for the second time, but for two of another
+    /// user.
+    fn stubborn() -> (PathBuf, mpsc::Sender<()>, Seat) {
+        let dir = env::temp_dir().join(format!("bt-seat-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, exit) = mpsc::channel();
+        let asked = AtomicU64::new(0);
+        let seat = Seat {
+            end_all: Box::new(move || match asked.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(io::Error::other("PID 7 still runs")),
+                _ => Ok(vec![8, 9]),
+            }),
+            shell: ProcessId::current(),
+            bytes: Arc::default(),
+            kept: Arc::new(Kept {
+                output: Mutex::new(Output::new([0; 16], 0, LIMITS, Keep::Memory)),
+                grown: Condvar::new(),
+                files: files::Files::new(&dir),
+            }),
+            exit,
+            exited: false,
+        };
+        (dir, tx, seat)
+    }
+
+    /// BT-003 FR-90: it may be asked again, and the seat is not given up.
+    #[test]
+    fn a_seat_whose_program_does_not_end_says_so() {
+        let (dir, tx, mut seat) = stubborn();
+        let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
+        assert!(!reply.done && !reply.status.exited);
+        let said = ended("a1000001", &reply).unwrap_err();
+        assert_eq!(said.to_string(), "PID 7 still runs");
+        tx.send(()).unwrap();
+        let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
+        assert!(reply.done && reply.status.exited);
+        let said = reply.why.as_deref().unwrap();
+        assert!(said.starts_with("PID 8, 9 of another user"), "{said}");
+        ended("a1000001", &reply).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same where the end of every terminal is asked for (BT-005 FR-21):
+    /// what is on record is what is the case, first and last.
+    #[test]
+    fn a_quit_does_not_give_up_a_seat_whose_program_does_not_end() {
+        use super::super::shutdown::{self, Outcome, Reason, Seat as End, Target};
+        let (dir, tx, seat) = stubborn();
+        fs::create_dir(dir.join(super::super::STATE)).unwrap();
+        let (birth, me) = (Uuid::new_v4(), ProcessId::current());
+        let target = Target { seat: "a1000001".into(), birth, holder: me };
+        let request = shutdown::accept(&dir, Uuid::new_v4(), vec![target]).unwrap().remove(0);
+        let gate = Gate {
+            dir: dir.clone(),
+            intent: Intent {
+                area: dir.clone(),
+                seat: "a1000001".into(),
+                birth: birth.to_string(),
+                host: me,
+                boot: [0; 16],
+                slot: String::new(),
+                launcher: None,
+                digest: String::new(),
+                version: String::new(),
+                protocol: PROTOCOL,
+                args: vec![],
+            },
+            secret: String::new(),
+            me,
+            detached: Mutex::default(),
+            handoffs: AtomicU64::default(),
+        };
+        let mut seat = Some(seat);
+        let mut said = None;
+        let mut turn = || reclaim::try_out(&gate, birth, &mut seat, Reason::Saved, &mut said);
+        let known = || shutdown::standing(&dir, &request).seats.remove(0).1;
+        assert!(!turn());
+        let End::Failed(first) = known() else { panic!("{:?}", known()) };
+        assert_eq!(first.outcome, Outcome::Unconfirmed("PID 7 still runs".into()));
+        assert!(!dir.join(FINISHED).exists());
+        tx.send(()).unwrap();
+        assert!(turn());
+        // (This process, which stands for the holder, goes on.)
+        let End::Ending(last) = known() else { panic!("{:?}", known()) };
+        assert_eq!(last.outcome, Outcome::Reclaimed);
+        assert_eq!(last.others.as_deref(), Some("PID 8, 9 of another user was not ended"));
+        assert!(dir.join(FINISHED).exists() && !turn());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_stream_ends_with_the_writer_it_belongs_to_however_many_follow() {

@@ -143,6 +143,9 @@ pub struct Reclaim {
     pub outcome: Outcome,
     /// Output that no writer had confirmed as saved, given up with the seat.
     pub unsaved_bytes: u64,
+    /// What the user had started as somebody else, and that runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others: Option<String>,
 }
 
 /// A writer's word on a seat whose holder left none, or an open one.
