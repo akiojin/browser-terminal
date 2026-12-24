@@ -1191,6 +1191,7 @@ impl Drop for Cleanup<'_> {
         if let Ok(id) = self.0.birth.parse() {
             use browser_terminal::supervisor::holder::transport;
             transport::cleanup(transport::Endpoint::Seat(id));
+            transport::cleanup(transport::Endpoint::Output(id));
         }
     }
 }
