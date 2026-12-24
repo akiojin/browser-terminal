@@ -10,21 +10,22 @@ permissions:
   contents: read
 
 jobs:
-  # The page of the first commit with the tests of the last: is the number split there?
-  before:
-    name: number split before the fix
+  # Does the folded-group test fail on develop as well? (3 in 30 with the
+  # change, 0 in 30 without.) Often enough to tell, and once with the
+  # session list answered late, which is what the test does not allow for.
+  folded:
+    name: folded group on develop, ${{ matrix.what }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
+      fail-fast: false
       matrix:
-        ref: [feature/256-tab-name-first]
+        what: [x150, late list x10]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.ref }}
-          fetch-depth: 0
+          ref: 87fdf1a57007622f301542681f3c9784a14cae7d
           persist-credentials: false
-      - run: git checkout d1e1d6e -- src/ui.html
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
@@ -34,4 +35,13 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - run: npx playwright test tests/e2e/tabs.spec.js -g "a tab shows its shell number"
+      - if: matrix.what == 'late list x10'
+        run: |
+          python3 - <<'PY'
+          p='tests/e2e/tab-groups.spec.js'; s=open(p).read()
+          a='  // Folded: the heading says how many — and how many of them have ended.\n'
+          assert s.count(a)==1
+          s=s.replace(a,a+'  await page.route("**/sessions?*", async (route) => { const res = await route.fetch(); await new Promise((r) => setTimeout(r, 150)); await route.fulfill({ response: res }); });\n')
+          open(p,'w').write(s)
+          PY
+      - run: npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=${{ matrix.what == 'x150' && 150 || 10 }}
