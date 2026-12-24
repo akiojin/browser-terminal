@@ -279,6 +279,8 @@ impl Point {
         self.digest
     }
 
+    /// For the connecting host (the next unit of #291).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_saved(
         birth: Birth,
         raw: u64,
@@ -298,6 +300,48 @@ impl Point {
         };
         point.verify(birth)?;
         Ok(point)
+    }
+
+    /// Before the first byte of this PTY.
+    pub fn origin(birth: Birth, last_id: u64) -> Self {
+        let mut point = Self {
+            version: VERSION,
+            birth,
+            raw: 0,
+            out: 0,
+            last_id,
+            tail: vec![],
+            digest: [0; 32],
+        };
+        point.digest = point.hash();
+        point
+    }
+
+    /// The next boundary, once `bytes` follow this one in the history.
+    /// The raw position can move further than they do: past an image, or
+    /// past what was lost.
+    pub fn append(&self, raw: u64, last_id: u64, bytes: &[u8]) -> Self {
+        let keep = bytes.len().min(TAIL);
+        let old = (TAIL - keep).min(self.tail.len());
+        let mut point = Self {
+            version: VERSION,
+            birth: self.birth,
+            raw,
+            out: self.out + bytes.len() as u64,
+            last_id,
+            tail: [
+                &self.tail[self.tail.len() - old..],
+                &bytes[bytes.len() - keep..],
+            ]
+            .concat(),
+            digest: [0; 32],
+        };
+        point.digest = point.hash();
+        point
+    }
+
+    pub fn birth(&self) -> Birth {
+        self.birth
     }
 
     fn hash(&self) -> [u8; 32] {
