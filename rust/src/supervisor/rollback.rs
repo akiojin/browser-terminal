@@ -29,8 +29,9 @@ pub struct Held {
     pub lock: Option<String>,
     /// For the user only.
     pub name: Option<String>,
-    /// Its shell and all descendants are gone: its holder has left that on
-    /// record in the seat's directory. It may still have output to save.
+    /// Its shell has ended. It may still have output to save, and something
+    /// that the shell had started may still run: it is over only when its
+    /// holder says so.
     pub ended: bool,
     /// Its holder was lost, and nothing of it runs any more: what it still had
     /// is lost with it.

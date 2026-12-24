@@ -2,12 +2,14 @@
 //! The request is looked for on disk, with or without a host: whatever
 //! becomes of the one that asked, the terminal does not outlive it.
 use super::{
-    super::shutdown::{self, Outcome, Reason, Reclaim, Watch},
+    super::shutdown::{Reclaim, Watch},
     *,
 };
 
 /// Between two looks.
 const EVERY: Duration = Duration::from_millis(500);
+/// The same where something cannot be ended, which can stay so for long.
+const SELDOM: Duration = Duration::from_secs(5);
 /// How long a holder without a program lives on for a disk that refuses its
 /// word. Without that word nobody can tell later that its seat is over, and
 /// the tabs are not restored.
@@ -21,18 +23,21 @@ pub(super) fn watch(gate: Arc<Gate>, birth: Uuid, seat: Arc<Mutex<Option<Seat>>>
         .name("holder-reclaim".into())
         .spawn(move || {
             let mut watch = Watch::new(&gate.intent.area, birth);
-            let mut said = None;
+            let mut pause = EVERY;
             loop {
                 // (What cannot be read now is asked again: nothing ends for it.)
                 if let Ok(Some(reason)) = watch.poll() {
                     let mut seat = seat.lock().unwrap_or_else(|e| e.into_inner());
-                    if try_out(&gate, birth, &mut seat, reason, &mut said) {
+                    if try_out(&gate, birth, &mut seat, reason) {
                         break;
                     }
                     // (Its program is still being started; or a direct request
                     // has ended it, and this process ends too.)
+                    if seat.is_some() {
+                        pause = (pause * 2).min(SELDOM);
+                    }
                 }
-                thread::sleep(EVERY);
+                thread::sleep(pause);
             }
             leave(birth);
             std::process::exit(0);
@@ -46,7 +51,6 @@ pub(super) fn try_out(
     birth: Uuid,
     seat: &mut Option<Seat>,
     reason: Reason,
-    said: &mut Option<Reclaim>,
 ) -> bool {
     let Some(live) = seat else { return false };
     match live.end() {
@@ -62,18 +66,15 @@ pub(super) fn try_out(
         // Something of it still runs: the seat is not given up for that, and
         // it is tried again (BT-003 FR-90).
         Err(why) => {
+            // (Each time: another quit may have asked meanwhile.)
             let word = word(live, reason, Outcome::Unconfirmed(why.to_string()), None);
-            if said.as_ref() != Some(&word)
-                && shutdown::reclaimed(&gate.intent.area, birth, &word).is_ok()
-            {
-                *said = Some(word);
-            }
+            let _ = shutdown::reclaimed(&gate.intent.area, birth, &word);
             false
         }
     }
 }
 
-fn word(live: &Seat, reason: Reason, outcome: Outcome, others: Option<String>) -> Reclaim {
+pub(super) fn word(live: &Seat, reason: Reason, outcome: Outcome, others: Option<String>) -> Reclaim {
     let output = live.kept.output.lock().unwrap();
     Reclaim {
         reason,

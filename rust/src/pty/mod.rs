@@ -180,6 +180,18 @@ pub type EndHandle = Arc<dyn Fn() + Send + Sync>;
 /// belong to another user, which nobody but that user can end.
 pub type EndAll = Box<dyn Fn() -> io::Result<Vec<u32>> + Send>;
 
+/// Inside the error of an [`EndAll`]: the processes that still run, where
+/// they are known one by one.
+#[derive(Debug)]
+pub struct StillRuns(pub Vec<u32>);
+impl std::fmt::Display for StillRuns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pids: Vec<_> = self.0.iter().map(u32::to_string).collect();
+        write!(f, "still running after it was ended: PID {}", pids.join(", "))
+    }
+}
+impl std::error::Error for StillRuns {}
+
 /// Reads a shell's current working directory from the operating system;
 /// `None` when it cannot be read (the shell is gone, or the lookup failed).
 pub type CwdReader = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;

@@ -182,7 +182,9 @@ fn seats(area: &Path) -> io::Result<Vec<String>> {
     for entry in fs::read_dir(&state)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == super::super::RECORDS || placement::visitor(&name) {
+        // (A quit that is not over holds the restore by itself.)
+        let ours = [super::super::RECORDS, super::super::shutdown::DIR].contains(&name.as_str());
+        if ours || placement::visitor(&name) {
             continue;
         }
         let known = seat_dir(area, &name).is_ok() && entry.file_type()?.is_dir();

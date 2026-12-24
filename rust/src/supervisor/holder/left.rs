@@ -9,6 +9,9 @@ use crate::session_lock::Lock;
 /// In the seat's folder: which process the PTY was started with; null from
 /// just before that. Without it there never was a program.
 pub(super) const SHELL: &str = "shell";
+/// What still ran when its end had been asked for: known only to the holder,
+/// which can be lost.
+pub(super) const RUNNING: &str = "running";
 /// The lock of its tab, as the host changed it last.
 pub(super) const LOCK: &str = "lock";
 /// A holder that is not told what to start ends by itself before this.
@@ -219,6 +222,18 @@ impl Controller<'_> {
             !has_session(shell)?,
             "processes that its program had started still run",
         )?;
+        let running = match load::<Vec<ProcessId>>(&dir.join(RUNNING)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+            running => running?,
+        };
+        let running = running.iter().filter(|p| p.is_running());
+        let pids: Vec<_> = running.map(|p| p.pid.to_string()).collect();
+        if !pids.is_empty() {
+            return Err(io::Error::other(format!(
+                "what its program had started still runs (PID {})",
+                pids.join(", ")
+            )));
+        }
         gone(holder, shell)
     }
 }

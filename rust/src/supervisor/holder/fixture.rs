@@ -614,3 +614,11 @@ pub(super) fn slow(area: &Path, what: &str) {
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// For the tests of a seat that cannot be ended: nothing in it is killed for as
+/// long as this file is there.
+#[cfg(unix)]
+pub(super) fn ends(area: &Path) -> impl Fn(i32) -> bool + Send + 'static {
+    let stays = area.join("stays");
+    move |_| !stays.exists()
+}

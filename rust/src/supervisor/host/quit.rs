@@ -98,6 +98,11 @@ impl Quit {
         }
         for s in &standing {
             notes.extend(why_open(controller, s));
+            for (target, seat) in &s.seats {
+                if let Seat::Failed(Reclaim { outcome: Outcome::Unconfirmed(why), .. }) = seat {
+                    notes.push(format!("quit: terminal {}: {why}", target.seat));
+                }
+            }
             // (One that has something to say is for the next start.)
             if s.open().is_empty() && said(s, self.persist).is_empty() {
                 notes.extend(forget(controller, area, s));

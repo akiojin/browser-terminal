@@ -149,6 +149,12 @@ impl Backend {
         seats.unwrap_or_default()
     }
 
+    /// Which start an earlier host has left there.
+    fn birth(&self, id: &str) -> io::Result<Uuid> {
+        let birth = self.host()?.seats.lock().unwrap().get(id).map(|seat| seat.birth);
+        birth.ok_or_else(|| io::Error::other("nothing was left"))
+    }
+
     /// Fails where a seat could not be told apart after a restart: then
     /// nothing may be kept.
     fn host(&self) -> io::Result<&Arc<Host>> {

@@ -1045,6 +1045,84 @@ fn a_hold_and_a_stop_leave_the_terminals_alone() {
     product.finish();
 }
 
+/// In the tab: a program in a session of its own that ignores the hangup. From
+/// here on nothing in any tab can be killed, until [`gives_in`].
+#[cfg(unix)]
+fn stays(product: &Product, tab: &Tab) -> ProcessId {
+    product.type_line(
+        &tab.id,
+        "perl -MPOSIX -e 'POSIX::setsid(); $SIG{HUP}=\"IGNORE\"; $|=1; print \"child-$$-\"; sleep 300' &",
+    );
+    let mut pid = 0;
+    product.wait("the program did not start", RECLAIM, || {
+        let text = product.text(&tab.id);
+        let after = text.split("child-").skip(1);
+        let found = after.filter_map(|rest| rest.split_once('-')?.0.parse::<u32>().ok()).next();
+        pid = found.unwrap_or(0);
+        pid != 0
+    });
+    fs::write(product.dir.join("stays"), "").unwrap();
+    ProcessId { pid, created: created_at(pid).unwrap() }
+}
+#[cfg(unix)]
+fn gives_in(product: &Product) {
+    fs::remove_file(product.dir.join("stays")).unwrap();
+}
+
+/// BT-005 FR-21: what cannot be ended is said, and named, in the log of the
+/// quit and at the next start; the tab is not restored before it is over, and
+/// no other end of it, by a rollback, takes it for a tab that was closed.
+#[cfg(unix)]
+#[test]
+fn a_quit_names_what_it_cannot_end_and_no_tab_is_closed_for_it() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    let child = stays(&product, &tabs[0]);
+    let took = product.quit();
+    assert!(took < Duration::from_secs(25), "{took:?}\n{}", product.log());
+    let named = format!("PID {}", child.pid);
+    assert!(product.log().contains(&named), "{}", product.log());
+    assert!(tabs[1].over() && child.is_running() && tabs[0].holder.is_running());
+    let heard = product.next_start();
+    assert!(heard.contains("restore deferred") && heard.contains(&named), "{heard}");
+    product.kill();
+    for _ in 0..2 {
+        let (done, said) = rollback(&product, "ROLLBACK");
+        assert!(!done, "{said}");
+    }
+    gives_in(&product);
+    product.wait("it was not tried again", RECLAIM, || tabs[0].over() && !child.is_running());
+    product.start("");
+    product.is_back(&tabs, "last words");
+    product.finish();
+}
+
+/// The same, and the holder is lost: what it had noted down holds the tab.
+#[cfg(unix)]
+#[test]
+fn a_lost_holder_does_not_make_what_it_could_not_end_forgotten() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    let child = stays(&product, &tab);
+    product.quit();
+    signal(tab.holder, "-KILL");
+    product.wait("the holder stayed", RECLAIM, || !tab.holder.is_running());
+    let heard = product.next_start();
+    let named = format!("PID {}", child.pid);
+    assert!(heard.contains("restore deferred") && heard.contains(&named), "{heard}");
+    product.kill();
+    assert!(child.is_running());
+    signal(child, "-KILL");
+    product.wait("the program stayed", RECLAIM, || !child.is_running());
+    product.start("");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
 /// BT-002 FR-48: back to the version before, with no server running.
 fn rollback(product: &Product, answer: &str) -> (bool, String) {
     let install = product.dir.join("install");

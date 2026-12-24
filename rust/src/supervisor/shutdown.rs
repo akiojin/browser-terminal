@@ -91,7 +91,7 @@ pub struct Request {
     pub targets: Vec<Target>,
 }
 impl Request {
-    fn target(&self, birth: Uuid) -> Option<&Target> {
+    pub fn target(&self, birth: Uuid) -> Option<&Target> {
         self.targets.iter().find(|t| t.birth == birth)
     }
 }
@@ -124,6 +124,8 @@ pub enum Reason {
     Saved,
     WriterGone,
     GraceOver,
+    /// It was told so directly.
+    Asked,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,6 +5,7 @@
 //! Two channels per seat. One takes requests, a connection each: a host, a
 //! trial and the operator all come this way. The other carries the output
 //! to the one host that owns the seat, for as long as that host lives.
+use super::shutdown::{self, Outcome, Reason};
 use super::{
     output::{Keep, Output, LIMITS},
     replay::Point,
@@ -536,6 +537,11 @@ struct Seat {
     kept: Arc<Kept>,
     exit: mpsc::Receiver<()>,
     exited: bool,
+    /// Its folder.
+    dir: PathBuf,
+    /// What another user has in it, and nobody else can end. Known only when
+    /// the rest is ended.
+    others: Option<String>,
 }
 impl Seat {
     fn start(
@@ -577,7 +583,13 @@ impl Seat {
         #[cfg(windows)]
         let (pty, end_all) = pty::conpty::retained(&spec, sink)?;
         #[cfg(unix)]
-        let (pty, end_all) = pty::unix::retained(&spec, sink)?;
+        let (pty, end_all) = {
+            #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+            let started = pty::unix::retained_where(&spec, sink, fixture::ends(&gate.intent.area));
+            #[cfg(not(all(feature = "supervisor-lab", debug_assertions)))]
+            let started = pty::unix::retained(&spec, sink);
+            started?
+        };
         let pid = pty.pid();
         let shell = ProcessId {
             pid,
@@ -591,6 +603,8 @@ impl Seat {
             kept,
             exit,
             exited: false,
+            dir: gate.dir.clone(),
+            others: None,
         })
     }
     fn status(&mut self, birth: &str) -> Status {
@@ -606,14 +620,27 @@ impl Seat {
     }
     /// The end of the program with all that it started, and of its output.
     fn end(&mut self) -> io::Result<Option<String>> {
-        let others = (self.end_all)()?;
+        let others = (self.end_all)().inspect_err(|e| self.note_running(e))?;
         if !self.exited {
             self.exit.recv().map_err(io::Error::other)?;
             self.exited = true;
         }
-        let pids: Vec<_> = others.iter().map(u32::to_string).collect();
-        Ok((!pids.is_empty())
-            .then(|| format!("PID {} of another user was not ended", pids.join(", "))))
+        if !others.is_empty() {
+            let pids: Vec<_> = others.iter().map(u32::to_string).collect();
+            self.others = Some(format!("PID {} of another user was not ended", pids.join(", ")));
+        }
+        Ok(self.others.clone())
+    }
+    /// For a host that has to do without this holder.
+    fn note_running(&self, why: &io::Error) {
+        let still = why.get_ref().and_then(|e| e.downcast_ref::<pty::StillRuns>());
+        let Some(pty::StillRuns(pids)) = still else {
+            return;
+        };
+        let running = pids.iter().filter_map(|&pid| Some(ProcessId { pid, created: created_at(pid)? }));
+        if let Err(e) = save(&self.dir.join(left::RUNNING), &running.collect::<Vec<_>>()) {
+            crate::log_warn!("what still runs is not on record: {e}");
+        }
     }
     fn act(&mut self, action: Action, birth: &str) -> io::Result<(Reply, Vec<u8>)> {
         let kept = self.kept.clone();
@@ -853,12 +880,18 @@ pub fn run() -> io::Result<()> {
                 if stop && done.0.done {
                     // Nothing is left to be asked for after this: the process
                     // ends, and leaves its word behind as soon as it can.
-                    drop(seat.take());
+                    let live = seat.take().unwrap();
+                    let others = done.0.why.clone();
+                    let word = reclaim::word(&live, Reason::Asked, Outcome::Reclaimed, others);
+                    drop(live);
                     finished = true;
                     if let Err(e) = save(&gate.dir.join(FINISHED), &done.0.status) {
-                        unsaid = Some(done.0.status);
+                        unsaid = Some((done.0.status, word));
                         return Err(e);
                     }
+                    // (For a quit. If it fails the host sees for itself that
+                    // the seat is over.)
+                    let _ = shutdown::reclaimed(&gate.intent.area, birth, &word);
                 }
                 done
             };
@@ -870,8 +903,8 @@ pub fn run() -> io::Result<()> {
         let _ = exchange();
         finished
     });
-    if let Some(status) = unsaid {
-        reclaim::say(&gate, birth, Some(&status), None);
+    if let Some((status, word)) = unsaid {
+        reclaim::say(&gate, birth, Some(&status), Some(&word));
     }
     reclaim::leave(birth);
     Ok(())
@@ -890,8 +923,9 @@ mod tests {
         let asked = AtomicU64::new(0);
         let seat = Seat {
             end_all: Box::new(move || match asked.fetch_add(1, Ordering::Relaxed) {
-                0 => Err(io::Error::other("PID 7 still runs")),
-                _ => Ok(vec![8, 9]),
+                0 => Err(io::Error::other(pty::StillRuns(vec![std::process::id()]))),
+                1 => Ok(vec![8, 9]),
+                _ => Ok(vec![]), // (it was asked before)
             }),
             shell: ProcessId::current(),
             bytes: Arc::default(),
@@ -902,6 +936,8 @@ mod tests {
             }),
             exit,
             exited: false,
+            dir: dir.clone(),
+            others: None,
         };
         (dir, tx, seat)
     }
@@ -913,8 +949,14 @@ mod tests {
         let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
         assert!(!reply.done && !reply.status.exited);
         let said = ended("a1000001", &reply).unwrap_err();
-        assert_eq!(said.to_string(), "PID 7 still runs");
+        assert!(said.to_string().ends_with(&format!("PID {}", std::process::id())), "{said}");
+        // For a host that finds this holder gone.
+        let running: Vec<ProcessId> = load(&dir.join(left::RUNNING)).unwrap();
+        assert_eq!(running, [ProcessId::current()]);
         tx.send(()).unwrap();
+        // (Of a tab that is closed: End, and then Stop.)
+        let (reply, _) = seat.act(Action::End, "birth").unwrap();
+        assert!(reply.done && reply.why.is_some());
         let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
         assert!(reply.done && reply.status.exited);
         let said = reply.why.as_deref().unwrap();
@@ -927,7 +969,7 @@ mod tests {
     /// what is on record is what is the case, first and last.
     #[test]
     fn a_quit_does_not_give_up_a_seat_whose_program_does_not_end() {
-        use super::super::shutdown::{self, Outcome, Reason, Seat as End, Target};
+        use super::super::shutdown::{Seat as End, Target};
         let (dir, tx, seat) = stubborn();
         fs::create_dir(dir.join(super::super::STATE)).unwrap();
         let (birth, me) = (Uuid::new_v4(), ProcessId::current());
@@ -954,12 +996,12 @@ mod tests {
             handoffs: AtomicU64::default(),
         };
         let mut seat = Some(seat);
-        let mut said = None;
-        let mut turn = || reclaim::try_out(&gate, birth, &mut seat, Reason::Saved, &mut said);
+        let mut turn = || reclaim::try_out(&gate, birth, &mut seat, Reason::Saved);
         let known = || shutdown::standing(&dir, &request).seats.remove(0).1;
         assert!(!turn());
         let End::Failed(first) = known() else { panic!("{:?}", known()) };
-        assert_eq!(first.outcome, Outcome::Unconfirmed("PID 7 still runs".into()));
+        let why = pty::StillRuns(vec![me.pid]).to_string();
+        assert_eq!(first.outcome, Outcome::Unconfirmed(why));
         assert!(!dir.join(FINISHED).exists());
         tx.send(()).unwrap();
         assert!(turn());
