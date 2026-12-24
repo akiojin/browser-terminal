@@ -15,5 +15,7 @@ const bulk = count % 3 === 2 ? 2000 : 0;
 fs.appendFileSync(at('log'), `${JSON.stringify({ arg: process.argv[2] || '', started, bulk, pid: process.pid, parent: process.ppid })}\n`);
 for (let i = 0; i < bulk; i++) console.log(`bulk ${count} line ${i} ${'.'.repeat(60)}`);
 setTimeout(() => {
-  console.log(read('stop') ? 'stop' : `next ${read('nonce')}${count}`);
-}, 2000);
+  // (The number backwards: an answer that nobody typed.)
+  const back = [...(process.argv[2] || '')].reverse().join('');
+  console.log(read('stop') ? `stop ${back}` : `next ${read('nonce')}${count}`);
+}, 3000);

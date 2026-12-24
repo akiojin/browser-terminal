@@ -10,6 +10,7 @@
 //   {"do":"type","text":…}            typed as a person does, then Enter
 //   {"do":"back"}                     waits until the page is connected again
 //   {"do":"shows","word":…}           waits for a word in the page's own rows
+//   {"do":"sees","words":[…]}         the same for all of them, in this order
 //   {"do":"narrow"}                   other columns and back: rows and pictures
 //   {"do":"quit"}
 'use strict';
@@ -33,7 +34,26 @@ async function shows(page, word) {
   return false;
 }
 
+// How often the server said that output is lost.
+let lost = 0;
+
 const steps = {
+  async sees(page, { words }) {
+    const until = Date.now() + 30000;
+    for (;;) {
+      const text = (await allLines(page)).join('');
+      let at = 0;
+      const missing = words.filter((word) => {
+        const found = text.indexOf(word, at);
+        if (found >= 0) at = found + word.length;
+        return found < 0;
+      });
+      if (!missing.length || Date.now() > until) {
+        return { ok: words.length > 0 && !missing.length, missing, times: words.map((word) => text.split(`step.cjs ${word}`).length - 1) };
+      }
+      await sleep(100);
+    }
+  },
   async type(page, { text }) {
     await page.click('#termwrap');
     await page.keyboard.type(text, { delay: 5 });
@@ -70,6 +90,9 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e.message)));
+    page.on('websocket', (socket) => socket.on('framereceived', ({ payload }) => {
+      if (typeof payload === 'string' && payload.startsWith('{"type":"history_lost"')) lost += 1;
+    }));
     await page.goto(`${base}/?token=${encodeURIComponent(token)}&session=${session}`);
     await attached(page, session);
     await page.evaluate(() => { window.__document = 'the first one'; });
@@ -78,7 +101,7 @@ async function main() {
       const step = JSON.parse(line);
       if (step.do === 'quit') break;
       try {
-        say({ ...await steps[step.do](page, step), errors: errors.splice(0) });
+        say({ ...await steps[step.do](page, step), lost, errors: errors.splice(0) });
       } catch (e) {
         say({ ok: false, why: String(e.message || e) });
       }

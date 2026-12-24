@@ -7,7 +7,7 @@ use std::os::{
         net::{UnixListener, UnixStream},
     },
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{
     fs,
@@ -76,10 +76,22 @@ pub fn first_byte(link: &mut Link, waits: Option<Duration>) -> io::Result<Option
 }
 
 /// How often a listener sees to its place in /tmp.
-const LOOKS: Duration = Duration::from_secs(10 * 60);
+const LOOKS: Duration = Duration::from_secs(60);
+
+/// It is asked whether somebody is there before it is waited for, and whoever
+/// was can be gone again: it must not wait for the next one then.
+fn listen(place: &Path) -> io::Result<(UnixListener, (u64, u64))> {
+    let socket = place.join("socket");
+    let from = UnixListener::bind(&socket)?;
+    from.set_nonblocking(true)?;
+    let there = fs::symlink_metadata(socket)?;
+    Ok((from, (there.dev(), there.ino())))
+}
 
 pub struct Listener {
     from: UnixListener,
+    /// Which socket that is, on disk.
+    own: (u64, u64),
     place: PathBuf,
     looks: Duration,
 }
@@ -88,9 +100,10 @@ impl Listener {
     pub fn bind(endpoint: Endpoint) -> io::Result<Self> {
         let place = folder(endpoint);
         fs::DirBuilder::new().mode(0o700).create(&place)?;
-        let from = UnixListener::bind(place.join("socket"))?;
+        let (from, own) = listen(&place)?;
         Ok(Self {
             from,
+            own,
             place,
             looks: LOOKS,
         })
@@ -101,7 +114,7 @@ impl Listener {
     fn stay(&mut self) -> io::Result<()> {
         let socket = self.place.join("socket");
         let there = fs::symlink_metadata(&socket);
-        if there.is_ok_and(|there| there.file_type().is_socket()) {
+        if there.is_ok_and(|there| (there.dev(), there.ino()) == self.own) {
             for path in [&socket, &self.place] {
                 let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
                 // SAFETY: a path with its end; no times: now.
@@ -119,7 +132,11 @@ impl Listener {
             }
             made => made?,
         }
-        self.from = UnixListener::bind(socket)?;
+        // (Something else that has its name is not in the way for ever.)
+        if fs::symlink_metadata(&socket).is_ok_and(|there| there.file_type().is_socket()) {
+            fs::remove_file(&socket)?;
+        }
+        (self.from, self.own) = listen(&self.place)?;
         Ok(())
     }
     /// Whether somebody comes before it is time to look.
@@ -144,6 +161,10 @@ impl Listener {
                 std::thread::sleep(AFTER_FAILURE);
                 continue;
             };
+            // (macOS hands that on to the connection.)
+            if link.set_nonblocking(false).is_err() {
+                continue;
+            }
             // A candidate can exit immediately after connecting. A closed
             // peer must not end the listener or its retained PTY.
             if link.set_read_timeout(Some(HOLDER_WAITS)).is_err()
@@ -199,6 +220,14 @@ mod tests {
         assert_ne!(fs::metadata(&place).unwrap().mtime_nsec(), old);
         connect(endpoint, me).unwrap();
         done.join().unwrap();
+        cleanup(endpoint);
+        // Another socket under its name is not taken for its own.
+        let mut listener = Listener::bind(endpoint).unwrap();
+        fs::remove_file(place.join("socket")).unwrap();
+        drop(UnixListener::bind(place.join("socket")).unwrap());
+        assert!(!there());
+        listener.stay().unwrap();
+        assert!(there());
         cleanup(endpoint);
         // Somebody else's place is left alone.
         let mut listener = Listener::bind(endpoint).unwrap();
