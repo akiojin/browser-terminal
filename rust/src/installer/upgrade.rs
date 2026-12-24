@@ -177,14 +177,25 @@ pub fn entry_beside_the_node_version(install: &Path) -> String {
     )
 }
 
-/// A switch that got past the stop goes on, and the tree that is named has no
-/// command line of the Node version (any more). `way_out`: as above.
-pub fn tree_is_gone(tree: &Path, way_out: &str) -> String {
-    let gone = if way_out.is_empty() { String::new() } else { format!(" {way_out}") };
+/// The tree that is named has no command line of the Node version.
+/// `begun_from`: the tree of the switch that is under way, where that has it;
+/// `serving`: the processes of what serves and is not this install's product;
+/// `way_out`: what to do about a registration that is left
+/// ([`super::registrations::way_out`]).
+pub fn no_command_line_there(node: &super::node::NodeInstall, begun_from: Option<&Path>, serving: Option<&[u32]>, way_out: &str) -> String {
+    let not_there = format!("{} is not there: {} is not the Node version's tree. Nothing was changed.", node.cli().display(), node.tree.display());
+    if let Some(tree) = begun_from {
+        return format!("{not_there} A switch from {} was begun here; run the installer with that tree.", tree.display());
+    }
+    let end_it = serving.map(|pids| {
+        let pids: Vec<String> = pids.iter().map(|pid| format!("pid {pid}")).collect();
+        format!(" End its server{}.", if pids.is_empty() { String::new() } else { format!(" ({})", pids.join(", ")) })
+    });
+    let way_out = if way_out.is_empty() { String::new() } else { format!(" {way_out}") };
     format!(
-        "{} is not there. If the Node version was moved, name its tree as it is now. If it is gone:{gone} Run the installer again without --from-node. \
-         Nothing was changed.",
-        tree.join(super::node::CLI).display()
+        "{not_there} If the Node version was moved, name its tree as it is now. If it is gone (an update of the clone may have removed that file):{}{way_out} \
+         Then run the installer again without --from-node.",
+        end_it.unwrap_or_default()
     )
 }
 
@@ -195,7 +206,8 @@ pub const BT: &str = if cfg!(windows) { "bt.exe" } else { "bt" };
 /// version: the switch does not stop it (FR-34).
 pub fn not_the_node_version(images: &[Option<std::path::PathBuf>]) -> String {
     let named: Vec<String> = images.iter().flatten().map(|image| image.display().to_string()).collect();
-    let runs = if named.is_empty() { "what it runs from cannot be seen".to_string() } else { format!("it runs from {}", named.join(", ")) };
+    let unseen = if named.len() < images.len() { ", next to one whose program cannot be seen" } else { "" };
+    let runs = if named.is_empty() { "what it runs from cannot be seen".to_string() } else { format!("it runs from {}{unseen}", named.join(", ")) };
     format!(
         "what serves on the configured port is not seen to be the Node version (a `node` program): {runs}. The switch does not stop it. \
          End it yourself (a Rust version: its tray menu's Quit), then run the same command again."

@@ -230,8 +230,12 @@ impl Machine {
     /// ends all of it. Elsewhere of the process that names itself, or of the
     /// listeners where none does.
     fn images_on_the_port(&self, answered: &Answerer) -> Vec<Option<PathBuf>> {
+        self.pids_on_the_port(answered).into_iter().map(process::image_path).collect()
+    }
+
+    fn pids_on_the_port(&self, answered: &Answerer) -> Vec<u32> {
         let listeners = || config::load_existing(&self.config_file).ok().and_then(|loaded| session::listeners(loaded.cfg.port).ok()).unwrap_or_default();
-        let pids = match answered {
+        match answered {
             Answerer::Nobody => Vec::new(),
             Answerer::Product { pid, .. } if cfg!(windows) => {
                 let mut pids = listeners();
@@ -242,8 +246,7 @@ impl Machine {
             }
             Answerer::Product { pid, .. } => vec![*pid],
             Answerer::Stranger => listeners(),
-        };
-        pids.into_iter().map(process::image_path).collect()
+        }
     }
 
     /// The configured port can be bound: nobody holds it.
@@ -1112,6 +1115,19 @@ fn this_file() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("this program's own file cannot be found: {e}"))
 }
 
+/// The tree that is named has no command line of the Node version: what to do,
+/// whether it was mistyped, moved or is gone. `begun_from`: the tree of a
+/// switch that is under way.
+fn no_command_line_there(options: &Options, node: &NodeInstall, machine: &Machine, found: &Found, begun_from: Option<&Path>) -> String {
+    let answered = machine.answerer();
+    let serving = match machine.seen_from(&options.dir, answered.clone()) {
+        Serving::Nobody | Serving::Ours { .. } => None,
+        _ => Some(machine.pids_on_the_port(&answered)),
+    };
+    let begun_from = begun_from.filter(|tree| tree.join(node::CLI).is_file());
+    upgrade::no_command_line_there(node, begun_from, serving.as_deref(), &registrations::way_out(found, &machine.place, &options.dir, &node.cli()))
+}
+
 /// Step 1: is everything as the switch needs it? Changes nothing, starts
 /// and stops nothing. Returns how things are. `recorded`: a switch was
 /// begun here already.
@@ -1129,11 +1145,8 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine, recorded: boo
     if let Some(version) = node::without_command_line(&node.tree) {
         return Err(node::no_command_line(&node.tree, &version, &found.node));
     }
-    if !node.tree.exists() && selection::read(&options.dir).is_ok() {
-        return Err(upgrade::tree_is_gone(&node.tree, &registrations::way_out(&found, &options.dir, &node.cli())));
-    }
     if !node.cli().is_file() {
-        return Err(format!("{} is not there: {} is not the Node version's tree. {nothing}", node.cli().display(), node.tree.display()));
+        return Err(no_command_line_there(options, node, machine, &found, None));
     }
     let loaded = config::load_existing(&machine.config_file)
         .map_err(|e| format!("the config {}: {}. {nothing}", machine.config_file.display(), e.without_content()))?;
@@ -1151,7 +1164,7 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine, recorded: boo
     // This install's own product serves: there is nothing to switch, and the
     // Node version's `stop` would end it on some systems.
     if let Serving::Ours { process, version, .. } = machine.seen_from(&options.dir, answered.clone()) {
-        return Err(upgrade::serves_already(&version, process.pid, &registrations::way_out(&found, &options.dir, &node.cli())));
+        return Err(upgrade::serves_already(&version, process.pid, &registrations::way_out(&found, &machine.place, &options.dir, &node.cli())));
     }
     if let Some(other) = &found.elsewhere {
         return Err(upgrade::registered_elsewhere(other, &options.dir));
@@ -1345,7 +1358,8 @@ fn end_node_on_the_port(node: &NodeInstall, machine: &Machine) -> Result<u32, St
         return Ok(*pid);
     }
     Err(format!(
-        "the Node version was told to stop, but the port is still held, and what holds it ({}) is not the server of {}",
+        "the Node version was told to stop, but the port is still held, and what holds it ({}) is not the server of {}, as far as can be seen. If it is the Node \
+         version, end it yourself, then run the same command again",
         if holders.is_empty() { "nothing that can be seen".to_string() } else { holders.iter().map(|pid| format!("pid {pid}")).collect::<Vec<_>>().join(", ") },
         node.tree.display()
     ))
@@ -1589,7 +1603,7 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
     } else {
         let mut record = recorded.expect("a switch that was begun");
         if !node.cli().is_file() {
-            return Err(upgrade::tree_is_gone(&node.tree, &registrations::way_out(&machine.registered(dir)?, dir, &node.cli())));
+            return Err(no_command_line_there(options, &node, machine, &machine.registered(dir)?, Some(&record.initial.node_tree)));
         }
         if record.initial.node_tree != node.tree {
             if record.initial.node_tree.join(node::CLI).is_file() {
@@ -1604,7 +1618,13 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
         }
         refuse_the_installed(options, &node)?;
         if machine.who() == Who::Nobody {
-            nobody_is_alive(dir)?;
+            if let Err(why) = nobody_is_alive(dir) {
+                // (It may be one an earlier run started just now.)
+                say("a browser-terminal of this install is running; waiting for it to serve");
+                if !until(Duration::from_millis(verdict::TIMING.ready_within_ms), Duration::from_millis(200), || machine.who() != Who::Nobody) {
+                    return Err(why);
+                }
+            }
         }
         say(format!("going on with the switch that was begun (it got as far as {:?})", record.reached));
         // The Node version was used since the copy, and is stopped now.

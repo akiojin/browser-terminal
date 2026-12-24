@@ -138,18 +138,23 @@ impl Found {
     }
 }
 
-/// The Rust version serves from `install`, and the login (also) starts the
-/// Node version: how to leave only the fixed entry registered; empty where
-/// nothing of the Node version is. The entry's own command replaces what is
-/// under the product's name. The Node version's `autostart off` is named for
-/// the scheduled task alone, which only that takes away: on macOS it unloads
-/// the job of that name, which may be the Rust version that serves.
-pub fn way_out(found: &Found, install: &Path, cli: &Path) -> String {
+/// The login (also) starts the Node version, and the switch cannot take that
+/// away: how to; empty where nothing of the Node version is registered. Where
+/// the Rust version is in `install`, the entry's own command replaces what is
+/// under the product's name; otherwise that is taken away, and a first install
+/// registers the entry. The Node version's `autostart off` is named for the
+/// scheduled task alone, which only that takes away: on macOS it unloads the
+/// job of that name, which may be the Rust version that serves.
+pub fn way_out(found: &Found, place: &Place, install: &Path, cli: &Path) -> String {
     if !found.node_registered() {
         return String::new();
     }
-    let has = |text: &str| found.node.iter().any(|one| one.contains(text));
-    let (task, older) = (has(TASK_IS), has(NODE_SERVER_AGENT));
+    let is_task = |one: &&String| one.starts_with(TASK_IS);
+    let is_older = |one: &&String| one.contains(NODE_SERVER_AGENT);
+    let task = found.node.iter().any(|one| is_task(&one));
+    let older = found.node.iter().any(|one| is_older(&one));
+    let under_the_name = found.node.iter().any(|one| !is_task(&one) && !is_older(&one));
+    let entry = install.join(super::upgrade::BT);
     let mut steps = Vec::new();
     if task {
         // (Without the Node version's tree, the system's own command.)
@@ -158,10 +163,18 @@ pub fn way_out(found: &Found, install: &Path, cli: &Path) -> String {
     if older {
         steps.push(format!("move {NODE_SERVER_AGENT}.plist out of the LaunchAgents directory"));
     }
-    if task || !found.entry {
-        steps.push(format!("run `\"{}\" autostart on`", install.join(super::upgrade::BT).display()));
+    if entry.is_file() {
+        if task || !found.entry {
+            steps.push(format!("run `\"{}\" autostart on`", entry.display()));
+        }
+    } else if under_the_name {
+        steps.push(if cfg!(windows) {
+            format!("run `reg delete \"HKCU\\{}\" /v {}`", place.key, place.value)
+        } else {
+            format!("move {}.plist out of the LaunchAgents directory", place.value)
+        });
     }
-    format!("The Node version is still registered for the login ({}). To leave only the Rust version registered: {}.", found.node.join("; "), steps.join(", then "))
+    format!("The Node version is still registered for the login ({}). To take that away: {}.", found.node.join("; "), steps.join(", then "))
 }
 
 /// How a scheduled task is described in [`Found::node`].
@@ -360,10 +373,14 @@ mod way_out_tests {
 
     #[test]
     fn only_what_the_entry_does_not_replace_is_taken_away_by_other_means() {
-        let install = Path::new("the install");
+        let root = super::super::testing::Scratch::new("way-out");
+        let install = root.path();
+        std::fs::write(install.join(super::super::upgrade::BT), "").unwrap();
         // (A file that is there.)
         let cli = &std::env::current_exe().unwrap();
-        let said = |node: &[&str], entry: bool| way_out(&Found { node: node.iter().map(|one| one.to_string()).collect(), entry, ..Found::default() }, install, cli);
+        let place = autostart::Place { key: "the key".into(), value: "the.value".into() };
+        let found = |node: &[&str], entry: bool| Found { node: node.iter().map(|one| one.to_string()).collect(), entry, ..Found::default() };
+        let said = |node: &[&str], entry: bool| way_out(&found(node, entry), &place, install, cli);
         let older = format!("the LaunchAgent {NODE_SERVER_AGENT:?} (/x/y.plist)");
         assert_eq!(said(&[], false), "");
         let under_the_name = said(&["the LaunchAgent \"com.browser-terminal\" starts node"], false);
@@ -373,8 +390,11 @@ mod way_out_tests {
         // The Node version's command takes the entry's registration as well.
         let task = said(&["the scheduled task \"browser-terminal\""], true);
         assert!(task.contains("autostart off`, then run") && task.contains("autostart on"), "{task}");
-        let gone = way_out(&Found { node: vec!["the scheduled task \"browser-terminal\"".into()], ..Found::default() }, install, Path::new("no/src/tray.js"));
+        let gone = way_out(&found(&["the scheduled task \"browser-terminal\""], false), &place, install, Path::new("no/src/tray.js"));
         assert!(gone.contains("schtasks /delete /tn browser-terminal") && !gone.contains("autostart off"), "{gone}");
+        // No install yet: what is under the name is taken away itself.
+        let first = way_out(&found(&["the LaunchAgent \"com.browser-terminal\" starts node"], false), &place, Path::new("no install"), cli);
+        assert!(first.contains(if cfg!(windows) { "reg delete \"HKCU\\the key\" /v the.value" } else { "move the.value.plist" }) && !first.contains("autostart o"), "{first}");
     }
 }
 

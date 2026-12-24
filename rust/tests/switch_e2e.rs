@@ -783,6 +783,29 @@ fn a_server_the_node_versions_stop_misses_is_ended_and_the_older_agent_is_set_as
     assert_eq!(tree(&world.node_tree), node_tree_before);
 }
 
+/// macOS: the tree was renamed while its server runs. Neither the Node
+/// version's `stop` nor the installer finds that server by the tree's path: it
+/// is named, to be ended by hand, and then the switch goes through.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_server_started_from_the_trees_former_place_is_named_to_be_ended() {
+    let mut world = World::with_node_data();
+    world.node_running_and_registered();
+    let now = world.root.join("moved tree");
+    fs::rename(&world.node_tree, &now).unwrap();
+    world.node_tree = now;
+    let server = world.node_server().unwrap();
+    let (code, said) = world.switch(&[("NODE_STUB_STOP_DOES_NOTHING", "1")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(&format!("pid {}", server.pid)) && said.contains("end it yourself, then run the same command again"), "{said}");
+    assert_eq!(world.node_server(), Some(server.clone()));
+    server.kill();
+    wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
+}
+
 /// macOS: what holds the port and is not this tree's server is not
 /// ended; the switch fails before step 6 and everything stays.
 #[cfg(target_os = "macos")]
@@ -2110,6 +2133,83 @@ fn a_switch_goes_on_with_a_tree_that_was_moved_and_names_the_way_out_of_one_that
             assert_eq!(world.run_value(), Some(world.entry_command()));
         }
     }
+}
+
+/// Wherever `install` sends to the switch, and the Node version's tree is
+/// gone or has lost its command line (as an update of the clone does): what
+/// the switch says, done, leads to the Rust version.
+#[test]
+fn a_node_tree_that_is_gone_is_no_dead_end_in_any_state() {
+    for (what, installed, registered, serving) in [
+        ("first install, registered", false, true, false),
+        ("first install, registered and serving", false, true, true),
+        ("gone back, registered", true, true, false),
+        ("gone back, registered and serving", true, true, true),
+        ("gone back, serving", true, false, true),
+    ] {
+        for whole in [true, false] {
+            let what = format!("{what}, {}", if whole { "the tree is gone" } else { "tray.js is gone" });
+            let world = if installed {
+                World::back_to_node(registered, serving, &[])
+            } else {
+                let world = World::with_node_data();
+                world.node_again(registered, serving, &[]);
+                world
+            };
+            let server = world.node_server();
+            fs::remove_dir_all(if whole { world.node_tree.clone() } else { world.node_tree.join("src") }).unwrap();
+            world.assert_sent_to_the_switch(&what);
+            let registration = world.run_value();
+            let (code, said) = world.switch(&[]);
+            assert_eq!(code, Some(1), "{what}: {said}");
+            assert!(said.contains("Nothing was changed.") && said.contains("without --from-node"), "{what}: {said}");
+            assert_eq!((world.run_value(), world.node_server()), (registration, server), "{what}");
+            // As it says.
+            assert_eq!(said.contains("End its server (pid "), serving, "{what}: {said}");
+            if let Some(server) = server.filter(|_| serving) {
+                assert!(said.contains(&format!("pid {}", server.pid)), "{what}: {said}");
+                server.kill();
+                wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+            }
+            assert_eq!(said.contains("\" autostart on`"), installed && registered, "{what}: {said}");
+            if registered && installed {
+                world.bt(&["autostart", "on"]);
+            } else if registered {
+                assert!(said.contains(if cfg!(windows) { "reg delete" } else { "move com.browser-terminal.plist" }), "{what}: {said}");
+                registry::remove(&world.place()).unwrap();
+            }
+            let (code, said) = world.install(&["--yes"], &[]);
+            assert_eq!(code, Some(0), "{what}: {said}");
+            assert_eq!(world.sessions(), ["sess0001", "sess0002"], "{what}");
+            assert_eq!(world.run_value(), Some(world.entry_command()), "{what}");
+        }
+    }
+}
+
+/// A mistyped tree on a run that goes on: the one it was begun from is named.
+/// And a run that finds the Rust version just being started waits for it.
+#[test]
+fn a_switch_that_goes_on_names_its_tree_and_waits_for_a_product_that_is_starting() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "node-stopped")]);
+    assert_eq!(code, Some(97), "{said}");
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    let (code, said) = world.install(&["--from-node", &format!("{tree}x"), "--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(&format!("A switch from {tree} was begun here")) && !said.contains("without --from-node"), "{said}");
+
+    let mut started = Command::new(world.install.join(if cfg!(windows) { "btw.exe" } else { "bt" }))
+        .envs(world.env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::spawn(move || started.wait());
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
 }
 
 // ---- the tests' own cleanup ----
