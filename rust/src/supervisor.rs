@@ -57,7 +57,7 @@ pub struct RestoreHold(OnceLock<Vec<serde_json::Value>>);
 
 impl RestoreHold {
     pub fn record(&self, why: &str, reading: Option<&crate::store::StoreReading>) {
-        eprintln!("{why}");
+        crate::log_warn!("{why}");
         self.0.get_or_init(|| {
             reading
                 .into_iter()
